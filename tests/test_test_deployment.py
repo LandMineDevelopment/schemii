@@ -59,6 +59,11 @@ def test_compose_keeps_postgres_private_and_never_mounts_docker_socket() -> None
     # Keep the existing volume keys and let Compose namespace volumes and networks.
     assert volumes.strip().splitlines() == ["schemii-test-postgres:", "  schemii-test-demo-postgres:"]
     assert "name:" not in networks and "external:" not in networks
+    # Moving the HTTPS ingress must not change the metadata/target topology
+    # or the identity of the networks and volumes for the named project.
+    for section in (metadata_postgres, demo_postgres, metadata_bootstrap, demo_bootstrap, volumes, networks):
+        assert "SCHEMII_TEST_APP_PORT" not in section
+        assert "SCHEMII_STACK_TRUSTED_ORIGINS" not in section
     assert "/docker.sock" not in compose
     assert "ports:" not in schemii
     assert "ports:" not in metadata_postgres

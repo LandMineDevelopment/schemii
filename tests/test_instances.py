@@ -18,137 +18,165 @@ def state_root(primary: Path) -> Path:
 
 
 def record(primary: Path, port: int, name: str) -> Path:
-    state = state_root(primary) / f"schemii-test-p{port}"
+    state = state_root(primary) / name
     state.mkdir(parents=True)
-    (state / "instance-name").write_text(f"{name}\n")
+    (state / "last-port").write_text(f"{port}\n")
     return state
 
 
-def test_auto_ports_skip_host_listeners_and_keep_name_assignments(port_launcher):
-    primary, checkout, log, env = port_launcher
+def test_auto_names_are_persisted_and_unique_even_when_port_is_reused(port_launcher):
+    primary, checkout, _, env = port_launcher
+    for name in ("inst-1", "inst-2"):
+        result = _run_mocked_launcher(checkout, env, "--port", "8123")
+        assert result.returncode == 0, result.stderr
+        assert f"Instance name: {name} — use --name {name}" in result.stdout
+        assert (state_root(primary) / name / "last-port").read_text() == "8123\n"
+
+
+def test_auto_skips_listener_and_running_port_but_reuses_stopped_port(port_launcher):
+    primary, checkout, _, env = port_launcher
     (primary.parent / "mock-bin/ss").write_text(
         '#!/bin/sh\ncase "$*" in *:8100) echo "occupied";; esac\n'
     )
-    record(primary, 8101, "-")
-    for name, port in [("alpha", 8102), ("beta", 8103), ("alpha", 8102)]:
-        result = _run_mocked_launcher(checkout, env, "--port", "auto", "--name", name)
-        assert result.returncode == 0, result.stderr
-        assert f"https://localhost:{port}/" in result.stdout
-        state = state_root(primary) / f"schemii-test-p{port}"
-        assert (state / "instance-name").read_text().strip() == name
-        assert (state / "start.lock").is_file()
-        assert (state / "tls/localhost.crt").is_file()
-    result = _run_mocked_launcher(checkout, env, "--port", "auto")
+    record(primary, 8102, "stopped")
+    env["FAKE_RUNNING_ROWS"] = "schemii-test-running ingress 127.0.0.1:8101->8443/tcp"
+    result = _run_mocked_launcher(checkout, env, "--name", "alpha", "--port", "auto")
     assert result.returncode == 0, result.stderr
-    assert "https://localhost:8104/" in result.stdout
-    for port in (8102, 8103, 8104):
-        project = f"schemii-test-p{port}"
-        assert f"--project-name {project} " in log.read_text()
-        assert f"trusted=https://localhost:{port}|" in log.read_text()
-        assert f"{state_root(primary)}/{project}/secrets/metadata_password" in log.read_text()
+    assert "https://localhost:8102/" in result.stdout
 
 
-def test_concurrent_auto_starts_reserve_distinct_ports(port_launcher):
+def test_concurrent_auto_starts_reserve_distinct_ports_until_publish(port_launcher):
     primary, checkout, _, env = port_launcher
+    env["FAKE_RUNNING_FILE"] = str(primary.parent / "running")
     with ThreadPoolExecutor(max_workers=2) as workers:
         pending = [workers.submit(_run_mocked_launcher, checkout, env, "--port", "auto") for _ in range(2)]
         for start in pending:
             result = start.result()
             assert result.returncode == 0, result.stderr
-    assert sorted(path.name for path in state_root(primary).iterdir()) == [
-        "schemii-test-p8100", "schemii-test-p8101",
+    assert sorted(path.read_text() for path in state_root(primary).glob("*/last-port")) == [
+        "8100\n", "8101\n",
     ]
 
 
+def test_named_restart_moves_stopped_instance_and_updates_only_runtime_port(port_launcher):
+    primary, checkout, log, env = port_launcher
+    result = _run_mocked_launcher(checkout, env, "--name", "review", "--port", "8112")
+    assert result.returncode == 0, result.stderr
+    state = state_root(primary) / "review"
+    token = setup_token_file(state).stat()
+    cert = (state / "tls/localhost.crt").stat()
+    result = _run_mocked_launcher(checkout, env, "--name", "review", "--port", "9000")
+    assert result.returncode == 0, result.stderr
+    assert "https://localhost:9000/" in result.stdout
+    assert (state / "last-port").read_text() == "9000\n"
+    assert setup_token_file(state).stat().st_ino == token.st_ino
+    assert (state / "tls/localhost.crt").stat().st_ino == cert.st_ino
+    result = _run_mocked_launcher(checkout, env, "--name", "review")
+    assert result.returncode == 0, result.stderr
+    assert "https://localhost:9000/" in result.stdout
+    commands = log.read_text()
+    for port in (8112, 9000):
+        assert f"port={port}|project=schemii-test-review|trusted=https://localhost:{port}|" in commands
+    assert f"secret-files={state}/secrets/metadata_password" in commands
+
+
+def test_named_restart_auto_picks_when_last_port_is_claimed(port_launcher):
+    primary, checkout, _, env = port_launcher
+    record(primary, 8112, "review")
+    env["FAKE_RUNNING_ROWS"] = "schemii-test-other ingress 127.0.0.1:8112->8443/tcp"
+    result = _run_mocked_launcher(checkout, env, "--name", "review")
+    assert result.returncode == 0, result.stderr
+    assert "https://localhost:8100/" in result.stdout
+
+
+def test_new_registration_refuses_existing_project_resources(port_launcher):
+    primary, checkout, log, env = port_launcher
+    env["FAKE_EXISTING_VOLUMES"] = "schemii-test-review_schemii-test-postgres"
+    result = _run_mocked_launcher(checkout, env, "--name", "review", "--port", "8112")
+    assert result.returncode != 0 and "already has Docker resources" in result.stderr
+    assert not (state_root(primary) / "review").exists()
+    assert " build " not in log.read_text()
+
+
+@pytest.mark.parametrize(("name", "port", "error"), [
+    ("other", "8112", "already in use"),
+    ("review", "9000", "is running; stop it"),
+    ("review", "8001", "reserved for the canonical stack"),
+])
+def test_refuses_running_collision_moving_running_instance_and_canonical_port(port_launcher, name, port, error):
+    primary, checkout, log, env = port_launcher
+    record(primary, 8112, "review")
+    env["FAKE_RUNNING_ROWS"] = "schemii-test-review ingress 127.0.0.1:8112->8443/tcp"
+    result = _run_mocked_launcher(checkout, env, "--name", name, "--port", port)
+    assert result.returncode != 0 and error in result.stderr
+    assert not log.exists() or " build " not in log.read_text()
+
+
 @pytest.mark.parametrize(("args", "error"), [
-    (("--port", "8113", "--name", "alpha"), "already registered on port 8112"),
-    (("--port", "8112", "--name", "beta"), "already registered to alpha"),
-    (("--port", "8114", "--name", "beta"), "already registered to an unnamed instance"),
-    (("--port", "8001", "--name", "beta"), "non-canonical port"),
     (("--name", "Bad"), "lowercase label"),
-    (("--stop",), "non-canonical port"),
-    (("--stop", "--port", "8001"), "non-canonical port"),
-    (("--stop", "--port", "8115"), "no recorded instance"),
-    (("--stop", "--port", "auto"), "explicit instance"),
-    (("--stop", "--name", "unknown"), "select a recorded instance"),
-    (("--stop", "--port", "8112", "--destroy-data"), "must be used together"),
-    (("--stop", "--port", "8112", "--yes"), "must be used together"),
-    (("--port", "8112", "--destroy-data", "--yes"), "must be used together"),
+    (("--stop",), "explicit instance"),
+    (("--stop", "--port", "8112"), "takes no --port"),
+    (("--stop", "--name", "unknown"), "no recorded instance"),
+    (("--logs", "ingress", "--port", "8112"), "explicit instance"),
+    (("--stop", "--name", "alpha", "--destroy-data"), "must be used together"),
+    (("--stop", "--name", "alpha", "--yes"), "must be used together"),
+    (("--name", "alpha", "--destroy-data", "--yes"), "must be used together"),
     (("--list", "--port", "8112"), "takes no instance selector"),
 ])
-def test_invalid_or_conflicting_selectors_fail_before_docker(port_launcher, args, error):
+def test_invalid_selectors_fail_before_docker(port_launcher, args, error):
     primary, checkout, log, env = port_launcher
     record(primary, 8112, "alpha")
-    legacy = state_root(primary) / "schemii-test-p8114"
-    legacy.mkdir()
     result = _run_mocked_launcher(checkout, env, *args)
-    assert result.returncode != 0
-    assert error in result.stderr
-    assert not log.exists()
-
-
-def test_ambiguous_registry_refuses_stop_before_docker(port_launcher):
-    primary, checkout, log, env = port_launcher
-    record(primary, 8112, "alpha")
-    record(primary, 8113, "alpha")
-    result = _run_mocked_launcher(checkout, env, "--stop", "--name", "alpha")
-    assert result.returncode != 0
-    assert "ambiguous isolated instance name" in result.stderr
+    assert result.returncode != 0 and error in result.stderr
     assert not log.exists()
 
 
 @pytest.mark.parametrize("reachable", [True, False])
-def test_list_is_read_only_and_reports_docker_status_when_available(port_launcher, reachable):
+def test_list_is_read_only_reports_last_port_and_status(port_launcher, reachable):
     primary, checkout, log, env = port_launcher
     one = record(primary, 8112, "alpha")
-    two = record(primary, 8113, "beta")
+    two = record(primary, 8112, "beta")
     fake = primary.parent / "mock-bin/docker"
     fake.write_text(
         '#!/bin/sh\nprintf "%s\\n" "$*" >> "$COMMAND_LOG"\n'
-        'case "$1 $2" in "ps --all") ;; *) exit 97;; esac\n'
-        + ('printf "%s\\n" "schemii-test-p8112 ingress running" '
-           '"schemii-test-p8114 metadata-postgres running" "schemii-test ingress running"\n'
-           if reachable else 'exit 97\n')
+        'case "$1 $2" in "ps --filter") ;; *) exit 97;; esac\n'
+        + ('printf "%s\\n" "schemii-test-alpha" "schemii-test"\n' if reachable else 'exit 97\n')
     )
     result = _run_mocked_launcher(checkout, env, "--list")
     assert result.returncode == 0, result.stderr
     assert "canonical (8001), not managed here" in result.stdout
-    assert f"alpha\t8112\tschemii-test-p8112\thttps://localhost:8112\t{one}" in result.stdout
-    assert f"beta\t8113\tschemii-test-p8113\thttps://localhost:8113\t{two}" in result.stdout
-    assert log.read_text().count("\n") == 1
-    assert log.read_text().startswith("ps --all ")
-    assert sorted(state_root(primary).rglob("*")) == [one, one / "instance-name", two, two / "instance-name"]
+    assert "NAME\tLAST PORT" in result.stdout
+    for name, state in [("alpha", one), ("beta", two)]:
+        assert f"{name}\t8112\tschemii-test-{name}\thttps://localhost:8112\t{state}" in result.stdout
+    assert log.read_text().count("\n") == 1 and log.read_text().startswith("ps --filter ")
+    assert sorted(state_root(primary).rglob("*")) == [one, one / "last-port", two, two / "last-port"]
     if reachable:
         assert f"{one}\trunning" in result.stdout
         assert f"{two}\tstopped" in result.stdout
-        assert f"{state_root(primary)}/schemii-test-p8114\tno ingress" in result.stdout
     else:
         assert result.stdout.count("docker status unknown") == 2
 
 
-@pytest.mark.parametrize("selector", [("--name", "alpha"), ("--port", "8112")])
-def test_stop_and_logs_use_the_registered_project(port_launcher, selector):
+def test_stop_and_logs_are_name_scoped_even_when_last_ports_match(port_launcher):
     primary, checkout, log, env = port_launcher
     state = record(primary, 8112, "alpha")
-    record(primary, 8113, "beta")
-    result = _run_mocked_launcher(checkout, env, "--stop", *selector)
-    assert result.returncode == 0, result.stderr
-    result = _run_mocked_launcher(checkout, env, "--logs", "ingress", *selector)
-    assert result.returncode == 0, result.stderr
+    record(primary, 8112, "beta")
+    for args in [("--stop",), ("--logs", "ingress")]:
+        result = _run_mocked_launcher(checkout, env, "--name", "alpha", *args)
+        assert result.returncode == 0, result.stderr
     commands = log.read_text()
-    assert "--project-name schemii-test-p8112 " in commands
+    assert "--project-name schemii-test-alpha " in commands
     assert "--profile ai-prototype-runtime rm --stop --force|" in commands
     assert "logs --no-color --tail 200 ingress" in commands
-    assert all(word not in commands for word in ("--volumes", "volume rm", "schemii-test-p8113", "--project-name schemii-test "))
-    assert (state / "instance-name").is_file()
-    assert not (state / "tls").exists()
+    assert all(word not in commands for word in ("--volumes", "volume rm", "schemii-test-beta", "--project-name schemii-test "))
+    assert (state / "last-port").is_file()
 
 
 @pytest.mark.parametrize("wrong_owner", [False, True])
 def test_destroy_checks_actual_labels_and_only_removes_own_volumes(port_launcher, wrong_owner):
     primary, checkout, log, env = port_launcher
     state = record(primary, 8112, "alpha")
-    project = state.name
+    project = "schemii-test-alpha"
     owner = "schemii-test" if wrong_owner else project
     fake = primary.parent / "mock-bin/docker"
     fake.write_text(
@@ -162,8 +190,7 @@ def test_destroy_checks_actual_labels_and_only_removes_own_volumes(port_launcher
     result = _run_mocked_launcher(checkout, env, "--stop", "--name", "alpha", "--destroy-data", "--yes")
     commands = log.read_text().splitlines()
     if wrong_owner:
-        assert result.returncode != 0
-        assert "ownership labels do not match" in result.stderr
+        assert result.returncode != 0 and "ownership labels do not match" in result.stderr
         assert not any(line.startswith("volume rm") or " rm --stop " in line for line in commands)
     else:
         assert result.returncode == 0, result.stderr
@@ -171,25 +198,22 @@ def test_destroy_checks_actual_labels_and_only_removes_own_volumes(port_launcher
             f"volume rm {project}_schemii-test-postgres",
             f"volume rm {project}_schemii-test-demo-postgres",
         ]
-        assert (state / "instance-name").is_file()
+        assert (state / "last-port").is_file()
 
 
 def test_resource_guard_warns_and_only_caps_new_registrations(port_launcher):
     primary, checkout, log, env = port_launcher
-    record(primary, 8110, "-")
-    record(primary, 8111, "-")
-    result = _run_mocked_launcher(checkout, env, "--port", "8112")
+    record(primary, 8110, "alpha")
+    record(primary, 8111, "beta")
+    result = _run_mocked_launcher(checkout, env, "--name", "gamma", "--port", "8112")
     assert result.returncode == 0, result.stderr
-    assert "3 isolated instances are recorded" in result.stderr
-    assert "app 2/2g" in result.stderr and "Pi 1/512m" in result.stderr
+    assert "3 isolated instances are recorded" in result.stderr and "app 2/2g" in result.stderr
     env["SCHEMII_MAX_INSTANCES"] = "3"
     log.unlink()
-    result = _run_mocked_launcher(checkout, env, "--port", "8113")
-    assert result.returncode != 0
-    assert "would exceed SCHEMII_MAX_INSTANCES=3" in result.stderr
-    assert not log.exists()
-    assert not (state_root(primary) / "schemii-test-p8113").exists()
-    result = _run_mocked_launcher(checkout, env, "--port", "8112")
+    result = _run_mocked_launcher(checkout, env, "--name", "delta", "--port", "8113")
+    assert result.returncode != 0 and "would exceed SCHEMII_MAX_INSTANCES=3" in result.stderr
+    assert not (state_root(primary) / "delta").exists()
+    result = _run_mocked_launcher(checkout, env, "--name", "gamma", "--port", "8113")
     assert result.returncode == 0, result.stderr
 
 
@@ -211,10 +235,10 @@ def test_setup_token_generated_once_per_instance_and_kept_on_refresh(port_launch
     fake_openssl.chmod(0o755)
     counter = primary.parent / "token-counter"
     env.update(TOKEN_COUNTER=str(counter), REAL_OPENSSL=shutil.which("openssl"))
-    args = ("--port", "8112")
+    args = ("--name", "alpha", "--port", "8112")
     result = _run_mocked_launcher(checkout, env, *args)
     assert result.returncode == 0, result.stderr
-    state = state_root(primary) / "schemii-test-p8112"
+    state = state_root(primary) / "alpha"
     token = setup_token_file(state)
     initial = token.stat()
     contents = token.read_text()  # Deterministic synthetic OpenSSL output.
@@ -227,20 +251,20 @@ def test_setup_token_generated_once_per_instance_and_kept_on_refresh(port_launch
     assert stat.S_IMODE(token.parent.stat().st_mode) == 0o750
     count = counter.read_text()
 
-    result = _run_mocked_launcher(checkout, env, *args)
+    result = _run_mocked_launcher(checkout, env, "--name", "alpha", "--port", "9000")
     assert result.returncode == 0, result.stderr
+    assert "https://localhost:9000/" in result.stdout
     assert token.read_text() == contents and counter.read_text() == count
     assert (token.stat().st_ino, token.stat().st_mtime_ns) == (initial.st_ino, initial.st_mtime_ns)
 
-    result = _run_mocked_launcher(checkout, env, "--port", "8113")
+    result = _run_mocked_launcher(checkout, env, "--name", "beta", "--port", "8113")
     assert result.returncode == 0, result.stderr
-    other = setup_token_file(state_root(primary) / "schemii-test-p8113")
+    other = setup_token_file(state_root(primary) / "beta")
     assert other.read_text() != contents
     assert token.read_text() == contents
 
 
-@pytest.mark.parametrize("selector", [("--name", "alpha"), ("--port", "8112")])
-def test_show_setup_token_is_stdout_only_and_takes_no_locks(port_launcher, selector):
+def test_show_setup_token_is_stdout_only_and_takes_no_locks(port_launcher):
     primary, checkout, log, env = port_launcher
     state = record(primary, 8112, "alpha")
     file = setup_token_file(state)
@@ -251,7 +275,7 @@ def test_show_setup_token_is_stdout_only_and_takes_no_locks(port_launcher, selec
     fake_flock = primary.parent / "mock-bin/flock"
     fake_flock.write_text("#!/bin/sh\nexit 97\n")
     fake_flock.chmod(0o755)
-    result = _run_mocked_launcher(checkout, env, *selector, "--show-setup-token")
+    result = _run_mocked_launcher(checkout, env, "--name", "alpha", "--show-setup-token")
     assert result.returncode == 0, result.stderr
     assert result.stdout == value
     assert value.strip() not in result.stderr and "first-admin" in result.stderr
@@ -262,8 +286,8 @@ def test_show_setup_token_is_stdout_only_and_takes_no_locks(port_launcher, selec
 @pytest.mark.parametrize("action", ["--show-setup-token", "--rotate-setup-token"])
 @pytest.mark.parametrize(("selector", "error"), [
     ((), "explicit instance"),
-    (("--port", "8001"), "port 8001 is canonical"),
-    (("--port", "8113"), "start the instance first"),
+    (("--port", "8001"), "takes no --port"),
+    (("--port", "8113"), "takes no --port"),
     (("--name", "unknown"), "start the instance first"),
     (("--name", "alpha"), "start the instance first"),
 ])
@@ -282,7 +306,7 @@ def test_show_rejects_invalid_saved_file(port_launcher, contents):
     file = setup_token_file(record(primary, 8112, "alpha"))
     file.parent.mkdir()
     file.write_text(contents)
-    result = _run_mocked_launcher(checkout, env, "--port", "8112", "--show-setup-token")
+    result = _run_mocked_launcher(checkout, env, "--name", "alpha", "--show-setup-token")
     assert result.returncode != 0 and result.stdout == ""
     assert "start the instance first" in result.stderr and contents.strip() not in result.stderr
     assert not log.exists()
@@ -302,7 +326,7 @@ def test_rotation_replaces_only_the_selected_token_under_the_launch_lock(port_la
     new_token = "b" * 64 + "\n"
     fake_openssl.write_text(f"#!/bin/sh\n[ \"$*\" = 'rand -hex 32' ] || exit 97\nprintf '%s\\n' '{new_token.strip()}'\n")
     fake_openssl.chmod(0o755)
-    args = ("--port", "8112", "--rotate-setup-token")
+    args = ("--name", "alpha", "--rotate-setup-token")
     with (state / "start.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         result = _run_mocked_launcher(checkout, env, *args)
@@ -312,7 +336,7 @@ def test_rotation_replaces_only_the_selected_token_under_the_launch_lock(port_la
     result = _run_mocked_launcher(checkout, env, *args)
     assert result.returncode == 0, result.stderr
     assert new_token.strip() not in result.stdout + result.stderr
-    assert "./start.sh --port 8112" in result.stdout and "inert" in result.stdout
+    assert "./start.sh --name alpha" in result.stdout and "inert" in result.stdout
     assert file.read_text() == new_token and file.stat().st_ino != inode
     assert stat.S_IMODE(file.stat().st_mode) == 0o640
     assert file.stat().st_gid == group_reference.stat().st_gid

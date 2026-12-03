@@ -11,152 +11,164 @@ instance_root() {
   [[ ! -L "$instance_directory" ]] || fail "the isolated instance directory must not be symbolic"
 }
 
-instance_inventory() {
-  local state project port record label
-  instance_ports=()
-  instance_names=()
-  named_ports=()
-  for state in "$instance_directory"/schemii-test-p*; do
-    [[ -e "$state" || -L "$state" ]] || continue
-    project="${state##*/}"
-    port="${project#schemii-test-p}"
-    [[ -n "$port" && "$(normalize_port "$port")" == "$port" && "$port" != 8001 && -d "$state" && ! -L "$state" ]] ||
-      fail "invalid isolated instance directory: $state"
-    record="$state/instance-name"
-    label=-
-    # Earlier port-only launches recorded their identity in the directory name.
-    if [[ -e "$record" || -L "$record" ]]; then
-      [[ -f "$record" && ! -L "$record" ]] || fail "invalid instance identity in $state"
-      label="$(<"$record")"
-      [[ "$label" == "-" || "$label" =~ ^[a-z][a-z0-9-]{0,20}$ ]] || fail "invalid instance identity in $state"
-    fi
-    if [[ "$label" != "-" ]]; then
-      [[ -z "${named_ports[$label]-}" ]] || fail "ambiguous isolated instance name: $label"
-      named_ports[$label]="$port"
-    fi
-    instance_names[$port]="$label"
-    instance_ports+=("$port")
-  done
+instance_last_port() {
+  local file="$1/last-port" port
+  if [[ ! -e "$file" && ! -L "$file" ]]; then return 0; fi
+  [[ -f "$file" && ! -L "$file" ]] || fail "invalid last-port record: $file"
+  port="$(<"$file")"
+  [[ -n "$port" && "$(normalize_port "$port")" == "$port" && "$port" != 8001 ]] ||
+    fail "invalid last-port record: $file"
+  printf '%s\n' "$port"
 }
 
 instance_list() {
-  local rows project service status port
-  local -A ingress=() seen=()
+  local rows project name state port url status
+  local -A running=()
+  local default_status='docker status unknown'
   if command -v docker >/dev/null 2>&1 &&
-     rows="$(docker ps --all --filter label=com.docker.compose.project \
-       --format '{{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.service"}} {{.State}}' 2>/dev/null)"; then
-    while read -r project service status; do
-      [[ "$project" =~ ^schemii-test-p([0-9]+)$ ]] || continue
-      port="${BASH_REMATCH[1]}"
-      [[ "$(normalize_port "$port")" == "$port" && "$port" != 8001 ]] || continue
-      case "$status" in running|created|restarting|removing|paused|exited|dead) ;; *) status=unknown ;; esac
-      if [[ -z "${instance_names[$port]-}" && -z "${seen[$port]-}" ]]; then
-        instance_ports+=("$port")
-      fi
-      seen[$port]="no ingress"
-      if [[ "$service" == ingress ]]; then ingress[$port]="$status"; fi
+     rows="$(docker ps --filter label=com.docker.compose.project \
+       --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null)"; then
+    while read -r project; do
+      [[ "$project" =~ ^schemii-test-([a-z][a-z0-9-]{0,20})$ ]] || continue
+      running[${BASH_REMATCH[1]}]=running
     done <<< "$rows"
-    status=stopped
-  else
-    status='docker status unknown'
+    default_status=stopped
   fi
   printf 'canonical (8001), not managed here\n'
-  printf 'NAME\tPORT\tPROJECT\tURL\tSTATE DIRECTORY\tSTATUS\n'
-  for port in "${instance_ports[@]}"; do
-    project="schemii-test-p$port"
-    printf '%s\t%s\t%s\thttps://localhost:%s\t%s\t%s\n' \
-      "${instance_names[$port]:--}" "$port" "$project" "$port" "$instance_directory/$project" \
-      "${ingress[$port]:-${seen[$port]:-$status}}"
+  printf 'NAME\tLAST PORT\tPROJECT\tURL\tSTATE DIRECTORY\tSTATUS\n'
+  for state in "$instance_directory"/*; do
+    name="${state##*/}"
+    [[ "$name" =~ ^[a-z][a-z0-9-]{0,20}$ && -d "$state" && ! -L "$state" ]] || continue
+    port="$(instance_last_port "$state")" || exit 1
+    url=-
+    if [[ -n "$port" ]]; then url="https://localhost:$port"; fi
+    status="${running[$name]:-$default_status}"
+    printf '%s\t%s\tschemii-test-%s\t%s\t%s\t%s\n' "$name" "${port:--}" "$name" "$url" "$state" "$status"
   done
 }
 
-instance_pick_port() {
-  local port listeners
-  command -v ss >/dev/null 2>&1 || fail "--port auto requires ss; specify a numeric port instead"
-  for (( port=8100; port<=8999; port++ )); do
-    [[ -z "${instance_names[$port]-}" ]] || continue
-    listeners="$(ss -H -ltn "sport = :$port")" || fail "could not check listeners; specify a numeric port instead"
-    if [[ -z "$listeners" ]]; then
-      SCHEMII_TEST_APP_PORT="$port"
-      return
-    fi
+instance_port_available() {
+  local port="$1" listeners address
+  [[ -z "${published_by[$port]-}" || "${published_by[$port]}" == "$SCHEMII_STACK_PROJECT" ]] || return 1
+  if command -v ss >/dev/null 2>&1 &&
+     listeners="$(ss -H -ltn "sport = :$port" 2>/dev/null)"; then
+    [[ -z "$listeners" ]] && return 0
+    read -r _ _ _ address _ <<< "$listeners"
+    [[ "$listeners" != *$'\n'* && "$address" == "127.0.0.1:$port" &&
+       "${published_by[$port]-}" == "$SCHEMII_STACK_PROJECT" ]]
+  else
+    [[ "$requested_port" != auto && -n "$requested_port" ]] ||
+      fail "automatic port selection requires working ss; specify a numeric port instead"
+  fi
+}
+
+instance_allocate() {
+  local rows project service ports port previous own_port= own_running=0
+  local ingress_pattern='127\.0\.0\.1:([0-9]+)->8443/tcp'
+  local -A published_by=()
+  local requested_port="$SCHEMII_TEST_APP_PORT"
+  rows="$(docker ps --filter label=com.docker.compose.project \
+    --format '{{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.service"}} {{.Ports}}')" ||
+    fail "could not determine which instance ports Docker is using"
+  while read -r project service ports; do
+    [[ -n "$project" ]] || continue
+    if [[ "$project" == "$SCHEMII_STACK_PROJECT" ]]; then own_running=1; fi
+    [[ "$service" == ingress && "$ports" =~ $ingress_pattern ]] || continue
+    port="${BASH_REMATCH[1]}"
+    published_by[$port]="$project"
+    if [[ "$project" == "$SCHEMII_STACK_PROJECT" ]]; then own_port="$port"; fi
+  done <<< "$rows"
+
+  previous="$(instance_last_port "$isolated_state")" || exit 1
+  port="$requested_port"
+  if (( own_running )); then
+    # Refresh only an ingress confirmed by Docker. A partial launch with no
+    # ingress must be stopped before assigning a port.
+    [[ -n "$port" ]] || port="$own_port"
+    [[ -n "$own_port" && "$port" == "$own_port" ]] ||
+      fail "instance $instance_name is running; stop it with --name $instance_name --stop before changing ports"
+  elif [[ -z "$port" && -n "$previous" ]] && instance_port_available "$previous"; then
+    port="$previous"
+  fi
+  if [[ -z "$port" || "$port" == auto ]]; then
+    for (( port=8100; port<=8999; port++ )); do
+      if instance_port_available "$port"; then break; fi
+    done
+    (( port <= 8999 )) || fail "no free port is available in 8100–8999"
+  elif ! instance_port_available "$port"; then
+    fail "port $port is already in use; choose another --port"
+  fi
+  SCHEMII_TEST_APP_PORT="$port"
+}
+
+instance_check_new_project() {
+  local resource matches
+  # An independent checkout can share this Docker daemon without sharing
+  # our registry. Never adopt a project that already owns engine resources.
+  for resource in network volume; do
+    matches="$(docker "$resource" ls --filter "label=com.docker.compose.project=$SCHEMII_STACK_PROJECT" \
+      --format '{{.Name}}')" || fail "could not verify ownership of $SCHEMII_STACK_PROJECT"
+    [[ -z "$matches" ]] || fail "project $SCHEMII_STACK_PROJECT already has Docker resources; choose another --name"
   done
-  fail "no unclaimed port is available in 8100–8999"
 }
 
 instance_resolve() {
-  local action="$1" port label count cap="${SCHEMII_MAX_INSTANCES-}" registry_fd staging
-  local -a instance_ports
-  local -A instance_names named_ports
+  local action="$1" state count=0 cap="${SCHEMII_MAX_INSTANCES-}" sequence=1
   instance_root
+  if [[ "$action" == list ]]; then
+    instance_list
+    return
+  fi
   if [[ "$action" == start ]]; then
     command -v flock >/dev/null 2>&1 || fail "flock is required to register isolated instances"
     [[ -z "$cap" || "$cap" =~ ^[1-9][0-9]{0,4}$ ]] ||
       fail "SCHEMII_MAX_INSTANCES must be a positive integer of at most five digits"
     (umask 077; mkdir -p -m 700 -- "$instance_directory")
-  fi
-  if [[ -d "$instance_directory" && "$action" != *-setup-token ]]; then
-    exec {registry_fd}<"$instance_directory"
-    if [[ "$action" == start ]]; then
-      flock --exclusive "$registry_fd" || fail "could not lock the instance directory"
-    else
-      flock --shared "$registry_fd" || fail "could not read the instance directory"
+    # Hold across readiness so another launcher cannot select the same port
+    # before Docker has published it. Running stacks remain independent.
+    exec {instance_registry_fd}<"$instance_directory"
+    flock --exclusive "$instance_registry_fd" || fail "could not lock the instance directory"
+    if [[ -z "$instance_name" ]]; then
+      while [[ -e "$instance_directory/inst-$sequence" || -L "$instance_directory/inst-$sequence" ]]; do
+        (( sequence += 1 ))
+      done
+      instance_name="inst-$sequence"
     fi
   fi
-  instance_inventory
-  if [[ "$action" == list ]]; then
-    if [[ -n "${registry_fd-}" ]]; then exec {registry_fd}<&-; fi
-    instance_list
+  [[ "$instance_name" =~ ^[a-z][a-z0-9-]{0,20}$ ]] || fail "select an instance by --name"
+  SCHEMII_STACK_PROJECT="schemii-test-$instance_name"
+  [[ "$SCHEMII_STACK_PROJECT" != schemii-test ]] || fail "refusing the canonical Compose project"
+  isolated_state="$instance_directory/$instance_name"
+  [[ ! -L "$isolated_state" ]] || fail "isolated instance directory must not be symbolic"
+  if [[ "$action" != start ]]; then
+    [[ -d "$isolated_state" ]] || fail "no recorded instance matches this name; start the instance first"
+    SCHEMII_TEST_APP_PORT=
     return
   fi
-  port="$SCHEMII_TEST_APP_PORT"
-  if [[ -n "$instance_name" && -n "${named_ports[$instance_name]-}" ]]; then
-    [[ "$port" == auto || "$port" == "${named_ports[$instance_name]}" ]] ||
-      fail "instance $instance_name is already registered on port ${named_ports[$instance_name]}"
-    port="${named_ports[$instance_name]}"
-  elif [[ "$port" == auto ]]; then
-    if [[ "$action" == *-setup-token ]]; then
-      fail "no recorded instance matches this selector; start the instance first"
-    fi
-    [[ "$action" == start ]] || fail "select a recorded instance by name or numeric port"
-    instance_pick_port
-    port="$SCHEMII_TEST_APP_PORT"
-  fi
-  [[ "$(normalize_port "$port")" == "$port" && "$port" != 8001 ]] ||
-    fail "instance management requires a non-canonical port"
-  label="${instance_names[$port]-}"
-  [[ -z "$instance_name" || -z "$label" || "$label" == "$instance_name" ]] ||
-    fail "port $port is already registered to ${label/#-/an unnamed instance}"
-  if [[ -z "$label" && "$action" != start && ! ( "$action" == logs && -z "$instance_name" ) ]]; then
-    if [[ "$action" == *-setup-token ]]; then
-      fail "no recorded instance matches this selector; start the instance first"
-    fi
-    fail "no recorded instance matches this selector"
-  fi
 
-  SCHEMII_TEST_APP_PORT="$port"
-  SCHEMII_STACK_PROJECT="schemii-test-p$port"
-  [[ "$SCHEMII_STACK_PROJECT" != schemii-test ]] || fail "refusing the canonical Compose project"
-  isolated_state="$instance_directory/$SCHEMII_STACK_PROJECT"
-  instance_display_name="${label:-${instance_name:--}}"
-  if [[ "$action" == start ]]; then
-    count="${#instance_ports[@]}"
-    if [[ -z "$label" ]]; then
-      (( count += 1 ))
-      [[ -z "$cap" ]] || (( count <= cap )) ||
-        fail "registering port $port would exceed SCHEMII_MAX_INSTANCES=$cap"
-      staging="$(mktemp -d "$instance_directory/.register.XXXXXX")"
-      ( umask 077; printf '%s\n' "$instance_display_name" > "$staging/instance-name" )
-      mv -T -- "$staging" "$isolated_state"
-    fi
-    if (( count >= 3 )); then
-      printf 'Warning: %s isolated instances are recorded. Each runs a full stack. Default steady-service limits (CPU/RAM): app 2/2g, metadata PostgreSQL 1/1g, target PostgreSQL 2/2g, ingress 0.5/128m, Pi 1/512m.\n' "$count" >&2
-    fi
+  for state in "$instance_directory"/*; do
+    [[ -d "$state" && ! -L "$state" && "${state##*/}" =~ ^[a-z][a-z0-9-]{0,20}$ ]] || continue
+    (( count += 1 ))
+  done
+  if [[ ! -d "$isolated_state" ]]; then
+    (( count += 1 ))
+    [[ -z "$cap" ]] || (( count <= cap )) || fail "registering $instance_name would exceed SCHEMII_MAX_INSTANCES=$cap"
+    instance_check_new_project
   fi
-  if [[ -n "${registry_fd-}" ]]; then
-    exec {registry_fd}<&-
+  instance_allocate
+  if [[ ! -d "$isolated_state" ]]; then mkdir -m 700 -- "$isolated_state"; fi
+  if (( count >= 3 )); then
+    printf 'Warning: %s isolated instances are recorded. Each runs a full stack. Default steady-service limits (CPU/RAM): app 2/2g, metadata PostgreSQL 1/1g, target PostgreSQL 2/2g, ingress 0.5/128m, Pi 1/512m.\n' "$count" >&2
   fi
 }
+
+instance_record_port() (
+  local temporary_file
+  temporary_file="$(mktemp "$isolated_state/.last-port.XXXXXX")"
+  trap 'rm -f -- "$temporary_file"' EXIT
+  printf '%s\n' "$SCHEMII_TEST_APP_PORT" > "$temporary_file"
+  mv -T -- "$temporary_file" "$isolated_state/last-port"
+)
 
 instance_state_paths() {
   SCHEMII_SECRET_DIRECTORY="$isolated_state/secrets"
@@ -174,9 +186,9 @@ instance_state_paths() {
 instance_stop() {
   local key volume labels
   local -a volumes=()
-  [[ "$SCHEMII_STACK_PROJECT" == "schemii-test-p$SCHEMII_TEST_APP_PORT" &&
-     "$SCHEMII_STACK_PROJECT" != schemii-test && "$SCHEMII_TEST_APP_PORT" != 8001 &&
-     "$isolated_state" == "$instance_directory/$SCHEMII_STACK_PROJECT" && -d "$isolated_state" ]] ||
+  [[ "$SCHEMII_STACK_PROJECT" == "schemii-test-$instance_name" &&
+     "$SCHEMII_STACK_PROJECT" != schemii-test &&
+     "$isolated_state" == "$instance_directory/$instance_name" && -d "$isolated_state" ]] ||
     fail "refusing to stop an unverified isolated project"
   if (( destroy_data )); then
     # Only the two declared volume names are eligible. Inspect their actual
@@ -210,8 +222,8 @@ instance_setup_token() {
     [[ "$(stat -c '%s' -- "$file")" == 65 ]] &&
       token="$(LC_ALL=C grep -aEx '[0-9a-f]{64}' -- "$file")" ||
       fail "saved setup token is missing or invalid; start the instance first"
-    printf 'Use this token on the first-admin setup screen for https://localhost:%s/login. Keep it private.\n' \
-      "$SCHEMII_TEST_APP_PORT" >&2
+    printf 'Use this token on the first-admin setup screen for instance %s. Keep it private.\n' \
+      "$instance_name" >&2
     printf '%s\n' "$token"
     return
   fi
@@ -230,6 +242,6 @@ instance_setup_token() {
     chmod 640 "$temporary_file"
     mv -T -- "$temporary_file" "$file"
   )
-  printf 'Setup token rotated. The app reads it at startup. Refresh with ./start.sh --port %s.\n' "$SCHEMII_TEST_APP_PORT"
+  printf 'Setup token rotated. The app reads it at startup. Refresh with ./start.sh --name %s.\n' "$instance_name"
   printf 'Existing accounts are unaffected. The setup token is inert once the first administrator exists.\n'
 }

@@ -147,7 +147,15 @@ def _mock_launcher_environment(
         "printf 'port=%s|project=%s|trusted=%s|tls=%s|qa=%s|profiles=%s\\n' "
         "\"$SCHEMII_TEST_APP_PORT\" \"$SCHEMII_STACK_PROJECT\" \"$SCHEMII_STACK_TRUSTED_ORIGINS\" "
         "\"$SCHEMII_TEST_TLS_CERTIFICATE\" \"$SCHEMII_QA_STATE_DIRECTORY\" \"$COMPOSE_PROFILES\" >> \"$COMMAND_LOG\"\n"
-        "case \"$*\" in *'com.docker.compose.service=ingress --format '*) printf '%s' \"$FAKE_INGRESS_PORTS\" ;; esac\n",
+        "case \"$*\" in\n"
+        "  'volume ls --filter label=com.docker.compose.project='*) printf '%s' \"$FAKE_EXISTING_VOLUMES\" ;;\n"
+        "  'ps --filter label=com.docker.compose.project --format '*'.Ports'* )\n"
+        "    printf '%s\\n' \"$FAKE_RUNNING_ROWS\"\n"
+        "    if [ -n \"$FAKE_RUNNING_FILE\" ] && [ -f \"$FAKE_RUNNING_FILE\" ]; then cat \"$FAKE_RUNNING_FILE\"; fi ;;\n"
+        "  *' up --detach '*)\n"
+        "    if [ -n \"$FAKE_RUNNING_FILE\" ]; then printf '%s ingress 127.0.0.1:%s->8443/tcp\\n' "
+        "\"$SCHEMII_STACK_PROJECT\" \"$SCHEMII_TEST_APP_PORT\" >> \"$FAKE_RUNNING_FILE\"; fi ;;\n"
+        "esac\n",
         encoding="utf-8",
     )
     docker.chmod(0o755)
@@ -245,8 +253,8 @@ def test_isolated_port_owns_compose_project_and_ignores_canonical_paths(port_lau
     result = _run_mocked_launcher(checkout, environment, *arguments)
 
     assert result.returncode == 0, result.stderr
-    project = "schemii-test-p8123"
-    state = primary / ".schemii/isolated" / project
+    project = "schemii-test-inst-1"
+    state = primary / ".schemii/isolated/inst-1"
     assert f"Isolated Schemii stack {project} on https://localhost:8123" in result.stdout
     assert f"QA state: {state}/testing" in result.stdout
     for suffix in ("/", "/api-map", "/db-map", "/login"):
@@ -325,19 +333,22 @@ def test_isolated_start_refuses_an_occupied_port_except_its_own_ingress(port_lau
     primary, checkout, command_log, environment = port_launcher
     environment["FAKE_PORT_LISTENERS"] = "LISTEN 0 4096 127.0.0.1:8123 0.0.0.0:*"
     if own_ingress:
-        environment["FAKE_INGRESS_PORTS"] = "80/tcp, 127.0.0.1:8123->8443/tcp"
-    result = _run_mocked_launcher(checkout, environment, "--port", "8123")
+        environment["FAKE_RUNNING_ROWS"] = "schemii-test-review ingress 80/tcp, 127.0.0.1:8123->8443/tcp"
+        state = primary / ".schemii/isolated/review"
+        state.mkdir(parents=True)
+        (state / "last-port").write_text("8123\n")
+    result = _run_mocked_launcher(checkout, environment, "--name", "review", "--port", "8123")
 
     commands = command_log.read_text()
-    assert "label=com.docker.compose.project=schemii-test-p8123" in commands
+    assert "ps --filter label=com.docker.compose.project" in commands
     assert (result.returncode == 0) == own_ingress
     if not own_ingress:
         assert "port 8123 is already in use" in result.stderr
         assert " build " not in commands and " rm " not in commands
-        assert not (primary / ".schemii/isolated/schemii-test-p8123/tls").exists()
+        assert not (primary / ".schemii/isolated/review/tls").exists()
 
 
-def test_isolated_launch_rejects_an_additional_ipv6_listener_before_docker(port_launcher):
+def test_isolated_launch_rejects_an_additional_ipv6_listener(port_launcher):
     _, checkout, command_log, environment = port_launcher
     environment["FAKE_PORT_LISTENERS"] = (
         "LISTEN 0 4096 127.0.0.1:8123 0.0.0.0:*\nLISTEN 0 4096 [::1]:8123 [::]:*"
@@ -346,20 +357,22 @@ def test_isolated_launch_rejects_an_additional_ipv6_listener_before_docker(port_
 
     assert result.returncode != 0
     assert "port 8123 is already in use" in result.stderr
-    assert not command_log.exists()
+    assert " build " not in command_log.read_text()
 
 
 def test_isolated_logs_do_not_create_state_or_check_port_ownership(port_launcher):
     primary, checkout, command_log, environment = port_launcher
     environment["FAKE_PORT_LISTENERS"] = "LISTEN 0 4096 127.0.0.1:8123 0.0.0.0:*"
-    result = _run_mocked_launcher(checkout, environment, "--logs", "ingress", "--port", "8123")
+    state = primary / ".schemii/isolated/review"
+    state.mkdir(parents=True)
+    result = _run_mocked_launcher(checkout, environment, "--logs", "ingress", "--name", "review")
 
     assert result.returncode == 0, result.stderr
     commands = command_log.read_text()
-    assert "--project-name schemii-test-p8123 " in commands
+    assert "--project-name schemii-test-review " in commands
     assert "logs --no-color --tail 200 ingress" in commands
     assert "label=com.docker.compose.project" not in commands
-    assert not (primary / ".schemii").exists()
+    assert not list(state.iterdir())
 
 
 def test_fresh_worktree_reuses_primary_worktree_secrets_without_exposing_them(tmp_path: Path) -> None:

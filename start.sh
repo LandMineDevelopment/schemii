@@ -19,6 +19,25 @@ acquire_launch_lock() {
   fi
 }
 
+ensure_docker_access() {
+  if ! docker info >/dev/null 2>&1; then
+    current_groups=" $(id -nG) "
+    account_name="$(id -un)"
+    account_groups=" $(id -nG "$account_name") "
+    if [[ "$current_groups" != *" docker "* && "$account_groups" == *" docker "* ]]; then
+      command -v newgrp >/dev/null 2>&1 || fail "the account has Docker access, but this session is stale and newgrp is unavailable; start a new login session"
+      printf "Refreshing this process with the account's Docker group membership...\n"
+      printf -v restart_command 'exec %q' "${ROOT_DIR}/start.sh"
+      for restart_argument in "${ORIGINAL_ARGUMENTS[@]}"; do
+        printf -v escaped_restart_argument ' %q' "$restart_argument"
+        restart_command+="$escaped_restart_argument"
+      done
+      exec newgrp docker -c "$restart_command"
+    fi
+    fail "Docker is unavailable; confirm that the daemon is running and the current account belongs to the docker group"
+  fi
+}
+
 normalize_port() {
   [[ "$1" =~ ^[0-9]+$ ]] || return 1
   local port="${1#"${1%%[!0]*}"}"
@@ -65,49 +84,53 @@ if [[ "${1-}" == --list ]]; then
   exit 0
 fi
 
-default_port=8001
-[[ -z "$instance_name" ]] || default_port=auto
-SCHEMII_TEST_APP_PORT="${port_option:-${SCHEMII_TEST_APP_PORT-$default_port}}"
-if [[ "$SCHEMII_TEST_APP_PORT" != auto ]]; then
-  SCHEMII_TEST_APP_PORT="$(normalize_port "$SCHEMII_TEST_APP_PORT")" ||
-    fail "SCHEMII_TEST_APP_PORT must be an integer from 1024 through 65535"
-fi
-
+SCHEMII_STACK_PROJECT=schemii-test
 case "${1-}" in
-  --show-setup-token|--rotate-setup-token)
-    [[ $# == 1 && ( -n "$instance_name" || -n "$port_option" && "$port_option" != auto ) ]] ||
-      fail "$1 requires an explicit instance --name or numeric --port"
-    [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]] ||
-      fail "$1 is only available for isolated instances; port 8001 is canonical"
-    source "$ROOT_DIR/dev/instances.sh"
-    instance_resolve "${1#--}"
-    instance_setup_token "${1#--}"
-    exit 0
+  --show-setup-token|--rotate-setup-token|--stop|--logs)
+    if [[ "$1" == --logs && -z "$instance_name" ]]; then
+      # The canonical launcher still supports its existing logs command.
+      SCHEMII_TEST_APP_PORT="$(normalize_port "${port_option:-${SCHEMII_TEST_APP_PORT-8001}}")" ||
+        fail "--logs requires an explicit instance --name for isolated stacks"
+      [[ "$SCHEMII_TEST_APP_PORT" == 8001 ]] || fail "--logs requires an explicit instance --name for isolated stacks"
+    else
+      [[ -n "$instance_name" && -z "$port_option" &&
+         ( "$1" == --logs && $# == 2 || "$1" != --logs && $# == 1 ) ]] ||
+        fail "$1 requires an explicit instance --name and takes no --port"
+      source "$ROOT_DIR/dev/instances.sh"
+      instance_resolve "${1#--}"
+      if [[ "$1" == *-setup-token ]]; then
+        instance_setup_token "${1#--}"
+        exit 0
+      fi
+    fi
+    ;;
+  *)
+    default_port=8001
+    [[ -z "$instance_name" ]] || default_port=
+    SCHEMII_TEST_APP_PORT="${port_option:-${SCHEMII_TEST_APP_PORT-$default_port}}"
+    if [[ "$SCHEMII_TEST_APP_PORT" != auto && ( -n "$SCHEMII_TEST_APP_PORT" || -z "$instance_name" ) ]]; then
+      SCHEMII_TEST_APP_PORT="$(normalize_port "$SCHEMII_TEST_APP_PORT")" ||
+        fail "SCHEMII_TEST_APP_PORT must be an integer from 1024 through 65535"
+    fi
+    if [[ "$SCHEMII_TEST_APP_PORT" == 8001 ]]; then
+      [[ -z "$instance_name" ]] || fail "port 8001 is reserved for the canonical stack"
+    elif [[ "${1-}" != -h && "${1-}" != --help ]]; then
+      case "${1-}" in
+        '') instance_action=start ;;
+        *) fail "$1 requires the canonical port 8001; isolated stacks support start and name-based management" ;;
+      esac
+      [[ "${SCHEMII_RESET_MIGRATION_DEMO-0}" == 0 ]] || fail "SCHEMII_RESET_MIGRATION_DEMO requires the canonical port 8001"
+      [[ -z "${SCHEMII_RUNTIME_RECEIPT-}${SCHEMII_START_TIMING_FILE-}" ]] ||
+        fail "launcher timing and runtime receipts require the canonical port 8001"
+      source "$ROOT_DIR/dev/instances.sh"
+      if [[ "$instance_action" == start ]]; then
+        command -v docker >/dev/null 2>&1 || fail "Docker is not installed or is not on PATH"
+        ensure_docker_access
+      fi
+      instance_resolve "$instance_action"
+    fi
     ;;
 esac
-
-SCHEMII_STACK_PROJECT=schemii-test
-if [[ "$SCHEMII_TEST_APP_PORT" == 8001 ]]; then
-  [[ "${1-}" != --stop && -z "$instance_name" ]] || fail "instance management requires a non-canonical port"
-elif [[ "${1-}" != -h && "${1-}" != --help ]]; then
-  case "${1-}" in
-    '') instance_action=start ;;
-    --logs) [[ $# == 2 ]] || fail "--logs requires a service"; instance_action=logs ;;
-    --stop)
-      [[ $# == 1 && ( -n "$instance_name" || -n "$port_option" && "$port_option" != auto ) ]] ||
-        fail "--stop requires an explicit instance --name or numeric --port"
-      instance_action=stop ;;
-    *) fail "$1 requires the canonical port 8001; isolated stacks support start, --logs and --stop" ;;
-  esac
-  [[ "${SCHEMII_RESET_MIGRATION_DEMO-0}" == 0 ]] || fail "SCHEMII_RESET_MIGRATION_DEMO requires the canonical port 8001"
-  [[ -z "${SCHEMII_RUNTIME_RECEIPT-}${SCHEMII_START_TIMING_FILE-}" ]] ||
-    fail "launcher timing and runtime receipts require the canonical port 8001"
-  source "$ROOT_DIR/dev/instances.sh"
-  instance_resolve "$instance_action"
-  # Stale-group recovery must reuse the reserved port, including for unnamed auto starts.
-  ORIGINAL_ARGUMENTS=(--port "$SCHEMII_TEST_APP_PORT" "$@")
-  if (( destroy_data )); then ORIGINAL_ARGUMENTS+=(--destroy-data --yes); fi
-fi
 
 SCHEMII_STACK_ORIGIN="https://localhost:${SCHEMII_TEST_APP_PORT}"
 SCHEMII_STACK_TRUSTED_ORIGINS="$SCHEMII_STACK_ORIGIN"
@@ -148,8 +171,9 @@ SCHEMII_PI_PROTOTYPE_URL=http://ai-prototype-runtime:4097
 
 usage() {
   printf 'Usage: %s [--port N] [--android ACTION [ARGS] | --demo | --prepare-testing | --reset-testing SPACE | --check-testing-reset SPACE | --verify-testing [SPACE] | --prepare-testing-writable ACCOUNT | --reset-testing-writable ACCOUNT | --verify-testing-writable ACCOUNT | --backup [NEW_DIRECTORY] | --verify-backup DIRECTORY | --restore-backup-new DIRECTORY | --ai-prototype | --reset-demo [SCENARIO] | --reset-migration-demo | --list-demo-scenarios | --logs SERVICE | --test-ai-prototype | --test-ai-metadata | --remove-legacy-ai-data]\n' "$0"
-  printf '  Isolated: [--port N|auto] [--name NAME] [--logs SERVICE | --stop [--destroy-data --yes]]\n'
-  printf '  Token: [--port N | --name NAME] [--show-setup-token | --rotate-setup-token]\n'
+  printf '  Isolated start: [--port N|auto] [--name NAME]\n'
+  printf '  Manage: --name NAME [--logs SERVICE | --stop [--destroy-data --yes]]\n'
+  printf '  Token: --name NAME [--show-setup-token | --rotate-setup-token]\n'
   printf '  Inventory: --list. --port overrides SCHEMII_TEST_APP_PORT (default 8001).\n'
 }
 
@@ -370,19 +394,6 @@ fi
 [[ -f "${ROOT_DIR}/dev/postgres/demo-scenarios/${SCHEMII_DEMO_SCENARIO}/manifest.json" ]] || fail "unknown demo scenario: ${SCHEMII_DEMO_SCENARIO}"
 [[ -f "$COMPOSE_FILE" ]] || fail "Compose definition is missing at ${COMPOSE_FILE}"
 
-check_ingress_owner=0
-if [[ "$SCHEMII_TEST_APP_PORT" != 8001 && "$SCHEMII_LAUNCH_ACTION" == start ]] &&
-   command -v ss >/dev/null 2>&1 &&
-   listeners="$(ss -H -ltn "sport = :${SCHEMII_TEST_APP_PORT}" 2>/dev/null)" &&
-   [[ -n "$listeners" ]]; then
-  # Another interface (including IPv6 localhost) or an extra listener cannot
-  # belong to this project's single IPv4 loopback publishing rule.
-  read -r _ _ _ listener_address _ <<< "$listeners"
-  [[ "$listeners" != *$'\n'* && "$listener_address" == "127.0.0.1:${SCHEMII_TEST_APP_PORT}" ]] ||
-    fail "port ${SCHEMII_TEST_APP_PORT} is already in use; choose another --port"
-  check_ingress_owner=1
-fi
-
 command -v docker >/dev/null 2>&1 || fail "Docker is not installed or is not on PATH"
 docker compose version >/dev/null 2>&1 || fail "the Docker Compose plugin is unavailable"
 command -v openssl >/dev/null 2>&1 || fail "OpenSSL is required to create the local HTTPS certificate"
@@ -417,11 +428,13 @@ if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
   export SCHEMII_TEST_APP_PORT
   export SCHEMII_TARGET_EGRESS_MODE=internal-only
   export SCHEMII_ALLOWED_TARGET_HOSTS=demo-postgres,postgres
-  printf 'Isolated Schemii stack %s on %s\n' "$SCHEMII_STACK_PROJECT" "$SCHEMII_STACK_ORIGIN"
-  printf '  Name: %s\n' "$instance_display_name"
-  printf '  Secrets: %s\n  TLS: %s\n  QA state: %s\n  Launch lock: %s\n  QA locks: %s/{qa-deployment.lock,qa-startup.lock,qa-account-leases}\n' \
-    "$SCHEMII_SECRET_DIRECTORY" "$SCHEMII_TLS_DIRECTORY" "$SCHEMII_QA_STATE_DIRECTORY" \
-    "$SCHEMII_LAUNCH_LOCK_FILE" "$SCHEMII_QA_LOCK_DIRECTORY"
+  if [[ "$SCHEMII_LAUNCH_ACTION" == start ]]; then
+    printf 'Isolated Schemii stack %s on %s\n' "$SCHEMII_STACK_PROJECT" "$SCHEMII_STACK_ORIGIN"
+    printf 'Instance name: %s — use --name %s to manage it\n' "$instance_name" "$instance_name"
+    printf '  Secrets: %s\n  TLS: %s\n  QA state: %s\n  Launch lock: %s\n  QA locks: %s/{qa-deployment.lock,qa-startup.lock,qa-account-leases}\n' \
+      "$SCHEMII_SECRET_DIRECTORY" "$SCHEMII_TLS_DIRECTORY" "$SCHEMII_QA_STATE_DIRECTORY" \
+      "$SCHEMII_LAUNCH_LOCK_FILE" "$SCHEMII_QA_LOCK_DIRECTORY"
+  fi
 fi
 
 certificate_is_current() {
@@ -460,36 +473,13 @@ create_local_certificate() {
   trap - RETURN
 }
 
-if ! docker info >/dev/null 2>&1; then
-  current_groups=" $(id -nG) "
-  account_name="$(id -un)"
-  account_groups=" $(id -nG "$account_name") "
-  if [[ "$current_groups" != *" docker "* && "$account_groups" == *" docker "* ]]; then
-    command -v newgrp >/dev/null 2>&1 || fail "the account has Docker access, but this session is stale and newgrp is unavailable; start a new login session"
-    printf "Refreshing this process with the account's Docker group membership...\n"
-    printf -v restart_command 'exec %q' "${ROOT_DIR}/start.sh"
-    for restart_argument in "${ORIGINAL_ARGUMENTS[@]}"; do
-      printf -v escaped_restart_argument ' %q' "$restart_argument"
-      restart_command+="$escaped_restart_argument"
-    done
-    exec newgrp docker -c "$restart_command"
-  fi
-  fail "Docker is unavailable; confirm that the daemon is running and the current account belongs to the docker group"
+if [[ "${instance_action-}" != start ]]; then
+  ensure_docker_access
 fi
 
 if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
   if [[ "$SCHEMII_LAUNCH_ACTION" == logs ]]; then
     exec docker "${compose_args[@]}" --profile ai-prototype-runtime logs --no-color --tail 200 "$SCHEMII_LOG_SERVICE"
-  fi
-  if (( check_ingress_owner )); then
-    # Permit refreshing our own running ingress. A Docker query failure is not
-    # proof of ownership, so leave any listeners in place in that case.
-    if ! published_ports="$(docker ps \
-        --filter "label=com.docker.compose.project=${SCHEMII_STACK_PROJECT}" \
-        --filter label=com.docker.compose.service=ingress --format '{{.Ports}}')" ||
-       [[ ", ${published_ports}, " != *", 127.0.0.1:${SCHEMII_TEST_APP_PORT}->8443/tcp, "* ]]; then
-      fail "port ${SCHEMII_TEST_APP_PORT} is already in use; choose another --port"
-    fi
   fi
   for state_file in "$SCHEMII_TEST_TLS_CERTIFICATE" "$SCHEMII_TEST_TLS_PRIVATE_KEY" \
       "$SCHEMII_METADATA_BOOTSTRAP_PASSWORD_SECRET_FILE" "$SCHEMII_METADATA_APP_PASSWORD_SECRET_FILE" \
@@ -834,6 +824,7 @@ if ! docker "${compose_args[@]}" up --detach --remove-orphans --wait --wait-time
   fi
   fail "the application service did not become healthy"
 fi
+if [[ "$SCHEMII_STACK_PROJECT" != schemii-test ]]; then instance_record_port; fi
 startup_timing_next post-start passed
 docker "${compose_args[@]}" ps
 if [[ "$SCHEMII_RESET_MIGRATION_DEMO" == "1" ]]; then
@@ -890,5 +881,5 @@ printf 'DB call map: %s/db-map\n' "$SCHEMII_STACK_ORIGIN"
 
 printf 'Accounts: %s/login (first setup token is stored in %s)\n' "$SCHEMII_STACK_ORIGIN" "$SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE"
 if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
-  printf 'Show the saved setup token with ./start.sh --port %s --show-setup-token\n' "$SCHEMII_TEST_APP_PORT"
+  printf 'Show the saved setup token with ./start.sh --name %s --show-setup-token\n' "$instance_name"
 fi

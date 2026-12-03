@@ -528,41 +528,48 @@ Set `SCHEMII_TEST_APP_PORT`, `SCHEMII_TEST_POSTGRES_DB`, `SCHEMII_TEST_POSTGRES_
 ### Isolated local instances
 
 ```bash
-./start.sh --port 8123 --name review
-./start.sh --port auto --name experiment
+./start.sh --name review --port 8123
+./start.sh --port auto
 ./start.sh --list
 ./start.sh --name review --logs ingress
-./start.sh --stop --port 8123
-./start.sh --stop --name review --destroy-data --yes
+./start.sh --name review --stop
+./start.sh --name review --port 9000
+./start.sh --name review --stop --destroy-data --yes
 ```
 
-Start any number of instances on distinct ports, subject to available resources. A numeric
-`--port` (1024–65535) overrides `SCHEMII_TEST_APP_PORT`. Port 8001 remains canonical for
-the demo, Tailscale, and the QA harness and acceptance checks. A name uses 1–21 lowercase
-letters, digits, or hyphens and starts with a letter. The first registration binds that
-optional name to its port. Later launches can select either identifier. When given a new
-name without a port, or `--port auto`, the launcher scans 8100–8999 in order, using `ss`
-to skip listeners and the registry to skip claimed ports. An existing name reuses its port.
+The name identifies the instance. It starts with a lowercase letter and contains
+1–21 lowercase letters, digits, or hyphens. A non-canonical start without a name
+registers and prints a unique name such as `inst-1`. Use that name to run it again
+or manage it. Each name owns a Compose project `schemii-test-NAME` with separate
+images, networks, PostgreSQL volumes, TLS, secrets, and state in the primary
+worktree's `.schemii/isolated/NAME`.
 
-Each port has its own Compose project, images, networks, databases, and state in the
-primary worktree's `.schemii/isolated/schemii-test-pN`. The launcher prints the local
-HTTPS URL and setup-token file path. Each instance has its own self-signed certificate for
-`localhost` and `127.0.0.1`. Use a separate browser profile for each instance because
-localhost cookies are shared across ports. For ad-hoc Playwright runs, set
-`SCHEMII_E2E_BASE_URL=https://localhost:N` and use credentials provisioned on that instance.
+The port is chosen at launch. `--port N` (1024–65535) and `--port auto` take
+precedence over `SCHEMII_TEST_APP_PORT`. Auto scans 8100–8999, skipping host
+listeners and ports published by running Compose ingresses. A named start
+without a port tries its last successful port if free, then scans. A running
+instance can refresh on its current port. Stop it before moving it. Stopped
+instances can share the same last port and keep their data when moved.
+Port 8001 is reserved for the canonical stack, demo, Tailscale, and QA harness.
+Recovery, Android, AI test, and launcher receipt actions are also canonical-only.
 
-`--list` reports recorded instances even when Docker is unavailable. `--stop` removes
-only the selected project's containers and retains its registration, network, and data.
-`--destroy-data --yes` also deletes that project's two PostgreSQL volumes after verifying
-their ownership labels. The registration, keys, and certificates remain available for a
-fresh start on the same port. Demo, QA, recovery, Android, AI test, and launcher receipt
-actions are canonical-only.
+`--list` shows each registration's last successful port and, when Docker is
+reachable, its running status. `--stop`, `--logs SERVICE`, and token actions
+select by name. Stop removes only that project's containers. Adding
+`--destroy-data --yes` removes its two PostgreSQL volumes after checking their
+ownership labels. The name, network, TLS, and secrets remain for a fresh start.
 
-Starting with three recorded instances, launches warn that each instance runs a full stack.
-Set `SCHEMII_MAX_INSTANCES` to a positive integer to cap new registrations. Stopped and
-failed starts still count, and existing instances can restart. Default steady-service limits
-per instance are app 2 CPUs and 2 GiB, metadata PostgreSQL 1 CPU and 1 GiB, target
-PostgreSQL 2 CPUs and 2 GiB, ingress 0.5 CPU and 128 MiB, and Pi 1 CPU and 512 MiB.
+The self-signed certificate covers `localhost` and `127.0.0.1` at any port. Use
+a separate browser profile for each instance. The host-only `schemii_session`
+cookie spans localhost ports and can be overwritten by another instance.
+Session validation still uses each instance's own database. For ad-hoc Playwright
+runs, set `SCHEMII_E2E_BASE_URL=https://localhost:N` and use that instance's accounts.
+
+Starting with three recorded instances, the launcher warns that each instance
+runs a full stack. Set `SCHEMII_MAX_INSTANCES` to cap new registrations. Stopped and
+failed starts still count. Default steady-service limits per instance are app
+2 CPUs and 2 GiB, metadata PostgreSQL 1 CPU and 1 GiB, target PostgreSQL 2 CPUs and
+2 GiB, ingress 0.5 CPU and 128 MiB, and Pi 1 CPU and 512 MiB.
 
 #### First administrator setup token
 
@@ -573,8 +580,8 @@ zero accounts. It becomes inert after the first administrator is created.
 
 ```bash
 ./start.sh --name review --show-setup-token
-./start.sh --port 8123 --rotate-setup-token
-./start.sh --port 8123
+./start.sh --name review --rotate-setup-token
+./start.sh --name review
 ```
 
 Show writes only the saved value to stdout. Normal startup prints the file path,
@@ -583,8 +590,8 @@ refresh the instance after rotating. Existing accounts are unaffected.
 
 A token from another instance can work only if the same value is configured there
 and that instance still has zero accounts. Each instance generates its own value.
-The secret file and metadata database scope setup. The token itself contains no
-port or origin binding.
+The instance name scopes every secret to its own storage path and database.
+Moving the instance keeps its token. The token contains no port or origin binding.
 
 New instance state directories have mode `0700`. Inside them, the secrets directory
 is `0750` and the token stays `0640` so the non-root container can read its read-only
