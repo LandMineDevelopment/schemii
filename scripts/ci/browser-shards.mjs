@@ -4,6 +4,20 @@ import { isAbsolute, normalize } from 'node:path';
 import { readFileSync, lstatSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
+// Canonical fallback for browser runs launched without instance settings.
+const CANONICAL_PORT = '8001';
+export const CANONICAL_LOCAL_ORIGIN = `https://localhost:${CANONICAL_PORT}`;
+
+export function browserBaseURL(environment = process.env) {
+  if (environment.SCHEMII_E2E_BASE_URL) return environment.SCHEMII_E2E_BASE_URL;
+  const port = environment.SCHEMII_TEST_APP_PORT;
+  if (port === undefined) return CANONICAL_LOCAL_ORIGIN;
+  if (!/^[0-9]+$/.test(port) || Number(port) < 1024 || Number(port) > 65535) {
+    throw new Error('Set SCHEMII_TEST_APP_PORT to the numeric port selected by start.sh.');
+  }
+  return `https://localhost:${Number(port)}`;
+}
+
 export const PROJECTS = ['desktop-chromium', 'android-chromium'];
 export const OBSERVATION = Object.freeze({
   runId: 36738740979,

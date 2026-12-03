@@ -147,6 +147,7 @@ def _mock_launcher_environment(
         "printf 'port=%s|project=%s|trusted=%s|tls=%s|qa=%s|profiles=%s\\n' "
         "\"$SCHEMII_TEST_APP_PORT\" \"$SCHEMII_STACK_PROJECT\" \"$SCHEMII_STACK_TRUSTED_ORIGINS\" "
         "\"$SCHEMII_TEST_TLS_CERTIFICATE\" \"$SCHEMII_QA_STATE_DIRECTORY\" \"$COMPOSE_PROFILES\" >> \"$COMMAND_LOG\"\n"
+        "printf 'e2e=%s\\n' \"$SCHEMII_E2E_BASE_URL\" >> \"$COMMAND_LOG\"\n"
         "case \"$*\" in\n"
         "  'volume ls --filter label=com.docker.compose.project='*) printf '%s' \"$FAKE_EXISTING_VOLUMES\" ;;\n"
         "  'ps --filter label=com.docker.compose.project --format '*'.Ports'* )\n"
@@ -265,6 +266,7 @@ def test_isolated_port_owns_compose_project_and_ignores_canonical_paths(port_lau
     assert "--env-file /dev/null" in commands
     assert f"label=com.docker.compose.project={project} " in commands
     assert f"port=8123|project={project}|trusted=https://localhost:8123|" in commands
+    assert "e2e=https://localhost:8123" in commands
     assert f"secret-files={state}/secrets/metadata_password" in commands
     assert f"tls={state}/tls/localhost.crt|qa={state}/testing|profiles=\n" in commands
     assert "--project-name schemii-test " not in commands
@@ -972,3 +974,79 @@ def test_demo_launch_rejects_relative_private_state_before_runtime(tmp_path: Pat
     assert result.returncode != 0
     assert "demo state directory must be an absolute path" in result.stderr
     assert not commands.exists()
+
+
+def test_canonical_compose_matches_origin_main_offline(port_launcher, monkeypatch):
+    import json
+    import re
+
+    from schemii.common.auth.middleware import default_trusted_origins
+
+    _, checkout, command_log, environment = port_launcher
+    base = subprocess.run(
+        ["git", "rev-parse", "--verify", "origin/main^{commit}"], cwd=ROOT,
+        capture_output=True, text=True, check=False,
+    )
+    if base.returncode:
+        pytest.skip("Canonical regression requires the local origin/main ref")
+    for name in (
+        "SCHEMII_TLS_DIRECTORY", "SCHEMII_LAUNCH_LOCK_FILE", "SCHEMII_QA_STATE_DIRECTORY",
+        "SCHEMII_TEST_POSTGRES_PASSWORD", "SCHEMII_STARTUP_TIMEOUT",
+    ):
+        environment.pop(name, None)
+
+    def baseline(path):
+        return subprocess.check_output(["git", "show", f"{base.stdout.strip()}:{path}"], cwd=ROOT, text=True)
+
+    # Capture only Compose interpolation variables. Secret destinations are
+    # paths; raw passwords and generated files are never read by this stub.
+    expression = re.compile(r"\$\{([A-Z0-9_]+):-([^}]+)\}")
+    before = baseline("compose.test.yaml")
+    compose = checkout / "compose.test.yaml"
+    after = compose.read_text()
+    variable_names = sorted({"SCHEMII_QA_STATE_DIRECTORY"} | {name for name, _ in expression.findall(before + after)})
+    assert all("PASSWORD" not in name or name.endswith("_FILE") for name in variable_names)
+    docker = checkout.parent / "mock-bin/docker"
+    docker.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"names = {variable_names!r}\n"
+        "entry = {'argv': sys.argv[1:]}\n"
+        "if 'build' in sys.argv or 'up' in sys.argv:\n"
+        "    entry['env'] = {k: os.environ[k] for k in names if k in os.environ}\n"
+        "    entry['locks'] = [os.readlink(f'/proc/self/fd/{fd}') for fd in (3, 4)]\n"
+        "with open(os.environ['COMMAND_LOG'], 'a') as log:\n"
+        "    log.write(json.dumps(entry) + '\\n')\n"
+    )
+
+    def launch_record():
+        command_log.write_text("")
+        result = _run_mocked_launcher(checkout, environment)
+        assert result.returncode == 0, result.stderr
+        # Require each launcher to create the same default lock location,
+        # independently of the other run. Certificates and secrets are retained.
+        (checkout / ".schemii/start.lock").unlink()
+        return [json.loads(line) for line in command_log.read_text().splitlines()]
+
+    (checkout / "start.sh").write_text(baseline("start.sh"))
+    compose.write_text(before)
+    old_commands = launch_record()
+    shutil.copy2(START, checkout / "start.sh")
+    compose.write_text(after)
+    new_commands = launch_record()
+    def normalize(text, env):
+        return expression.sub(lambda match: env.get(match[1]) or match[2], text)
+    old_build = next(command for command in old_commands if "build" in command["argv"])
+    new_build = next(command for command in new_commands if "build" in command["argv"])
+    trusted = new_build["env"]["SCHEMII_STACK_TRUSTED_ORIGINS"]
+    monkeypatch.delenv("SCHEMII_TEST_APP_PORT", raising=False)
+    old_middleware = baseline("src/schemii/common/auth/middleware.py")
+    old_origins = re.search(r"getenv\('SCHEMII_TRUSTED_ORIGINS','([^']+)'\)", old_middleware)
+    assert old_origins and trusted == old_origins[1] == default_trusted_origins()
+    assert normalize(before, old_build["env"]) == normalize(after, new_build["env"]).replace(
+        f"      SCHEMII_TRUSTED_ORIGINS: {trusted}\n", "", 1
+    )
+    for command in new_commands:
+        for added in ("SCHEMII_STACK_PROJECT", "SCHEMII_STACK_TRUSTED_ORIGINS"):
+            command.get("env", {}).pop(added, None)
+    assert old_commands == new_commands

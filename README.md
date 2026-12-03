@@ -562,8 +562,11 @@ ownership labels. The name, network, TLS, and secrets remain for a fresh start.
 The self-signed certificate covers `localhost` and `127.0.0.1` at any port. Use
 a separate browser profile for each instance. The host-only `schemii_session`
 cookie spans localhost ports and can be overwritten by another instance.
-Session validation still uses each instance's own database. For ad-hoc Playwright
-runs, set `SCHEMII_E2E_BASE_URL=https://localhost:N` and use that instance's accounts.
+Session validation still uses each instance's own database. For ad-hoc Playwright runs, pass
+the selected numeric port as `SCHEMII_TEST_APP_PORT=N npx playwright test` and
+use that instance's accounts. Playwright derives the HTTPS origin from the port.
+An explicit `SCHEMII_E2E_BASE_URL` still takes precedence. Shell exports from the
+launcher apply to its child processes.
 
 Starting with three recorded instances, the launcher warns that each instance
 runs a full stack. Set `SCHEMII_MAX_INSTANCES` to cap new registrations. Stopped and

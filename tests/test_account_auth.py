@@ -371,3 +371,12 @@ def test_admin_inventory_excludes_private_profiles(client,app):
     assert [item['id'] for item in response.json()['connections']]==['pg_managed']
     assert response.json()['connections'][0]['ownership']=='schemii'
     assert 'private_login' not in response.text
+
+
+def test_port_environment_changes_local_trust_without_adding_preview(monkeypatch):
+    from schemii.common.auth.middleware import default_trusted_origins
+
+    monkeypatch.setenv("SCHEMII_TEST_APP_PORT", "9123")
+    assert default_trusted_origins() == "https://localhost:9123"
+    monkeypatch.setenv("SCHEMII_TEST_APP_PORT", "auto")
+    assert default_trusted_origins() == ""

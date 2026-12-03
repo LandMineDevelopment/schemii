@@ -3,6 +3,9 @@ set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ORIGINAL_ARGUMENTS=("$@")
+# Reserved canonical desktop route and its fixed tailnet proxy.
+CANONICAL_PORT=8001
+CANONICAL_PREVIEW_ORIGIN=https://omarchy.taile4f57f.ts.net
 
 fail() {
   printf 'Schemii startup error: %s\n' "$1" >&2
@@ -89,9 +92,9 @@ case "${1-}" in
   --show-setup-token|--rotate-setup-token|--stop|--logs)
     if [[ "$1" == --logs && -z "$instance_name" ]]; then
       # The canonical launcher still supports its existing logs command.
-      SCHEMII_TEST_APP_PORT="$(normalize_port "${port_option:-${SCHEMII_TEST_APP_PORT-8001}}")" ||
+      SCHEMII_TEST_APP_PORT="$(normalize_port "${port_option:-${SCHEMII_TEST_APP_PORT-$CANONICAL_PORT}}")" ||
         fail "--logs requires an explicit instance --name for isolated stacks"
-      [[ "$SCHEMII_TEST_APP_PORT" == 8001 ]] || fail "--logs requires an explicit instance --name for isolated stacks"
+      [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]] || fail "--logs requires an explicit instance --name for isolated stacks"
     else
       [[ -n "$instance_name" && -z "$port_option" &&
          ( "$1" == --logs && $# == 2 || "$1" != --logs && $# == 1 ) ]] ||
@@ -105,23 +108,23 @@ case "${1-}" in
     fi
     ;;
   *)
-    default_port=8001
+    default_port="$CANONICAL_PORT"
     [[ -z "$instance_name" ]] || default_port=
     SCHEMII_TEST_APP_PORT="${port_option:-${SCHEMII_TEST_APP_PORT-$default_port}}"
     if [[ "$SCHEMII_TEST_APP_PORT" != auto && ( -n "$SCHEMII_TEST_APP_PORT" || -z "$instance_name" ) ]]; then
       SCHEMII_TEST_APP_PORT="$(normalize_port "$SCHEMII_TEST_APP_PORT")" ||
         fail "SCHEMII_TEST_APP_PORT must be an integer from 1024 through 65535"
     fi
-    if [[ "$SCHEMII_TEST_APP_PORT" == 8001 ]]; then
-      [[ -z "$instance_name" ]] || fail "port 8001 is reserved for the canonical stack"
+    if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]]; then
+      [[ -z "$instance_name" ]] || fail "port $CANONICAL_PORT is reserved for the canonical stack"
     elif [[ "${1-}" != -h && "${1-}" != --help ]]; then
       case "${1-}" in
         '') instance_action=start ;;
-        *) fail "$1 requires the canonical port 8001; isolated stacks support start and name-based management" ;;
+        *) fail "$1 requires the canonical port $CANONICAL_PORT; isolated stacks support start and name-based management" ;;
       esac
-      [[ "${SCHEMII_RESET_MIGRATION_DEMO-0}" == 0 ]] || fail "SCHEMII_RESET_MIGRATION_DEMO requires the canonical port 8001"
+      [[ "${SCHEMII_RESET_MIGRATION_DEMO-0}" == 0 ]] || fail "SCHEMII_RESET_MIGRATION_DEMO requires the canonical port $CANONICAL_PORT"
       [[ -z "${SCHEMII_RUNTIME_RECEIPT-}${SCHEMII_START_TIMING_FILE-}" ]] ||
-        fail "launcher timing and runtime receipts require the canonical port 8001"
+        fail "launcher timing and runtime receipts require the canonical port $CANONICAL_PORT"
       source "$ROOT_DIR/dev/instances.sh"
       if [[ "$instance_action" == start ]]; then
         command -v docker >/dev/null 2>&1 || fail "Docker is not installed or is not on PATH"
@@ -134,8 +137,8 @@ esac
 
 SCHEMII_STACK_ORIGIN="https://localhost:${SCHEMII_TEST_APP_PORT}"
 SCHEMII_STACK_TRUSTED_ORIGINS="$SCHEMII_STACK_ORIGIN"
-if [[ "$SCHEMII_TEST_APP_PORT" == 8001 ]]; then
-  SCHEMII_STACK_TRUSTED_ORIGINS+=",https://omarchy.taile4f57f.ts.net"
+if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]]; then
+  SCHEMII_STACK_TRUSTED_ORIGINS+=",$CANONICAL_PREVIEW_ORIGIN"
 fi
 
 # Android is an explicit launcher backend, not a fallback when Docker fails.
@@ -174,7 +177,7 @@ usage() {
   printf '  Isolated start: [--port N|auto] [--name NAME]\n'
   printf '  Manage: --name NAME [--logs SERVICE | --stop [--destroy-data --yes]]\n'
   printf '  Token: --name NAME [--show-setup-token | --rotate-setup-token]\n'
-  printf '  Inventory: --list. --port overrides SCHEMII_TEST_APP_PORT (default 8001).\n'
+  printf '  Inventory: --list. --port overrides SCHEMII_TEST_APP_PORT (default %s).\n' "$CANONICAL_PORT"
 }
 
 list_demo_scenarios() {
@@ -321,7 +324,7 @@ startup_timing_next() {
 # A QA coordinator holds this lease for its whole run, including manual testing.
 # Resolve through Git so all linked worktrees protect the same deployment.
 # FD 3 is deliberately inherited across the launcher's stale-group re-exec.
-if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" != "$CANONICAL_PORT" ]]; then
   instance_state_paths
 elif [[ "$SCHEMII_LAUNCH_ACTION" != logs ]]; then
   command -v git >/dev/null 2>&1 || fail "Git is required to resolve the shared deployment lease"
@@ -421,11 +424,12 @@ compose_args=(
   --project-directory "$ROOT_DIR"
   --file "$COMPOSE_FILE"
 )
-if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" != "$CANONICAL_PORT" ]]; then
   # The isolated stack uses only the portable base, with no canonical .env or overlays.
   compose_args+=(--env-file /dev/null)
   unset COMPOSE_PROFILES
   export SCHEMII_TEST_APP_PORT
+  export SCHEMII_E2E_BASE_URL="$SCHEMII_STACK_ORIGIN"
   export SCHEMII_TARGET_EGRESS_MODE=internal-only
   export SCHEMII_ALLOWED_TARGET_HOSTS=demo-postgres,postgres
   if [[ "$SCHEMII_LAUNCH_ACTION" == start ]]; then
@@ -477,7 +481,7 @@ if [[ "${instance_action-}" != start ]]; then
   ensure_docker_access
 fi
 
-if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" != "$CANONICAL_PORT" ]]; then
   if [[ "$SCHEMII_LAUNCH_ACTION" == logs ]]; then
     exec docker "${compose_args[@]}" --profile ai-prototype-runtime logs --no-color --tail 200 "$SCHEMII_LOG_SERVICE"
   fi
@@ -512,14 +516,14 @@ fi
 
 # Include the QA service on every launch once initialized; normal --remove-orphans
 # must not remove a portable testing database between runs.
-if [[ "$SCHEMII_TEST_APP_PORT" == 8001 && -f "${SCHEMII_QA_STATE_DIRECTORY}/registry.json" ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" && -f "${SCHEMII_QA_STATE_DIRECTORY}/registry.json" ]]; then
   source "$ROOT_DIR/testing/launcher.sh"
   testing_database_init_writable_registry
   compose_args+=(--file "${ROOT_DIR}/testing/compose.yaml")
 fi
 export SCHEMII_QA_STATE_DIRECTORY
 # Optional machine-local target networks; never part of the portable base stack.
-if [[ "$SCHEMII_TEST_APP_PORT" == 8001 && -f "${ROOT_DIR}/.schemii/compose.local.yaml" ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" && -f "${ROOT_DIR}/.schemii/compose.local.yaml" ]]; then
   compose_args+=(--file "${ROOT_DIR}/.schemii/compose.local.yaml")
 fi
 
@@ -699,7 +703,7 @@ fi
 export SCHEMII_DEMO_SCENARIO
 export SCHEMII_DEMO_SOURCE_REVISION
 
-if [[ "$SCHEMII_TEST_APP_PORT" == 8001 && -f "${SCHEMII_QA_STATE_DIRECTORY}/registry.json" ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" && -f "${SCHEMII_QA_STATE_DIRECTORY}/registry.json" ]]; then
   # Resolve overlays first so adding the QA target never drops a machine's
   # existing allowed targets (for example organization-postgres).
   SCHEMII_QA_EFFECTIVE_ALLOWED_TARGET_HOSTS="$(docker "${compose_args[@]}" config --format json | python -c 'import json,sys; raw=json.load(sys.stdin)["services"]["schemii"]["environment"].get("SCHEMII_ALLOWED_TARGET_HOSTS", ""); hosts=[h.strip() for h in str(raw).split(",") if h.strip()]; print(",".join(dict.fromkeys([*hosts,"qa-postgres"])))')" || fail "could not resolve the testing target allowlist"
@@ -836,7 +840,7 @@ if [[ "$SCHEMII_RESET_MIGRATION_DEMO" == "1" ]]; then
   demo_workspace_id="$(printf '%s\n' "$fixture_output" | sed -n 's/^SCHEMII_DEMO_WORKSPACE_ID=//p' | tail -n 1)"
   [[ "$demo_workspace_id" =~ ^ws_[0-9a-f]{32}$ ]] || fail "demo metadata fixture did not report a workspace ID"
   printf 'Demo workspace: %s/?workspace=%s\n' "$SCHEMII_STACK_ORIGIN" "$demo_workspace_id"
-  printf 'Remote demo workspace: https://omarchy.taile4f57f.ts.net/?workspace=%s\n' "$demo_workspace_id"
+  printf 'Remote demo workspace: %s/?workspace=%s\n' "$CANONICAL_PREVIEW_ORIGIN" "$demo_workspace_id"
 fi
 # This operator-only command prepares one account's demo resources after every
 # service is healthy. Secret input travels over stdin, never command arguments.
@@ -854,7 +858,7 @@ if [[ "$SCHEMII_LAUNCH_ACTION" == demo ]]; then
   if ! printf '%s\n' "$demo_result" | python3 "$ROOT_DIR/dev/demo/prepare.py" verify \
       --state-directory "$SCHEMII_DEMO_STATE_DIRECTORY" \
       --origin "$SCHEMII_STACK_ORIGIN" \
-      --preview-origin "https://omarchy.taile4f57f.ts.net"; then
+      --preview-origin "$CANONICAL_PREVIEW_ORIGIN"; then
     fail "demo readiness verification failed"
   fi
 fi
@@ -880,6 +884,6 @@ printf 'API map: %s/api-map\n' "$SCHEMII_STACK_ORIGIN"
 printf 'DB call map: %s/db-map\n' "$SCHEMII_STACK_ORIGIN"
 
 printf 'Accounts: %s/login (first setup token is stored in %s)\n' "$SCHEMII_STACK_ORIGIN" "$SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE"
-if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" != "$CANONICAL_PORT" ]]; then
   printf 'Show the saved setup token with ./start.sh --name %s --show-setup-token\n' "$instance_name"
 fi

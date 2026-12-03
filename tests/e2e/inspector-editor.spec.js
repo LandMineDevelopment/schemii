@@ -5,11 +5,11 @@ const API = "/api/v1/schemii/workspaces";
 const id = prefix => `${prefix}_${randomUUID().replaceAll("-", "")}`;
 const cleanupIds = new Set();
 
-test.afterEach(async () => {
+test.afterEach(async ({}, testInfo) => {
   // A timed-out test can already have closed its request fixture. Cleanup owns
   // an independent context so failures do not leave test workspaces behind.
   const cleanup = await requestFactory.newContext({
-    baseURL: process.env.SCHEMII_E2E_BASE_URL || "https://localhost:8001",
+    baseURL: testInfo.project.use.baseURL,
     ignoreHTTPSErrors: true,
   });
   try {

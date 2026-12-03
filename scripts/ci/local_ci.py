@@ -39,7 +39,9 @@ assert _spec and _spec.loader
 planner = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(planner)
 
-LOCAL_URL = "https://localhost:8001"
+# Acceptance is tied to the canonical launcher and its tailnet preview.
+CANONICAL_PORT = "8001"
+LOCAL_URL = f"https://localhost:{CANONICAL_PORT}"
 PREVIEW_URL = "https://omarchy.taile4f57f.ts.net"
 # Acceptance owns its inventory. Development filters belong in focused commands,
 # not in an apparently complete local CI run. Values are never serialized.
@@ -197,9 +199,9 @@ def prerequisites(argv: list[str], environment: dict[str, str]) -> str | None:
             return "Browser acceptance needs both SCHEMII_E2E_USERNAME and SCHEMII_E2E_PASSWORD when either is explicitly supplied."
         if (
             environment.get("SCHEMII_E2E_BASE_URL", LOCAL_URL) != LOCAL_URL
-            or environment.get("SCHEMII_TEST_APP_PORT", "8001") != "8001"
+            or environment.get("SCHEMII_TEST_APP_PORT", CANONICAL_PORT) != CANONICAL_PORT
         ):
-            return "Browser acceptance requires https://localhost:8001 and the canonical launcher port."
+            return f"Browser acceptance requires {LOCAL_URL} and the canonical launcher port."
         if not (
             environment.get("SCHEMII_E2E_BOOTSTRAP") == "1"
             or environment.get("SCHEMII_E2E_CREDENTIALS_FILE")
@@ -642,7 +644,7 @@ def run_selected(
             if lease:
                 child_env.update(
                     SCHEMII_E2E_BASE_URL=LOCAL_URL,
-                    SCHEMII_TEST_APP_PORT="8001",
+                    SCHEMII_TEST_APP_PORT=CANONICAL_PORT,
                     SCHEMII_QA_LEASE_FD="3",
                     SCHEMII_QA_GATE_FD="4",
                     SCHEMII_QA_LEASE_MODE="exclusive",

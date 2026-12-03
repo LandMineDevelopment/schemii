@@ -1,10 +1,10 @@
 import { defineConfig, devices } from "@playwright/test";
-import { manifestPattern } from "./scripts/ci/browser-shards.mjs";
+import { browserBaseURL, manifestPattern } from "./scripts/ci/browser-shards.mjs";
 import { originalSourceRoot } from "./scripts/ci/timing.mjs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const baseURL = process.env.SCHEMII_E2E_BASE_URL || "https://localhost:8001";
+const baseURL = browserBaseURL();
 const sourceRoot = originalSourceRoot();
 if (Boolean(sourceRoot) !== Boolean(process.env.SCHEMII_E2E_PARALLEL_ACCOUNTS_FILE)) {
   throw new Error("Parallel browser source and ready accounts must be supplied together");

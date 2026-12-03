@@ -292,3 +292,12 @@ test('parallel opt-in is closed and cannot alter selected small-profile topology
   assert.throws(() => parseOptions(['--project=desktop-chromium', '--shard=1/6', '--profile=full', '--parallel=2', '--parallel=2']));
   assert.throws(() => run({project: PROJECTS[0], shard:1, shardCount:6, profile:'full', parallel:3}, '/nonexistent'));
 });
+
+test('browser origin follows the launcher port unless an explicit URL overrides it', async () => {
+  const { browserBaseURL, CANONICAL_LOCAL_ORIGIN } = await import('./browser-shards.mjs');
+  assert.equal(browserBaseURL({}), CANONICAL_LOCAL_ORIGIN);
+  const port = '9123';
+  assert.equal(browserBaseURL({ SCHEMII_TEST_APP_PORT: port }), `https://localhost:${port}`);
+  assert.equal(browserBaseURL({ SCHEMII_TEST_APP_PORT: port, SCHEMII_E2E_BASE_URL: 'https://isolated.invalid' }), 'https://isolated.invalid');
+  assert.throws(() => browserBaseURL({ SCHEMII_TEST_APP_PORT: 'auto' }), /numeric port selected by start.sh/);
+});

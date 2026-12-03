@@ -16,7 +16,7 @@ instance_last_port() {
   if [[ ! -e "$file" && ! -L "$file" ]]; then return 0; fi
   [[ -f "$file" && ! -L "$file" ]] || fail "invalid last-port record: $file"
   port="$(<"$file")"
-  [[ -n "$port" && "$(normalize_port "$port")" == "$port" && "$port" != 8001 ]] ||
+  [[ -n "$port" && "$(normalize_port "$port")" == "$port" && "$port" != "$CANONICAL_PORT" ]] ||
     fail "invalid last-port record: $file"
   printf '%s\n' "$port"
 }
@@ -34,7 +34,7 @@ instance_list() {
     done <<< "$rows"
     default_status=stopped
   fi
-  printf 'canonical (8001), not managed here\n'
+  printf 'canonical (%s), not managed here\n' "$CANONICAL_PORT"
   printf 'NAME\tLAST PORT\tPROJECT\tURL\tSTATE DIRECTORY\tSTATUS\n'
   for state in "$instance_directory"/*; do
     name="${state##*/}"

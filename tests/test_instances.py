@@ -65,6 +65,8 @@ def test_named_restart_moves_stopped_instance_and_updates_only_runtime_port(port
     state = state_root(primary) / "review"
     token = setup_token_file(state).stat()
     cert = (state / "tls/localhost.crt").stat()
+    result = _run_mocked_launcher(checkout, env, "--name", "review", "--stop")
+    assert result.returncode == 0, result.stderr
     result = _run_mocked_launcher(checkout, env, "--name", "review", "--port", "9000")
     assert result.returncode == 0, result.stderr
     assert "https://localhost:9000/" in result.stdout
