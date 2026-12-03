@@ -564,6 +564,33 @@ failed starts still count, and existing instances can restart. Default steady-se
 per instance are app 2 CPUs and 2 GiB, metadata PostgreSQL 1 CPU and 1 GiB, target
 PostgreSQL 2 CPUs and 2 GiB, ingress 0.5 CPU and 128 MiB, and Pi 1 CPU and 512 MiB.
 
+#### First administrator setup token
+
+The launcher generates a setup token once per stack and reuses the saved file on
+later starts. At the instance's `/login` page, paste the token into the first-admin
+setup form. The server accepts it only while the instance's metadata database has
+zero accounts. It becomes inert after the first administrator is created.
+
+```bash
+./start.sh --name review --show-setup-token
+./start.sh --port 8123 --rotate-setup-token
+./start.sh --port 8123
+```
+
+Show writes only the saved value to stdout. Normal startup prints the file path,
+and rotation keeps the value out of logs. The app reads the file at startup, so
+refresh the instance after rotating. Existing accounts are unaffected.
+
+A token from another instance can work only if the same value is configured there
+and that instance still has zero accounts. Each instance generates its own value.
+The secret file and metadata database scope setup. The token itself contains no
+port or origin binding.
+
+New instance state directories have mode `0700`. Inside them, the secrets directory
+is `0750` and the token stays `0640` so the non-root container can read its read-only
+bind mount through the configured group. Keep the Git-ignored `.schemii/` directory
+private and never copy or commit it.
+
 ### Multidimensional Schemer tiles
 
 Bar and donut charts accept one or more dimensions. Bars cluster under the first

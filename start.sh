@@ -9,6 +9,16 @@ fail() {
   exit 1
 }
 
+acquire_launch_lock() {
+  mkdir -p -m 700 -- "$(dirname -- "$SCHEMII_LAUNCH_LOCK_FILE")"
+  [[ ! -L "$SCHEMII_LAUNCH_LOCK_FILE" ]] || fail "SCHEMII_LAUNCH_LOCK_FILE must not be a symbolic link"
+  exec {SCHEMII_LAUNCH_LOCK_FD}>"$SCHEMII_LAUNCH_LOCK_FILE"
+  chmod 600 "$SCHEMII_LAUNCH_LOCK_FILE"
+  if ! flock --nonblock "$SCHEMII_LAUNCH_LOCK_FD"; then
+    fail "another ./start.sh lifecycle operation is already running"
+  fi
+}
+
 normalize_port() {
   [[ "$1" =~ ^[0-9]+$ ]] || return 1
   local port="${1#"${1%%[!0]*}"}"
@@ -62,6 +72,19 @@ if [[ "$SCHEMII_TEST_APP_PORT" != auto ]]; then
   SCHEMII_TEST_APP_PORT="$(normalize_port "$SCHEMII_TEST_APP_PORT")" ||
     fail "SCHEMII_TEST_APP_PORT must be an integer from 1024 through 65535"
 fi
+
+case "${1-}" in
+  --show-setup-token|--rotate-setup-token)
+    [[ $# == 1 && ( -n "$instance_name" || -n "$port_option" && "$port_option" != auto ) ]] ||
+      fail "$1 requires an explicit instance --name or numeric --port"
+    [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]] ||
+      fail "$1 is only available for isolated instances; port 8001 is canonical"
+    source "$ROOT_DIR/dev/instances.sh"
+    instance_resolve "${1#--}"
+    instance_setup_token "${1#--}"
+    exit 0
+    ;;
+esac
 
 SCHEMII_STACK_PROJECT=schemii-test
 if [[ "$SCHEMII_TEST_APP_PORT" == 8001 ]]; then
@@ -126,6 +149,7 @@ SCHEMII_PI_PROTOTYPE_URL=http://ai-prototype-runtime:4097
 usage() {
   printf 'Usage: %s [--port N] [--android ACTION [ARGS] | --demo | --prepare-testing | --reset-testing SPACE | --check-testing-reset SPACE | --verify-testing [SPACE] | --prepare-testing-writable ACCOUNT | --reset-testing-writable ACCOUNT | --verify-testing-writable ACCOUNT | --backup [NEW_DIRECTORY] | --verify-backup DIRECTORY | --restore-backup-new DIRECTORY | --ai-prototype | --reset-demo [SCENARIO] | --reset-migration-demo | --list-demo-scenarios | --logs SERVICE | --test-ai-prototype | --test-ai-metadata | --remove-legacy-ai-data]\n' "$0"
   printf '  Isolated: [--port N|auto] [--name NAME] [--logs SERVICE | --stop [--destroy-data --yes]]\n'
+  printf '  Token: [--port N | --name NAME] [--show-setup-token | --rotate-setup-token]\n'
   printf '  Inventory: --list. --port overrides SCHEMII_TEST_APP_PORT (default 8001).\n'
 }
 
@@ -489,13 +513,7 @@ if [[ "$SCHEMII_LAUNCH_ACTION" == start && -n "${SCHEMII_START_TIMING_FILE-}" ]]
   trap startup_timing_exit EXIT
 fi
 
-mkdir -p -m 700 -- "$(dirname -- "$SCHEMII_LAUNCH_LOCK_FILE")"
-[[ ! -L "$SCHEMII_LAUNCH_LOCK_FILE" ]] || fail "SCHEMII_LAUNCH_LOCK_FILE must not be a symbolic link"
-exec {SCHEMII_LAUNCH_LOCK_FD}>"$SCHEMII_LAUNCH_LOCK_FILE"
-chmod 600 "$SCHEMII_LAUNCH_LOCK_FILE"
-if ! flock --nonblock "$SCHEMII_LAUNCH_LOCK_FD"; then
-  fail "another ./start.sh lifecycle operation is already running"
-fi
+acquire_launch_lock
 
 if [[ "$SCHEMII_LAUNCH_ACTION" == stop ]]; then
   instance_stop
@@ -871,3 +889,6 @@ printf 'API map: %s/api-map\n' "$SCHEMII_STACK_ORIGIN"
 printf 'DB call map: %s/db-map\n' "$SCHEMII_STACK_ORIGIN"
 
 printf 'Accounts: %s/login (first setup token is stored in %s)\n' "$SCHEMII_STACK_ORIGIN" "$SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE"
+if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
+  printf 'Show the saved setup token with ./start.sh --port %s --show-setup-token\n' "$SCHEMII_TEST_APP_PORT"
+fi

@@ -1,7 +1,10 @@
 """Offline checks for the isolated instance registry and lifecycle boundary."""
 
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 from pathlib import Path
+import shutil
+import stat
 
 import pytest
 
@@ -188,3 +191,130 @@ def test_resource_guard_warns_and_only_caps_new_registrations(port_launcher):
     assert not (state_root(primary) / "schemii-test-p8113").exists()
     result = _run_mocked_launcher(checkout, env, "--port", "8112")
     assert result.returncode == 0, result.stderr
+
+
+def setup_token_file(state: Path) -> Path:
+    return state / "secrets/account_setup_token"
+
+
+def test_setup_token_generated_once_per_instance_and_kept_on_refresh(port_launcher):
+    primary, checkout, _, env = port_launcher
+    fake_openssl = primary.parent / "mock-bin/openssl"
+    fake_openssl.write_text(
+        '#!/bin/sh\n'
+        'if [ "$*" = "rand -hex 32" ]; then\n'
+        '  count=$(cat "$TOKEN_COUNTER" 2>/dev/null || echo 0)\n'
+        '  count=$((count + 1)); echo "$count" > "$TOKEN_COUNTER"\n'
+        '  printf "%064x\\n" "$count"\n'
+        'else exec "$REAL_OPENSSL" "$@"; fi\n'
+    )
+    fake_openssl.chmod(0o755)
+    counter = primary.parent / "token-counter"
+    env.update(TOKEN_COUNTER=str(counter), REAL_OPENSSL=shutil.which("openssl"))
+    args = ("--port", "8112")
+    result = _run_mocked_launcher(checkout, env, *args)
+    assert result.returncode == 0, result.stderr
+    state = state_root(primary) / "schemii-test-p8112"
+    token = setup_token_file(state)
+    initial = token.stat()
+    contents = token.read_text()  # Deterministic synthetic OpenSSL output.
+    assert len(contents) == 65 and contents not in result.stdout + result.stderr
+    assert str(token) in result.stdout and "--show-setup-token" in result.stdout
+    assert stat.S_IMODE(initial.st_mode) == 0o640
+    assert initial.st_gid == (state / "secrets/metadata_encryption_key").stat().st_gid
+    for directory in (state_root(primary).parent, state_root(primary), state):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(token.parent.stat().st_mode) == 0o750
+    count = counter.read_text()
+
+    result = _run_mocked_launcher(checkout, env, *args)
+    assert result.returncode == 0, result.stderr
+    assert token.read_text() == contents and counter.read_text() == count
+    assert (token.stat().st_ino, token.stat().st_mtime_ns) == (initial.st_ino, initial.st_mtime_ns)
+
+    result = _run_mocked_launcher(checkout, env, "--port", "8113")
+    assert result.returncode == 0, result.stderr
+    other = setup_token_file(state_root(primary) / "schemii-test-p8113")
+    assert other.read_text() != contents
+    assert token.read_text() == contents
+
+
+@pytest.mark.parametrize("selector", [("--name", "alpha"), ("--port", "8112")])
+def test_show_setup_token_is_stdout_only_and_takes_no_locks(port_launcher, selector):
+    primary, checkout, log, env = port_launcher
+    state = record(primary, 8112, "alpha")
+    file = setup_token_file(state)
+    file.parent.mkdir()
+    value = "a" * 64 + "\n"
+    file.write_text(value)
+    # A failing flock asserts that showing the saved token takes neither lock.
+    fake_flock = primary.parent / "mock-bin/flock"
+    fake_flock.write_text("#!/bin/sh\nexit 97\n")
+    fake_flock.chmod(0o755)
+    result = _run_mocked_launcher(checkout, env, *selector, "--show-setup-token")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == value
+    assert value.strip() not in result.stderr and "first-admin" in result.stderr
+    assert not log.exists()
+    assert not (state / "start.lock").exists()
+
+
+@pytest.mark.parametrize("action", ["--show-setup-token", "--rotate-setup-token"])
+@pytest.mark.parametrize(("selector", "error"), [
+    ((), "explicit instance"),
+    (("--port", "8001"), "port 8001 is canonical"),
+    (("--port", "8113"), "start the instance first"),
+    (("--name", "unknown"), "start the instance first"),
+    (("--name", "alpha"), "start the instance first"),
+])
+def test_setup_token_action_refusals(port_launcher, action, selector, error):
+    primary, checkout, log, env = port_launcher
+    record(primary, 8112, "alpha")
+    result = _run_mocked_launcher(checkout, env, *selector, action)
+    assert result.returncode != 0
+    assert result.stdout == "" and error in result.stderr
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("contents", ["not-a-token\n", "a" * 64, "b" * 64 + "\nextra\n"])
+def test_show_rejects_invalid_saved_file(port_launcher, contents):
+    primary, checkout, log, env = port_launcher
+    file = setup_token_file(record(primary, 8112, "alpha"))
+    file.parent.mkdir()
+    file.write_text(contents)
+    result = _run_mocked_launcher(checkout, env, "--port", "8112", "--show-setup-token")
+    assert result.returncode != 0 and result.stdout == ""
+    assert "start the instance first" in result.stderr and contents.strip() not in result.stderr
+    assert not log.exists()
+
+
+def test_rotation_replaces_only_the_selected_token_under_the_launch_lock(port_launcher):
+    primary, checkout, log, env = port_launcher
+    state = record(primary, 8112, "alpha")
+    file = setup_token_file(state)
+    other = setup_token_file(record(primary, 8113, "beta"))
+    for target in (file, other):
+        target.parent.mkdir()
+        target.write_text("a" * 64 + "\n")
+    group_reference = file.parent / "metadata_encryption_key"
+    group_reference.touch()
+    fake_openssl = primary.parent / "mock-bin/openssl"
+    new_token = "b" * 64 + "\n"
+    fake_openssl.write_text(f"#!/bin/sh\n[ \"$*\" = 'rand -hex 32' ] || exit 97\nprintf '%s\\n' '{new_token.strip()}'\n")
+    fake_openssl.chmod(0o755)
+    args = ("--port", "8112", "--rotate-setup-token")
+    with (state / "start.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = _run_mocked_launcher(checkout, env, *args)
+        assert result.returncode != 0 and "lifecycle operation is already running" in result.stderr
+        assert file.read_text() == "a" * 64 + "\n"
+    inode = file.stat().st_ino
+    result = _run_mocked_launcher(checkout, env, *args)
+    assert result.returncode == 0, result.stderr
+    assert new_token.strip() not in result.stdout + result.stderr
+    assert "./start.sh --port 8112" in result.stdout and "inert" in result.stdout
+    assert file.read_text() == new_token and file.stat().st_ino != inode
+    assert stat.S_IMODE(file.stat().st_mode) == 0o640
+    assert file.stat().st_gid == group_reference.stat().st_gid
+    assert other.read_text() == "a" * 64 + "\n"
+    assert not log.exists()

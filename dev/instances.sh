@@ -93,9 +93,9 @@ instance_resolve() {
     command -v flock >/dev/null 2>&1 || fail "flock is required to register isolated instances"
     [[ -z "$cap" || "$cap" =~ ^[1-9][0-9]{0,4}$ ]] ||
       fail "SCHEMII_MAX_INSTANCES must be a positive integer of at most five digits"
-    mkdir -p -m 700 -- "$instance_directory"
+    (umask 077; mkdir -p -m 700 -- "$instance_directory")
   fi
-  if [[ -d "$instance_directory" ]]; then
+  if [[ -d "$instance_directory" && "$action" != *-setup-token ]]; then
     exec {registry_fd}<"$instance_directory"
     if [[ "$action" == start ]]; then
       flock --exclusive "$registry_fd" || fail "could not lock the instance directory"
@@ -115,6 +115,9 @@ instance_resolve() {
       fail "instance $instance_name is already registered on port ${named_ports[$instance_name]}"
     port="${named_ports[$instance_name]}"
   elif [[ "$port" == auto ]]; then
+    if [[ "$action" == *-setup-token ]]; then
+      fail "no recorded instance matches this selector; start the instance first"
+    fi
     [[ "$action" == start ]] || fail "select a recorded instance by name or numeric port"
     instance_pick_port
     port="$SCHEMII_TEST_APP_PORT"
@@ -124,8 +127,12 @@ instance_resolve() {
   label="${instance_names[$port]-}"
   [[ -z "$instance_name" || -z "$label" || "$label" == "$instance_name" ]] ||
     fail "port $port is already registered to ${label/#-/an unnamed instance}"
-  [[ "$action" == start || -n "$label" || "$action" == logs && -z "$instance_name" ]] ||
+  if [[ -z "$label" && "$action" != start && ! ( "$action" == logs && -z "$instance_name" ) ]]; then
+    if [[ "$action" == *-setup-token ]]; then
+      fail "no recorded instance matches this selector; start the instance first"
+    fi
     fail "no recorded instance matches this selector"
+  fi
 
   SCHEMII_TEST_APP_PORT="$port"
   SCHEMII_STACK_PROJECT="schemii-test-p$port"
@@ -191,4 +198,38 @@ instance_stop() {
     docker volume rm "$volume"
   done
   printf 'Stopped isolated Schemii stack %s (state retained at %s)\n' "$SCHEMII_STACK_PROJECT" "$isolated_state"
+}
+
+instance_setup_token() {
+  # Keep values out of shell traces as well as launcher output.
+  set +x
+  local action="$1" file="$isolated_state/secrets/account_setup_token" token
+  [[ ! -L "$isolated_state/secrets" && -f "$file" && ! -L "$file" ]] ||
+    fail "saved setup token is missing or invalid; start the instance first"
+  if [[ "$action" == show-setup-token ]]; then
+    [[ "$(stat -c '%s' -- "$file")" == 65 ]] &&
+      token="$(LC_ALL=C grep -aEx '[0-9a-f]{64}' -- "$file")" ||
+      fail "saved setup token is missing or invalid; start the instance first"
+    printf 'Use this token on the first-admin setup screen for https://localhost:%s/login. Keep it private.\n' \
+      "$SCHEMII_TEST_APP_PORT" >&2
+    printf '%s\n' "$token"
+    return
+  fi
+
+  SCHEMII_LAUNCH_LOCK_FILE="$isolated_state/start.lock"
+  acquire_launch_lock
+  local group_reference="$isolated_state/secrets/metadata_encryption_key"
+  [[ -f "$group_reference" && ! -L "$group_reference" ]] ||
+    fail "instance secret permissions are not initialized; start the instance first"
+  (
+    local temporary_file
+    temporary_file="$(mktemp "$isolated_state/secrets/.account-setup-token.XXXXXX")"
+    trap 'rm -f -- "$temporary_file"' EXIT
+    openssl rand -hex 32 > "$temporary_file"
+    chgrp --reference="$group_reference" "$temporary_file"
+    chmod 640 "$temporary_file"
+    mv -T -- "$temporary_file" "$file"
+  )
+  printf 'Setup token rotated. The app reads it at startup. Refresh with ./start.sh --port %s.\n' "$SCHEMII_TEST_APP_PORT"
+  printf 'Existing accounts are unaffected. The setup token is inert once the first administrator exists.\n'
 }
