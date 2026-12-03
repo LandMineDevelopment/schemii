@@ -12,6 +12,24 @@ from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.metadata.models import Principal
 from .service import COOKIE, PRODUCT_CAPABILITIES, SCHEMER_AUTHOR, PROVISION_CAPABILITY
 
+# The tailnet preview routes only to the canonical desktop port.
+CANONICAL_PORT = "8001"
+CANONICAL_PREVIEW_ORIGIN = "https://omarchy.taile4f57f.ts.net"
+
+
+def default_trusted_origins():
+    port = os.getenv("SCHEMII_TEST_APP_PORT", CANONICAL_PORT)
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1024 <= int(port) <= 65535:
+        return ""
+    port = str(int(port))
+    local_origin = f"https://localhost:{port}"
+    return (
+        f"{local_origin},{CANONICAL_PREVIEW_ORIGIN}"
+        if port == CANONICAL_PORT
+        else local_origin
+    )
+
+
 PUBLIC = {'/api/v1/auth/status','/api/v1/auth/setup','/api/v1/auth/login','/api/v1/readiness'}
 REPORT_READ = re.compile(r'^/api/v1/schemer/dashboards(?:/[^/]+(?:/context)?)?$')
 REPORT_RUN = re.compile(r'^/api/v1/schemer/dashboards/[^/]+/(?:parameter-values|executions(?:/stream)?|tiles/[^/]+/(?:plan|parameter-values|executions(?:/stream)?|export))$')
@@ -66,7 +84,7 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                 origin=f'{parsed.scheme}://{parsed.netloc}'
             # Same-origin only. The TLS proxy preserves the browser Host header.
             expected='https://'+request.headers.get('host','')
-            trusted=set(os.getenv('SCHEMII_TRUSTED_ORIGINS','https://localhost:8001,https://omarchy.taile4f57f.ts.net').split(','))
+            trusted = set(os.getenv("SCHEMII_TRUSTED_ORIGINS", default_trusted_origins()).split(","))
             if origin != expected and origin not in trusted:
                 return JSONResponse({'detail':'Same-origin request required'},status_code=403)
         if path in PUBLIC:

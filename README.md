@@ -525,6 +525,99 @@ The seed records a fixture version and refuses to use a retained target volume w
 
 Set `SCHEMII_TEST_APP_PORT`, `SCHEMII_TEST_POSTGRES_DB`, `SCHEMII_TEST_POSTGRES_USER`, or `SCHEMII_TEST_POSTGRES_PASSWORD` before running `start.sh` to override the development defaults.
 
+### Isolated local instances
+
+```bash
+./start.sh --name review --port 8123
+./start.sh --port auto
+./start.sh --list
+./start.sh --name review --logs ingress
+./start.sh --name review --stop
+./start.sh --name review --port 9000
+./start.sh --name review --stop --destroy-data --yes
+```
+
+The name identifies the instance. It starts with a lowercase letter and contains
+1–21 lowercase letters, digits, or hyphens. A non-canonical start without a name
+registers and prints a unique name such as `inst-1`. Use that name to run it again
+or manage it. Each name owns a Compose project `schemii-test-NAME` with separate
+images, networks, PostgreSQL volumes, TLS, secrets, and state in the primary
+worktree's `.schemii/isolated/NAME`.
+
+The port is chosen at launch. `--port N` (1024–65535) and `--port auto` take
+precedence over `SCHEMII_TEST_APP_PORT`. Auto scans 8100–8999, skipping host
+listeners and ports published by running Compose ingresses. A named start
+without a port tries its last successful port if free, then scans. A running
+instance can refresh on its current port. Stop it before moving it. Stopped
+instances can share the same last port and keep their data when moved.
+Port 8001 is reserved for the canonical stack, demo, Tailscale, and QA harness.
+Recovery, Android, AI test, and launcher receipt actions are also canonical-only.
+
+`--list` shows each registration's last successful port and, when Docker is
+reachable, its running status. `--stop`, `--logs SERVICE`, and token actions
+select by name. Plain stop removes containers and keeps the instance's data,
+network, TLS, secrets, and registration. Adding `--destroy-data --yes` removes
+the named project's containers, networks, and ownership-checked database volumes,
+then deletes its local state and unregisters the name. This also works for a
+stopped instance. Starting that name again creates fresh state and accounts.
+
+The self-signed certificate covers `localhost` and `127.0.0.1` at any port. Use
+a separate browser profile for each instance. The host-only `schemii_session`
+cookie spans localhost ports and can be overwritten by another instance.
+Session validation still uses each instance's own database. For ad-hoc Playwright runs, pass
+the selected numeric port as `SCHEMII_TEST_APP_PORT=N npx playwright test` and
+use that instance's accounts. Playwright derives the HTTPS origin from the port.
+An explicit `SCHEMII_E2E_BASE_URL` still takes precedence. Shell exports from the
+launcher apply to its child processes.
+
+Starting with three recorded instances, the launcher warns that each instance
+runs a full stack. Set `SCHEMII_MAX_INSTANCES` to cap new registrations. Stopped and
+failed starts still count. Default steady-service limits per instance are app
+2 CPUs and 2 GiB, metadata PostgreSQL 1 CPU and 1 GiB, target PostgreSQL 2 CPUs and
+2 GiB, ingress 0.5 CPU and 128 MiB, and Pi 1 CPU and 512 MiB.
+
+#### First administrator setup
+
+After a named isolated instance becomes healthy, the launcher creates the first
+administrator, `admin`, if the database has no accounts. It saves the generated
+password before submitting setup, so a later start can retry with the same
+credentials. Existing accounts and the canonical demo are unaffected.
+
+- Use `./start.sh --name review --show-admin-credentials` to print `username=...`
+  and `password=...` to stdout. Run it privately.
+- Use `./start.sh --name review --no-auto-admin` or
+  `SCHEMII_AUTO_ADMIN=0 ./start.sh --name review` for manual setup. Then paste
+  the setup token into the first-admin form at the instance's `/login` page.
+
+The launcher prints only the path to the host-only
+`secrets/instance_admin_credentials` file, which has mode `0600`. The name and
+its database own the credentials, so moving the instance to another port keeps
+the administrator. If you change the password in the app, the saved file still
+contains the original generated value.
+
+The launcher generates the setup token once and reuses it. The token is usable
+while the database has zero accounts and becomes inert after first setup.
+
+```bash
+./start.sh --name review --show-setup-token
+./start.sh --name review --rotate-setup-token
+./start.sh --name review
+```
+
+Show writes only the saved value to stdout. Normal startup prints the file path,
+and rotation keeps the value out of logs. The app reads the file at startup, so
+refresh the instance after rotating. Existing accounts are unaffected.
+
+A token from another instance can work only if the same value is configured there
+and that instance still has zero accounts. Each instance generates its own value.
+The instance name scopes every secret to its own storage path and database.
+Moving the instance keeps its token. The token contains no port or origin binding.
+
+New instance state directories have mode `0700`. Inside them, the secrets directory
+is `0750` and the token stays `0640` so the non-root container can read its read-only
+bind mount through the configured group. Keep the Git-ignored `.schemii/` directory
+private and never copy or commit it.
+
 ### Multidimensional Schemer tiles
 
 Bar and donut charts accept one or more dimensions. Bars cluster under the first

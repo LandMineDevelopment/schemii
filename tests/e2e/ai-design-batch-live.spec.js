@@ -79,7 +79,7 @@ test("live assistant saves two indexes with one batch approval", async ({ page, 
   } finally {
     // Independent cleanup survives a browser/test timeout closing its fixtures.
     const cleanup = await requestFactory.newContext({
-      baseURL: process.env.SCHEMII_E2E_BASE_URL || "https://localhost:8001",
+      baseURL: testInfo.project.use.baseURL,
       ignoreHTTPSErrors: true,
     });
     try {

@@ -8,6 +8,8 @@ import shutil
 import stat
 import subprocess
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 START = ROOT / "start.sh"
 
@@ -73,7 +75,6 @@ def test_startup_script_owns_the_compose_launch_contract() -> None:
 
     assert source.startswith("#!/usr/bin/env bash\nset -Eeuo pipefail")
     assert 'COMPOSE_FILE="${ROOT_DIR}/compose.test.yaml"' in source
-    assert 'SCHEMII_TEST_APP_PORT="${SCHEMII_TEST_APP_PORT-8001}"' in source
     assert 'SCHEMII_TEST_POSTGRES_DB="${SCHEMII_TEST_POSTGRES_DB-schemii_test}"' in source
     assert 'SCHEMII_TEST_POSTGRES_USER="${SCHEMII_TEST_POSTGRES_USER-schemii}"' in source
     assert 'SCHEMII_TEST_POSTGRES_PASSWORD="${SCHEMII_TEST_POSTGRES_PASSWORD-schemii-local-test}"' in source
@@ -100,7 +101,7 @@ def test_startup_script_owns_the_compose_launch_contract() -> None:
     assert "sudo" not in source
     assert "uvicorn" not in source
     assert "docker.sock" not in source
-    assert "label=com.docker.compose.project=schemii-test" in source
+    assert 'label=com.docker.compose.project=${SCHEMII_STACK_PROJECT}' in source
     assert "label=com.docker.compose.service=postgres" in source
     assert "SCHEMII_METADATA_BOOTSTRAP_PASSWORD_SECRET_FILE" in source
     assert "SCHEMII_METADATA_APP_PASSWORD_SECRET_FILE" in source
@@ -118,6 +119,7 @@ def _copy_launcher_worktree(destination: Path) -> None:
     shutil.copy2(ROOT / "compose.test.yaml", destination / "compose.test.yaml")
     manifest = destination / "dev/postgres/demo-scenarios/baseline/manifest.json"
     manifest.parent.mkdir(parents=True)
+    shutil.copy2(ROOT / "dev/instances.sh", destination / "dev/instances.sh")
     shutil.copy2(ROOT / "dev/postgres/demo-scenarios/baseline/manifest.json", manifest)
 
 
@@ -141,10 +143,34 @@ def _mock_launcher_environment(
         "\"$SCHEMII_METADATA_APP_PASSWORD_SECRET_FILE\" "
         "\"$SCHEMII_DEMO_ADMIN_PASSWORD_SECRET_FILE\" "
         "\"$SCHEMII_DEMO_TARGET_PASSWORD_SECRET_FILE\" "
-        "\"$SCHEMII_METADATA_ENCRYPTION_KEY_SECRET_FILE\" >> \"$COMMAND_LOG\"\n",
+        "\"$SCHEMII_METADATA_ENCRYPTION_KEY_SECRET_FILE\" >> \"$COMMAND_LOG\"\n"
+        "printf 'port=%s|project=%s|trusted=%s|tls=%s|qa=%s|profiles=%s\\n' "
+        "\"$SCHEMII_TEST_APP_PORT\" \"$SCHEMII_STACK_PROJECT\" \"$SCHEMII_STACK_TRUSTED_ORIGINS\" "
+        "\"$SCHEMII_TEST_TLS_CERTIFICATE\" \"$SCHEMII_QA_STATE_DIRECTORY\" \"$COMPOSE_PROFILES\" >> \"$COMMAND_LOG\"\n"
+        "printf 'e2e=%s\\n' \"$SCHEMII_E2E_BASE_URL\" >> \"$COMMAND_LOG\"\n"
+        "case \"$*\" in\n"
+        "  'volume ls --filter label=com.docker.compose.project='*) printf '%s' \"$FAKE_EXISTING_VOLUMES\" ;;\n"
+        "  'ps --filter label=com.docker.compose.project --format '*'.Ports'* )\n"
+        "    printf '%s\\n' \"$FAKE_RUNNING_ROWS\"\n"
+        "    if [ -n \"$FAKE_RUNNING_FILE\" ] && [ -f \"$FAKE_RUNNING_FILE\" ]; then cat \"$FAKE_RUNNING_FILE\"; fi ;;\n"
+        "  *' up --detach '*)\n"
+        "    if [ -n \"$FAKE_RUNNING_FILE\" ]; then printf '%s ingress 127.0.0.1:%s->8443/tcp\\n' "
+        "\"$SCHEMII_STACK_PROJECT\" \"$SCHEMII_TEST_APP_PORT\" >> \"$FAKE_RUNNING_FILE\"; fi ;;\n"
+        "esac\n",
         encoding="utf-8",
     )
     docker.chmod(0o755)
+    curl = bin_directory / "curl"
+    curl.write_text('''#!/bin/sh
+case "$*" in
+  */api/v1/auth/status) printf '%s\n' '{"enabled":true,"setup_required":false}' ;;
+  *) exit 97 ;;
+esac
+''')
+    curl.chmod(0o755)
+    ss = bin_directory / "ss"
+    ss.write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_PORT_LISTENERS"\n')
+    ss.chmod(0o755)
     environment = dict(os.environ)
     for name in tuple(environment):
         if name.startswith("SCHEMII_"):
@@ -157,7 +183,6 @@ def _mock_launcher_environment(
             "SCHEMII_LAUNCH_LOCK_FILE": str(lock_file),
             "SCHEMII_QA_STATE_DIRECTORY": str(qa_state_directory),
             "SCHEMII_STARTUP_TIMEOUT": "7",
-            "SCHEMII_TEST_APP_PORT": "8123",
             "SCHEMII_TEST_POSTGRES_PASSWORD": "schemii-local-test",
         }
     )
@@ -166,9 +191,14 @@ def _mock_launcher_environment(
     return environment
 
 
-def _run_mocked_launcher(worktree: Path, environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _run_mocked_launcher(
+    worktree: Path, environment: dict[str, str], *arguments: str, trace: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    fake_docker = Path(environment["PATH"].split(os.pathsep, 1)[0]) / "docker"
+    assert shutil.which("docker", path=environment["PATH"]) == str(fake_docker)
+    assert fake_docker.parent == worktree.parent / "mock-bin"
     return subprocess.run(
-        [str(worktree / "start.sh")],
+        [*(("bash", "-x") if trace else ()), str(worktree / "start.sh"), *arguments],
         cwd=worktree,
         env=environment,
         capture_output=True,
@@ -176,6 +206,185 @@ def _run_mocked_launcher(worktree: Path, environment: dict[str, str]) -> subproc
         timeout=10,
         check=False,
     )
+
+
+@pytest.fixture
+def port_launcher(tmp_path: Path):
+    primary, checkout = tmp_path / "primary", tmp_path / "checkout"
+    _copy_launcher_worktree(checkout)
+    command_log = tmp_path / "commands.log"
+    environment = _mock_launcher_environment(
+        tmp_path, [primary, checkout], command_log,
+        tls_directory=tmp_path / "tls",
+        lock_file=tmp_path / "start.lock",
+        qa_state_directory=tmp_path / "testing",
+    )
+    return primary, checkout, command_log, environment
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_canonical_port_keeps_project_state_and_trusted_origins(port_launcher, explicit):
+    primary, checkout, command_log, environment = port_launcher
+    arguments = ("--port", "8001") if explicit else ()
+    if explicit:
+        environment["SCHEMII_TEST_APP_PORT"] = "8123"
+    result = _run_mocked_launcher(checkout, environment, *arguments)
+
+    assert result.returncode == 0, result.stderr
+    assert "Schemii is ready at https://localhost:8001/" in result.stdout
+    assert "Isolated Schemii stack" not in result.stdout
+    commands = command_log.read_text()
+    assert "--project-name schemii-test " in commands
+    assert "port=8001|project=schemii-test|trusted=https://localhost:8001,https://omarchy.taile4f57f.ts.net|" in commands
+    assert f"secret-files={primary}/.schemii/secrets/metadata_password" in commands
+    assert f"tls={environment['SCHEMII_TLS_DIRECTORY']}/localhost.crt|qa={environment['SCHEMII_QA_STATE_DIRECTORY']}|" in commands
+    assert Path(environment["SCHEMII_LAUNCH_LOCK_FILE"]).is_file()
+    assert (primary.parent / "shared-git/qa-deployment.lock").is_file()
+    assert (primary.parent / "shared-git/qa-startup.lock").is_file()
+    assert not (primary / ".schemii/isolated").exists()
+
+
+@pytest.mark.parametrize("arguments", [(), ("--port", "08123", "--port", "8123")])
+def test_isolated_port_owns_compose_project_and_ignores_canonical_paths(port_launcher, arguments):
+    primary, checkout, command_log, environment = port_launcher
+    environment.update(
+        SCHEMII_TEST_APP_PORT="invalid-but-overridden" if arguments else "8123",
+        SCHEMII_STACK_PROJECT="schemii-test",
+        SCHEMII_STACK_TRUSTED_ORIGINS="https://localhost:8001",
+        SCHEMII_SECRET_DIRECTORY=str(primary / ".schemii/secrets"),
+        COMPOSE_PROFILES="demo-fixture",
+    )
+    canonical_qa = Path(environment["SCHEMII_QA_STATE_DIRECTORY"])
+    canonical_qa.mkdir()
+    (canonical_qa / "registry.json").touch()
+    local_overlay = checkout / ".schemii/compose.local.yaml"
+    local_overlay.parent.mkdir()
+    local_overlay.touch()
+
+    result = _run_mocked_launcher(checkout, environment, *arguments)
+
+    assert result.returncode == 0, result.stderr
+    project = "schemii-test-inst-1"
+    state = primary / ".schemii/isolated/inst-1"
+    assert f"Isolated Schemii stack {project} on https://localhost:8123" in result.stdout
+    assert f"QA state: {state}/testing" in result.stdout
+    for suffix in ("/", "/api-map", "/db-map", "/login"):
+        assert f"https://localhost:8123{suffix}" in result.stdout
+    assert "omarchy.taile4f57f.ts.net" not in result.stdout
+    commands = command_log.read_text()
+    assert f"--project-name {project} " in commands
+    assert "--env-file /dev/null" in commands
+    assert f"label=com.docker.compose.project={project} " in commands
+    assert f"port=8123|project={project}|trusted=https://localhost:8123|" in commands
+    assert "e2e=https://localhost:8123" in commands
+    assert f"secret-files={state}/secrets/metadata_password" in commands
+    assert f"tls={state}/tls/localhost.crt|qa={state}/testing|profiles=\n" in commands
+    assert "--project-name schemii-test " not in commands
+    assert "label=com.docker.compose.project=schemii-test " not in commands
+    assert "testing/compose.yaml" not in commands
+    assert "compose.local.yaml" not in commands
+    assert not (primary / ".schemii/secrets").exists()
+    assert not Path(environment["SCHEMII_TLS_DIRECTORY"]).exists()
+    assert not Path(environment["SCHEMII_LAUNCH_LOCK_FILE"]).exists()
+    assert not list((primary.parent / "shared-git").iterdir())
+    assert sorted(path.name for path in state.glob("*.lock")) == [
+        "qa-deployment.lock", "qa-startup.lock", "start.lock",
+    ]
+
+
+@pytest.mark.parametrize(("arguments", "error"), [
+    (("--port",), "--port requires auto or an integer"),
+    (("--port", "1023"), "--port requires auto or an integer"),
+    (("--port", "65536"), "--port requires auto or an integer"),
+    (("--port", "18446744073709559617"), "--port requires auto or an integer"),
+    (("--port", "+8123"), "--port requires auto or an integer"),
+    (("--port", "8123", "--port", "8001"), "conflicting --port options"),
+])
+def test_bad_port_flags_fail_before_docker(port_launcher, arguments, error):
+    _, checkout, command_log, environment = port_launcher
+    result = _run_mocked_launcher(checkout, environment, *arguments)
+
+    assert result.returncode != 0
+    assert error in result.stderr
+    assert not command_log.exists()
+
+
+@pytest.mark.parametrize("action", [
+    "--android", "--demo", "--reset-demo", "--reset-migration-demo", "--list-demo-scenarios",
+    "--backup", "--verify-backup", "--restore-backup-new", "--remove-legacy-ai-data",
+    "--prepare-testing", "--reset-testing", "--check-testing-reset", "--verify-testing",
+    "--prepare-testing-writable", "--reset-testing-writable", "--verify-testing-writable",
+    "--ai-prototype", "--test-ai-prototype", "--test-ai-metadata",
+])
+def test_nondefault_port_refuses_every_other_action_before_docker(port_launcher, action):
+    primary, checkout, command_log, environment = port_launcher
+    result = _run_mocked_launcher(checkout, {**environment, "SCHEMII_TEST_APP_PORT": "8123"}, action)
+
+    assert result.returncode != 0
+    assert f"{action} requires the canonical port 8001" in result.stderr
+    assert not command_log.exists()
+    assert not (primary / ".schemii").exists()
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("SCHEMII_RESET_MIGRATION_DEMO", "1"),
+    ("SCHEMII_RUNTIME_RECEIPT", "/canonical-receipt"),
+    ("SCHEMII_START_TIMING_FILE", "/canonical-receipt"),
+])
+def test_isolated_start_refuses_canonical_environment_actions(port_launcher, name, value):
+    _, checkout, command_log, environment = port_launcher
+    result = _run_mocked_launcher(checkout, {**environment, name: value}, "--port", "8123")
+
+    assert result.returncode != 0
+    assert "requires the canonical port 8001" in result.stderr or "require the canonical port 8001" in result.stderr
+    assert not command_log.exists()
+
+
+@pytest.mark.parametrize("own_ingress", [False, True])
+def test_isolated_start_refuses_an_occupied_port_except_its_own_ingress(port_launcher, own_ingress):
+    primary, checkout, command_log, environment = port_launcher
+    environment["FAKE_PORT_LISTENERS"] = "LISTEN 0 4096 127.0.0.1:8123 0.0.0.0:*"
+    if own_ingress:
+        environment["FAKE_RUNNING_ROWS"] = "schemii-test-review ingress 80/tcp, 127.0.0.1:8123->8443/tcp"
+        state = primary / ".schemii/isolated/review"
+        state.mkdir(parents=True)
+        (state / "last-port").write_text("8123\n")
+    result = _run_mocked_launcher(checkout, environment, "--name", "review", "--port", "8123")
+
+    commands = command_log.read_text()
+    assert "ps --filter label=com.docker.compose.project" in commands
+    assert (result.returncode == 0) == own_ingress
+    if not own_ingress:
+        assert "port 8123 is already in use" in result.stderr
+        assert " build " not in commands and " rm " not in commands
+        assert not (primary / ".schemii/isolated/review/tls").exists()
+
+
+def test_isolated_launch_rejects_an_additional_ipv6_listener(port_launcher):
+    _, checkout, command_log, environment = port_launcher
+    environment["FAKE_PORT_LISTENERS"] = (
+        "LISTEN 0 4096 127.0.0.1:8123 0.0.0.0:*\nLISTEN 0 4096 [::1]:8123 [::]:*"
+    )
+    result = _run_mocked_launcher(checkout, environment, "--port", "8123")
+
+    assert result.returncode != 0
+    assert "port 8123 is already in use" in result.stderr
+    assert " build " not in command_log.read_text()
+
+
+def test_isolated_logs_do_not_create_state_or_check_port_ownership(port_launcher):
+    primary, checkout, command_log, environment = port_launcher
+    environment["FAKE_PORT_LISTENERS"] = "LISTEN 0 4096 127.0.0.1:8123 0.0.0.0:*"
+    state = primary / ".schemii/isolated/review"
+    state.mkdir(parents=True)
+    result = _run_mocked_launcher(checkout, environment, "--logs", "ingress", "--name", "review")
+
+    assert result.returncode == 0, result.stderr
+    commands = command_log.read_text()
+    assert "--project-name schemii-test-review " in commands
+    assert "logs --no-color --tail 200 ingress" in commands
+    assert "label=com.docker.compose.project" not in commands
+    assert not list(state.iterdir())
 
 
 def test_fresh_worktree_reuses_primary_worktree_secrets_without_exposing_them(tmp_path: Path) -> None:
@@ -214,7 +423,7 @@ def test_fresh_worktree_reuses_primary_worktree_secrets_without_exposing_them(tm
 
     output = result.stdout + result.stderr
     assert result.returncode == 0, result.stderr
-    assert "Schemii is ready at https://localhost:8123/" in result.stdout
+    assert "Schemii is ready at https://localhost:8001/" in result.stdout
     assert all(value.strip().decode() not in output for value in known_good.values())
     assert all((secret_directory / name).read_bytes() == value for name, value in known_good.items())
     assert not (fresh / ".schemii/secrets").exists()
@@ -412,7 +621,6 @@ def test_startup_script_builds_waits_and_reports_compose_state(tmp_path: Path) -
         tmp_path,
         PATH=f"{tmp_path}:{os.environ['PATH']}",
         COMMAND_LOG=str(command_log),
-        SCHEMII_TEST_APP_PORT="8123",
         SCHEMII_TEST_POSTGRES_DB="startup_db",
         SCHEMII_TEST_POSTGRES_USER="startup_user",
         SCHEMII_TEST_POSTGRES_PASSWORD="local-test-password",
@@ -432,7 +640,7 @@ def test_startup_script_builds_waits_and_reports_compose_state(tmp_path: Path) -
     )
 
     assert result.returncode == 0, result.stderr
-    assert "Schemii is ready at https://localhost:8123/" in result.stdout
+    assert "Schemii is ready at https://localhost:8001/" in result.stdout
     commands = command_log.read_text(encoding="utf-8")
     # Developer-local host routing may add this overlay; it does not alter the
     # build/restart contract being asserted here.
@@ -452,7 +660,7 @@ def test_startup_script_builds_waits_and_reports_compose_state(tmp_path: Path) -
         "--profile ai-prototype-runtime up --detach --remove-orphans --wait --wait-timeout 7"
     ) in commands
     assert f"compose --project-name schemii-test --project-directory {ROOT} --file {ROOT / 'compose.test.yaml'} --profile ai-prototype-runtime ps" in commands
-    assert "port=8123|db=startup_db|user=startup_user" in commands
+    assert "port=8001|db=startup_db|user=startup_user" in commands
     certificate = tls_directory / "localhost.crt"
     private_key = tls_directory / "localhost.key"
     assert f"cert={certificate}|key={private_key}" in commands
@@ -556,6 +764,7 @@ def test_startup_preserves_a_provisioned_qa_overlay_using_resolved_compose_confi
         COMMAND_LOG=str(command_log),
         SCHEMII_QA_STATE_DIRECTORY=str(qa_state_directory),
     )
+    _install_mock_git(tmp_path, environment)
     result = subprocess.run(
         [str(START)],
         cwd=ROOT,
@@ -738,7 +947,7 @@ def test_demo_launch_prepares_after_health_and_verifies_before_ready(tmp_path: P
     assert events.index("runtime:provision") < events.index("helper:verify")
     assert f"--state-directory {primary}/.schemii/demo" in events
     assert "--target-database schemii_test --target-username schemii" in events
-    assert "--origin https://localhost:8123" in events
+    assert "--origin https://localhost:8001" in events
     assert "--preview-origin https://omarchy.taile4f57f.ts.net" in events
     assert "demo-fixture" not in events
     assert "PRIVATE_DEMO_STDIN_SENTINEL" not in result.stdout + result.stderr
@@ -775,3 +984,79 @@ def test_demo_launch_rejects_relative_private_state_before_runtime(tmp_path: Pat
     assert result.returncode != 0
     assert "demo state directory must be an absolute path" in result.stderr
     assert not commands.exists()
+
+
+def test_canonical_compose_matches_origin_main_offline(port_launcher, monkeypatch):
+    import json
+    import re
+
+    from schemii.common.auth.middleware import default_trusted_origins
+
+    _, checkout, command_log, environment = port_launcher
+    base = subprocess.run(
+        ["git", "rev-parse", "--verify", "origin/main^{commit}"], cwd=ROOT,
+        capture_output=True, text=True, check=False,
+    )
+    if base.returncode:
+        pytest.skip("Canonical regression requires the local origin/main ref")
+    for name in (
+        "SCHEMII_TLS_DIRECTORY", "SCHEMII_LAUNCH_LOCK_FILE", "SCHEMII_QA_STATE_DIRECTORY",
+        "SCHEMII_TEST_POSTGRES_PASSWORD", "SCHEMII_STARTUP_TIMEOUT",
+    ):
+        environment.pop(name, None)
+
+    def baseline(path):
+        return subprocess.check_output(["git", "show", f"{base.stdout.strip()}:{path}"], cwd=ROOT, text=True)
+
+    # Capture only Compose interpolation variables. Secret destinations are
+    # paths; raw passwords and generated files are never read by this stub.
+    expression = re.compile(r"\$\{([A-Z0-9_]+):-([^}]+)\}")
+    before = baseline("compose.test.yaml")
+    compose = checkout / "compose.test.yaml"
+    after = compose.read_text()
+    variable_names = sorted({"SCHEMII_QA_STATE_DIRECTORY"} | {name for name, _ in expression.findall(before + after)})
+    assert all("PASSWORD" not in name or name.endswith("_FILE") for name in variable_names)
+    docker = checkout.parent / "mock-bin/docker"
+    docker.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"names = {variable_names!r}\n"
+        "entry = {'argv': sys.argv[1:]}\n"
+        "if 'build' in sys.argv or 'up' in sys.argv:\n"
+        "    entry['env'] = {k: os.environ[k] for k in names if k in os.environ}\n"
+        "    entry['locks'] = [os.readlink(f'/proc/self/fd/{fd}') for fd in (3, 4)]\n"
+        "with open(os.environ['COMMAND_LOG'], 'a') as log:\n"
+        "    log.write(json.dumps(entry) + '\\n')\n"
+    )
+
+    def launch_record():
+        command_log.write_text("")
+        result = _run_mocked_launcher(checkout, environment)
+        assert result.returncode == 0, result.stderr
+        # Require each launcher to create the same default lock location,
+        # independently of the other run. Certificates and secrets are retained.
+        (checkout / ".schemii/start.lock").unlink()
+        return [json.loads(line) for line in command_log.read_text().splitlines()]
+
+    (checkout / "start.sh").write_text(baseline("start.sh"))
+    compose.write_text(before)
+    old_commands = launch_record()
+    shutil.copy2(START, checkout / "start.sh")
+    compose.write_text(after)
+    new_commands = launch_record()
+    def normalize(text, env):
+        return expression.sub(lambda match: env.get(match[1]) or match[2], text)
+    old_build = next(command for command in old_commands if "build" in command["argv"])
+    new_build = next(command for command in new_commands if "build" in command["argv"])
+    trusted = new_build["env"]["SCHEMII_STACK_TRUSTED_ORIGINS"]
+    monkeypatch.delenv("SCHEMII_TEST_APP_PORT", raising=False)
+    old_middleware = baseline("src/schemii/common/auth/middleware.py")
+    old_origins = re.search(r"getenv\('SCHEMII_TRUSTED_ORIGINS','([^']+)'\)", old_middleware)
+    assert old_origins and trusted == old_origins[1] == default_trusted_origins()
+    assert normalize(before, old_build["env"]) == normalize(after, new_build["env"]).replace(
+        f"      SCHEMII_TRUSTED_ORIGINS: {trusted}\n", "", 1
+    )
+    for command in new_commands:
+        for added in ("SCHEMII_STACK_PROJECT", "SCHEMII_STACK_TRUSTED_ORIGINS"):
+            command.get("env", {}).pop(added, None)
+    assert old_commands == new_commands

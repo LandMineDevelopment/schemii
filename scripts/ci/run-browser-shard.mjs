@@ -6,7 +6,7 @@ import { relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { balanceFiles, balanceParallelFiles, coverageProfile, OBSERVATION, parallelFiles, PROJECTS, validateFile, validateShardCount } from './browser-shards.mjs';
+import { browserBaseURL, balanceFiles, balanceParallelFiles, coverageProfile, OBSERVATION, parallelFiles, PROJECTS, validateFile, validateShardCount } from './browser-shards.mjs';
 import { hash, metadata, milliseconds, originalSourceRoot, writer } from './timing.mjs';
 
 const cli = resolve(fileURLToPath(new URL('../../node_modules/@playwright/test/cli.js', import.meta.url)));
@@ -225,7 +225,7 @@ async function runParallel(options, cwd, environment, report, files, started) {
     manifest = await readParallelAccounts(manifestPath);
   } catch { throw new Error('Invalid ready browser accounts'); }
   if (manifest.sourceRoot !== sourceRoot || manifest.physicalTargets !== 'shared'
-      || manifest.baseURL !== (environment.SCHEMII_E2E_BASE_URL || 'https://localhost:8001')) {
+      || manifest.baseURL !== browserBaseURL(environment)) {
     throw new Error('Ready browser accounts do not match this execution');
   }
   const cases = inventoryCases(report, sourceRoot, options.project, files);

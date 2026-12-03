@@ -2,18 +2,168 @@
 set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ORIGINAL_ARGUMENTS=("$@")
+# Reserved canonical desktop route and its fixed tailnet proxy.
+CANONICAL_PORT=8001
+CANONICAL_PREVIEW_ORIGIN=https://omarchy.taile4f57f.ts.net
+
+fail() {
+  printf 'Schemii startup error: %s\n' "$1" >&2
+  exit 1
+}
+
+acquire_launch_lock() {
+  mkdir -p -m 700 -- "$(dirname -- "$SCHEMII_LAUNCH_LOCK_FILE")"
+  [[ ! -L "$SCHEMII_LAUNCH_LOCK_FILE" ]] || fail "SCHEMII_LAUNCH_LOCK_FILE must not be a symbolic link"
+  exec {SCHEMII_LAUNCH_LOCK_FD}>"$SCHEMII_LAUNCH_LOCK_FILE"
+  chmod 600 "$SCHEMII_LAUNCH_LOCK_FILE"
+  if ! flock --nonblock "$SCHEMII_LAUNCH_LOCK_FD"; then
+    fail "another ./start.sh lifecycle operation is already running"
+  fi
+}
+
+ensure_docker_access() {
+  if ! docker info >/dev/null 2>&1; then
+    current_groups=" $(id -nG) "
+    account_name="$(id -un)"
+    account_groups=" $(id -nG "$account_name") "
+    if [[ "$current_groups" != *" docker "* && "$account_groups" == *" docker "* ]]; then
+      command -v newgrp >/dev/null 2>&1 || fail "the account has Docker access, but this session is stale and newgrp is unavailable; start a new login session"
+      printf "Refreshing this process with the account's Docker group membership...\n"
+      printf -v restart_command 'exec %q' "${ROOT_DIR}/start.sh"
+      for restart_argument in "${ORIGINAL_ARGUMENTS[@]}"; do
+        printf -v escaped_restart_argument ' %q' "$restart_argument"
+        restart_command+="$escaped_restart_argument"
+      done
+      # The replacement launcher must acquire the registry lock itself.
+      if [[ -n "${instance_registry_fd-}" ]]; then exec {instance_registry_fd}<&-; fi
+      exec newgrp docker -c "$restart_command"
+    fi
+    fail "Docker is unavailable; confirm that the daemon is running and the current account belongs to the docker group"
+  fi
+}
+
+normalize_port() {
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  local port="${1#"${1%%[!0]*}"}"
+  [[ -n "$port" && "${#port}" -le 5 ]] || return 1
+  (( port >= 1024 && port <= 65535 )) || return 1
+  printf '%s\n' "$port"
+}
+
+# Strip the launcher option before dispatching the remaining action and arguments.
+port_option=
+instance_name=
+destroy_data=0
+confirm_destroy=0
+no_auto_admin=0
+action_arguments=()
+while (( $# > 0 )); do
+  case "$1" in
+    --port)
+      port="${2-}"
+      if [[ "$port" != auto ]]; then
+        port="$(normalize_port "$port")" || fail "--port requires auto or an integer from 1024 through 65535"
+      fi
+      [[ -z "$port_option" || "$port_option" == "$port" ]] || fail "conflicting --port options"
+      port_option="$port"
+      shift 2 ;;
+    --name)
+      [[ "${2-}" =~ ^[a-z][a-z0-9-]{0,20}$ ]] || fail "--name requires a lowercase label of 1–21 characters"
+      [[ -z "$instance_name" || "$instance_name" == "$2" ]] || fail "conflicting --name options"
+      instance_name="$2"
+      shift 2 ;;
+    --destroy-data) destroy_data=1; shift ;;
+    --yes) confirm_destroy=1; shift ;;
+    --no-auto-admin) no_auto_admin=1; shift ;;
+    *) action_arguments+=("$1"); shift ;;
+  esac
+done
+set -- "${action_arguments[@]}"
+if (( no_auto_admin )) && (( $# )); then fail "--no-auto-admin is only for isolated instance starts"; fi
+if (( destroy_data || confirm_destroy )); then
+  [[ "${1-}" == --stop && "$destroy_data" == 1 && "$confirm_destroy" == 1 ]] ||
+    fail "--destroy-data and --yes must be used together with --stop"
+fi
+if [[ "${1-}" == --list ]]; then
+  [[ $# == 1 && -z "$port_option$instance_name" ]] || fail "--list takes no instance selector"
+  source "$ROOT_DIR/dev/instances.sh"
+  instance_resolve list
+  exit 0
+fi
+
+SCHEMII_STACK_PROJECT=schemii-test
+case "${1-}" in
+  --show-admin-credentials|--show-setup-token|--rotate-setup-token|--stop|--logs)
+    if [[ "$1" == --logs && -z "$instance_name" ]]; then
+      # The canonical launcher still supports its existing logs command.
+      SCHEMII_TEST_APP_PORT="$(normalize_port "${port_option:-${SCHEMII_TEST_APP_PORT-$CANONICAL_PORT}}")" ||
+        fail "--logs requires an explicit instance --name for isolated stacks"
+      [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]] || fail "--logs requires an explicit instance --name for isolated stacks"
+    else
+      [[ -n "$instance_name" && -z "$port_option" &&
+         ( "$1" == --logs && $# == 2 || "$1" != --logs && $# == 1 ) ]] ||
+        fail "$1 requires an explicit instance --name and takes no --port"
+      source "$ROOT_DIR/dev/instances.sh"
+      instance_resolve "${1#--}"
+      if [[ "$1" == --show-admin-credentials ]]; then
+        instance_show_admin_credentials
+        exit 0
+      fi
+      if [[ "$1" == *-setup-token ]]; then
+        instance_setup_token "${1#--}"
+        exit 0
+      fi
+    fi
+    ;;
+  *)
+    default_port="$CANONICAL_PORT"
+    [[ -z "$instance_name" ]] || default_port=
+    SCHEMII_TEST_APP_PORT="${port_option:-${SCHEMII_TEST_APP_PORT-$default_port}}"
+    if [[ "$SCHEMII_TEST_APP_PORT" != auto && ( -n "$SCHEMII_TEST_APP_PORT" || -z "$instance_name" ) ]]; then
+      SCHEMII_TEST_APP_PORT="$(normalize_port "$SCHEMII_TEST_APP_PORT")" ||
+        fail "SCHEMII_TEST_APP_PORT must be an integer from 1024 through 65535"
+    fi
+    if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]]; then
+      (( ! no_auto_admin )) || fail "--no-auto-admin is only for isolated instance starts"
+      [[ -z "$instance_name" ]] || fail "port $CANONICAL_PORT is reserved for the canonical stack"
+    elif [[ "${1-}" != -h && "${1-}" != --help ]]; then
+      case "${1-}" in
+        '') instance_action=start ;;
+        *) fail "$1 requires the canonical port $CANONICAL_PORT; isolated stacks support start and name-based management" ;;
+      esac
+      [[ "${SCHEMII_RESET_MIGRATION_DEMO-0}" == 0 ]] || fail "SCHEMII_RESET_MIGRATION_DEMO requires the canonical port $CANONICAL_PORT"
+      [[ -z "${SCHEMII_RUNTIME_RECEIPT-}${SCHEMII_START_TIMING_FILE-}" ]] ||
+        fail "launcher timing and runtime receipts require the canonical port $CANONICAL_PORT"
+      source "$ROOT_DIR/dev/instances.sh"
+      if [[ "$instance_action" == start ]]; then
+        # Even an explicit bash -x must not trace instance secret generation.
+        set +x
+        command -v docker >/dev/null 2>&1 || fail "Docker is not installed or is not on PATH"
+        ensure_docker_access
+      fi
+      instance_resolve "$instance_action"
+    fi
+    ;;
+esac
+
+SCHEMII_STACK_ORIGIN="https://localhost:${SCHEMII_TEST_APP_PORT}"
+SCHEMII_STACK_TRUSTED_ORIGINS="$SCHEMII_STACK_ORIGIN"
+if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]]; then
+  SCHEMII_STACK_TRUSTED_ORIGINS+=",$CANONICAL_PREVIEW_ORIGIN"
+fi
+
 # Android is an explicit launcher backend, not a fallback when Docker fails.
-# Dispatch before desktop-only configuration and access checks.
+# Dispatch before Compose configuration and access checks.
 if [[ "${1-}" == "--android" ]]; then
   shift
   exec bash "${ROOT_DIR}/dev/android/termux.sh" "$@"
 fi
+export SCHEMII_STACK_PROJECT SCHEMII_STACK_TRUSTED_ORIGINS
 COMPOSE_FILE="${ROOT_DIR}/compose.test.yaml"
-ORIGINAL_ARGUMENTS=("$@")
 
 # Local Compose deployment configuration. Environment values may override these defaults.
 SCHEMII_TEST_POSTGRES_PASSWORD_WAS_SET="${SCHEMII_TEST_POSTGRES_PASSWORD+x}"
-SCHEMII_TEST_APP_PORT="${SCHEMII_TEST_APP_PORT-8001}"
 SCHEMII_TEST_POSTGRES_DB="${SCHEMII_TEST_POSTGRES_DB-schemii_test}"
 SCHEMII_TEST_POSTGRES_USER="${SCHEMII_TEST_POSTGRES_USER-schemii}"
 SCHEMII_TEST_POSTGRES_PASSWORD="${SCHEMII_TEST_POSTGRES_PASSWORD-schemii-local-test}"
@@ -35,7 +185,11 @@ SCHEMII_RUNTIME_RECEIPT="${SCHEMII_RUNTIME_RECEIPT-}"
 SCHEMII_PI_PROTOTYPE_URL=http://ai-prototype-runtime:4097
 
 usage() {
-  printf 'Usage: %s [--android ACTION [ARGS] | --demo | --prepare-testing | --reset-testing SPACE | --check-testing-reset SPACE | --verify-testing [SPACE] | --prepare-testing-writable ACCOUNT | --reset-testing-writable ACCOUNT | --verify-testing-writable ACCOUNT | --backup [NEW_DIRECTORY] | --verify-backup DIRECTORY | --restore-backup-new DIRECTORY | --ai-prototype | --reset-demo [SCENARIO] | --reset-migration-demo | --list-demo-scenarios | --logs SERVICE | --test-ai-prototype | --test-ai-metadata | --remove-legacy-ai-data]\n' "$0"
+  printf 'Usage: %s [--port N] [--android ACTION [ARGS] | --demo | --prepare-testing | --reset-testing SPACE | --check-testing-reset SPACE | --verify-testing [SPACE] | --prepare-testing-writable ACCOUNT | --reset-testing-writable ACCOUNT | --verify-testing-writable ACCOUNT | --backup [NEW_DIRECTORY] | --verify-backup DIRECTORY | --restore-backup-new DIRECTORY | --ai-prototype | --reset-demo [SCENARIO] | --reset-migration-demo | --list-demo-scenarios | --logs SERVICE | --test-ai-prototype | --test-ai-metadata | --remove-legacy-ai-data]\n' "$0"
+  printf '  Isolated start: [--port N|auto] [--name NAME] [--no-auto-admin]\n'
+  printf '  Manage: --name NAME [--logs SERVICE | --stop [--destroy-data --yes]]\n'
+  printf '  Token: --name NAME [--show-setup-token | --rotate-setup-token | --show-admin-credentials]\n'
+  printf '  Inventory: --list. --port overrides SCHEMII_TEST_APP_PORT (default %s).\n' "$CANONICAL_PORT"
 }
 
 list_demo_scenarios() {
@@ -118,6 +272,9 @@ if (( $# > 0 )); then
       (( $# == 1 )) || { usage >&2; exit 2; }
       SCHEMII_LAUNCH_ACTION=remove-legacy-ai-data
       ;;
+    --stop)
+      SCHEMII_LAUNCH_ACTION=stop
+      ;;
     --logs)
       (( $# == 2 )) || { usage >&2; exit 2; }
       case "$2" in
@@ -136,11 +293,6 @@ if (( $# > 0 )); then
     *) usage >&2; exit 2 ;;
   esac
 fi
-
-fail() {
-  printf 'Schemii startup error: %s\n' "$1" >&2
-  exit 1
-}
 
 # Timing is opt-in for normal starts only. Disabled starts invoke no additional
 # external programs. EXIT observes the original status; RETURN cleanup traps in
@@ -184,19 +336,18 @@ startup_timing_next() {
 # A QA coordinator holds this lease for its whole run, including manual testing.
 # Resolve through Git so all linked worktrees protect the same deployment.
 # FD 3 is deliberately inherited across the launcher's stale-group re-exec.
-if [[ "$SCHEMII_LAUNCH_ACTION" != "logs" ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" != "$CANONICAL_PORT" ]]; then
+  instance_state_paths
+elif [[ "$SCHEMII_LAUNCH_ACTION" != logs ]]; then
   command -v git >/dev/null 2>&1 || fail "Git is required to resolve the shared deployment lease"
   command -v flock >/dev/null 2>&1 || fail "flock is required to serialize local application lifecycle changes"
   SCHEMII_QA_LOCK_DIRECTORY="$(git -C "$ROOT_DIR" rev-parse --path-format=absolute --git-common-dir)" || fail "could not resolve the shared deployment lease directory"
   if [[ -z "${SCHEMII_SECRET_DIRECTORY+x}" || "$SCHEMII_LAUNCH_ACTION" == demo ]]; then
-    # Linked worktrees share the fixed Compose project and its persistent volumes.
-    # Keep their secrets with Git's primary worktree so the first launch from any
-    # linked checkout uses one stable credential owner. Git lists the primary
-    # worktree first, even when this worktree's .git entry is a file.
+    # Linked worktrees share a stable state owner for the canonical Compose project.
     SCHEMII_PRIMARY_WORKTREE_ROOT="$(git --git-dir="$SCHEMII_QA_LOCK_DIRECTORY" worktree list --porcelain \
       | sed -n '1s/^worktree //p')" || fail "could not resolve the primary Git worktree for shared stack secrets"
-    [[ -n "$SCHEMII_PRIMARY_WORKTREE_ROOT" && -d "$SCHEMII_PRIMARY_WORKTREE_ROOT" ]] \
-      || fail "the primary Git worktree is unavailable; set SCHEMII_SECRET_DIRECTORY to the retained stack secrets"
+    [[ -n "$SCHEMII_PRIMARY_WORKTREE_ROOT" && -d "$SCHEMII_PRIMARY_WORKTREE_ROOT" ]] ||
+      fail "the primary Git worktree is unavailable; set SCHEMII_SECRET_DIRECTORY to the retained stack secrets"
     if [[ -z "${SCHEMII_SECRET_DIRECTORY+x}" ]]; then
       SCHEMII_SECRET_DIRECTORY="${SCHEMII_PRIMARY_WORKTREE_ROOT}/.schemii/secrets"
     fi
@@ -206,6 +357,8 @@ if [[ "$SCHEMII_LAUNCH_ACTION" != "logs" ]]; then
       [[ -f "$ROOT_DIR/dev/demo/prepare.py" ]] || fail "demo preparation helper is missing"
     fi
   fi
+fi
+if [[ "$SCHEMII_LAUNCH_ACTION" != logs ]]; then
   SCHEMII_QA_LOCK_FILE="${SCHEMII_QA_LOCK_DIRECTORY}/qa-deployment.lock"
   SCHEMII_QA_GATE_FILE="${SCHEMII_QA_LOCK_DIRECTORY}/qa-startup.lock"
   if [[ -n "${SCHEMII_QA_GATE_FD+x}" ]]; then
@@ -229,14 +382,11 @@ if [[ "$SCHEMII_LAUNCH_ACTION" != "logs" ]]; then
   fi
 fi
 
-# The logs-only action historically needs neither Git nor stack secrets.
+# Canonical logs need neither Git nor stack secrets.
 if [[ -z "${SCHEMII_SECRET_DIRECTORY+x}" ]]; then
   SCHEMII_SECRET_DIRECTORY="${ROOT_DIR}/.schemii/secrets"
 fi
 
-if [[ ! "$SCHEMII_TEST_APP_PORT" =~ ^[0-9]+$ ]] || (( 10#$SCHEMII_TEST_APP_PORT < 1024 || 10#$SCHEMII_TEST_APP_PORT > 65535 )); then
-  fail "SCHEMII_TEST_APP_PORT must be an integer from 1024 through 65535"
-fi
 if [[ ! "$SCHEMII_STARTUP_TIMEOUT" =~ ^[0-9]+$ ]] || (( 10#$SCHEMII_STARTUP_TIMEOUT < 1 || 10#$SCHEMII_STARTUP_TIMEOUT > 600 )); then
   fail "SCHEMII_STARTUP_TIMEOUT must be an integer from 1 through 600 seconds"
 fi
@@ -258,6 +408,7 @@ fi
 [[ "$SCHEMII_DEMO_SCENARIO" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || fail "demo scenario must be a kebab-case identifier"
 [[ -f "${ROOT_DIR}/dev/postgres/demo-scenarios/${SCHEMII_DEMO_SCENARIO}/manifest.json" ]] || fail "unknown demo scenario: ${SCHEMII_DEMO_SCENARIO}"
 [[ -f "$COMPOSE_FILE" ]] || fail "Compose definition is missing at ${COMPOSE_FILE}"
+
 command -v docker >/dev/null 2>&1 || fail "Docker is not installed or is not on PATH"
 docker compose version >/dev/null 2>&1 || fail "the Docker Compose plugin is unavailable"
 command -v openssl >/dev/null 2>&1 || fail "OpenSSL is required to create the local HTTPS certificate"
@@ -278,6 +429,29 @@ SCHEMII_DEMO_TARGET_PASSWORD_SECRET_FILE="${SCHEMII_SECRET_DIRECTORY}/demo_targe
 SCHEMII_METADATA_ENCRYPTION_KEY_SECRET_FILE="${SCHEMII_SECRET_DIRECTORY}/metadata_encryption_key"
 SCHEMII_OPENCODE_PASSWORD_SECRET_FILE="${SCHEMII_SECRET_DIRECTORY}/opencode_password"
 SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE="${SCHEMII_SECRET_DIRECTORY}/account_setup_token"
+
+compose_args=(
+  compose
+  --project-name "$SCHEMII_STACK_PROJECT"
+  --project-directory "$ROOT_DIR"
+  --file "$COMPOSE_FILE"
+)
+if [[ "$SCHEMII_TEST_APP_PORT" != "$CANONICAL_PORT" ]]; then
+  # The isolated stack uses only the portable base, with no canonical .env or overlays.
+  compose_args+=(--env-file /dev/null)
+  unset COMPOSE_PROFILES
+  export SCHEMII_TEST_APP_PORT
+  export SCHEMII_E2E_BASE_URL="$SCHEMII_STACK_ORIGIN"
+  export SCHEMII_TARGET_EGRESS_MODE=internal-only
+  export SCHEMII_ALLOWED_TARGET_HOSTS=demo-postgres,postgres
+  if [[ "$SCHEMII_LAUNCH_ACTION" == start ]]; then
+    printf 'Isolated Schemii stack %s on %s\n' "$SCHEMII_STACK_PROJECT" "$SCHEMII_STACK_ORIGIN"
+    printf 'Instance name: %s — use --name %s to manage it\n' "$instance_name" "$instance_name"
+    printf '  Secrets: %s\n  TLS: %s\n  QA state: %s\n  Launch lock: %s\n  QA locks: %s/{qa-deployment.lock,qa-startup.lock,qa-account-leases}\n' \
+      "$SCHEMII_SECRET_DIRECTORY" "$SCHEMII_TLS_DIRECTORY" "$SCHEMII_QA_STATE_DIRECTORY" \
+      "$SCHEMII_LAUNCH_LOCK_FILE" "$SCHEMII_QA_LOCK_DIRECTORY"
+  fi
+fi
 
 certificate_is_current() {
   local certificate_text certificate_modulus key_modulus
@@ -315,21 +489,21 @@ create_local_certificate() {
   trap - RETURN
 }
 
-if ! docker info >/dev/null 2>&1; then
-  current_groups=" $(id -nG) "
-  account_name="$(id -un)"
-  account_groups=" $(id -nG "$account_name") "
-  if [[ "$current_groups" != *" docker "* && "$account_groups" == *" docker "* ]]; then
-    command -v newgrp >/dev/null 2>&1 || fail "the account has Docker access, but this session is stale and newgrp is unavailable; start a new login session"
-    printf "Refreshing this process with the account's Docker group membership...\n"
-    printf -v restart_command 'exec %q' "${ROOT_DIR}/start.sh"
-    for restart_argument in "${ORIGINAL_ARGUMENTS[@]}"; do
-      printf -v escaped_restart_argument ' %q' "$restart_argument"
-      restart_command+="$escaped_restart_argument"
-    done
-    exec newgrp docker -c "$restart_command"
+if [[ "${instance_action-}" != start ]]; then
+  ensure_docker_access
+fi
+
+if [[ "$SCHEMII_TEST_APP_PORT" != "$CANONICAL_PORT" ]]; then
+  if [[ "$SCHEMII_LAUNCH_ACTION" == logs ]]; then
+    exec docker "${compose_args[@]}" --profile ai-prototype-runtime logs --no-color --tail 200 "$SCHEMII_LOG_SERVICE"
   fi
-  fail "Docker is unavailable; confirm that the daemon is running and the current account belongs to the docker group"
+  for state_file in "$SCHEMII_TEST_TLS_CERTIFICATE" "$SCHEMII_TEST_TLS_PRIVATE_KEY" \
+      "$SCHEMII_METADATA_BOOTSTRAP_PASSWORD_SECRET_FILE" "$SCHEMII_METADATA_APP_PASSWORD_SECRET_FILE" \
+      "$SCHEMII_DEMO_ADMIN_PASSWORD_SECRET_FILE" "$SCHEMII_DEMO_TARGET_PASSWORD_SECRET_FILE" \
+      "$SCHEMII_METADATA_ENCRYPTION_KEY_SECRET_FILE" "$SCHEMII_OPENCODE_PASSWORD_SECRET_FILE" \
+      "$SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE"; do
+    [[ ! -L "$state_file" ]] || fail "isolated stack state must not be symbolic: ${state_file}"
+  done
 fi
 
 # Preflight (arguments, deployment lease, configuration and runtime access) is
@@ -345,30 +519,23 @@ if [[ "$SCHEMII_LAUNCH_ACTION" == start && -n "${SCHEMII_START_TIMING_FILE-}" ]]
   trap startup_timing_exit EXIT
 fi
 
-mkdir -p -m 700 -- "$(dirname -- "$SCHEMII_LAUNCH_LOCK_FILE")"
-[[ ! -L "$SCHEMII_LAUNCH_LOCK_FILE" ]] || fail "SCHEMII_LAUNCH_LOCK_FILE must not be a symbolic link"
-exec {SCHEMII_LAUNCH_LOCK_FD}>"$SCHEMII_LAUNCH_LOCK_FILE"
-chmod 600 "$SCHEMII_LAUNCH_LOCK_FILE"
-if ! flock --nonblock "$SCHEMII_LAUNCH_LOCK_FD"; then
-  fail "another ./start.sh lifecycle operation is already running"
+acquire_launch_lock
+
+if [[ "$SCHEMII_LAUNCH_ACTION" == stop ]]; then
+  instance_stop
+  exit 0
 fi
 
-compose_args=(
-  compose
-  --project-name schemii-test
-  --project-directory "$ROOT_DIR"
-  --file "$COMPOSE_FILE"
-)
 # Include the QA service on every launch once initialized; normal --remove-orphans
 # must not remove a portable testing database between runs.
-if [[ -f "${SCHEMII_QA_STATE_DIRECTORY}/registry.json" ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" && -f "${SCHEMII_QA_STATE_DIRECTORY}/registry.json" ]]; then
   source "$ROOT_DIR/testing/launcher.sh"
   testing_database_init_writable_registry
   compose_args+=(--file "${ROOT_DIR}/testing/compose.yaml")
 fi
 export SCHEMII_QA_STATE_DIRECTORY
 # Optional machine-local target networks; never part of the portable base stack.
-if [[ -f "${ROOT_DIR}/.schemii/compose.local.yaml" ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" && -f "${ROOT_DIR}/.schemii/compose.local.yaml" ]]; then
   compose_args+=(--file "${ROOT_DIR}/.schemii/compose.local.yaml")
 fi
 
@@ -381,7 +548,7 @@ fi
 
 if [[ "$SCHEMII_LAUNCH_ACTION" == "remove-legacy-ai-data" ]]; then
   # Exact former Compose volume only; never prune or remove active mounted data.
-  legacy_ai_volume=schemii-test_schemii-test-opencode-data
+  legacy_ai_volume="${SCHEMII_STACK_PROJECT}_schemii-test-opencode-data"
   legacy_ai_match="$(docker volume ls --filter "name=^${legacy_ai_volume}$" --format '{{.Name}}')"
   if [[ -z "$legacy_ai_match" ]]; then
     printf 'No unused OpenCode data volume remains.\n'
@@ -389,7 +556,7 @@ if [[ "$SCHEMII_LAUNCH_ACTION" == "remove-legacy-ai-data" ]]; then
   fi
   [[ "$legacy_ai_match" == "$legacy_ai_volume" ]] || fail "ambiguous legacy AI volume identity"
   legacy_ai_labels="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}/{{index .Labels "com.docker.compose.volume"}}' "$legacy_ai_volume")"
-  [[ "$legacy_ai_labels" == 'schemii-test/schemii-test-opencode-data' ]] || fail "legacy AI volume ownership labels do not match"
+  [[ "$legacy_ai_labels" == "${SCHEMII_STACK_PROJECT}/schemii-test-opencode-data" ]] || fail "legacy AI volume ownership labels do not match"
   legacy_ai_users="$(docker ps --all --filter "volume=${legacy_ai_volume}" --format '{{.ID}}')"
   [[ -z "$legacy_ai_users" ]] || fail "legacy AI volume is still attached to a container; refusing removal"
   docker volume rm "$legacy_ai_volume"
@@ -548,7 +715,7 @@ fi
 export SCHEMII_DEMO_SCENARIO
 export SCHEMII_DEMO_SOURCE_REVISION
 
-if [[ -f "${SCHEMII_QA_STATE_DIRECTORY}/registry.json" ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" && -f "${SCHEMII_QA_STATE_DIRECTORY}/registry.json" ]]; then
   # Resolve overlays first so adding the QA target never drops a machine's
   # existing allowed targets (for example organization-postgres).
   SCHEMII_QA_EFFECTIVE_ALLOWED_TARGET_HOSTS="$(docker "${compose_args[@]}" config --format json | python -c 'import json,sys; raw=json.load(sys.stdin)["services"]["schemii"]["environment"].get("SCHEMII_ALLOWED_TARGET_HOSTS", ""); hosts=[h.strip() for h in str(raw).split(",") if h.strip()]; print(",".join(dict.fromkeys([*hosts,"qa-postgres"])))')" || fail "could not resolve the testing target allowlist"
@@ -632,7 +799,7 @@ docker "${compose_args[@]}" --profile ai-prototype-runtime rm --stop --force ai-
 # by metadata-postgres. Remove only that exact legacy container before mounting
 # its retained volume under the split topology.
 if ! legacy_postgres_container="$(docker ps --all --quiet \
-    --filter label=com.docker.compose.project=schemii-test \
+    --filter "label=com.docker.compose.project=${SCHEMII_STACK_PROJECT}" \
     --filter label=com.docker.compose.service=postgres)"; then
   fail "the legacy PostgreSQL container check failed"
 fi
@@ -673,6 +840,7 @@ if ! docker "${compose_args[@]}" up --detach --remove-orphans --wait --wait-time
   fi
   fail "the application service did not become healthy"
 fi
+if [[ "$SCHEMII_STACK_PROJECT" != schemii-test ]]; then instance_record_port; fi
 startup_timing_next post-start passed
 docker "${compose_args[@]}" ps
 if [[ "$SCHEMII_RESET_MIGRATION_DEMO" == "1" ]]; then
@@ -683,8 +851,8 @@ if [[ "$SCHEMII_RESET_MIGRATION_DEMO" == "1" ]]; then
   printf '%s\n' "$fixture_output"
   demo_workspace_id="$(printf '%s\n' "$fixture_output" | sed -n 's/^SCHEMII_DEMO_WORKSPACE_ID=//p' | tail -n 1)"
   [[ "$demo_workspace_id" =~ ^ws_[0-9a-f]{32}$ ]] || fail "demo metadata fixture did not report a workspace ID"
-  printf 'Demo workspace: https://localhost:%s/?workspace=%s\n' "$SCHEMII_TEST_APP_PORT" "$demo_workspace_id"
-  printf 'Remote demo workspace: https://omarchy.taile4f57f.ts.net/?workspace=%s\n' "$demo_workspace_id"
+  printf 'Demo workspace: %s/?workspace=%s\n' "$SCHEMII_STACK_ORIGIN" "$demo_workspace_id"
+  printf 'Remote demo workspace: %s/?workspace=%s\n' "$CANONICAL_PREVIEW_ORIGIN" "$demo_workspace_id"
 fi
 # This operator-only command prepares one account's demo resources after every
 # service is healthy. Secret input travels over stdin, never command arguments.
@@ -701,8 +869,8 @@ if [[ "$SCHEMII_LAUNCH_ACTION" == demo ]]; then
   fi
   if ! printf '%s\n' "$demo_result" | python3 "$ROOT_DIR/dev/demo/prepare.py" verify \
       --state-directory "$SCHEMII_DEMO_STATE_DIRECTORY" \
-      --origin "https://localhost:${SCHEMII_TEST_APP_PORT}" \
-      --preview-origin "https://omarchy.taile4f57f.ts.net"; then
+      --origin "$SCHEMII_STACK_ORIGIN" \
+      --preview-origin "$CANONICAL_PREVIEW_ORIGIN"; then
     fail "demo readiness verification failed"
   fi
 fi
@@ -712,7 +880,7 @@ if [[ -n "$SCHEMII_RUNTIME_RECEIPT" ]] &&
    [[ "$SCHEMII_LAUNCH_ACTION" == start || "$SCHEMII_LAUNCH_ACTION" == prepare-testing || "$SCHEMII_LAUNCH_ACTION" == demo ]]; then
   runtime_revision="$(git -C "$ROOT_DIR" rev-parse HEAD)" || fail "could not identify the observed source revision"
   if [[ -n "$(git -C "$ROOT_DIR" status --porcelain --untracked-files=normal)" ]]; then runtime_revision+="+dirty"; fi
-  runtime_container_ids="$(docker ps --quiet --filter label=com.docker.compose.project=schemii-test --filter status=running)" || fail "could not identify runtime containers"
+  runtime_container_ids="$(docker ps --quiet --filter "label=com.docker.compose.project=${SCHEMII_STACK_PROJECT}" --filter status=running)" || fail "could not identify runtime containers"
   [[ -n "$runtime_container_ids" ]] || fail "runtime containers were not found"
   if ! {
     while IFS= read -r runtime_container_id; do
@@ -723,8 +891,17 @@ if [[ -n "$SCHEMII_RUNTIME_RECEIPT" ]] &&
     fail "the healthy deployment's runtime ownership receipt could not be exported"
   fi
 fi
-printf 'Schemii is ready at https://localhost:%s/\n' "$SCHEMII_TEST_APP_PORT"
-printf 'API map: https://localhost:%s/api-map\n' "$SCHEMII_TEST_APP_PORT"
-printf 'DB call map: https://localhost:%s/db-map\n' "$SCHEMII_TEST_APP_PORT"
+printf 'Schemii is ready at %s/\n' "$SCHEMII_STACK_ORIGIN"
+printf 'API map: %s/api-map\n' "$SCHEMII_STACK_ORIGIN"
+printf 'DB call map: %s/db-map\n' "$SCHEMII_STACK_ORIGIN"
 
-printf 'Accounts: https://localhost:%s/login (first setup token is stored in %s)\n' "$SCHEMII_TEST_APP_PORT" "$SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE"
+printf 'Accounts: %s/login (first setup token is stored in %s)\n' "$SCHEMII_STACK_ORIGIN" "$SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE"
+if [[ "$SCHEMII_TEST_APP_PORT" != "$CANONICAL_PORT" ]]; then
+  if (( no_auto_admin )) || [[ "${SCHEMII_AUTO_ADMIN-}" == 0 ]]; then
+    printf 'Automatic administrator setup is off for this start. Use the setup token for manual setup.\n'
+  else
+    instance_auto_admin
+    instance_print_admin_credentials_hint
+  fi
+  printf 'Show the saved setup token with ./start.sh --name %s --show-setup-token\n' "$instance_name"
+fi

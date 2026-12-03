@@ -6,6 +6,10 @@ import https from 'node:https';
 import path from 'node:path';
 import { writeJSON } from './store.mjs';
 
+// The deployment lease covers only the canonical runtime and preview.
+export const CANONICAL_LOCAL_ORIGIN = 'https://localhost:8001';
+export const CANONICAL_PREVIEW_ORIGIN = 'https://omarchy.taile4f57f.ts.net';
+
 function git(root, args) {
   return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
 }
@@ -73,10 +77,10 @@ async function launcherFailure(logPath, code, signal) {
 
 export async function startDeployment({
   root, runDir,
-  localURL = 'https://localhost:8001',
-  previewURL = 'https://omarchy.taile4f57f.ts.net',
+  localURL = CANONICAL_LOCAL_ORIGIN,
+  previewURL = CANONICAL_PREVIEW_ORIGIN,
 }) {
-  if (localURL !== 'https://localhost:8001' || previewURL !== 'https://omarchy.taile4f57f.ts.net') {
+  if (localURL !== CANONICAL_LOCAL_ORIGIN || previewURL !== CANONICAL_PREVIEW_ORIGIN) {
     throw new Error('QA deployment verification requires the canonical local and Tailscale HTTPS origins');
   }
   const lockPath = deploymentLockPath(root);
