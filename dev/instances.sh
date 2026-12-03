@@ -124,10 +124,14 @@ instance_resolve() {
     [[ -z "$cap" || "$cap" =~ ^[1-9][0-9]{0,4}$ ]] ||
       fail "SCHEMII_MAX_INSTANCES must be a positive integer of at most five digits"
     (umask 077; mkdir -p -m 700 -- "$instance_directory")
-    # Hold across readiness so another launcher cannot select the same port
-    # before Docker has published it. Running stacks remain independent.
+  fi
+  # Hold across readiness and removal. Other mutators must resolve state
+  # under the same lock before opening any files in an instance directory.
+  if [[ -d "$instance_directory" && ( "$action" == start || "$action" == stop || "$action" == rotate-setup-token ) ]]; then
     exec {instance_registry_fd}<"$instance_directory"
     flock --exclusive "$instance_registry_fd" || fail "could not lock the instance directory"
+  fi
+  if [[ "$action" == start ]]; then
     if [[ -z "$instance_name" ]]; then
       while [[ -e "$instance_directory/inst-$sequence" || -L "$instance_directory/inst-$sequence" ]]; do
         (( sequence += 1 ))
@@ -183,13 +187,23 @@ instance_state_paths() {
   done
 }
 
+instance_verify_stop_target() {
+  # The directory entry's basename is the recorded name in the registry.
+  [[ "$instance_name" =~ ^[a-z][a-z0-9-]{0,20}$ &&
+     "$SCHEMII_STACK_PROJECT" == "schemii-test-$instance_name" &&
+     "$SCHEMII_STACK_PROJECT" != schemii-test &&
+     "$instance_directory" == /*/.schemii/isolated &&
+     ! -L "$instance_directory" && ! -L "${instance_directory%/*}" &&
+     "$isolated_state" == "$instance_directory/$instance_name" &&
+     "${isolated_state##*/}" == "$instance_name" &&
+     -d "$isolated_state" && ! -L "$isolated_state" ]] ||
+    fail "refusing to stop an unverified isolated project"
+}
+
 instance_stop() {
   local key volume labels
   local -a volumes=()
-  [[ "$SCHEMII_STACK_PROJECT" == "schemii-test-$instance_name" &&
-     "$SCHEMII_STACK_PROJECT" != schemii-test &&
-     "$isolated_state" == "$instance_directory/$instance_name" && -d "$isolated_state" ]] ||
-    fail "refusing to stop an unverified isolated project"
+  instance_verify_stop_target
   if (( destroy_data )); then
     # Only the two declared volume names are eligible. Inspect their actual
     # labels before stopping services, and never ask Compose to remove volumes.
@@ -204,12 +218,19 @@ instance_stop() {
       [[ "$labels" == "$SCHEMII_STACK_PROJECT/$key" ]] || fail "ownership labels do not match for $volume"
       volumes+=("$volume")
     done
+    # Down releases project networks as well as containers so the name can
+    # be registered again. Only the checked volumes below may be deleted.
+    docker "${compose_args[@]}" --profile ai-prototype-runtime down
+    for volume in "${volumes[@]}"; do
+      docker volume rm "$volume" || fail "could not remove volume $volume; instance state retained"
+    done
+    instance_verify_stop_target
+    rm -rf -- "$isolated_state"
+    printf 'Destroyed instance %s: containers, database volumes and local state removed\n' "$instance_name"
+  else
+    docker "${compose_args[@]}" --profile ai-prototype-runtime rm --stop --force
+    printf 'Stopped isolated Schemii stack %s (state retained at %s)\n' "$SCHEMII_STACK_PROJECT" "$isolated_state"
   fi
-  docker "${compose_args[@]}" --profile ai-prototype-runtime rm --stop --force
-  for volume in "${volumes[@]}"; do
-    docker volume rm "$volume"
-  done
-  printf 'Stopped isolated Schemii stack %s (state retained at %s)\n' "$SCHEMII_STACK_PROJECT" "$isolated_state"
 }
 
 instance_setup_token() {
@@ -262,6 +283,14 @@ instance_show_admin_credentials() (
   printf 'Keep these credentials private. They belong to instance %s.\n' "$instance_name" >&2
   printf '%s\n' "$admin_credentials"
 )
+
+instance_print_admin_credentials_hint() {
+  local admin_credentials file="$isolated_state/secrets/instance_admin_credentials"
+  if instance_read_admin_credentials "$file" 2>/dev/null; then
+    printf 'Saved administrator credentials: %s\n' "$file"
+    printf 'Use ./start.sh --name %s --show-admin-credentials to display them privately.\n' "$instance_name"
+  fi
+}
 
 instance_admin_warning() {
   printf 'Warning: %s The instance is running. A later start can retry automatic setup.\n' "$1" >&2

@@ -166,6 +166,8 @@ def test_stop_and_logs_are_name_scoped_even_when_last_ports_match(port_launcher)
     for args in [("--stop",), ("--logs", "ingress")]:
         result = _run_mocked_launcher(checkout, env, "--name", "alpha", *args)
         assert result.returncode == 0, result.stderr
+        if args == ("--stop",):
+            assert f"state retained at {state}" in result.stdout
     commands = log.read_text()
     assert "--project-name schemii-test-alpha " in commands
     assert "--profile ai-prototype-runtime rm --stop --force|" in commands
@@ -174,33 +176,76 @@ def test_stop_and_logs_are_name_scoped_even_when_last_ports_match(port_launcher)
     assert (state / "last-port").is_file()
 
 
-@pytest.mark.parametrize("wrong_owner", [False, True])
-def test_destroy_checks_actual_labels_and_only_removes_own_volumes(port_launcher, wrong_owner):
+@pytest.mark.parametrize("scenario", ["volumes", "no-volumes", "wrong-owner", "remove-fails"])
+def test_destroy_checks_ownership_then_removes_only_its_registration(port_launcher, scenario):
     primary, checkout, log, env = port_launcher
     state = record(primary, 8112, "alpha")
+    peer = record(primary, 8113, "beta")
     project = "schemii-test-alpha"
-    owner = "schemii-test" if wrong_owner else project
+    owner = "schemii-test" if scenario == "wrong-owner" else project
+    env.update(OWNED_STATE=str(state), DESTROY_SCENARIO=scenario)
     fake = primary.parent / "mock-bin/docker"
     fake.write_text(
         '#!/bin/sh\nprintf "%s\\n" "$*" >> "$COMMAND_LOG"\n'
         'case "$1 $2" in\n'
-        '  "compose version"|"info "|"compose --project-name"|"volume rm") exit 0;;\n'
-        '  "volume ls") volume=${4#name=^}; printf "%s\\n" "${volume%?}";;\n'
+        '  "compose version"|"info "|"ps --filter") exit 0;;\n'
+        '  "compose --project-name") for last do :; done; [ "$3" = schemii-test-alpha ] && [ "$last" = down ];;\n'
+        '  "volume rm")\n'
+        '    [ -d "$OWNED_STATE" ] || exit 96\n'
+        '    if flock -n "$OWNED_STATE/.." true || flock -n "$OWNED_STATE/start.lock" true; then exit 96; fi\n'
+        '    [ "$DESTROY_SCENARIO" != remove-fails ];;\n'
+        '  "volume ls")\n'
+        '    if [ "$DESTROY_SCENARIO" != no-volumes ]; then volume=${4#name=^}; printf "%s\\n" "${volume%?}"; fi;;\n'
         f'  "volume inspect") printf "%s/%s\\n" "{owner}" "${{5#*_}}";;\n'
         '  *) exit 97;;\nesac\n'
     )
     result = _run_mocked_launcher(checkout, env, "--stop", "--name", "alpha", "--destroy-data", "--yes")
     commands = log.read_text().splitlines()
-    if wrong_owner:
+    assert (peer / "last-port").is_file()
+    if scenario == "wrong-owner":
         assert result.returncode != 0 and "ownership labels do not match" in result.stderr
-        assert not any(line.startswith("volume rm") or " rm --stop " in line for line in commands)
+        assert not any(line.startswith("volume rm") or line.endswith(" down") for line in commands)
+        assert state.is_dir()
+    elif scenario == "remove-fails":
+        assert result.returncode != 0 and "instance state retained" in result.stderr
+        assert (state / "last-port").is_file()
+        assert "Destroyed instance" not in result.stdout
     else:
         assert result.returncode == 0, result.stderr
-        assert [line for line in commands if line.startswith("volume rm")] == [
+        assert [line for line in commands if line.startswith("volume rm")] == ([] if scenario == "no-volumes" else [
             f"volume rm {project}_schemii-test-postgres",
             f"volume rm {project}_schemii-test-demo-postgres",
-        ]
-        assert (state / "last-port").is_file()
+        ])
+        assert any(line.endswith(" down") for line in commands)
+        assert "Destroyed instance alpha: containers, database volumes and local state removed" in result.stdout
+        assert not state.exists()
+        listing = _run_mocked_launcher(checkout, env, "--list")
+        assert listing.returncode == 0 and "alpha" not in listing.stdout and "beta" in listing.stdout
+
+
+def test_destroy_refuses_symlinked_registration_and_invalid_name(port_launcher):
+    primary, checkout, log, env = port_launcher
+    peer = record(primary, 8113, "beta")
+    state_root(primary).joinpath("alpha").symlink_to(peer, target_is_directory=True)
+    for name in ("alpha", "../secrets"):
+        result = _run_mocked_launcher(checkout, env, "--stop", "--name", name, "--destroy-data", "--yes")
+        assert result.returncode != 0
+        assert (peer / "last-port").is_file()
+        assert not log.exists()
+
+
+def test_destroy_refuses_mismatched_registered_state_path(port_launcher):
+    primary, checkout, log, env = port_launcher
+    own = record(primary, 8112, "alpha")
+    peer = record(primary, 8113, "beta")
+    helper = checkout / "dev/instances.sh"
+    helper.write_text(helper.read_text().replace(
+        "instance_stop() {", 'instance_stop() {\n  isolated_state="$instance_directory/beta"',
+    ))
+    result = _run_mocked_launcher(checkout, env, "--stop", "--name", "alpha", "--destroy-data", "--yes")
+    assert result.returncode != 0 and "unverified isolated project" in result.stderr
+    assert (own / "last-port").is_file() and (peer / "last-port").is_file()
+    assert "volume rm" not in log.read_text() and " down" not in log.read_text()
 
 
 def test_resource_guard_warns_and_only_caps_new_registrations(port_launcher):
@@ -217,6 +262,12 @@ def test_resource_guard_warns_and_only_caps_new_registrations(port_launcher):
     assert not (state_root(primary) / "delta").exists()
     result = _run_mocked_launcher(checkout, env, "--name", "gamma", "--port", "8113")
     assert result.returncode == 0, result.stderr
+    result = _run_mocked_launcher(checkout, env, "--stop", "--name", "gamma", "--destroy-data", "--yes")
+    assert result.returncode == 0, result.stderr
+    assert not (state_root(primary) / "gamma").exists()
+    result = _run_mocked_launcher(checkout, env, "--name", "delta", "--port", "8113")
+    assert result.returncode == 0, result.stderr
+    assert "3 isolated instances are recorded" in result.stderr
 
 
 def setup_token_file(state: Path) -> Path:
@@ -422,6 +473,8 @@ def test_admin_created_once_and_credentials_follow_name_on_port_move(admin_launc
     assert result.returncode == 0 and "setup already completed" in result.stdout
     assert log.read_text().count("/api/v1/auth/setup") == 1
     assert file.read_text() == contents and file.stat().st_ino == inode
+    result = _run_mocked_launcher(checkout, env, *args, "--no-auto-admin")
+    assert result.returncode == 0 and "--show-admin-credentials" not in result.stdout
 
 
 @pytest.mark.parametrize("failure", ["FAKE_SETUP_FAILURE", "FAKE_STATUS_FAILURE"])
@@ -452,6 +505,7 @@ def test_admin_existing_accounts_or_opt_out_do_not_generate_file(admin_launcher,
     result = _run_mocked_launcher(checkout, {**env, **overrides}, "--name", "review", "--port", "8123", *flags)
     assert result.returncode == 0, result.stderr
     assert not admin_credentials_file(primary).exists()
+    assert "instance_admin_credentials" not in result.stdout and "--show-admin-credentials" not in result.stdout
     assert log.exists() == expects_status
     if expects_status:
         assert "no saved administrator credentials" in result.stdout
@@ -476,6 +530,8 @@ def test_show_admin_credentials_is_private_stdout_only_without_docker_or_lock(ad
     file.chmod(0o640)
     result = _run_mocked_launcher(checkout, env, "--name", "review", "--show-admin-credentials")
     assert result.returncode != 0 and not result.stdout
+    result = _run_mocked_launcher(checkout, {**env, "FAKE_ACCOUNTS": "1"}, "--name", "review")
+    assert result.returncode == 0 and "--show-admin-credentials" not in result.stdout
 
 
 @pytest.mark.parametrize("args", [

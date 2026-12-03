@@ -35,6 +35,8 @@ ensure_docker_access() {
         printf -v escaped_restart_argument ' %q' "$restart_argument"
         restart_command+="$escaped_restart_argument"
       done
+      # The replacement launcher must acquire the registry lock itself.
+      if [[ -n "${instance_registry_fd-}" ]]; then exec {instance_registry_fd}<&-; fi
       exec newgrp docker -c "$restart_command"
     fi
     fail "Docker is unavailable; confirm that the daemon is running and the current account belongs to the docker group"
@@ -899,8 +901,7 @@ if [[ "$SCHEMII_TEST_APP_PORT" != "$CANONICAL_PORT" ]]; then
     printf 'Automatic administrator setup is off for this start. Use the setup token for manual setup.\n'
   else
     instance_auto_admin
+    instance_print_admin_credentials_hint
   fi
-  printf 'Saved administrator credentials (when generated): %s/instance_admin_credentials\n' "$SCHEMII_SECRET_DIRECTORY"
-  printf 'Use ./start.sh --name %s --show-admin-credentials to display them privately.\n' "$instance_name"
   printf 'Show the saved setup token with ./start.sh --name %s --show-setup-token\n' "$instance_name"
 fi

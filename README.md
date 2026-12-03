@@ -555,9 +555,11 @@ Recovery, Android, AI test, and launcher receipt actions are also canonical-only
 
 `--list` shows each registration's last successful port and, when Docker is
 reachable, its running status. `--stop`, `--logs SERVICE`, and token actions
-select by name. Stop removes only that project's containers. Adding
-`--destroy-data --yes` removes its two PostgreSQL volumes after checking their
-ownership labels. The name, network, TLS, and secrets remain for a fresh start.
+select by name. Plain stop removes containers and keeps the instance's data,
+network, TLS, secrets, and registration. Adding `--destroy-data --yes` removes
+the named project's containers, networks, and ownership-checked database volumes,
+then deletes its local state and unregisters the name. This also works for a
+stopped instance. Starting that name again creates fresh state and accounts.
 
 The self-signed certificate covers `localhost` and `127.0.0.1` at any port. Use
 a separate browser profile for each instance. The host-only `schemii_session`
