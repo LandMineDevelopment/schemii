@@ -19,36 +19,77 @@ normalize_port() {
 
 # Strip the launcher option before dispatching the remaining action and arguments.
 port_option=
+instance_name=
+destroy_data=0
+confirm_destroy=0
 action_arguments=()
 while (( $# > 0 )); do
-  if [[ "$1" == --port ]]; then
-    port="$(normalize_port "${2-}")" || fail "--port requires an integer from 1024 through 65535"
-    [[ -z "$port_option" || "$port_option" == "$port" ]] || fail "conflicting --port options"
-    port_option="$port"
-    shift 2
-  else
-    action_arguments+=("$1")
-    shift
-  fi
+  case "$1" in
+    --port)
+      port="${2-}"
+      if [[ "$port" != auto ]]; then
+        port="$(normalize_port "$port")" || fail "--port requires auto or an integer from 1024 through 65535"
+      fi
+      [[ -z "$port_option" || "$port_option" == "$port" ]] || fail "conflicting --port options"
+      port_option="$port"
+      shift 2 ;;
+    --name)
+      [[ "${2-}" =~ ^[a-z][a-z0-9-]{0,20}$ ]] || fail "--name requires a lowercase label of 1–21 characters"
+      [[ -z "$instance_name" || "$instance_name" == "$2" ]] || fail "conflicting --name options"
+      instance_name="$2"
+      shift 2 ;;
+    --destroy-data) destroy_data=1; shift ;;
+    --yes) confirm_destroy=1; shift ;;
+    *) action_arguments+=("$1"); shift ;;
+  esac
 done
 set -- "${action_arguments[@]}"
-SCHEMII_TEST_APP_PORT="$(normalize_port "${port_option:-${SCHEMII_TEST_APP_PORT-8001}}")" ||
-  fail "SCHEMII_TEST_APP_PORT must be an integer from 1024 through 65535"
+if (( destroy_data || confirm_destroy )); then
+  [[ "${1-}" == --stop && "$destroy_data" == 1 && "$confirm_destroy" == 1 ]] ||
+    fail "--destroy-data and --yes must be used together with --stop"
+fi
+if [[ "${1-}" == --list ]]; then
+  [[ $# == 1 && -z "$port_option$instance_name" ]] || fail "--list takes no instance selector"
+  source "$ROOT_DIR/dev/instances.sh"
+  instance_resolve list
+  exit 0
+fi
+
+default_port=8001
+[[ -z "$instance_name" ]] || default_port=auto
+SCHEMII_TEST_APP_PORT="${port_option:-${SCHEMII_TEST_APP_PORT-$default_port}}"
+if [[ "$SCHEMII_TEST_APP_PORT" != auto ]]; then
+  SCHEMII_TEST_APP_PORT="$(normalize_port "$SCHEMII_TEST_APP_PORT")" ||
+    fail "SCHEMII_TEST_APP_PORT must be an integer from 1024 through 65535"
+fi
 
 SCHEMII_STACK_PROJECT=schemii-test
-SCHEMII_STACK_ORIGIN="https://localhost:${SCHEMII_TEST_APP_PORT}"
-SCHEMII_STACK_TRUSTED_ORIGINS="${SCHEMII_STACK_ORIGIN},https://omarchy.taile4f57f.ts.net"
-if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
-  SCHEMII_STACK_PROJECT="schemii-test-p${SCHEMII_TEST_APP_PORT}"
-  [[ "$SCHEMII_STACK_PROJECT" != schemii-test ]] || fail "the isolated stack must use a separate Compose project"
-  SCHEMII_STACK_TRUSTED_ORIGINS="$SCHEMII_STACK_ORIGIN"
+if [[ "$SCHEMII_TEST_APP_PORT" == 8001 ]]; then
+  [[ "${1-}" != --stop && -z "$instance_name" ]] || fail "instance management requires a non-canonical port"
+elif [[ "${1-}" != -h && "${1-}" != --help ]]; then
   case "${1-}" in
-    ''|--logs|-h|--help) ;;
-    *) fail "$1 requires the canonical port 8001; isolated stacks support start and --logs only" ;;
+    '') instance_action=start ;;
+    --logs) [[ $# == 2 ]] || fail "--logs requires a service"; instance_action=logs ;;
+    --stop)
+      [[ $# == 1 && ( -n "$instance_name" || -n "$port_option" && "$port_option" != auto ) ]] ||
+        fail "--stop requires an explicit instance --name or numeric --port"
+      instance_action=stop ;;
+    *) fail "$1 requires the canonical port 8001; isolated stacks support start, --logs and --stop" ;;
   esac
   [[ "${SCHEMII_RESET_MIGRATION_DEMO-0}" == 0 ]] || fail "SCHEMII_RESET_MIGRATION_DEMO requires the canonical port 8001"
   [[ -z "${SCHEMII_RUNTIME_RECEIPT-}${SCHEMII_START_TIMING_FILE-}" ]] ||
     fail "launcher timing and runtime receipts require the canonical port 8001"
+  source "$ROOT_DIR/dev/instances.sh"
+  instance_resolve "$instance_action"
+  # Stale-group recovery must reuse the reserved port, including for unnamed auto starts.
+  ORIGINAL_ARGUMENTS=(--port "$SCHEMII_TEST_APP_PORT" "$@")
+  if (( destroy_data )); then ORIGINAL_ARGUMENTS+=(--destroy-data --yes); fi
+fi
+
+SCHEMII_STACK_ORIGIN="https://localhost:${SCHEMII_TEST_APP_PORT}"
+SCHEMII_STACK_TRUSTED_ORIGINS="$SCHEMII_STACK_ORIGIN"
+if [[ "$SCHEMII_TEST_APP_PORT" == 8001 ]]; then
+  SCHEMII_STACK_TRUSTED_ORIGINS+=",https://omarchy.taile4f57f.ts.net"
 fi
 
 # Android is an explicit launcher backend, not a fallback when Docker fails.
@@ -84,7 +125,8 @@ SCHEMII_PI_PROTOTYPE_URL=http://ai-prototype-runtime:4097
 
 usage() {
   printf 'Usage: %s [--port N] [--android ACTION [ARGS] | --demo | --prepare-testing | --reset-testing SPACE | --check-testing-reset SPACE | --verify-testing [SPACE] | --prepare-testing-writable ACCOUNT | --reset-testing-writable ACCOUNT | --verify-testing-writable ACCOUNT | --backup [NEW_DIRECTORY] | --verify-backup DIRECTORY | --restore-backup-new DIRECTORY | --ai-prototype | --reset-demo [SCENARIO] | --reset-migration-demo | --list-demo-scenarios | --logs SERVICE | --test-ai-prototype | --test-ai-metadata | --remove-legacy-ai-data]\n' "$0"
-  printf '  --port N overrides SCHEMII_TEST_APP_PORT (default 8001). Other ports support start and --logs only.\n'
+  printf '  Isolated: [--port N|auto] [--name NAME] [--logs SERVICE | --stop [--destroy-data --yes]]\n'
+  printf '  Inventory: --list. --port overrides SCHEMII_TEST_APP_PORT (default 8001).\n'
 }
 
 list_demo_scenarios() {
@@ -167,6 +209,9 @@ if (( $# > 0 )); then
       (( $# == 1 )) || { usage >&2; exit 2; }
       SCHEMII_LAUNCH_ACTION=remove-legacy-ai-data
       ;;
+    --stop)
+      SCHEMII_LAUNCH_ACTION=stop
+      ;;
     --logs)
       (( $# == 2 )) || { usage >&2; exit 2; }
       case "$2" in
@@ -228,39 +273,20 @@ startup_timing_next() {
 # A QA coordinator holds this lease for its whole run, including manual testing.
 # Resolve through Git so all linked worktrees protect the same deployment.
 # FD 3 is deliberately inherited across the launcher's stale-group re-exec.
-if [[ "$SCHEMII_LAUNCH_ACTION" != logs || "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
+if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
+  instance_state_paths
+elif [[ "$SCHEMII_LAUNCH_ACTION" != logs ]]; then
   command -v git >/dev/null 2>&1 || fail "Git is required to resolve the shared deployment lease"
   command -v flock >/dev/null 2>&1 || fail "flock is required to serialize local application lifecycle changes"
   SCHEMII_QA_LOCK_DIRECTORY="$(git -C "$ROOT_DIR" rev-parse --path-format=absolute --git-common-dir)" || fail "could not resolve the shared deployment lease directory"
-  if [[ -z "${SCHEMII_SECRET_DIRECTORY+x}" || "$SCHEMII_LAUNCH_ACTION" == demo || "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
-    # Linked worktrees share a stable state owner for each Compose project.
+  if [[ -z "${SCHEMII_SECRET_DIRECTORY+x}" || "$SCHEMII_LAUNCH_ACTION" == demo ]]; then
+    # Linked worktrees share a stable state owner for the canonical Compose project.
     SCHEMII_PRIMARY_WORKTREE_ROOT="$(git --git-dir="$SCHEMII_QA_LOCK_DIRECTORY" worktree list --porcelain \
       | sed -n '1s/^worktree //p')" || fail "could not resolve the primary Git worktree for shared stack secrets"
-    if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
-      [[ -n "$SCHEMII_PRIMARY_WORKTREE_ROOT" && -d "$SCHEMII_PRIMARY_WORKTREE_ROOT" ]] ||
-        fail "the primary Git worktree is unavailable for isolated stack state"
-      isolated_parent="${SCHEMII_PRIMARY_WORKTREE_ROOT}/.schemii/isolated"
-      isolated_state="${isolated_parent}/${SCHEMII_STACK_PROJECT}"
-      # Ignore canonical state overrides for an isolated launch.
-      SCHEMII_SECRET_DIRECTORY="${isolated_state}/secrets"
-      SCHEMII_TLS_DIRECTORY="${isolated_state}/tls"
-      SCHEMII_LAUNCH_LOCK_FILE="${isolated_state}/start.lock"
-      SCHEMII_QA_STATE_DIRECTORY="${isolated_state}/testing"
-      SCHEMII_QA_LOCK_DIRECTORY="$isolated_state"
-      for state_path in "$isolated_parent" "$isolated_state" "$SCHEMII_SECRET_DIRECTORY" "$SCHEMII_TLS_DIRECTORY" \
-          "${isolated_state}/qa-deployment.lock" "${isolated_state}/qa-startup.lock"; do
-        [[ ! -L "$state_path" ]] || fail "isolated stack state must not be symbolic: ${state_path}"
-      done
-      if [[ "$SCHEMII_LAUNCH_ACTION" != logs ]]; then
-        mkdir -p -m 700 -- "$isolated_parent"
-        mkdir -p -m 700 -- "$isolated_state"
-      fi
-    else
-      [[ -n "$SCHEMII_PRIMARY_WORKTREE_ROOT" && -d "$SCHEMII_PRIMARY_WORKTREE_ROOT" ]] ||
-        fail "the primary Git worktree is unavailable; set SCHEMII_SECRET_DIRECTORY to the retained stack secrets"
-      if [[ -z "${SCHEMII_SECRET_DIRECTORY+x}" ]]; then
-        SCHEMII_SECRET_DIRECTORY="${SCHEMII_PRIMARY_WORKTREE_ROOT}/.schemii/secrets"
-      fi
+    [[ -n "$SCHEMII_PRIMARY_WORKTREE_ROOT" && -d "$SCHEMII_PRIMARY_WORKTREE_ROOT" ]] ||
+      fail "the primary Git worktree is unavailable; set SCHEMII_SECRET_DIRECTORY to the retained stack secrets"
+    if [[ -z "${SCHEMII_SECRET_DIRECTORY+x}" ]]; then
+      SCHEMII_SECRET_DIRECTORY="${SCHEMII_PRIMARY_WORKTREE_ROOT}/.schemii/secrets"
     fi
     if [[ "$SCHEMII_LAUNCH_ACTION" == demo ]]; then
       SCHEMII_DEMO_STATE_DIRECTORY="${SCHEMII_DEMO_STATE_DIRECTORY:-${SCHEMII_PRIMARY_WORKTREE_ROOT}/.schemii/demo}"
@@ -368,6 +394,7 @@ if [[ "$SCHEMII_TEST_APP_PORT" != 8001 ]]; then
   export SCHEMII_TARGET_EGRESS_MODE=internal-only
   export SCHEMII_ALLOWED_TARGET_HOSTS=demo-postgres,postgres
   printf 'Isolated Schemii stack %s on %s\n' "$SCHEMII_STACK_PROJECT" "$SCHEMII_STACK_ORIGIN"
+  printf '  Name: %s\n' "$instance_display_name"
   printf '  Secrets: %s\n  TLS: %s\n  QA state: %s\n  Launch lock: %s\n  QA locks: %s/{qa-deployment.lock,qa-startup.lock,qa-account-leases}\n' \
     "$SCHEMII_SECRET_DIRECTORY" "$SCHEMII_TLS_DIRECTORY" "$SCHEMII_QA_STATE_DIRECTORY" \
     "$SCHEMII_LAUNCH_LOCK_FILE" "$SCHEMII_QA_LOCK_DIRECTORY"
@@ -468,6 +495,11 @@ exec {SCHEMII_LAUNCH_LOCK_FD}>"$SCHEMII_LAUNCH_LOCK_FILE"
 chmod 600 "$SCHEMII_LAUNCH_LOCK_FILE"
 if ! flock --nonblock "$SCHEMII_LAUNCH_LOCK_FD"; then
   fail "another ./start.sh lifecycle operation is already running"
+fi
+
+if [[ "$SCHEMII_LAUNCH_ACTION" == stop ]]; then
+  instance_stop
+  exit 0
 fi
 
 # Include the QA service on every launch once initialized; normal --remove-orphans

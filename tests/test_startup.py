@@ -119,6 +119,7 @@ def _copy_launcher_worktree(destination: Path) -> None:
     shutil.copy2(ROOT / "compose.test.yaml", destination / "compose.test.yaml")
     manifest = destination / "dev/postgres/demo-scenarios/baseline/manifest.json"
     manifest.parent.mkdir(parents=True)
+    shutil.copy2(ROOT / "dev/instances.sh", destination / "dev/instances.sh")
     shutil.copy2(ROOT / "dev/postgres/demo-scenarios/baseline/manifest.json", manifest)
 
 
@@ -272,11 +273,11 @@ def test_isolated_port_owns_compose_project_and_ignores_canonical_paths(port_lau
 
 
 @pytest.mark.parametrize(("arguments", "error"), [
-    (("--port",), "--port requires an integer"),
-    (("--port", "1023"), "--port requires an integer"),
-    (("--port", "65536"), "--port requires an integer"),
-    (("--port", "18446744073709559617"), "--port requires an integer"),
-    (("--port", "+8123"), "--port requires an integer"),
+    (("--port",), "--port requires auto or an integer"),
+    (("--port", "1023"), "--port requires auto or an integer"),
+    (("--port", "65536"), "--port requires auto or an integer"),
+    (("--port", "18446744073709559617"), "--port requires auto or an integer"),
+    (("--port", "+8123"), "--port requires auto or an integer"),
     (("--port", "8123", "--port", "8001"), "conflicting --port options"),
 ])
 def test_bad_port_flags_fail_before_docker(port_launcher, arguments, error):

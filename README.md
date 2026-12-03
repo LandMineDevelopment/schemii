@@ -434,8 +434,6 @@ workflow remains under `.github/workflows/`.
 ./start.sh
 ```
 
-Use `./start.sh --port 8123` to start an isolated local HTTPS stack alongside the canonical deployment. Its separate self-signed certificate covers `localhost` and `127.0.0.1`.
-
 For a ready-to-present demo, run:
 
 ```bash
@@ -526,6 +524,45 @@ Neither PostgreSQL service has a published host port; both are reachable only on
 The seed records a fixture version and refuses to use a retained target volume with an older catalog shape. PostgreSQL initialization variables apply only when their data volume is first created. Keep the original database, username, and password values for retained state; the launcher rejects a conflicting explicit password instead of desynchronizing a mounted secret from the database role.
 
 Set `SCHEMII_TEST_APP_PORT`, `SCHEMII_TEST_POSTGRES_DB`, `SCHEMII_TEST_POSTGRES_USER`, or `SCHEMII_TEST_POSTGRES_PASSWORD` before running `start.sh` to override the development defaults.
+
+### Isolated local instances
+
+```bash
+./start.sh --port 8123 --name review
+./start.sh --port auto --name experiment
+./start.sh --list
+./start.sh --name review --logs ingress
+./start.sh --stop --port 8123
+./start.sh --stop --name review --destroy-data --yes
+```
+
+Start any number of instances on distinct ports, subject to available resources. A numeric
+`--port` (1024–65535) overrides `SCHEMII_TEST_APP_PORT`. Port 8001 remains canonical for
+the demo, Tailscale, and the QA harness and acceptance checks. A name uses 1–21 lowercase
+letters, digits, or hyphens and starts with a letter. The first registration binds that
+optional name to its port. Later launches can select either identifier. When given a new
+name without a port, or `--port auto`, the launcher scans 8100–8999 in order, using `ss`
+to skip listeners and the registry to skip claimed ports. An existing name reuses its port.
+
+Each port has its own Compose project, images, networks, databases, and state in the
+primary worktree's `.schemii/isolated/schemii-test-pN`. The launcher prints the local
+HTTPS URL and setup-token file path. Each instance has its own self-signed certificate for
+`localhost` and `127.0.0.1`. Use a separate browser profile for each instance because
+localhost cookies are shared across ports. For ad-hoc Playwright runs, set
+`SCHEMII_E2E_BASE_URL=https://localhost:N` and use credentials provisioned on that instance.
+
+`--list` reports recorded instances even when Docker is unavailable. `--stop` removes
+only the selected project's containers and retains its registration, network, and data.
+`--destroy-data --yes` also deletes that project's two PostgreSQL volumes after verifying
+their ownership labels. The registration, keys, and certificates remain available for a
+fresh start on the same port. Demo, QA, recovery, Android, AI test, and launcher receipt
+actions are canonical-only.
+
+Starting with three recorded instances, launches warn that each instance runs a full stack.
+Set `SCHEMII_MAX_INSTANCES` to a positive integer to cap new registrations. Stopped and
+failed starts still count, and existing instances can restart. Default steady-service limits
+per instance are app 2 CPUs and 2 GiB, metadata PostgreSQL 1 CPU and 1 GiB, target
+PostgreSQL 2 CPUs and 2 GiB, ingress 0.5 CPU and 128 MiB, and Pi 1 CPU and 512 MiB.
 
 ### Multidimensional Schemer tiles
 
