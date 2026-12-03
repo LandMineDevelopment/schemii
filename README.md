@@ -434,6 +434,8 @@ workflow remains under `.github/workflows/`.
 ./start.sh
 ```
 
+Use `./start.sh --port 8123` to start an isolated local HTTPS stack alongside the canonical deployment. Its separate self-signed certificate covers `localhost` and `127.0.0.1`.
+
 For a ready-to-present demo, run:
 
 ```bash

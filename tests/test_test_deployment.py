@@ -50,8 +50,15 @@ def test_compose_keeps_postgres_private_and_never_mounts_docker_socket() -> None
     demo_postgres = _service(compose, "demo-postgres")
     metadata_bootstrap = _service(compose, "metadata-bootstrap")
     demo_bootstrap = _service(compose, "demo-bootstrap")
+    volumes = compose.split("\nvolumes:\n", 1)[1].split("\nnetworks:\n", 1)[0]
     networks = compose.split("\nnetworks:\n", 1)[1]
 
+    assert compose.startswith("name: ${SCHEMII_STACK_PROJECT:-schemii-test}\n")
+    assert "image: ${SCHEMII_STACK_PROJECT:-schemii-test}-application" in schemii
+    assert "image: ${SCHEMII_STACK_PROJECT:-schemii-test}-ai-prototype" in _service(compose, "ai-prototype-runtime")
+    # Keep the existing volume keys and let Compose namespace volumes and networks.
+    assert volumes.strip().splitlines() == ["schemii-test-postgres:", "  schemii-test-demo-postgres:"]
+    assert "name:" not in networks and "external:" not in networks
     assert "/docker.sock" not in compose
     assert "ports:" not in schemii
     assert "ports:" not in metadata_postgres
@@ -67,6 +74,10 @@ def test_compose_keeps_postgres_private_and_never_mounts_docker_socket() -> None
     assert 'SCHEMII_DEVELOPER_INSPECTION: "1"' in schemii
     assert "SCHEMII_DEPLOYMENT_MODE: authenticated" in schemii
     assert 'SCHEMII_AUTH_ENABLED: "1"' in schemii
+    assert (
+        "SCHEMII_TRUSTED_ORIGINS: ${SCHEMII_STACK_TRUSTED_ORIGINS:-https://localhost:8001,https://omarchy.taile4f57f.ts.net}"
+        in schemii
+    )
     assert (
         "SCHEMII_TARGET_EGRESS_MODE: ${SCHEMII_TARGET_EGRESS_MODE:-internal-only}"
         in schemii
