@@ -344,3 +344,160 @@ def test_rotation_replaces_only_the_selected_token_under_the_launch_lock(port_la
     assert file.stat().st_gid == group_reference.stat().st_gid
     assert other.read_text() == "a" * 64 + "\n"
     assert not log.exists()
+
+
+@pytest.fixture
+def admin_launcher(port_launcher):
+    import json
+
+    primary, checkout, docker_log, env = port_launcher
+    curl_log = primary.parent / "curl.jsonl"
+    curl = primary.parent / "mock-bin/curl"
+    curl.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "assert argv[0] == '-q' and '--noproxy' in argv and '*' in argv\n"
+        "assert ' up --detach ' in Path(os.environ['COMMAND_LOG']).read_text()\n"
+        "body = json.load(sys.stdin) if '--data-binary' in argv else None\n"
+        "with open(os.environ['CURL_LOG'], 'a') as log:\n"
+        "    log.write(json.dumps({'argv': argv, 'body': body}) + '\\n')\n"
+        "if os.getenv('FAKE_STATUS_FAILURE') and body is None:\n"
+        "    print('FAKE-SENSITIVE-RESPONSE', file=sys.stderr); sys.exit(22)\n"
+        "if body is None:\n"
+        "    print(json.dumps({'enabled': True, 'setup_required': not os.getenv('FAKE_ACCOUNTS') "
+        "and not Path(os.environ['CURL_CREATED']).exists()}))\n"
+        "elif os.getenv('FAKE_SETUP_FAILURE'):\n"
+        "    print(body, file=sys.stderr); print(body); sys.exit(22)\n"
+        "else:\n"
+        "    Path(os.environ['CURL_CREATED']).touch()\n"
+        "    print(200)\n"
+    )
+    curl.chmod(0o755)
+    openssl = primary.parent / "mock-bin/openssl"
+    openssl.write_text(
+        '#!/bin/sh\nif [ "$*" = "rand -hex 32" ]; then printf "%064d\\n" 1; '
+        'else exec "$REAL_OPENSSL" "$@"; fi\n'
+    )
+    openssl.chmod(0o755)
+    env.update(CURL_LOG=str(curl_log), CURL_CREATED=str(primary.parent / "created"), REAL_OPENSSL=shutil.which("openssl"))
+    return primary, checkout, env, curl_log, json
+
+
+def admin_credentials_file(primary):
+    return state_root(primary) / "review/secrets/instance_admin_credentials"
+
+
+def test_admin_created_once_and_credentials_follow_name_on_port_move(admin_launcher):
+    primary, checkout, env, log, json = admin_launcher
+    args = ("--name", "review")
+    result = _run_mocked_launcher(checkout, env, *args, "--port", "8123", trace=True)
+    assert result.returncode == 0, result.stderr
+    assert "First administrator created" in result.stdout
+    file = admin_credentials_file(primary)
+    contents = file.read_text()
+    password = contents.splitlines()[1].removeprefix("password=")
+    assert contents == f"username=admin\npassword={password}\n"
+    assert stat.S_IMODE(file.stat().st_mode) == 0o600
+    assert str(file) in result.stdout and "--show-admin-credentials" in result.stdout
+    status, setup = map(json.loads, log.read_text().splitlines())
+    assert status["argv"][-1].endswith("/api/v1/auth/status") and status["body"] is None
+    assert setup["argv"][-1].endswith("/api/v1/auth/setup")
+    assert "Origin: https://localhost:8123" in setup["argv"]
+    assert "--resolve" in setup["argv"] and "localhost:8123:127.0.0.1" in setup["argv"]
+    assert "@-" in setup["argv"]
+    assert setup["body"] == {
+        "username": "admin", "display_name": "Administrator",
+        "password": password, "setup_token": setup_token_file(file.parent.parent).read_text().strip(),
+    }
+    for value in (password, setup["body"]["setup_token"]):
+        assert value not in result.stdout + result.stderr + " ".join(setup["argv"])
+
+    inode = file.stat().st_ino
+    result = _run_mocked_launcher(checkout, env, *args)
+    assert result.returncode == 0 and "setup already completed" in result.stdout
+    assert _run_mocked_launcher(checkout, env, *args, "--stop").returncode == 0
+    result = _run_mocked_launcher(checkout, env, *args, "--port", "9000")
+    assert result.returncode == 0 and "setup already completed" in result.stdout
+    assert log.read_text().count("/api/v1/auth/setup") == 1
+    assert file.read_text() == contents and file.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("failure", ["FAKE_SETUP_FAILURE", "FAKE_STATUS_FAILURE"])
+def test_admin_api_failure_leaves_instance_ready_without_response_output(admin_launcher, failure):
+    primary, checkout, env, log, json = admin_launcher
+    result = _run_mocked_launcher(checkout, {**env, failure: "1"}, "--name", "review", "--port", "8123")
+    assert result.returncode == 0 and "Schemii is ready" in result.stdout
+    assert "Warning:" in result.stderr and "FAKE-SENSITIVE-RESPONSE" not in result.stderr
+    file = admin_credentials_file(primary)
+    if failure == "FAKE_SETUP_FAILURE":
+        saved = file.read_text()
+        password = json.loads(log.read_text().splitlines()[-1])["body"]["password"]
+        assert password not in result.stderr + result.stdout
+        result = _run_mocked_launcher(checkout, env, "--name", "review")
+        assert result.returncode == 0 and "First administrator created" in result.stdout
+        assert file.read_text() == saved
+    else:
+        assert not file.exists()
+
+
+@pytest.mark.parametrize(("overrides", "flags", "expects_status"), [
+    ({"FAKE_ACCOUNTS": "1"}, (), True),
+    ({"SCHEMII_AUTO_ADMIN": "0"}, (), False),
+    ({}, ("--no-auto-admin",), False),
+])
+def test_admin_existing_accounts_or_opt_out_do_not_generate_file(admin_launcher, overrides, flags, expects_status):
+    primary, checkout, env, log, _ = admin_launcher
+    result = _run_mocked_launcher(checkout, {**env, **overrides}, "--name", "review", "--port", "8123", *flags)
+    assert result.returncode == 0, result.stderr
+    assert not admin_credentials_file(primary).exists()
+    assert log.exists() == expects_status
+    if expects_status:
+        assert "no saved administrator credentials" in result.stdout
+        assert "/api/v1/auth/setup" not in log.read_text()
+    else:
+        assert "automatic administrator setup" in result.stdout.lower()
+
+
+def test_show_admin_credentials_is_private_stdout_only_without_docker_or_lock(admin_launcher):
+    primary, checkout, env, curl_log, _ = admin_launcher
+    instance = record(primary, 8123, "review")
+    file = admin_credentials_file(primary)
+    file.parent.mkdir()
+    contents = "username=admin\npassword=" + "b" * 64 + "\n"
+    file.write_text(contents)
+    file.chmod(0o600)
+    result = _run_mocked_launcher(checkout, env, "--name", "review", "--show-admin-credentials")
+    assert result.returncode == 0 and result.stdout == contents
+    assert "Keep these credentials private" in result.stderr and "b" * 64 not in result.stderr
+    assert not (instance / "start.lock").exists()
+    assert not Path(env["COMMAND_LOG"]).exists() and not curl_log.exists()
+    file.chmod(0o640)
+    result = _run_mocked_launcher(checkout, env, "--name", "review", "--show-admin-credentials")
+    assert result.returncode != 0 and not result.stdout
+
+
+@pytest.mark.parametrize("args", [
+    ("--show-admin-credentials",),
+    ("--port", "8001", "--show-admin-credentials"),
+    ("--name", "missing", "--show-admin-credentials"),
+    ("--name", "review", "--show-admin-credentials"),
+    ("--no-auto-admin",),
+    ("--port", "8001", "--no-auto-admin"),
+    ("--name", "review", "--stop", "--no-auto-admin"),
+])
+def test_admin_actions_refuse_canonical_or_missing_credentials(admin_launcher, args):
+    primary, checkout, env, log, _ = admin_launcher
+    record(primary, 8123, "review")
+    result = _run_mocked_launcher(checkout, env, *args)
+    assert result.returncode != 0 and not result.stdout
+    assert not log.exists() and not Path(env["COMMAND_LOG"]).exists()
+
+
+def test_canonical_start_never_probes_admin_status(admin_launcher):
+    _, checkout, env, log, _ = admin_launcher
+    result = _run_mocked_launcher(checkout, env)
+    assert result.returncode == 0, result.stderr
+    assert "show-admin-credentials" not in result.stdout
+    assert not log.exists()

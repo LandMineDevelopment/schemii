@@ -97,7 +97,7 @@
     "tests/test_android_runtime.py": {"100.64.2.3:8001": 1, "127.0.0.1:8001": 1, "8001": 1, "https://100.64.2.3:8001": 2, "https://localhost:8001": 2, "https://name.example.ts.net:443": 1, "https://phone.example.ts.net:8001": 3, "port = 5433": 1, "port=5433": 1},
     "tests/test_demo_prepare.py": {"http://localhost:8001": 1, "https://localhost:8001": 4},
     "tests/test_host_ports.py": {"--port 9157": 1, "--publish 9157": 1, "192.168.1.2:9157": 1, "HOST_PORT = 9157": 1, "SCHEMII_TEST_APP_PORT=9157": 1, "https://localhost:9157": 1, "https://some-host.invalid:9157": 1, "listen 9157": 1, "published: \"9157": 1},
-    "tests/test_instances.py": {"127.0.0.1:8101": 1, "127.0.0.1:8112": 2, "8001": 3, "https://localhost:8100": 1, "https://localhost:8102": 1, "https://localhost:8112": 1, "https://localhost:9000": 3},
+    "tests/test_instances.py": {"127.0.0.1:8101": 1, "127.0.0.1:8112": 2, "8001": 5, "localhost:8123": 1, "https://localhost:8123": 1, "https://localhost:8100": 1, "https://localhost:8102": 1, "https://localhost:8112": 1, "https://localhost:9000": 3},
     "tests/test_load_observer.py": {"https://localhost:8001": 2, "port=5432": 1},
     "tests/test_metadata_admission.py": {"https://localhost:8001": 2},
     "tests/test_postgres_gateway.py": {"port=5432": 1},

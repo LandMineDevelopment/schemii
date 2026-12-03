@@ -245,3 +245,91 @@ instance_setup_token() {
   printf 'Setup token rotated. The app reads it at startup. Refresh with ./start.sh --name %s.\n' "$instance_name"
   printf 'Existing accounts are unaffected. The setup token is inert once the first administrator exists.\n'
 }
+
+# This file is for the host operator; Compose never mounts it.
+instance_read_admin_credentials() {
+  [[ ! -L "$isolated_state/secrets" && -f "$1" && ! -L "$1" &&
+     "$(stat -c '%a' -- "$1")" == 600 ]] || return 1
+  admin_credentials="$(<"$1")"
+  [[ "$admin_credentials" =~ ^username=admin$'\n'password=[0-9a-f]{64}$ ]]
+}
+
+instance_show_admin_credentials() (
+  set +x
+  local admin_credentials
+  instance_read_admin_credentials "$isolated_state/secrets/instance_admin_credentials" ||
+    fail "saved administrator credentials are missing or invalid"
+  printf 'Keep these credentials private. They belong to instance %s.\n' "$instance_name" >&2
+  printf '%s\n' "$admin_credentials"
+)
+
+instance_admin_warning() {
+  printf 'Warning: %s The instance is running. A later start can retry automatic setup.\n' "$1" >&2
+}
+
+instance_auto_admin() (
+  set +x
+  local state response file="$SCHEMII_SECRET_DIRECTORY/instance_admin_credentials"
+  local admin_credentials token temporary_file
+  # Disable curlrc and proxies, pin localhost to loopback, and never follow redirects.
+  local -a request=(curl -q --noproxy '*' --resolve "localhost:$SCHEMII_TEST_APP_PORT:127.0.0.1"
+    --proto '=https' --insecure --fail --silent --connect-timeout 2 --max-time 8)
+  if ! state="$("${request[@]}" "$SCHEMII_STACK_ORIGIN/api/v1/auth/status" 2>/dev/null |
+    python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+if type(status) is not dict or status.get("enabled") is not True or type(status.get("setup_required")) is not bool:
+    sys.exit(1)
+print("required" if status["setup_required"] else "complete")
+' 2>/dev/null)"; then
+    instance_admin_warning "Could not read first-admin setup status."
+    return
+  fi
+  if [[ "$state" == complete ]]; then
+    if [[ -f "$file" && ! -L "$file" ]]; then
+      printf 'Administrator setup already completed.\n'
+    else
+      printf 'Accounts already exist. This launcher has no saved administrator credentials.\n'
+    fi
+    return
+  fi
+
+  if [[ ! -f "$SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE" || -L "$SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE" ]] ||
+     ! token="$(LC_ALL=C grep -aEx '[0-9a-f]{64}' -- "$SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE" 2>/dev/null)" ||
+     [[ ! "$token" =~ ^[0-9a-f]{64}$ ]]; then
+    instance_admin_warning "The saved setup token is missing or invalid."
+    return
+  fi
+  if [[ ! -e "$file" && ! -L "$file" ]]; then
+    if ! admin_credentials="$(openssl rand -hex 32 2>/dev/null)" ||
+       [[ ! "$admin_credentials" =~ ^[0-9a-f]{64}$ ]] ||
+       ! temporary_file="$(mktemp "$SCHEMII_SECRET_DIRECTORY/.instance-admin.XXXXXX" 2>/dev/null)"; then
+      instance_admin_warning "Could not generate or stage administrator credentials."
+      return
+    fi
+    trap 'rm -f -- "$temporary_file"' EXIT
+    trap 'exit 0' HUP INT TERM
+    if ! { chmod 600 "$temporary_file" &&
+           printf 'username=admin\npassword=%s\n' "$admin_credentials" > "$temporary_file" &&
+           mv -T -- "$temporary_file" "$file"; } 2>/dev/null; then
+      instance_admin_warning "Could not save administrator credentials."
+      return
+    fi
+  fi
+  if ! instance_read_admin_credentials "$file" 2>/dev/null; then
+    instance_admin_warning "Saved administrator credentials are invalid."
+    return
+  fi
+
+  # Values have been checked as hexadecimal. The shell builtin writes JSON to
+  # stdin, keeping credentials out of curl argv and away from response logging.
+  if ! response="$(printf '{"username":"admin","display_name":"Administrator","password":"%s","setup_token":"%s"}' \
+      "${admin_credentials##*password=}" "$token" |
+    "${request[@]}" --header "Origin: $SCHEMII_STACK_ORIGIN" --header 'Content-Type: application/json' \
+      --data-binary @- --output /dev/null --write-out '%{http_code}' \
+      "$SCHEMII_STACK_ORIGIN/api/v1/auth/setup" 2>/dev/null)" || [[ ! "$response" =~ ^2[0-9]{2}$ ]]; then
+    instance_admin_warning "First-admin setup request failed. Saved credentials were retained."
+    return
+  fi
+  printf 'First administrator created.\n'
+)

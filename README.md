@@ -574,12 +574,27 @@ failed starts still count. Default steady-service limits per instance are app
 2 CPUs and 2 GiB, metadata PostgreSQL 1 CPU and 1 GiB, target PostgreSQL 2 CPUs and
 2 GiB, ingress 0.5 CPU and 128 MiB, and Pi 1 CPU and 512 MiB.
 
-#### First administrator setup token
+#### First administrator setup
 
-The launcher generates a setup token once per stack and reuses the saved file on
-later starts. At the instance's `/login` page, paste the token into the first-admin
-setup form. The server accepts it only while the instance's metadata database has
-zero accounts. It becomes inert after the first administrator is created.
+After a named isolated instance becomes healthy, the launcher creates the first
+administrator, `admin`, if the database has no accounts. It saves the generated
+password before submitting setup, so a later start can retry with the same
+credentials. Existing accounts and the canonical demo are unaffected.
+
+- Use `./start.sh --name review --show-admin-credentials` to print `username=...`
+  and `password=...` to stdout. Run it privately.
+- Use `./start.sh --name review --no-auto-admin` or
+  `SCHEMII_AUTO_ADMIN=0 ./start.sh --name review` for manual setup. Then paste
+  the setup token into the first-admin form at the instance's `/login` page.
+
+The launcher prints only the path to the host-only
+`secrets/instance_admin_credentials` file, which has mode `0600`. The name and
+its database own the credentials, so moving the instance to another port keeps
+the administrator. If you change the password in the app, the saved file still
+contains the original generated value.
+
+The launcher generates the setup token once and reuses it. The token is usable
+while the database has zero accounts and becomes inert after first setup.
 
 ```bash
 ./start.sh --name review --show-setup-token

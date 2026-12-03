@@ -54,6 +54,7 @@ port_option=
 instance_name=
 destroy_data=0
 confirm_destroy=0
+no_auto_admin=0
 action_arguments=()
 while (( $# > 0 )); do
   case "$1" in
@@ -72,10 +73,12 @@ while (( $# > 0 )); do
       shift 2 ;;
     --destroy-data) destroy_data=1; shift ;;
     --yes) confirm_destroy=1; shift ;;
+    --no-auto-admin) no_auto_admin=1; shift ;;
     *) action_arguments+=("$1"); shift ;;
   esac
 done
 set -- "${action_arguments[@]}"
+if (( no_auto_admin )) && (( $# )); then fail "--no-auto-admin is only for isolated instance starts"; fi
 if (( destroy_data || confirm_destroy )); then
   [[ "${1-}" == --stop && "$destroy_data" == 1 && "$confirm_destroy" == 1 ]] ||
     fail "--destroy-data and --yes must be used together with --stop"
@@ -89,7 +92,7 @@ fi
 
 SCHEMII_STACK_PROJECT=schemii-test
 case "${1-}" in
-  --show-setup-token|--rotate-setup-token|--stop|--logs)
+  --show-admin-credentials|--show-setup-token|--rotate-setup-token|--stop|--logs)
     if [[ "$1" == --logs && -z "$instance_name" ]]; then
       # The canonical launcher still supports its existing logs command.
       SCHEMII_TEST_APP_PORT="$(normalize_port "${port_option:-${SCHEMII_TEST_APP_PORT-$CANONICAL_PORT}}")" ||
@@ -101,6 +104,10 @@ case "${1-}" in
         fail "$1 requires an explicit instance --name and takes no --port"
       source "$ROOT_DIR/dev/instances.sh"
       instance_resolve "${1#--}"
+      if [[ "$1" == --show-admin-credentials ]]; then
+        instance_show_admin_credentials
+        exit 0
+      fi
       if [[ "$1" == *-setup-token ]]; then
         instance_setup_token "${1#--}"
         exit 0
@@ -116,6 +123,7 @@ case "${1-}" in
         fail "SCHEMII_TEST_APP_PORT must be an integer from 1024 through 65535"
     fi
     if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]]; then
+      (( ! no_auto_admin )) || fail "--no-auto-admin is only for isolated instance starts"
       [[ -z "$instance_name" ]] || fail "port $CANONICAL_PORT is reserved for the canonical stack"
     elif [[ "${1-}" != -h && "${1-}" != --help ]]; then
       case "${1-}" in
@@ -127,6 +135,8 @@ case "${1-}" in
         fail "launcher timing and runtime receipts require the canonical port $CANONICAL_PORT"
       source "$ROOT_DIR/dev/instances.sh"
       if [[ "$instance_action" == start ]]; then
+        # Even an explicit bash -x must not trace instance secret generation.
+        set +x
         command -v docker >/dev/null 2>&1 || fail "Docker is not installed or is not on PATH"
         ensure_docker_access
       fi
@@ -174,9 +184,9 @@ SCHEMII_PI_PROTOTYPE_URL=http://ai-prototype-runtime:4097
 
 usage() {
   printf 'Usage: %s [--port N] [--android ACTION [ARGS] | --demo | --prepare-testing | --reset-testing SPACE | --check-testing-reset SPACE | --verify-testing [SPACE] | --prepare-testing-writable ACCOUNT | --reset-testing-writable ACCOUNT | --verify-testing-writable ACCOUNT | --backup [NEW_DIRECTORY] | --verify-backup DIRECTORY | --restore-backup-new DIRECTORY | --ai-prototype | --reset-demo [SCENARIO] | --reset-migration-demo | --list-demo-scenarios | --logs SERVICE | --test-ai-prototype | --test-ai-metadata | --remove-legacy-ai-data]\n' "$0"
-  printf '  Isolated start: [--port N|auto] [--name NAME]\n'
+  printf '  Isolated start: [--port N|auto] [--name NAME] [--no-auto-admin]\n'
   printf '  Manage: --name NAME [--logs SERVICE | --stop [--destroy-data --yes]]\n'
-  printf '  Token: --name NAME [--show-setup-token | --rotate-setup-token]\n'
+  printf '  Token: --name NAME [--show-setup-token | --rotate-setup-token | --show-admin-credentials]\n'
   printf '  Inventory: --list. --port overrides SCHEMII_TEST_APP_PORT (default %s).\n' "$CANONICAL_PORT"
 }
 
@@ -885,5 +895,12 @@ printf 'DB call map: %s/db-map\n' "$SCHEMII_STACK_ORIGIN"
 
 printf 'Accounts: %s/login (first setup token is stored in %s)\n' "$SCHEMII_STACK_ORIGIN" "$SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE"
 if [[ "$SCHEMII_TEST_APP_PORT" != "$CANONICAL_PORT" ]]; then
+  if (( no_auto_admin )) || [[ "${SCHEMII_AUTO_ADMIN-}" == 0 ]]; then
+    printf 'Automatic administrator setup is off for this start. Use the setup token for manual setup.\n'
+  else
+    instance_auto_admin
+  fi
+  printf 'Saved administrator credentials (when generated): %s/instance_admin_credentials\n' "$SCHEMII_SECRET_DIRECTORY"
+  printf 'Use ./start.sh --name %s --show-admin-credentials to display them privately.\n' "$instance_name"
   printf 'Show the saved setup token with ./start.sh --name %s --show-setup-token\n' "$instance_name"
 fi

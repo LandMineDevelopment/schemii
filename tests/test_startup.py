@@ -160,6 +160,14 @@ def _mock_launcher_environment(
         encoding="utf-8",
     )
     docker.chmod(0o755)
+    curl = bin_directory / "curl"
+    curl.write_text('''#!/bin/sh
+case "$*" in
+  */api/v1/auth/status) printf '%s\n' '{"enabled":true,"setup_required":false}' ;;
+  *) exit 97 ;;
+esac
+''')
+    curl.chmod(0o755)
     ss = bin_directory / "ss"
     ss.write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_PORT_LISTENERS"\n')
     ss.chmod(0o755)
@@ -183,12 +191,14 @@ def _mock_launcher_environment(
     return environment
 
 
-def _run_mocked_launcher(worktree: Path, environment: dict[str, str], *arguments: str) -> subprocess.CompletedProcess[str]:
+def _run_mocked_launcher(
+    worktree: Path, environment: dict[str, str], *arguments: str, trace: bool = False,
+) -> subprocess.CompletedProcess[str]:
     fake_docker = Path(environment["PATH"].split(os.pathsep, 1)[0]) / "docker"
     assert shutil.which("docker", path=environment["PATH"]) == str(fake_docker)
     assert fake_docker.parent == worktree.parent / "mock-bin"
     return subprocess.run(
-        [str(worktree / "start.sh"), *arguments],
+        [*(("bash", "-x") if trace else ()), str(worktree / "start.sh"), *arguments],
         cwd=worktree,
         env=environment,
         capture_output=True,
