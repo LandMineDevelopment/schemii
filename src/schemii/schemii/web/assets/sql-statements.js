@@ -4,11 +4,47 @@
  * parsing and execution policy remain server-authoritative.
  */
 
+// PostgreSQL accepts high-bit bytes in names. Scan UTF-16 code units so
+// offsets still match textarea selections, including after a surrogate pair.
+const nameStart = /[a-zA-Z_\u0080-\uffff]/;
+const space = /[ \t\r\n\f\v]/;
+
+function nameEnd(sql, start, allowDollar) {
+  if (start >= sql.length || !nameStart.test(sql[start])) return start;
+  let end = start + 1;
+  while (end < sql.length) {
+    const character = sql[end];
+    if (!nameStart.test(character) && !/[0-9]/.test(character) && !(allowDollar && character === "$")) break;
+    end += 1;
+  }
+  return end;
+}
+
+function lineCommentEnd(sql, start) {
+  let end = start + 2;
+  while (end < sql.length && sql[end] !== "\r" && sql[end] !== "\n") end += 1;
+  return end;
+}
+
+// E'...' keeps its escape mode across newline-separated string fragments.
+function escapeContinuation(sql, start) {
+  let newline = false;
+  let index = start;
+  while (index < sql.length) {
+    if (sql.startsWith("--", index)) index = lineCommentEnd(sql, index);
+    else if (space.test(sql[index])) {
+      if (sql[index] === "\r" || sql[index] === "\n") newline = true;
+      index += 1;
+    } else break;
+  }
+  return newline && sql[index] === "'" ? index : -1;
+}
+
 function trimmedRange(source, start, end) {
   let first = start;
   let last = end;
-  while (first < last && /\s/.test(source[first])) first += 1;
-  while (last > first && /\s/.test(source[last - 1])) last -= 1;
+  while (first < last && space.test(source[first])) first += 1;
+  while (last > first && space.test(source[last - 1])) last -= 1;
   return first < last ? { start: first, end: last, sql: source.slice(first, last) } : null;
 }
 
@@ -40,6 +76,11 @@ export function sqlStatementRanges(source) {
       if (character === quote) {
         if (next === quote) index += 1;
         else {
+          const continuation = escapeString ? escapeContinuation(sql, index + 1) : -1;
+          if (continuation !== -1) {
+            index = continuation;
+            continue;
+          }
           quote = null;
           escapeString = false;
         }
@@ -59,8 +100,7 @@ export function sqlStatementRanges(source) {
       continue;
     }
     if (character === "-" && next === "-") {
-      const newline = sql.indexOf("\n", index + 2);
-      index = newline === -1 ? sql.length : newline;
+      index = lineCommentEnd(sql, index);
       continue;
     }
     if (character === "/" && next === "*") {
@@ -68,19 +108,27 @@ export function sqlStatementRanges(source) {
       index += 1;
       continue;
     }
+    if ((character === "e" || character === "E") && next === "'") {
+      quote = "'";
+      escapeString = true;
+      index += 1;
+      continue;
+    }
+    // Consume the whole identifier before checking for a dollar delimiter
+    // or an E prefix. Tags follow the same name rules except for embedded $.
+    if (nameStart.test(character)) {
+      index = nameEnd(sql, index, true) - 1;
+      continue;
+    }
     if (character === "'" || character === '"') {
       quote = character;
-      escapeString = character === "'"
-        && index > 0
-        && /[eE]/.test(sql[index - 1])
-        && (index < 2 || !/[\w$]/.test(sql[index - 2]));
       continue;
     }
     if (character === "$") {
-      const match = sql.slice(index).match(/^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/);
-      if (match) {
-        dollarQuote = match[0];
-        index += dollarQuote.length - 1;
+      const end = nameEnd(sql, index + 1, false);
+      if (sql[end] === "$") {
+        dollarQuote = sql.slice(index, end + 1);
+        index = end;
         continue;
       }
     }

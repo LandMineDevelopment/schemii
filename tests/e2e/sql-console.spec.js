@@ -206,15 +206,22 @@ test("selection, cursor, and Run all target the intended statements", async ({ p
   await page.goto(`/?workspace=${workspace.id}&layer=sql`);
 
   const editor = page.getByRole("textbox", { name: "Unsaved SQL draft" });
-  const sql = "SELECT 11 AS marker;\nSELECT 22 AS marker;\nSELECT 33 AS marker;";
+  const sql = "SELECT 11 AS marker$tag$value;\nSELECT $body$22; still quoted$body$ AS marker;\nSELECT 33 AS marker;";
   await editor.fill(sql);
   await expect(page.getByRole("button", { name: "Run current statement" })).toBeEnabled();
+  await editor.evaluate(node => node.setSelectionRange(0, 0));
+  await editor.press("Control+Enter");
+  await expect(page.locator(".sql-result-card tbody")).toContainText("11");
+  await expect(page.locator(".sql-result-tab")).toHaveCount(1);
+
+  await page.getByRole("button", { name: "Editor" }).click();
   await editor.evaluate((node, cursor) => {
     node.setSelectionRange(cursor, cursor);
     node.dispatchEvent(new Event("select", { bubbles: true }));
-  }, sql.indexOf("22"));
+  }, sql.indexOf("still quoted"));
   await editor.press("Control+Enter");
-  await expect(page.locator(".sql-result-card tbody")).toContainText("22");
+  await expect(page.locator(".sql-result-card tbody")).toContainText("22; still quoted");
+  await expect(page.locator(".sql-result-tab")).toHaveCount(1);
   await expect(page.locator(".sql-result-card tbody")).not.toContainText("11");
 
   await page.getByRole("button", { name: "Editor" }).click();
