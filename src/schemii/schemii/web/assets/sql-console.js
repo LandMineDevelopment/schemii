@@ -1621,6 +1621,20 @@ export function createSqlConsole({
     renderResults();
   });
   results.tabIndex = 0;
+  // The workspace switches panes both from the headers and from Console
+  // actions. Follow its disclosure state, including the initial collapsed pane.
+  const resultsPanel = results.parentElement;
+  const resultsToggle = resultsPanel?.querySelector("#show-sql-results");
+  if (resultsToggle) {
+    const syncResultsAccess = () => {
+      const collapsed = resultsToggle.getAttribute("aria-expanded") !== "true";
+      for (const child of resultsPanel.children) {
+        if (!child.contains(resultsToggle)) child.inert = collapsed;
+      }
+    };
+    syncResultsAccess();
+    new MutationObserver(syncResultsAccess).observe(resultsToggle, { attributes: true, attributeFilter: ["aria-expanded"] });
+  }
   installAutoPageLoader({
     container: results,
     canLoad: () => {

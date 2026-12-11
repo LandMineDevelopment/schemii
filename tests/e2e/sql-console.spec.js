@@ -347,6 +347,15 @@ test("result paging pauses for a keyboard retry and returns to the editor after 
   const sql = "SELECT generate_series(1, 250);";
   await editor.fill(sql);
   await expect(page.getByRole("button", { name: "Run current statement" })).toBeEnabled();
+  const resultsToggle = page.locator("#show-sql-results");
+  const checkCollapsedTabOrder = async () => {
+    await expect(resultsToggle).toHaveAttribute("aria-expanded", "false");
+    await resultsToggle.focus();
+    await expect(resultsToggle).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(page.locator(".sql-results-panel :focus")).toHaveCount(0);
+  };
+  await checkCollapsedTabOrder();
   await editor.press("Control+Enter");
   const results = page.locator("#sql-results");
   const rows = results.locator("tbody tr");
@@ -380,6 +389,13 @@ test("result paging pauses for a keyboard retry and returns to the editor after 
   else await openEditor.press("Enter");
   await expect(editor).toBeFocused();
   await expect(editor).toHaveValue(sql);
+  await checkCollapsedTabOrder();
+  await resultsToggle.press("Enter");
+  await expect(resultsToggle).toHaveAttribute("aria-expanded", "true");
+  await results.focus();
+  await expect(results).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(openEditor).toBeFocused();
   expect(cursors).toHaveLength(3);
   expect(cursors[2]).not.toBe(cursors[1]);
 });
