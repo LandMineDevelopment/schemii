@@ -181,9 +181,13 @@ class Conversations:
                 progress["stages"].append(stage)
             stage.update(label=label,state="running")
 
-    def _finish_progress(self, owner, chat_id, state):
-        active=self.active.get((owner,chat_id))
-        if not active or not active.get("progress"): return
+    def _release_turn(self, owner, chat_id, turn_id, state):
+        """Release the matching slot under self.lock before caching final progress."""
+        active = self.active.get((owner, chat_id))
+        if not active or active["turnId"] != turn_id:
+            return
+        del self.active[owner, chat_id]
+        if not active.get("progress"): return
         progress=deepcopy(active["progress"])
         progress.update(state=state,finishedAt=now())
         for stage in progress["stages"]:
@@ -275,8 +279,7 @@ class Conversations:
                     current.update(status="idle",pending=None,error="Permissions or model changed. Send a message to continue with the new settings.")
                 self._message(current,"system","Assistant model or permissions changed. Current permissions apply immediately.")
             updated=self.store.update(owner,chat_id,change,body["expectedRevision"])
-            self._finish_progress(owner,chat_id,"cancelled")
-            self.active.pop((owner,chat_id),None)
+            self._release_turn(owner, chat_id, value.get("turnId"), "cancelled")
             self.continuations.pop((owner,chat_id),None)
         self._query_cancellation.cancel(owner, chat_id, value.get("turnId"))
         if value["status"] == "working" and self.runtime: self.runtime.cancel(owner,value.get("turnId"))
@@ -286,8 +289,7 @@ class Conversations:
         self._get(owner,chat_id,scope)
         with self.lock:
             value=self.store.update(owner,chat_id,lambda v:v.update(status="idle",pending=None,error=None))
-            self._finish_progress(owner,chat_id,"cancelled")
-            self.active.pop((owner,chat_id),None)
+            self._release_turn(owner, chat_id, value.get("turnId"), "cancelled")
             self.continuations.pop((owner,chat_id),None)
         self._query_cancellation.cancel(owner, chat_id, value.get("turnId"))
         if self.runtime and value.get("turnId"): self.runtime.cancel(owner,value["turnId"])
@@ -426,27 +428,37 @@ class Conversations:
         return results,sensitive
 
     def run(self, owner, chat_id, turn_id, approved_actions=None, rejected=False):
+        state = "failed"
         try:
-            with self._query_cancellation.scope(owner, chat_id, turn_id,
-                    is_authorized=lambda: self._authorized(owner, chat_id, turn_id)):
-                return self._run(owner, chat_id, turn_id, approved_actions, rejected)
-        except PostgresConsoleCancelledError:
-            self._close_turn(owner,chat_id,turn_id)
-            return
+            try:
+                with self._query_cancellation.scope(owner, chat_id, turn_id,
+                        is_authorized=lambda: self._authorized(owner, chat_id, turn_id)):
+                    self._run(owner, chat_id, turn_id, approved_actions, rejected)
+            except PostgresConsoleCancelledError:
+                # Authority can be revoked before the query scope even opens.
+                pass
+            state = self._terminal_state(owner, chat_id, turn_id)
+        finally:
+            # No storage access here: a failed terminal write must keep its
+            # original exception and leave durable recovery to cancel/restart.
+            with self.lock:
+                self._release_turn(owner, chat_id, turn_id, state)
 
-    def _close_turn(self, owner, chat_id, turn_id):
+    def _terminal_state(self, owner, chat_id, turn_id):
         with self.lock:
             if self.active.get((owner,chat_id),{}).get("turnId") != turn_id:
-                return
+                return "cancelled"
             current=self.store.get(owner,chat_id)
-            if not self._authorized(owner,chat_id,turn_id) and current["status"] in {"working","waiting_approval"}:
+            if current.get("turnId") != turn_id:
+                return "cancelled"
+            if current["status"] in {"working","waiting_approval"} and not self._authorized(owner,chat_id,turn_id):
                 current=self.store.update(owner,chat_id,lambda value:value.update(
-                    status="failed",pending=None,error="Resource access changed. Reload it before retrying."))
+                    status="failed",pending=None,error="Resource access changed. Reload it before retrying."),
+                    current["revision"])
                 self.continuations.pop((owner,chat_id),None)
-            self._finish_progress(owner,chat_id,{
+            return {
                 "idle":"completed","waiting_approval":"waiting_approval","failed":"failed"
-            }.get(current["status"],"cancelled"))
-            self.active.pop((owner,chat_id),None)
+            }.get(current["status"],"cancelled")
 
     def _run(self, owner, chat_id, turn_id, approved_actions=None, rejected=False):
         sensitive=False
@@ -585,8 +597,6 @@ class Conversations:
             with self.lock:
                 if self._authorized(owner,chat_id,turn_id):
                     self.store.update(owner,chat_id,lambda v:v.update(status="failed",pending=None,error=message))
-        finally:
-            self._close_turn(owner,chat_id,turn_id)
 
     def maintain(self):
         self.store.prune()

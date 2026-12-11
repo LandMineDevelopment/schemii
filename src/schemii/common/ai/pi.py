@@ -79,7 +79,9 @@ class PiRuntime:
         self.instance_store, self.auth = instance_store, auth
         self.policy = policy or AiPolicy()
         self._open = opener
-        self._identities = set()
+        # Each active lease tracks the highest generation revoked while it
+        # was loading credentials, before Pi could receive a cancellation.
+        self._identities: dict[tuple[str, str], int] = {}
         self._identity_lock = threading.Lock()
         self._catalog_lock = threading.Lock()
         self._supported = None
@@ -95,9 +97,11 @@ class PiRuntime:
     def _account_catalog(self, owner, provider_id, generation):
         now = time.monotonic()
         with self._catalog_lock:
+            # A status snapshot can predate a concurrent reconnect. Only prune
+            # older generations and always serve the exact observed generation.
             self._account_catalogs = {key: value for key, value in self._account_catalogs.items()
                 if now - value["updated"] < self.policy.catalog_max_stale_seconds
-                and (key[:2] != (owner, provider_id) or key[2] == generation)}
+                and (key[:2] != (owner, provider_id) or key[2] >= generation)}
             return self._account_catalogs.get((owner, provider_id, generation), {})
 
     def _refresh_account_catalog(self, owner, metadata):
@@ -112,11 +116,12 @@ class PiRuntime:
             with self._identity_lock:
                 if identity in self._identities:
                     raise PiError("busy")
-                self._identities.add(identity)
+                self._identities[identity] = 0
                 acquired = True
             record = self.store.get(owner, credential_id)
             if record is None or record["generation"] != generation:
                 raise PiError("credentials_changed")
+            self._check_revocation(identity, generation)
             reply = self.client.call("/models/refresh", {
                 "owner": owner, "providerId": provider_id, "credentialId": credential_id,
                 "generation": generation, "credential": record["credential"],
@@ -152,7 +157,7 @@ class PiRuntime:
         finally:
             if acquired:
                 with self._identity_lock:
-                    self._identities.discard(identity)
+                    del self._identities[identity]
         # Late discovery must not restore a disconnected/replaced account's list.
         current = next((row for row in self.store.list(owner)
                         if row["credential_id"] == credential_id and row.get("connected")), None)
@@ -166,8 +171,9 @@ class PiRuntime:
         generations = {row["provider_id"]: row["generation"] for row in credentials if row.get("connected")}
         with self._catalog_lock:
             self._model_denials = {key: until for key, until in self._model_denials.items()
-                if until > current and (key[0] != owner or generations.get(key[1], 0) == key[2])}
-            return {(key[1], key[3]) for key in self._model_denials if key[0] == owner}
+                if until > current and (key[0] != owner or key[2] >= generations.get(key[1], 0))}
+            return {(key[1], key[3]) for key in self._model_denials
+                    if key[0] == owner and key[2] == generations.get(key[1], 0)}
 
     def _deny_model(self, owner, provider_id, model_id, generation):
         with self._catalog_lock:
@@ -228,7 +234,8 @@ class PiRuntime:
                 if records:
                     with ThreadPoolExecutor(max_workers=2) as pool:
                         results = list(pool.map(lambda row: self._refresh_account_catalog(owner, row), records))
-                        refresh_results = {row["provider_id"]: result for row, result in zip(records, results)}
+                        refresh_results = {(row["provider_id"], row["generation"]): result
+                                           for row, result in zip(records, results)}
                 credentials = self.store.list(owner)
             connected = {row["provider_id"] for row in credentials if row.get("connected")}
             instance_grants = {}
@@ -259,8 +266,9 @@ class PiRuntime:
             for provider_id, name in (("openai-codex", "ChatGPT Codex"),
                                       ("openai", "OpenAI"), ("opencode", "OpenCode Zen"),
                                       (self.SHARED_CODEX_ID, "Shared ChatGPT Codex")):
-                account = self._account_catalog(owner, provider_id, generations.get(provider_id, 0))
-                refresh_error = refresh_results.get(provider_id, {}).get("error")
+                generation = generations.get(provider_id, 0)
+                account = self._account_catalog(owner, provider_id, generation)
+                refresh_error = refresh_results.get((provider_id, generation), {}).get("error")
                 ids = account.get("ids")
                 if time.monotonic() - account.get("success", 0) >= self.policy.catalog_max_stale_seconds:
                     ids = None
@@ -375,7 +383,7 @@ class PiRuntime:
         with self._identity_lock:
             if identity in self._identities:
                 raise PiError("busy", status=429)
-            self._identities.add(identity)
+            self._identities[identity] = 0
         record = None
         try:
             record = self.instance_store.credential("openai-codex")
@@ -418,7 +426,7 @@ class PiRuntime:
             if record is not None:
                 record["credential"].clear()
             with self._identity_lock:
-                self._identities.discard(identity)
+                del self._identities[identity]
 
     def instance_codex_catalog(self):
         generation = self.instance_store.generation("openai-codex") if self.instance_store else 0
@@ -430,13 +438,31 @@ class PiRuntime:
         return {"verifiedModels": [], "catalogCheckedAt": None}
 
     def disconnect(self, owner, credential_id="codex-prototype"):
-        self.store.delete(owner, credential_id)
-        self._denied_models(owner, self.store.list(owner))
+        revoked = self.store.delete(owner, credential_id)
+        if revoked is not None:
+            self.invalidate_credential(owner, credential_id, revoked)
+
+    def _check_revocation(self, identity, generation):
+        with self._identity_lock:
+            if generation <= self._identities[identity]:
+                raise PiError("credentials_changed", status=409)
+
+    def invalidate_credential(self, owner, credential_id, revoked):
+        """Stop work through the generation retired by a committed replacement or delete."""
+        identity = (owner, credential_id)
+        with self._identity_lock:
+            if identity in self._identities:
+                self._identities[identity] = max(self._identities[identity], revoked)
         provider_id = {"codex-prototype": "openai-codex", "openai": "openai"}.get(credential_id)
-        if provider_id:
-            self._account_catalog(owner, provider_id, 0)
+        with self._catalog_lock:
+            for cache in (self._account_catalogs, self._model_denials):
+                for key in list(cache):
+                    if key[:2] == (owner, provider_id) and key[2] <= revoked:
+                        del cache[key]
         try:
-            self.client.call("/credentials/remove", {"owner": owner, "credentialId": credential_id})
+            self.client.call("/credentials/remove", {
+                "owner": owner, "credentialId": credential_id, "generation": revoked,
+            })
         except Exception:
             pass  # Persisted generation fencing still rejects every late completion.
 
@@ -455,14 +481,14 @@ class PiRuntime:
                 raise PiError("busy", status=429, limit_event=LimitEventNotice(
                     "ai_provider_credential", "credential_overlap_guard", 1, 1))
             if identity[1]:
-                self._identities.add(identity)
+                self._identities[identity] = 0
         try:
             return self._run(owner, turn_id, provider_id, model_id, system, prompt,
                              tools, on_text, is_authorized, messages, reasoning_effort, zen_scope)
         finally:
             with self._identity_lock:
                 if identity[1]:
-                    self._identities.discard(identity)
+                    del self._identities[identity]
 
     def _run(self, owner, turn_id, provider_id, model_id, system, prompt, tools,
              on_text, is_authorized, messages, reasoning_effort="default", zen_scope=None):
@@ -532,6 +558,8 @@ class PiRuntime:
                         raise PiError("credentials_changed", status=409)
             if not is_authorized():
                 raise PiError("permission_changed", status=409)
+            if record and instance_scope is None:
+                self._check_revocation((owner, credential_id), record["generation"])
 
         def persist(event):
             if record and instance_scope is not None and provider_id == self.SHARED_CODEX_ID and "credential" in event:
@@ -553,10 +581,10 @@ class PiRuntime:
         timer = threading.Timer(self.policy.provider_timeout_seconds, lambda: self.cancel(owner, turn_id))
         timer.daemon = True
         try:
-            authority()
             request = Request(self.client.url + "/turns", data=json.dumps(body).encode(),
                               headers={"Authorization": "Bearer " + self.client._secret,
                                        "Content-Type": "application/json", "Accept": "application/x-ndjson"})
+            authority()
             timer.start()
             deadline = time.monotonic() + self.policy.provider_timeout_seconds + 10
             # Native replay context has its own bound. Terminal JSON also repeats
