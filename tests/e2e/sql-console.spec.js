@@ -357,8 +357,13 @@ test("result paging pauses for a keyboard retry and returns to the editor after 
   await expect(retry).toBeVisible();
   await expect(rows).toHaveCount(100);
   await retry.scrollIntoViewIfNeeded();
-  await expect(retry).toBeInViewport({ ratio: 1 });
-  if (isMobile) expect((await retry.boundingBox()).height).toBeGreaterThanOrEqual(40);
+  // At the touch viewport edge a fully visible 40px control can round down
+  // by a fraction of a CSS pixel. Also check that the button receives taps.
+  await expect(retry).toBeInViewport({ ratio: isMobile ? 0.99 : 1 });
+  if (isMobile) {
+    expect((await retry.boundingBox()).height).toBeGreaterThanOrEqual(40);
+    await retry.tap({ trial: true });
+  }
   await retry.press("Enter");
   await expect(rows).toHaveCount(200);
   await expect(results).toBeFocused();
