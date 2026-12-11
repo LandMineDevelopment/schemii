@@ -328,6 +328,57 @@ test("large query results append cursor pages automatically near the scroll boun
   await expect(page.locator("[data-result-progress]")).toHaveText("250 rows loaded · end of result");
 });
 
+test("result paging pauses for a keyboard retry and returns to the editor after expiry", async ({ page, request, isMobile }) => {
+  const workspace = await databaseWorkspace(request);
+  const cursors = [];
+  await page.route(/\/console\/executions\/[^/]+\/results\/[^/?]+\?cursor=/, route => {
+    cursors.push(new URL(route.request().url()).searchParams.get("cursor"));
+    if (cursors.length === 2) return route.continue();
+    const expired = cursors.length > 2;
+    return route.fulfill({
+      status: expired ? 410 : 503,
+      json: { error: expired
+        ? { code: "console_result_gone", message: "Cursor expired" }
+        : { code: "console_storage_unavailable", message: "Temporarily unavailable", retryable: true } },
+    });
+  });
+  await page.goto(`/?workspace=${workspace.id}&layer=sql`);
+  const editor = page.getByRole("textbox", { name: "Unsaved SQL draft" });
+  const sql = "SELECT generate_series(1, 250);";
+  await editor.fill(sql);
+  await expect(page.getByRole("button", { name: "Run current statement" })).toBeEnabled();
+  await editor.press("Control+Enter");
+  const results = page.locator("#sql-results");
+  const rows = results.locator("tbody tr");
+  await expect(rows).toHaveCount(100);
+  await results.focus();
+  await results.press("End");
+  const retry = results.getByRole("button", { name: "Retry page" });
+  await expect(retry).toBeVisible();
+  await expect(rows).toHaveCount(100);
+  await retry.scrollIntoViewIfNeeded();
+  await expect(retry).toBeInViewport({ ratio: 1 });
+  if (isMobile) expect((await retry.boundingBox()).height).toBeGreaterThanOrEqual(40);
+  await retry.press("Enter");
+  await expect(rows).toHaveCount(200);
+  await expect(results).toBeFocused();
+  await expect(retry).toHaveCount(0);
+  expect(cursors).toHaveLength(2);
+  expect(cursors[1]).toBe(cursors[0]);
+
+  await results.press("End");
+  await expect(results).toContainText("Run the query again");
+  await expect(rows).toHaveCount(200);
+  await expect(retry).toHaveCount(0);
+  const openEditor = results.getByRole("button", { name: "Open editor" });
+  if (isMobile) await openEditor.tap();
+  else await openEditor.press("Enter");
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveValue(sql);
+  expect(cursors).toHaveLength(3);
+  expect(cursors[2]).not.toBe(cursors[1]);
+});
+
 test("write mode retains changes until a confirmed rollback", async ({ page, request }) => {
   const workspace = await databaseWorkspace(request);
   await page.goto(`/?workspace=${workspace.id}&layer=sql`);

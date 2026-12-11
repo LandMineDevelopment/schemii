@@ -99,6 +99,11 @@ function executionActive(execution) {
   return Boolean(execution && !TERMINAL_EXECUTION_STATUSES.has(execution.status));
 }
 
+function resultUnavailable(error) {
+  return [404, 410].includes(error.status)
+    || ["console_result_gone", "console_result_replay_required", "console_execution_not_found"].includes(error.code);
+}
+
 function selectedSource(draft, all = false) {
   return sqlForRun(draft.value, draft.selectionStart, draft.selectionEnd, { all });
 }
@@ -905,18 +910,17 @@ export function createSqlConsole({
       element("span", { text: summary.rowCount == null ? "Paged result" : `${summary.rowCount} ${summary.rowCount === 1 ? "row" : "rows"}` }),
     ]));
     if (tab.pageError) {
-      const retry = element("button", { type: "button", text: "Retry result page" });
-      retry.addEventListener("click", () => { if (!operationActive()) void loadTabFirstPage(tab, generation); });
-      card.append(statePanel("FETCH ERROR", "Could not fetch result page", tab.pageError.message, { error: true }), retry);
+      const message = resultUnavailable(tab.pageError) ? "This result is unavailable. Run the query again." : tab.pageError.message;
+      card.append(statePanel("FETCH ERROR", "Could not fetch result page", message, { error: true }));
+      appendPageRecovery(card, tab.pageError, "Retry result page", () => loadTabFirstPage(tab, generation));
     } else if (!page) card.append(statePanel("…", "Loading retained result", "Reading the first result page from the server."));
     else if (!page.rows.length) card.append(statePanel("0", "No rows returned", "PostgreSQL returned the column shape without any records."));
     else card.append(createDataGrid({ columns: page.columns, rows: page.rows, className: "sql-result-viewport" }));
     if (page) {
       const footer = element("footer");
-      footer.append(element("span", {
-        text: resultProgressText(summary, page),
-        attrs: { "data-result-progress": "" },
-      }));
+      const progress = element("div", { attrs: { "data-result-progress": "", role: "status" } });
+      renderResultProgress(progress, tab);
+      footer.append(progress);
       const actions = element("div", { className: "sql-result-actions" });
       const exportButton = createIconButton({
         icon: "download",
@@ -932,6 +936,36 @@ export function createSqlConsole({
     replace(results, card);
   }
 
+  function appendPageRecovery(container, error, retryLabel, retry) {
+    const expired = resultUnavailable(error);
+    if (expired && !onPaneRequest) return;
+    const button = element("button", { type: "button", className: "ui-button compact", text: expired ? "Open editor" : retryLabel });
+    button.addEventListener("click", () => {
+      if (expired) onPaneRequest("editor");
+      else if (!busy && !operationActive()) {
+        if (document.activeElement === button) results.focus({ preventScroll: true });
+        void retry();
+      }
+    });
+    container.append(button);
+  }
+
+  function renderResultProgress(progress, tab) {
+    const { page, summary, pagingError } = tab;
+    if (pagingError) {
+      const message = resultUnavailable(pagingError)
+        ? "Page expired or unavailable. Run the query again."
+        : "Could not load more rows.";
+      replace(progress, element("small", { text: `${page.rows.length} rows loaded. ${message} ` }));
+      appendPageRecovery(progress, pagingError, "Retry page", () => {
+        if (tab.pagingError === pagingError && activeResultTab() === tab) return loadMore(tab);
+      });
+      return;
+    }
+    const text = tab.loadingMore ? "Loading more rows…" : resultProgressText(summary, page);
+    replace(progress, element("span", { text }));
+  }
+
   function resultProgressText(summary, page) {
     const count = page.rows.length;
     if (page.nextCursor) return summary.rowCount == null ? `${count} rows loaded · scroll for more` : `${count} of ${summary.rowCount} rows loaded · scroll for more`;
@@ -941,11 +975,11 @@ export function createSqlConsole({
     return summary.rowCount == null ? `${count} rows loaded · end of result` : `${count} of ${summary.rowCount} rows loaded`;
   }
 
-  function activePagedResultTab() {
+  function activeResultTab() {
     const query = activeQuery();
     if (!query) return null;
     const tab = query.resultTabs.find(item => item.id === query.activeResultTabId);
-    return tab?.kind === "result" && tab.page?.nextCursor ? tab : null;
+    return tab?.kind === "result" ? tab : null;
   }
 
   async function loadSettings(runGeneration) {
@@ -1271,35 +1305,39 @@ export function createSqlConsole({
   async function loadMore(tab) {
     const current = workspace();
     const page = tab?.page;
-    if (!current || !tab?.executionId || !page?.nextCursor || busy) return;
+    if (!current || !tab?.executionId || !page?.nextCursor || busy || operationActive()) return;
     const requestedGeneration = generation;
-    const requestedWorkspaceId = current.id;
-    const requestedQueryId = activeQueryId;
-    const requestedTabId = tab.id;
-    const requestedCursor = page.nextCursor;
-    const progress = results.querySelector("[data-result-progress]");
-    if (progress) progress.textContent = `Loading rows ${page.rows.length + 1}–${tab.summary.rowCount == null ? page.rows.length + 100 : Math.min(page.rows.length + 100, tab.summary.rowCount)}…`;
+    const stillCurrent = () => generation === requestedGeneration && workspace()?.id === current.id
+      && activeQuery()?.resultTabs.includes(tab);
+    const updateProgress = () => {
+      if (activeResultTab() !== tab) return;
+      const progress = results.querySelector("[data-result-progress]");
+      if (progress) renderResultProgress(progress, tab);
+    };
+    tab.pagingError = null;
+    tab.loadingMore = true;
     busy = true;
+    updateProgress();
     updateControls();
     try {
-      const next = await duringOperation(tab.executionId, () => api.getConsoleResultPage(current.id, tab.executionId, tab.summary.id, { cursor: requestedCursor }));
-      if (generation !== requestedGeneration || workspace()?.id !== requestedWorkspaceId) return;
-      const stillActive = activeQueryId === requestedQueryId && activeQuery()?.activeResultTabId === requestedTabId;
+      const next = await duringOperation(tab.executionId, () => api.getConsoleResultPage(current.id, tab.executionId, tab.summary.id, { cursor: page.nextCursor }));
+      if (!stillCurrent()) return;
+      const stillActive = activeResultTab() === tab;
       const viewport = stillActive ? results.querySelector(".sql-result-viewport") : null;
       const merged = appendDataGridPage(viewport, page, next);
       tab.page = merged.page;
-      if (!stillActive) return;
-      if (!merged.appended) {
-        renderResults();
-        return;
-      }
-      if (progress) progress.textContent = resultProgressText(tab.summary, tab.page);
+      if (stillActive && !merged.appended) renderResults();
     } catch (error) {
-      if (progress) progress.textContent = resultProgressText(tab.summary, page);
-      onError(error);
+      if (!stillCurrent()) return;
+      tab.pagingError = error;
+      if (activeResultTab() === tab) onError(error);
     } finally {
-      busy = false;
-      updateControls();
+      tab.loadingMore = false;
+      if (generation === requestedGeneration) {
+        busy = false;
+        updateProgress();
+        updateControls();
+      }
     }
   }
 
@@ -1527,6 +1565,7 @@ export function createSqlConsole({
     generation += 1;
     stopPolling();
     execution = null;
+    operationExecutionId = null;
     transaction = null;
     busy = false;
     mode = "managed_read";
@@ -1581,10 +1620,14 @@ export function createSqlConsole({
     query.activeResultTabId = query.resultTabs[(index + delta + query.resultTabs.length) % query.resultTabs.length].id;
     renderResults();
   });
+  results.tabIndex = 0;
   installAutoPageLoader({
     container: results,
-    canLoad: () => Boolean(!busy && activePagedResultTab()),
-    loadNext: () => loadMore(activePagedResultTab()),
+    canLoad: () => {
+      const tab = activeResultTab();
+      return Boolean(tab?.page?.nextCursor && !tab.pagingError && !busy && !operationActive());
+    },
+    loadNext: () => loadMore(activeResultTab()),
   });
   for (const eventName of ["input", "select", "click", "keyup"]) {
     draft.addEventListener(eventName, updateControls);
