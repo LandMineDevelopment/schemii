@@ -400,14 +400,18 @@ def test_local_feedback_cli_runs_owned_node_and_keeps_browser_pending(repository
     bin_directory.mkdir()
     npm = bin_directory / "npm"
     npm.write_text(
-        f"#!{sys.executable}\nimport json,pathlib,sys\n"
+        f"#!{sys.executable}\nimport json,os,pathlib,sys\n"
         "assert sys.argv[1:] == ['test']\n"
+        "assert 'SCHEMII_TEST_SOURCE_DSN' not in os.environ\n"
+        "assert 'SCHEMII_DEVOPS280_POSTGRES' not in os.environ\n"
         "pathlib.Path('executed.json').write_text(json.dumps(sys.argv[1:]))\n"
     )
     npm.chmod(0o755)
     environment = {
         **os.environ,
         "PATH": str(bin_directory) + os.pathsep + os.environ["PATH"],
+        "SCHEMII_TEST_SOURCE_DSN": "private-source-sentinel",
+        "SCHEMII_DEVOPS280_POSTGRES": "1",
     }
     for key in (
         "SCHEMII_E2E_BOOTSTRAP",
@@ -431,6 +435,7 @@ def test_local_feedback_cli_runs_owned_node_and_keeps_browser_pending(repository
         check=False,
     )
     assert result.returncode == 0, result.stderr
+    assert "private-source-sentinel" not in result.stdout + result.stderr
     assert json.loads((root / "executed.json").read_text()) == ["test"]
     assert "full acceptance is not established" in result.stdout
     assert "Required pending acceptance layers: browser" in result.stdout
@@ -832,6 +837,8 @@ def test_local_configured_pg_runs_before_missing_browser_boundary(
 ):
     monkeypatch.setenv("SCHEMII_TEST_METADATA_DSN", "owned-test-dsn")
     monkeypatch.setenv("SCHEMII_TEST_METADATA_PASSWORD", "owned-test-password")
+    monkeypatch.setenv("SCHEMII_TEST_SOURCE_DSN", "owned-source-dsn")
+    monkeypatch.setenv("SCHEMII_TEST_SOURCE_PASSWORD", "owned-source-password")
     for name in (
         "SCHEMII_E2E_BOOTSTRAP",
         "SCHEMII_E2E_CREDENTIALS_FILE",
@@ -2201,7 +2208,7 @@ def test_local_cli_executes_native_document_validation_first_and_stops_on_failur
     original_run = subprocess.run
     executed = []
 
-    def run(argv, *, cwd, check):
+    def run(argv, *, cwd, check, env):
         executed.append(argv)
         if len(executed) == 1:
             assert argv[0] == sys.executable
@@ -2215,6 +2222,7 @@ def test_local_cli_executes_native_document_validation_first_and_stops_on_failur
                 [argv[0], "-S", str(ROOT / argv[1]), *argv[2:]],
                 cwd=cwd,
                 check=check,
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=10,

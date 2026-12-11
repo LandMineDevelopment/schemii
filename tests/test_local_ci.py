@@ -16,6 +16,21 @@ import pytest
 from scripts.ci import local_ci as runner
 
 
+POSTGRES_INPUTS = {
+    "SCHEMII_TEST_METADATA_DSN": "private-metadata-dsn",
+    "SCHEMII_TEST_METADATA_PASSWORD": "private-metadata-password",
+    "SCHEMII_TEST_SOURCE_DSN": "private-source-dsn",
+    "SCHEMII_TEST_SOURCE_PASSWORD": "private-source-password",
+}
+DEVOPS_INPUTS = {
+    "SCHEMII_DEVOPS278_FIXTURE": "private-storage-marker",
+    "SCHEMII_DEVOPS279_FIXTURE": "private-import-marker",
+    "SCHEMII_DEVOPS280_DASHBOARD_TARGET": "private-dashboard-target",
+    "SCHEMII_DEVOPS280_POSTGRES": "1",
+    "SCHEMII_DEVOPS307_FIXTURE": "private-queue-marker",
+}
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
 
@@ -45,8 +60,8 @@ def repository(tmp_path, monkeypatch, ambient_secret_directory):
     for name in runner.SCOPE_ENV:
         monkeypatch.delenv(name, raising=False)
     for name in (
-        "SCHEMII_TEST_METADATA_DSN",
-        "SCHEMII_TEST_METADATA_PASSWORD",
+        *POSTGRES_INPUTS,
+        *DEVOPS_INPUTS,
         "SCHEMII_E2E_BASE_URL",
         "SCHEMII_TEST_APP_PORT",
         "SCHEMII_E2E_BOOTSTRAP",
@@ -237,6 +252,28 @@ def test_zero_child_exit_without_usable_evidence_is_incomplete(
     assert receipt["pending_layers"] == ["node"]
 
 
+@pytest.mark.parametrize("damage", ["early-footer", "after-pass"])
+def test_zero_exit_cannot_validate_impossible_attempts(repository, monkeypatch, damage):
+    def invoke(root, command, environment, lease=None):
+        start, plan, first, end = records(environment)
+        raw = (
+            [start, plan, end, first]
+            if damage == "early-footer"
+            else [start, plan, first, dict(first, attempt=1, outcome="failed"), end]
+        )
+        Path(environment["CI_TELEMETRY_FILE"]).write_text(
+            "".join(json.dumps(record) + "\n" for record in raw)
+        )
+        return 0
+
+    monkeypatch.setattr(runner, "invoke", invoke)
+    code, path, receipt = execute(repository)
+    assert code == 1 and receipt["acceptance"] is False
+    assert receipt["reason"] == "invalid-or-missing-evidence"
+    raw = path.parent / receipt["commands"][0]["timing_evidence"]
+    assert raw.is_file() and not raw.with_suffix(".summary.json").exists()
+
+
 @pytest.mark.parametrize("when", ["since-planning", "during-command"])
 def test_changed_source_cannot_supply_acceptance(repository, monkeypatch, when):
     plan = selected(repository)
@@ -297,15 +334,15 @@ def test_one_postgres_prerequisite_cannot_turn_skips_into_acceptance(
 
 
 def test_real_postgres_skip_cannot_supply_acceptance(repository, monkeypatch):
-    monkeypatch.setenv("SCHEMII_TEST_METADATA_DSN", "owned-disposable-db")
-    monkeypatch.setenv("SCHEMII_TEST_METADATA_PASSWORD", "private-db-password")
+    for name, value in POSTGRES_INPUTS.items():
+        monkeypatch.setenv(name, value)
     controlled(monkeypatch, skipped=True)
     code, path, receipt = execute(
         repository, selected(repository, "full", [runner.planner.POSTGRES_COMMAND])
     )
     assert code == 1 and receipt["status"] == "incomplete"
     assert receipt["acceptance"] is False
-    assert "private-db-password" not in path.read_text()
+    assert not any(value in path.read_text() for value in POSTGRES_INPUTS.values())
 
 
 @pytest.mark.parametrize(
@@ -812,44 +849,88 @@ writeFileSync(process.env.CI_TELEMETRY_FILE, records.map(record => JSON.stringif
         assert state["setup_calls"] == state["login_calls"] == 1
 
 
-@pytest.mark.parametrize("feedback", [True, False])
-def test_deterministic_python_never_inherits_live_database_credentials_but_postgres_does(
-    repository, monkeypatch, feedback
-):
-    credentials = {
-        "SCHEMII_TEST_METADATA_DSN": "owned-disposable-database",
-        "SCHEMII_TEST_METADATA_PASSWORD": "private-owned-db-password",
-    }
-    for name, value in credentials.items():
-        monkeypatch.setenv(name, value)
+@pytest.fixture(params=["local-ci", "test-changes"])
+def run_database_plan(request, repository, monkeypatch, capsys):
+    """Capture each command at the child boundary without executing a real lane."""
     calls = []
 
     def invoke(root, command, environment, lease=None):
-        lane = environment["CI_TELEMETRY_LANE"]
-        if lane == "python":
-            assert not any(name in environment for name in credentials)
-        else:
-            assert lane == "postgres"
-            assert all(
-                environment[name] == value for name, value in credentials.items()
+        calls.append((command, environment))
+        if "CI_TELEMETRY_FILE" in environment:
+            Path(environment["CI_TELEMETRY_FILE"]).write_text(
+                "".join(json.dumps(record) + "\n" for record in records(environment))
             )
-        calls.append(lane)
-        Path(environment["CI_TELEMETRY_FILE"]).write_text(
-            "\n".join(json.dumps(record) for record in records(environment)) + "\n"
-        )
         return 0
 
-    monkeypatch.setattr(runner, "invoke", invoke)
-    plan = selected(
-        repository,
-        "full",
-        [["python", "scripts/ci/python-tests.py"], runner.planner.POSTGRES_COMMAND],
+    def run(argv, *, env, **kwargs):
+        calls.append((argv, env))
+        return subprocess.CompletedProcess(argv, 0)
+
+    def launch(commands, *, feedback=False):
+        plan = selected(repository, "full", commands)
+        if request.param == "test-changes":
+            monkeypatch.setattr(runner.planner.subprocess, "run", run)
+            code = runner.planner.execute(repository, plan, feedback=feedback)
+            receipt = None
+        else:
+            monkeypatch.setattr(runner, "invoke", invoke)
+            code, _, receipt = execute(repository, plan, feedback=feedback)
+
+        captured = capsys.readouterr()
+        diagnostics = captured.out + captured.err + json.dumps(receipt)
+        for sentinel in (POSTGRES_INPUTS | DEVOPS_INPUTS).values():
+            if sentinel != "1":
+                assert sentinel not in diagnostics
+        return code, calls, receipt, captured.err
+
+    return launch
+
+
+@pytest.mark.parametrize("missing", POSTGRES_INPUTS)
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_incomplete_postgres_pairs_block_only_at_integration(
+    run_database_plan, monkeypatch, missing, value
+):
+    for name, sentinel in POSTGRES_INPUTS.items():
+        if name != missing:
+            monkeypatch.setenv(name, sentinel)
+    if value is not None:
+        monkeypatch.setenv(missing, value)
+    code, calls, receipt, error = run_database_plan(
+        [["npm", "test"], runner.planner.POSTGRES_COMMAND]
     )
-    code, path, receipt = execute(repository, plan, feedback=feedback)
-    assert code == 0 and receipt["acceptance"] == (not feedback)
-    assert calls == (["python"] if feedback else ["python", "postgres"])
-    assert all(os.environ[name] == value for name, value in credentials.items())
-    assert not any(value in path.read_text() for value in credentials.values())
+    assert code == 2 and missing in error and "CREATEDB" in error
+    assert [argv for argv, _ in calls] == [["npm", "test"]]
+    if receipt is not None:
+        assert receipt["reason"] == "missing-prerequisite"
+        assert receipt["pending_layers"] == ["postgres"]
+        assert receipt["acceptance"] is False
+
+
+@pytest.mark.parametrize("feedback", [True, False])
+def test_only_integration_inherits_postgres_pairs_and_no_command_opts_into_devops(
+    run_database_plan, monkeypatch, feedback
+):
+    inputs = POSTGRES_INPUTS | DEVOPS_INPUTS
+    for name, value in inputs.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("SCHEMII_TEST_UNRELATED", "keep-me")
+    commands = runner.commands("full", "HEAD")
+    postgres = commands.index(runner.planner.POSTGRES_COMMAND)
+    code, calls, receipt, _ = run_database_plan(
+        commands[: postgres + 1], feedback=feedback
+    )
+    assert code == 0
+    if receipt is not None:
+        assert receipt["acceptance"] == (not feedback)
+    assert len(calls) == postgres + int(not feedback)
+    for index, (command, environment) in enumerate(calls):
+        assert command[1] == commands[index][1]
+        assert environment["SCHEMII_TEST_UNRELATED"] == "keep-me"
+        assert environment["PATH"] == os.environ["PATH"]
+        expected = POSTGRES_INPUTS if index == postgres else {}
+        assert {k: environment[k] for k in inputs if k in environment} == expected
+    assert all(os.environ[name] == value for name, value in inputs.items())
 
 
 def test_private_artifact_parent_survives_playwright_results_replacement_and_preserves_peers(

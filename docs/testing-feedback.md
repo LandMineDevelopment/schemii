@@ -66,7 +66,22 @@ failed command or missing prerequisite, after preserving the earlier outcomes.
 Missing live prerequisites do not block cheap checks that precede that layer.
 A failed, cancelled, incomplete or source-changing run is not acceptance.
 
-Each run creates a private directory under `.schemii/local-ci/` with a source-bound
+Both `./ci.sh --feedback` and `python scripts/test-changes.py --feedback`
+remove the PostgreSQL inputs listed below from every child environment before
+discovery. The same isolation applies to the deterministic steps of a complete
+run. Only the explicit `tests/integration` command receives the metadata and
+source inputs. Both runners exclude the following DevOps opt-ins from every
+command, including integration.
+
+- `SCHEMII_DEVOPS278_FIXTURE`, `SCHEMII_DEVOPS279_FIXTURE`
+- `SCHEMII_DEVOPS280_DASHBOARD_TARGET`, `SCHEMII_DEVOPS280_POSTGRES`
+- `SCHEMII_DEVOPS307_FIXTURE`
+
+The caller's environment stays intact. Direct pytest or Python test runner
+invocations inherit it, so clear these opt-ins and both endpoint pairs before
+using those commands for offline work.
+
+Each `./ci.sh` execution creates a private directory under `.schemii/local-ci/` with a source-bound
 `receipt.json`, selected base/profile/mode, command status and elapsed time,
 pending layers and sanitized per-case timing summaries where supported. The
 source fingerprint includes dirty working-tree files; inspect it against the
@@ -74,6 +89,15 @@ current source before reuse. Keep receipts, logs, screenshots, traces and accoun
 state private. No artifacts are uploaded automatically. Record prerequisite,
 setup and execution boundaries honestly; a local elapsed time cannot establish
 hosted queue savings. Preserve failed and blocked attempts.
+
+Local acceptance and analytics import validate timing records in file order.
+The start must come first and an optional end must come last. Each test must be
+planned before its first attempt. Node can discover more tests between attempts.
+Retries must follow a failure or timeout for the same test and source location,
+with consecutive attempt numbers starting at zero. A missing footer or missing
+case leaves incomplete evidence. Valid failures, skips and successful retries
+remain available for diagnosis. A recovered retry retains the first failure
+and cannot establish first-attempt success.
 
 ## Selected local acceptance
 
@@ -112,10 +136,17 @@ unless deliberately assigned. Test/CI/instruction-only changes do not require an
 application rebuild merely to show the change; a deliberately selected mounted
 browser layer still uses the canonical launcher.
 
-Real PostgreSQL requires both `SCHEMII_TEST_METADATA_DSN` and
-`SCHEMII_TEST_METADATA_PASSWORD` for an explicitly provisioned disposable external
-database. Tests create and clean owned schemas. Do not connect them to user data
-or the launcher's private metadata database, and do not invoke Docker directly.
+Real PostgreSQL requires two explicitly provisioned disposable external endpoints.
+Set `SCHEMII_TEST_METADATA_DSN` and `SCHEMII_TEST_METADATA_PASSWORD` for the
+metadata database where tests create and clean owned schemas. Set
+`SCHEMII_TEST_SOURCE_DSN` and `SCHEMII_TEST_SOURCE_PASSWORD` for a separate
+source host/port. A second database on the metadata endpoint is insufficient.
+The source role needs `CREATEDB` to create and remove the recovery test's owned
+database. Missing or blank inputs block the integration command and all later
+steps. Diagnostics list missing variable names only. Keep both endpoints away
+from user data and the launcher's private metadata database. Do not invoke Docker
+directly.
+
 Browser acceptance needs owned test credentials through private
 `SCHEMII_E2E_CREDENTIALS_FILE` or explicit username/password variables, or explicit
 `SCHEMII_E2E_BOOTSTRAP=1` consent on a fresh disposable stack. Missing prerequisites
