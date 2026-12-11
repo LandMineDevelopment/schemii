@@ -252,6 +252,28 @@ def test_ai_approval_cannot_replace_current_database_authority(managed_raw):
     assert receipt["transactionStatus"] == "intrans" and not session["operation"].locked()
 
 
+@pytest.mark.parametrize("check", ["login", "approval"])
+def test_raw_cancel_during_final_authorization_rolls_back_whole_script(check):
+    manager, session = policy_fixture()
+    raw = session["raw"]
+    raw.cancel = lambda: None  # The backend is idle during authorization.
+    body = SqlCreate(sql="UPDATE items SET id = 1; SELECT 2", commit_mode="whole_run")
+
+    def authorize():
+        if raw.sent == ["BEGIN", body.sql]:
+            manager.cancel(session)
+        return True
+
+    receipt = manager.reserve(session, body)
+    if check == "login":
+        manager.run(session, receipt, body, check_session=authorize)
+    else:
+        manager.run(session, receipt, body, is_authorized=authorize)
+    assert raw.sent == ["BEGIN", body.sql, "ROLLBACK"]
+    assert receipt["status"] == "cancelled" and receipt["sqlstate"] == "57014"
+    assert receipt["transactionStatus"] == "idle" and not session["operation"].locked()
+
+
 @pytest.mark.parametrize(("mode", "sql", "expected", "state"), [
     ("manual", "SELECT 1", ["BEGIN", "SELECT 1"], "intrans"),
     ("manual", "BEGIN", ["BEGIN"], "intrans"),

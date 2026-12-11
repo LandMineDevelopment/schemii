@@ -20,6 +20,7 @@ from schemii.common.connections.service import ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.common.query_executions.activity import report_progress
+from schemii.common.query_executions.cancellation import check_query_authority
 from schemii.common.metadata.limit_events import (
     LimitEventNotice,
     LimitEventRecorder,
@@ -107,6 +108,12 @@ class _StatementAccessError(PostgresConsoleQueryError):
     def __init__(self, error: ConsoleServiceError | ApiProblem, index: int):
         super().__init__(str(error), statement_index=index)
         self.code = error.code
+
+
+@dataclass(slots=True)
+class _ActiveConsoleExecution:
+    target: ResolvedPostgresConnection
+    cancelled: bool = False
 
 
 @dataclass(slots=True)
@@ -278,7 +285,7 @@ class ConsoleService:
         self._maximum_saved_queries_per_workspace = maximum_saved_queries_per_workspace
         self._limit_events = limit_events
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._active_targets: dict[str, ResolvedPostgresConnection] = {}
+        self._active_targets: dict[str, _ActiveConsoleExecution] = {}
         self._active_targets_lock = threading.RLock()
         self._activity: dict[str, dict] = {}
         self._active_transactions: dict[str, _ActiveConsoleTransaction] = {}
@@ -623,6 +630,12 @@ class ConsoleService:
                 check_session()
         except (ConsoleServiceError, ApiProblem) as error:
             raise _StatementAccessError(error, index) from error
+        # A backend signal sent during a metadata or login wait hits an idle
+        # connection. Check both the enclosing turn and the human cancellation.
+        check_query_authority()
+        with self._active_targets_lock:
+            if self._active_targets[record.execution.id].cancelled:
+                raise PostgresConsoleCancelledError()
 
     def run(self, owner_id: str, execution_id: str, *, connection_access=None, check_session=None) -> None:
         """Execute one previously returned receipt; failures become durable state."""
@@ -645,7 +658,7 @@ class ConsoleService:
                         "PostgreSQL connection changed before execution began",
                     )
                 with self._active_targets_lock:
-                    self._active_targets[execution_id] = target
+                    self._active_targets[execution_id] = _ActiveConsoleExecution(target)
                 try:
 
                     def publish(backend_pid: int) -> bool:
@@ -697,6 +710,10 @@ class ConsoleService:
                 expires_at,
                 self._clock(),
             )
+            if completed.execution.status == "cancelled":
+                if read_session is not None:
+                    read_session.close()
+                return
             self._retain_results(
                 record,
                 completed.execution,
@@ -918,25 +935,24 @@ class ConsoleService:
                         "console_transaction_not_open",
                         "The Console transaction is not open",
                     )
-                if not self._repository.publish_backend(
-                    owner_id,
-                    execution_id,
-                    transaction.backend_pid,
-                    self._clock(),
-                ):
-                    raise PostgresConsoleCancelledError()
-                self._record_history(record)
 
                 def authorize(index: int) -> None:
                     self._check_statement(record, self._connections, check_session, index)
 
+                # Publication checks earlier cancellations. Register first so
+                # cancellation during publication or history cannot be lost.
                 with self._active_targets_lock:
-                    self._active_targets[execution_id] = session.target
+                    self._active_targets[execution_id] = _ActiveConsoleExecution(session.target)
                 try:
+                    if not self._repository.publish_backend(
+                        owner_id, execution_id, transaction.backend_pid, self._clock(),
+                    ):
+                        raise PostgresConsoleCancelledError()
+                    self._record_history(record)
                     with self._operation(execution_id, "executing", authorize=authorize):
                         authorize(0)
                         results = session.postgres.execute(record.statements)
-                except _StatementAccessError:
+                except (_StatementAccessError, PostgresConsoleCancelledError):
                     self._expire_live_transaction(owner_id, transaction_id, session, self._clock())
                     raise
                 finally:
@@ -950,6 +966,11 @@ class ConsoleService:
                     expires_at,
                     self._clock(),
                 )
+                if completed.execution.status == "cancelled":
+                    # Cancellation won the receipt race after the last dispatch.
+                    # Retire the transaction before another request can commit.
+                    self._expire_live_transaction(owner_id, transaction_id, session, self._clock())
+                    return
                 self._retain_results(record, completed.execution, results, expires_at)
         except Exception as error:
             self._record_run_failure(owner_id, execution_id, error)
@@ -1060,6 +1081,16 @@ class ConsoleService:
             )
         except ConsoleRepositoryError as error:
             raise self._repository_error(error) from error
+        if record.execution.status == "running" and record.backend_pid is not None:
+            with self._active_targets_lock:
+                active = self._active_targets.get(execution_id)
+                if active is not None:
+                    active.cancelled = True
+            if active is not None:
+                try:
+                    self._postgres.cancel_console(active.target, record.backend_pid)
+                except PostgresGatewayError:
+                    pass
         with self._transient_results_lock:
             retained = self._active_read_sessions.get(execution_id)
             self._protected_results.pop(execution_id, None)
@@ -1069,14 +1100,6 @@ class ConsoleService:
                 cancel_read()
             elif retained.target is not None:
                 self._postgres.cancel_console(retained.target, retained.postgres.backend_pid)
-        if record.execution.status == "running" and record.backend_pid is not None:
-            try:
-                with self._active_targets_lock:
-                    target = self._active_targets.get(execution_id)
-                if target is not None:
-                    self._postgres.cancel_console(target, record.backend_pid)
-            except PostgresGatewayError:
-                pass
         return self._repository.get(owner_id, execution_id).execution
 
     @contextmanager
@@ -1095,6 +1118,10 @@ class ConsoleService:
                 authorize(index)
             with self._active_targets_lock:
                 state["statementIndex"] = index
+                # The gateway also checks its own turn before progress(0),
+                # after the first statement's admission check has returned.
+                if authorize is not None and not completed and self._active_targets[execution_id].cancelled:
+                    raise PostgresConsoleCancelledError()
                 if completed:
                     indexes = state.setdefault("completedStatementIndexes", [])
                     if index not in indexes:
@@ -1117,7 +1144,8 @@ class ConsoleService:
         receipt = self.get_owned(owner_id, execution_id)
         with self._active_targets_lock:
             state = dict(self._activity.get(execution_id, {}))
-            target = self._active_targets.get(execution_id)
+            execution = self._active_targets.get(execution_id)
+            target = execution.target if execution is not None else None
         with self._transient_results_lock:
             retained = self._active_read_sessions.get(execution_id)
             if retained is not None:

@@ -239,6 +239,28 @@ def test_cancel_rolls_back_current_batch_and_blocks_resume_while_running():
     assert gateway.transactions[0].rollback_called
 
 
+@pytest.mark.parametrize("dispatched", [0, 1])
+def test_bulk_cancellation_during_target_recheck_fences_dispatch_and_commit(monkeypatch, dispatched):
+    service, _, gateway, job, _ = setup_job(count=1)
+    key = (OWNER, WORKSPACE, job["id"])
+    resolve = service.console._workspace_target
+
+    def cancel_before_return(*args):
+        target = resolve(*args)
+        if gateway.transactions and len(gateway.executed) == dispatched:
+            service.command(*key, service.get(*key)["revision"], "cancel")
+        return target
+
+    monkeypatch.setattr(service.console, "_workspace_target", cancel_before_return)
+    service.run(*key)
+    result = service.get(*key)
+    assert result["status"] == "paused" and result["completedBatches"] == gateway.commits == 0
+    assert len(gateway.executed) == dispatched
+    assert gateway.transactions[0].rollback_called and gateway.transactions[0].closed
+    assert not service.active and not service.active_owners
+    service.close()
+
+
 @pytest.mark.parametrize("sql", ["BEGIN; INSERT INTO t VALUES(1)", "INSERT INTO t VALUES(1); COMMIT", "SAVEPOINT x", "ROLLBACK", "COPY t FROM STDIN"])
 def test_batch_rejects_transaction_control_and_copy(sql):
     with pytest.raises(ApiProblem):

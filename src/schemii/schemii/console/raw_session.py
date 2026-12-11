@@ -96,8 +96,7 @@ class CopyDownload:
         dispatched = False
 
         def authorize():
-            self.manager.check_dispatch(self.session, self.check_session)
-            self.manager.authorize_ticket(self.ticket)
+            self.manager.check_dispatch(self.session, self.check_session, ticket=self.ticket)
 
         try:
             self.manager.start_reserved(self.session)
@@ -254,13 +253,16 @@ class RawSessionService:
         if not matches_target(owner, target, profile):
             raise ApiProblem(409, "console_connection_changed", "Connection changed; close this session and reconnect")
 
-    def check_dispatch(self, session, check_session):
+    def check_dispatch(self, session, check_session, *, is_authorized=None, ticket=None):
         # The operation lease protects the retained connection. Do not reap or
         # take registry/signal locks while reading live authority.
         self._validate_target(session["owner"], session["workspaceId"], session["target"])
         if check_session is not None:
             check_session()
-        if session["cancelled"].is_set():
+        if ticket is not None:
+            self.authorize_ticket(ticket)
+        # Approval checks can block too. Read the operation flag last.
+        if (is_authorized and not is_authorized()) or session["cancelled"].is_set():
             raise PostgresConsoleCancelledError()
 
     @staticmethod
@@ -385,9 +387,7 @@ class RawSessionService:
         dispatched = 0
 
         def authorize():
-            self.check_dispatch(session, check_session)
-            if is_authorized and not is_authorized():
-                raise PostgresConsoleCancelledError()
+            self.check_dispatch(session, check_session, is_authorized=is_authorized)
 
         attached = False
         try:
@@ -737,8 +737,7 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
     check_session = worker_session_check(request, session["owner"])
 
     def authorize():
-        manager.check_dispatch(session, check_session)
-        manager.authorize_ticket(ticket)
+        manager.check_dispatch(session, check_session, ticket=ticket)
 
     with session["signalLock"]:
         if ticket["status"] != "ready":

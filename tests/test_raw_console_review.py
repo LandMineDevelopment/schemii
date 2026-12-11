@@ -139,7 +139,7 @@ def test_copy_response_disconnect_cancels_blocked_read_and_releases_session():
     assert ticket["status"] == "failed"
 
 
-@pytest.mark.parametrize("stop", ["cancel", "revoked"])
+@pytest.mark.parametrize("stop", ["cancel", "revoked", "approval"])
 def test_stopped_upload_waits_for_write_and_aborts_protocol(monkeypatch, stop):
     import anyio
     from types import SimpleNamespace
@@ -150,6 +150,13 @@ def test_stopped_upload_waits_for_write_and_aborts_protocol(monkeypatch, stop):
     ticket.update(sql="COPY events FROM STDIN", direction="upload")
     session["tickets"][ticket["id"]] = ticket
     cleanups = []
+
+    def approve():
+        if stop == "approval" and finished.is_set():
+            manager.cancel(session)
+        return True
+
+    ticket["isAuthorized"] = approve
 
     class Transfer:
         def __enter__(self):
@@ -184,13 +191,14 @@ def test_stopped_upload_waits_for_write_and_aborts_protocol(monkeypatch, stop):
             yield b"1\n"
             if stop == "revoked":
                 manager.connections.get().revision += 1
-            else:
+            elif stop == "cancel":
                 await anyio.sleep_forever()
 
     async def run():
-        if stop == "revoked":
+        if stop != "cancel":
             proceed.set()
-            with pytest.raises(ApiProblem, match="Connection changed"):
+            message = "Connection changed" if stop == "revoked" else "cancelled"
+            with pytest.raises(ApiProblem, match=message):
                 await raw_session.upload_copy("ws", "session", ticket["id"], Request(), None)
             return
         async with anyio.create_task_group() as group:

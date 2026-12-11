@@ -4,6 +4,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
@@ -144,6 +145,137 @@ def test_managed_worker_fails_receipt_and_releases_capacity_after_denial(monkeyp
     assert final.error_statement_index == {"admission": 0, "between": 1}.get(when)
     assert receipt.id not in console._active_targets
     assert receipt.id not in console._protected_results
+
+
+@pytest.mark.parametrize("stop_after", [0, 1, 2])
+def test_cancelled_read_stops_at_authorization_or_discards_late_cursor(stop_after):
+    from schemii.common.postgres.console.gateway import PsycopgConsoleReadSession
+
+    app, _, profile, _, postgres = _application()
+    console = app.state.services.console
+    statements = ["SELECT 1", "SELECT 2"]
+    receipt = console.reserve_read_target("reader", connection_id=profile.id,
+        database="reports", namespace="qa", console_id="con_" + "a" * 32,
+        statements=statements, protect_result=True)
+    sent = []
+    connection = Mock()
+    postgres.cancel_console = Mock()
+
+    def dispatch(sql):
+        sent.append(sql)
+        if stop_after == len(statements) == len(sent):
+            # The last command finished before the idle backend got the signal.
+            console.cancel("reader", None, receipt.id)
+
+    connection.cursor.return_value.description = ()
+    connection.cursor.return_value.execute.side_effect = dispatch
+
+    def open_read(target, namespace, queries, *, on_started, page_memory_bytes):
+        assert on_started(123)
+        return PsycopgConsoleReadSession(connection, 123, queries, page_memory_bytes=page_memory_bytes)
+
+    def check_session():
+        if len(sent) == stop_after and console._repository.get("reader", receipt.id).backend_pid:
+            console.cancel("reader", None, receipt.id)
+
+    postgres.open_console_read_session = open_read
+    console.run("reader", receipt.id, check_session=check_session)
+    final = console.get_owned("reader", receipt.id)
+    postgres.cancel_console.assert_called_once()
+    assert sent == statements[:stop_after]
+    assert final.status == "cancelled" and final.error_code == "postgres_console_cancelled"
+    assert not final.results and receipt.id not in console._active_targets
+    assert receipt.id not in console._active_read_sessions and receipt.id not in console._protected_results
+    if sent:
+        connection.close.assert_called_once()
+
+
+@pytest.mark.parametrize(("reason", "stop_after"), [
+    ("cancel", 0), ("cancel", 1), ("gateway", 0), ("completion", 2),
+    ("revoke", 0), ("revoke", 1),
+])
+def test_transaction_stop_during_authorization_cannot_be_committed(monkeypatch, reason, stop_after):
+    from schemii.common.postgres.console import gateway, incremental
+    from tests.test_query_cancellation import Connection
+
+    app, auth, _, workspace, postgres = _application()
+    console = app.state.services.console
+    # Keep the transaction, progress and single-row dispatch paths real.
+    connection = Connection()
+    connection.rollback = Mock()
+    connection.close = Mock()
+    monkeypatch.setattr(incremental.generators, "send", lambda pg: "send")
+    monkeypatch.setattr(incremental.generators, "fetch", lambda pg: "fetch")
+    monkeypatch.setattr(incremental, "Transformer", lambda _: None)
+    native = gateway.PsycopgConsoleTransaction(connection, 123)
+    postgres.open_console_transaction = lambda *args: native
+    postgres.cancel_console = Mock()  # An idle backend cannot interrupt the worker.
+    opened = console.create_transaction("reader", workspace.id, ConsoleTransactionCreate(
+        console_id="con_" + "a" * 32, expected_workspace_revision=workspace.revision,
+        expected_settings_revision=1))
+    statements = ["UPDATE items SET id = 1", "UPDATE items SET id = 2"]
+    receipt = console.reserve_transaction_execution("reader", workspace.id, opened.id,
+        ConsoleTransactionExecutionCreate(expected_revision=opened.revision, statements=statements))
+    sent = connection.executed
+    waiting, release = Event(), Event()
+    get_profile = console._connections.get
+
+    def wait_for_stop():
+        waiting.set()
+        assert release.wait(3)
+
+    def get(*args):
+        if reason == "revoke" and len(sent) == stop_after:
+            wait_for_stop()
+        return get_profile(*args)
+
+    def check_session():
+        if reason == "cancel" and len(sent) == stop_after:
+            wait_for_stop()
+
+    def execute(script):
+        if reason == "gateway":
+            # The gateway can still wait for its own authority before progress(0).
+            wait_for_stop()
+        results = gateway.PsycopgConsoleTransaction.execute(native, script)
+        if reason == "completion":
+            wait_for_stop()
+        return results
+
+    monkeypatch.setattr(console._connections, "get", get)
+    monkeypatch.setattr(native, "execute", execute)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(console.run_transaction, "reader", receipt.id, check_session=check_session)
+        try:
+            assert waiting.wait(2)
+            if reason != "revoke":
+                console.cancel("reader", workspace.id, receipt.id)
+                postgres.cancel_console.assert_called_once()
+            else:
+                _revoke(auth)
+        finally:
+            release.set()
+        worker.result(timeout=3)
+
+    final = console.get_owned("reader", receipt.id)
+    assert sent == statements[:stop_after]
+    if reason != "revoke":
+        assert final.status == "cancelled" and final.error_code == "postgres_console_cancelled"
+    else:
+        assert final.status == "failed" and final.error_code == "console_connection_revoked"
+    assert not final.results and receipt.id not in console._active_targets
+    assert console.activity("reader", receipt.id)["completedStatementIndexes"] == list(range(stop_after))
+    current = console.get_transaction("reader", workspace.id, opened.id)
+    assert current.status in {"expired", "failed"}
+    command = ConsoleTransactionCommand(expected_revision=current.revision)
+    with pytest.raises(ConsoleServiceError):
+        console.commit_transaction("reader", workspace.id, opened.id, command)
+    if current.status == "failed":
+        console.rollback_transaction("reader", workspace.id, opened.id, command)
+    assert connection.commits == 0
+    connection.rollback.assert_called_once()
+    connection.close.assert_called_once()
+    assert opened.id not in console._active_transactions
 
 
 @pytest.mark.parametrize("stage", ["profile", "admission"])
