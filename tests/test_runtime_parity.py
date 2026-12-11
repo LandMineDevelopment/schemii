@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 
 import pytest
@@ -270,10 +271,15 @@ def stage_docker_builder(source, destination):
             or any(fnmatch.fnmatchcase(name, rule) for rule in recursive)
         ]
 
+    builder = (source / "Dockerfile").read_text().split("\nFROM ", 1)[0]
+    inputs, recorded = builder.split("\nRUN python dev/runtime_manifest.py ")
+    before_wheel, _ = recorded.split("\nRUN python -m pip wheel ")
+    assert not re.search(r"(?im)^\s*(COPY|ADD)\s", before_wheel), (
+        "Builder inputs copied after manifest generation would escape the source hashes"
+    )
+
     destination.mkdir()
-    for line in (source / "Dockerfile").read_text().split("\nFROM ")[0].splitlines():
-        if line.startswith("RUN python dev/runtime_manifest.py "):
-            break
+    for line in inputs.splitlines():
         if not line.startswith("COPY "):
             continue
         tokens = shlex.split(line)[1:]
@@ -293,6 +299,13 @@ def stage_docker_builder(source, destination):
                     target.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(path, target / path.name)
     return destination
+
+
+def test_builder_rejects_copy_between_manifest_and_wheel(source, tmp_path):
+    wheel = "RUN python -m pip wheel "
+    change(source, "Dockerfile", wheel, f"COPY LICENSE ./src/schemii/\n{wheel}")
+    with pytest.raises(AssertionError, match="after manifest generation"):
+        stage_docker_builder(source, tmp_path / "docker-stage")
 
 
 def test_real_docker_copy_inventory_binds_wheel_inputs_and_excludes_private_state(
