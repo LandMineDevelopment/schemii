@@ -183,11 +183,8 @@ def layer_for(argv: list[str]) -> str | None:
 
 
 def prerequisites(argv: list[str], environment: dict[str, str]) -> str | None:
-    if argv == planner.POSTGRES_COMMAND and not all(
-        environment.get(key)
-        for key in ("SCHEMII_TEST_METADATA_DSN", "SCHEMII_TEST_METADATA_PASSWORD")
-    ):
-        return "PostgreSQL acceptance needs both SCHEMII_TEST_METADATA_DSN and SCHEMII_TEST_METADATA_PASSWORD for an owned disposable database."
+    if argv == planner.POSTGRES_COMMAND:
+        return planner.postgres_prerequisite(environment)
     if argv == planner.BROWSER_BOUNDARY:
         if any(
             name in environment
@@ -586,7 +583,7 @@ def run_selected(
                 command[2] = selected["classification"]["base"]
             if command[0] == "./start.sh" and len(command) == 3:
                 command[2] = str(run / "recovery")
-            child_env = environment | {
+            child_env = planner.command_environment(argv, environment) | {
                 "CI_TELEMETRY_SHA": identity["commit"],
                 "CI_TELEMETRY_RUN_ID": str(run_id),
                 "CI_TELEMETRY_RUN_ATTEMPT": "1",
@@ -601,15 +598,6 @@ def run_selected(
                 }:
                     del child_env[key]
             key = lane_for(argv)
-            if key and key[0] == "python":
-                # Default discovery includes the opt-in integration family.
-                # Its real execution belongs exclusively to the PostgreSQL
-                # lane, even when the operator configured those prerequisites.
-                for name in (
-                    "SCHEMII_TEST_METADATA_DSN",
-                    "SCHEMII_TEST_METADATA_PASSWORD",
-                ):
-                    child_env.pop(name, None)
             telemetry = None
             if key:
                 command_dir = run / f"command-{index:02d}"
