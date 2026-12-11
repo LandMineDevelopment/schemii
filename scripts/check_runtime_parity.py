@@ -225,7 +225,9 @@ def check(root: Path = ROOT) -> dict:
         "Dockerfile": [
             "--constraint constraints.docker.txt",
             "COPY src ./src",
+            "COPY Dockerfile compose.test.yaml start.sh ./",
             "COPY dev/runtime-contract.json dev/runtime_manifest.py ./dev/",
+            "COPY dev/instances.sh dev/schemii.toml ./dev/",
             "RUN python dev/runtime_manifest.py --source-commit",
         ],
         "ai/prototype/server.js": ["server.listen(4097, '0.0.0.0');"],
@@ -318,11 +320,25 @@ def check(root: Path = ROOT) -> dict:
         "Docker build manifest missing contract or dependency inputs",
     )
     require(
+        {"start.sh", "dev/instances.sh"} <= set(builder.INPUTS),
+        "Docker build manifest missing launcher inputs",
+    )
+    require(
         {prefix + "/" for prefix in builder.PREFIXES}
         == set(contract["shared_sources"]),
         "Docker build manifest source roots drift",
     )
     context_rules = (root / ".dockerignore").read_text().splitlines()
+    require(
+        (root / "dev/instances.sh").is_file()
+        and "dev/*" in context_rules
+        and "!dev/instances.sh" in context_rules[context_rules.index("dev/*") + 1 :],
+        "Docker context missing isolated launcher helper",
+    )
+    require(
+        "**/*.egg-info" in context_rules,
+        "Docker context must exclude generated package metadata",
+    )
     for name in private["release_excludes"] + private["release_private_names"]:
         require(
             "**/" + name in context_rules,

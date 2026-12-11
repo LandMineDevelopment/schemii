@@ -156,6 +156,30 @@ def test_containerized_application_is_non_root_and_read_only() -> None:
     assert "no-new-privileges:true" in demo_bootstrap
 
 
+def test_both_pi_services_build_from_current_sources_without_archive_exceptions() -> None:
+    compose = (ROOT / "compose.test.yaml").read_text(encoding="utf-8")
+    for service in ("ai-prototype", "ai-prototype-runtime"):
+        assert "      context: .\n      dockerfile: ai/prototype/Dockerfile" in _service(
+            compose, service
+        )
+    dockerfile = (ROOT / "ai/prototype/Dockerfile").read_text(encoding="utf-8")
+    sources = {
+        source
+        for line in dockerfile.splitlines()
+        if line.startswith("COPY ")
+        for source in shlex.split(line)[1:-1]
+    }
+    assert sources == {
+        "ai/prototype/package*.json",
+        "ai/prototype/*.js",
+        "ai/prototype/test/",
+    }
+    assert all(any(ROOT.glob(pattern)) for pattern in sources)
+    rules = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    assert "archive" in rules
+    assert not any(rule.startswith("!archive") for rule in rules)
+
+
 def test_pi_sidecar_is_default_and_has_no_chat_data_volume() -> None:
     compose = (ROOT / "compose.test.yaml").read_text(encoding="utf-8")
     runtime = _service(compose, "ai-prototype-runtime")
