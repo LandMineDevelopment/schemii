@@ -691,6 +691,8 @@ const sqlConsole = createSqlConsole({
   saveName: elements.sqlSaveName,
   initialDraft: linkedSqlDraft.sql,
 });
+// Console setup adds activity, notices and preferences beside the results.
+setSqlPane(elements.sqlPanes.dataset.activePane, { focusEditor: false });
 const inspectorData = createInspectorDataController({
   api,
   elements,
@@ -1698,12 +1700,15 @@ function askConfirmation({ title, message, label, callback, onCancel = null, can
   openDialog(elements.confirmDialog);
 }
 
-function setSqlPane(pane) {
+function setSqlPane(pane, { focusEditor = true } = {}) {
   const activePane = pane === "results" ? "results" : "editor";
   elements.sqlPanes.dataset.activePane = activePane;
   elements.showSqlEditor.setAttribute("aria-expanded", String(activePane === "editor"));
   elements.showSqlResults.setAttribute("aria-expanded", String(activePane === "results"));
-  if (activePane === "editor") {
+  for (const child of elements.sqlResults.parentElement.children) {
+    if (!child.contains(elements.showSqlResults)) child.inert = activePane !== "results";
+  }
+  if (focusEditor && activePane === "editor") {
     requestAnimationFrame(() => elements.sqlDraft.focus({ preventScroll: true }));
   }
 }
