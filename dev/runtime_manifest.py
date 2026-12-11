@@ -73,9 +73,7 @@ def manifest(root: Path, commit: str) -> dict:
         "platform": "docker",
         "commit": commit,
         "source_files": hashes,
-        "runtime_contract": json.loads(
-            (root / "dev/runtime-contract.json").read_text()
-        ),
+        "runtime_contract": contract,
         "live_acceptance": "pending",
     }
 

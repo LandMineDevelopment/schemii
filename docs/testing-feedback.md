@@ -89,7 +89,7 @@ printed by `./ci.sh --plan` is authoritative for that checkout and base.
 | harness or load tooling | Node, static Python, native + harness + load-planner Python closure |
 | existing backend test leaves | Node, static Python, complete deterministic Python |
 | existing frontend test leaves | complete Node |
-| existing E2E test leaves | Node and complete desktop + Android browser acceptance |
+| existing E2E test leaves | Node and complete desktop and touch Chromium acceptance |
 | Schemer result-cache source, optionally with its existing direct Node regression | complete Node, whole frontend-serving Python file and frozen eight-file browser closure on both devices |
 | Developer inspection source, optionally with its direct helper regression file | complete Node, static Python, eight whole Python files and two mounted browser files on both devices |
 | full | Node, static Python, complete Python, real PostgreSQL and all browser acceptance |
@@ -101,9 +101,12 @@ test-owner profile. New dependencies, shared policy, added/removed files and mix
 owners do not qualify for narrowed acceptance. `--full` deliberately selects every
 layer, regardless of a narrower change profile.
 
-Full acceptance includes Node, incremental static Python quality, complete Python
-and compile checks, real PostgreSQL, selected browser shards on both desktop
-Chromium and Android, and the launcher's isolated backup recovery smoke. Full
+Full acceptance includes the [Compose runtime contract](runtime-parity.md),
+Node, incremental static Python quality, complete Python and compile checks,
+real PostgreSQL, selected desktop and touch Chromium shards, and the launcher's
+isolated backup recovery smoke. The browser project `android-chromium` uses
+Playwright's Pixel 7 emulation. Historical Android shard labels refer to this
+browser profile. Both profiles exercise the Compose deployment. Full
 stress ramps and ten-minute browser lifecycle probes stay outside normal feedback
 unless deliberately assigned. Test/CI/instruction-only changes do not require an
 application rebuild merely to show the change; a deliberately selected mounted

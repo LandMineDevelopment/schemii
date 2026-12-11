@@ -1,7 +1,6 @@
 import asyncio
 import importlib.util
 import json
-from pathlib import Path
 import threading
 import pytest
 from types import SimpleNamespace as NS
@@ -53,23 +52,14 @@ def collect(services, model, **kwargs):
 
 
 @pytest.fixture
-def android_streaming(tmp_path, monkeypatch):
-    runtime_path = Path(__file__).resolve().parents[1] / "dev/android/runtime.py"
-    spec = importlib.util.spec_from_file_location("android_dashboard_runtime", runtime_path)
-    runtime_module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runtime_module)
-    runtime = runtime_module.Runtime(tmp_path / "state")
-    environment = runtime._environment(
-        runtime_module.validate_config("100.64.2.3", "phone.example.ts.net")
-    )
-    for name in (
-        "SCHEMER_PREVIEW_ROWS", "SCHEMER_PREVIEW_BYTES",
-        "SCHEMER_DASHBOARD_PREVIEW_ROWS", "SCHEMER_DASHBOARD_PREVIEW_BYTES",
-    ):
-        monkeypatch.setenv(name, environment[name])
-    # Read the actual module's import-time limits from the phone environment,
-    # without replacing the shared streaming module used by the other tests.
-    spec = importlib.util.spec_from_file_location("android_dashboard_streaming", streaming.__file__)
+def dashboard_streaming(monkeypatch):
+    # Read import-time limits in isolation. Two full tiles exhaust the byte budget.
+    monkeypatch.setenv("SCHEMER_PREVIEW_ROWS", "10000")
+    monkeypatch.setenv("SCHEMER_PREVIEW_BYTES", str(8 * 1024 * 1024))
+    monkeypatch.setenv("SCHEMER_DASHBOARD_PREVIEW_ROWS", "50000")
+    monkeypatch.setenv("SCHEMER_DASHBOARD_PREVIEW_BYTES", str(16 * 1024 * 1024))
+    spec = importlib.util.spec_from_file_location("dashboard_streaming", streaming.__file__)
+    assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -102,21 +92,21 @@ def collect_dashboard(module, row_sets):
     return events
 
 
-def test_android_dashboard_stream_keeps_all_three_detail_tiles(android_streaming):
+def test_dashboard_stream_keeps_all_three_detail_tiles(dashboard_streaming):
     # Five summary tiles precede three detail tables. Every detail source exceeds
     # its own row cap; a 10,000-row dashboard cap starves the later two tables.
     row_sets = [[[row] for row in range(count)] for count in (1, 1, 2, 7, 500, 10001, 10001, 10001)]
-    events = collect_dashboard(android_streaming, row_sets)
+    events = collect_dashboard(dashboard_streaming, row_sets)
     complete = [event for event in events if event["type"] == "complete"]
     assert [event["rowCount"] for event in complete] == [1, 1, 2, 7, 500, 10000, 10000, 10000]
     assert [event["reason"] for event in complete] == [None] * 5 + ["row_limit"] * 3
     assert sum(len(event["rows"]) for event in events if event["type"] == "rows") == 30511
 
 
-def test_android_dashboard_stream_retains_tile_and_dashboard_byte_caps(android_streaming):
+def test_dashboard_stream_retains_tile_and_dashboard_byte_caps(dashboard_streaming):
     row = ["x" * (4 * 1024 * 1024 - 5)]
-    assert len(android_streaming.encode(row)) == 4 * 1024 * 1024
-    events = collect_dashboard(android_streaming, [[row] * 3 for _ in range(3)])
+    assert len(dashboard_streaming.encode(row)) == 4 * 1024 * 1024
+    events = collect_dashboard(dashboard_streaming, [[row] * 3 for _ in range(3)])
     complete = [event for event in events if event["type"] == "complete"]
     assert [event["rowCount"] for event in complete] == [2, 2, 0]
     assert [event["reason"] for event in complete] == ["byte_limit", "byte_limit", "dashboard_byte_limit"]
@@ -410,7 +400,7 @@ def test_multi_result_response_deadline_preserves_timeout_after_completed_tile()
     console.page = block_second
 
     async def run():
-        events = []
+        events: list[dict[str, object]] = []
         report = streaming.response(services, "owner", model, tiles)
         report.lifetime_seconds = 0.05
 

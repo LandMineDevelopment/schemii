@@ -61,11 +61,13 @@ do not establish served HTTPS, lifespan, native UI or deployment capacity accept
 Browser acceptance requires an owned test account through private
 `SCHEMII_E2E_CREDENTIALS_FILE` or explicit environment credentials, or explicit
 `SCHEMII_E2E_BOOTSTRAP=1` consent on a fresh disposable stack. It runs the selected
-desktop and Android shards and, where selected, isolated backup recovery. The
-local runner retains one mode-0600 bootstrap credential file privately for all
-shards and later explicit reuse. It never adopts an existing administrator; do
-not share that credential file with report evidence. The
-coordinator schedules this work, waits for manual QA leases to release, and uses
+desktop and touch Chromium shards and, where selected, isolated backup recovery.
+The `android-chromium` project uses Playwright's Pixel 7 browser emulation.
+Both browser profiles target the same server. The local runner retains one
+mode-0600 bootstrap credential file privately for all shards and later explicit
+reuse. It never adopts an existing administrator. Keep that credential file
+separate from report evidence. The coordinator schedules this work, waits for
+manual QA leases to release, and uses
 `./start.sh` as the only application lifecycle command. Keep account state,
 screenshots, traces and receipts private. Missing prerequisites remain blocked
 rather than silently skipped; there are no hosted artifact uploads or required
