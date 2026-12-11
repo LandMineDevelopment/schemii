@@ -206,15 +206,22 @@ test("selection, cursor, and Run all target the intended statements", async ({ p
   await page.goto(`/?workspace=${workspace.id}&layer=sql`);
 
   const editor = page.getByRole("textbox", { name: "Unsaved SQL draft" });
-  const sql = "SELECT 11 AS marker;\nSELECT 22 AS marker;\nSELECT 33 AS marker;";
+  const sql = "SELECT 11 AS marker$tag$value;\nSELECT $body$22; still quoted$body$ AS marker;\nSELECT 33 AS marker;";
   await editor.fill(sql);
   await expect(page.getByRole("button", { name: "Run current statement" })).toBeEnabled();
+  await editor.evaluate(node => node.setSelectionRange(0, 0));
+  await editor.press("Control+Enter");
+  await expect(page.locator(".sql-result-card tbody")).toContainText("11");
+  await expect(page.locator(".sql-result-tab")).toHaveCount(1);
+
+  await page.getByRole("button", { name: "Editor" }).click();
   await editor.evaluate((node, cursor) => {
     node.setSelectionRange(cursor, cursor);
     node.dispatchEvent(new Event("select", { bubbles: true }));
-  }, sql.indexOf("22"));
+  }, sql.indexOf("still quoted"));
   await editor.press("Control+Enter");
-  await expect(page.locator(".sql-result-card tbody")).toContainText("22");
+  await expect(page.locator(".sql-result-card tbody")).toContainText("22; still quoted");
+  await expect(page.locator(".sql-result-tab")).toHaveCount(1);
   await expect(page.locator(".sql-result-card tbody")).not.toContainText("11");
 
   await page.getByRole("button", { name: "Editor" }).click();
@@ -319,6 +326,78 @@ test("large query results append cursor pages automatically near the scroll boun
   });
   await expect(rows).toHaveCount(250);
   await expect(page.locator("[data-result-progress]")).toHaveText("250 rows loaded · end of result");
+});
+
+test("result paging pauses for a keyboard retry and returns to the editor after expiry", async ({ page, request, isMobile }) => {
+  const workspace = await databaseWorkspace(request);
+  const cursors = [];
+  await page.route(/\/console\/executions\/[^/]+\/results\/[^/?]+\?cursor=/, route => {
+    cursors.push(new URL(route.request().url()).searchParams.get("cursor"));
+    if (cursors.length === 2) return route.continue();
+    const expired = cursors.length > 2;
+    return route.fulfill({
+      status: expired ? 410 : 503,
+      json: { error: expired
+        ? { code: "console_result_gone", message: "Cursor expired" }
+        : { code: "console_storage_unavailable", message: "Temporarily unavailable", retryable: true } },
+    });
+  });
+  await page.goto(`/?workspace=${workspace.id}&layer=sql`);
+  const editor = page.getByRole("textbox", { name: "Unsaved SQL draft" });
+  const sql = "SELECT generate_series(1, 250);";
+  await editor.fill(sql);
+  await expect(page.getByRole("button", { name: "Run current statement" })).toBeEnabled();
+  const resultsToggle = page.locator("#show-sql-results");
+  const checkCollapsedTabOrder = async () => {
+    await expect(resultsToggle).toHaveAttribute("aria-expanded", "false");
+    await resultsToggle.focus();
+    await expect(resultsToggle).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(page.locator(".sql-results-panel :focus")).toHaveCount(0);
+  };
+  await checkCollapsedTabOrder();
+  await editor.press("Control+Enter");
+  const results = page.locator("#sql-results");
+  const rows = results.locator("tbody tr");
+  await expect(rows).toHaveCount(100);
+  await results.focus();
+  await results.press("End");
+  const retry = results.getByRole("button", { name: "Retry page" });
+  await expect(retry).toBeVisible();
+  await expect(rows).toHaveCount(100);
+  await retry.scrollIntoViewIfNeeded();
+  // At the touch viewport edge a fully visible 40px control can round down
+  // by a fraction of a CSS pixel. Also check that the button receives taps.
+  await expect(retry).toBeInViewport({ ratio: isMobile ? 0.99 : 1 });
+  if (isMobile) {
+    expect((await retry.boundingBox()).height).toBeGreaterThanOrEqual(40);
+    await retry.tap({ trial: true });
+  }
+  await retry.press("Enter");
+  await expect(rows).toHaveCount(200);
+  await expect(results).toBeFocused();
+  await expect(retry).toHaveCount(0);
+  expect(cursors).toHaveLength(2);
+  expect(cursors[1]).toBe(cursors[0]);
+
+  await results.press("End");
+  await expect(results).toContainText("Run the query again");
+  await expect(rows).toHaveCount(200);
+  await expect(retry).toHaveCount(0);
+  const openEditor = results.getByRole("button", { name: "Open editor" });
+  if (isMobile) await openEditor.tap();
+  else await openEditor.press("Enter");
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveValue(sql);
+  await checkCollapsedTabOrder();
+  await resultsToggle.press("Enter");
+  await expect(resultsToggle).toHaveAttribute("aria-expanded", "true");
+  await results.focus();
+  await expect(results).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(openEditor).toBeFocused();
+  expect(cursors).toHaveLength(3);
+  expect(cursors[2]).not.toBe(cursors[1]);
 });
 
 test("write mode retains changes until a confirmed rollback", async ({ page, request }) => {

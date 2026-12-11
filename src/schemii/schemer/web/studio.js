@@ -19,6 +19,7 @@ import { openExpanded, openSql } from './result-viewer.js';
 
 const $ = id => document.getElementById(id), API = '/api/v1/schemer/dashboards';
 let dashboard, model, catalog, library = [], modelList = [], slicerDraft, slicersDirty = false, saving = false, epoch = 0;
+let slicerEditVersion = 0;
 let filtersExpanded = false, author = false, modelAuthor = false;
 let permissions = { edit: false, export: false, drill: false };
 const selectionBody = (source = dashboard) => ({ selections: source.selections });
@@ -173,6 +174,7 @@ function renderSlicers() {
   slicerDraft = { ...structuredClone(model.definition), fields: [], scopes: model.definition.scopes.filter(scope =>
     scope.kind === 'required' && scope.requirement !== 'optional' || scope.requirement === 'optional' && configured.has(scope.id)), selections: structuredClone(dashboard.selections) };
   renderParameterValues($('slicers'), { draft: slicerDraft, catalog, force: true, optionalSelectionLabel: 'Activate', onLoadDomain: loadDomainOptions, onChange: () => {
+    slicerEditVersion += 1;
     slicersDirty = true; stopRuns(); tileStates.clear(); renderTiles();
     $('slicer-status').textContent = 'Filters changed. Apply to update every tile.'; $('apply-slicers').classList.add('primary');
     renderFilterDisclosure();
@@ -493,9 +495,31 @@ $('toggle-dashboard-filters').onclick = () => {
 $('update-dashboard-model').onclick = () => { void updateDashboardModel(); };
 $('stop-dashboard').onclick = () => { stopRuns({ keepCache: true }); for (const [id, state] of tileStates) if (state.loading) tileStates.set(id, { error: 'Query cancelled.' }); renderTiles(); };
 $('apply-slicers').onclick = async () => {
+  if (saving || !dashboard || !model || !slicerDraft) return;
   const missing = missingSlicers(); if (missing.length) { $('slicer-status').textContent = `Choose ${missing.join(', ')}.`; return; }
-  try { if (permissions.edit) await update({ selections: slicerDraft.selections }); else dashboard = { ...dashboard, selections: structuredClone(slicerDraft.selections) }; slicersDirty = false; renderSlicers(); message(''); await runAll(); }
-  catch (error) { message(error.message); }
+  const draft = slicerDraft, source = model, version = slicerEditVersion;
+  let current = dashboard;
+  try {
+    const selections = structuredClone(draft.selections);
+    if (permissions.edit) current = await update({ selections });
+    else {
+      current = { ...dashboard, selections };
+      dashboard = current;
+    }
+    if (dashboard !== current || model !== source || slicerDraft !== draft) return;
+    message('');
+    if (slicerEditVersion !== version) {
+      // The saved revision is the base for the next Apply. Keep the live
+      // controls and dirty draft, and only refresh the applied summary.
+      renderFilterDisclosure();
+      return;
+    }
+    slicersDirty = false;
+    renderSlicers();
+    await runAll();
+  } catch (error) {
+    if (dashboard === current && model === source) message(error.message);
+  }
 };
 $('delete-dashboard').onclick = async () => {
   const item = dashboard;

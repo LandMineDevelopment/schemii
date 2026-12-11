@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { dashboardUpdate } from '../../src/schemii/schemer/web/dashboard-state.js';
+import { appliedFilterSummary } from '../../src/schemii/schemer/web/filter-summary.js';
 
 const source = readFileSync(new URL('../../src/schemii/schemer/web/studio.js', import.meta.url), 'utf8');
 const deferred = () => {
@@ -11,7 +12,7 @@ const deferred = () => {
   return { promise, resolve, reject };
 };
 
-function fixture() {
+function fixture({ useSlicers = false } = {}) {
   const nodes = [], ids = new Map(), writes = [], notices = [], renders = [];
   function element(tag, options = {}, children = []) {
     const node = {
@@ -39,7 +40,8 @@ function fixture() {
   ] } };
   const context = vm.createContext({
     document, window: { addEventListener() {} }, structuredClone, URLSearchParams,
-    element, dashboardUpdate, currentAccount: () => new Promise(() => {}),
+    element, dashboardUpdate, appliedFilterSummary, currentAccount: () => new Promise(() => {}),
+    disposeSelects() {}, renderParameterValues(_, controls) { context.controls = controls; },
     createProductAssistant: () => ({}), CacheBudget: class {}, initializeUi() {}, installProductNavigation() {},
     createIconButton: ({ label }) => element('button', { text: label }),
     requestJson: async (url, options) => {
@@ -55,9 +57,10 @@ function fixture() {
   vm.runInContext(`
     dashboard = original; model = sourceModel; library = [original];
     renderLibrary = () => {}; renderHeading = () => {};
-    renderSlicers = () => renders.push('slicers'); renderTiles = () => renders.push('tiles');
+    renderTiles = () => renders.push('tiles');
     runAll = async () => renders.push('run');
   `, context);
+  if (!useSlicers) vm.runInContext("renderSlicers = () => renders.push('slicers');", context);
   const dialog = () => nodes.find(item => item.tag === 'dialog');
   const button = label => nodes.find(item => item.textContent === label);
   const open = () => document.getElementById('manage-dashboard-filters').onclick();
@@ -180,4 +183,118 @@ test('failed stream shutdown preserves dashboard filters and releases dialog con
   assert.equal(f.button('Save available filters').disabled, false);
   assert.equal(f.ids.get('create-dashboard').disabled, false);
   assert.equal(f.nodes.find(item => item.attrs?.role === 'alert').textContent, 'Could not close the query.');
+});
+
+function slicerFixture({ edit = true } = {}) {
+  const f = fixture({ useSlicers: true });
+  f.stop.resolve();
+  for (const scope of f.model.definition.scopes) {
+    scope.alternatives = [{ id: 'default', conditions: [{ parameterId: 'region' }], inputs: [{ id: 'region' }] }];
+  }
+  f.original.selections.required.values = { region: 'HQ' };
+  f.original.selections['filter-a'].active = f.original.selections['filter-b'].active = false;
+  vm.runInContext(`permissions.edit = ${edit}; renderSlicers();`, f.context);
+  const responses = [];
+  f.context.requestJson = (url, options) => {
+    const response = deferred();
+    responses.push(response);
+    f.writes.push({ url, ...structuredClone(options) });
+    return response.promise;
+  };
+  return {
+    ...f, responses,
+    change(value) {
+      const { draft, onChange } = f.context.controls;
+      draft.selections.required = { ...draft.selections.required, values: { region: value } };
+      onChange();
+    },
+    apply: () => f.ids.get('apply-slicers').onclick(),
+    resolve(index = 0) {
+      const { body } = f.writes[index];
+      responses[index].resolve({ ...f.original, selections: structuredClone(body.selections), revision: body.expectedRevision + 1 });
+    },
+    summary: () => f.ids.get('filter-summary').children.map(node => node.textContent),
+    dirty: () => vm.runInContext('slicersDirty', f.context),
+    value: () => f.context.controls.draft.selections.required.values.region,
+  };
+}
+
+test('Apply saves a snapshot and leaves newer filter edits in place for the next revision', async () => {
+  const f = slicerFixture();
+  f.change('North');
+  const controls = f.context.controls;
+  const pending = f.apply();
+  assert.equal(f.ids.get('apply-slicers').disabled, true);
+  f.change('South');
+  await f.apply();
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].body.selections.required.values.region, 'North');
+  f.resolve(); await pending;
+  assert.equal(f.context.controls, controls);
+  assert.equal(f.value(), 'South');
+  assert.equal(f.dirty(), true);
+  assert.deepEqual(f.summary(), ['Applied', 'required: North', 'Unapplied changes']);
+  assert.equal(f.ids.get('apply-slicers').disabled, false);
+  assert.match(f.ids.get('slicer-status').textContent, /Apply/);
+  assert.equal(f.renders.includes('run'), false);
+
+  const latest = f.apply();
+  assert.equal(f.writes[1].body.expectedRevision, 8);
+  assert.equal(f.writes[1].body.selections.required.values.region, 'South');
+  f.resolve(1); await latest;
+  assert.equal(f.dirty(), false);
+  assert.deepEqual(f.summary(), ['Applied', 'required: South']);
+  assert.equal(f.renders.filter(render => render === 'run').length, 1);
+});
+
+test('a failed Apply retains the latest draft, saved summary and revision for explicit retry', async () => {
+  const f = slicerFixture();
+  f.change('North');
+  const pending = f.apply();
+  f.change('South');
+  f.responses[0].reject(new Error('Could not save filters.'));
+  await pending;
+  assert.equal(f.notices.at(-1), 'Could not save filters.');
+  assert.equal(f.ids.get('apply-slicers').disabled, false);
+  assert.equal(f.value(), 'South');
+  assert.equal(f.dirty(), true);
+  assert.deepEqual(f.summary(), ['Applied', 'required: HQ', 'Unapplied changes']);
+  assert.equal(f.renders.includes('run'), false);
+  const retry = f.apply();
+  assert.equal(f.writes[1].body.expectedRevision, 7);
+  assert.equal(f.writes[1].body.selections.required.values.region, 'South');
+  f.resolve(1); await retry;
+  assert.deepEqual(f.summary(), ['Applied', 'required: South']);
+  assert.equal(f.notices.at(-1), '');
+});
+
+for (const outcome of ['success', 'failure']) {
+  test(`a late Apply ${outcome} cannot reset or run a different dashboard`, async () => {
+    const f = slicerFixture();
+    f.change('North');
+    const pending = f.apply();
+    f.switchDashboard();
+    vm.runInContext('renderSlicers();', f.context);
+    f.change('New draft');
+    const before = [...f.renders];
+    if (outcome === 'success') f.resolve();
+    else f.responses[0].reject(new Error('Old dashboard unavailable'));
+    await pending;
+    assert.equal(vm.runInContext('dashboard.id', f.context), 'dashboard-B');
+    assert.equal(f.value(), 'New draft');
+    assert.equal(f.dirty(), true);
+    assert.deepEqual(f.renders, before);
+    assert.deepEqual(f.notices, []);
+    assert.equal(f.ids.get('apply-slicers').disabled, false);
+  });
+}
+
+test('viewer Apply still updates the local dashboard without a write', async () => {
+  const f = slicerFixture({ edit: false });
+  f.change('Branch');
+  await f.apply();
+  assert.equal(f.writes.length, 0);
+  assert.deepEqual(f.summary(), ['Applied', 'required: Branch']);
+  assert.equal(f.dirty(), false);
+  assert.equal(f.renders.at(-1), 'run');
 });

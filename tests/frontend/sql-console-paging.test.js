@@ -1,0 +1,236 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { ApiError } from "#common/http.js";
+import { createSqlConsole } from "../../src/schemii/schemii/web/assets/sql-console.js";
+
+// Exercise the Console, its actual event handlers, and the shared grid/scroll
+// loader. Supply only the DOM surface, frame queue and server responses.
+class TestNode extends EventTarget {
+  constructor(tag, ownerDocument) {
+    super();
+    this.tag = tag;
+    this.ownerDocument = ownerDocument;
+    this.children = [];
+    this.attributes = {};
+    this.dataset = {};
+    this.classList = { add() {} };
+    this.text = "";
+    if (tag === "template") this.content = { firstElementChild: new TestNode("svg", ownerDocument) };
+  }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  removeAttribute(name) { delete this.attributes[name]; }
+  before() {}
+  focus() { this.ownerDocument.activeElement = this; }
+  click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
+  append(...nodes) {
+    for (const node of nodes) this.children.push(...(node.tag === "fragment" ? node.children : [node]));
+  }
+  replaceChildren(...nodes) { this.text = ""; this.children = []; this.append(...nodes); }
+  set textContent(text) { this.replaceChildren(); this.text = String(text); }
+  get textContent() { return this.text + this.children.map(child => child.textContent).join(""); }
+  querySelectorAll(selector) {
+    const matches = node => selector.startsWith(".") ? node.className?.split(" ").includes(selector.slice(1))
+      : selector.startsWith("[") ? Object.hasOwn(node.attributes, selector.slice(1, -1))
+      : node.tag === selector;
+    return this.children.flatMap(child => [...(matches(child) ? [child] : []), ...child.querySelectorAll(selector)]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const page = (value, nextCursor = null) => ({
+  columns: [{ name: "id", dataType: "integer" }], rows: [[value]], nextCursor,
+});
+
+function fixture(t, ids = ["one"]) {
+  const frames = [], polls = [], requests = [], submissions = [], errors = [], panes = [];
+  const document = {
+    createElement: tag => new TestNode(tag, document),
+    createDocumentFragment: () => document.createElement("fragment"),
+    createTextNode: text => Object.assign(document.createElement("text"), { textContent: text }),
+  };
+  const globals = { Node: TestNode, document, requestAnimationFrame: callback => frames.push(callback) };
+  for (const [name, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    globalThis[name] = value;
+    t.after(() => { if (original) Object.defineProperty(globalThis, name, original); else delete globalThis[name]; });
+  }
+  t.mock.method(globalThis, "setTimeout", callback => { polls.push(callback); });
+  const results = Object.assign(document.createElement("div"), { clientHeight: 200, scrollHeight: 1000, scrollTop: 0 });
+  const resultTabs = document.createElement("div"), runButton = document.createElement("button");
+  const draft = Object.assign(document.createElement("textarea"), { value: "SELECT 1", selectionStart: 0, selectionEnd: 0 });
+  const workspace = { id: "ws", connectionId: "connection", database: "db", namespace: "public" };
+  const api = {
+    getConsoleSettings: async () => ({ revision: 1 }),
+    createConsoleExecution: async (_, body) => {
+      submissions.push(body.statements);
+      return { id: "execution", status: "running" };
+    },
+    getConsoleExecution: async () => ({
+      id: "execution", status: "succeeded", results: ids.map(id => ({ id, command: "SELECT" })),
+    }),
+    getConsoleResultPage: async (_, execution, id, { cursor } = {}) => {
+      if (!cursor) return page(id, id + "-cursor");
+      return new Promise((resolve, reject) => requests.push({ id, cursor, resolve, reject }));
+    },
+    closeConsoleResult: async () => {},
+  };
+  const console = createSqlConsole({
+    api, results, resultTabs, runButton, draft,
+    cancelButton: document.createElement("button"), editorStatus: document.createElement("p"),
+    getWorkspace: () => workspace, onError: error => errors.push(error), onPaneRequest: pane => panes.push(pane),
+  });
+  console.syncWorkspace(workspace);
+  const frame = async () => {
+    for (const callback of frames.splice(0)) void callback();
+    await settle();
+  };
+  return {
+    api, results, requests, submissions, errors, panes, draft, runButton, console, frame,
+    run: async () => { await console.run(); await polls.shift()(); },
+    scroll: async () => {
+      results.scrollTop = results.scrollHeight - results.clientHeight;
+      results.dispatchEvent(new Event("scroll"));
+      await frame();
+    },
+    button: label => results.querySelectorAll("button").find(item => item.textContent === label),
+    tab: index => resultTabs.querySelectorAll("[role]")[index].click(),
+    progress: () => results.querySelector("[data-result-progress]").textContent,
+    rows: () => results.querySelectorAll("td").map(cell => cell.textContent),
+  };
+}
+
+test("the Run button and keyboard shortcut submit only the requested statement", async t => {
+  const f = fixture(t);
+  const first = "SELECT 1 AS 例$tag$value", second = "SELECT $名$two; three$名$";
+  f.draft.value = first + "; " + second + ";";
+  f.runButton.click();
+  await settle();
+  assert.deepEqual(f.submissions, [[first]]);
+  f.console.reset(f.draft.value);
+  f.draft.selectionStart = f.draft.selectionEnd = f.draft.value.indexOf("three");
+  f.draft.dispatchEvent(Object.assign(new Event("keydown"), { key: "Enter", ctrlKey: true }));
+  await settle();
+  assert.deepEqual(f.submissions, [[first], [second]]);
+  f.console.reset();
+});
+
+test("one scroll against an expired cursor stops paging and offers review without executing SQL", async t => {
+  const f = fixture(t);
+  await f.run();
+  const grid = f.results.querySelector("tbody");
+  await f.scroll();
+  assert.equal(f.requests.length, 1);
+  f.requests[0].reject(new ApiError("Cursor expired", { status: 410, code: "console_result_gone" }));
+  await settle();
+  await f.frame();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.results.attributes["aria-busy"], undefined);
+  assert.equal(f.results.querySelector("tbody"), grid);
+  assert.deepEqual(f.rows(), ["one"]);
+  assert.match(f.progress(), /run the query again/i);
+  assert.doesNotMatch(f.progress(), /scroll for more|retry/i);
+  await f.scroll();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.errors.length, 1);
+  f.button("Open editor").click();
+  assert.deepEqual(f.panes, ["editor"]);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("transient paging failure waits for a single explicit retry and resumes with the new cursor", async t => {
+  const f = fixture(t);
+  await f.run();
+  await f.scroll();
+  f.requests[0].reject(new ApiError("Offline", { code: "network_error", retryable: true }));
+  await settle();
+  await f.scroll();
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(f.rows(), ["one"]);
+  assert.match(f.progress(), /could not load/i);
+  const retry = f.button("Retry page");
+  assert.equal(retry.type, "button");
+  retry.focus();
+  retry.click();
+  assert.equal(f.results.ownerDocument.activeElement, f.results);
+  assert.equal(f.results.tabIndex, 0);
+  retry.click();
+  await f.scroll();
+  assert.deepEqual(f.requests.map(item => item.cursor), ["one-cursor", "one-cursor"]);
+  f.requests[1].resolve(page("two", "next-cursor"));
+  await settle();
+  assert.deepEqual(f.rows(), ["one", "two"]);
+  assert.match(f.progress(), /scroll for more/);
+  assert.equal(f.button("Retry page"), undefined);
+  await f.scroll();
+  assert.equal(f.requests[2].cursor, "next-cursor");
+  f.requests[2].resolve(page("three"));
+  await settle();
+  assert.deepEqual(f.rows(), ["one", "two", "three"]);
+  assert.match(f.progress(), /end of result/);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a failed first page retries explicitly, then stops if the result is gone", async t => {
+  const f = fixture(t);
+  let calls = 0;
+  f.api.getConsoleResultPage = async () => {
+    if (++calls === 1) throw new ApiError("Unavailable", { status: 503 });
+    throw new ApiError("Expired", { status: 410 });
+  };
+  await f.run();
+  await f.scroll();
+  assert.equal(calls, 1);
+  f.button("Retry result page").click();
+  await settle();
+  assert.equal(calls, 2);
+  assert.match(f.results.textContent, /run the query again/i);
+  assert.equal(f.button("Retry result page"), undefined);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a late cursor failure stays with its tab while the other result keeps paging", async t => {
+  const f = fixture(t, ["one", "other"]);
+  await f.run();
+  await f.scroll();
+  f.tab(1);
+  f.requests[0].reject(new ApiError("Result unavailable", { code: "console_result_replay_required" }));
+  await settle();
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.rows(), ["other"]);
+  assert.match(f.progress(), /scroll for more/);
+  await f.scroll();
+  assert.equal(f.requests[1].cursor, "other-cursor");
+  f.requests[1].resolve(page("last"));
+  await settle();
+  assert.deepEqual(f.rows(), ["other", "last"]);
+  f.tab(0);
+  await f.scroll();
+  assert.equal(f.requests.length, 2);
+  assert.match(f.progress(), /run the query again/i);
+  assert.deepEqual(f.rows(), ["one"]);
+});
+
+test("a stale paging failure cannot alter a replacement workspace", async t => {
+  const f = fixture(t);
+  await f.run();
+  await f.scroll();
+  f.console.syncWorkspace(null);
+  f.requests[0].reject(new Error("old request"));
+  await settle();
+  assert.deepEqual(f.errors, []);
+  assert.match(f.results.textContent, /No workspace open/);
+});
+
+test("reset during paging releases the old operation without interrupting the next draft", async t => {
+  const f = fixture(t);
+  await f.run();
+  await f.scroll();
+  f.console.reset("SELECT 2");
+  f.requests[0].reject(new Error("previous result"));
+  await settle();
+  assert.equal(f.runButton.disabled, false);
+  assert.equal(f.draft.readOnly, false);
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.draft.value, "SELECT 2");
+});

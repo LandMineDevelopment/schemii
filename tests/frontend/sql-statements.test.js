@@ -34,6 +34,35 @@ SELECT 2;`;
   assert.match(sqlStatementRanges(sql)[0].sql, /PERFORM 1;/);
 });
 
+test("Run current never consumes the next statement through a dollar in an identifier", () => {
+  for (const alias of ["item$tag$value", "_0$$", "a$$b$tag$", "café$$", "計$名$数", "🗂$tag$"]) {
+    const first = `SELECT 11 AS ${alias}`;
+    const second = "SELECT 22 AS marker";
+    const sql = `${first};\n${second};`;
+    assert.equal(sqlForRun(sql, first.indexOf("$")), first);
+    assert.equal(sqlForRun(sql, sql.indexOf("22")), second);
+    assert.equal(sqlForRun(sql, first.length), first);
+    assert.equal(sqlForRun(sql, 0, first.length + 1), `${first};`);
+    assert.equal(sqlForRun(sql, 0, first.length, { all: true }), sql);
+  }
+});
+
+test("Run current keeps genuine tagged, untagged and escaped content intact", () => {
+  for (const first of [
+    "SELECT ($$one; 'two'$$) AS value$$",
+    "SELECT $報告_2$one; $別$; two$報告_2$",
+    "SELECT $Tag$one; $tag$; two$Tag$",
+    "SELECT E'one\\'; two' AS value$e",
+    "SELECT E'one' -- continuation\r\n  'two\\'; three'",
+    "SELECT 'one\\' AS 例$e, 'two; three'",
+    "SELECT 1 AS a$tag$ /* ; $tag$ */ -- ; $$\r, 2",
+  ]) {
+    const sql = `${first}; SELECT 42;`;
+    assert.equal(sqlForRun(sql, first.indexOf(";") + 1), first);
+    assert.equal(sqlForRun(sql, sql.indexOf("42")), "SELECT 42");
+  }
+});
+
 test("selection wins, cursor targets one statement, and run all is explicit", () => {
   const sql = "SELECT 1;\n\nSELECT 2;\nSELECT 3;";
   assert.equal(sqlForRun(sql, 2, 8), "LECT 1");
