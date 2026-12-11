@@ -50,10 +50,16 @@ separately.
 
 The application image includes `/usr/share/schemii/runtime-build.json` with
 source hashes, the contract and the source commit. A modified checkout adds
-`+dirty`. Unavailable Git identity is recorded as `unknown`. The Pi image
-carries the same source revision label, and the application manifest covers
-the sidecar source and dependency inputs. Installed Python versions are in
+`+dirty`. Unavailable Git identity is recorded as `unknown`. The builder hashes
+both `start.sh` and the isolated instance helper it sources, `dev/instances.sh`.
+Both Pi services build from `ai/prototype/Dockerfile`. The Pi image carries
+the same source revision label, and the application manifest covers the
+sidecar source and dependency inputs. Installed Python versions are in
 `/usr/share/schemii/runtime-installed.json`.
+
+The build context excludes `archive/` and generated `*.egg-info` directories.
+The staging test compares the checkout and builder file hashes so an editable
+Python install leaves the source inventory unchanged.
 
 Keep private directories, credentials, keys, logs, caches, databases and backups
 out of the build context and manifest. The checker compares the manifest's inputs
