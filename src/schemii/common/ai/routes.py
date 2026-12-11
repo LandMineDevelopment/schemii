@@ -103,11 +103,19 @@ def save_credential(provider_id: str, body: ApiCredentialCreate, request: Reques
     if runtime is None:
         raise ApiProblem(503, "ai_runtime_unavailable", "The AI service is unavailable.")
     store = request.app.state.services.metadata.ai_credentials
-    runtime.disconnect(principal.user_id, provider_id)
-    record = store.begin_login(principal.user_id, provider_id, provider_id)
-    if not store.save(principal.user_id, provider_id, provider_id,
-                      {"type": "api_key", "key": body.apiKey.get_secret_value()}, record["generation"]):
+    owner = principal.user_id
+    # Reserve a login only for a missing key. A replacement must leave the
+    # working generation usable until the encrypted compare-and-set succeeds.
+    record = next((row for row in store.list(owner) if row["credential_id"] == provider_id), None)
+    if record is None:
+        record = store.begin_login(owner, provider_id, provider_id)
+    else:
+        store.touch_activity(owner)
+    if not store.save(owner, provider_id, provider_id, {"type": "api_key", "key": body.apiKey.get_secret_value()},
+                      record["generation"], advance_generation=True):
         raise ApiProblem(409, "ai_credential_changed", "The credential changed while saving. Try again.")
+    # Pi's catalogs and denials are generation-scoped. The sidecar forgets
+    # each request's key itself. An identity-wide removal could abort a new turn.
     return {"saved": True}
 
 
@@ -118,10 +126,11 @@ def disconnect(provider_id: str, request: Request,
     if provider_id not in ids:
         raise ApiProblem(422, "ai_provider_unsupported", "This provider has no saved credentials.")
     credential_id = ids[provider_id]
-    request.app.state.services.metadata.ai_credentials.delete(principal.user_id, credential_id)
     runtime = request.app.state.ai_service.runtime
     if runtime is not None:
         runtime.disconnect(principal.user_id, credential_id)
+    else:
+        request.app.state.services.metadata.ai_credentials.delete(principal.user_id, credential_id)
     return {"deleted": True}
 
 

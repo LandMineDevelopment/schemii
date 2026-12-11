@@ -1,11 +1,19 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+import io
+import json
+from threading import Event
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from schemii.common.ai.instance_provider_store import MemoryInstanceAiProviderStore
 from schemii.common.ai.credential_store import MemoryAiCredentialStore
+from schemii.common.ai.pi import PiError, PiRuntime
 from schemii.common.ai.routes import admin_router, router, shared_codex_router
+from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.connections.models import PostgresConnectionCreate, SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.api.errors import install_api_error_handlers
 from schemii.common.metadata.models import Principal, get_current_principal
@@ -37,6 +45,173 @@ def _connections(auth):
     connections = ConnectionService(InMemoryConnectionRepository(), ())
     connections.set_authority(auth)
     return connections
+
+
+PERSONAL_KEY = "/api/v1/ai/credentials/openai"
+
+
+@pytest.fixture
+def personal_key():
+    app = FastAPI()
+    app.include_router(router)
+    install_api_error_handlers(app)
+    store = MemoryAiCredentialStore()
+    calls = []
+
+    def call(path, body=None):
+        calls.append((path, body))
+        if path == "/models/refresh":
+            return {"type": "result", "generation": body["generation"], "models": []}
+        return {"models": [{"providerId": "openai", "id": "model"}]}
+
+    sidecar = SimpleNamespace(call=call, url="https://pi.invalid", _secret="synthetic")
+    runtime = PiRuntime(sidecar, store, None)
+    app.state.ai_service = SimpleNamespace(runtime=runtime)
+    app.state.services = SimpleNamespace(metadata=SimpleNamespace(ai_credentials=store))
+    app.dependency_overrides[get_current_principal] = lambda: Principal(
+        user_id="alice", authentication_source="local_prototype")
+    login = store.begin_login("bob", "openai", "openai")
+    assert store.save("bob", "openai", "openai", {"type": "api_key", "key": "bob-old"}, login["generation"])
+    with TestClient(app) as client:
+        assert client.post(PERSONAL_KEY, json={"apiKey": "alice-old"}).json() == {"saved": True}
+        yield client, store, runtime, calls
+
+
+@pytest.mark.parametrize("status,code", [(409, "ai_credential_changed"), (503, "metadata_storage_unavailable")])
+def test_failed_key_replacement_preserves_connected_generation(personal_key, monkeypatch, status, code):
+    client, store, _, calls = personal_key
+    before = store.get("alice", "openai")
+    observed = []
+
+    def reject(*args, **kwargs):
+        observed.append(store.get("alice", "openai"))
+        if status == 503:
+            raise MetadataStorageUnavailableError("synthetic outage")
+        return False
+
+    monkeypatch.setattr(store, "save", reject)
+    response = client.post(PERSONAL_KEY, json={"apiKey": "replacement"})
+    assert response.status_code == status and response.json()["error"]["code"] == code
+    assert "replacement" not in response.text and "alice-old" not in response.text
+    assert observed == [before] and store.get("alice", "openai") == before
+    assert calls == []
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_replacement_loses_to_later_save_or_disconnect(personal_key, monkeypatch, disconnect):
+    client, store, _, calls = personal_key
+    save = store.save
+
+    def race(*args, **kwargs):
+        monkeypatch.setattr(store, "save", save)
+        if disconnect:
+            assert client.delete(PERSONAL_KEY).json() == {"deleted": True}
+        else:
+            assert client.post(PERSONAL_KEY, json={"apiKey": "winner"}).json() == {"saved": True}
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save", race)
+    response = client.post(PERSONAL_KEY, json={"apiKey": "loser"})
+    assert response.status_code == 409
+    current = store.get("alice", "openai")
+    if disconnect:
+        assert current is None
+        assert calls == [("/credentials/remove", {"owner": "alice", "credentialId": "openai"})]
+    else:
+        assert current["credential"]["key"] == "winner"
+        assert not calls
+    assert store.get("bob", "openai")["credential"]["key"] == "bob-old"
+
+
+def test_replacement_fences_an_inflight_personal_key_completion(personal_key):
+    client, store, runtime, calls = personal_key
+    before = store.get("alice", "openai")
+
+    def opener(request, timeout):
+        body = json.loads(request.data)
+        assert body["credential"] == before["credential"]
+        assert client.post(PERSONAL_KEY, json={"apiKey": "replacement"}).json() == {"saved": True}
+        return io.BytesIO(json.dumps({"type": "result", "text": "late", "generation": body["generation"],
+                                      "credential": body["credential"]}).encode())
+
+    runtime._open = opener
+    with pytest.raises(PiError) as caught:
+        runtime.run("alice", "old", "openai", "model", "system", "question", [])
+    assert caught.value.code == "credentials_changed"
+    saved = store.get("alice", "openai")
+    assert saved["generation"] > before["generation"] and saved["credential"]["key"] == "replacement"
+    assert not any(path == "/credentials/remove" for path, _ in calls)
+    assert not runtime._identities
+
+
+def test_replacement_renews_only_the_owner_and_invalidates_old_model_availability(personal_key, monkeypatch):
+    client, store, runtime, _ = personal_key
+    now = store._clock()
+    monkeypatch.setattr(store, "_clock", lambda: now)
+    now += timedelta(days=29)
+    old = store.get("alice", "openai")
+    runtime._deny_model("alice", "openai", "model", old["generation"])
+    status = runtime.status("alice", refresh=True)
+    assert not next(provider for provider in status["providers"] if provider["id"] == "openai")["available"]
+    assert runtime._account_catalogs
+    assert client.post(PERSONAL_KEY, json={"apiKey": "replacement"}).json() == {"saved": True}
+    now += timedelta(days=1)
+    assert store.get("bob", "openai") is None
+    runtime.require_available_model("alice", "openai", "model")
+    assert not runtime._account_catalogs and not runtime._model_denials
+    now += timedelta(days=29)
+    assert store.get("alice", "openai") is None
+
+
+def test_post_save_cleanup_cannot_cancel_new_turn_or_clear_new_generation(personal_key, monkeypatch):
+    client, store, runtime, calls = personal_key
+    committed, resume = Event(), Event()
+    save = store.save
+
+    def pause_after_save(*args, **kwargs):
+        saved = save(*args, **kwargs)
+        committed.set()
+        assert resume.wait(5)
+        return saved
+
+    monkeypatch.setattr(store, "save", pause_after_save)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        saving = pool.submit(client.post, PERSONAL_KEY, json={"apiKey": "replacement"})
+        try:
+            assert committed.wait(5)
+            current = store.get("alice", "openai")
+            assert current["credential"]["key"] == "replacement"
+            assert store.get("bob", "openai")["credential"]["key"] == "bob-old"
+
+            def opener(request, timeout):
+                body = json.loads(request.data)
+                assert body["credential"] == current["credential"]
+                runtime._deny_model("alice", "openai", "other", body["generation"])
+                resume.set()
+                assert saving.result(timeout=5).json() == {"saved": True}
+                return io.BytesIO(b'{"type":"result","text":"new"}')
+
+            runtime._open = opener
+            reply = runtime.run("alice", "new", "openai", "model", "system", "question", [])
+        finally:
+            resume.set()
+    assert reply.text == "new" and not runtime._identities
+    assert ("openai", "other") in runtime._denied_models("alice", store.list("alice"))
+    assert [path for path, _ in calls] == ["/models"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_explicit_personal_disconnect_fences_writes_without_a_second_delete(personal_key, enabled):
+    client, store, _, calls = personal_key
+    if not enabled:
+        client.app.state.ai_service.runtime = None
+    before = store.get("alice", "openai")
+    assert client.delete(PERSONAL_KEY).json() == {"deleted": True}
+    assert store.get("alice", "openai") is None
+    assert not store.save("alice", "openai", "openai", before["credential"], before["generation"])
+    assert store.get("bob", "openai")["credential"]["key"] == "bob-old"
+    assert calls == ([("/credentials/remove", {"owner": "alice", "credentialId": "openai"})] if enabled else [])
+    assert store.begin_login("alice", "openai", "openai")["generation"] == before["generation"] + 2
 
 
 def test_zen_key_is_admin_managed_and_never_returned_to_client():
