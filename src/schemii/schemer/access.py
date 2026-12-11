@@ -205,10 +205,9 @@ class OwnerReportAccess:
 
     def check(self):
         user = self.auth.resolve(self.token)
-        if (not user or user.get("disabled")
+        if (not user or user.get("disabled") or user.get("id") != self.actor
                 or not {"schemer:access", "schemer:author"}.issubset(self.auth.capabilities(self.actor))):
             raise ApiProblem(403, "report_access_revoked", "Your report access has been removed. Sign in again or contact an administrator.")
-        return user["id"]
 
     def get(self, actor, connection_id):
         self.check()
@@ -222,8 +221,7 @@ class OwnerReportAccess:
     def use(self, actor, connection_id):
         profile = self.get(actor, connection_id)
         with self.connections.use(actor, connection_id) as target:
-            if self.check() != actor:
-                raise ApiProblem(403, "report_source_forbidden", "This connection belongs to another account.")
+            self.check()
             if (target.id != connection_id or target.owner_id != profile.owner_id
                     or target.revision != profile.revision):
                 raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")

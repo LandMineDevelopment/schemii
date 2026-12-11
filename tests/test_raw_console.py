@@ -486,6 +486,54 @@ def test_transport_loss_after_dispatch_stays_uncertain_during_stop(mode):
     assert not session["operation"].locked()
 
 
+@pytest.mark.parametrize("change", ["grant", "revision", "login", "unchanged"])
+def test_raw_admission_rechecks_before_setup_and_releases_denied_connection(monkeypatch, change):
+    from schemii.common.connections.models import PostgresConnectionUpdate
+    from schemii.schemii.console import raw_session
+    from tests.test_schemii_managed_background_connections import _application
+
+    app, auth, profile, workspace, postgres = _application()
+    manager = app.state.raw_console
+    closed, initialized = [], []
+    connection = SimpleNamespace(close=lambda: closed.append(True), transaction_status="idle",
+                                 backend_pid=42, begin_operation=lambda: None)
+    auth.resolve = lambda token: {"id": "reader"}
+
+    def connect(target, *, retained):
+        assert retained
+        if change == "grant":
+            revoke_grant(auth)
+        elif change == "revision":
+            app.state.services.connections.update_schemii_owned(profile.id,
+                PostgresConnectionUpdate(expected_revision=profile.revision, name="Changed"))
+        elif change == "login":
+            auth.resolve = lambda token: None
+        return connection
+
+    def setup(native, *args, **kwargs):
+        initialized.append(native)
+        return native
+
+    postgres._connect = connect
+    monkeypatch.setattr(raw_session, "RawSession", setup)
+    request = SimpleNamespace(app=app, cookies={"schemii_session": "submitted"})
+    body = raw_session.SessionCreate(console_id="con_" + "1" * 32,
+        expected_workspace_revision=workspace.revision, expected_settings_revision=1)
+    args = (workspace.id, body, request, SimpleNamespace(user_id="reader"))
+    if change == "unchanged":
+        opened = raw_session.create_session(*args)
+        assert initialized == [connection] and not closed
+        manager.close_session(manager.sessions[opened["id"]])
+    else:
+        with pytest.raises(ApiProblem) as denied:
+            raw_session.create_session(*args)
+        assert denied.value.code == {"grant": "console_connection_revoked",
+                                     "revision": "console_connection_changed",
+                                     "login": "console_session_revoked"}[change]
+        assert not initialized
+    assert closed == [True] and not manager.opening and not manager.sessions
+
+
 def test_shutdown_waits_for_opening_and_late_connection_is_closed(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import nullcontext

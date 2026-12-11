@@ -165,6 +165,11 @@ def test_author_session_is_checked_after_product_use_wait(shared, identity):
     if identity == "admin":
         with access.use("admin", shared.model.connection_id) as target:
             assert target.owner_id == "admin"
+            # A later statement re-enters get(), without acquiring another use lock.
+            shared.auth.resolve = lambda token: {"id": "other"}
+            with pytest.raises(ApiProblem) as denied:
+                access.get("admin", shared.model.connection_id)
+            assert denied.value.code == "report_access_revoked"
     else:
         with pytest.raises(ApiProblem) as denied:
             with access.use("admin", shared.model.connection_id):

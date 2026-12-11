@@ -169,14 +169,20 @@ class RawSessionService:
         finally:
             self.lock.release()
 
-    def create(self, owner, workspace, body):
+    def _check_opening(self, connection=None):
+        """Called under the registry lock before admitting or publishing a session."""
+        if self.closed:
+            if connection is not None:
+                connection.close()
+            raise ApiProblem(503, "console_service_closed", "Database sessions are shutting down")
+
+    def create(self, owner, workspace, body, *, check_session=None):
         _, target = self.console._workspace_target(owner, workspace, body.expected_workspace_revision)
         self.console._validate_settings_revision(owner, body.expected_settings_revision)
         self.reap()
         key = (owner, body.console_id)
         with self.lock:
-            if self.closed:
-                raise ApiProblem(503, "console_service_closed", "Database sessions are shutting down")
+            self._check_opening()
             maximum = self.console._maximum_live_read_sessions
             per_owner = self.console._maximum_live_read_sessions_per_identity
             owner_count = sum(s["owner"] == owner for s in self.sessions.values()) + sum(k[0] == owner for k in self.opening)
@@ -190,9 +196,17 @@ class RawSessionService:
                 if not matches_target(owner, target, resolved):
                     raise ApiProblem(409, "console_target_changed", "The PostgreSQL connection changed")
                 connection = self.postgres._connect(resolved, retained=True)
+                with self.lock:
+                    self._check_opening(connection)
                 try:
+                    # Admission can block. Recheck before RawSession sends setup SQL,
+                    # without holding the registry lock across metadata reads.
+                    row_limit = self.console.settings(owner).row_page_size
+                    self._validate_target(owner, workspace, target)
+                    if check_session is not None:
+                        check_session()
                     raw = RawSession(connection, target.namespace, autocommit=True,
-                                     row_limit=self.console.settings(owner).row_page_size,
+                                     row_limit=row_limit,
                                      byte_limit=self.console._page_memory_bytes)
                 except Exception:
                     connection.close()
@@ -204,9 +218,7 @@ class RawSessionService:
                                revision=1, pendingStatements=[], pendingStatementsTruncated=False, transactionStartedAt=None,
                                operation=threading.Lock(), signalLock=threading.RLock(), cancelled=threading.Event())
                 with self.lock:
-                    if self.closed:
-                        raw.close()
-                        raise ApiProblem(503, "console_service_closed", "Database sessions are shutting down")
+                    self._check_opening(raw)
                     self.sessions[session["id"]] = session
             return self.view(session)
         except ConnectionNotFoundError as error:
@@ -223,13 +235,11 @@ class RawSessionService:
             if session is None or session["owner"] != owner or session["workspaceId"] != workspace:
                 raise ApiProblem(404, "console_session_not_found", "Database session closed or expired; uncommitted work was rolled back. Open a new session.")
         if validate_target:
-            self._validate_target(session)
+            self._validate_target(owner, workspace, session["target"])
         return session
 
-    def _validate_target(self, session):
-        owner = session["owner"]
-        current = self.console._workspace(owner, session["workspaceId"])
-        target = session["target"]
+    def _validate_target(self, owner, workspace, target):
+        current = self.console._workspace(owner, workspace)
         if (
             current.connection_id != target.connection_id
             or (getattr(current, "connection_owner_id", None) or owner) != (target.connection_owner_id or owner)
@@ -247,7 +257,7 @@ class RawSessionService:
     def check_dispatch(self, session, check_session):
         # The operation lease protects the retained connection. Do not reap or
         # take registry/signal locks while reading live authority.
-        self._validate_target(session)
+        self._validate_target(session["owner"], session["workspaceId"], session["target"])
         if check_session is not None:
             check_session()
         if session["cancelled"].is_set():
@@ -643,7 +653,8 @@ def list_sessions(workspace_id: str, request: Request, principal: Principal = De
 def create_session(workspace_id: str, body: SessionCreate, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
     """Open an owner-bound PostgreSQL session using the connection role's privileges."""
     try:
-        return service(request).create(principal.user_id, workspace_id, body)
+        return service(request).create(principal.user_id, workspace_id, body,
+                                       check_session=worker_session_check(request, principal.user_id))
     except ConsoleServiceError as error:
         raise ApiProblem(error.status, error.code, str(error)) from error
     except PostgresGatewayError as error:

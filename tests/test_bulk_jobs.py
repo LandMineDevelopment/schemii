@@ -97,6 +97,73 @@ def setup_job(count=2):
     return service, repo, gateway, job, body
 
 
+@pytest.mark.parametrize(("stage", "dispatched"), [
+    ("admission", 0), ("between", 1), ("commit", 2), ("replacement", 2), ("unchanged", 2),
+])
+def test_bulk_rechecks_each_dispatch_and_commit_without_losing_checkpoints(monkeypatch, stage, dispatched):
+    from schemii.common.connections.models import PostgresConnectionUpdate
+    from tests.test_schemii_managed_background_connections import _application
+
+    app, auth, profile, workspace, _ = _application()
+    service = app.state.bulk_jobs
+    gateway = service.postgres = Gateway()
+    first, second, third = [f"UPDATE items SET id = {i}" for i in range(3)]
+    body = JobCreate(console_id="con_" + "1" * 32, expected_workspace_revision=workspace.revision,
+                     expected_settings_revision=1, name="Checkpoints",
+                     batches=[{"sql": first}, {"sql": f"{second}; {third}"}])
+    job = service.create("reader", workspace.id, body)
+    key = ("reader", workspace.id, job["id"])
+
+    def revoke():
+        with auth.store.transaction(write=True) as state:
+            state["roles"]["readers"]["connections"] = []
+
+    open_transaction = gateway.open_console_transaction
+
+    def admit(*args):
+        transaction = open_transaction(*args)
+        if len(gateway.transactions) == 2:
+            if stage == "admission":
+                revoke()
+            elif stage == "between":
+                gateway.execute_hook = revoke
+        return transaction
+
+    change = service.repository.change
+
+    def checkpoint(*args, **kwargs):
+        value = change(*args, **kwargs)
+        if value["batches"][1]["status"] == "committing":
+            # Revoke after the durable pre-commit write, before native COMMIT.
+            if stage == "commit":
+                revoke()
+            elif stage == "replacement":
+                app.state.services.connections.update_schemii_owned(profile.id,
+                    PostgresConnectionUpdate(expected_revision=profile.revision, name="Replaced"))
+        return value
+
+    monkeypatch.setattr(gateway, "open_console_transaction", admit)
+    monkeypatch.setattr(service.repository, "change", checkpoint)
+    service.run(*key)
+    result = service.get(*key)
+    assert [sql for group in gateway.executed for sql in group] == [first, second, third][:1 + dispatched]
+    assert len(gateway.transactions) == 2 and all(tx.closed for tx in gateway.transactions)
+    assert not service.active and not service.active_owners
+    assert not gateway.transactions[0].rollback_called
+    assert result["batches"][0]["status"] == "committed" and result["batches"][0]["committedAt"]
+    if stage == "unchanged":
+        assert result["status"] == "completed" and result["completedBatches"] == gateway.commits == 2
+        assert not gateway.transactions[1].rollback_called
+    else:
+        assert result["status"] == "failed" and result["completedBatches"] == gateway.commits == 1
+        assert result["currentBatchIndex"] == 1 and gateway.transactions[1].rollback_called
+        assert result["batches"][1]["status"] == "failed" and "committedAt" not in result["batches"][1]
+        reason = "target changed" if stage == "replacement" else "access was revoked"
+        assert reason in result["errorMessage"]
+        assert result["errorMessage"] == result["batches"][1]["errorMessage"]
+    service.close()
+
+
 def test_committed_batches_are_never_repeated_on_resume():
     service, repo, gateway, job, body = setup_job()
     count = 0
