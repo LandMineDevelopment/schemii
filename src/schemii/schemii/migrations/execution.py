@@ -301,6 +301,28 @@ class MigrationExecutionCoordinator:
                 status=503,
             )
 
+        # Resolve the reviewed IDs against the pre-migration catalog. Never
+        # infer lock targets from SQL text or silently skip a missing target.
+        rebuild_ids = frozenset(record.authority.rebuild_table_ids)
+        rebuild_tables = {
+            table.id: table.name
+            for table in record.authority.live_content.tables
+            if table.id in rebuild_ids
+        }
+        selected = [item for item in plan.column_order_rebuilds if item.selected]
+        reviewed_empty = {item.table_name for item in selected if not item.contains_data}
+        if (
+            rebuild_ids != rebuild_tables.keys()
+            or rebuild_tables != {item.table_id: item.table_name for item in selected}
+            or any(not item.eligible for item in selected)
+            or not reviewed_empty.issubset(record.authority.required_empty_tables)
+        ):
+            return self._fail_before_apply(
+                execution_record,
+                "physical_column_order_not_available",
+                "The stored rebuild targets no longer match the reviewed migration",
+            )
+
         intended: dict[str, Any] = {}
 
         def on_started(transaction_id: str, target_identity: dict[str, Any]) -> None:
@@ -323,7 +345,7 @@ class MigrationExecutionCoordinator:
             physical_order_mismatches = physical_column_order_mismatches(
                 inspected_candidate,
                 record.authority.merged_content,
-                frozenset(record.authority.rebuild_table_ids),
+                rebuild_ids,
             )
             candidate = preserve_column_display_order(
                 inspected_candidate,
@@ -390,6 +412,10 @@ class MigrationExecutionCoordinator:
                 if record.authority.required_empty_tables:
                     execution_arguments["required_empty_tables"] = (
                         record.authority.required_empty_tables
+                    )
+                if rebuild_tables:
+                    execution_arguments["rebuild_tables"] = tuple(
+                        sorted(rebuild_tables.values())
                     )
                 conversion_ids = {item.table_id for item in plan.column_type_conversions if item.strategy and not item.validation_error}
                 if conversion_ids:
