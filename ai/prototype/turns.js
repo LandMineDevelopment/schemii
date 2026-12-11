@@ -39,7 +39,7 @@ export class TurnService {
     const abort = () => controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
-    this.#identities.set(key, controller);
+    this.#identities.set(key, { controller, generation });
     let terminal;
     let updated;
     try {
@@ -89,7 +89,7 @@ export class TurnService {
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
     this.#turns.set(key, controller);
-    this.#identities.set(credentialKey, controller);
+    this.#identities.set(credentialKey, { controller, generation });
     let terminal;
     try {
       await this.vault.put(owner, credentialId, providerId, credential);
@@ -120,9 +120,13 @@ export class TurnService {
     return { status: 'cancelled' };
   }
 
-  remove({ owner, credentialId }) {
-    if (!validId(owner) || !validId(credentialId)) throw new TurnError('invalid_request');
-    this.#identities.get(identity(owner, credentialId))?.abort();
+  remove({ owner, credentialId, generation }) {
+    if (!validId(owner) || !validId(credentialId)
+      || !Number.isSafeInteger(generation) || generation < 1) throw new TurnError('invalid_request');
+    // The delete revoked all generations through this one. Its notification
+    // can arrive after a reconnect has started another turn or model refresh.
+    const active = this.#identities.get(identity(owner, credentialId));
+    if (active && active.generation <= generation) active.controller.abort();
     return { status: 'cancelled' };
   }
 }

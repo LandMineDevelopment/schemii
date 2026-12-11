@@ -61,23 +61,34 @@ test('same identity rejects overlap; owner-scoped cancel aborts actual SDK HTTP'
   assert.equal(events.at(-1).credential.key, 'fake-private-key');
 });
 
-test('credential removal aborts only the matching identity and releases capacity', async () => {
+test('credential removal aborts only the matching identity and revoked generation', async () => {
   const vault = new CredentialVault();
   const entered = Promise.withResolvers();
   const runner = { async run({ signal }) {
-    entered.resolve();
+    entered.resolve(signal);
     await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
     throw new Error('private');
   } };
   const service = new TurnService({ vault, runner, providerIds: ['openai'] });
   const events = [];
-  const running = service.run(input(), { emit: event => events.push(event) });
-  await entered.promise;
-  service.remove({ owner: 'bob', credentialId: 'personal' });
-  service.remove({ owner: 'alice', credentialId: 'personal' });
+  const running = service.run(input({ generation: 5 }), { emit: event => events.push(event) });
+  const signal = await entered.promise;
+  service.remove({ owner: 'bob', credentialId: 'personal', generation: 5 });
+  service.remove({ owner: 'alice', credentialId: 'personal', generation: 2 });
+  assert.equal(signal.aborted, false);
+  service.remove({ owner: 'alice', credentialId: 'personal', generation: 5 });
+  assert.equal(signal.aborted, true);
   await running;
   assert.equal(await vault.read('alice', 'personal', 'openai'), undefined);
   assert.throws(() => service.cancel({ owner: 'alice', turnId: 'turn1' }), { code: 'not_found' });
+});
+
+test('credential removal requires an explicit valid generation', () => {
+  const service = new TurnService();
+  for (const generation of [undefined, null, true, '1', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => service.remove({ owner: 'alice', credentialId: 'personal', generation }),
+      { code: 'invalid_request' });
+  }
 });
 
 test('runtime capacity descriptor reaches the private terminal without query context', async () => {

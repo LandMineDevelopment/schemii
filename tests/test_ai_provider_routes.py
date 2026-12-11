@@ -101,6 +101,7 @@ def test_failed_key_replacement_preserves_connected_generation(personal_key, mon
 def test_replacement_loses_to_later_save_or_disconnect(personal_key, monkeypatch, disconnect):
     client, store, _, calls = personal_key
     save = store.save
+    generation = store.get("alice", "openai")["generation"]
 
     def race(*args, **kwargs):
         monkeypatch.setattr(store, "save", save)
@@ -116,11 +117,91 @@ def test_replacement_loses_to_later_save_or_disconnect(personal_key, monkeypatch
     current = store.get("alice", "openai")
     if disconnect:
         assert current is None
-        assert calls == [("/credentials/remove", {"owner": "alice", "credentialId": "openai"})]
+        assert calls == [("/credentials/remove", {
+            "owner": "alice", "credentialId": "openai", "generation": generation})]
     else:
         assert current["credential"]["key"] == "winner"
         assert not calls
     assert store.get("bob", "openai")["credential"]["key"] == "bob-old"
+
+
+@pytest.mark.parametrize("fail_save", [False, True])
+def test_delayed_first_save_cannot_change_the_winning_key_or_generation(personal_key, monkeypatch, fail_save):
+    client, store, _, calls = personal_key
+    client.app.dependency_overrides[get_current_principal] = lambda: Principal(
+        user_id="new-owner", authentication_source="local_prototype")
+    snapshot = store.begin_login
+    save = store.save
+    winner = None
+
+    def first_snapshot(*args, **kwargs):
+        nonlocal winner
+        observed = snapshot(*args, **kwargs)
+        monkeypatch.setattr(store, "begin_login", snapshot)
+        assert not observed["connected"]
+        assert client.post(PERSONAL_KEY, json={"apiKey": "winner"}).json() == {"saved": True}
+        winner = store.get("new-owner", "openai")
+        assert winner["generation"] == observed["generation"] + 1
+        if fail_save:
+            monkeypatch.setattr(store, "save", lambda *args, **kwargs: False)
+        return observed
+
+    monkeypatch.setattr(store, "begin_login", first_snapshot)
+    response = client.post(PERSONAL_KEY, json={"apiKey": "delayed"})
+    assert winner is not None and store.get("new-owner", "openai") == winner
+    assert response.status_code == 409 and calls == []
+    assert save("new-owner", "openai", "openai", winner["credential"], winner["generation"])
+
+
+@pytest.mark.parametrize("initially_connected", [False, True])
+def test_delayed_status_preserves_newer_catalog_and_denial(personal_key, monkeypatch, initially_connected):
+    client, store, runtime, _ = personal_key
+    if not initially_connected:
+        client.delete(PERSONAL_KEY)
+    snapshot = store.list
+
+    def delayed_list(owner):
+        stale = snapshot(owner)
+        monkeypatch.setattr(store, "list", snapshot)
+        assert client.post(PERSONAL_KEY, json={"apiKey": "new-key"}).status_code == 200
+        generation = store.get(owner, "openai")["generation"]
+        assert runtime.status(owner, refresh=True)["healthy"]
+        runtime._deny_model(owner, "openai", "model", generation)
+        return stale
+
+    monkeypatch.setattr(store, "list", delayed_list)
+    stale = runtime.status("alice")
+    assert stale["healthy"]
+    old = next(provider for provider in stale["providers"] if provider["id"] == "openai")
+    assert old["catalogCheckedAt"] is None and old["models"][0]["status"] == "active"
+    with pytest.raises(PiError, match="not available"):
+        runtime.require_available_model("alice", "openai", "model")
+    current = store.get("alice", "openai")
+    assert runtime._account_catalog("alice", "openai", current["generation"])["ids"] == frozenset()
+    assert runtime._denied_models("alice", store.list("alice")) == {("openai", "model")}
+
+
+def test_delayed_disconnect_targets_only_the_revoked_generation(personal_key, monkeypatch):
+    client, store, runtime, calls = personal_key
+    revoked = store.get("alice", "openai")["generation"]
+    delete = store.delete
+
+    def reconnect_after_delete(owner, credential_id):
+        result = delete(owner, credential_id)
+        assert client.post(PERSONAL_KEY, json={"apiKey": "new-key"}).status_code == 200
+        generation = store.get(owner, credential_id)["generation"]
+        assert runtime.status(owner, refresh=True)["healthy"]
+        runtime._deny_model(owner, "openai", "model", generation)
+        return result
+
+    monkeypatch.setattr(store, "delete", reconnect_after_delete)
+    assert client.delete(PERSONAL_KEY).json() == {"deleted": True}
+    current = store.get("alice", "openai")
+    assert current["credential"]["key"] == "new-key"
+    assert runtime._account_catalog("alice", "openai", current["generation"])["ids"] == frozenset()
+    assert runtime._denied_models("alice", store.list("alice")) == {("openai", "model")}
+    assert calls[-1] == ("/credentials/remove", {
+        "owner": "alice", "credentialId": "openai", "generation": revoked})
 
 
 def test_replacement_fences_an_inflight_personal_key_completion(personal_key):
@@ -210,7 +291,8 @@ def test_explicit_personal_disconnect_fences_writes_without_a_second_delete(pers
     assert store.get("alice", "openai") is None
     assert not store.save("alice", "openai", "openai", before["credential"], before["generation"])
     assert store.get("bob", "openai")["credential"]["key"] == "bob-old"
-    assert calls == ([("/credentials/remove", {"owner": "alice", "credentialId": "openai"})] if enabled else [])
+    removal = {"owner": "alice", "credentialId": "openai", "generation": before["generation"]}
+    assert calls == ([("/credentials/remove", removal)] if enabled else [])
     assert store.begin_login("alice", "openai", "openai")["generation"] == before["generation"] + 2
 
 

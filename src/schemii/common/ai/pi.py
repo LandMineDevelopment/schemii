@@ -95,9 +95,11 @@ class PiRuntime:
     def _account_catalog(self, owner, provider_id, generation):
         now = time.monotonic()
         with self._catalog_lock:
+            # A status snapshot can predate a concurrent reconnect. Only prune
+            # older generations and always serve the exact observed generation.
             self._account_catalogs = {key: value for key, value in self._account_catalogs.items()
                 if now - value["updated"] < self.policy.catalog_max_stale_seconds
-                and (key[:2] != (owner, provider_id) or key[2] == generation)}
+                and (key[:2] != (owner, provider_id) or key[2] >= generation)}
             return self._account_catalogs.get((owner, provider_id, generation), {})
 
     def _refresh_account_catalog(self, owner, metadata):
@@ -166,8 +168,9 @@ class PiRuntime:
         generations = {row["provider_id"]: row["generation"] for row in credentials if row.get("connected")}
         with self._catalog_lock:
             self._model_denials = {key: until for key, until in self._model_denials.items()
-                if until > current and (key[0] != owner or generations.get(key[1], 0) == key[2])}
-            return {(key[1], key[3]) for key in self._model_denials if key[0] == owner}
+                if until > current and (key[0] != owner or key[2] >= generations.get(key[1], 0))}
+            return {(key[1], key[3]) for key in self._model_denials
+                    if key[0] == owner and key[2] == generations.get(key[1], 0)}
 
     def _deny_model(self, owner, provider_id, model_id, generation):
         with self._catalog_lock:
@@ -430,13 +433,21 @@ class PiRuntime:
         return {"verifiedModels": [], "catalogCheckedAt": None}
 
     def disconnect(self, owner, credential_id="codex-prototype"):
-        self.store.delete(owner, credential_id)
-        self._denied_models(owner, self.store.list(owner))
+        revoked = self.store.delete(owner, credential_id)
+        if revoked is None:
+            return
+        # Reconnection may already have completed. Bound both local eviction
+        # and sidecar cancellation by the generation returned by the delete.
         provider_id = {"codex-prototype": "openai-codex", "openai": "openai"}.get(credential_id)
-        if provider_id:
-            self._account_catalog(owner, provider_id, 0)
+        with self._catalog_lock:
+            for cache in (self._account_catalogs, self._model_denials):
+                for key in list(cache):
+                    if key[:2] == (owner, provider_id) and key[2] <= revoked:
+                        del cache[key]
         try:
-            self.client.call("/credentials/remove", {"owner": owner, "credentialId": credential_id})
+            self.client.call("/credentials/remove", {
+                "owner": owner, "credentialId": credential_id, "generation": revoked,
+            })
         except Exception:
             pass  # Persisted generation fencing still rejects every late completion.
 

@@ -104,13 +104,9 @@ def save_credential(provider_id: str, body: ApiCredentialCreate, request: Reques
         raise ApiProblem(503, "ai_runtime_unavailable", "The AI service is unavailable.")
     store = request.app.state.services.metadata.ai_credentials
     owner = principal.user_id
-    # Reserve a login only for a missing key. A replacement must leave the
-    # working generation usable until the encrypted compare-and-set succeeds.
-    record = next((row for row in store.list(owner) if row["credential_id"] == provider_id), None)
-    if record is None:
-        record = store.begin_login(owner, provider_id, provider_id)
-    else:
-        store.touch_activity(owner)
+    # First saves and replacements compete on the same observed generation.
+    # Only the successful encrypted write can advance it.
+    record = store.begin_login(owner, provider_id, provider_id, reuse_generation=True)
     if not store.save(owner, provider_id, provider_id, {"type": "api_key", "key": body.apiKey.get_secret_value()},
                       record["generation"], advance_generation=True):
         raise ApiProblem(409, "ai_credential_changed", "The credential changed while saving. Try again.")
