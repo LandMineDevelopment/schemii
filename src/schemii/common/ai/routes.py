@@ -110,8 +110,8 @@ def save_credential(provider_id: str, body: ApiCredentialCreate, request: Reques
     if not store.save(owner, provider_id, provider_id, {"type": "api_key", "key": body.apiKey.get_secret_value()},
                       record["generation"], advance_generation=True):
         raise ApiProblem(409, "ai_credential_changed", "The credential changed while saving. Try again.")
-    # Pi's catalogs and denials are generation-scoped. The sidecar forgets
-    # each request's key itself. An identity-wide removal could abort a new turn.
+    if record["connected"]:
+        runtime.invalidate_credential(owner, provider_id, record["generation"])
     return {"saved": True}
 
 

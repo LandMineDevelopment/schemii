@@ -145,7 +145,7 @@ def test_refresh_intersects_static_sdk_support_and_is_not_called_by_passive_stat
     assert all(path != "/models/refresh" for path, _ in runtime.client.calls)
     assert runtime.status("alice", refresh=True)["providers"][0]["models"] == [
         {"id": "model", "name": "Model", "status": "active", "reasoningLevels": ["default"]}]
-    assert runtime._identities == set()
+    assert not runtime._identities
 
 
 def test_failed_refresh_keeps_bounded_snapshot_and_exposes_only_safe_error():
@@ -185,12 +185,15 @@ def test_discovery_cannot_restore_credentials_or_models_after_generation_change(
 
 
 def test_refresh_does_not_race_oauth_rotation_during_a_chat():
-    runtime, _, _ = discovery_runtime({"type": "result", "models": []})
-    runtime._identities.add(("alice", "codex-prototype"))
-    status = runtime.status("alice", refresh=True)
-    assert "current request finishes" in status["message"]
+    statuses = []
+    runtime, store, _ = setup([{"type": "result", "text": "done", "generation": 1,
+                                "credential": {"refresh": "rotated"}}],
+                              before=lambda _: statuses.append(runtime.status("alice", refresh=True)))
+    assert run(runtime).text == "done"
+    assert "current request finishes" in statuses[0]["message"]
     assert all(path != "/models/refresh" for path, _ in runtime.client.calls)
-    assert runtime._identities == {("alice", "codex-prototype")}
+    assert store.get("alice", "codex-prototype")["credential"]["refresh"] == "rotated"
+    assert not runtime._identities
     assert runtime._account_catalogs == {}
 
 

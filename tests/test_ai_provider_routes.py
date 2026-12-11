@@ -117,11 +117,10 @@ def test_replacement_loses_to_later_save_or_disconnect(personal_key, monkeypatch
     current = store.get("alice", "openai")
     if disconnect:
         assert current is None
-        assert calls == [("/credentials/remove", {
-            "owner": "alice", "credentialId": "openai", "generation": generation})]
     else:
         assert current["credential"]["key"] == "winner"
-        assert not calls
+    assert calls == [("/credentials/remove", {
+        "owner": "alice", "credentialId": "openai", "generation": generation})]
     assert store.get("bob", "openai")["credential"]["key"] == "bob-old"
 
 
@@ -181,6 +180,25 @@ def test_delayed_status_preserves_newer_catalog_and_denial(personal_key, monkeyp
     assert runtime._denied_models("alice", store.list("alice")) == {("openai", "model")}
 
 
+def test_delayed_refresh_error_does_not_follow_a_replacement(personal_key, monkeypatch):
+    client, store, runtime, _ = personal_key
+    refresh = runtime._refresh_account_catalog
+
+    def delayed_refresh(owner, stale):
+        assert client.post(PERSONAL_KEY, json={"apiKey": "replacement"}).status_code == 200
+        failed = refresh(owner, stale)
+        assert failed["error"]
+        current = refresh(owner, store.list(owner)[0])
+        assert current["error"] is None
+        return failed
+
+    monkeypatch.setattr(runtime, "_refresh_account_catalog", delayed_refresh)
+    status = runtime.status("alice", refresh=True)
+    provider = next(item for item in status["providers"] if item["id"] == "openai")
+    assert provider["authenticated"] and provider["catalogCheckedAt"]
+    assert provider["catalogError"] is None and status["message"] is None
+
+
 def test_delayed_disconnect_targets_only_the_revoked_generation(personal_key, monkeypatch):
     client, store, runtime, calls = personal_key
     revoked = store.get("alice", "openai")["generation"]
@@ -204,9 +222,87 @@ def test_delayed_disconnect_targets_only_the_revoked_generation(personal_key, mo
         "owner": "alice", "credentialId": "openai", "generation": revoked})
 
 
-def test_replacement_fences_an_inflight_personal_key_completion(personal_key):
+def test_replacement_stops_stalled_inference_and_allows_a_new_turn(personal_key, monkeypatch):
+    client, store, runtime, _ = personal_key
+    old = store.get("alice", "openai")
+    entered, cancelled = Event(), Event()
+    call = runtime.client.call
+
+    def cancel_stalled(path, body=None):
+        if path == "/credentials/remove" and body == {
+            "owner": "alice", "credentialId": "openai", "generation": old["generation"],
+        }:
+            cancelled.set()
+        return call(path, body)
+
+    def opener(request, timeout):
+        body = json.loads(request.data)
+        if body["generation"] == old["generation"]:
+            entered.set()
+            assert cancelled.wait(5)
+            return io.BytesIO(b'{"type":"error","code":"cancelled"}')
+        assert body["credential"]["key"] == "replacement"
+        return io.BytesIO(b'{"type":"result","text":"new"}')
+
+    runtime.client.call = cancel_stalled
+    runtime._open = opener
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(runtime.run, "alice", "old", "openai", "model", "system", "question", [])
+        try:
+            assert entered.wait(5)
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "save", lambda *args, **kwargs: False)
+                assert client.post(PERSONAL_KEY, json={"apiKey": "rejected"}).status_code == 409
+            assert not cancelled.is_set() and not running.done()
+            assert client.post(PERSONAL_KEY, json={"apiKey": "replacement"}).json() == {"saved": True}
+            assert cancelled.is_set()
+            with pytest.raises(PiError) as caught:
+                running.result(timeout=5)
+            assert caught.value.code == "credentials_changed" and caught.value.status == 409
+            assert runtime.run("alice", "new", "openai", "model", "system", "question", []).text == "new"
+        finally:
+            cancelled.set()
+
+
+@pytest.mark.parametrize("operation", ["refresh", "turn"])
+def test_replacement_before_dispatch_never_sends_the_revoked_key(personal_key, monkeypatch, operation):
+    client, store, runtime, calls = personal_key
+    get = store.get
+
+    def replace():
+        assert client.post(PERSONAL_KEY, json={"apiKey": "replacement"}).status_code == 200
+        return True
+
+    if operation == "refresh":
+        def delayed_get(owner, credential_id):
+            record = get(owner, credential_id)
+            monkeypatch.setattr(store, "get", get)
+            replace()
+            return record
+
+        monkeypatch.setattr(store, "get", delayed_get)
+        status = runtime.status("alice", refresh=True)
+        assert all(path != "/models/refresh" for path, _ in calls)
+        assert status["healthy"] and status["message"] is None
+    else:
+        runtime._open = lambda *args, **kwargs: pytest.fail("dispatched a revoked credential")
+        with pytest.raises(PiError) as caught:
+            runtime.run("alice", "old", "openai", "model", "system", "question", [], is_authorized=replace)
+        assert caught.value.code == "credentials_changed"
+    assert get("alice", "openai")["credential"]["key"] == "replacement"
+    assert not runtime._identities
+
+
+def test_replacement_fences_a_late_completion_even_when_cancellation_fails(personal_key):
     client, store, runtime, calls = personal_key
     before = store.get("alice", "openai")
+    call = runtime.client.call
+
+    def offline_during_removal(path, body=None):
+        result = call(path, body)
+        if path == "/credentials/remove":
+            raise OSError("synthetic outage")
+        return result
 
     def opener(request, timeout):
         body = json.loads(request.data)
@@ -215,13 +311,15 @@ def test_replacement_fences_an_inflight_personal_key_completion(personal_key):
         return io.BytesIO(json.dumps({"type": "result", "text": "late", "generation": body["generation"],
                                       "credential": body["credential"]}).encode())
 
+    runtime.client.call = offline_during_removal
     runtime._open = opener
     with pytest.raises(PiError) as caught:
         runtime.run("alice", "old", "openai", "model", "system", "question", [])
     assert caught.value.code == "credentials_changed"
     saved = store.get("alice", "openai")
     assert saved["generation"] > before["generation"] and saved["credential"]["key"] == "replacement"
-    assert not any(path == "/credentials/remove" for path, _ in calls)
+    assert [body for path, body in calls if path == "/credentials/remove"] == [
+        {"owner": "alice", "credentialId": "openai", "generation": before["generation"]}]
     assert not runtime._identities
 
 
@@ -278,7 +376,8 @@ def test_post_save_cleanup_cannot_cancel_new_turn_or_clear_new_generation(person
             resume.set()
     assert reply.text == "new" and not runtime._identities
     assert ("openai", "other") in runtime._denied_models("alice", store.list("alice"))
-    assert [path for path, _ in calls] == ["/models"]
+    assert calls == [("/models", None), ("/credentials/remove", {
+        "owner": "alice", "credentialId": "openai", "generation": current["generation"] - 1})]
 
 
 @pytest.mark.parametrize("enabled", [False, True])

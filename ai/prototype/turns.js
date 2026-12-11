@@ -18,6 +18,7 @@ export function supportedModels() {
 export class TurnService {
   #turns = new Map();
   #identities = new Map();
+  #recentRemovals = new Map();
 
   constructor({ vault = new CredentialVault(), runner, providerIds = supported,
     discover = discoverModels } = {}) {
@@ -27,6 +28,12 @@ export class TurnService {
     this.discover = discover;
   }
 
+  #earlyCancellation(key, generation) {
+    if (generation > (this.#recentRemovals.get(key)?.generation ?? 0)) return;
+    const error = new TurnError('cancelled');
+    return { type: 'error', code: error.code, message: error.message, generation };
+  }
+
   async refreshModels(input, { signal } = {}) {
     const { owner, credentialId, providerId, credential, generation } = input;
     if (![owner, credentialId].every(validId) || !['openai-codex', 'openai'].includes(providerId)
@@ -34,6 +41,8 @@ export class TurnService {
       || !Number.isSafeInteger(generation) || generation < 1
       || Buffer.byteLength(JSON.stringify(credential)) > 64 * 1024) throw new TurnError('invalid_request');
     const key = identity(owner, credentialId);
+    const cancelled = this.#earlyCancellation(key, generation);
+    if (cancelled) return cancelled;
     if (this.#identities.has(key)) throw new TurnError('busy');
     const controller = new AbortController();
     const abort = () => controller.abort();
@@ -44,6 +53,7 @@ export class TurnService {
     let updated;
     try {
       await this.vault.put(owner, credentialId, providerId, credential);
+      controller.signal.throwIfAborted();
       const models = await this.discover({ vault: this.vault, owner, credentialId,
         providerId, signal: controller.signal });
       controller.signal.throwIfAborted();
@@ -81,6 +91,8 @@ export class TurnService {
     }
     const key = identity(owner, turnId);
     const credentialKey = identity(owner, credentialId);
+    const cancelled = this.#earlyCancellation(credentialKey, generation);
+    if (cancelled) return emit(cancelled);
     if (this.#turns.has(key) || this.#identities.has(credentialKey)) {
       throw new TurnError('busy', { name: 'credential_overlap_guard', configured: 1, observed: 1 });
     }
@@ -93,11 +105,14 @@ export class TurnService {
     let terminal;
     try {
       await this.vault.put(owner, credentialId, providerId, credential);
+      controller.signal.throwIfAborted();
       const result = await this.runner.run({ ...input, signal: controller.signal,
         onText: text => emit({ type: 'text', text }) });
+      controller.signal.throwIfAborted();
       terminal = { type: 'result', ...result };
     } catch (error) {
-      const safe = error instanceof TurnError ? error : new TurnError('provider_failed');
+      const safe = controller.signal.aborted ? new TurnError('cancelled')
+        : error instanceof TurnError ? error : new TurnError('provider_failed');
       terminal = { type: 'error', code: safe.code, message: safe.message, limit: safe.limit };
     } finally {
       // OAuth refresh can occur before a failed or cancelled inference. Persist its
@@ -123,9 +138,16 @@ export class TurnService {
   remove({ owner, credentialId, generation }) {
     if (!validId(owner) || !validId(credentialId)
       || !Number.isSafeInteger(generation) || generation < 1) throw new TurnError('invalid_request');
-    // The delete revoked all generations through this one. Its notification
-    // can arrive after a reconnect has started another turn or model refresh.
-    const active = this.#identities.get(identity(owner, credentialId));
+    const key = identity(owner, credentialId);
+    // The removal can overtake a request still uploading its body. Keep only
+    // the cutoff beyond the server's 15s request timeout and its sweep interval.
+    const previous = this.#recentRemovals.get(key);
+    if (generation > (previous?.generation ?? 0)) {
+      clearTimeout(previous?.timer);
+      const timer = setTimeout(() => this.#recentRemovals.delete(key), 60_000).unref();
+      this.#recentRemovals.set(key, { generation, timer });
+    }
+    const active = this.#identities.get(key);
     if (active && active.generation <= generation) active.controller.abort();
     return { status: 'cancelled' };
   }
