@@ -124,6 +124,7 @@ class _ActiveConsoleTransaction:
     target: ResolvedPostgresConnection
     postgres: PostgresConsoleTransaction
     lock: threading.RLock
+    rollback_only: bool = False
 
 
 @dataclass(slots=True)
@@ -857,11 +858,11 @@ class ConsoleService:
         session = self._session(owner_id, workspace_id, transaction_id)
         with session.lock:
             record = self._transaction_record(owner_id, workspace_id, transaction_id)
-            if record.transaction.status == "failed":
+            if session.rollback_only or record.transaction.status == "failed":
                 raise ConsoleServiceError(
                     409,
                     "console_transaction_failed",
-                    "PostgreSQL rejected an earlier statement; roll back this transaction",
+                    "An earlier execution failed. Roll back this transaction.",
                 )
             if record.transaction.status != "open":
                 raise ConsoleServiceError(
@@ -907,10 +908,32 @@ class ConsoleService:
                 raise self._repository_error(error) from error
             return execution.execution
 
+    @contextmanager
+    def _transaction_execution(
+        self, transaction_id: str, session: _ActiveConsoleTransaction,
+    ) -> Iterator[_ActiveConsoleExecution]:
+        """Keep dispatch and receipt failures inside the transaction's lock."""
+        with session.lock:
+            active = _ActiveConsoleExecution(session.target)
+            try:
+                yield active
+            except BaseException as error:
+                # A commit may already hold a reference to this session. Even
+                # if metadata is unavailable it must never see a writable one.
+                session.rollback_only = True
+                if active.cancelled or isinstance(error, (_StatementAccessError, PostgresConsoleCancelledError)):
+                    self._expire_live_transaction(session.owner_id, transaction_id, session, self._clock())
+                else:
+                    try:
+                        # Keep ordinary failed transactions for explicit rollback.
+                        self._repository.fail_transaction(session.owner_id, transaction_id, self._clock())
+                    except ConsoleRepositoryError:
+                        self._expire_live_transaction(session.owner_id, transaction_id, session, self._clock())
+                raise
+
     def run_transaction(self, owner_id: str, execution_id: str, *, check_session=None) -> None:
         """Run a reserved execution on its already-open PostgreSQL connection."""
 
-        transaction_id: str | None = None
         try:
             record = self._repository.claim(owner_id, execution_id, self._clock())
             if record is None:
@@ -923,13 +946,13 @@ class ConsoleService:
                 record.execution.workspace_id,
                 transaction_id,
             )
-            with session.lock:
+            with self._transaction_execution(transaction_id, session) as active:
                 transaction = self._transaction_record(
                     owner_id,
                     record.execution.workspace_id,
                     transaction_id,
                 )
-                if transaction.transaction.status != "open":
+                if session.rollback_only or transaction.transaction.status != "open":
                     raise ConsoleServiceError(
                         409,
                         "console_transaction_not_open",
@@ -942,7 +965,7 @@ class ConsoleService:
                 # Publication checks earlier cancellations. Register first so
                 # cancellation during publication or history cannot be lost.
                 with self._active_targets_lock:
-                    self._active_targets[execution_id] = _ActiveConsoleExecution(session.target)
+                    self._active_targets[execution_id] = active
                 try:
                     if not self._repository.publish_backend(
                         owner_id, execution_id, transaction.backend_pid, self._clock(),
@@ -952,9 +975,6 @@ class ConsoleService:
                     with self._operation(execution_id, "executing", authorize=authorize):
                         authorize(0)
                         results = session.postgres.execute(record.statements)
-                except (_StatementAccessError, PostgresConsoleCancelledError):
-                    self._expire_live_transaction(owner_id, transaction_id, session, self._clock())
-                    raise
                 finally:
                     with self._active_targets_lock:
                         self._active_targets.pop(execution_id, None)
@@ -974,15 +994,6 @@ class ConsoleService:
                 self._retain_results(record, completed.execution, results, expires_at)
         except Exception as error:
             self._record_run_failure(owner_id, execution_id, error)
-            if transaction_id is not None:
-                try:
-                    self._repository.fail_transaction(
-                        owner_id,
-                        transaction_id,
-                        self._clock(),
-                    )
-                except ConsoleRepositoryError:
-                    pass
 
     def commit_transaction(
         self,
@@ -1628,7 +1639,7 @@ class ConsoleService:
                 )
             if record.transaction.status not in {"open", "failed"}:
                 return record.transaction
-            if action == "commit" and record.transaction.status == "failed":
+            if action == "commit" and (session.rollback_only or record.transaction.status == "failed"):
                 raise ConsoleServiceError(
                     409,
                     "console_transaction_failed",
@@ -1780,6 +1791,7 @@ class ConsoleService:
         session: _ActiveConsoleTransaction,
         now: datetime,
     ) -> None:
+        session.rollback_only = True
         self._drop_session(transaction_id)
         try:
             session.postgres.rollback()
