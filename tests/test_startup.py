@@ -12,6 +12,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 START = ROOT / "start.sh"
+CANONICAL_ORIGINS = "https://localhost:8001,https://omarchy.taile4f57f.ts.net"
 
 
 def _install_mock_git(
@@ -235,7 +236,7 @@ def test_canonical_port_keeps_project_state_and_trusted_origins(port_launcher, e
     assert "Isolated Schemii stack" not in result.stdout
     commands = command_log.read_text()
     assert "--project-name schemii-test " in commands
-    assert "port=8001|project=schemii-test|trusted=https://localhost:8001,https://omarchy.taile4f57f.ts.net|" in commands
+    assert f"port=8001|project=schemii-test|trusted={CANONICAL_ORIGINS}|" in commands
     assert f"secret-files={primary}/.schemii/secrets/metadata_password" in commands
     assert f"tls={environment['SCHEMII_TLS_DIRECTORY']}/localhost.crt|qa={environment['SCHEMII_QA_STATE_DIRECTORY']}|" in commands
     assert Path(environment["SCHEMII_LAUNCH_LOCK_FILE"]).is_file()
@@ -310,7 +311,7 @@ def test_bad_port_flags_fail_before_docker(port_launcher, arguments, error):
 
 
 @pytest.mark.parametrize("action", [
-    "--android", "--demo", "--reset-demo", "--reset-migration-demo", "--list-demo-scenarios",
+    "--demo", "--reset-demo", "--reset-migration-demo", "--list-demo-scenarios",
     "--backup", "--verify-backup", "--restore-backup-new", "--remove-legacy-ai-data",
     "--prepare-testing", "--reset-testing", "--check-testing-reset", "--verify-testing",
     "--prepare-testing-writable", "--reset-testing-writable", "--verify-testing-writable",
@@ -986,41 +987,34 @@ def test_demo_launch_rejects_relative_private_state_before_runtime(tmp_path: Pat
     assert not commands.exists()
 
 
-def test_canonical_compose_matches_origin_main_offline(port_launcher, monkeypatch):
+def test_canonical_compose_contract_offline(port_launcher, monkeypatch):
     import json
     import re
 
     from schemii.common.auth.middleware import default_trusted_origins
 
-    _, checkout, command_log, environment = port_launcher
-    base = subprocess.run(
-        ["git", "rev-parse", "--verify", "origin/main^{commit}"], cwd=ROOT,
-        capture_output=True, text=True, check=False,
-    )
-    if base.returncode:
-        pytest.skip("Canonical regression requires the local origin/main ref")
+    primary, checkout, command_log, environment = port_launcher
     for name in (
         "SCHEMII_TLS_DIRECTORY", "SCHEMII_LAUNCH_LOCK_FILE", "SCHEMII_QA_STATE_DIRECTORY",
         "SCHEMII_TEST_POSTGRES_PASSWORD", "SCHEMII_STARTUP_TIMEOUT",
     ):
         environment.pop(name, None)
 
-    def baseline(path):
-        return subprocess.check_output(["git", "show", f"{base.stdout.strip()}:{path}"], cwd=ROOT, text=True)
-
-    # Capture only Compose interpolation variables. Secret destinations are
-    # paths; raw passwords and generated files are never read by this stub.
-    expression = re.compile(r"\$\{([A-Z0-9_]+):-([^}]+)\}")
-    before = baseline("compose.test.yaml")
+    # Keep ambient preview overrides out of the canonical defaults. Capture only
+    # interpolation inputs and QA paths, never the generated secret values.
     compose = checkout / "compose.test.yaml"
-    after = compose.read_text()
-    variable_names = sorted({"SCHEMII_QA_STATE_DIRECTORY"} | {name for name, _ in expression.findall(before + after)})
-    assert all("PASSWORD" not in name or name.endswith("_FILE") for name in variable_names)
+    source = compose.read_text()
+    expression = re.compile(r"\$\{([A-Z0-9_]+):-([^}]+)\}")
+    inputs = expression.findall(source)
+    names = sorted({"SCHEMII_QA_STATE_DIRECTORY"} | {name for name, _ in inputs})
+    assert all("PASSWORD" not in name or name.endswith("_FILE") for name in names)
+    for name in names:
+        environment.pop(name, None)
     docker = checkout.parent / "mock-bin/docker"
     docker.write_text(
         "#!/usr/bin/env python3\n"
         "import json, os, sys\n"
-        f"names = {variable_names!r}\n"
+        f"names = {names!r}\n"
         "entry = {'argv': sys.argv[1:]}\n"
         "if 'build' in sys.argv or 'up' in sys.argv:\n"
         "    entry['env'] = {k: os.environ[k] for k in names if k in os.environ}\n"
@@ -1029,34 +1023,76 @@ def test_canonical_compose_matches_origin_main_offline(port_launcher, monkeypatc
         "    log.write(json.dumps(entry) + '\\n')\n"
     )
 
-    def launch_record():
-        command_log.write_text("")
-        result = _run_mocked_launcher(checkout, environment)
-        assert result.returncode == 0, result.stderr
-        # Require each launcher to create the same default lock location,
-        # independently of the other run. Certificates and secrets are retained.
-        (checkout / ".schemii/start.lock").unlink()
-        return [json.loads(line) for line in command_log.read_text().splitlines()]
+    result = _run_mocked_launcher(checkout, environment)
+    assert result.returncode == 0, result.stderr
+    commands = [json.loads(line) for line in command_log.read_text().splitlines()]
+    prefix = [
+        "compose", "--project-name", "schemii-test", "--project-directory", str(checkout),
+        "--file", str(compose), "--profile", "ai-prototype-runtime",
+    ]
+    assert [command["argv"] for command in commands] == [
+        ["compose", "version"],
+        ["info"],
+        [*prefix, "build", "schemii", "ai-prototype-runtime"],
+        [*prefix, "rm", "--stop", "--force", "ingress", "schemii", "metadata-bootstrap", "demo-bootstrap"],
+        [*prefix, "--profile", "ai-prototype-runtime", "rm", "--stop", "--force", "ai-prototype-runtime"],
+        ["ps", "--all", "--quiet", "--filter", "label=com.docker.compose.project=schemii-test",
+         "--filter", "label=com.docker.compose.service=postgres"],
+        [*prefix, "up", "--detach", "--remove-orphans", "--wait", "--wait-timeout", "120"],
+        [*prefix, "ps"],
+    ]
 
-    (checkout / "start.sh").write_text(baseline("start.sh"))
-    compose.write_text(before)
-    old_commands = launch_record()
-    shutil.copy2(START, checkout / "start.sh")
-    compose.write_text(after)
-    new_commands = launch_record()
-    def normalize(text, env):
-        return expression.sub(lambda match: env.get(match[1]) or match[2], text)
-    old_build = next(command for command in old_commands if "build" in command["argv"])
-    new_build = next(command for command in new_commands if "build" in command["argv"])
-    trusted = new_build["env"]["SCHEMII_STACK_TRUSTED_ORIGINS"]
     monkeypatch.delenv("SCHEMII_TEST_APP_PORT", raising=False)
-    old_middleware = baseline("src/schemii/common/auth/middleware.py")
-    old_origins = re.search(r"getenv\('SCHEMII_TRUSTED_ORIGINS','([^']+)'\)", old_middleware)
-    assert old_origins and trusted == old_origins[1] == default_trusted_origins()
-    assert normalize(before, old_build["env"]) == normalize(after, new_build["env"]).replace(
-        f"      SCHEMII_TRUSTED_ORIGINS: {trusted}\n", "", 1
-    )
-    for command in new_commands:
-        for added in ("SCHEMII_STACK_PROJECT", "SCHEMII_STACK_TRUSTED_ORIGINS"):
-            command.get("env", {}).pop(added, None)
-    assert old_commands == new_commands
+    assert default_trusted_origins() == CANONICAL_ORIGINS
+    state = checkout / ".schemii"
+    tls = state / "tls"
+    secrets = primary / ".schemii/secrets"
+    shared = checkout.parent / "shared-git"
+    assert (state / "start.lock").is_file()
+    expected = {
+        "SCHEMII_STACK_PROJECT": "schemii-test",
+        "SCHEMII_STACK_TRUSTED_ORIGINS": CANONICAL_ORIGINS,
+        "SCHEMII_TEST_APP_PORT": "8001",
+        "SCHEMII_TEST_TLS_CERTIFICATE": str(tls / "localhost.crt"),
+        "SCHEMII_TEST_TLS_PRIVATE_KEY": str(tls / "localhost.key"),
+        "SCHEMII_TLS_READER_GID": str((tls / "localhost.key").stat().st_gid),
+        "SCHEMII_SECRET_READER_GID": str((secrets / "metadata_encryption_key").stat().st_gid),
+        "SCHEMII_METADATA_BOOTSTRAP_PASSWORD_SECRET_FILE": str(secrets / "metadata_password"),
+        "SCHEMII_METADATA_APP_PASSWORD_SECRET_FILE": str(secrets / "metadata_app_password"),
+        "SCHEMII_METADATA_ENCRYPTION_KEY_SECRET_FILE": str(secrets / "metadata_encryption_key"),
+        "SCHEMII_DEMO_ADMIN_PASSWORD_SECRET_FILE": str(secrets / "demo_admin_password"),
+        "SCHEMII_DEMO_TARGET_PASSWORD_SECRET_FILE": str(secrets / "demo_target_password"),
+        "SCHEMII_OPENCODE_PASSWORD_SECRET_FILE": str(secrets / "opencode_password"),
+        "SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE": str(secrets / "account_setup_token"),
+        "SCHEMII_TEST_POSTGRES_DB": "schemii_test",
+        "SCHEMII_TEST_POSTGRES_USER": "schemii",
+        "SCHEMII_METADATA_APP_USER": "schemii_metadata_app",
+        "SCHEMII_RESET_MIGRATION_DEMO": "0",
+        "SCHEMII_DEMO_SCENARIO": "baseline",
+        "SCHEMII_DEMO_SOURCE_REVISION": "unknown+dirty",
+        "SCHEMII_SOURCE_COMMIT": "unknown",
+        "SCHEMII_QA_STATE_DIRECTORY": str(state / "testing"),
+    }
+    defaults = {
+        "SCHEMII_LOG_MAX_SIZE": "10m", "SCHEMII_LOG_MAX_FILES": "3",
+        "SCHEMII_APP_MEMORY": "2g", "SCHEMII_APP_CPUS": "2.0", "SCHEMII_APP_PIDS": "256",
+        "SCHEMII_INGRESS_MEMORY": "128m", "SCHEMII_INGRESS_CPUS": "0.5", "SCHEMII_INGRESS_PIDS": "64",
+        "SCHEMII_METADATA_MEMORY": "1g", "SCHEMII_METADATA_CPUS": "1.0", "SCHEMII_METADATA_PIDS": "256",
+        "SCHEMII_DEMO_MEMORY": "2g", "SCHEMII_DEMO_CPUS": "2.0", "SCHEMII_DEMO_PIDS": "256",
+        "SCHEMII_TARGET_EGRESS_MODE": "internal-only",
+        "SCHEMII_ALLOWED_TARGET_HOSTS": "demo-postgres,postgres",
+        "SCHEMER_PREVIEW_ROWS": "10000", "SCHEMER_PREVIEW_BYTES": "8388608",
+        "SCHEMER_DASHBOARD_PREVIEW_ROWS": "50000", "SCHEMER_DASHBOARD_PREVIEW_BYTES": "33554432",
+        "SCHEMER_STREAM_SECONDS": "120", "SCHEMER_EXPORT_SECONDS": "900",
+    }
+    assert {(name, default) for name, default in inputs if name not in expected} == set(defaults.items())
+    for command in (commands[2], commands[-2]):  # build and up
+        assert command["locks"] == [str(shared / "qa-deployment.lock"), str(shared / "qa-startup.lock")]
+        env = command["env"]
+        assert env == expected
+        rendered = expression.sub(lambda match: env.get(match[1]) or match[2], source)
+        assert "${" not in rendered
+        assert rendered.startswith("name: schemii-test\n")
+        assert f"      SCHEMII_TRUSTED_ORIGINS: {CANONICAL_ORIGINS}\n" in rendered
+        assert '      - "127.0.0.1:8001:8443"\n' in rendered
+        assert "host=metadata-postgres port=5432 dbname=schemii_test user=schemii_metadata_app" in rendered

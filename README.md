@@ -25,14 +25,6 @@ The launcher runs an authenticated private deployment with local accounts, per-p
 
 ## Installation
 
-For the experimental full backend on an ARM64 Android phone, use the
-[Android release guide](docs/android-release.md). That launcher runs the API,
-metadata and target PostgreSQL databases, AI sidecar, and HTTPS ingress inside a
-dedicated Termux/PRoot runtime. The installer creates an easy-to-find `~/schemii`
-folder and global `schemii start`, `schemii stop`, `schemii restart`, and
-`schemii status` commands that manage the whole phone stack from any directory.
-Physical-device acceptance is separate from desktop validation.
-
 Prerequisites are Git, Docker Engine with the Compose plugin, and OpenSSL. Demo, backup and recovery commands additionally require Python 3.10 or later on the host. On Linux, the account that starts the stack needs permission to use Docker. Optional local certificate trust for Chromium browsers needs `certutil` from `libnss3-tools`. Tailscale is optional and only needed for the private tailnet preview route.
 
 ```bash
@@ -379,9 +371,11 @@ SCHEMII_TEST_METADATA_PASSWORD='replace-with-test-password' \
   .venv/bin/python -m pytest -q tests/integration
 ```
 
-Assembled browser tests exercise both desktop Chromium and an Android-sized
-viewport against the canonical application stack. Schedule them after manual QA
-releases its deployment lease, using an owned test account and fixtures:
+Assembled browser tests exercise desktop Chromium and a touch-enabled mobile
+viewport against the same Compose stack. The Playwright name `android-chromium`
+identifies the mobile browser profile and preserves continuity with past results.
+Schedule these tests after manual QA releases its deployment lease, using an
+owned test account and fixtures.
 
 ```bash
 ./start.sh
@@ -551,7 +545,7 @@ without a port tries its last successful port if free, then scans. A running
 instance can refresh on its current port. Stop it before moving it. Stopped
 instances can share the same last port and keep their data when moved.
 Port 8001 is reserved for the canonical stack, demo, Tailscale, and QA harness.
-Recovery, Android, AI test, and launcher receipt actions are also canonical-only.
+Recovery, AI test, and launcher receipt actions are also canonical-only.
 
 `--list` shows each registration's last successful port and, when Docker is
 reachable, its running status. `--stop`, `--logs SERVICE`, and token actions

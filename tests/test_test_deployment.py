@@ -168,7 +168,15 @@ def test_pi_sidecar_is_default_and_has_no_chat_data_volume() -> None:
     assert "/opencode/data" not in runtime
     assert "/var/run/docker.sock" not in compose
     assert "SCHEMII_PI_PROTOTYPE_URL: http://ai-prototype-runtime:4097" in app
-    assert "ai-prototype-runtime:" in app
+    assert "ai-prototype-runtime:\n        condition: service_healthy" in app
+    assert 'command: ["node", "server.js"]' in runtime
+    assert "SCHEMII_PI_PASSWORD_FILE: /run/secrets/opencode_password" in runtime
+    assert ":/run/secrets/opencode_password:ro" in runtime
+    probe = runtime.split("    healthcheck:", 1)[1]
+    assert "readFileSync('/run/secrets/opencode_password','utf8').trim()" in probe
+    assert "fetch('http://127.0.0.1:4097/health'" in probe
+    assert "Authorization:'Bearer '+secret" in probe
+    assert "process.exit(r.ok?0:1)" in probe
 
 
 def test_database_roles_are_split_by_control_plane_and_demo_responsibility() -> None:
