@@ -692,6 +692,7 @@ def _rebuild_safety(**changes: bool) -> dict[str, bool]:
         "column_comments": False,
         "column_security_labels": False,
         "column_storage_settings": False,
+        "table_inheritance": False,
         "forced_row_security": False,
         "policies": False,
         "extended_statistics": False,
@@ -708,7 +709,12 @@ def _rebuild_safety(**changes: bool) -> dict[str, bool]:
 def test_column_rebuild_safety_reports_unpreserved_postgresql_features() -> None:
     responses = metadata_responses()
     responses["schemii_column_rebuild_safety"] = [
-        _rebuild_safety(column_comments=True, forced_row_security=True, policies=True)
+        _rebuild_safety(
+            column_comments=True,
+            table_inheritance=True,
+            forced_row_security=True,
+            policies=True,
+        )
     ]
     factory = FakeConnectFactory(responses)
 
@@ -723,6 +729,7 @@ def test_column_rebuild_safety_reports_unpreserved_postgresql_features() -> None
     assert result == {
         "events": (
             "Column comments would be lost.",
+            "Physical reordering cannot preserve table inheritance and child-specific values.",
             "Forced row-level security can hide rows during a rebuild.",
             "Row-security policies may depend on physical columns.",
         )
@@ -733,6 +740,8 @@ def test_column_rebuild_safety_reports_unpreserved_postgresql_features() -> None
         if "schemii_column_rebuild_safety" in item[0]
     )
     assert parameters == ("public", "events")
+    assert "FROM pg_catalog.pg_inherits" in query
+    assert "i.inhparent = c.oid OR i.inhrelid = c.oid" in query
     assert "c.relforcerowsecurity AS forced_row_security" in query
     assert "format('%%I.%%I'" in query
     # An in-place reorder leaves dropped pg_attribute rows behind. Identity
@@ -838,6 +847,7 @@ def test_migration_locks_before_revalidation_on_the_execution_connection(
     ("change", "error"),
     [
         ("column_comments", PostgresMigrationStaleError),
+        ("table_inheritance", PostgresMigrationStaleError),
         ("forced_row_security", PostgresMigrationStaleError),
         ("missing_evidence", PostgresCatalogValidationError),
         ("new_rows", PostgresMigrationPreconditionError),

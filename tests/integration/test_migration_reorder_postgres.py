@@ -19,6 +19,7 @@ from tests.integration.postgres_fixture import PostgresMetadataHarness
 
 
 gateway_target = gateway_execution.gateway_target
+external_target = gateway_execution.gateway_target
 
 
 def _wait_for_rebuild_lock(writer: Any, namespace: str, future: Future) -> None:
@@ -50,11 +51,13 @@ def _wait_for_rebuild_lock(writer: Any, namespace: str, future: Future) -> None:
         (True, "insert", None),
         (False, "insert", PostgresMigrationPreconditionError),
         (True, "comment", PostgresMigrationStaleError),
+        (True, "inheritance", PostgresMigrationStaleError),
         (False, "force_rls", PostgresMigrationStaleError),
         (True, "catalog", PostgresMigrationStaleError),
     ],
 )
 def test_physical_reorder_revalidates_changes_committed_while_waiting_for_lock(
+    request: pytest.FixtureRequest,
     gateway_target: gateway_execution.GatewayTarget,
     postgres_metadata: PostgresMetadataHarness,
     populated: bool,
@@ -68,6 +71,11 @@ def test_physical_reorder_revalidates_changes_committed_while_waiting_for_lock(
     namespace = gateway_target.namespace
     target = gateway_target.connection
     table = sql.Identifier(namespace, "events")
+    if change == "inheritance":
+        # Allocate a second fixture-owned schema outside the reviewed catalog.
+        external = request.getfixturevalue("external_target").namespace
+        assert external != namespace
+        child = sql.Identifier(external, "child")
     events: list[str] = []
     expected_rows: list[dict[str, object]] = []
     # On an assertion failure, release the writer before joining the waiting worker.
@@ -112,6 +120,18 @@ def test_physical_reorder_revalidates_changes_committed_while_waiting_for_lock(
             writer.execute(
                 sql.SQL("COMMENT ON COLUMN {}.label IS 'keep me'").format(table)
             )
+        elif change == "inheritance":
+            writer.execute(
+                sql.SQL("CREATE TABLE {} (private_detail text) INHERITS ({})").format(
+                    child, table
+                )
+            )
+            writer.execute(
+                sql.SQL(
+                    "INSERT INTO {} (id, label, private_detail) "
+                    "VALUES (2, 'child row', 'private value')"
+                ).format(child)
+            )
         elif change == "force_rls":
             writer.execute(
                 sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(table)
@@ -152,17 +172,28 @@ def test_physical_reorder_revalidates_changes_committed_while_waiting_for_lock(
             if isinstance(caught.value, PostgresMigrationPreconditionError):
                 assert caught.value.tables == ("events",)
             else:
-                # Grants, comments and RLS are outside the modeled fingerprint.
+                # Only the changed default is visible in the reviewed catalog.
                 assert (caught.value.current_fingerprint != reviewed.fingerprint) == (
                     change == "catalog"
                 )
 
-        rows = writer.execute(sql.SQL("SELECT * FROM {} ORDER BY id").format(table))
+        rows = writer.execute(
+            sql.SQL("SELECT * FROM ONLY {} ORDER BY id").format(table)
+        )
         assert [column.name for column in rows.description] == (
             ["label", "id"] if expected_error is None else ["id", "label"]
         )
         assert rows.fetchall() == expected_rows
-        if change in {"comment", "force_rls"}:
+        if change in {"comment", "force_rls", "inheritance"}:
             assert gateway.table_column_rebuild_blockers(target, namespace, ["events"])[
                 "events"
+            ]
+        if change == "inheritance":
+            assert writer.execute(
+                sql.SQL("SELECT * FROM ONLY {}").format(child)
+            ).fetchall() == [
+                {"id": 2, "label": "child row", "private_detail": "private value"}
+            ]
+            assert gateway.table_column_rebuild_blockers(target, external, ["child"])[
+                "child"
             ]

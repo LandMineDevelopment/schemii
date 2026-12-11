@@ -534,7 +534,7 @@ class PsycopgPostgresGateway:
         namespace: str,
         table_names: Sequence[str],
     ) -> dict[str, tuple[str, ...]]:
-        """Inventory column metadata that an in-place physical rebuild cannot preserve."""
+        """Inventory data and metadata risks for an in-place physical rebuild."""
 
         namespace = self._validated_namespace(namespace)
         names = self._validated_table_names(table_names)
@@ -590,6 +590,10 @@ class PsycopgPostgresGateway:
                                   OR a.attcompression::text <> ''
                               )
                         ) AS column_storage_settings,
+                        EXISTS (
+                            SELECT 1 FROM pg_catalog.pg_inherits i
+                            WHERE i.inhparent = c.oid OR i.inhrelid = c.oid
+                        ) AS table_inheritance,
                         c.relforcerowsecurity AS forced_row_security,
                         EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid) AS policies,
                         EXISTS (SELECT 1 FROM pg_statistic_ext e WHERE e.stxrelid = c.oid) AS extended_statistics,
@@ -665,6 +669,7 @@ class PsycopgPostgresGateway:
                     "column_comments": "Column comments would be lost.",
                     "column_security_labels": "Column security labels would be lost.",
                     "column_storage_settings": "Custom column statistics or storage settings would be lost.",
+                    "table_inheritance": "Physical reordering cannot preserve table inheritance and child-specific values.",
                     "forced_row_security": "Forced row-level security can hide rows during a rebuild.",
                     "policies": "Row-security policies may depend on physical columns.",
                     "extended_statistics": "Extended statistics depend on physical columns.",
@@ -957,7 +962,8 @@ class PsycopgPostgresGateway:
             if live.fingerprint != expected_catalog_fingerprint:
                 raise PostgresMigrationStaleError(live.fingerprint)
             if rebuild_locks:
-                # Column grants, comments and other blockers aren't fingerprinted.
+                # Inheritance can cross the inspected namespace. Like column
+                # grants and comments, it isn't covered by the fingerprint.
                 blockers = self._table_column_rebuild_blockers_connection(
                     database_connection, namespace, rebuild_locks
                 )
