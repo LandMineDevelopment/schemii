@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres.errors import (
     PostgresCommitUncertainError,
     PostgresMigrationPreconditionError,
+    PostgresMigrationStaleError,
 )
 from schemii.common.postgres.gateway import (
     PostgresMigrationResult,
@@ -357,6 +359,11 @@ class _PlanningEmptinessGateway:
         self.catalog = catalog
         self.is_empty = is_empty
         self.emptiness_calls: list[tuple[str, ...]] = []
+        self.execution_calls: list[dict[str, Any]] = []
+
+    def execute_migration(self, *args: Any, **kwargs: Any) -> PostgresMigrationResult:
+        self.execution_calls.append(kwargs)
+        raise PostgresMigrationStaleError(self.catalog.fingerprint)
 
     def introspect(self, connection: Any, namespace: str) -> Any:
         del connection
@@ -1561,10 +1568,11 @@ def test_physical_column_reorder_is_optional_and_only_defaults_for_empty_tables(
     designs = _DesignRepository(design_fingerprint(desired), content=desired)
     repository = InMemoryMigrationRepository(designs)
     _seed_baseline(repository, catalog=catalog, content=baseline_content)
+    gateway = _PlanningEmptinessGateway(catalog, is_empty=is_empty)
     service = MigrationService(
         repository=repository,
         connection_access=_Connections(),
-        postgres=_PlanningEmptinessGateway(catalog, is_empty=is_empty),
+        postgres=gateway,
         workspaces=_WorkspaceRepository(),
         designs=designs,
         clock=lambda: NOW,
@@ -1590,6 +1598,41 @@ def test_physical_column_reorder_is_optional_and_only_defaults_for_empty_tables(
     assert stored.authority.required_empty_tables == (
         ("events",) if selected and is_empty else ()
     )
+
+    service.create_execution(
+        OWNER_ID,
+        plan.id,
+        _request(review_digest=plan.review_digest, confirm_destructive=destructive),
+    )
+    work = service.execution_coordinator.claim_next(WORKER_ID)
+    assert work is not None
+    terminal = service.execution_coordinator.process(work)
+    assert terminal.error_code == "postgres_migration_stale"
+    assert terminal.commit_outcome == "rolled_back"
+    (arguments,) = gateway.execution_calls
+    assert arguments.get("rebuild_tables", ()) == (("events",) if selected else ())
+    assert (
+        arguments.get("required_empty_tables", ())
+        == stored.authority.required_empty_tables
+    )
+    assert "conversion_tables" not in arguments
+
+
+def test_unresolved_rebuild_authority_never_executes_unguarded_sql() -> None:
+    gateway = _SuccessfulGateway()
+    service, repository = _service(gateway)
+    stored = repository.get_plan(OWNER_ID, PLAN_ID)
+    authority = replace(stored.authority, rebuild_table_ids=("table_" + "9" * 32,))
+    repository.create_plan(replace(stored, authority=authority))
+
+    service.create_execution(OWNER_ID, PLAN_ID, _request())
+    work = service.execution_coordinator.claim_next(WORKER_ID)
+    assert work is not None
+    terminal = service.execution_coordinator.process(work)
+
+    assert terminal.error_code == "physical_column_order_not_available"
+    assert terminal.commit_outcome == "rolled_back"
+    assert gateway.execution_calls == 0
 
 
 @pytest.mark.parametrize("execution_status", ["reserved", "applying"])

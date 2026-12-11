@@ -16,6 +16,12 @@ from schemii.common.postgres import (
     PsycopgPostgresGateway,
     compute_catalog_fingerprint,
 )
+from schemii.common.postgres.errors import (
+    PostgresCatalogValidationError,
+    PostgresMigrationExecutionError,
+    PostgresMigrationPreconditionError,
+    PostgresMigrationStaleError,
+)
 
 
 class FakeCursor:
@@ -680,14 +686,15 @@ def test_table_emptiness_uses_an_exact_bounded_probe() -> None:
     assert "count" not in query.lower()
 
 
-def test_column_rebuild_safety_reports_unpreserved_postgresql_features() -> None:
-    responses = metadata_responses()
-    responses["schemii_column_rebuild_safety"] = [{
+def _rebuild_safety(**changes: bool) -> dict[str, bool]:
+    return {
         "column_privileges": False,
-        "column_comments": True,
+        "column_comments": False,
         "column_security_labels": False,
         "column_storage_settings": False,
-        "policies": True,
+        "table_inheritance": False,
+        "forced_row_security": False,
+        "policies": False,
         "extended_statistics": False,
         "publications": False,
         "custom_replica_identity": False,
@@ -695,7 +702,20 @@ def test_column_rebuild_safety_reports_unpreserved_postgresql_features() -> None
         "custom_rules": False,
         "custom_identity_sequence": False,
         "identity_sequence_metadata": False,
-    }]
+        **changes,
+    }
+
+
+def test_column_rebuild_safety_reports_unpreserved_postgresql_features() -> None:
+    responses = metadata_responses()
+    responses["schemii_column_rebuild_safety"] = [
+        _rebuild_safety(
+            column_comments=True,
+            table_inheritance=True,
+            forced_row_security=True,
+            policies=True,
+        )
+    ]
     factory = FakeConnectFactory(responses)
 
     result = PsycopgPostgresGateway(
@@ -709,6 +729,8 @@ def test_column_rebuild_safety_reports_unpreserved_postgresql_features() -> None
     assert result == {
         "events": (
             "Column comments would be lost.",
+            "Physical reordering cannot preserve table inheritance and child-specific values.",
+            "Forced row-level security can hide rows during a rebuild.",
             "Row-security policies may depend on physical columns.",
         )
     }
@@ -718,11 +740,176 @@ def test_column_rebuild_safety_reports_unpreserved_postgresql_features() -> None
         if "schemii_column_rebuild_safety" in item[0]
     )
     assert parameters == ("public", "events")
+    assert "FROM pg_catalog.pg_inherits" in query
+    assert "i.inhparent = c.oid OR i.inhrelid = c.oid" in query
+    assert "c.relforcerowsecurity AS forced_row_security" in query
     assert "format('%%I.%%I'" in query
     # An in-place reorder leaves dropped pg_attribute rows behind. Identity
     # inspection must ignore them just like the other column safety checks.
     assert query.count("a.attnum > 0") == 4
     assert query.count("NOT a.attisdropped") == 4
+
+
+def _migration_target() -> tuple[PsycopgPostgresGateway, FakeConnectFactory, str]:
+    responses = catalog_responses()
+    responses.update(
+        {
+            "pg_advisory_xact_lock": [],
+            "LOCK TABLE": [],
+            "schemii_column_rebuild_safety": [_rebuild_safety()],
+            "schemii_table_emptiness": [{"is_empty": True}],
+            "AS database_oid": [
+                {
+                    "database": "analytics",
+                    "database_oid": "123",
+                    "server_version_num": "170002",
+                    "server_address": "local",
+                    "server_port": 0,
+                }
+            ],
+            "pg_current_xact_id": [{"transaction_id": "42"}],
+            "/* reviewed */": [],
+        }
+    )
+    factory = FakeConnectFactory(responses)
+    gateway = PsycopgPostgresGateway(connect_factory=factory)
+    reviewed = gateway.introspect(resolved_connection(), "public")
+    return gateway, factory, reviewed.fingerprint
+
+
+@pytest.mark.parametrize(
+    ("empty", "conversions", "rebuilds", "isolation"),
+    [
+        ((), (), (), "SERIALIZABLE"),
+        (("users",), (), (), "SERIALIZABLE"),
+        ((), ("users",), (), "READ COMMITTED"),
+        ((), (), ("users",), "READ COMMITTED"),
+        (("orders",), (), ("orders",), "READ COMMITTED"),
+        (("users",), ("orders",), ("users", 'a"b', "users"), "READ COMMITTED"),
+    ],
+)
+def test_migration_locks_before_revalidation_on_the_execution_connection(
+    empty,
+    conversions,
+    rebuilds,
+    isolation,
+) -> None:
+    gateway, factory, fingerprint = _migration_target()
+    events: list[str] = []
+    result = gateway.execute_migration(
+        resolved_connection(),
+        "public",
+        fingerprint,
+        ["/* reviewed */ SELECT 1"],
+        required_empty_tables=empty,
+        conversion_tables=conversions,
+        rebuild_tables=rebuilds,
+        on_started=lambda *_: events.append("started"),
+        on_intended=lambda *_: events.append("intended"),
+    )
+
+    review, execution = factory.connections
+    assert review.closed and execution.closed
+    assert execution.commits == 1 and result.completed_step_count == 1
+    assert events == ["started", "intended"]
+    queries = [query for query, _ in execution.executed]
+    assert queries[0] == f"BEGIN TRANSACTION ISOLATION LEVEL {isolation}"
+    assert ("SET LOCAL row_security = off" in queries) == bool(conversions or rebuilds)
+    assert ("SET LOCAL extra_float_digits = 3" in queries) == bool(conversions)
+    locked = [i for i, query in enumerate(queries) if query.startswith("LOCK TABLE")]
+    names = sorted(set(empty + conversions + rebuilds))
+    assert [queries[i] for i in locked] == [
+        'LOCK TABLE "public"."{}" IN ACCESS EXCLUSIVE MODE'.format(
+            name.replace('"', '""')
+        )
+        for name in names
+    ]
+    assert [
+        parameters
+        for query, parameters in execution.executed
+        if "schemii_column_rebuild_safety" in query
+    ] == [("public", name) for name in sorted(set(rebuilds))]
+    assert sum("schemii_table_emptiness" in query for query in queries) == len(empty)
+    advisory = next(i for i, q in enumerate(queries) if "pg_advisory_xact_lock" in q)
+    xid = next(i for i, q in enumerate(queries) if "pg_current_xact_id" in q)
+    checks = [
+        index
+        for index, query in enumerate(queries[:xid])
+        if "schemii_catalog_" in query
+        or "schemii_column_rebuild_safety" in query
+        or "schemii_table_emptiness" in query
+    ]
+    assert all(advisory < index < min(checks) for index in locked)
+    assert advisory < min(checks) < xid < queries.index("/* reviewed */ SELECT 1")
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ("column_comments", PostgresMigrationStaleError),
+        ("table_inheritance", PostgresMigrationStaleError),
+        ("forced_row_security", PostgresMigrationStaleError),
+        ("missing_evidence", PostgresCatalogValidationError),
+        ("new_rows", PostgresMigrationPreconditionError),
+    ],
+)
+def test_rebuild_rechecks_blockers_and_empty_tables_before_start(change, error) -> None:
+    gateway, factory, fingerprint = _migration_target()
+    if change == "new_rows":
+        factory.responses["schemii_table_emptiness"] = [{"is_empty": False}]
+    elif change == "missing_evidence":
+        del factory.responses["schemii_column_rebuild_safety"][0]["forced_row_security"]
+    else:
+        factory.responses["schemii_column_rebuild_safety"][0][change] = True
+
+    with pytest.raises(error):
+        gateway.execute_migration(
+            resolved_connection(),
+            "public",
+            fingerprint,
+            ["/* reviewed */ SELECT 1"],
+            rebuild_tables=("orders",),
+            required_empty_tables=("orders",) if change == "new_rows" else (),
+            on_started=lambda *_: pytest.fail("unexpected start"),
+            on_intended=lambda *_: pytest.fail("unexpected result"),
+        )
+
+    _, execution = factory.connections
+    assert execution.closed and execution.rollbacks == 1 and execution.commits == 0
+    assert not any("/* reviewed */" in query for query, _ in execution.executed)
+
+
+def test_cancelled_conversion_in_rebuild_plan_rolls_back_with_safe_sqlstate(
+    monkeypatch,
+) -> None:
+    from psycopg.errors import QueryCanceled
+
+    gateway, factory, fingerprint = _migration_target()
+    rows_for = FakeConnection.rows_for
+
+    def cancel_conversion(connection, query):
+        if query == "/* conversion guard */":
+            raise QueryCanceled("sensitive value")
+        return rows_for(connection, query)
+
+    monkeypatch.setattr(FakeConnection, "rows_for", cancel_conversion)
+    with pytest.raises(PostgresMigrationExecutionError) as caught:
+        gateway.execute_migration(
+            resolved_connection(),
+            "public",
+            fingerprint,
+            ["/* reviewed */ SELECT 1", "/* conversion guard */"],
+            rebuild_tables=("users",),
+            conversion_tables=("orders",),
+            on_started=lambda *_: None,
+            on_intended=lambda *_: pytest.fail("unexpected result"),
+        )
+
+    assert caught.value.completed_step_count == 1
+    assert caught.value.sqlstate == "57014"
+    assert "sensitive value" not in str(caught.value)
+    _, execution = factory.connections
+    assert execution.closed and execution.rollbacks == 1 and execution.commits == 0
 
 
 def test_missing_namespace_has_no_fallback() -> None:
