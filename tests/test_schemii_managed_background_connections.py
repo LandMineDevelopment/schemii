@@ -1,17 +1,25 @@
 """Long-lived Schemii services must resolve managed targets through live grants."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Event
 
 import pytest
 
 from schemii.common.ai.pi import PiReply
 from schemii.common.auth.service import AuthService
-from schemii.common.connections.models import PostgresConnectionCreate, SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.models import PostgresConnectionCreate, PostgresConnectionUpdate, SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.connections.service import ConnectionService
 from schemii.common.connections.store import ConnectionNotFoundError, InMemoryConnectionRepository
 from schemii.common.metadata.factory import MetadataRepositories
+from schemii.common.postgres.console.models import (
+    ConsoleTransactionCommand,
+    ConsoleTransactionCreate,
+    ConsoleTransactionExecutionCreate,
+)
 from schemii.common.postgres.models import PostgresCatalog, PostgresColumn, PostgresTable
+from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.main import ApplicationServices, create_app
 from schemii.schemii.ai.actions import relation_browser
 from schemii.schemii.ai.models import AiCapabilities
@@ -92,6 +100,137 @@ def _application():
         database="reports", namespace="qa",
     ))
     return app, auth, profile, workspace, postgres
+
+
+def _revoke(auth):
+    with auth.store.transaction(write=True) as state:
+        state["roles"]["readers"]["connections"] = []
+
+
+@pytest.mark.parametrize("when", ["reserved", "replacement", "admission", "between"])
+def test_managed_worker_fails_receipt_and_releases_capacity_after_denial(monkeypatch, when):
+    from schemii.common.postgres.console import gateway
+
+    app, auth, profile, _, postgres = _application()
+    console = app.state.services.console
+    sent = []
+
+    def dispatch(connection, statement, consume):
+        sent.append(statement)
+        _revoke(auth)
+        return (), "SELECT 1"
+
+    def execute(connection, namespace, statements, *, on_started):
+        if when == "admission":
+            _revoke(auth)
+        assert on_started(123)
+        return gateway.execute_console_statements(None, statements)
+
+    monkeypatch.setattr(gateway, "execute_incremental", dispatch)
+    postgres.execute_console = execute
+    receipt = console.reserve_read_target("reader", connection_id=profile.id,
+        database="reports", namespace="qa", console_id="con_" + "a" * 32,
+        statements=["SELECT 1", "SELECT 2"], protect_result=True)
+    if when == "reserved":
+        _revoke(auth)
+    elif when == "replacement":
+        app.state.services.connections.update_schemii_owned(profile.id,
+            PostgresConnectionUpdate(expected_revision=profile.revision, name="Replacement"))
+    console.run("reader", receipt.id)
+    final = console.get_owned("reader", receipt.id)
+    assert final.status == "failed"
+    assert final.error_code == ("console_target_changed" if when == "replacement" else "console_connection_revoked")
+    assert sent == (["SELECT 1"] if when == "between" else [])
+    assert final.error_statement_index == {"admission": 0, "between": 1}.get(when)
+    assert receipt.id not in console._active_targets
+    assert receipt.id not in console._protected_results
+
+
+@pytest.mark.parametrize("stage", ["profile", "admission"])
+def test_open_transaction_denial_never_registers_a_session(monkeypatch, stage):
+    from contextlib import contextmanager
+    from tests.test_console import FakeConsoleTransaction
+
+    app, auth, _, workspace, postgres = _application()
+    console = app.state.services.console
+    native = FakeConsoleTransaction()
+    connections = app.state.services.connections
+    use = connections.use
+
+    @contextmanager
+    def delayed(owner, identifier):
+        if stage == "profile":
+            _revoke(auth)
+        with use(owner, identifier) as target:
+            yield target
+
+    def open_transaction(*args):
+        assert stage == "admission"
+        _revoke(auth)
+        return native
+
+    monkeypatch.setattr(connections, "use", delayed)
+    postgres.open_console_transaction = open_transaction
+    with pytest.raises(ConsoleServiceError) as denied:
+        console.create_transaction("reader", workspace.id, ConsoleTransactionCreate(
+            console_id="con_" + "a" * 32, expected_workspace_revision=workspace.revision,
+            expected_settings_revision=1))
+    assert denied.value.code == "console_connection_revoked"
+    assert native.rolled_back == (stage == "admission")
+    assert not console._active_transactions
+
+
+@pytest.mark.parametrize("action", ["execute", "commit", "rollback"])
+def test_transaction_rechecks_after_session_lock_and_always_allows_rollback(monkeypatch, action):
+    from tests.test_console import FakeConsoleTransaction
+
+    app, auth, _, workspace, postgres = _application()
+    console = app.state.services.console
+    native = FakeConsoleTransaction()
+    postgres.open_console_transaction = lambda *args: native
+    opened = console.create_transaction("reader", workspace.id, ConsoleTransactionCreate(
+        console_id="con_" + "a" * 32, expected_workspace_revision=workspace.revision,
+        expected_settings_revision=1))
+    command = ConsoleTransactionCommand(expected_revision=opened.revision)
+    session = console._active_transactions[opened.id]
+    if action == "rollback":
+        _revoke(auth)
+        rolled_back = console.rollback_transaction("reader", workspace.id, opened.id, command)
+        assert rolled_back.status == "rolled_back"
+    else:
+        if action == "execute":
+            receipt = console.reserve_transaction_execution("reader", workspace.id, opened.id,
+                ConsoleTransactionExecutionCreate(expected_revision=opened.revision,
+                                                  statements=["UPDATE items SET id = 1"]))
+        selected = Event()
+        get_session = console._session
+
+        def select(*args):
+            result = get_session(*args)
+            selected.set()
+            return result
+
+        monkeypatch.setattr(console, "_session", select)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with session.lock:
+                if action == "execute":
+                    future = pool.submit(console.run_transaction, "reader", receipt.id)
+                else:
+                    future = pool.submit(console.commit_transaction, "reader", workspace.id, opened.id, command)
+                assert selected.wait(2)
+                _revoke(auth)
+            if action == "execute":
+                future.result(timeout=2)
+                final = console.get_owned("reader", receipt.id)
+                assert final.status == "failed" and final.error_code == "console_connection_revoked"
+                assert receipt.id not in console._active_targets
+            else:
+                with pytest.raises(ConsoleServiceError) as denied:
+                    future.result(timeout=2)
+                assert denied.value.code == "console_connection_revoked"
+        assert console.get_transaction("reader", workspace.id, opened.id).status == "expired"
+    assert native.rolled_back and not native.committed and not native.executed
+    assert opened.id not in console._active_transactions
 
 
 def test_application_registers_bulk_work_guard_for_workspace_lifecycle():

@@ -96,13 +96,160 @@ class PolicyRaw:
 
 
 def policy_fixture():
-    console = SimpleNamespace(_repository=SimpleNamespace(record_history=lambda *args: None), _query_history_limit=20)
-    service = RawSessionService(console, None, None)
-    session = dict(id="raw_test", owner="me", workspaceId="ws_test", raw=PolicyRaw(),
+    target = SimpleNamespace(connection_id="pg_test", connection_owner_id="me",
+                             connection_revision=1, database="test", namespace="public")
+    console = SimpleNamespace(_repository=SimpleNamespace(record_history=lambda *args: None),
+                              _query_history_limit=20, _workspace=lambda *args: target)
+    profile = SimpleNamespace(owner_id="me", revision=1, database="test")
+    service = RawSessionService(console, SimpleNamespace(get=lambda *args: profile), None)
+    session = dict(id="raw_test", owner="me", workspaceId="ws_test", raw=PolicyRaw(), target=target,
                    status="open", revision=1, operation=threading.Lock(), signalLock=threading.RLock(),
                    executions=OrderedDict(), tickets=OrderedDict(), currentExecutionId=None,
                    pendingStatements=[], pendingStatementsTruncated=False, transactionStartedAt=None)
     return service, session
+
+
+@pytest.fixture
+def managed_raw():
+    from tests.test_schemii_managed_background_connections import _application
+
+    app, auth, profile, workspace, _ = _application()
+    manager = app.state.raw_console
+    _, session = policy_fixture()
+    _, target = manager.console._workspace_target("reader", workspace.id, workspace.revision)
+    session.update(owner="reader", workspaceId=workspace.id, target=target, used=manager._clock())
+    manager.sessions[session["id"]] = session
+    return app, auth, profile, manager, session
+
+
+def revoke_grant(auth):
+    with auth.store.transaction(write=True) as state:
+        state["roles"]["readers"]["connections"] = []
+
+
+@pytest.mark.parametrize("change", ["none", "grant", "disabled", "product", "revision", "owner", "workspace"])
+def test_raw_worker_rechecks_reserved_target_before_begin(managed_raw, change, monkeypatch):
+    from dataclasses import replace
+    from schemii.common.connections.models import PostgresConnectionUpdate
+
+    app, auth, profile, manager, session = managed_raw
+    body = SqlCreate(sql="UPDATE items SET id = 1", commit_mode="whole_run")
+    receipt = manager.reserve(session, body)
+    if change == "grant":
+        revoke_grant(auth)
+    elif change in {"disabled", "product"}:
+        with auth.store.transaction(write=True) as state:
+            if change == "disabled":
+                state["users"]["reader"]["disabled"] = True
+            else:
+                state["roles"]["readers"]["capabilities"] = ["schemoo:access"]
+    elif change == "revision":
+        app.state.services.connections.update_schemii_owned(profile.id,
+            PostgresConnectionUpdate(expected_revision=profile.revision, name="Changed"))
+    elif change == "owner":
+        changed = profile.model_copy(update={"owner_id": "another-owner"})
+        monkeypatch.setattr(manager.connections, "get", lambda *args: changed)
+    elif change == "workspace":
+        changed = replace(session["target"], namespace="elsewhere")
+        monkeypatch.setattr(manager.console._workspaces, "get", lambda *args: changed)
+    manager.run(session, receipt, body)
+    if change == "none":
+        assert session["raw"].sent == ["BEGIN", body.sql, "COMMIT"]
+        assert receipt["status"] == "succeeded"
+    else:
+        assert session["raw"].sent == []
+        assert receipt["status"] == "failed"
+        assert "revoked" in receipt["errorMessage"] or "changed" in receipt["errorMessage"]
+    assert session["status"] == "open" and session["currentExecutionId"] is None
+    assert not session["operation"].locked()
+
+
+@pytest.mark.parametrize("mode", ["manual", "each_statement", "whole_run"])
+def test_revocation_stops_next_dispatch_and_preserves_completed_work(managed_raw, mode):
+    _, auth, _, manager, session = managed_raw
+    raw = session["raw"]
+    execute = raw.execute
+    body = SqlCreate(sql="UPDATE items SET id = 1; SELECT 2", commit_mode=mode)
+
+    def revoke_after_first(statement, publish):
+        result = execute(statement, publish)
+        if statement.startswith("UPDATE"):
+            revoke_grant(auth)
+        return result
+
+    raw.execute = revoke_after_first
+    receipt = manager.reserve(session, body)
+    manager.run(session, receipt, body)
+    if mode == "whole_run":
+        assert raw.sent == ["BEGIN", body.sql, "ROLLBACK"]
+        assert receipt["transactionStatus"] == "idle"
+    else:
+        first = body.sql.split(";")[0]
+        assert raw.sent == (["BEGIN", first] if mode == "manual" else [first])
+        if mode == "manual":
+            assert [item["sql"] for item in session["pendingStatements"]] == [first]
+    assert receipt["status"] == "failed" and "revoked" in receipt["errorMessage"]
+    assert receipt["completedStatements"] == 1
+    assert receipt["results"][0]["statementIndex"] == 0
+    assert not session["operation"].locked() and session["currentExecutionId"] is None
+    closed = []
+    raw.close = lambda: closed.append(True)
+    manager.close_session(manager.get("reader", session["workspaceId"], session["id"], False))
+    assert closed == [True] and not manager.sessions
+
+
+@pytest.mark.parametrize("mode", ["manual", "whole_run"])
+def test_raw_rechecks_after_implicit_begin(managed_raw, mode):
+    _, auth, _, manager, session = managed_raw
+    raw = session["raw"]
+    execute = raw.execute
+
+    def revoke_during_begin(statement, publish):
+        result = execute(statement, publish)
+        if statement == "BEGIN":
+            revoke_grant(auth)
+        return result
+
+    raw.execute = revoke_during_begin
+    body = SqlCreate(sql="SELECT 1", commit_mode=mode)
+    receipt = manager.reserve(session, body)
+    manager.run(session, receipt, body)
+    assert raw.sent == (["BEGIN", "ROLLBACK"] if mode == "whole_run" else ["BEGIN"])
+    assert receipt["status"] == "failed" and receipt["completedStatements"] == 0
+    assert not session["pendingStatements"] and not session["operation"].locked()
+
+
+@pytest.mark.parametrize("kind", ["sql", "explain"])
+def test_human_worker_rechecks_the_submitting_login(managed_raw, kind):
+    import asyncio
+    from fastapi import BackgroundTasks
+    from schemii.schemii.console.raw_session import ExplainCreate, create_execution, explain_execution
+
+    app, auth, _, manager, session = managed_raw
+    principal = SimpleNamespace(user_id="reader")
+    request = SimpleNamespace(app=app, cookies={"schemii_session": "submitted"})
+    auth.resolve = lambda token: {"id": "reader"} if token == "submitted" else None
+    tasks = BackgroundTasks()
+    route, model = (create_execution, SqlCreate) if kind == "sql" else (explain_execution, ExplainCreate)
+    reserved = route(session["workspaceId"], session["id"], model(sql="SELECT 1"), request, tasks, principal)
+    assert reserved["status"] == "reserved"
+    auth.resolve = lambda token: None
+    asyncio.run(tasks())
+    receipt = session["executions"][reserved["id"]]
+    assert receipt["status"] == "failed" and "sign-in" in receipt["errorMessage"]
+    assert session["raw"].sent == [] and not session["operation"].locked()
+
+
+def test_ai_approval_cannot_replace_current_database_authority(managed_raw):
+    _, auth, _, manager, session = managed_raw
+    body = SqlCreate(sql="COMMIT")
+    session["raw"].transaction_status = "intrans"
+    receipt = manager.reserve(session, body)
+    revoke_grant(auth)
+    manager.run(session, receipt, body, is_authorized=lambda: True)
+    assert session["raw"].sent == []
+    assert receipt["status"] == "failed" and "revoked" in receipt["errorMessage"]
+    assert receipt["transactionStatus"] == "intrans" and not session["operation"].locked()
 
 
 @pytest.mark.parametrize(("mode", "sql", "expected", "state"), [

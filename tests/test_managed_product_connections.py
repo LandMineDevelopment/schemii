@@ -15,6 +15,57 @@ def _user(identifier):
                 password_hash="unused", is_admin=False, disabled=False)
 
 
+@pytest.mark.parametrize("change", ["none", "grant", "product", "disabled", "revision"])
+def test_queued_use_rechecks_access_to_the_original_profile(monkeypatch, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+    from schemii.common.connections.models import PostgresConnectionUpdate
+    from tests.test_schemii_managed_background_connections import _application
+
+    app, auth, profile, _, _ = _application()
+    connections = app.state.services.connections
+    access = connections.for_product("schemii")
+    queued = Event()
+    dispatched = []
+    use = connections.use
+
+    @contextmanager
+    def waiting(owner, identifier):
+        # The worker selected its owner and must now wait on the real use lock.
+        queued.set()
+        with use(owner, identifier) as target:
+            yield target
+
+    def worker():
+        with access.use("reader", profile.id) as target:
+            dispatched.append((target.owner_id, target.revision))
+
+    monkeypatch.setattr(connections, "use", waiting)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with use(SCHEMII_CONNECTION_OWNER_ID, profile.id):
+            future = pool.submit(worker)
+            assert queued.wait(2)
+            if change == "revision":
+                connections.update_schemii_owned(profile.id, PostgresConnectionUpdate(
+                    expected_revision=profile.revision, name="Replacement"))
+            elif change != "none":
+                with auth.store.transaction(write=True) as state:
+                    if change == "disabled":
+                        state["users"]["reader"]["disabled"] = True
+                    elif change == "product":
+                        state["roles"]["readers"]["capabilities"] = ["schemoo:access"]
+                    else:
+                        state["roles"]["readers"]["connections"] = []
+        if change == "none":
+            future.result(timeout=2)
+            assert dispatched == [(SCHEMII_CONNECTION_OWNER_ID, profile.revision)]
+        else:
+            with pytest.raises(ConnectionNotFoundError):
+                future.result(timeout=2)
+            assert dispatched == []
+
+
 def test_managed_profile_is_product_scoped_and_revoked_without_moving_credential():
     auth = AuthService(enabled=True, setup_token="unused")
     repository = InMemoryConnectionRepository()
