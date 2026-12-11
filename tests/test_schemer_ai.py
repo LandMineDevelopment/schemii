@@ -253,3 +253,22 @@ def test_revocation_before_background_turn_starts_releases_capacity(report):
     service.run("viewer", chat["id"], turn["turnId"])
     assert service.store.get("viewer",chat["id"])["status"] == "failed"
     assert service.active == {}
+
+
+def test_revocation_write_failure_still_releases_capacity(report, monkeypatch):
+    service, chat = _chat(report)
+    service.runtime = NS(require_available_model=lambda *args: None, cancel=lambda *args: None)
+    turn = service.send("viewer", chat["id"], {"text": "Summarize the report",
+        "expectedRevision": chat["revision"]}, report.request)
+    report.state["grant"] = False
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("revocation write failed")
+
+    with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="revocation write failed"):
+        patch.setattr(service.store, "update", unavailable)
+        service.run("viewer", chat["id"], turn["turnId"])
+    assert not service.active
+    report.state["grant"] = True
+    assert service.snapshot("viewer", chat["id"], report.request)["progress"]["state"] == "failed"
+    assert service.cancel("viewer", chat["id"], report.request)["status"] == "idle"
