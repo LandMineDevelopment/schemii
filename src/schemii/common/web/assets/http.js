@@ -2,13 +2,14 @@ import { loginUrl } from './login-return.js';
 export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 
 export class ApiError extends Error {
-  constructor(message, { status = 0, code = "request_failed", requestId = null, retryable = false, details = {} } = {}) {
+  constructor(message, { status = 0, code = "request_failed", requestId = null, retryable = false, retryAfter = null, details = {} } = {}) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.requestId = requestId;
     this.retryable = retryable;
+    this.retryAfter = retryAfter;
     this.details = details;
   }
 }
@@ -68,6 +69,7 @@ export async function requestJson(path, {
         code: envelope?.code || "request_failed",
         requestId: envelope?.requestId || response.headers.get("x-request-id"),
         retryable: Boolean(envelope?.retryable),
+        retryAfter: response.headers.get("Retry-After"),
         details: envelope?.details && typeof envelope.details === "object" ? envelope.details : {},
       });
     }

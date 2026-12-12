@@ -135,7 +135,7 @@ test('granted viewers retain deep links, isolate filters and rows, recover edits
     const temporaryFailure = route => route.fulfill({ status: 503, json: {
       error: { code: 'metadata_unavailable', message: 'Temporary report metadata outage' },
     } });
-    const dashboardURL = new URL(path, baseURL).href;
+    const dashboardURL = new URL(path + '/context?includeDashboard=true', baseURL).href;
     await eastPage.route(dashboardURL, temporaryFailure);
     await eastPage.getByRole('button', { name: 'Refresh dashboard', exact: true }).click();
     await expect(eastPage.locator('#notice')).toContainText('Temporary report metadata outage');

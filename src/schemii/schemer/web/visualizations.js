@@ -1,15 +1,15 @@
 import { element } from '#common/dom.js';
 import { createResultGrid } from './scroll-results.js';
 import { dimensionLabel, lineSeries, linePath } from './chart-dimensions.js';
-import { barGroups, dimensionName, barMeasureName } from './bar-series.js';
+import { barColor, barGroups, dimensionName, barMeasureName } from './bar-series.js';
 import { chartPreview } from './chart-preview.js';
 import { timeSeries } from './time-analysis.js';
 import { markSelection } from './dashboard-state.js';
 import { repetitionNotice } from '#model/repetition.js';
-const colors = ['#f4b942', '#65a9ff', '#9b82f4', '#71d49a', '#f36b74', '#55c5c2'];
+const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 const label = value => value === null ? 'NULL' : String(value);
 const numeric = value => value !== null && value !== '' && Number.isFinite(Number(value));
-const format = value => numeric(value) ? new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format(Number(value)) : label(value);
+const format = value => numeric(value) ? number.format(Number(value)) : label(value);
 function svg(tag, attributes = {}) {
   const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, String(value));
@@ -17,12 +17,55 @@ function svg(tag, attributes = {}) {
 }
 function actionable(node, text, callback) {
   if (!callback) return;
-  node.setAttribute('tabindex', '0'); node.setAttribute('role', 'button'); node.setAttribute('aria-label', text);
+  node.setAttribute('tabindex', '-1'); node.setAttribute('role', 'button'); node.setAttribute('aria-label', text);
   node.classList.add('drill-mark');
-  node.onclick = event => { event.stopPropagation(); callback(); };
-  node.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); callback(); } };
+  function select(event) {
+    event.stopPropagation();
+    node.closest('.expanded-chart-body')?.querySelector('[aria-pressed=true]')?.removeAttribute('aria-pressed');
+    node.setAttribute('aria-pressed', 'true');
+    callback();
+  }
+  node.onclick = select;
+  node.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(event); } };
 }
-export function renderVisualization(host, tile, result, { onDrill, compact = false, modelId } = {}) {
+// Keep one tab stop per chart. The table viewport manages its cells separately.
+function chartNavigation(viewport) {
+  // The scroll region owns the Tab stop until the chart renders a drillable
+  // mark. The displayed metric can change this even with the same permissions.
+  if (viewport) viewport.tabIndex = 0;
+  const marks = [];
+  let current;
+  return (node, text, callback) => {
+    if (!callback) return;
+    actionable(node, text, callback);
+    const index = marks.push(node) - 1;
+    if (!index) {
+      if (viewport) viewport.tabIndex = -1;
+      current = node;
+      node.tabIndex = 0;
+    }
+    node.onfocus = () => {
+      current.tabIndex = -1;
+      current = node;
+      current.tabIndex = 0;
+    };
+    node.addEventListener('keydown', event => {
+      let next;
+      switch (event.key) {
+        case 'Home': next = 0; break;
+        case 'End': next = marks.length - 1; break;
+        case 'ArrowRight': case 'ArrowDown': next = Math.min(index + 1, marks.length - 1); break;
+        case 'ArrowLeft': case 'ArrowUp': next = Math.max(index - 1, 0); break;
+        default: return;
+      }
+      event.preventDefault();
+      marks[next].focus({ preventScroll: true });
+      marks[next].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+  };
+}
+
+export function renderVisualization(host, tile, result, { onDrill, compact = false, modelId, canExport, canExportCached } = {}) {
   const fullResult = result;
   const options = [['values', 'Period values'], ...(tile.timeAnalysis && tile.timeAnalysis.comparison !== 'none' ? [['change', 'Absolute change'], ['percent', 'Percentage change']] : []), ...(tile.timeAnalysis?.runningTotal ? [['running', 'Running totals']] : [])];
   const metric = options.some(([value]) => value === host.dataset.timeMetric) ? host.dataset.timeMetric : 'values';
@@ -32,16 +75,26 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
   result = chartPreview({ ...tile, measures: series }, result);
   const redraw = focusLabel => {
     const status = host.querySelector(':scope > .stream-progress');
-    renderVisualization(host, tile, fullResult, { onDrill, compact, modelId });
+    renderVisualization(host, tile, fullResult, { onDrill, compact, modelId, canExport, canExportCached });
     if (status) host.append(status);
     if (focusLabel) [...host.querySelectorAll('select')].find(node => node.getAttribute('aria-label') === focusLabel)?.focus();
   };
   host.replaceChildren();
+  if (!result.rows.length) {
+    const text = result.loading ? 'Waiting for the first rows…' : result.error ? result.error
+      : result.limitReached ? 'No rows fit in this preview.' : 'No matching rows for these slicers and filters.';
+    host.append(element('p', { className: 'empty-state', text }));
+    return;
+  }
   const repetition = repetitionNotice(result?.plan, { modelId });
   if (repetition) host.append(repetition);
-  if (result.visualTruncated) host.append(element('p', { className: 'chart-partial-notice', text: `Chart shows the first ${result.rows.length} of ${result.cachedRows} cached groups. Export cached rows or download full results to see more.` }));
+  if (result.visualTruncated) {
+    const guidance = canExportCached ? ' Export cached rows as CSV to see all cached groups.'
+      : canExport ? ' Download full results to see a fresh snapshot.' : '';
+    host.append(element('p', { className: 'chart-partial-notice',
+      text: `Chart shows the first ${result.rows.length} of ${result.cachedRows} cached groups.${guidance}` }));
+  }
   if (!['detail', 'aggregate', 'kpi'].includes(tile.kind) && (result?.loading || result?.limitReached || result?.error || result?.visualTruncated)) host.append(element('p', { className: 'chart-partial-notice', text: tile.kind === 'donut' ? 'Partial result · percentages reflect displayed groups only.' : 'Partial result · showing received groups.' }));
-  if (!result?.rows.length) { host.append(element('p', { className: 'empty-state', text: result?.loading ? 'Waiting for the first rows…' : result?.error ? 'The query did not complete.' : 'No matching rows for these slicers and filters.' })); return; }
   const drill = (row, index) => onDrill && index !== null ? () => onDrill(markSelection(tile, row, index)) : null;
   if (tile.kind === 'detail' || tile.kind === 'aggregate') {
     const grid = createResultGrid(result, (tr, rowIndex) => {
@@ -52,9 +105,10 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
     if (tile.timeAnalysis) host.append(element('p', { className: 'hint', text: 'Select a period’s base measure to see its contributing records. Comparison and running-total columns combine periods and do not drill through.' }));
     host.append(grid); return;
   }
+  const chartMark = chartNavigation(compact ? null : host);
   if (tile.kind === 'kpi') {
     const value = element('div', { className: 'kpi-value' }, [element('strong', { text: format(result.rows[0][0]) }), element('span', { text: result.columns[0].name })]);
-    actionable(value, 'View contributing records', drill(result.rows[0], 0)); host.append(value); return;
+    chartMark(value, 'View contributing records', drill(result.rows[0], 0)); host.append(value); return;
   }
   if (tile.timeAnalysis && options.length > 1) {
     const select = element('select', { attrs: { 'aria-label': 'Displayed time measure' } });
@@ -72,7 +126,7 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
   const lines = tile.kind === 'line' ? lineSeries(tile, result, series) : null;
   (lines?.series || series).forEach(({ column, label: name }, index) => {
     const item = element('span', { text: name || result.columns[column]?.name || `Measure ${index + 1}` });
-    item.style.setProperty('--series-color', colors[index % colors.length]); legend.append(item);
+    item.style.setProperty('--series-color', barColor(index)); legend.append(item);
   });
   if (tile.kind === 'bar') {
     const groupIndex = Math.min(Math.max(0, Number(host.dataset.barGroupIndex) || 0), tile.dimensions.length - 1);
@@ -117,36 +171,55 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
         if (multidimensional || series.length > 1) rowNode.append(element('span', { className: 'bar-series-label', text: item.label, title: item.label }));
         rowNode.append(track, element('span', { className: 'bar-number', text: format(row[column]) }));
         rowNode.style.setProperty('--series-color', item.color);
-        actionable(rowNode, `${text}${series.length > 1 ? ` · ${barMeasureName(tile, column)}` : ''}. View records`, drill(row, measureIndex)); group.append(rowNode);
+        chartMark(rowNode, `${text}${series.length > 1 ? ` · ${barMeasureName(tile, column)}` : ''}. View records`, drill(row, measureIndex)); group.append(rowNode);
       }
       chart.append(group);
+    }
+    if (compact && (grouped.groups.length > 5 || grouped.groups.length * grouped.series.length > 5)) {
+      toolbar.append(element('span', { className: 'chart-overflow', text: 'Scroll for more ↓' }));
+    }
+    if (!multidimensional && series.length === 1) {
+      const axis = element('div', { className: 'bar-axis', attrs: { 'aria-hidden': 'true' } });
+      const ticks = min === max ? [0] : [min, (min + max) / 2, max];
+      axis.append(...ticks.map(value => element('span', { text: format(value) })));
+      chart.append(axis);
     }
     host.append(header, chart); return;
   }
   if (tile.kind === 'line') {
-    const width = compact ? Math.max(360, lines.axis.length * 28) : Math.max(760, lines.axis.length * 40), height = compact ? 270 : 450, pad = compact ? 34 : 52;
+    const width = compact ? Math.max(310, lines.axis.length * 34) : Math.max(680, lines.axis.length * 48), height = compact ? 200 : 450, pad = compact ? 45 : 68;
     const values = result.rows.flatMap(row => series.map(({ column }) => row[column])).filter(numeric).map(Number);
     const low = values.reduce((a, b) => Math.min(a, b), 0), high = values.reduce((a, b) => Math.max(a, b), 1), span = high - low || 1;
-    const chart = svg('svg', { viewBox: `0 0 ${width} ${height}`, preserveAspectRatio: 'none', class: 'line-chart', role: 'img', 'aria-label': tile.title });
+    const chart = svg('svg', { viewBox: `0 0 ${width} ${height}`, preserveAspectRatio: 'none', class: 'line-chart', role: onDrill ? 'group' : 'img', 'aria-label': tile.title });
     chart.style.minWidth = `${width}px`;
-    const x = index => pad + index / Math.max(1, lines.axis.length - 1) * (width - pad * 2);
+    const x = index => lines.axis.length === 1 ? width / 2 : pad + index / (lines.axis.length - 1) * (width - pad * 2);
     const y = n => height - pad - (n - low) / span * (height - pad * 2);
     for (let i = 0; i <= 4; i++) {
       const value = low + span * i / 4;
       chart.append(svg('line', { x1: pad, x2: width - pad, y1: y(value), y2: y(value), class: 'chart-gridline' }));
-      const text = svg('text', { x: pad - 8, y: y(value) + 4, 'text-anchor': 'end' }); text.textContent = format(value); chart.append(text);
+      const text = svg('text', { x: pad - 6, y: y(value) + 4, 'text-anchor': 'end' });
+      text.textContent = format(value).length > 6 ? value.toExponential(1) : format(value);
+      chart.append(text);
     }
     lines.series.forEach(({ column, drill: measureIndex, points, label: name }, seriesIndex) => {
       const path = linePath(points, column, x, y);
-      chart.append(svg('path', { d: path, fill: 'none', stroke: colors[seriesIndex % colors.length], 'stroke-width': 2.5 }));
+      chart.append(svg('path', { d: path, fill: 'none', stroke: barColor(seriesIndex), 'stroke-width': 2.5 }));
       points.forEach(({ row, index }) => {
         if (!numeric(row[column])) return;
-        const point = svg('circle', { cx: x(index), cy: y(Number(row[column])), r: compact ? 4 : 6, fill: colors[seriesIndex % colors.length] });
+        const point = svg('circle', { cx: x(index), cy: y(Number(row[column])), r: compact ? 4 : 6, fill: barColor(seriesIndex) });
         const title = svg('title'); title.textContent = `${dimensionLabel(tile, row)} · ${name}: ${format(row[column])}`; point.append(title);
-        actionable(point, title.textContent, drill(row, measureIndex)); chart.append(point);
+        chartMark(point, title.textContent, drill(row, measureIndex)); chart.append(point);
       });
     });
-    lines.axis.forEach((value, index) => { if (index % Math.max(1, Math.ceil(lines.axis.length / 6)) !== 0) return; const text = svg('text', { x: x(index), y: height - 17, 'text-anchor': 'middle' }); text.textContent = label(value).slice(0, 18); chart.append(text); });
+    const stride = Math.max(1, Math.ceil(lines.axis.length / (compact ? 4 : 6)));
+    lines.axis.forEach((value, index) => {
+      if (index % stride !== 0) return;
+      const text = svg('text', { x: x(index), y: height - 17, 'text-anchor': 'middle' });
+      const limit = compact ? 9 : 15;
+      text.textContent = label(value).length <= limit ? label(value) : label(value).slice(0, limit - 1) + '…';
+      const title = svg('title'); title.textContent = label(value); text.append(title);
+      chart.append(text);
+    });
     host.append(legend, chart); return;
   }
   if (tile.kind === 'donut') {
@@ -156,18 +229,19 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
     const chart = svg('svg', { viewBox: '0 0 300 300', class: 'donut-chart', role: 'img', 'aria-label': tile.title });
     const radius = 105, circumference = 2 * Math.PI * radius;
     let offset = 0;
+    // Each segment has a matching keyboard-accessible entry in the legend.
     const entries = element('div', { className: 'donut-legend' });
     result.rows.forEach((row, index) => {
       const fraction = values[index] / total;
       if (fraction > 0) {
-        const mark = svg('circle', { cx: 150, cy: 150, r: radius, fill: 'none', stroke: colors[index % colors.length], 'stroke-width': 42, 'stroke-dasharray': `${fraction * circumference} ${circumference}`, 'stroke-dashoffset': -offset * circumference, transform: 'rotate(-90 150 150)' });
+        const mark = svg('circle', { cx: 150, cy: 150, r: radius, fill: 'none', stroke: barColor(index), 'stroke-width': 42, 'stroke-dasharray': `${fraction * circumference} ${circumference}`, 'stroke-dashoffset': -offset * circumference, transform: 'rotate(-90 150 150)' });
         const title = svg('title'); title.textContent = `${dimensionLabel(tile, row)}: ${format(row[column])}`; mark.append(title); actionable(mark, title.textContent, drill(row, measureIndex)); chart.append(mark);
       }
       offset += fraction;
       const entry = element('div', { className: 'donut-entry', text: `${dimensionLabel(tile, row)} · ${format(row[column])} · ${(fraction * 100).toFixed(1)}%` });
-      entry.style.setProperty('--series-color', colors[index % colors.length]); actionable(entry, entry.textContent, drill(row, measureIndex)); entries.append(entry);
+      entry.style.setProperty('--series-color', barColor(index)); chartMark(entry, entry.textContent, drill(row, measureIndex)); entries.append(entry);
     });
-    const text = svg('text', { x: 150, y: 156, 'text-anchor': 'middle', class: 'donut-total' }); text.textContent = format(total); chart.append(text);
+    const text = svg('text', { x: 150, y: 156, 'text-anchor': 'middle', class: 'donut-total' }); text.textContent = result.limitReached || result.loading || result.error || result.visualTruncated ? 'Preview' : format(total); chart.append(text);
     host.append(element('div', { className: 'donut-layout' }, [chart, entries]));
   }
 }

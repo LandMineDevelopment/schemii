@@ -1,10 +1,38 @@
+// HTTP errors arrive before admission. An error frame belongs to a stream that
+// has already started, even when it precedes the first row.
+export function lostAccess(error) {
+  return [401, 403, 404, 410].includes(error?.status) || [
+    'report_access_revoked', 'report_access_ambiguous', 'report_source_forbidden',
+    'report_source_mismatch', 'report_action_forbidden', 'report_filter_forbidden',
+    'report_parameter_forbidden', 'report_connection_changed', 'model_source_changed',
+    'session_expired', 'authentication_required', 'permission_denied',
+  ].includes(error?.code);
+}
+
+export function retryDelay(value) {
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 1000;
+}
+
+async function streamFailure(response) {
+  const document = await response.json().catch(() => null);
+  const problem = document?.error || document?.detail || document;
+  const busy = response.status === 503 && problem?.code === 'report_capacity_exceeded';
+  const message = typeof problem === 'string' ? problem : problem?.message;
+  return Object.assign(new Error(message || `Report request failed (HTTP ${response.status}).`), {
+    status: response.status, code: problem?.code, retryable: !!problem?.retryable,
+    busy, retryAfterMs: busy ? retryDelay(response.headers.get('Retry-After')) : 0,
+  });
+}
+
 /** Parse NDJSON incrementally, including split UTF-8 characters and partial lines. */
 export async function readResultStream(url, body, onFrame, signal, fetcher = fetch) {
   const response = await fetcher(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' }, body: JSON.stringify(body), signal });
-  if (!response.ok) { const text = await response.text(); let message = text; try { const data = JSON.parse(text); message = data.error?.message || data.detail?.message || data.detail || data.message || text; } catch {} throw new Error(typeof message === 'string' ? message : JSON.stringify(message)); }
+  if (!response.ok) throw await streamFailure(response);
   if (!response.body) throw new Error('Streaming responses are unavailable in this browser.');
   const reader = response.body.getReader(), decoder = new TextDecoder(); let buffer = '', ended = false;
-  const consume = line => { if (!line.trim()) return; const frame = JSON.parse(line); if (ended) throw new Error('Unexpected data after stream completion.'); onFrame(frame); if (frame.type === 'end') ended = true; };
+  const consume = line => { if (signal?.aborted || !line.trim()) return; const frame = JSON.parse(line); if (ended) throw new Error('Unexpected data after stream completion.'); onFrame(frame); if (frame.type === 'end') ended = true; };
   try {
     while (true) {
       const { value, done } = await reader.read(); buffer += decoder.decode(value, { stream: !done });
@@ -31,7 +59,7 @@ export class ResultCache {
     this.controller = new AbortController(); this.listeners = new Set();
   }
   subscribe(callback) { this.listeners.add(callback); return () => this.listeners.delete(callback); }
-  notify() { this.onChange(); for (const listener of this.listeners) listener(); }
+  notify() { if (this.disposed) return; this.onChange(); for (const listener of this.listeners) listener(); }
   accept(frame) {
     if (this.closed) return;
     if (frame.type === 'start') { this.started = true; this.plan = frame.plan || {}; this.snapshotAt = frame.snapshotAt; }
@@ -44,8 +72,21 @@ export class ResultCache {
       }
     }
     if (frame.type === 'complete') { this.complete = true; this.limitReached ||= frame.limitReached; this.reason ||= frame.reason; this.hasMore = false; this.loading = false; }
-    if (frame.type === 'error') { this.error = frame.message; this.hasMore = false; this.loading = false; }
+    if (frame.type === 'error') {
+      this.fail(Object.assign(new Error(frame.message || 'The query failed.'), { code: frame.code }));
+    }
     this.elapsedMs = Date.now() - this.startedAt; this.notify();
+  }
+  fail(error) {
+    this.failure = error;
+    this.loading = this.hasMore = this.complete = false;
+    if (lostAccess(error)) this.clearRows();
+    this.error = error.message + (this.rows.length ? ' Partial result. Refresh to run again.' : '');
+  }
+  clearRows() {
+    this.budget.release(this.bytes, this.rows.length);
+    this.bytes = this.rows.length = 0;
+    this.columns = []; this.plan = null; this.snapshotAt = undefined;
   }
   loadMore() {
     if (this.pending) return this.pending;
@@ -57,15 +98,38 @@ export class ResultCache {
     try {
       await this.start(frame => this.accept(frame), this.controller.signal);
       if (!this.closed && !this.complete && !this.error && !this.limitReached) throw new Error('The result stream did not complete.');
-      if (this.error) throw new Error(this.error);
-    } catch (error) { if (!this.closed && !this.limitReached) this.error = `${error.message} Cached rows remain available; refresh to run again.`; }
-    finally { this.loading = false; this.hasMore = false; this.elapsedMs = Date.now() - this.startedAt; this.notify(); }
+    } catch (error) {
+      const canceledAfterCompletion = this.complete && error.name === 'AbortError';
+      if (!this.closed && !canceledAfterCompletion && (!this.limitReached || lostAccess(error))) {
+        this.fail(error);
+        this.notify();
+      }
+    } finally {
+      this.loading = this.hasMore = false;
+      this.elapsedMs = Date.now() - this.startedAt;
+    }
     return this.snapshot();
   }
   async page(index) { await this.loadMore(); const offset = index * this.pageSize; return { ...this.snapshot(), rows: this.rows.slice(offset, offset + this.pageSize), pageOffset: offset }; }
-  snapshot() { return { plan: this.plan, columns: this.columns, rows: this.rows, elapsedMs: this.elapsedMs, pageOffset: 0, hasMore: this.hasMore, loading: this.loading, limitReached: this.limitReached, reason: this.reason, snapshotAt: this.snapshotAt, warnings: this.plan?.warnings || [], cachedRows: this.rows.length, error: this.error }; }
-  async close() { if (this.closed) return; this.closed = true; if (this.loading) this.error = 'Query stopped. Cached rows remain available; refresh to run again.'; this.controller.abort(); this.loading = false; this.hasMore = false; this.notify(); }
-  dispose() { if (this.disposed) return; this.disposed = true; void this.close(); this.budget.release(this.bytes, this.rows.length); this.bytes = 0; this.rows.length = 0; this.listeners.clear(); }
+  snapshot() { return { complete: !!this.complete, failure: this.failure, plan: this.plan, columns: this.columns, rows: this.rows, elapsedMs: this.elapsedMs, pageOffset: 0, hasMore: this.hasMore, loading: this.loading, limitReached: this.limitReached, reason: this.reason, snapshotAt: this.snapshotAt, warnings: this.plan?.warnings || [], cachedRows: this.rows.length, error: this.error }; }
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.controller.abort();
+    if (this.loading) {
+      this.fail(new Error('Query stopped. Refresh to run again.'));
+      this.notify();
+    }
+    this.hasMore = false;
+  }
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    void this.close();
+    this.clearRows();
+    this.error = ''; this.failure = null;
+    this.listeners.clear();
+  }
 }
 
 /** Fans one eager dashboard stream into independently browsable tile caches. */
@@ -73,7 +137,9 @@ export class DashboardResultGroup {
   constructor({ start }) { this.start = start; this.listeners = new Map(); this.controller = new AbortController(); }
   tile(tileId, callback) {
     this.listeners.set(tileId, callback);
-    this.pending ||= Promise.resolve().then(() => this.start(frame => this.accept(frame), this.controller.signal));
+    this.pending ||= Promise.resolve().then(() => {
+      if (!this.controller.signal.aborted) return this.start(frame => this.accept(frame), this.controller.signal);
+    });
     return this.pending;
   }
   accept(frame) {
@@ -83,5 +149,8 @@ export class DashboardResultGroup {
     } else if (frame.tileId) this.listeners.get(frame.tileId)?.(frame);
     else if (frame.type === 'error') for (const callback of this.listeners.values()) callback(frame);
   }
-  async close() { this.controller.abort(); }
+  async close() {
+    this.listeners.clear();
+    this.controller.abort();
+  }
 }
