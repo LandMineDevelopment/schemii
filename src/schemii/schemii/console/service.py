@@ -295,7 +295,6 @@ class ConsoleService:
         self._result_cursors: dict[str, tuple[str, int, datetime]] = {}
         self._transient_results_lock = threading.RLock()
         self._protected_results: dict[str, datetime] = {}
-        self._shared_report_executions: dict[str, datetime] = {}
         self._active_read_sessions: OrderedDict[
             str, _ActiveConsoleReadSession
         ] = OrderedDict()
@@ -544,12 +543,10 @@ class ConsoleService:
         )
         target = ConsoleTarget(profile.id, profile.revision, database, namespace,
                                getattr(profile, "owner_id", None) if getattr(profile, "owner_id", None) != owner_id else None)
-        receipt = self._reserve_read(owner_id, None, None, target, request, row_page_size=row_page_size)
-        if connection_access is not None and hasattr(connection_access, "resource_id"):
-            with self._transient_results_lock:
-                now = self._clock()
-                self._shared_report_executions = {key: expires for key, expires in self._shared_report_executions.items() if expires > now}
-                self._shared_report_executions[receipt.id] = now + self._result_ttl + timedelta(hours=1)
+        # Result leases can expire while their receipts still contain diagnostics.
+        # Persist the report boundary atomically with the reservation.
+        receipt = self._reserve_read(owner_id, None, None, target, request, row_page_size=row_page_size,
+                                     report_only=hasattr(connection_access, "resource_id"))
         if protect_result:
             with self._transient_results_lock:
                 self._purge_transient_results(self._clock())
@@ -559,6 +556,7 @@ class ConsoleService:
     def _reserve_read(
         self, owner_id: str, workspace_id: str | None, workspace_revision: int | None,
         target: ConsoleTarget, request: ManagedReadCreate, *, row_page_size: int | None = None,
+        report_only: bool = False,
     ) -> ConsoleExecution:
         if row_page_size is not None and (type(row_page_size) is not int or not 1 <= row_page_size <= self._row_page_size):
             raise ConsoleServiceError(422, "console_page_size_limit",
@@ -600,6 +598,7 @@ class ConsoleService:
                 statements,
                 row_page_size if row_page_size is not None else preferences.row_page_size,
                 self._clock(),
+                report_only=report_only,
             )
         except ConsoleRepositoryError as error:
             raise self._repository_error(error) from error
@@ -1066,8 +1065,10 @@ class ConsoleService:
             read_session.close()
 
     def is_shared_report_execution(self, execution_id: str) -> bool:
-        with self._transient_results_lock:
-            return execution_id in self._shared_report_executions
+        try:
+            return self._repository.is_shared_report_execution(execution_id)
+        except ConsoleRepositoryError as error:
+            raise self._repository_error(error) from error
 
     def get_owned(self, owner_id: str, execution_id: str) -> ConsoleExecution:
         """Resolve an exact owner-bound receipt for product-neutral result routes."""

@@ -1,4 +1,4 @@
-import { refreshedSelections, staleModelMessage } from './dashboard-refresh.js';
+import { refreshedSelections, staleModelMessage, viewerRequestSelections } from './dashboard-refresh.js';
 import { scrollPosition, restoreScroll, appendStreamStatus } from './scroll-results.js';
 import { element } from '#common/dom.js';
 import { requestJson } from '#common/http.js';
@@ -22,7 +22,9 @@ let dashboard, model, catalog, library = [], modelList = [], slicerDraft, slicer
 let slicerEditVersion = 0;
 let filtersExpanded = false, author = false, modelAuthor = false;
 let permissions = { edit: false, export: false, drill: false };
-const selectionBody = (source = dashboard) => ({ selections: source.selections });
+const selectionBody = (source = dashboard) => ({
+  selections: permissions.edit ? source.selections : viewerRequestSelections(model.definition.scopes, source.selections),
+});
 function renderAccess() {
   for (const id of ['create-dashboard', 'welcome-create']) $(id).hidden = !author || !modelAuthor;
   for (const id of ['rename-dashboard', 'duplicate-dashboard', 'delete-dashboard', 'add-tile', 'manage-dashboard-filters', 'update-dashboard-model', 'review-dashboard-model']) $(id).hidden = !permissions.edit;
@@ -201,7 +203,8 @@ async function loadDomainOptions(context) {
   const authoring = !!context.draft, domain = context.domain || context.input?.domain;
   const binding = authoring ? { definition: origin.definition, domain } : { scopeId: context.scope.id, alternativeId: context.alternative.id, parameterId: context.input.id };
   const response = await requestJson(permissions.edit && modelAuthor ? `/api/v1/schemoo/models/${origin.id}/${authoring ? 'domain-values' : 'parameter-values'}` : `${API}/${dashboard.id}/parameter-values`, { method: 'POST', body: { expectedRevision: origin.revision, ...binding, search: context.search, consoleId: `con_${crypto.randomUUID().replaceAll('-', '')}` } });
-  const result = Array.isArray(response.rows) ? response : await readExecution(response), hasLabel = domain?.labelColumn && domain.labelColumn !== domain.column;
+  const result = Array.isArray(response.rows) ? response : await readExecution(response);
+  const hasLabel = domain?.hasLabel ?? (domain?.labelColumn && domain.labelColumn !== domain.column);
   return result.rows.filter(row => row[0] !== null).map(row => ({ value: row[0], label: String(hasLabel ? row[1] ?? row[0] : row[0]), description: hasLabel ? String(row[0]) : '' }));
 }
 function tileUrl(tile, suffix) { return `${API}/${dashboard.id}/tiles/${encodeURIComponent(tile.id)}/${suffix}`; }
@@ -216,7 +219,7 @@ function renderTile(card, tile) {
     const position = scrollPosition(body);
     const chart = !['detail', 'aggregate'].includes(tile.kind);
     const data = state.result;
-    renderVisualization(body, tile, data, { compact: true, modelId: dashboard.modelId });
+    renderVisualization(body, tile, data, { compact: true, modelId: permissions.edit ? dashboard.modelId : null });
     appendStreamStatus(body, data);
     restoreScroll(body, position);
     status.textContent = `${data.rows.length} ${tile.kind === 'detail' ? 'rows' : 'groups'} cached${cache?.loading ? ' · loading…' : data.limitReached ? ' · preview limit' : data.error ? ' · interrupted' : ' · complete'}`;
@@ -273,7 +276,7 @@ async function runAll() {
 }
 function expand(tile) {
   if (!readyToRun()) return;
-  openExpanded({ tile, modelId: dashboard.modelId, canExport: permissions.export, canDrill: permissions.drill, canViewSql: permissions.edit, cache: getStream(tile), createDrillCache: selection => getStream(tile, selection), onRefresh: () => void runTile(tile) });
+  openExpanded({ tile, modelId: permissions.edit ? dashboard.modelId : null, canExport: permissions.export, canDrill: permissions.drill, canViewSql: permissions.edit, cache: getStream(tile), createDrillCache: selection => getStream(tile, selection), onRefresh: () => void runTile(tile) });
 }
 
 async function showTileSql(tile) {

@@ -10,8 +10,10 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.api.models import ApiModel
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres.console import ConsoleExecution, ConsoleResultPage
+from schemii.common.postgres.console.models import ConsoleExecutionStatus
 from .errors import ConsoleServiceError
 from .streaming import QueryExportStreamingResponse
 
@@ -23,14 +25,14 @@ def _service(request: Request, execution_id=None, *, read=False, owner_id=None):
     service = request.app.state.services.console
     if service is None:
         raise ApiProblem(503, "query_execution_unavailable", "Query execution is unavailable")
-    if read and service.is_shared_report_execution(execution_id):
-        raise ApiProblem(403, "report_result_private", "Shared report results are available only through their authorized report stream.")
     # Schemoo's owner-private result route is also used by models backed by a
     # role-managed credential. Recheck the role before exposing retained rows;
     # the original SQL may have run before access was revoked.
     if read and owner_id is not None and execution_id is not None:
         try:
             receipt = service.get_owned(owner_id, execution_id)
+            if service.is_shared_report_execution(execution_id):
+                raise ApiProblem(403, "report_result_private", "Shared report results are available only through their authorized report stream.")
             connections = request.app.state.services.connections
             if hasattr(connections, "for_product"):
                 service.authorize_managed_result(
@@ -60,16 +62,26 @@ def get_execution(
         raise _problem(error) from error
 
 
-@router.delete("/query-executions/{execution_id}", response_model=ConsoleExecution)
+class ReportCancellation(ApiModel):
+    """A cancellation acknowledgement without the protected receipt or result metadata."""
+    id: str
+    status: ConsoleExecutionStatus
+
+
+@router.delete("/query-executions/{execution_id}")
 def cancel_execution(
     execution_id: str, request: Request,
     principal: Principal = Depends(get_current_principal),
-) -> ConsoleExecution:
+) -> ConsoleExecution | ReportCancellation:
     """Cancel a retained execution using its original, owner-bound target."""
     service = _service(request)
     try:
         receipt = service.get_owned(principal.user_id, execution_id)
-        return service.cancel(principal.user_id, receipt.workspace_id, execution_id)
+        protected = service.is_shared_report_execution(execution_id)
+        result = service.cancel(principal.user_id, receipt.workspace_id, execution_id)
+        if protected:
+            return ReportCancellation(id=result.id, status=result.status)
+        return result
     except ConsoleServiceError as error:
         raise _problem(error) from error
 
