@@ -156,7 +156,8 @@ def test_designed_tables_are_edited_directly_in_the_table_inspector() -> None:
     web = files("schemii.schemii").joinpath("web")
     index = web.joinpath("index.html").read_text(encoding="utf-8")
     source = web.joinpath("assets", "app.js").read_text(encoding="utf-8")
-    styles = web.joinpath("assets", "app.css").read_text(encoding="utf-8")
+    assert 'href="assets/workspace-inspector.css"' in index
+    styles = web.joinpath("assets", "workspace-inspector.css").read_text(encoding="utf-8")
 
     inspector = index[index.index('<aside class="inspector'):index.index("</aside>", index.index('<aside class="inspector'))]
     assert 'id="inspector-table-form"' in inspector
@@ -388,7 +389,7 @@ def test_source_derived_change_cues_follow_workspace_section_colors() -> None:
 def test_views_use_compact_context_specific_empty_states() -> None:
     assets = files("schemii.schemii").joinpath("web", "assets")
     catalog = assets.joinpath("catalog.js").read_text(encoding="utf-8")
-    styles = assets.joinpath("app.css").read_text(encoding="utf-8")
+    styles = assets.joinpath("workspace-browser.css").read_text(encoding="utf-8")
 
     assert 'className: "view-list-empty"' in catalog
     assert 'emptyPanel("0", "No matching views"' not in catalog
@@ -398,7 +399,7 @@ def test_views_use_compact_context_specific_empty_states() -> None:
 def test_catalog_browser_rows_keep_their_content_height_when_scrolling() -> None:
     styles = (
         files("schemii.schemii")
-        .joinpath("web", "assets", "app.css")
+        .joinpath("web", "assets", "workspace-browser.css")
         .read_text(encoding="utf-8")
     )
 

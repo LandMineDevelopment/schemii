@@ -4,13 +4,19 @@
     <script type="importmap">{"imports":{"#common/":"/assets/common/"}}</script>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#0b0e13" />
+    <meta name="theme-color" content="#080f18" />
     <title>Schemii</title>
     <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/assets/common/ui.css" />
     <link rel="stylesheet" href="/assets/common/searchable-select.css" />
     <link rel="stylesheet" href="/assets/common/query-story.css" />
     <link rel="stylesheet" href="assets/app.css" />
+    <link rel="stylesheet" href="assets/workspace-canvas.css" />
+    <link rel="stylesheet" href="assets/workspace-browser.css" />
+    <link rel="stylesheet" href="assets/design-editors.css" />
+    <link rel="stylesheet" href="assets/workspace-inspector.css" />
+    <link rel="stylesheet" href="assets/design-migration.css" />
+    <link rel="stylesheet" href="assets/console.css" />
     <link rel="stylesheet" href="/assets/common/transient-cue.css" />
     <link rel="stylesheet" href="assets/ai-assistant.css" />
   </head>
@@ -19,13 +25,25 @@
       <header class="topbar ui-topbar">
         <div class="brand ui-brand" aria-label="Schemii">
           <span class="brand-mark ui-brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span class="brand-copy ui-brand-copy"><strong>Schemii</strong><small>PostgreSQL schema explorer</small></span>
+          <span class="brand-copy ui-brand-copy"><strong>Schemii</strong><small>Schema design</small></span>
         </div>
 
         <button class="workspace-identity" id="workspace-identity" type="button" data-unavailable="workspace-naming" aria-label="Workspace identity and naming">
           <span class="status-dot loading" id="runtime-dot" aria-hidden="true"></span>
           <span><strong id="workspace-title">No workspace open</strong><small id="runtime-status" role="status">Checking active server</small></span>
         </button>
+
+        <nav class="layer-switch" aria-label="Workspace layer">
+          <button class="active" type="button" data-layer="tables" data-ui-icon-leading="tables" aria-pressed="true" title="Tables">
+            <span>Tables</span>
+          </button>
+          <button type="button" data-layer="views" data-ui-icon-leading="views" aria-pressed="false" title="Views">
+            <span>Views</span>
+          </button>
+          <button type="button" data-layer="sql" data-ui-icon-leading="sql" aria-pressed="false" title="SQL">
+            <span>SQL</span>
+          </button>
+        </nav>
 
         <nav class="top-actions" aria-label="Application actions">
           <div id="product-navigation"></div>
@@ -37,7 +55,7 @@
           <button class="ui-icon-button" type="button" data-ui-icon="upload" data-unavailable="sql-upload" title="Upload SQL" aria-label="Upload SQL"></button>
           <details class="ui-menu">
             <summary class="ui-icon-button" data-ui-icon="download" title="Download" aria-label="Download"></summary>
-            <div class="ui-menu__surface">
+            <div class="ui-menu__surface" id="workspace-file-actions">
               <button id="download-catalog-button" type="button">Download live catalog JSON</button>
               <button id="export-design-sql-button" type="button" disabled>Export desired schema SQL</button>
             </div>
@@ -52,56 +70,67 @@
       </header>
 
       <main class="main-layout" id="main-layout">
-        <nav class="layer-switch" aria-label="Workspace layer">
-          <button class="active" type="button" data-layer="tables" data-ui-icon-leading="tables" aria-pressed="true" title="Tables">
-            <span>Tables</span>
-          </button>
-          <button type="button" data-layer="views" data-ui-icon-leading="views" aria-pressed="false" title="Views">
-            <span>Views</span>
-          </button>
-          <button type="button" data-layer="sql" data-ui-icon-leading="sql" aria-pressed="false" title="SQL">
-            <span>SQL</span>
-          </button>
-        </nav>
+        <div class="workspace-tools">
+          <button type="button" class="ui-icon-button" id="previous-tools" data-ui-icon="collapse" aria-controls="tool-rail" aria-label="Scroll tools left" hidden></button>
+          <aside class="tool-rail" id="tool-rail" data-workspace="tables" data-ui-tooltip-placement="bottom" aria-label="Tables tools">
+            <button data-label="New table" id="create-table-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="tables" title="Create table" aria-label="Create table" disabled></button>
+            <button data-label="Relationship" id="create-relationship-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="relationship" title="Create relationship" aria-label="Create relationship" aria-pressed="false" disabled></button>
+            <button data-label="Key" id="create-key-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="key" title="Create key" aria-label="Create primary or unique key" aria-pressed="false" disabled></button>
+            <button data-label="Index" id="create-index-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="index" title="Create index" aria-label="Create index" aria-pressed="false" disabled></button>
 
-        <aside class="tool-rail" id="tool-rail" data-workspace="tables" data-ui-tooltip-placement="right" aria-label="Tables tools">
-          <button id="create-table-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="tables" title="Create table" aria-label="Create table" disabled></button>
-          <button id="create-relationship-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="relationship" title="Create relationship" aria-label="Create relationship" aria-pressed="false" disabled></button>
-          <button id="create-key-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="key" title="Create key" aria-label="Create primary or unique key" aria-pressed="false" disabled></button>
-          <button id="create-index-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="index" title="Create index" aria-label="Create index" aria-pressed="false" disabled></button>
+            <button id="browse-views-tool" type="button" data-tool-layers="views" data-ui-icon="views" title="Browse views" aria-label="Browse views"></button>
+            <button data-label="New view" id="create-view-tool" type="button" data-tool-layers="views" data-ui-icon="add" title="Create view" aria-label="Create view" disabled></button>
+            <button id="refresh-views-tool" type="button" data-tool-layers="views" data-ui-icon="refresh" title="Refresh views" aria-label="Refresh views"></button>
+            <button class="danger" id="delete-view-tool" type="button" data-tool-layers="views" data-ui-icon="delete" title="Delete selected view" aria-label="Delete selected view" disabled></button>
 
-          <button id="browse-views-tool" type="button" data-tool-layers="views" data-ui-icon="views" title="Browse views" aria-label="Browse views"></button>
-          <button id="create-view-tool" type="button" data-tool-layers="views" data-ui-icon="add" title="Create view" aria-label="Create view" disabled></button>
-          <button id="refresh-views-tool" type="button" data-tool-layers="views" data-ui-icon="refresh" title="Refresh views" aria-label="Refresh views"></button>
-          <button class="danger" id="delete-view-tool" type="button" data-tool-layers="views" data-ui-icon="delete" title="Delete selected view" aria-label="Delete selected view" disabled></button>
+            <button data-label="New query" id="new-query-tool" type="button" data-tool-layers="sql" data-ui-icon="new-query" title="New query" aria-label="New query"></button>
+            <button id="saved-queries-tool" type="button" data-tool-layers="sql" data-ui-icon="history" title="Saved queries and history" aria-label="Open saved queries and history" aria-expanded="false"></button>
+            <button id="save-query-tool" type="button" data-tool-layers="sql" data-ui-icon="save" title="Save current query" aria-label="Save current query"></button>
+            <button id="write-mode-tool" type="button" data-tool-layers="sql" data-ui-icon="write" title="Use write mode" aria-label="Use write mode" aria-pressed="false" disabled></button>
+            <button data-label="Run" id="run-sql-button" type="button" data-tool-layers="sql" data-ui-icon="run" title="Run current statement" aria-label="Run current statement" disabled></button>
+            <button data-label="Run all" id="run-all-sql-button" type="button" data-tool-layers="sql" data-ui-icon="run-all" title="Run all statements" aria-label="Run all statements" disabled></button>
+            <button class="stop" id="cancel-sql-button" type="button" data-tool-layers="sql" data-ui-icon="stop" title="Stop query" aria-label="Stop query" disabled hidden></button>
 
-          <button id="new-query-tool" type="button" data-tool-layers="sql" data-ui-icon="new-query" title="New query" aria-label="New query"></button>
-          <button id="saved-queries-tool" type="button" data-tool-layers="sql" data-ui-icon="history" title="Saved queries and history" aria-label="Open saved queries and history" aria-expanded="false"></button>
-          <button id="save-query-tool" type="button" data-tool-layers="sql" data-ui-icon="save" title="Save current query" aria-label="Save current query"></button>
-          <button id="write-mode-tool" type="button" data-tool-layers="sql" data-ui-icon="write" title="Use write mode" aria-label="Use write mode" aria-pressed="false" disabled></button>
-          <button id="run-sql-button" type="button" data-tool-layers="sql" data-ui-icon="run" title="Run current statement" aria-label="Run current statement" disabled></button>
-          <button id="run-all-sql-button" type="button" data-tool-layers="sql" data-ui-icon="run-all" title="Run all statements" aria-label="Run all statements" disabled></button>
-          <button class="stop" id="cancel-sql-button" type="button" data-tool-layers="sql" data-ui-icon="stop" title="Stop query" aria-label="Stop query" disabled hidden></button>
-
-          <span class="rail-divider" data-tool-layers="tables views" data-tool-active aria-hidden="true"></span>
-          <button id="undo-design-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="undo" title="Undo design change" aria-label="Undo design change" disabled></button>
-          <button id="redo-design-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="redo" title="Redo design change" aria-label="Redo design change" disabled></button>
-          <button id="reset-design-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="refresh" title="Reset design to baseline" aria-label="Reset design to baseline" disabled></button>
-          <span class="rail-divider" data-tool-layers="tables" data-tool-active aria-hidden="true"></span>
-          <button id="fit-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="fit" title="Fit tables" aria-label="Fit tables"></button>
-          <button id="zoom-in-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="zoom-in" title="Zoom in" aria-label="Zoom in"></button>
-          <button id="zoom-out-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="zoom-out" title="Zoom out" aria-label="Zoom out"></button>
-          <span class="rail-divider" data-tool-layers="tables views" data-tool-active aria-hidden="true"></span>
-          <button id="functions-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="routines" title="Functions and procedures" aria-label="Functions and procedures"></button>
-          <button id="types-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="schemas" title="Enums and domains" aria-label="Enums and domains"></button>
-          <button id="objects-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="objects" title="Browse database objects" aria-label="Browse database objects"></button>
-          <span class="rail-divider" data-tool-layers="tables views sql" data-tool-active aria-hidden="true"></span>
-          <button id="review-migration-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="migration" title="Review migration" aria-label="Review migration" disabled></button>
-          <button id="postgres-button" type="button" data-tool-layers="tables views sql" data-tool-active data-ui-icon="database" title="PostgreSQL connections" aria-label="PostgreSQL connections"></button>
-          <button id="ai-assistant-button" type="button" data-tool-layers="tables views sql" data-tool-active data-ui-icon="assistant" title="AI schema assistant" aria-label="AI schema assistant" aria-expanded="false"></button>
-        </aside>
+            <span class="rail-divider" data-tool-layers="tables views" data-tool-active aria-hidden="true"></span>
+            <button id="undo-design-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="undo" title="Undo design change" aria-label="Undo design change" disabled></button>
+            <button id="redo-design-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="redo" title="Redo design change" aria-label="Redo design change" disabled></button>
+            <button id="reset-design-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="refresh" title="Reset design to baseline" aria-label="Reset design to baseline" disabled></button>
+            <span class="rail-divider" data-tool-layers="tables views" data-tool-active aria-hidden="true"></span>
+            <button data-label="Routines" id="functions-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="routines" title="Functions and procedures" aria-label="Functions and procedures"></button>
+            <button data-label="Types" id="types-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="schemas" title="Enums and domains" aria-label="Enums and domains"></button>
+            <button data-label="Objects" id="objects-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="objects" title="Browse database objects" aria-label="Browse database objects"></button>
+            <span class="rail-divider" data-tool-layers="tables views sql" data-tool-active aria-hidden="true"></span>
+            <button data-label="Review migration" id="review-migration-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="migration" title="Review migration" aria-label="Review migration" disabled></button>
+            <button id="postgres-button" type="button" data-tool-layers="tables views sql" data-tool-active data-ui-icon="database" title="PostgreSQL connections" aria-label="PostgreSQL connections"></button>
+            <button data-label="Assistant" id="ai-assistant-button" type="button" data-tool-layers="tables views sql" data-tool-active data-ui-icon="assistant" title="AI schema assistant" aria-label="AI schema assistant" aria-expanded="false"></button>
+          </aside>
+          <button type="button" class="ui-icon-button" id="next-tools" data-ui-icon="expand" aria-controls="tool-rail" aria-label="Scroll tools right" hidden></button>
+        </div>
 
         <section class="tables-workspace layer-panel" id="tables-workspace" data-layer-panel="tables" data-change-scope="schema" aria-label="Table diagram">
+          <aside class="table-browser" id="table-browser" aria-label="Table explorer" hidden>
+            <header>
+              <h2>Explorer</h2>
+              <button id="hide-table-browser" class="ui-icon-button" type="button" data-ui-icon="collapse" aria-label="Hide table explorer"></button>
+            </header>
+            <label class="table-search" data-ui-icon-leading="search">
+              <input type="search" id="table-search" aria-label="Find a table or column" aria-keyshortcuts="/" autocomplete="off" placeholder="Table or column" />
+              <kbd>/</kbd>
+            </label>
+            <div class="table-list-heading">Tables <output id="table-match-count"></output></div>
+            <div id="table-matches"></div>
+            <footer class="table-legend">
+              <span data-ui-icon-leading="key">Primary key</span>
+              <span data-ui-icon-leading="relationship">Foreign key</span>
+              <span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m10 3 7 7-7 7-7-7Z"/></svg>Unique key</span>
+            </footer>
+          </aside>
+          <div class="relationship-authoring-banner" id="relationship-authoring-banner" role="status" aria-live="polite" hidden>
+            <span id="relationship-authoring-step">1</span>
+            <strong id="relationship-authoring-instruction">Select the foreign key column</strong>
+            <button id="review-key-authoring" type="button" hidden>Review key</button>
+            <button id="cancel-relationship-authoring" type="button">Cancel</button>
+          </div>
           <div class="canvas" id="canvas" tabindex="0" aria-label="Live table diagram canvas">
             <div class="canvas-grid" aria-hidden="true"></div>
             <div class="catalog-state" id="catalog-state" role="status" aria-live="polite"></div>
@@ -110,20 +139,23 @@
               <button class="ui-button compact" id="apply-connection-layout-button" type="button" hidden>Apply to current target</button>
               <button class="ui-button compact" id="reload-conflict-button" type="button">Reload server layout</button>
             </div>
-            <div class="relationship-authoring-banner" id="relationship-authoring-banner" role="status" aria-live="polite" hidden>
-              <span id="relationship-authoring-step">1</span>
-              <strong id="relationship-authoring-instruction">Select the foreign key column</strong>
-              <button id="review-key-authoring" type="button" hidden>Review key</button>
-              <button id="cancel-relationship-authoring" type="button">Cancel</button>
-            </div>
             <div class="canvas-stage" id="canvas-stage">
               <svg class="relationship-lines" id="relationship-lines" aria-hidden="true"></svg>
               <div id="tables-layer"></div>
             </div>
-            <p class="canvas-hint"><kbd>Canvas focus + arrows</kbd> pan <span></span><kbd>Table focus + arrows</kbd> move table</p>
             <output class="relationship-output" id="relationship-output" aria-live="polite" hidden></output>
-            <output class="zoom-output" id="zoom-output" aria-label="Canvas zoom">100%</output>
           </div>
+          <footer class="diagram-controls" aria-label="Diagram controls">
+            <button class="ui-button compact" id="toggle-table-browser" disabled type="button" data-ui-icon-leading="search" aria-expanded="false" aria-controls="table-browser">Explorer</button>
+            <span id="diagram-summary"></span>
+            <span class="canvas-hint">Arrow keys pan the canvas or move a focused table</span>
+            <div class="zoom-controls">
+              <button class="ui-icon-button" id="zoom-out-button" type="button" data-ui-icon="zoom-out" aria-label="Zoom out"></button>
+              <output id="zoom-output" aria-label="Canvas zoom">100%</output>
+              <button class="ui-icon-button" id="zoom-in-button" type="button" data-ui-icon="zoom-in" aria-label="Zoom in"></button>
+              <button class="ui-icon-button" id="fit-button" type="button" data-ui-icon="fit" aria-label="Fit tables" disabled></button>
+            </div>
+          </footer>
 
           <section class="inspector-data-workspace" id="inspector-data-workspace" data-active-pane="rows" aria-label="Table rows and read-only SQL console" hidden>
             <section class="inspector-rows-pane">
@@ -182,7 +214,6 @@
                 </div>
                 <form class="inspector-table-editor" id="inspector-table-form" hidden>
                   <section class="inspector-section inspector-table-general">
-                    <header class="section-title"><h3>Table</h3><span>Direct edit</span></header>
                     <label class="inspector-table-name"><span>Table name</span><input id="inspector-table-name" required maxlength="63" autocomplete="off" /></label>
                   </section>
                   <section class="inspector-section inspector-table-columns">
@@ -190,7 +221,7 @@
                       <span><h3>Columns</h3><small id="inspector-column-count">0</small></span>
                       <button class="ui-icon-button compact" id="add-inspector-column-button" type="button" data-ui-icon="add" aria-label="Add column"></button>
                     </header>
-                    <p class="inspector-editor-copy">Edit values in place. Drag the six-dot handle to change column order.</p>
+                    <p class="inspector-editor-copy">Drag a handle or use its arrow keys to reorder.</p>
                     <div class="design-columns" id="inspector-design-columns"></div>
                   </section>
                   <div class="inspector-table-savebar">
@@ -324,7 +355,13 @@
           <header><strong>Create workspace</strong><small id="workspace-form-copy">Start a database-independent schema design.</small></header>
           <label id="workspace-name-field"><span>Name</span><input id="workspace-name" required maxlength="128" autocomplete="off" placeholder="Inventory design" /></label>
           <label><span>Workspace type</span><select id="workspace-mode"><option value="detached">Local design · no database</option><option value="postgres">PostgreSQL-backed design</option></select></label>
-          <label class="workspace-target-field" hidden><span>Connection</span><select id="workspace-connection"><option value="">Select a PostgreSQL connection</option></select></label>
+          <label class="workspace-target-field" hidden>
+            <span>Connection</span>
+            <span class="workspace-profile-picker">
+              <select id="workspace-connection"><option value="">Select a PostgreSQL connection</option></select>
+              <span id="workspace-profile-name" aria-hidden="true">Select a PostgreSQL connection</span>
+            </span>
+          </label>
           <label class="workspace-target-field" hidden><span>Database</span><output id="workspace-database">Select a connection</output></label>
           <label class="workspace-target-field" hidden><span>Namespace</span><span id="workspace-namespace-picker"></span><small>Only schemas visible to this connection's PostgreSQL role are listed.</small></label>
           <div class="form-status span-all" id="workspace-form-status" aria-live="polite"></div>

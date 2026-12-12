@@ -436,6 +436,11 @@ export function createTableEditor({
     updateInspectorColumnCount();
     updateInspectorTableActions();
     onDraftChange();
+    syncRevision();
+  }
+
+  function syncRevision() {
+    if (!editingId) return;
     replace(elements.inspectorTableStatus, element("span", { text: dirty
       ? "Unsaved changes · save to edit related objects."
       : `Saved in design revision ${getContext().design?.revision ?? "current"}.` }));
@@ -460,9 +465,7 @@ export function createTableEditor({
     updateInspectorColumnCount();
     updateInspectorTableActions();
     onDraftChange();
-    replace(elements.inspectorTableStatus, element("span", {
-      text: `Saved in design revision ${getContext().design?.revision ?? "current"}.`,
-    }));
+    syncRevision();
   }
 
   function renderInspectorTableEditor(table) {
@@ -601,6 +604,7 @@ export function createTableEditor({
     columnValues: designColumnValues,
     render: renderInspectorTableEditor,
     updateActions: updateInspectorTableActions,
+    syncRevision,
     syncDeletedObject: syncDraftAfterDeletedObject,
   };
 }

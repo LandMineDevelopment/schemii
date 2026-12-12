@@ -149,6 +149,8 @@ test("deferred matching history retains mounted detail, focus, selection and the
         await expect(page.locator("#inspector-table-status")).toContainText("Unsaved changes");
         await expect(field).toHaveValue("amount_draft");
       } else {
+        const confirmed = await json(await request.get(`${API}/${workspace.id}/design`));
+        await expect(page.locator("#inspector-table-status")).toHaveText(`Saved in design revision ${confirmed.revision}.`);
         await expect(page.locator("#redo-design-button")).toBeEnabled();
       }
       await mounted.dispose();
