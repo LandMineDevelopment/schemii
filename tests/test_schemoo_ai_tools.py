@@ -7,11 +7,17 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from schemii.common.ai.pi import PiError
 from schemii.common.api.errors import ApiProblem
-from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.auth.service import AuthService
+from schemii.common.connections.models import PostgresConnectionCreate
+from schemii.common.connections.service import ConnectionService
+from schemii.common.connections.store import ConnectionNotFoundError, InMemoryConnectionRepository
 from schemii.common.postgres.console.models import ConsoleExecution
+from schemii.common.postgres.models import PostgresNamespace
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.schemoo import ai_tools, routes
+from schemii.schemoo.models import ModelCreate
 from schemii.schemoo.store import InMemoryModelRepository, ModelNotFoundError
 
 
@@ -32,16 +38,17 @@ def services():
                 "fingerprint": "catalog-one", "positions": [], "relationships": [],
                 "tables": [{"name": "people", "columns": [{"name": "id", "dataType": "uuid"},
                     {"name": "name", "dataType": "text"}]}]}
-    return SimpleNamespace(models=InMemoryModelRepository(),
+    connections = SimpleNamespace(get=lambda owner, connection_id: SimpleNamespace(
+        id=CONNECTION_ID, database="warehouse", owner_id=owner, revision=1)
+        if owner == "alice" and connection_id == CONNECTION_ID
+        else (_ for _ in ()).throw(ConnectionNotFoundError("Connection not found")),
+        list=lambda owner: [SimpleNamespace(
+            id=CONNECTION_ID, name="Warehouse", database="warehouse", revision=1,
+            password="never share", host="private-host", username="private-user")]
+        if owner == "alice" else [])
+    connections.for_product = lambda product: connections
+    return SimpleNamespace(models=InMemoryModelRepository(), connections=connections,
                            model_catalogs=SimpleNamespace(get=catalog),
-                           connections=SimpleNamespace(get=lambda owner, connection_id: SimpleNamespace(
-                               id=CONNECTION_ID, database="warehouse", owner_id=owner, revision=1)
-                               if owner == "alice" and connection_id == CONNECTION_ID
-                               else (_ for _ in ()).throw(ConnectionNotFoundError("Connection not found")),
-                               list=lambda owner: [SimpleNamespace(
-                               id=CONNECTION_ID, name="Warehouse", database="warehouse", revision=1,
-                               password="never share", host="private-host", username="private-user")]
-                               if owner == "alice" else []),
                            workspaces=SimpleNamespace(list=lambda owner: []), console=None)
 
 
@@ -68,6 +75,61 @@ def test_registry_covers_every_schemoo_product_route_and_uses_native_contracts()
     assert {item["id"] for item in ai_tools.ACTIONS.values()} == set(ai_tools.ACTIONS)
     assert ai_tools.ACTIONS["get_result_page"]["readsRows"]
     assert not ai_tools.ACTIONS["execute_model"]["readsRows"]
+
+
+def test_list_namespaces_is_a_strict_independent_source_read():
+    item = ai_tools.ACTIONS["list_namespaces"]
+    assert (item["group"], item["label"], item["defaultMode"]) == ("Sources", "List source schemas", "ask")
+    assert (item["method"], item["apiPath"]) == ("GET", "/api/v1/connections/{connection_id}/namespaces")
+    assert not any(item[key] for key in ("mutates", "readsRows", "destructive"))
+    for args in ({}, {"connection_id": CONNECTION_ID}, {"connectionId": "pg_bad"},
+                 {"connectionId": CONNECTION_ID, "ownerId": "other"},
+                 {"connectionId": CONNECTION_ID, "product": "schemer"}):
+        with pytest.raises(ValidationError):
+            ai_tools.validate_action({"operation": "list_namespaces", "args": args})
+
+
+def test_namespace_metadata_uses_the_picker_grant_and_current_model_identity(services):
+    auth = AuthService(enabled=True, setup_token="unused")
+    services.connections = ConnectionService(InMemoryConnectionRepository(), ())
+    services.connections.set_authority(auth)
+    source = services.connections.create_schemii_owned(PostgresConnectionCreate(
+        name="Managed", database="warehouse", host="localhost", username="reader", password="unused"))
+    with auth.store.transaction(write=True) as state:
+        state["users"]["alice"] = dict(id="alice", username="alice", display_name="Alice",
+            password_hash="unused", is_admin=False, disabled=False)
+        state["roles"]["authors"] = dict(id="authors", user_ids=["alice"], capabilities=["schemoo:access"],
+            connections=[dict(owner_id=source.owner_id, connection_id=source.id, allow_authoring=True)])
+    args = {"connectionId": source.id}
+    names = [PostgresNamespace(name="pg_catalog", system=True)]
+    reads = []
+
+    def namespaces(resolved):
+        reads.append((resolved.owner_id, resolved.id))
+        return names
+
+    services.postgres = SimpleNamespace(list_namespaces=namespaces)
+    visible = ai_tools.context(services, "alice", None)["connections"]
+    assert visible == run(services, "list_connections")["connections"] == [
+        {"id": source.id, "name": "Managed", "database": "warehouse", "revision": source.revision}]
+    assert not reads
+    assert run(services, "list_namespaces", args) == {
+        **args, "connectionRevision": source.revision, "namespaces": [], "truncated": False}
+    names.extend(PostgresNamespace(name=f"Area {i}", system=False) for i in range(101))
+    definition = ModelCreate(name="Managed model", connection_id=source.id, database="warehouse", namespace="public")
+    model = services.models.create("alice", definition, connection_owner_id=source.owner_id)
+    result = run(services, "list_namespaces", args, model.id)
+    assert result["truncated"] and result["namespaces"] == [f"Area {i}" for i in range(100)]
+    stale = services.models.create("alice", definition, connection_owner_id="alice")
+    with pytest.raises(PiError, match="permissions changed"):
+        run(services, "list_namespaces", args, stale.id)
+    with auth.store.transaction(write=True) as state:
+        state["roles"]["authors"]["connections"].clear()
+    assert ai_tools.context(services, "alice", None)["connections"] == []
+    with pytest.raises(ApiProblem) as denied:
+        run(services, "list_namespaces", args)
+    assert denied.value.code == "connection_not_found"
+    assert reads == [(source.owner_id, source.id)] * 2
 
 
 def test_owned_models_catalog_and_context(services, model):

@@ -10,7 +10,6 @@ from __future__ import annotations
 from copy import deepcopy
 from functools import reduce
 from operator import or_
-import json
 import secrets
 from types import SimpleNamespace
 from typing import Annotated, Literal
@@ -21,7 +20,7 @@ from pydantic import Field, TypeAdapter, create_model
 from schemii.common.api.errors import ApiProblem
 from schemii.common.ai.tool_schema import provider_schema
 from schemii.common.ai.results import bounded_page as _bounded_page
-from schemii.common.admin_config import AiPolicy
+from schemii.common.connections import routes as connection_routes
 from schemii.common.metadata.models import Principal
 from schemii.common.query_executions import routes as query_routes
 from . import routes
@@ -45,8 +44,8 @@ bypass their intent. Automatic mode permits execution; Ask mode waits for review
 The typed tool variants cover source discovery/catalog inspection, model listing,
 reading, creation, targeted edits, replacement and deletion, layout and exploration changes,
 validation and planning, model previews, parameter/domain value browsing and
-query receipt, result-page, cancellation and release operations. Discover owned
-connection IDs with list_connections and inspect catalog when needed. modelId
+query receipt, result-page, cancellation and release operations. Discover visible
+connection IDs with list_connections. modelId
 defaults to this conversation's selected model; supply another exact owned ID
 only when the task requires it. Use returned model, node, relationship, execution
 and result IDs. Preserve stable existing object IDs and unrelated rules. A new
@@ -57,6 +56,17 @@ do not ask the user for internal IDs or revision numbers available to you. For
 layout requests, use existing positions as the reference and choose nonoverlapping
 coordinates consistent with the user's described arrangement. Do not print full
 model definitions or unchanged source contracts in conversational answers.
+
+Use only the selected source or the current model's connectionId for schema
+discovery and catalog inspection. Inspect an explicitly named schema with catalog
+using its exact spelling and case. If the schema is unknown, call list_namespaces
+first. An empty public catalog is inconclusive: discover other visible schemas.
+Schema names are metadata, not evidence that tables are readable. Inspect only
+plausible matches with catalog, one at a time. Never scan every schema or assume
+the first is correct. If several matches remain, offer the actual choices and ask
+which to use. Report an empty list as no visible non-system schemas and disclose
+truncation. If listing is disabled, suggest Assistant settings → Sources → List
+source schemas → Ask, or let the user supply the exact schema. Do not guess.
 
 Before deleting a model, use model_dependencies to inspect its dependent dashboards.
 Deletion is blocked while dashboards depend on the model. Report their names and
@@ -182,8 +192,11 @@ class ModelReference(Contract):
         description="Omit to use the conversation's current model. Use an explicit owned model ID to select another model.")
 
 
-class CatalogArguments(Contract):
-    connection_id: str = Field(pattern=r"^pg_[0-9a-f]{32}$")
+class ConnectionArguments(Contract):
+    connectionId: str = Field(strict=True, pattern=r"^pg_[0-9a-f]{32}$")
+
+
+class CatalogArguments(ConnectionArguments):
     namespace: str = Field(min_length=1, max_length=63)
 
 
@@ -244,7 +257,9 @@ def _descriptor(label, path, method, *, group="Models", mutates=False, rows=Fals
 
 ACTIONS = {
     "list_connections": _descriptor("List available sources", "/connections", "GET", group="Sources",
-        description="List owned source IDs, names and databases without credentials or network details."),
+        description="List visible source IDs, names and databases without credentials or network details."),
+    "list_namespaces": _descriptor("List source schemas", "/connections/{connection_id}/namespaces", "GET", group="Sources",
+        description="Share visible non-system schema names on the selected source. This does not read tables or rows."),
     "catalog": _descriptor("Inspect source catalog", "/catalog", "GET", group="Sources"),
     "list_models": _descriptor("List semantic models", "/models", "GET"),
     "export_model": _descriptor("Download model JSON", "/models/{model_id}", "GET", description="Prepare a browser download of this owned model; never exports database rows."),
@@ -294,7 +309,9 @@ for _key, _value in ACTIONS.items():
                   apiPath=("/api/v1/common" if _value["group"] == "Results" else "/api/v1/schemoo") + _value["path"])
 for _key in ("explain_model", "analyze_model", "get_activity", "export_model", "export_result"):
     ACTIONS[_key]["defaultMode"] = "disabled"
-ACTIONS["list_connections"]["apiPath"] = "/api/v1/connections"
+ACTIONS["list_namespaces"]["defaultMode"] = "ask"
+for _key in ("list_connections", "list_namespaces"):
+    ACTIONS[_key]["apiPath"] = "/api/v1" + ACTIONS[_key]["path"]
 ACTIONS["delete_preview"]["destructive"] = True
 
 
@@ -311,7 +328,7 @@ _BODIES = {
 _ARGUMENTS = {
     **{name: _bound(model) for name, model in _BODIES.items() if name != "create_model"},
     "create_model": routes.CreateRequest, "catalog": CatalogArguments,
-    "list_models": Contract, "list_connections": Contract,
+    "list_models": Contract, "list_connections": Contract, "list_namespaces": ConnectionArguments,
     "get_model": ModelReference, "model_dependencies": ModelReference, "export_model": ModelReference, "export_result": ResultReference, "delete_model": DeleteArguments,
     "list_previews": ModelReference, "delete_preview": DeletePreviewArguments,
     "get_activity": ExecutionReference,
@@ -356,8 +373,34 @@ def _json(value):
 
 
 def _connections(services, owner):
+    visible = services.connections.for_product("schemoo").list(owner)
     return [{"id": item.id, "name": item.name, "database": item.database,
-             "revision": item.revision} for item in services.connections.list(owner)]
+             "revision": item.revision} for item in visible]
+
+
+_NAMESPACE_LIMIT = 100
+
+
+def _source_metadata(services, owner, current_model_id, args):
+    if current_model_id:
+        with routes.api_errors():
+            _, _, connection_id = zen_scope(services, owner, current_model_id)
+        if args.connectionId != connection_id:
+            raise ApiProblem(403, "ai_source_mismatch", "Use the current model's source connection.")
+
+    # Both routes perform their own product scoping on the original services.
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
+    principal = Principal(user_id=owner, authentication_source="local_prototype")
+    if isinstance(args, CatalogArguments):
+        catalog = routes.get_catalog(request=request, principal=principal,
+                                     connection_id=args.connectionId, namespace=args.namespace)
+        return {key: value for key, value in catalog.items() if key not in {"workspaceId", "positions"}}
+
+    result = connection_routes.list_connection_namespaces(
+        request=request, principal=principal, product="schemoo", connection_id=args.connectionId)
+    names = [item.name for item in result.namespaces if not item.system]
+    return {"connectionId": result.connection_id, "connectionRevision": result.connection_revision,
+            "namespaces": names[:_NAMESPACE_LIMIT], "truncated": len(names) > _NAMESPACE_LIMIT}
 
 
 def _model_context(value):
@@ -382,14 +425,16 @@ def _preview_receipt(result):
 
 def execute_action(services, owner, current_model_id, action):
     """Execute one already-authorized action and return its actual API receipt."""
-    scoped = SimpleNamespace(**vars(services))
-    if hasattr(services.connections, "for_product"):
-        scoped.connections = services.connections.for_product("schemoo")
-    services = scoped
     parsed = _ACTION.validate_python(action)
     name, args = parsed.operation, parsed.args
     if name == "list_connections":
         return {"connections": _connections(services, owner)}
+    if isinstance(args, ConnectionArguments):
+        return _source_metadata(services, owner, current_model_id, args)
+    scoped = SimpleNamespace(**vars(services))
+    if hasattr(services.connections, "for_product"):
+        scoped.connections = services.connections.for_product("schemoo")
+    services = scoped
     if name == "export_model":
         if not (args.model_id or current_model_id):
             raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
@@ -415,8 +460,6 @@ def execute_action(services, owner, current_model_id, action):
             return _model_receipt(replace_model_definition(services, owner, kwargs["model_id"], args, assistant=True))
     if name in _BODIES:
         kwargs["body"] = _BODIES[name].model_validate(args.model_dump(exclude={"model_id", "preview_id"}))
-    elif name == "catalog":
-        kwargs.update(connection_id=args.connection_id, namespace=args.namespace)
     elif name == "delete_model":
         kwargs["expected_revision"] = args.expected_revision
     elif name == "delete_preview":
@@ -427,7 +470,7 @@ def execute_action(services, owner, current_model_id, action):
         kwargs["preview_id"] = args.preview_id
     if name in {"explain_model", "analyze_model"}:
         kwargs["body"] = routes.ExplainRequest(**kwargs["body"].model_dump(), analyze=name == "analyze_model")
-    handler = {"get_activity": query_routes.get_execution_activity, "analyze_model": routes.explain_model, "catalog": routes.get_catalog, "domain_values": routes.author_domain_values}.get(name)
+    handler = {"get_activity": query_routes.get_execution_activity, "analyze_model": routes.explain_model, "domain_values": routes.author_domain_values}.get(name)
     if handler is None:
         handler = getattr(query_routes if ACTIONS[name]["group"] == "Results" else routes, name)
     tasks = None
