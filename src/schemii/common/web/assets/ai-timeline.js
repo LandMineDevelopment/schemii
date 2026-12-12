@@ -11,3 +11,8 @@ export function placeTurnActivity(nodes, activity, { turnId } = {}) {
   ordered.splice(anchor + 1, 0, activity);
   return ordered;
 }
+
+/** Follow an answer only when the reader hasn't scrolled back into history. */
+export function nearBottom(scroll) {
+  return scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
+}

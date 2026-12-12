@@ -1,20 +1,19 @@
-import { createQueryPlanView, parseQueryPlan, downloadArtifact } from "#common/query-plan.js";
+import { downloadArtifact } from "#common/query-plan.js";
+import { browserIdentifier, createQuery, createTabStrip, restoreQueries, selectedTab, tabName } from "./console-tabs.js";
+import { createResultView, statePanel } from "./console-results.js";
+import { createEditorGuide } from "./console-editor.js";
+import { createConsolePaging } from "./console-paging.js";
 import { serializeCsv } from "#common/csv.js";
 import { createElapsedTimer, formatElapsed } from "#common/elapsed-time.js";
 import { ApiError } from "#common/http.js";
 import { element, replace } from "#common/dom.js";
-import {
-  appendDataGridPage,
-  createDataGrid,
-  formatDataCell,
-  installAutoPageLoader,
-} from "#common/data-grid.js";
+import { formatDataCell } from "#common/data-grid.js";
 import { sqlForRun, sqlStatementRanges } from "./sql-statements.js";
 import { createIconButton } from "./ui.js";
 import { openConsoleCopy } from "./console-copy.js";
 import { openConsoleTransactions } from "./console-transactions.js";
 
-const TERMINAL_EXECUTION_STATUSES = new Set(["succeeded", "failed", "cancelled", "uncertain"]);
+const TERMINAL_EXECUTION_STATUSES = new Set(["succeeded", "failed", "cancelled", "uncertain", "partial_committed"]);
 const POLL_INTERVAL_MS = 350;
 
 export function formatConsoleCell(value) {
@@ -26,11 +25,10 @@ export function rawResultCsv(page) {
 }
 
 export function formatConsoleActivitySummary(activity, execution = null, runningElapsedMs = null) {
-  const rawExecution = Boolean(execution?.sessionId);
-  const phase = rawExecution ? execution.status : (activity.phase ?? execution?.status ?? activity.status);
-  const elapsedMs = rawExecution
-    ? (TERMINAL_EXECUTION_STATUSES.has(execution.status) ? execution.elapsedMs : runningElapsedMs)
-    : activity.elapsedMs;
+  const terminal = TERMINAL_EXECUTION_STATUSES.has(execution?.status);
+  const phase = terminal || execution?.sessionId ? execution.status : activity.phase ?? execution?.status ?? activity.status;
+  const elapsedMs = terminal ? execution.elapsedMs ?? activity.elapsedMs
+    : execution?.sessionId ? runningElapsedMs : activity.elapsedMs;
   return [
     phase,
     typeof elapsedMs === "number" && Number.isFinite(elapsedMs) && elapsedMs >= 0
@@ -62,12 +60,6 @@ function storeValue(key, value) {
   }
 }
 
-function browserIdentifier(prefix) {
-  const bytes = new Uint8Array(12);
-  globalThis.crypto.getRandomValues(bytes);
-  return `${prefix}_${Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("")}`;
-}
-
 function consoleStorageKey(workspaceId, kind) {
   return `schemii.sql.${kind}.${workspaceId}`;
 }
@@ -79,14 +71,6 @@ function consoleIdForWorkspace(workspaceId) {
   const identifier = newConsoleId();
   storeValue(key, identifier);
   return identifier;
-}
-
-function statePanel(mark, title, message, { error = false } = {}) {
-  return element("div", { className: `sql-results-state${error ? " error" : ""}` }, [
-    element("span", { text: mark }),
-    element("strong", { text: title }),
-    element("p", { text: message }),
-  ]);
 }
 
 function transactionOpen(transaction) {
@@ -110,7 +94,7 @@ function targetDescription(draft) {
   }
   const count = sqlStatementRanges(draft.value).length;
   if (!count) return "No statement found";
-  return `${count} statement${count === 1 ? "" : "s"} · cursor selects one`;
+  return `${count} statement${count === 1 ? "" : "s"}`;
 }
 
 export function createSqlConsole({
@@ -155,6 +139,9 @@ export function createSqlConsole({
   const supportsWrite = Boolean(
     writeModeToggleButton && transactionStatus && commitButton && rollbackButton,
   );
+  const updateGuide = createEditorGuide(modeRoot, draft, results, onPaneRequest);
+  const libraryFilter = queryDrawer?.querySelector("#sql-library-filter");
+  libraryFilter?.addEventListener("input", renderQueryDrawer);
   let consoleIdentifier = newConsoleId();
   let settings = null;
   let workspaceId = null;
@@ -173,30 +160,72 @@ export function createSqlConsole({
   let busy = false;
   let operationExecutionId = null;
   let cancelling = false;
-  let exportWatch = null;
-  let activityTimer = null;
-  let activityGeneration = 0;
+  let activityMonitor = null;
   let explainRequest = null;
   let comparisonPlan = null;
   let elapsedLabel = "Elapsed";
+  let runInfo = null;
+  const diagnostics = element("div", { className: "sql-diagnostics" });
   const elapsedDisplay = element("p", { className: "sql-query-elapsed", hidden: true, attrs: { "aria-label": "Query duration" } });
   const elapsedTimer = createElapsedTimer({ onTick: milliseconds => {
     elapsedDisplay.textContent = `${elapsedLabel}: ${formatElapsed(milliseconds)}`;
   } });
-  results.before(elapsedDisplay);
+  const activityPanel = element("details", { className: "sql-query-activity", hidden: true });
+  const activitySummary = element("summary", { text: "Query activity" });
+  const activityBody = element("div", { attrs: { role: "status" } });
+  activityPanel.append(activitySummary, activityBody);
+  const noticesPanel = element("details", { hidden: true, className: "sql-query-notices" });
+  const noticesBody = element("pre");
+  noticesPanel.append(element("summary", { text: "PostgreSQL notices" }), noticesBody);
+  diagnostics.append(activityPanel, noticesPanel);
+  if (resultsSummary) resultsSummary.parentElement.after(elapsedDisplay);
+  else results.before(elapsedDisplay);
+  results.before(diagnostics);
+
+  function setDiagnosticVisible(panel, visible) {
+    // On narrow screens an open detail takes the entire diagnostics row.
+    if (!visible) panel.open = false;
+    panel.hidden = !visible;
+  }
+
+  function displayInfo(info, pageError = null) {
+    if (!elapsedTimer.running) {
+      elapsedDisplay.hidden = !info?.duration;
+      elapsedDisplay.textContent = info?.duration || "";
+    }
+    const phase = pageError ? (pageError.code === "postgres_console_cancelled" ? "cancelled" : "failed") : info?.phase;
+    setDiagnosticVisible(activityPanel, Boolean(phase));
+    activityPanel.dataset.phase = phase || "";
+    activitySummary.textContent = formatConsoleActivitySummary({ phase, elapsedMs: pageError ? null : info?.serverMs });
+    activityBody.textContent = pageError?.message || info?.details || "";
+    noticesBody.textContent = info?.notices || "";
+    setDiagnosticVisible(noticesPanel, Boolean(noticesBody.textContent));
+  }
+
+  function stopMonitoring() {
+    if (activityMonitor) globalThis.clearTimeout(activityMonitor.timer);
+    activityMonitor = null;
+  }
+
   function finishElapsed(label) {
     elapsedLabel = label;
-    return elapsedTimer.stop();
+    elapsedTimer.stop();
+    runInfo.duration = elapsedDisplay.textContent;
   }
-  const activityPanel = element("details", { className: "sql-query-activity", hidden: true, attrs: { open: "" } });
-  const activitySummary = element("summary", { text: "Query activity" });
-  const activityBody = element("div", { attrs: { role: "status", "aria-live": "polite" } });
-  activityPanel.append(activitySummary, activityBody);
-  results.before(activityPanel);
-  const noticesPanel = element("details", { hidden: true, className: "sql-query-notices" });
-  noticesPanel.append(element("summary", { text: "PostgreSQL notices" }));
-  const noticesBody = element("pre");
-  noticesPanel.append(noticesBody); results.before(noticesPanel);
+
+  // The current attempt owns submission, polling and terminal status. Retained
+  // tabs reference that receipt, but fetching a page never mutates it.
+  function finishActivity(phase, details) {
+    stopMonitoring();
+    runInfo.phase = phase;
+    runInfo.details = details;
+    displayInfo(runInfo);
+  }
+
+  function displayTabInfo(tab) {
+    displayInfo(tab?.info, tab?.pageError ?? tab?.pagingError);
+  }
+
   const explainButton = createIconButton({ icon: "explain", label: "Explain", tooltip: "Explain query plan", className: "compact" });
   const analyzeButton = createIconButton({ icon: "analyze", label: "Run & Analyze", tooltip: "Run and analyze query plan", className: "compact" });
   const planActions = element("div", { className: "query-plan-actions" }, [explainButton, analyzeButton]);
@@ -257,21 +286,48 @@ export function createSqlConsole({
 
   function operationActive() { return executionActive(execution) || Boolean(operationExecutionId); }
 
-  async function monitor(runGeneration, executionId, monitorGeneration) {
-    if (!api.getConsoleActivity || (runGeneration !== generation || monitorGeneration !== activityGeneration)) return;
-    activityPanel.hidden = false;
+  function finishExportMonitoring() {
+    stopMonitoring();
+    operationExecutionId = null;
+    updateControls();
+    displayTabInfo(selectedTab(activeQuery()));
+  }
+
+  function ownsActivity(watch) {
+    return activityMonitor === watch && watch.generation === generation && watch.query === activeQuery();
+  }
+
+  function showsActivity(watch, tab) {
+    return !watch?.exportWatch || tab?.executionId === watch.executionId;
+  }
+
+  async function monitor(watch) {
+    if (!api.getConsoleActivity || !ownsActivity(watch)) return;
+    const { executionId, exportWatch } = watch;
     try {
       const activity = execution?.sessionId && execution.id === executionId
         ? await api.getRawActivity(workspaceId, execution.sessionId)
         : await api.getConsoleActivity(executionId);
-      if ((runGeneration !== generation || monitorGeneration !== activityGeneration)) return;
-      if (exportWatch?.id === executionId) {
-        if (activity.phase === "exporting") exportWatch.started = true;
+      if (!ownsActivity(watch)) return;
+      if (exportWatch) {
+        if (activity.executionId != null && activity.executionId !== executionId) return finishExportMonitoring();
+        if (activity.phase !== "exporting") {
+          if (exportWatch.started || Date.now() > exportWatch.deadline) return finishExportMonitoring();
+          // A quick download can finish between samples. Keep the result's
+          // own receipt until the server confirms an active export.
+          return displayTabInfo(exportWatch.tab);
+        }
+        exportWatch.started = true;
         operationExecutionId = activity.cancellable ? executionId : null;
-        if ((exportWatch.started && activity.phase !== "exporting") || (!exportWatch.started && Date.now() > exportWatch.deadline)) exportWatch = null;
         updateControls();
+        if (!showsActivity(watch, selectedTab(watch.query))) return;
       }
-      const currentExecution = execution?.id === executionId ? execution : null;
+      const currentExecution = !exportWatch && execution?.id === executionId && !operationExecutionId ? execution : null;
+      activityPanel.dataset.phase = currentExecution?.sessionId ? currentExecution.status : activity.phase;
+      if (!exportWatch && !operationActive()) {
+        displayTabInfo(selectedTab(activeQuery()));
+        return;
+      }
       activitySummary.textContent = formatConsoleActivitySummary(activity, currentExecution, elapsedTimer.value());
       const parts = [
         activity.statementIndex == null ? null : `Statement ${activity.statementIndex + 1}`,
@@ -294,28 +350,46 @@ export function createSqlConsole({
       ].filter(Boolean);
       activityBody.textContent = parts.join(" · ");
     } catch (error) {
-      if ((runGeneration !== generation || monitorGeneration !== activityGeneration)) return;
+      if (!ownsActivity(watch)) return;
+      if (exportWatch && Date.now() > exportWatch.deadline) return finishExportMonitoring();
+      if (!showsActivity(watch, selectedTab(watch.query))) return;
       activityBody.textContent = `Live monitoring unavailable: ${error.message}. Query execution is independent of monitoring.`;
+    } finally {
+      if (ownsActivity(watch) && (operationActive() || exportWatch)) {
+        watch.timer = globalThis.setTimeout(() => monitor(watch), 750);
+      }
     }
-    if (runGeneration === generation && monitorGeneration === activityGeneration && (operationActive() || exportWatch)) activityTimer = globalThis.setTimeout(() => monitor(runGeneration, executionId, monitorGeneration), 750);
   }
 
-  function startMonitoring(executionId) {
-    globalThis.clearTimeout(activityTimer);
-    void monitor(generation, executionId, ++activityGeneration);
+  function startMonitoring(executionId, exportWatch = null) {
+    stopMonitoring();
+    activityMonitor = { generation, query: activeQuery(), executionId, exportWatch };
+    const phase = exportWatch ? "exporting" : operationExecutionId ? "fetching" : execution.status;
+    activityPanel.hidden = false;
+    activitySummary.textContent = formatConsoleActivitySummary({ phase });
+    activityPanel.dataset.phase = phase;
+    activityBody.textContent = "";
+    void monitor(activityMonitor);
   }
 
-  async function duringOperation(executionId, callback) {
+  async function duringOperation(tab, callback) {
     const operationGeneration = generation;
-    operationExecutionId = executionId;
+    operationExecutionId = tab.executionId;
     updateControls();
-    startMonitoring(executionId);
+    startMonitoring(tab.executionId);
     try { return await callback(); }
     finally {
       if (operationGeneration === generation) {
+        stopMonitoring();
         operationExecutionId = null;
         updateControls();
-        startMonitoring(executionId);
+        // The request can outlive its tab. Restore the visible receipt even
+        // when the page itself must be discarded.
+        const visible = selectedTab(activeQuery());
+        if (visible !== tab) {
+          displayTabInfo(visible);
+          if (visible?.page?.nextCursor) paging.check();
+        }
       }
     }
   }
@@ -339,15 +413,6 @@ export function createSqlConsole({
     return queries.find(item => item.id === activeQueryId) || null;
   }
 
-  function uniqueName(requested, excludedId = null) {
-    const base = String(requested || "Query").trim().slice(0, 80) || "Query";
-    const occupied = new Set(queries.filter(item => item.id !== excludedId).map(item => item.name.toLocaleLowerCase()));
-    if (!occupied.has(base.toLocaleLowerCase())) return base;
-    let suffix = 2;
-    while (occupied.has(`${base} ${suffix}`.toLocaleLowerCase())) suffix += 1;
-    return `${base} ${suffix}`;
-  }
-
   function nextQueryName() {
     let number = 1;
     const occupied = new Set(queries.map(item => item.name.toLocaleLowerCase()));
@@ -362,26 +427,9 @@ export function createSqlConsole({
   }
 
   function loadBrowserWorkspace(nextWorkspaceId, fallbackDraft = "") {
-    let stored = null;
-    try {
-      stored = JSON.parse(storedValue(consoleStorageKey(nextWorkspaceId, "queries")) || "null");
-    } catch {
-      stored = null;
-    }
-    const hasStoredQueries = Array.isArray(stored?.queries) && stored.queries.length > 0;
-    starterHydrationPending = !hasStoredQueries && !fallbackDraft.trim();
-    queries = hasStoredQueries
-      ? stored.queries.filter(item => item && typeof item.sql === "string").map(item => ({
-        id: String(item.id || browserIdentifier("qry")),
-        name: String(item.name || "Query").slice(0, 80),
-        sql: item.sql,
-        resultTabs: [],
-        activeResultTabId: null,
-      }))
-      : [{ id: browserIdentifier("qry"), name: "Query 1", sql: fallbackDraft, resultTabs: [], activeResultTabId: null }];
-    activeQueryId = queries.some(item => item.id === stored?.activeQueryId)
-      ? stored.activeQueryId
-      : queries[0].id;
+    ({ queries, activeQueryId, starterHydrationPending } = restoreQueries(
+      storedValue(consoleStorageKey(nextWorkspaceId, "queries")), fallbackDraft,
+    ));
     historyItems = [];
     savedQueryItems = [];
     libraryLoading = false;
@@ -408,13 +456,7 @@ export function createSqlConsole({
       .filter(item => item.starter)
       .sort((left, right) => left.name.localeCompare(right.name));
     if (!starters.length) return;
-    queries = starters.map(item => ({
-      id: browserIdentifier("qry"),
-      name: item.name,
-      sql: item.sql,
-      resultTabs: [],
-      activeResultTabId: null,
-    }));
+    queries = starters.map(item => createQuery(item.name, item.sql));
     activeQueryId = queries[0].id;
     draft.value = queries[0].sql;
     persistQueries();
@@ -426,7 +468,12 @@ export function createSqlConsole({
   function persistDraft() {
     if (!workspaceId) return;
     const query = activeQuery();
-    if (query) query.sql = draft.value;
+    if (query) {
+      query.sql = draft.value;
+      query.selection = [draft.selectionStart, draft.selectionEnd, draft.selectionDirection];
+      query.scrollTop = draft.scrollTop;
+      query.scrollLeft = draft.scrollLeft;
+    }
     if (queryTabs) persistQueries();
     else storeValue(consoleStorageKey(workspaceId, "draft"), draft.value || null);
   }
@@ -434,8 +481,11 @@ export function createSqlConsole({
   function stopPolling() {
     globalThis.clearTimeout(pollTimer);
     pollTimer = null;
-    globalThis.clearTimeout(activityTimer);
+    stopMonitoring();
     elapsedTimer.stop();
+    runInfo = null;
+    cancelling = false;
+    displayInfo(null);
   }
 
   function updateModeControls() {
@@ -458,15 +508,16 @@ export function createSqlConsole({
     }
 
     if (modeRoot) modeRoot.dataset.writeMode = String(isWrite);
-    if (transactionBar) transactionBar.hidden = !isWrite;
+    if (transactionBar) {
+      transactionBar.hidden = !isWrite;
+      transactionBar.dataset.state = transaction?.transactionStatus || "idle";
+    }
 
-    transactionStatus.title = transaction?.idleTimeoutSeconds
-      ? `Idle sessions close after ${transaction.idleTimeoutSeconds / 60} minutes; uncommitted changes roll back. See Open transactions for the remaining time.` : "";
     const open = transactionOpen(transaction);
     commitButton.hidden = !isWrite;
     rollbackButton.hidden = !isWrite;
     beginButton.hidden = !isWrite;
-    commitButton.disabled = busy || active || !open;
+    commitButton.disabled = busy || active || !open || transaction?.transactionStatus === "inerror";
     rollbackButton.disabled = busy || active || !open;
     beginButton.disabled = busy || active || open;
     autoCommit.disabled = busy || active || open;
@@ -484,12 +535,13 @@ export function createSqlConsole({
       ? `No transaction open · auto-commit ${commitTiming.value === "whole_run" ? "after the whole run" : "after each statement"}`
       : "No transaction open · next Run starts a transaction";
     transactionStatus.dataset.compact = transaction?.transactionStatus === "inerror" ? "Aborted"
-      : transaction?.status === "running" ? "Running" : open ? "Open"
+      : transaction?.status === "running" ? "Running" : open ? "Uncommitted"
       : transaction?.transactionStatus === "unknown" ? "Unknown" : "Idle";
     transactionStatus.title = `${transactionStatus.textContent}${transaction?.idleTimeoutSeconds ? ` · Idle sessions close after ${transaction.idleTimeoutSeconds / 60} minutes; uncommitted changes roll back.` : ""}`;
   }
 
   function updateControls() {
+    updateGuide();
     const current = workspace();
     const active = operationActive();
     const runnable = Boolean(selectedSource(draft));
@@ -509,7 +561,13 @@ export function createSqlConsole({
     analyzeButton.disabled = explainButton.disabled;
     copyButton.disabled = !available() || active || busy || mode !== "explicit" || !runnable;
     transactionsButton.disabled = !available();
-    draft.readOnly = active;
+    draft.readOnly = active || busy;
+    if (queryTabs) queryTabs.inert = active || busy;
+    if (queryDrawerToggle) queryDrawerToggle.disabled = active || busy || !available(current);
+    if (modeRoot) {
+      modeRoot.querySelector("#new-sql-draft-button").disabled = busy || active || !draft.value;
+      document.getElementById("new-query-tool").disabled = busy || active;
+    }
     for (const button of saveQueryButtons) {
       if (button) button.disabled = active || !draft.value.trim();
     }
@@ -524,7 +582,8 @@ export function createSqlConsole({
     } else if (mode === "explicit" && transactionOpen(transaction)) {
       editorStatus.textContent = "Changes are uncommitted. Typed transaction commands and the buttons act on this same session.";
     } else {
-      editorStatus.textContent = "Selection runs exactly; otherwise the statement at the cursor runs.";
+      editorStatus.textContent = draft.selectionStart !== draft.selectionEnd
+        ? "Run uses the selected text" : "Run uses the statement at the cursor";
     }
     updateModeControls();
   }
@@ -533,87 +592,82 @@ export function createSqlConsole({
     if (resultsSummary) resultsSummary.textContent = value;
   }
 
+  const queryStrip = createTabStrip(queryTabs, {
+    select: query => switchQuery(query.id),
+    close: query => closeQuery(query.id),
+    rename(query, value) {
+      query.name = tabName(queries, value, query);
+      persistQueries();
+    },
+  });
+  const resultStrip = createTabStrip(resultTabs, {
+    result: true,
+    select(tab) {
+      const query = activeQuery();
+      if (!query || query.activeResultTabId === tab.id) return;
+      query.activeResultTabId = tab.id;
+      renderResults();
+    },
+    close: tab => closeResultTab(activeQuery(), tab),
+    rename(tab, value) { tab.label = tabName(activeQuery().resultTabs, value, tab, true); },
+  });
+  const view = createResultView({
+    results, onPaneRequest, exportResult, retry: (tab, next) => paging.retry(tab, next),
+    onCompare(record) {
+      comparisonPlan = record;
+      showToast("Plan kept for comparison with the next plan.");
+      renderResults();
+    },
+  });
+  const paging = createConsolePaging({
+    api, results, view, onError, request: duringOperation, displayTabInfo,
+    activeTab: () => selectedTab(activeQuery()),
+    available: () => !busy && !operationActive(),
+    isCurrent: tab => workspace()?.id === tab.workspaceId && activeQuery()?.resultTabs.includes(tab),
+    display(tab) {
+      const query = activeQuery();
+      if (tab.plan) resultStrip(query.resultTabs, query.activeResultTabId);
+      if (selectedTab(query) === tab) displayResult(tab);
+    },
+  });
+
   function renderQueryTabs() {
-    if (!queryTabs) return;
-    const fragment = document.createDocumentFragment();
-    for (const query of queries) {
-      const item = element("div", { className: `sql-query-tab${query.id === activeQueryId ? " active" : ""}` });
-      const select = element("button", {
-        type: "button",
-        text: query.name,
-        attrs: { role: "tab", "aria-selected": String(query.id === activeQueryId), title: "Double-click to rename" },
-      });
-      select.addEventListener("click", () => switchQuery(query.id));
-      select.addEventListener("dblclick", () => beginQueryRename(item, query));
-      const rename = createIconButton({
-        icon: "edit",
-        label: `Rename ${query.name}`,
-        tooltip: "Rename query",
-        className: "sql-tab-action",
-      });
-      rename.addEventListener("click", () => beginQueryRename(item, query));
-      const close = createIconButton({
-        icon: "close",
-        label: `Close ${query.name}`,
-        tooltip: "Close query",
-        className: "sql-tab-action",
-      });
-      close.addEventListener("click", () => closeQuery(query.id));
-      item.append(select, rename, close);
-      fragment.append(item);
-    }
-    replace(queryTabs, fragment);
+    queryStrip(queries, activeQueryId);
   }
 
-  function beginQueryRename(item, query) {
-    const input = element("input", { value: query.name, attrs: { "aria-label": "Query name", maxlength: "80" } });
-    const finish = cancel => {
-      if (!cancel) query.name = uniqueName(input.value, query.id);
-      persistQueries();
-      renderQueryTabs();
-    };
-    input.addEventListener("keydown", event => {
-      if (!["Enter", "Escape"].includes(event.key)) return;
-      event.preventDefault();
-      finish(event.key === "Escape");
-    });
-    input.addEventListener("blur", () => finish(false), { once: true });
-    item.replaceChildren(input);
-    input.focus();
-    input.select();
+  function activateQuery(query) {
+    activeQueryId = query.id;
+    draft.value = query.sql;
+    if (query.selection) {
+      draft.setSelectionRange(...query.selection);
+      draft.scrollTop = query.scrollTop;
+      draft.scrollLeft = query.scrollLeft;
+    }
+    persistQueries();
+    renderQueryTabs();
+    renderResults();
+    updateControls();
+    onPaneRequest?.("editor", { focusEditor: false });
   }
 
   function switchQuery(queryId) {
     if (queryId === activeQueryId || busy || operationActive()) return;
     persistDraft();
-    activeQueryId = queryId;
-    draft.value = activeQuery()?.sql || "";
-    persistQueries();
-    renderQueryTabs();
-    renderResults();
-    updateControls();
-    onPaneRequest?.("editor");
+    activateQuery(queries.find(item => item.id === queryId));
+  }
+
+  function openQueryInEditor(query) {
+    toggleQueryDrawer(false);
+    activateQuery(query);
+    draft.focus();
   }
 
   function addQuery() {
     if (busy || operationActive()) return;
     persistDraft();
-    const query = {
-      id: browserIdentifier("qry"),
-      name: nextQueryName(),
-      sql: "",
-      resultTabs: [],
-      activeResultTabId: null,
-    };
+    const query = createQuery(nextQueryName());
     queries.push(query);
-    activeQueryId = query.id;
-    draft.value = "";
-    persistQueries();
-    renderQueryTabs();
-    renderResults();
-    updateControls();
-    onPaneRequest?.("editor");
-    requestAnimationFrame(() => draft.focus());
+    openQueryInEditor(query);
   }
 
   function closeQuery(queryId) {
@@ -622,15 +676,9 @@ export function createSqlConsole({
     if (index < 0) return;
     const [removed] = queries.splice(index, 1);
     void releaseResultTabs(workspaceId, removed.resultTabs);
-    if (!queries.length) {
-      queries.push({ id: browserIdentifier("qry"), name: "Query 1", sql: "", resultTabs: [], activeResultTabId: null });
-    }
-    if (activeQueryId === queryId) activeQueryId = queries[Math.min(index, queries.length - 1)].id;
-    draft.value = activeQuery()?.sql || "";
-    persistQueries();
-    renderQueryTabs();
-    renderResults();
-    updateControls();
+    if (!queries.length) queries.push(createQuery("Query 1"));
+    if (activeQueryId === queryId) activateQuery(queries[Math.min(index, queries.length - 1)]);
+    else { persistQueries(); renderQueryTabs(); }
   }
 
   function historyLabel(source) {
@@ -676,14 +724,19 @@ export function createSqlConsole({
   }
 
   function renderQueryDrawer() {
-    if (!savedQueries || !queryHistory) return;
+    if (!savedQueries || !queryHistory || queryDrawer?.hidden) return;
     const savedFragment = document.createDocumentFragment();
     if (libraryLoading && !savedQueryItems.length) savedFragment.append(element("p", { text: "Loading saved queries…" }));
     else if (libraryError && !savedQueryItems.length) savedFragment.append(element("p", { text: "Saved queries are temporarily unavailable." }));
     else if (!savedQueryItems.length) savedFragment.append(element("p", { text: "No saved queries yet." }));
-    for (const item of savedQueryItems) {
+    const term = libraryFilter.value.trim().toLocaleLowerCase();
+    const matches = value => value.toLocaleLowerCase().includes(term);
+    const saved = savedQueryItems.filter(item => matches(item.name) || matches(item.sql));
+    const history = historyItems.filter(item => matches(item.source));
+    if (savedQueryItems.length && !saved.length) savedFragment.append(element("p", { text: "No matching saved queries." }));
+    for (const item of saved) {
       const row = element("div", { className: "sql-query-library-row" });
-      const open = element("button", { type: "button" }, [element("small", { text: "SAVED" }), element("strong", { text: item.name }), element("span", { text: historyLabel(item.sql) })]);
+      const open = element("button", { type: "button" }, [element("strong", { text: item.name }), element("span", { text: historyLabel(item.sql) })]);
       open.addEventListener("click", () => openStoredQuery(item));
       const removeButton = createIconButton({
         icon: "delete",
@@ -703,9 +756,9 @@ export function createSqlConsole({
     if (libraryLoading && !historyItems.length) historyFragment.append(element("p", { text: "Loading recent history…" }));
     else if (libraryError && !historyItems.length) historyFragment.append(element("p", { text: "Recent history is temporarily unavailable." }));
     else if (!historyItems.length) historyFragment.append(element("p", { text: "Run a query to build server history." }));
-    for (const item of historyItems) {
+    if (historyItems.length && !history.length) historyFragment.append(element("p", { text: "No matching history." }));
+    for (const item of history) {
       const button = element("button", { type: "button", className: "sql-history-item" }, [
-        element("small", { text: "HISTORY" }),
         element("strong", { text: item.label }),
         element("span", { text: item.detail }),
       ]);
@@ -713,7 +766,7 @@ export function createSqlConsole({
       historyFragment.append(button);
     }
     replace(queryHistory, historyFragment);
-    if (historyCount) historyCount.textContent = `${historyItems.length} ${historyItems.length === 1 ? "entry" : "entries"}`;
+    if (historyCount) historyCount.textContent = `${history.length} ${history.length === 1 ? "entry" : "entries"}`;
   }
 
   async function removeSavedQuery(item) {
@@ -738,81 +791,12 @@ export function createSqlConsole({
   }
 
   function openStoredQuery(item) {
-    const query = activeQuery();
-    if (!query) return;
-    query.sql = item.sql;
-    query.name = uniqueName(item.name, query.id);
-    draft.value = item.sql;
-    persistQueries();
-    renderQueryTabs();
-    updateControls();
-    if (queryDrawer) queryDrawer.hidden = true;
-    queryDrawerToggle?.setAttribute("aria-expanded", "false");
-    onPaneRequest?.("editor");
-  }
-
-  function resultTabLabel(query, requested) {
-    const occupied = new Set(query.resultTabs.map(item => item.label.toLocaleLowerCase()));
-    if (!occupied.has(requested.toLocaleLowerCase())) return requested;
-    let suffix = 2;
-    while (occupied.has(`${requested} (${suffix})`.toLocaleLowerCase())) suffix += 1;
-    return `${requested} (${suffix})`;
-  }
-
-  function renderResultTabs(query) {
-    if (!resultTabs) return;
-    const fragment = document.createDocumentFragment();
-    for (const tab of query?.resultTabs || []) {
-      const item = element("div", { className: `sql-result-tab${tab.id === query.activeResultTabId ? " active" : ""}${tab.pinned ? " pinned" : ""}` });
-      const select = element("button", { type: "button", attrs: { role: "tab", "aria-selected": String(tab.id === query.activeResultTabId) } }, [
-        element("span", { text: tab.label }),
-        element("small", { text: tab.meta }),
-      ]);
-      select.addEventListener("click", () => { query.activeResultTabId = tab.id; renderResults(); });
-      select.addEventListener("dblclick", () => beginResultRename(item, query, tab));
-      const rename = createIconButton({
-        icon: "edit",
-        label: `Rename ${tab.label}`,
-        tooltip: "Rename result",
-        className: "sql-tab-action",
-      });
-      rename.addEventListener("click", () => beginResultRename(item, query, tab));
-      const pin = createIconButton({
-        icon: tab.pinned ? "pin-filled" : "pin",
-        label: `${tab.pinned ? "Unpin" : "Pin"} ${tab.label}`,
-        tooltip: tab.pinned ? "Unpin result" : "Pin result",
-        className: "sql-tab-action",
-      });
-      pin.setAttribute("aria-pressed", String(tab.pinned));
-      pin.addEventListener("click", () => { tab.pinned = !tab.pinned; renderResults(); });
-      const close = createIconButton({
-        icon: "close",
-        label: `Close ${tab.label}`,
-        tooltip: "Close result",
-        className: "sql-tab-action",
-      });
-      close.addEventListener("click", () => closeResultTab(query, tab));
-      item.append(select, rename, pin, close);
-      fragment.append(item);
-    }
-    replace(resultTabs, fragment);
-  }
-
-  function beginResultRename(item, query, tab) {
-    const input = element("input", { value: tab.label, attrs: { "aria-label": "Result name", maxlength: "80" } });
-    const finish = cancel => {
-      if (!cancel) tab.label = resultTabLabel({ resultTabs: query.resultTabs.filter(candidate => candidate.id !== tab.id) }, input.value.trim() || "Result");
-      renderResults();
-    };
-    input.addEventListener("keydown", event => {
-      if (!["Enter", "Escape"].includes(event.key)) return;
-      event.preventDefault();
-      finish(event.key === "Escape");
-    });
-    input.addEventListener("blur", () => finish(false), { once: true });
-    item.replaceChildren(input);
-    input.focus();
-    input.select();
+    if (!activeQuery() || busy || operationActive()) return;
+    persistDraft();
+    const existing = queries.find(query => query.sql === item.sql);
+    const query = existing || createQuery(tabName(queries, item.name), item.sql);
+    if (!existing) queries.push(query);
+    openQueryInEditor(query);
   }
 
   function closeResultTab(query, tab) {
@@ -820,132 +804,78 @@ export function createSqlConsole({
     if (index < 0) return;
     query.resultTabs.splice(index, 1);
     void releaseResultTabs(workspaceId, [tab]);
-    if (query.activeResultTabId === tab.id) query.activeResultTabId = query.resultTabs[Math.min(index, query.resultTabs.length - 1)]?.id || null;
-    renderResults();
+    if (query.activeResultTabId === tab.id) {
+      query.activeResultTabId = query.resultTabs[Math.min(index, query.resultTabs.length - 1)]?.id || null;
+      renderResults();
+    } else resultStrip(query.resultTabs, query.activeResultTabId);
   }
 
   function renderIdle() {
-    if (resultTabs) replace(resultTabs);
+    resultStrip([], null);
+    displayInfo(null);
     setResultsSummary("Nothing run yet");
     if (!workspace()) {
-      replace(results, statePanel("SQL", "No workspace open", "Open a database-backed workspace to query PostgreSQL."));
+      view.show(statePanel("SQL", "No workspace open", "Open a database-backed workspace to query PostgreSQL."));
     } else if (!available()) {
-      replace(results, statePanel("SQL", "No PostgreSQL target", "Local designs do not have a database to query."));
+      view.show(statePanel("SQL", "No PostgreSQL target", "Local designs do not have a database to query."));
     } else {
-      replace(results, statePanel("RESULTS", "Ready for a query", "Select text, place the cursor in a statement, or choose Run all."));
+      view.show(statePanel("RESULTS", "Ready for a query", "Select text, place the cursor in a statement, or choose Run all."));
     }
   }
 
   function renderExecutionState() {
-    const status = execution?.status || "reserved";
-    setResultsSummary(status === "running" ? "Running" : "Queued");
-    replace(results, statePanel(
-      status === "running" ? "RUNNING" : "QUEUED",
-      status === "running" ? "PostgreSQL is executing the query" : "Waiting for execution",
-      "The server owns this execution. Cancel stops the active statement without clearing the draft.",
-    ));
+    const running = execution.status === "running";
+    setResultsSummary(running ? "Running" : "Queued");
+    view.show(statePanel(running ? "RUNNING" : "QUEUED",
+      running ? "PostgreSQL is executing the query" : "Waiting for execution",
+      "Stop cancels the active statement and keeps your draft."));
   }
 
-  function renderFailure() {
-    const statement = Number.isInteger(execution.errorStatementIndex)
-      ? `Statement ${execution.errorStatementIndex + 1}. `
-      : "";
-    const cancelled = execution.status === "cancelled";
+  function showFailureTab({ meta, title, message, mark = "QUERY ERROR", cancelled = false }) {
     const query = activeQuery();
-    if (query) {
-      const tab = {
-        id: browserIdentifier("rtab"),
-        label: resultTabLabel(query, cancelled ? "Cancelled" : "Error"),
-        meta: cancelled ? "Cancelled" : `Statement ${(execution.errorStatementIndex ?? 0) + 1}`,
-        kind: "error",
-        pinned: false,
-        message: `${statement}${execution.errorMessage || "The query did not produce a retained result."}`,
-      };
-      query.resultTabs.push(tab);
-      query.activeResultTabId = tab.id;
-      renderResultTabs(query);
-      void refreshLibrary(workspaceId, generation);
-    }
-    setResultsSummary(cancelled ? "Cancelled" : "Query failed");
-    replace(results, statePanel(
-      cancelled ? "CANCELLED" : "QUERY ERROR",
-      cancelled ? "Execution cancelled" : execution.status === "uncertain" ? "Outcome uncertain · verify before retrying" : "PostgreSQL rejected the query",
-      `${statement}${execution.errorMessage || "The query did not produce a retained result."}`,
-      { error: !cancelled },
-    ));
+    const tab = {
+      id: browserIdentifier("rtab"),
+      label: tabName(query.resultTabs, cancelled ? "Cancelled" : "Error", null, true),
+      kind: "error", info: runInfo, cancelled, meta, mark, title, message,
+    };
+    query.resultTabs.push(tab);
+    query.activeResultTabId = tab.id;
+    renderResults();
+  }
+
+  function renderFailure({ status, errorStatementIndex, errorMessage }) {
+    const cancelled = status === "cancelled";
+    const uncertain = status === "uncertain" || status === "partial_committed";
+    const statement = Number.isInteger(errorStatementIndex) ? `Statement ${errorStatementIndex + 1}. ` : "";
+    showFailureTab({
+      cancelled,
+      meta: cancelled ? "Cancelled" : uncertain ? "Review outcome" : "Query failed",
+      mark: cancelled ? "CANCELLED" : uncertain ? "CHECK TRANSACTION" : "QUERY ERROR",
+      title: cancelled ? "Execution cancelled" : uncertain ? "Verify the outcome before retrying" : "PostgreSQL rejected the query",
+      message: `${statement}${errorMessage || "The query did not produce a retained result."}`,
+    });
+  }
+
+  function displayResult(tab) {
+    const columns = tab.page?.columns?.length;
+    const shape = columns ? ` · ${columns} column${columns === 1 ? "" : "s"}` : "";
+    setResultsSummary(tab.kind === "error" ? tab.meta : `Statement ${tab.summary.statementIndex + 1}${shape}`);
+    if (!operationActive() || !showsActivity(activityMonitor, tab)) displayTabInfo(tab);
+    else if (activityMonitor?.exportWatch) displayInfo({ ...tab.info, phase: "exporting", serverMs: null, details: "" });
+    view.render(tab, comparisonPlan);
+    if (tab.page?.nextCursor) paging.check();
   }
 
   function renderResults() {
     const query = activeQuery();
-    renderResultTabs(query);
-    if (!query?.resultTabs.length) {
-      setResultsSummary("Nothing run yet");
-      replace(results, statePanel("RESULTS", "Ready for a query", "Run the current statement, a selection, or the full script."));
-      return;
-    }
-    const tab = query.resultTabs.find(item => item.id === query.activeResultTabId) || query.resultTabs.at(-1);
-    query.activeResultTabId = tab.id;
-    setResultsSummary(tab.elapsedMs == null ? tab.meta : `${tab.meta} · First results in ${formatElapsed(tab.elapsedMs)}`);
-    if (tab.kind === "error") {
-      replace(results, statePanel("QUERY ERROR", "PostgreSQL rejected the query", tab.message, { error: true }));
-      return;
-    }
-    if (tab.plan) {
-      replace(results, createQueryPlanView(tab.plan, { comparison: comparisonPlan, onCompare: record => {
-        comparisonPlan = record;
-        showToast("Plan kept for comparison with the next plan.");
-        renderResults();
-      } }));
-      return;
-    }
-    const { summary, page } = tab;
-    const card = element("article", { className: "sql-result-card" });
-    card.append(element("header", {}, [
-      element("div", {}, [element("small", { text: `STATEMENT ${summary.statementIndex + 1}` }), element("strong", { text: summary.command })]),
-      element("span", { text: summary.rowCount == null ? "Paged result" : `${summary.rowCount} ${summary.rowCount === 1 ? "row" : "rows"}` }),
-    ]));
-    if (tab.pageError) {
-      const retry = element("button", { type: "button", text: "Retry result page" });
-      retry.addEventListener("click", () => { if (!operationActive()) void loadTabFirstPage(tab, generation); });
-      card.append(statePanel("FETCH ERROR", "Could not fetch result page", tab.pageError.message, { error: true }), retry);
-    } else if (!page) card.append(statePanel("…", "Loading retained result", "Reading the first result page from the server."));
-    else if (!page.rows.length) card.append(statePanel("0", "No rows returned", "PostgreSQL returned the column shape without any records."));
-    else card.append(createDataGrid({ columns: page.columns, rows: page.rows, className: "sql-result-viewport" }));
-    if (page) {
-      const footer = element("footer");
-      footer.append(element("span", {
-        text: resultProgressText(summary, page),
-        attrs: { "data-result-progress": "" },
-      }));
-      const actions = element("div", { className: "sql-result-actions" });
-      const exportButton = createIconButton({
-        icon: "download",
-        label: tab.rawSessionId ? "Export displayed rows as CSV" : "Export complete result as CSV",
-        tooltip: tab.rawSessionId ? "Export displayed rows; use COPY for a full download" : "Export CSV",
-        className: "compact",
-      });
-      exportButton.addEventListener("click", () => exportResult(tab));
-      actions.append(exportButton);
-      footer.append(actions);
-      card.append(footer);
-    }
-    replace(results, card);
-  }
-
-  function resultProgressText(summary, page) {
-    const count = page.rows.length;
-    if (page.nextCursor) return summary.rowCount == null ? `${count} rows loaded · scroll for more` : `${count} of ${summary.rowCount} rows loaded · scroll for more`;
-    if (page.truncated) return page.rawPreview
-      ? `${count} rows displayed · use COPY TO STDOUT to download the full result`
-      : `${count} rows loaded · result reached the server retention limit`;
-    return summary.rowCount == null ? `${count} rows loaded · end of result` : `${count} of ${summary.rowCount} rows loaded`;
-  }
-
-  function activePagedResultTab() {
-    const query = activeQuery();
-    if (!query) return null;
-    const tab = query.resultTabs.find(item => item.id === query.activeResultTabId);
-    return tab?.kind === "result" && tab.page?.nextCursor ? tab : null;
+    const tab = selectedTab(query);
+    // Pending downloads do not lock navigation. Leaving the source result
+    // retires its timer and any in-flight sample, even if we later return.
+    const pending = activityMonitor?.exportWatch;
+    if (pending && !operationExecutionId && pending.tab !== tab) stopMonitoring();
+    if (!tab) return renderIdle();
+    resultStrip(query.resultTabs, query.activeResultTabId);
+    displayResult(tab);
   }
 
   async function loadSettings(runGeneration) {
@@ -969,7 +899,7 @@ export function createSqlConsole({
       element("small", { text: "Sets read-only page size and write-session preview size. Use COPY for full write-session output." }), feedback,
     ]);
     preferences.append(form);
-    results.before(preferences);
+    diagnostics.append(preferences);
     let preferenceRevision = null;
     let savingPreferences = false;
     async function reloadPreferences() {
@@ -1010,69 +940,57 @@ export function createSqlConsole({
     });
   }
 
+  for (const detail of diagnostics.children) {
+    detail.addEventListener("toggle", () => {
+      if (detail.open) for (const other of diagnostics.children) if (other !== detail) other.open = false;
+    });
+  }
+
   async function loadFirstPages(runGeneration) {
-    const current = workspace();
-    if (!current || runGeneration !== generation) return;
     const query = activeQuery();
-    if (!query) return;
-    const summaries = execution.results.map((summary, index) => ({ ...summary, id: summary.id || `${execution.id}_${index}`, statementIndex: summary.statementIndex ?? index }));
-    const labels = summaries.map((_, index) => resultTabLabel(query, `Result ${index + 1}`));
-    const newTabs = summaries.map((summary, index) => ({
-      id: browserIdentifier("rtab"),
-      label: labels[index],
-      meta: `${summary.command} · ${summary.rowCount == null ? "paged result" : `${summary.rowCount} ${summary.rowCount === 1 ? "row" : "rows"}`}`,
-      kind: "result",
-      pinned: false,
-      executionId: execution.id,
-      rawSessionId: execution.sessionId || null,
-      explainRequest: explainRequest ? { ...explainRequest } : null,
-      summary,
-      page: null,
-    }));
+    const newTabs = execution.results.map((source, index) => {
+      const summary = { ...source, id: source.id || `${execution.id}_${index}`, statementIndex: source.statementIndex ?? index };
+      const command = summary.command.replace(/^SELECT \d+$/, "SELECT");
+      return {
+        id: browserIdentifier("rtab"),
+        label: tabName(query.resultTabs, `Result ${index + 1}`, null, true),
+        meta: summary.rowCount == null || !summary.columns?.length
+          ? command : `${command} · ${summary.rowCount} ${summary.rowCount === 1 ? "row" : "rows"}`,
+        kind: "result", pinned: false, workspaceId, info: runInfo,
+        executionId: execution.id, rawSessionId: execution.sessionId || null,
+        explainRequest, summary, page: null,
+      };
+    });
     query.resultTabs.push(...newTabs);
     query.activeResultTabId = newTabs[0]?.id || query.activeResultTabId;
     renderResults();
-    for (const tab of newTabs) await loadTabFirstPage(tab, runGeneration);
-    if (runGeneration === generation) {
-      const elapsed = finishElapsed(newTabs.some(tab => tab.pageError) ? "Stopped after" : newTabs.length ? "Time to first results" : "Finished in");
-      for (const tab of newTabs) tab.elapsedMs = elapsed;
-      renderResults();
-    }
-    await refreshLibrary(current.id, runGeneration);
-  }
-
-  async function loadTabFirstPage(tab, runGeneration) {
-    const current = workspace();
-    if (!current || runGeneration !== generation) return;
-    tab.pageError = null;
-    renderResults();
-    try {
-      const page = tab.rawSessionId
-        ? { columns: tab.summary.columns, rows: tab.summary.rows, truncated: tab.summary.truncated, nextCursor: null, rawPreview: true }
-        : await duringOperation(tab.executionId, () => api.getConsoleResultPage(current.id, tab.executionId, tab.summary.id));
-      if (runGeneration !== generation || workspace()?.id !== current.id) return;
-      tab.page = page;
-      if (tab.explainRequest) {
-        tab.plan = { ...tab.explainRequest, sessionContext: Boolean(tab.rawSessionId), plan: parseQueryPlan(page.rows[0]?.[0]), executionId: tab.executionId, capturedAt: new Date().toISOString() };
-        tab.label = tab.explainRequest.analyze ? "Analyzed plan" : "Estimated plan";
-        tab.meta = tab.explainRequest.analyze ? "Measured execution plan" : "Estimated execution plan";
-      }
-    } catch (error) {
+    for (const tab of newTabs) {
       if (runGeneration !== generation) return;
-      tab.pageError = error;
-      onError(error);
+      if (!query.resultTabs.includes(tab)) continue;
+      await paging.first(tab);
+      if (runGeneration !== generation) return;
+      if (elapsedTimer.running && execution.status === "succeeded" && tab.page && !tab.pageError) {
+        finishElapsed("Time to first results");
+      }
     }
-    if (runGeneration === generation) renderResults();
+    if (runGeneration === generation && execution.status === "succeeded") {
+      const failure = newTabs.find(tab => tab.pageError)?.pageError;
+      if (elapsedTimer.running) finishElapsed(failure ? "Stopped after" : "Finished in");
+    }
   }
 
   async function refreshTransaction(current, expectedGeneration) {
     if (!transaction?.id || !current || expectedGeneration !== generation) return;
+    const id = transaction.id;
+    let next;
     try {
-      transaction = await api.getRawSession(current.id, transaction.id);
+      next = await api.getRawSession(current.id, id);
     } catch (error) {
       if (!(error instanceof ApiError && [404, 410].includes(error.status))) throw error;
-      transaction = null;
+      next = null;
     }
+    if (expectedGeneration !== generation || transaction?.id !== id) return;
+    transaction = next;
     storeValue(
       consoleStorageKey(current.id, "raw-session-id"),
       sessionOpen(transaction) ? transaction.id : null,
@@ -1083,41 +1001,62 @@ export function createSqlConsole({
     const current = workspace();
     if (!current || runGeneration !== generation || !execution) return;
     try {
-      execution = execution.sessionId
+      const receipt = execution.sessionId
         ? await api.getRawExecution(current.id, execution.sessionId, execution.id)
         : await api.getConsoleExecution(current.id, execution.id);
       if (runGeneration !== generation) return;
       if (mode === "explicit") await refreshTransaction(current, runGeneration);
-      if (!TERMINAL_EXECUTION_STATUSES.has(execution.status)) {
+      if (runGeneration !== generation) return;
+      execution = receipt;
+      if (executionActive(receipt)) {
         renderExecutionState();
         pollTimer = globalThis.setTimeout(() => poll(runGeneration), POLL_INTERVAL_MS);
         return;
       }
 
+      // Only the poll consumes a terminal receipt. A Stop response is an
+      // acknowledgement, and a late activity sample may still say reserved.
+      busy = true;
       void refreshOpenTransactions();
-      noticesBody.textContent = (execution.notices || []).map(notice => typeof notice === "string" ? notice : notice.message || JSON.stringify(notice)).join("\n");
-      noticesPanel.hidden = !noticesBody.textContent;
-      if (execution.status === "succeeded") {
+      const count = receipt.completedStatements ?? receipt.completedStatementIndexes?.length;
+      const outcome = [
+        count == null ? null : `${count} statement${count === 1 ? "" : "s"} completed`,
+        receipt.transactionStatus ? `Transaction: ${receipt.transactionStatus}` : null,
+        receipt.errorMessage,
+      ].filter(Boolean).join(" · ") || receipt.status;
+      runInfo.serverMs = receipt.elapsedMs;
+      runInfo.notices = (receipt.notices || []).map(notice => typeof notice === "string" ? notice : notice.message || JSON.stringify(notice)).join("\n");
+      finishActivity(receipt.status, outcome);
+      if (receipt.status === "succeeded" || (receipt.sessionId && receipt.results?.length)) {
         await loadFirstPages(runGeneration);
-      } else {
-            if (execution.sessionId && execution.results?.length) await loadFirstPages(runGeneration);
-        finishElapsed(execution.status === "cancelled" ? "Cancelled after" : "Failed after");
-        renderFailure();
+        if (runGeneration !== generation) return;
       }
+      if (receipt.status !== "succeeded") {
+        finishElapsed(receipt.status === "cancelled" ? "Cancelled after" : "Failed after");
+        renderFailure(receipt);
+      }
+      void refreshLibrary(current.id, runGeneration);
     } catch (error) {
       if (runGeneration !== generation) return;
       setResultsSummary("Status unavailable");
-      replace(results, statePanel("ERROR", "Execution status unavailable", error.message, { error: true }));
+      const panel = statePanel("ERROR", "Execution status unavailable", error.message, { error: true });
+      view.show(panel);
+      finishActivity("unavailable", error.message);
       if (executionActive(execution)) {
-        const reconnect = element("button", { type: "button", text: "Reconnect to execution" });
-        reconnect.addEventListener("click", () => { reconnect.disabled = true; void poll(runGeneration); });
-        results.append(reconnect);
-      }
+        const reconnect = element("button", { type: "button", className: "ui-button", text: "Reconnect to execution" });
+        reconnect.addEventListener("click", () => {
+          reconnect.disabled = true;
+          startMonitoring(execution.id);
+          void poll(runGeneration);
+        });
+        panel.append(reconnect);
+      } else finishElapsed("Stopped after");
       onError(error);
     } finally {
       if (runGeneration === generation) {
         busy = false;
         updateControls();
+        if (selectedTab(activeQuery())?.page?.nextCursor) paging.check();
       }
     }
   }
@@ -1135,39 +1074,40 @@ export function createSqlConsole({
     return transaction;
   }
 
-  async function submitRead(current, policy, source, runGeneration) {
-    execution = await api.createConsoleExecution(current.id, {
+  function submitRead(current, policy, source) {
+    return api.createConsoleExecution(current.id, {
       consoleId: consoleIdentifier,
       expectedWorkspaceRevision: current.revision,
       expectedSettingsRevision: policy.revision,
       mode: "managed_read",
       statements: [source],
     });
-    return runGeneration === generation;
   }
 
   async function submitTransaction(current, policy, source, runGeneration, explain = null, commitMode = selectedCommitMode()) {
     const session = await ensureTransaction(current, policy, runGeneration);
     if (!session || runGeneration !== generation) return false;
-    execution = explain === null
+    return explain === null
       ? await api.runRawSql(current.id, session.id, source, commitMode)
       : await api.explainRawSql(current.id, session.id, source, explain, commitMode);
-    return runGeneration === generation;
   }
 
   async function run(all = false, explain = null, controlSql = null) {
     const current = workspace();
     const source = controlSql ?? selectedSource(draft, all);
     if (!available(current) || busy || operationActive() || !source) return;
+    toggleQueryDrawer(false);
     if (typeof onRunStart === "function") onRunStart();
     stopPolling();
     const query = activeQuery();
     const replacedTabs = query?.resultTabs.filter(tab => !tab.pinned) || [];
     if (query) {
       query.resultTabs = query.resultTabs.filter(tab => tab.pinned);
-      query.activeResultTabId = query.resultTabs.at(-1)?.id || null;
+      query.activeResultTabId = null;
     }
+    resultStrip([], null);
     const runGeneration = ++generation;
+    runInfo = {};
     elapsedLabel = "Elapsed";
     elapsedDisplay.hidden = false;
     elapsedTimer.start();
@@ -1177,27 +1117,27 @@ export function createSqlConsole({
     void releaseResultTabs(current.id, replacedTabs);
     updateControls();
     setResultsSummary("Submitting");
-    replace(results, statePanel("SUBMITTING", "Validating query", "The server is binding the selected SQL to the current PostgreSQL target."));
+    view.show(statePanel("SUBMITTING", "Validating query", "Checking the selected SQL and PostgreSQL target."));
     try {
       const policy = await loadSettings(runGeneration);
       if (!policy || runGeneration !== generation) return;
-      let submitted = false;
+      let submitted;
       if (mode === "explicit") {
         submitted = await submitTransaction(current, policy, source, runGeneration, explain, controlSql ? "manual" : selectedCommitMode());
       } else if (explain !== null) {
         explainRequest.settings = policy;
-        execution = await api.explainConsoleQuery(current.id, {
+        submitted = await api.explainConsoleQuery(current.id, {
           consoleId: consoleIdentifier, expectedWorkspaceRevision: current.revision,
           expectedSettingsRevision: policy.revision, sql: source, analyze: explain,
         });
-        submitted = true;
       } else {
-        submitted = await submitRead(current, policy, source, runGeneration);
+        submitted = await submitRead(current, policy, source);
       }
-      if (!submitted || runGeneration !== generation) {
-        if (runGeneration === generation) finishElapsed("Finished in");
+      if (runGeneration !== generation) {
+        if (submitted) void releaseExecution(current.id, submitted);
         return;
       }
+      execution = submitted;
       busy = false;
       startMonitoring(execution.id);
       renderExecutionState();
@@ -1206,11 +1146,11 @@ export function createSqlConsole({
     } catch (error) {
       if (runGeneration !== generation) return;
       if (error instanceof ApiError && error.code === "console_settings_changed") settings = null;
-        busy = false;
+      busy = false;
       execution = null;
       finishElapsed("Could not start after");
-      setResultsSummary("Could not start");
-      replace(results, statePanel("QUERY ERROR", "Query could not start", error.message, { error: true }));
+      finishActivity("failed", error.message);
+      showFailureTab({ meta: "Could not start", title: "Query could not start", message: error.message });
       updateControls();
       onError(error);
     }
@@ -1219,25 +1159,21 @@ export function createSqlConsole({
   async function cancel() {
     const current = workspace();
     if (!current || !operationActive() || cancelling) return;
+    const requestGeneration = generation;
+    const id = operationExecutionId || execution.id;
     cancelling = true;
     updateControls();
     try {
-      const cancellingOperation = Boolean(operationExecutionId);
-      const executionId = operationExecutionId || execution.id;
-      const cancelledExecution = execution?.sessionId && execution.id === executionId
-        ? (await api.cancelRawSession(current.id, execution.sessionId), await api.getRawExecution(current.id, execution.sessionId, executionId))
-        : await api.cancelConsoleExecution(current.id, executionId);
-      if (execution?.id === executionId) execution = cancelledExecution;
-      if (!cancellingOperation) {
-        if (execution.status === "cancelled") renderFailure();
-        else renderExecutionState();
-      }
-      showToast("Console cancellation requested.");
+      if (execution?.sessionId && execution.id === id) await api.cancelRawSession(current.id, execution.sessionId);
+      else await api.cancelConsoleExecution(current.id, id);
+      if (requestGeneration === generation && operationActive()) showToast("Console cancellation requested.");
     } catch (error) {
-      onError(error);
+      if (requestGeneration === generation) onError(error);
     } finally {
-      cancelling = false;
-      updateControls();
+      if (requestGeneration === generation) {
+        cancelling = false;
+        updateControls();
+      }
     }
   }
 
@@ -1268,41 +1204,6 @@ export function createSqlConsole({
     });
   }
 
-  async function loadMore(tab) {
-    const current = workspace();
-    const page = tab?.page;
-    if (!current || !tab?.executionId || !page?.nextCursor || busy) return;
-    const requestedGeneration = generation;
-    const requestedWorkspaceId = current.id;
-    const requestedQueryId = activeQueryId;
-    const requestedTabId = tab.id;
-    const requestedCursor = page.nextCursor;
-    const progress = results.querySelector("[data-result-progress]");
-    if (progress) progress.textContent = `Loading rows ${page.rows.length + 1}–${tab.summary.rowCount == null ? page.rows.length + 100 : Math.min(page.rows.length + 100, tab.summary.rowCount)}…`;
-    busy = true;
-    updateControls();
-    try {
-      const next = await duringOperation(tab.executionId, () => api.getConsoleResultPage(current.id, tab.executionId, tab.summary.id, { cursor: requestedCursor }));
-      if (generation !== requestedGeneration || workspace()?.id !== requestedWorkspaceId) return;
-      const stillActive = activeQueryId === requestedQueryId && activeQuery()?.activeResultTabId === requestedTabId;
-      const viewport = stillActive ? results.querySelector(".sql-result-viewport") : null;
-      const merged = appendDataGridPage(viewport, page, next);
-      tab.page = merged.page;
-      if (!stillActive) return;
-      if (!merged.appended) {
-        renderResults();
-        return;
-      }
-      if (progress) progress.textContent = resultProgressText(tab.summary, tab.page);
-    } catch (error) {
-      if (progress) progress.textContent = resultProgressText(tab.summary, page);
-      onError(error);
-    } finally {
-      busy = false;
-      updateControls();
-    }
-  }
-
   async function releaseResultTabs(previousWorkspaceId, tabs) {
     if (!previousWorkspaceId || !tabs?.length) return;
     await Promise.allSettled(tabs.filter(tab => tab.kind === "result" && !tab.rawSessionId).map(tab => (
@@ -1312,6 +1213,7 @@ export function createSqlConsole({
 
   function exportResult(tab) {
     const current = workspace();
+    if (tab !== selectedTab(activeQuery())) return;
     if (tab?.rawSessionId && tab.page) {
       downloadArtifact("displayed-result.csv", new Blob([rawResultCsv(tab.page)], { type: "text/csv" }));
       return;
@@ -1321,9 +1223,8 @@ export function createSqlConsole({
       href: api.consoleResultExportUrl(current.id, tab.executionId, tab.summary.id),
       download: `${tab.label.replace(/[^a-z0-9_-]+/gi, "-") || "result"}.csv`,
     } });
-    exportWatch = { id: tab.executionId, started: false, deadline: Date.now() + 15000 };
     link.click();
-    startMonitoring(tab.executionId);
+    if (api.getConsoleActivity) startMonitoring(tab.executionId, { tab, started: false, deadline: Date.now() + 15000 });
   }
 
   async function releaseExecution(previousWorkspaceId, previousExecution) {
@@ -1404,6 +1305,7 @@ export function createSqlConsole({
   function syncWorkspace(current) {
     const nextId = current?.id || null;
     if (nextId !== workspaceId) {
+      toggleQueryDrawer(false);
       const previousWorkspaceId = workspaceId;
       const previousExecution = execution;
       const previousTransaction = transaction;
@@ -1441,18 +1343,15 @@ export function createSqlConsole({
         }
       } else {
         queries = nextId
-          ? [{ id: browserIdentifier("qry"), name: "Query", sql: draft.value || "", resultTabs: [], activeResultTabId: null }]
+          ? [createQuery("Query", draft.value)]
           : [];
         activeQueryId = queries[0]?.id || null;
       }
       execution = null;
       operationExecutionId = null;
       comparisonPlan = null;
-      exportWatch = null;
-      activityPanel.hidden = true;
-      elapsedDisplay.hidden = true;
       transaction = null;
-        busy = false;
+      busy = false;
       mode = "managed_read";
       void releaseExecution(previousWorkspaceId, previousExecution);
       void Promise.all(previousQueries.map(query => releaseResultTabs(previousWorkspaceId, query.resultTabs)));
@@ -1484,8 +1383,9 @@ export function createSqlConsole({
     queryDrawer.hidden = !open;
     queryDrawerToggle?.setAttribute("aria-expanded", String(open));
     if (open) {
-      renderQueryDrawer();
+      libraryFilter.value = "";
       void refreshLibrary(workspaceId, generation);
+      queryDrawerClose.focus();
     }
   }
 
@@ -1527,11 +1427,12 @@ export function createSqlConsole({
     generation += 1;
     stopPolling();
     execution = null;
+    operationExecutionId = null;
     transaction = null;
     busy = false;
     mode = "managed_read";
     for (const query of queries) void releaseResultTabs(workspaceId, query.resultTabs);
-    queries = [{ id: browserIdentifier("qry"), name: "Query 1", sql: value, resultTabs: [], activeResultTabId: null }];
+    queries = [createQuery("Query 1", value)];
     activeQueryId = queries[0].id;
     draft.value = value;
     persistDraft();
@@ -1561,42 +1462,29 @@ export function createSqlConsole({
   commitButton?.addEventListener("click", () => requestFinish("commit"));
   rollbackButton?.addEventListener("click", () => requestFinish("rollback"));
   queryDrawerToggle?.addEventListener("click", () => toggleQueryDrawer());
-  queryDrawerClose?.addEventListener("click", () => toggleQueryDrawer(false));
+  function dismissDrawer() {
+    toggleQueryDrawer(false);
+    queryDrawerToggle.focus();
+  }
+  queryDrawerClose?.addEventListener("click", dismissDrawer);
+  queryDrawer?.addEventListener("keydown", event => {
+    if (event.key === "Escape") { event.preventDefault(); dismissDrawer(); }
+  });
   for (const button of saveQueryButtons) button?.addEventListener("click", openSaveDialog);
   saveForm?.addEventListener("submit", event => void saveCurrentQuery(event));
-  queryTabs?.addEventListener("keydown", event => {
-    if (!['ArrowLeft', 'ArrowRight'].includes(event.key) || !queries.length) return;
-    event.preventDefault();
-    const index = queries.findIndex(item => item.id === activeQueryId);
-    const delta = event.key === 'ArrowRight' ? 1 : -1;
-    switchQuery(queries[(index + delta + queries.length) % queries.length].id);
-  });
-  resultTabs?.addEventListener("keydown", event => {
-    if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
-    const query = activeQuery();
-    if (!query?.resultTabs.length) return;
-    event.preventDefault();
-    const index = query.resultTabs.findIndex(item => item.id === query.activeResultTabId);
-    const delta = event.key === 'ArrowRight' ? 1 : -1;
-    query.activeResultTabId = query.resultTabs[(index + delta + query.resultTabs.length) % query.resultTabs.length].id;
-    renderResults();
-  });
-  installAutoPageLoader({
-    container: results,
-    canLoad: () => Boolean(!busy && activePagedResultTab()),
-    loadNext: () => loadMore(activePagedResultTab()),
-  });
-  for (const eventName of ["input", "select", "click", "keyup"]) {
+  results.tabIndex = 0;
+  for (const eventName of ["select", "selectionchange"]) {
     draft.addEventListener(eventName, updateControls);
   }
-  draft.addEventListener("input", persistDraft);
   draft.addEventListener("input", () => {
+    updateControls();
+    persistDraft();
     if (!workspaceId) hasPendingUnscopedDraft = true;
   });
   draft.addEventListener("keydown", event => {
-    if (event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
+    if (event.isComposing || event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
     event.preventDefault();
-    void run(false);
+    void run(event.shiftKey);
   });
   updateControls();
 

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 import secrets
@@ -73,6 +74,7 @@ from .queries import (
     METADATA_QUERY,
     NAMESPACES_QUERY,
     NAMESPACE_EXISTS_QUERY,
+    READABLE_COLUMNS_QUERY,
     TABLES_QUERY,
     TRIGGERS_QUERY,
     TYPES_QUERY,
@@ -165,6 +167,12 @@ class PostgresGateway(Protocol):
         namespace: str,
     ) -> PostgresCatalog: ...
 
+    def introspect_readable(
+        self,
+        connection: ResolvedPostgresConnection,
+        namespace: str,
+    ) -> tuple[PostgresCatalog, set[tuple[str, str]]]: ...
+
     def table_emptiness(
         self,
         connection: ResolvedPostgresConnection,
@@ -225,6 +233,7 @@ class PostgresGateway(Protocol):
         on_intended: Callable[[PostgresCatalog], None],
         required_empty_tables: Sequence[str] = (),
         conversion_tables: Sequence[str] = (),
+        rebuild_tables: Sequence[str] = (),
     ) -> PostgresMigrationResult: ...
 
     def transaction_status(
@@ -465,35 +474,42 @@ class PsycopgPostgresGateway:
         finally:
             self._cleanup(database_connection)
 
-    def readable_columns(self, connection, namespace):
-        """Report-facing visibility under the exact query identity."""
-        from .queries import READABLE_COLUMNS_QUERY
-        namespace = self._validated_namespace(namespace)
-        database_connection = None
-        try:
-            database_connection = self._connect(connection)
-            self._begin_read_only(database_connection)
-            metadata = self._one(self._execute_rows(database_connection, METADATA_QUERY))
-            self._require_database(metadata, connection.database)
-            rows = self._execute_rows(database_connection, READABLE_COLUMNS_QUERY,
-                                      (namespace, self._limits.max_columns + 1))
-            if len(rows) > self._limits.max_columns:
-                raise PostgresCatalogLimitError("columns", self._limits.max_columns, len(rows))
-            return {(row["relation_name"], row["column_name"]) for row in rows}
-        finally:
-            self._cleanup(database_connection)
-
     def introspect(
         self,
         connection: ResolvedPostgresConnection,
         namespace: str,
     ) -> PostgresCatalog:
+        with self._catalog_snapshot(connection, namespace) as (_, catalog):
+            return catalog
+
+    def introspect_readable(
+        self,
+        connection: ResolvedPostgresConnection,
+        namespace: str,
+    ) -> tuple[PostgresCatalog, set[tuple[str, str]]]:
+        """Read the catalog and its SELECT grants under the same target identity."""
+        with self._catalog_snapshot(connection, namespace) as (database_connection, catalog):
+            limit = self._limits.max_columns
+            rows = self._execute_rows(
+                database_connection, READABLE_COLUMNS_QUERY, (catalog.namespace, limit + 1)
+            )
+            if len(rows) > limit:
+                raise PostgresCatalogLimitError("columns", limit, len(rows))
+            return catalog, {(row["relation_name"], row["column_name"]) for row in rows}
+
+    @contextmanager
+    def _catalog_snapshot(
+        self,
+        connection: ResolvedPostgresConnection,
+        namespace: str,
+    ) -> Iterator[tuple[Any, PostgresCatalog]]:
         namespace = self._validated_namespace(namespace)
         database_connection: Any | None = None
         try:
             database_connection = self._connect(connection)
             self._begin_read_only(database_connection, repeatable_read=True)
-            return self._introspect_connection(database_connection, connection, namespace)
+            catalog = self._introspect_connection(database_connection, connection, namespace)
+            yield database_connection, catalog
         except PostgresGatewayError:
             raise
         except (KeyError, TypeError, ValueError, ValidationError):
@@ -533,7 +549,7 @@ class PsycopgPostgresGateway:
         namespace: str,
         table_names: Sequence[str],
     ) -> dict[str, tuple[str, ...]]:
-        """Inventory column metadata that an in-place physical rebuild cannot preserve."""
+        """Inventory data and metadata risks for an in-place physical rebuild."""
 
         namespace = self._validated_namespace(namespace)
         names = self._validated_table_names(table_names)
@@ -541,6 +557,20 @@ class PsycopgPostgresGateway:
         try:
             database_connection = self._connect(connection)
             self._begin_read_only(database_connection, repeatable_read=True)
+            return self._table_column_rebuild_blockers_connection(
+                database_connection, namespace, names
+            )
+        finally:
+            self._cleanup(database_connection)
+
+    def _table_column_rebuild_blockers_connection(
+        self,
+        database_connection: Any,
+        namespace: str,
+        names: Sequence[str],
+    ) -> dict[str, tuple[str, ...]]:
+        """Use the caller's transaction so execution checks the tables it locked."""
+        try:
             result: dict[str, tuple[str, ...]] = {}
             for table_name in names:
                 row = self._one(self._execute_rows(
@@ -575,6 +605,11 @@ class PsycopgPostgresGateway:
                                   OR a.attcompression::text <> ''
                               )
                         ) AS column_storage_settings,
+                        EXISTS (
+                            SELECT 1 FROM pg_catalog.pg_inherits i
+                            WHERE i.inhparent = c.oid OR i.inhrelid = c.oid
+                        ) AS table_inheritance,
+                        c.relforcerowsecurity AS forced_row_security,
                         EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid) AS policies,
                         EXISTS (SELECT 1 FROM pg_statistic_ext e WHERE e.stxrelid = c.oid) AS extended_statistics,
                         EXISTS (SELECT 1 FROM pg_publication_rel p WHERE p.prrelid = c.oid) AS publications,
@@ -649,6 +684,8 @@ class PsycopgPostgresGateway:
                     "column_comments": "Column comments would be lost.",
                     "column_security_labels": "Column security labels would be lost.",
                     "column_storage_settings": "Custom column statistics or storage settings would be lost.",
+                    "table_inheritance": "Physical reordering cannot preserve table inheritance and child-specific values.",
+                    "forced_row_security": "Forced row-level security can hide rows during a rebuild.",
                     "policies": "Row-security policies may depend on physical columns.",
                     "extended_statistics": "Extended statistics depend on physical columns.",
                     "publications": "Publication column lists or row filters may depend on physical columns.",
@@ -667,12 +704,8 @@ class PsycopgPostgresGateway:
                     message for key, message in fields.items() if row[key]
                 )
             return result
-        except PostgresGatewayError:
-            raise
         except (KeyError, TypeError, ValueError):
             raise PostgresCatalogValidationError() from None
-        finally:
-            self._cleanup(database_connection)
 
     def execute_console(
         self,
@@ -906,37 +939,51 @@ class PsycopgPostgresGateway:
         on_intended: Callable[[PostgresCatalog], None],
         required_empty_tables: Sequence[str] = (),
         conversion_tables: Sequence[str] = (),
+        rebuild_tables: Sequence[str] = (),
     ) -> PostgresMigrationResult:
         """Validate and apply one immutable server plan in one target transaction."""
 
         namespace = self._validated_namespace(namespace)
         empty_preconditions = self._validated_table_names(required_empty_tables)
         conversion_locks = self._validated_table_names(conversion_tables)
+        rebuild_locks = self._validated_table_names(rebuild_tables)
+        lock_targets = sorted({*empty_preconditions, *conversion_locks, *rebuild_locks})
+        fresh_snapshots = bool(conversion_locks or rebuild_locks)
         database_connection: Any | None = None
         completed = 0
         commit_attempted = False
         try:
             database_connection = self._connect(connection)
-            # Conversion checks must see rows committed while waiting for a lock.
-            # READ COMMITTED supplies that fresh snapshot; ACCESS EXCLUSIVE holds
-            # every converted table stable from inspection through final commit.
-            self._begin_write(database_connection, fresh_snapshots=bool(conversion_locks))
+            # A SERIALIZABLE snapshot taken by setup or the advisory lock can
+            # predate a writer's commit. Conversions and rebuilds need fresh
+            # snapshots after all their exclusive locks are held through commit.
+            self._begin_write(database_connection, fresh_snapshots=fresh_snapshots)
             self._execute_rows(
                 database_connection,
                 "SELECT pg_advisory_xact_lock(hashtext(current_database()), hashtext(%s))",
                 (namespace,),
             )
-            for table_name in sorted(set(empty_preconditions) | set(conversion_locks)):
+            for table_name in lock_targets:
                 self._execute_statement(
                     database_connection,
                     f"LOCK TABLE {self._qualified(namespace, table_name)} IN ACCESS EXCLUSIVE MODE",
                 )
-            if conversion_locks:
+            if fresh_snapshots:
+                # Fail if policies would silently filter staging or validation.
                 self._execute_statement(database_connection, "SET LOCAL row_security = off")
+            if conversion_locks:
                 self._execute_statement(database_connection, "SET LOCAL extra_float_digits = 3")
             live = self._introspect_connection(database_connection, connection, namespace)
             if live.fingerprint != expected_catalog_fingerprint:
                 raise PostgresMigrationStaleError(live.fingerprint)
+            if rebuild_locks:
+                # Inheritance can cross the inspected namespace. Like column
+                # grants and comments, it isn't covered by the fingerprint.
+                blockers = self._table_column_rebuild_blockers_connection(
+                    database_connection, namespace, rebuild_locks
+                )
+                if any(blockers.values()):
+                    raise PostgresMigrationStaleError(live.fingerprint)
             emptiness = self._table_emptiness_connection(
                 database_connection,
                 namespace,

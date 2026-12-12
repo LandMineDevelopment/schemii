@@ -3,10 +3,10 @@
 from schemii.common.api.errors import ApiProblem
 from pydantic import ValidationError
 from sqlglot import exp, parse_one
-from .catalog import source_issues
-from .models import ModelDefinition, ModelUpdate, ExploreState
+from .catalog import catalog_contract, source_issues
+from .models import ModelDefinition, ModelUpdate, ExploreState, SourceContract
 from .store import ModelConflictError
-from .prototype import analyze_model, compile_preview, validate_definition
+from .prototype import analyze_model, compile_preview, validate_connections, validate_definition
 from .domain import domain_table
 
 
@@ -14,28 +14,91 @@ def document(value):
     return value.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
-def load_model(services, owner, model_id, expected_revision=None):
-    model = services.models.get(owner, model_id)
+def _source_profile(services, owner, model):
     profile = services.connections.get(owner, model.connection_id)
     if (getattr(profile, "owner_id", None) or owner) != (model.connection_owner_id or owner):
         raise ApiProblem(409, "model_source_changed", "The model's database identity changed. Reload its source.")
+    return profile
+
+
+def _load_with_profile(services, owner, model_id, expected_revision):
+    model = services.models.get(owner, model_id)
+    profile = _source_profile(services, owner, model)
     if expected_revision is not None and model.revision != expected_revision:
         raise ModelConflictError(model.revision)
-    return model
+    return model, profile
+
+
+def load_model(services, owner, model_id, expected_revision=None):
+    return _load_with_profile(services, owner, model_id, expected_revision)[0]
+
+
+def _check_database(model, database):
+    if database != model.database:
+        raise ApiProblem(409, "model_source_changed", "The model's connection now targets a different database.")
 
 
 def model_catalog(services, owner, model, *, fresh=False):
     catalog = services.model_catalogs.get(services, owner, model.connection_id, model.namespace, fresh=fresh)
-    if catalog["database"] != model.database:
-        raise ApiProblem(409, "model_source_changed", "The model's connection now targets a different database.")
+    _check_database(model, catalog["database"])
     return catalog
+
+
+def with_source_contract(catalog, definition):
+    """Validate only the new schema projection. Authored records are already typed."""
+    try:
+        contract = SourceContract.model_validate(catalog_contract(catalog))
+    except ValidationError as error:
+        raise ApiProblem(422, "invalid_model_definition", "The source schema exceeds the model's bounds.") from error
+    return definition.model_copy(update={"sourceContract": contract})
+
+
+def validate_draft_connections(catalog, definition):
+    try:
+        graph = definition.model_dump(mode="json", by_alias=True, exclude_none=True, include={"nodes", "edges"})
+        validate_connections(catalog, graph)
+    except ValueError as error:
+        raise ApiProblem(422, "invalid_model_connection", str(error)) from error
 
 
 def validate_model_definition(catalog, definition):
     try:
-        return validate_definition(catalog, document(definition))
+        rules = definition.model_dump(mode="json", by_alias=True, exclude_none=True, exclude={"sourceContract"})
+        return validate_definition(catalog, rules)
     except ValueError as error:
         raise ApiProblem(422, "invalid_model_definition", str(error), details=getattr(error, "details", {})) from error
+
+
+def replace_model_definition(services, owner, model_id, body: ModelUpdate, *, assistant=False):
+    """Bind one full replacement to its source and the caller's original revision."""
+    current, profile = _load_with_profile(services, owner, model_id, body.expected_revision)
+    _check_database(current, profile.database)
+    definition = body.definition
+    # Assistant reads omit the drift baseline. Only the editor may change it.
+    contract = current.definition.sourceContract if assistant else definition.sourceContract
+    logical = any(edge.kind == "logical" for edge in definition.edges)
+    if assistant or logical or contract is None:
+        catalog = services.model_catalogs.get(
+            services, owner, current.connection_id, current.namespace, fresh=True, expected_profile=profile)
+        _check_database(current, catalog["database"])
+        if assistant:
+            validate_model_definition(catalog, definition)
+        elif logical:
+            validate_draft_connections(catalog, definition)
+        if contract is None:
+            definition = with_source_contract(catalog, definition)
+        elif assistant:
+            definition = definition.model_copy(update={"sourceContract": contract})
+
+        # The grant or profile can change during target I/O. Recheck metadata
+        # only. The repository still compares the model revision under its lock.
+        latest = _source_profile(services, owner, current)
+        _check_database(current, latest.database)
+        if latest.revision != catalog["connectionRevision"]:
+            raise ApiProblem(409, "model_source_changed", "The database connection changed. Reload its source.")
+    return services.models.update(owner, model_id, ModelUpdate(
+        expected_revision=body.expected_revision, name=body.name, definition=definition,
+        catalog_fingerprint=current.catalog_fingerprint if assistant else body.catalog_fingerprint))
 
 
 def patch_model_definition(services, owner, model_id, body):

@@ -313,21 +313,23 @@ export function renderFilterDefinition(host, options) {
   }
 }
 
-/** Report input controls; defaults remain model defaults rather than copied overrides. */
+// Validation changes participation only. Keep the controls, text selection and
+// any in-flight domain lookup intact regardless of where keyboard focus moved.
+export function updateParameterActivity(host, { draft, activeScopes }) {
+  for (const block of host.querySelectorAll("[data-scope-id]")) {
+    const scope = draft.scopes.find(s => s.id === block.dataset.scopeId);
+    if (!scope) continue;
+    const enabled = scope.requirement !== "optional" || draft.selections?.[scope.id]?.active === true;
+    const active = enabled && (scope.kind === "required" || activeScopes?.includes(scope.id));
+    block.classList.toggle("active", Boolean(active));
+    block.querySelector(".mf-scope-status").textContent = scopeStatus(scope, active, activeScopes, enabled);
+  }
+}
+
+/** Report input controls keep defaults separate from overrides. */
 export function renderParameterValues(host, options) {
   const { draft, onChange, activeScopes } = options;
-  // Compilation updates activity while a user types. Do not replace the focused input.
-  if (!options.force && host.contains(document.activeElement)) {
-    for (const block of host.querySelectorAll("[data-scope-id]")) {
-      const scope = draft.scopes.find(s => s.id === block.dataset.scopeId);
-      if (!scope) continue;
-      const enabled = scope.requirement !== "optional" || draft.selections?.[scope.id]?.active === true;
-      const active = enabled && (scope.kind === "required" || activeScopes?.includes(scope.id));
-      block.classList.toggle("active", Boolean(active));
-      block.querySelector(".mf-scope-status").textContent = scopeStatus(scope, active, activeScopes, enabled);
-    }
-    return;
-  }
+  if (!options.force && host.contains(document.activeElement)) return updateParameterActivity(host, options);
   draft.selections ||= {};
   disposeSelects(host);
   host.replaceChildren(helpHeading("Model parameter values", "parameters"));
@@ -358,9 +360,15 @@ export function renderParameterValues(host, options) {
       block.append(labeled("Choose one", choose, "alternatives"));
     }
     if (alternative && !alternative.inputs.length) {
-      block.append(note(alternative.conditions.length ? "Fixed model rule · no input required" : "No restriction · no input required"));
-      for (const condition of alternative.conditions) {
-        block.append(note(describeFilterCondition(condition, alternative, draft)));
+      if (alternative.conditions[0]?.fixed) {
+        // Shared controls identify the rule by its public labels, without the predicate.
+        const label = [scope.label, alternative.label].filter(Boolean).join(": ");
+        block.append(note(`${label || "Fixed model rule"} · no input required`));
+      } else {
+        block.append(note(alternative.conditions.length ? "Fixed model rule · no input required" : "No restriction · no input required"));
+        for (const condition of alternative.conditions) {
+          block.append(note(describeFilterCondition(condition, alternative, draft)));
+        }
       }
     }
     for (const parameter of alternative?.inputs || []) {

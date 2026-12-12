@@ -28,7 +28,7 @@ from schemii.common.postgres.models import (
 )
 from schemii.main import ApplicationServices, create_app
 from schemii.schemii.designs.store import InMemoryDesignRepository
-from schemii.schemii.console.repository import ConsoleTarget, InMemoryConsoleRepository
+from schemii.schemii.console.repository import InMemoryConsoleRepository
 from schemii.schemii.console.service import ConsoleService, ConsoleServiceError
 from schemii.schemii.workspaces.store import InMemoryWorkspaceRepository
 
@@ -192,11 +192,6 @@ def execution_body(workspace: dict, sql: str) -> dict:
 
 def test_managed_result_requires_the_reviewed_credential_identity() -> None:
     repository = InMemoryConsoleRepository()
-    target = ConsoleTarget("pg_" + "1" * 32, 2, "analytics", "public", "role-writer")
-    receipt = repository.reserve(
-        "friend", None, "con_" + "2" * 32, None, target,
-        ("SELECT 1",), 100, datetime.now(timezone.utc),
-    )
     service = ConsoleService(
         repository=repository,
         connection_access=SimpleNamespace(),
@@ -205,17 +200,22 @@ def test_managed_result_requires_the_reviewed_credential_identity() -> None:
     )
 
     def access(owner_id):
-        return SimpleNamespace(get=lambda actor, connection: SimpleNamespace(
-            owner_id=owner_id, revision=2, database="analytics",
+        return SimpleNamespace(product="schemoo", get=lambda actor, connection: SimpleNamespace(
+            id=connection, owner_id=owner_id, revision=2, database="analytics",
         ))
 
-    service.authorize_managed_result("friend", receipt.execution.id, access("role-writer"))
+    receipt = service.reserve_read_target(
+        "friend", connection_id="pg_" + "1" * 32, database="analytics", namespace="public",
+        console_id="con_" + "2" * 32, statements=["SELECT 1"], connection_access=access("role-writer"),
+    )
+    assert not service.is_shared_report_execution(receipt.id)
+    service.authorize_managed_result("friend", receipt.id, access("role-writer"))
     with pytest.raises(ConsoleServiceError) as changed:
-        service.authorize_managed_result("friend", receipt.execution.id, access("role-reader"))
+        service.authorize_managed_result("friend", receipt.id, access("role-reader"))
     assert changed.value.code == "console_target_changed"
     with pytest.raises(ConsoleServiceError) as revoked:
         service.authorize_managed_result(
-            "friend", receipt.execution.id,
+            "friend", receipt.id,
             SimpleNamespace(get=lambda actor, connection: (_ for _ in ()).throw(ConnectionNotFoundError())),
         )
     assert revoked.value.code == "console_connection_revoked"

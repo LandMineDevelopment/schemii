@@ -174,7 +174,7 @@ function historyPreviewHarness() {
     designChangeRevealTarget: targets => targets[0],
     focusChangedViewState: () => ({ designId: "view_totals" }),
     syncViewAnalysisSelection: () => analysis.promise,
-    cancelColumnAuthoring: () => {},
+    authoring: { cancelColumnAuthoring() {} },
     renderCatalogSurfaces: () => events.push("surface"),
     renderCatalogState: () => {},
     designChangePresentation: () => ({}),

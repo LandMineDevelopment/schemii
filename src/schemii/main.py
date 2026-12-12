@@ -40,6 +40,7 @@ from schemii.common.postgres import (
     PostgresGateway,
     PsycopgPostgresGateway,
 )
+from schemii.schemer.admission import ReportAdmission, ReportAdmissionMiddleware
 from schemii.schemer.routes import router as schemer_router
 from schemii.schemii.designs.postgres_store import PostgresDesignRepository
 from schemii.schemii.designs.store import DesignRepository, InMemoryDesignRepository
@@ -457,6 +458,7 @@ def create_app(
                         cleanup.push_async_callback(catalog_worker.stop)
                     cleanup.push_async_callback(join_maintenance, chat_maintenance)
                     cleanup.push_async_callback(join_maintenance, raw_maintenance)
+                    cleanup.push_async_callback(application.state.report_admission.close)
 
             closing = asyncio.create_task(close_owned_resources(), name="schemii-shutdown")
             interrupted = False
@@ -508,6 +510,8 @@ def create_app(
     if application.state.auth.enabled:
         active_services.connections.register_dependency_provider(AccountConnectionDependencies(application.state.auth))
     application.add_middleware(AuthenticationMiddleware)
+    application.state.report_admission = ReportAdmission()
+    application.add_middleware(ReportAdmissionMiddleware)
     application.include_router(auth_router)
     from schemii.common.auth.resources import router as account_resources_router
     application.include_router(account_resources_router)

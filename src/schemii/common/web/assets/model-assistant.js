@@ -2,12 +2,12 @@ import { populateScopedReasoningOptions, reasoningForSelection } from "./ai-reas
 import { assistantDownloadLink } from "./ai-download.js";
 import { requestJson } from "./http.js";
 import { element } from "./dom.js";
-import { createIconButton } from "./ui.js";
-import { createMessageNode, availableModels, populateModelOptions, modelValue, apiKeyProviderDetails, providerConnectionState, zenConnectionNotice, sharedCodexConnectionNotice, sharedCodexPolicy, aiStatusPath } from "./ai-presentation.js";
-import { renderPermissionBundles } from "./ai-permissions.js";
-import { renderAiActivity } from "./ai-activity.js";
+import { createIconButton, createIconElement } from "./ui.js";
+import { assistantEmpty, modelIssue, setAssistantStatus, updateStream, createMessageNode, availableModels, populateModelOptions, modelValue, apiKeyProviderDetails, providerConnectionState, zenConnectionNotice, sharedCodexConnectionNotice, sharedCodexPolicy, aiStatusPath } from "./ai-presentation.js";
+import { actionMode, permissionSummary, renderPermissionBundles } from "./ai-permissions.js";
+import { renderAiActivity, updateElapsed } from "./ai-activity.js";
 import { enhanceModelPicker } from "./ai-model-picker.js";
-import { placeTurnActivity } from "./ai-timeline.js";
+import { nearBottom, placeTurnActivity } from "./ai-timeline.js";
 
 
 const active = chat => ["working", "waiting_approval"].includes(chat?.status);
@@ -32,8 +32,8 @@ export function createProductAssistant({
   allowEmptySubject = false,
 }) {
   let chat = null, settings = null, runtime = null, available = [], pollTimer, loginTimer, login = null;
-  let busy = false, opened = false, contextId = null, generation = 0, transcriptKey = "", draftRevision = 0;
-  let submission = null;
+  let busy = false, opened = false, contextId = null, generation = 0, loadFailed = false, draftRevision = 0;
+  let submission = null, streamNode = null;
   let elapsedTimer = null, activityCard = null, activityRun = null, activityChatId = null;
   const revisions = new Map(), observedMutations = new Map();
   const panel = element("aside", { className: "model-ai", attrs: { id: "model-ai", "aria-label": title, "aria-hidden": "true", inert: "" } });
@@ -48,18 +48,18 @@ export function createProductAssistant({
   const messages = element("div", { className: "model-ai-messages", attrs: { role: "log", "aria-label": "Conversation", "aria-live": "polite" } });
   const scroll = element("div", { className: "model-ai-scroll" }, [messages]);
   const input = element("textarea", { attrs: { rows: 3, placeholder: `Ask about this ${subjectLabel} or describe a change…`, "aria-label": `Message to ${title.toLowerCase()}` } });
-  const send = createIconButton({ icon: "run", label: "Send", className: "ui-button primary" });
+  const send = createIconButton({ icon: "later", label: "Send", className: "ui-button primary" });
   send.type = "submit";
   const cancel = button("Stop", () => void act("cancel", {}), "stop");
   const settingsButton = button("Assistant settings", () => void showSettings(), "settings");
   const permissionsCopy = el("strong", "No actions enabled");
-  const permissions = element("button", { type: "button", className: "model-ai-permissions-summary", attrs: { "aria-label": "Assistant permissions" } }, [el("span", "Permissions"), permissionsCopy]);
+  const permissions = element("button", { type: "button", className: "model-ai-permissions-summary", attrs: { "aria-label": "Assistant permissions" } }, [createIconElement("administration"), el("span", "Permissions"), permissionsCopy]);
   permissions.onclick = () => void showSettings();
   const history = button("Conversation history", () => void showHistory(), "history");
   const fresh = button("New conversation", () => void guard(async () => {
     if (busy) return;
     if (needsSource()) {
-      generation++; clearTimeout(pollTimer); chat = null; transcriptKey = ""; input.value = "";
+      generation++; clearTimeout(pollTimer); chat = null; input.value = "";
       sourceSelect.value = sourceSelect.options.length === 2 ? sourceSelect.options[1].value : "";
       tell("Choose a source connection, then send a message to start a new conversation.");
       render(); sourceSelect.focus();
@@ -75,11 +75,11 @@ export function createProductAssistant({
     } catch (error) { if (ownsContext(ticket, id)) tell(error.message, true); }
     finally { if (ownsContext(ticket, id)) { busy = false; render(); } }
   }), "new-chat");
-  const retry = button("Refresh", () => void guard(async () => { if (chat) await refresh(); else await load(); }));
+  const retry = button("Refresh", () => void loadCurrentContext());
   const form = element("form", { className: "model-ai-composer" }, [input, element("div", {}, [el("small", "Enter to send · Shift + Enter for a new line"), cancel, send])]);
   panel.append(element("header", { className: "model-ai-head" }, [element("div", {}, [el("small", `${productLabel.toUpperCase()} / AI`), el("h2", title)]), status, history, fresh, settingsButton, button("Close assistant", close, "close")]), element("div", { className: "model-ai-context" }, [sourceField, element("label", {}, [el("span", "Model"), modelSelect]), element("label", {}, [el("span", "Reasoning"), reasoningSelect]), permissions, disclosure]), notice, scroll, form);
   document.body.append(panel);
-  const modelPicker = enhanceModelPicker(modelSelect, { refresh: () => refreshProviders({ refresh: true }) });
+  enhanceModelPicker(modelSelect, { refresh: () => refreshProviders({ refresh: true }) });
   const settingsDialog = dialog("Assistant settings"), historyDialog = dialog("Conversation history");
   const settingsBody = el("div", "", "model-ai-settings"), settingsStatus = element("p", { attrs: { role: "status" } });
   const providers = el("div", "", "model-ai-providers"), permissionList = el("div", "", "model-ai-permissions");
@@ -119,36 +119,43 @@ export function createProductAssistant({
     controls();
   }
   let permissionEditor = null;
+  function modelProblem() { return modelIssue(runtime, available, selected()); }
+  function updateSend() {
+    send.disabled = busy || loadFailed || active(chat) || !hasContext() || !sourceReady() || Boolean(modelProblem()) || !input.value.trim();
+  }
   function controls() {
     const running = active(chat);
-    status.textContent = busy ? "Loading" : ({ working: "Working", waiting_approval: "Review batch", failed: "Needs attention" }[chat?.status] || "Ready");
-    status.dataset.state = chat?.status || "idle";
+    const state = { working: "Working", waiting_approval: "Review batch", failed: "Needs attention" }[chat?.status];
+    setAssistantStatus(status, busy ? "Loading" : loadFailed ? "Unavailable" : state || modelProblem()?.status || "Ready");
     sourceField.hidden = !needsSource();
     sourceSelect.disabled = busy || Boolean(chat);
-    send.disabled = busy || running || !hasContext() || !sourceReady() || !selected() || !input.value.trim();
+    updateSend();
     send.hidden = running;
     cancel.hidden = !running; cancel.disabled = busy;
-    modelSelect.disabled = busy;
+    modelSelect.disabled = busy || loadFailed;
+    settingsButton.disabled = permissions.disabled = busy;
     reasoningSelect.disabled = busy || running || reasoningSelect.options.length <= 1;
     settingsReasoning.disabled = busy || running || settingsReasoning.options.length <= 1;
-    fresh.disabled = busy || running || !hasContext() || (!chat && !sourceReady()) || !selected(); history.disabled = busy || !hasContext();
+    fresh.disabled = busy || running || !hasContext() || (!chat && !sourceReady()) || loadFailed || Boolean(modelProblem()); history.disabled = busy || !hasContext();
     saveSettings.disabled = busy;
     permissionEditor?.setBusy(busy);
     messages.querySelectorAll(".model-ai-approval button").forEach(control => { control.disabled = busy; });
     const permitted = new Set(chat?.availableActions || getAvailableActions?.(settings?.actions || []) || (settings?.actions || []).map(action => action.id));
     const actions = (settings?.actions || []).filter(action => permitted.has(action.id));
     const modes = chat?.modes || settings?.modes || {};
-    const enabled = actions.filter(action => modes[action.id] !== "disabled").length;
-    permissionsCopy.textContent = enabled ? `${enabled} of ${actions.length} actions` : "No actions enabled";
-    const automatic = Object.values(chat?.modes || settings?.modes || {}).includes("automatic");
+    permissionsCopy.textContent = permissionSummary({ actionModes: modes }, actions);
+    const automatic = actions.some(action => actionMode(modes, action.id) === "automatic");
     const provider = runtime?.providers?.find(item => item.id === (chat?.providerId || selected()?.providerId));
-    disclosure.textContent = `${automatic ? "Automatic actions enabled. Other actions require batch approval." : "Review each permitted action batch before it runs."} ${provider?.privacy || provider?.privacyNotice || ""}`;
+    const policy = automatic ? "Automatic actions enabled. Other actions need approval." : "Review action batches before they run.";
+    disclosure.textContent = [chat && modelProblem()?.description || policy, provider?.privacy || provider?.privacyNotice].filter(Boolean).join(" ");
   }
   function details(title, value) {
     return element("details", {}, [el("summary", title), element("pre", {}, [el("code", typeof value === "string" ? value : JSON.stringify(value, null, 2))])]);
   }
   function updateActivity() {
-    if (activityChatId !== chat?.id) { activityChatId = chat?.id; activityRun = null; activityCard = null; }
+    if (activityChatId !== chat?.id || activityRun?.turnId !== (chat?.progress?.turnId || chat?.turnId)) {
+      activityChatId = chat?.id; activityRun = null; activityCard = null; streamNode = null;
+    }
     const progress = chat?.progress;
     if (progress) activityRun = progress;
     else if (chat?.status === "working") {
@@ -157,17 +164,24 @@ export function createProductAssistant({
     } else activityRun = null;
     if (activityRun) activityCard = renderAiActivity(activityRun, { existing: activityCard, workingLabel: `Working with this ${subjectLabel}`, onStop: () => void act("cancel", {}) });
     if (opened && activityRun?.state === "working") {
-      if (!elapsedTimer) elapsedTimer = setInterval(() => {
-        if (activityRun) renderAiActivity(activityRun, { existing: activityCard, workingLabel: `Working with this ${subjectLabel}`, onStop: () => void act("cancel", {}) });
-      }, 1000);
+      if (!elapsedTimer) elapsedTimer = setInterval(() => updateElapsed(activityCard, activityRun), 1000);
     } else { clearInterval(elapsedTimer); elapsedTimer = null; }
   }
+  function renderStream() {
+    const text = typeof chat?.stream === "string" ? chat.stream : chat?.stream?.text;
+    streamNode = updateStream(messages, streamNode, {
+      text: chat?.status === "working" && text, turnId: activityRun?.turnId,
+      assistantName: `${productLabel} AI · writing`, onError: message => tell(message, true),
+    });
+    if (streamNode) {
+      streamNode.classList.add("model-ai-message", "model-ai-stream");
+      streamNode.querySelector(".ai-message__content").classList.add("model-ai-markdown");
+    }
+  }
   function render() {
+    const follow = nearBottom(scroll);
     controls();
     updateActivity();
-    const key = JSON.stringify([chat?.messages, chat?.stream, chat?.pending, chat?.activity, chat?.progress, chat?.error, chat?.status]);
-    if (key === transcriptKey) return; transcriptKey = key;
-    const nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 90;
     const previousMessages = new Map([...messages.querySelectorAll("[data-message-id]")].map(node => [node.dataset.messageId, node]));
     const expanded = new Map([...messages.querySelectorAll("details[data-detail-key]")].map(node => [node.dataset.detailKey, node.open]));
     let content = [];
@@ -181,7 +195,8 @@ export function createProductAssistant({
       const payload = activity.payload || activity;
       const operation = payload.operation || activity.operation || activity.kind || "";
       const title = payload.label || settings?.actions?.find(action => action.id === operation)?.label || operation || "Action";
-      const card = element("article", { className: "model-ai-operation" }, [el("strong", title), el("small", payload.status || activity.status || "")]);
+      const state = payload.status || activity.status || "";
+      const card = element("article", { className: "model-ai-operation", dataset: { state } }, [el("small", state.replaceAll("_", " ")), el("strong", title)]);
       card.dataset.timestamp = activity.createdAt || payload.createdAt || "";
       if (payload.message && payload.message !== title) card.append(el("p", payload.message));
       const result = payload.result || activity.receipt?.result || payload.receipt?.result || activity.result || payload.summary;
@@ -198,14 +213,7 @@ export function createProductAssistant({
       content.push(card);
     }
     if (content.length && content.every(node => Number.isFinite(Date.parse(node.dataset.timestamp)))) content.sort((left, right) => Date.parse(left.dataset.timestamp) - Date.parse(right.dataset.timestamp));
-    const streamText = typeof chat?.stream === "string" ? chat.stream : chat?.stream?.text;
     if (activityRun) content = placeTurnActivity(content, activityCard, activityRun);
-    if (streamText && chat?.status === "working") {
-      const stream = createMessageNode({ id: "stream", role: "assistant", text: streamText }, { assistantName: `${productLabel} AI · writing`, onError: message => tell(message, true), existing: previousMessages.get("stream") });
-      stream.classList.add("model-ai-message", "model-ai-stream");
-      stream.querySelector(".ai-message__content").classList.add("model-ai-markdown");
-      content.push(stream);
-    }
     if (chat?.pending) {
       const pending = chat.pending;
       const card = element("section", { className: "model-ai-approval", attrs: { "aria-label": "Action batch awaiting approval" } }, [el("h3", "Review action batch"), el("p", pending.summary || "Approve this batch to continue. Only the listed actions are authorized.")]);
@@ -223,21 +231,40 @@ export function createProductAssistant({
     }
     if (chat?.error && !activityRun?.error) content.push(element("section", { className: "model-ai-failure", attrs: { role: "alert" } }, [el("strong", "The assistant could not finish"), el("p", typeof chat.error === "string" ? chat.error : chat.error.message)]));
     if (!content.length) {
-      const empty = element("section", { className: "model-ai-empty" }, [el("span", "AI"), el("h3", emptyTitle), el("p", emptyDescription)]);
-      for (const prompt of examplePrompts) empty.append(button(prompt, () => { input.value = prompt; input.focus(); controls(); }));
+      const empty = assistantEmpty({
+        title: emptyTitle, description: emptyDescription, prompts: examplePrompts,
+        onPrompt: prompt => { input.value = prompt; draftRevision++; input.focus(); updateSend(); },
+        issue: loadFailed ? { title: "Couldn’t load the assistant", description: "Check your connection and try again.", retry: true } : modelProblem(),
+        onSettings: showSettings, onRetry: loadCurrentContext,
+      });
+      empty.classList.add("model-ai-empty");
       content.push(empty);
     }
-    // Keep surviving nodes attached: polling must not restart dots, shimmer, or message animations.
+    if (streamNode && chat?.status === "working") content.push(streamNode);
     const retained = new Set(content);
     for (const child of [...messages.children]) if (!retained.has(child)) child.remove();
     content.forEach((node, index) => { if (messages.children[index] !== node) messages.insertBefore(node, messages.children[index] || null); });
-    if (nearBottom) scroll.scrollTop = scroll.scrollHeight;
+    renderStream();
+    if (follow) scroll.scrollTop = scroll.scrollHeight;
   }
   async function accept(next) {
     const adopted = allowEmptySubject && !contextId && next?.[subjectKey] && next.id === chat?.id;
     if (!next || (next[subjectKey] !== contextId && !adopted)) return;
     if (adopted) contextId = next[subjectKey];
     if (next.id === chat?.id && next.revision < chat.revision) return;
+    // The store increments revision on each persisted change. Progress and
+    // streaming text live separately. A transient message can expire between
+    // polls, so verify its displayed content before retaining the transcript.
+    if (!adopted && chat?.id === next.id && chat.status === "working" && next.status === "working"
+        && chat.revision === next.revision && chat.turnId === next.turnId && chat.progress?.turnId === next.progress?.turnId
+        && chat.messages.length === next.messages.length
+        && next.messages.every((message, i) => message.id === chat.messages[i].id && message.text === chat.messages[i].text)) {
+      const follow = nearBottom(scroll);
+      chat = next;
+      updateActivity(); renderStream();
+      if (follow) scroll.scrollTop = scroll.scrollHeight;
+      schedule(); return;
+    }
     const newlyFailed = next.status === "failed" && (chat?.id !== next.id || chat?.status !== "failed");
     const previous = revisions.get(next.id);
     const mutations = (next.activity || []).filter(item => item.status === "succeeded" && (!item[subjectKey] || item[subjectKey] === contextId || adopted && item.operation === "create_model") && settings?.actions?.some(action => action.id === item.operation && action.mutates && action.group !== "Results"));
@@ -257,7 +284,15 @@ export function createProductAssistant({
     render(); schedule();
     if (newlyFailed) await guard(refreshProviders);
   }
-  function schedule() { clearTimeout(pollTimer); if (opened && chat?.status === "working") pollTimer = setTimeout(() => void guard(refresh), 900); }
+  function schedule() {
+    clearTimeout(pollTimer);
+    const ticket = generation;
+    if (opened && chat?.status === "working") pollTimer = setTimeout(() => refresh().catch(() => {
+      if (ticket !== generation || chat?.status !== "working") return;
+      setAssistantStatus(status, "Disconnected");
+      tell("Lost connection. Refresh to check the current turn.", true);
+    }), 900);
+  }
   async function refresh() {
     if (!chat) return;
     const id = chat.id, ticket = generation;
@@ -268,7 +303,7 @@ export function createProductAssistant({
     const choice = selected(); if (!choice || !hasContext()) throw new Error(`Choose a saved ${subjectLabel} and connect an AI provider first.`);
     const next = await requestJson(`${api}/chats`, { method: "POST", body: { [subjectKey]: id, ...(needsSource() ? { sourceConnectionId: sourceSelect.value } : {}), providerId: choice.providerId, aiModelId: choice.id, modes: chat?.modes || settings?.modes || {}, reasoningEffort: reasoningForSelection(runtime, choice, chat?.reasoningEffort || settings?.reasoningEffort) } });
     if (!ownsContext(ticket, id)) return null;
-    transcriptKey = ""; await accept(next);
+    await accept(next);
     if (!ownsContext(ticket, id) || chat?.id !== next.id) return null;
     tell("Started a new conversation. Previous conversations remain in history.");
     return next;
@@ -289,8 +324,6 @@ export function createProductAssistant({
       if (!ownsContext(ticket, id)) return;
       await accept(next);
     }
-    else render();
-    if (!runtime.healthy) tell(runtime.message || "The AI runtime is unavailable. Check provider settings.", true);
   }
   async function open() {
     opened = true; panel.classList.add("open"); panel.inert = false; panel.setAttribute("aria-hidden", "false"); trigger.setAttribute("aria-expanded", "true");
@@ -298,14 +331,20 @@ export function createProductAssistant({
     // submitted. A different subject still loads under a new generation.
     if (submission && ownsContext(submission.ticket, submission.id)) render();
     else await loadCurrentContext();
-    if (opened) input.focus();
+    if (opened) (messages.querySelector(".model-ai-empty .primary") || input).focus();
   }
   async function loadCurrentContext() {
     const id = subject();
-    busy = true; controls();
+    messages.querySelector(".model-ai-empty")?.remove();
+    busy = true; loadFailed = false; tell(); controls();
     const pending = load(), ticket = generation;
     try { await pending; }
-    catch (error) { if (ownsContext(ticket, id)) tell(error.message, true); }
+    catch (error) {
+      if (ownsContext(ticket, id)) {
+        loadFailed = true;
+        if (chat) tell(error.message, true);
+      }
+    }
     finally { if (ownsContext(ticket, id)) { busy = false; render(); } }
   }
   function close() {
@@ -313,19 +352,19 @@ export function createProductAssistant({
   }
   async function act(action, body) {
     if (!chat || busy) return;
-    busy = true; transcriptKey = ""; render(); tell();
+    busy = true; render(); tell();
     const id = chat.id, ticket = generation;
     try {
       const next = await requestJson(`${api}/chats/${encodeURIComponent(id)}/${action}`, { method: "POST", body: { ...body, expectedRevision: chat.revision } });
       if (ticket === generation && chat?.id === id) await accept(next);
     } catch (error) { tell(error.message, true); await guard(refresh); }
-    finally { busy = false; transcriptKey = ""; render(); }
+    finally { busy = false; render(); }
   }
-  input.addEventListener("input", () => { draftRevision++; controls(); });
+  input.addEventListener("input", () => { draftRevision++; updateSend(); });
   input.addEventListener("keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); } });
   panel.addEventListener("keydown", event => { if (event.key === "Escape") { event.preventDefault(); close(); } });
   form.onsubmit = async event => {
-    event.preventDefault(); const text = input.value.trim(); if (!text || busy || active(chat) || !selected() || !hasContext() || !sourceReady()) return;
+    event.preventDefault(); const text = input.value.trim(); if (!text || send.disabled) return;
     const providerId = chat?.providerId || selected().providerId;
     const provider = runtime?.providers?.find(item => item.id === providerId);
     const acknowledgment = providerId === "opencode";
@@ -358,7 +397,7 @@ export function createProductAssistant({
       if (chat) await accept(await requestJson(`${api}/chats/${encodeURIComponent(chat.id)}/preferences`, { method: "PUT", body }));
       settings = await requestJson(`${api}/settings`, { method: "PUT", body: { providerId: body.providerId, aiModelId: body.aiModelId, modes: body.modes, reasoningEffort: body.reasoningEffort } });
       tell(`Switched to ${choice.name}.${wasActive ? " The current turn was stopped. Send a follow-up to continue." : " Conversation retained."}`);
-    } finally { busy = false; populateModels(); }
+    } finally { busy = false; populateModels(); if (messages.querySelector(".model-ai-empty")) render(); }
   });
 
   reasoningSelect.onchange = () => void guard(async () => {
@@ -370,7 +409,7 @@ export function createProductAssistant({
       if (chat) await accept(await requestJson(`${api}/chats/${encodeURIComponent(chat.id)}/preferences`, { method: "PUT", body }));
       settings = await requestJson(`${api}/settings`, { method: "PUT", body: { providerId: body.providerId, aiModelId: body.aiModelId, modes: body.modes, reasoningEffort } });
       tell("Reasoning level saved for your next message.");
-    } finally { busy = false; populateModels(); }
+    } finally { busy = false; populateModels(); if (messages.querySelector(".model-ai-empty")) render(); }
   });
 
   async function showSettings() {
@@ -400,7 +439,8 @@ export function createProductAssistant({
   }
   async function refreshProviders({ refresh = false } = {}) {
     runtime = await requestJson(aiStatusPath(productLabel.toLowerCase(), getSubjectId(), refresh), { timeoutMs: refresh ? 20_000 : 10_000 });
-    populateModels(); renderProviders(); modelPicker.sync();
+    populateModels(); renderProviders();
+    if (messages.querySelector(".model-ai-empty")) render();
     if (refresh && (runtime.healthy === false || runtime.providers?.some(provider => provider.catalogError))) {
       throw new Error(runtime.message || "Could not check available models. Try again.");
     }
@@ -473,7 +513,7 @@ export function createProductAssistant({
     open,
     async subjectChanged() {
       if (contextId === getSubjectId()) return;
-      generation++; chat = null; transcriptKey = ""; input.value = ""; tell(); clearTimeout(pollTimer); clearInterval(elapsedTimer); elapsedTimer = null; contextId = getSubjectId();
+      generation++; chat = null; input.value = ""; tell(); clearTimeout(pollTimer); clearInterval(elapsedTimer); elapsedTimer = null; contextId = getSubjectId();
       if (opened) await loadCurrentContext();
     },
   };

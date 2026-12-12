@@ -300,9 +300,11 @@ instance_auto_admin() (
   set +x
   local state response file="$SCHEMII_SECRET_DIRECTORY/instance_admin_credentials"
   local admin_credentials token temporary_file
-  # Disable curlrc and proxies, pin localhost to loopback, and never follow redirects.
+  # Use only this instance's trust file and directory, even if the host trusts
+  # another localhost certificate. Disable curlrc, proxies and redirects.
   local -a request=(curl -q --noproxy '*' --resolve "localhost:$SCHEMII_TEST_APP_PORT:127.0.0.1"
-    --proto '=https' --insecure --fail --silent --connect-timeout 2 --max-time 8)
+    --proto '=https' --cacert "$SCHEMII_TEST_TLS_CERTIFICATE" --capath "$SCHEMII_TLS_DIRECTORY"
+    --fail --silent --connect-timeout 2 --max-time 8)
   if ! state="$("${request[@]}" "$SCHEMII_STACK_ORIGIN/api/v1/auth/status" 2>/dev/null |
     python3 -c '
 import json, sys

@@ -9,8 +9,11 @@ import secrets
 import threading
 import time
 
+import anyio
+
 from schemii.common.api.errors import ApiProblem
 from schemii.schemoo.service import document, load_model, model_catalog, plan_query
+from .admission import join, run_cleanup, run_native
 
 
 def report_plan(services, owner, body, *, fresh=False, bounded=True):
@@ -70,65 +73,85 @@ def _materialize(console, owner, receipt, plan, limit, stopped):
 
 async def query_report(services, owner, body, request):
     started = time.monotonic()
-    model, plan = await asyncio.to_thread(report_plan, services, owner, body, fresh=True)
+    model, plan = await run_native(report_plan, services, owner, body, fresh=True)
     return await execute_prepared(services, owner, model, plan, body.explore.limit, request, started=started)
+
+
+async def reserve_read(console, owner, model, statements, **options):
+    """A late successful reservation still belongs to the cancelling request."""
+    if console is None:
+        raise ApiProblem(503, "console_unavailable", "Report execution is unavailable.")
+    reservation = asyncio.create_task(run_native(
+        console.reserve_read_target, owner, connection_id=model.connection_id,
+        database=model.database, namespace=model.namespace,
+        console_id=f"con_{secrets.token_hex(16)}", statements=statements, **options))
+    try:
+        return await asyncio.shield(reservation)
+    except asyncio.CancelledError:
+        async def retire():
+            try:
+                receipt = await reservation
+            except Exception:
+                return  # No reservation to retire.
+            await run_cleanup(console.cancel, owner, None, receipt.id)
+
+        await join(asyncio.create_task(retire()))
+        raise
+
+
+async def _stop_materializing(console, owner, receipt, work):
+    try:
+        await run_cleanup(console.cancel, owner, None, receipt.id)
+    finally:
+        try:
+            await work  # Includes the worker's final result closes.
+        except ApiProblem as error:
+            # Only the expected stop may be superseded by the caller's error.
+            if error.code not in {"report_cancelled", "postgres_console_cancelled"}:
+                raise
 
 
 async def execute_prepared(services, owner, model, plan, row_limit, request, *, started=None):
     """Execute trusted, server-compiled SQL and release its result before returning."""
+    # FastAPI has consumed the JSON body. Only materialized reports own this
+    # receiver. Streaming responses manage their own disconnect listeners.
+    async def listen():
+        while (await request.receive())["type"] != "http.disconnect":
+            continue
+        disconnected.cancel()
+
+    with anyio.CancelScope() as disconnected:
+        listener = asyncio.create_task(listen())
+        try:
+            return await _execute(services, owner, model, plan, row_limit, started)
+        finally:
+            listener.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait({listener})
+            if not listener.cancelled():
+                listener.result()
+    raise ApiProblem(499, "report_cancelled", "The report request was cancelled.")
+
+
+async def _execute(services, owner, model, plan, row_limit, started):
     started = time.monotonic() if started is None else started
     console = services.console
-    if console is None:
-        raise ApiProblem(503, "console_unavailable", "Report execution is unavailable.")
-    reservation = asyncio.create_task(asyncio.to_thread(
-        console.reserve_read_target, owner, connection_id=model.connection_id,
-        database=model.database, namespace=model.namespace,
-        console_id=f"con_{secrets.token_hex(16)}", statements=[plan["sql"]]))
-    try:
-        receipt = await asyncio.shield(reservation)
-    except asyncio.CancelledError:
-        # The thread may already have admitted a lease. Preserve its receipt so
-        # cancellation cannot leave a reserved execution consuming capacity.
-        try:
-            receipt = await asyncio.shield(reservation)
-        except Exception:
-            pass  # Reservation failed before returning an admitted execution.
-        else:
-            await asyncio.to_thread(console.cancel, owner, None, receipt.id)
-        raise
+    receipt = await reserve_read(console, owner, model, [plan["sql"]])
     stopped = threading.Event()
-    work = asyncio.create_task(asyncio.to_thread(
+    work = asyncio.create_task(run_native(
         _materialize, console, owner, receipt, plan, row_limit, stopped))
+    access = getattr(services, "report_access", None)
     try:
         while not work.done():
-            access = getattr(services, "report_access", None)
             if access is not None:
-                try:
-                    await asyncio.to_thread(access.check)
-                except Exception:
-                    stopped.set()
-                    await asyncio.to_thread(console.cancel, owner, None, receipt.id)
-                    await asyncio.shield(work)
-                    raise
-            if await request.is_disconnected():
-                stopped.set()
-                await asyncio.to_thread(console.cancel, owner, None, receipt.id)
-                break
-            await asyncio.wait({work}, timeout=0.1)
-        response = await asyncio.shield(work)
-        access = getattr(services, "report_access", None)
-        if access is not None:
-            await asyncio.to_thread(access.check)
-        response["elapsedMs"] = round((time.monotonic() - started) * 1000, 3)
-        return response
-    except asyncio.CancelledError:
+                await run_native(access.check)
+            await asyncio.wait({work}, timeout=0.1 if access is not None else None)
+    except BaseException:
         stopped.set()
-        try:
-            await asyncio.to_thread(console.cancel, owner, None, receipt.id)
-        finally:
-            # Cancelling the HTTP task must not orphan the worker's result lease.
-            try:
-                await asyncio.shield(work)
-            except Exception:
-                pass
+        await join(asyncio.create_task(_stop_materializing(console, owner, receipt, work)))
         raise
+    response = work.result()
+    if access is not None:
+        await run_native(access.check)
+    response["elapsedMs"] = round((time.monotonic() - started) * 1000, 3)
+    return response

@@ -80,15 +80,18 @@ test('discovery and turns share credential overlap guard; disconnect cancels dis
   const started = Promise.withResolvers();
   t.mock.method(globalThis, 'fetch', (_url, options) => new Promise((_resolve, reject) => {
     options.signal.addEventListener('abort', () => reject(new Error('private cancellation')), { once: true });
-    started.resolve();
+    started.resolve(options.signal);
   }));
   const pending = service.refreshModels(input());
-  await started.promise;
+  const signal = await started.promise;
   await assert.rejects(service.refreshModels(input()), { code: 'busy' });
   await assert.rejects(service.run({ ...input(), turnId: 'turn', modelId: 'gpt-4o-mini',
     context: { messages: [{ role: 'user', content: 'hello' }] },
   }, { emit: () => {} }), { code: 'busy' });
-  service.remove({ owner: 'alice', credentialId: 'personal' });
+  service.remove({ owner: 'alice', credentialId: 'personal', generation: 2 });
+  assert.equal(signal.aborted, false);
+  service.remove({ owner: 'alice', credentialId: 'personal', generation: 3 });
+  assert.equal(signal.aborted, true);
   const result = await pending;
   assert.equal(result.code, 'cancelled');
   assert.equal(await service.vault.read('alice', 'personal', 'openai'), undefined);

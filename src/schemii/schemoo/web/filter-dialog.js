@@ -52,7 +52,6 @@ export function openModelFilter(options, existing = null, returnTarget = null) {
     const selection = draft.selections?.[scope.id];
     if (selection && !scope.alternatives.some(a => a.id === selection.alternativeId)) delete draft.selections[scope.id];
     onChange?.({ structure: true });
-    options.redraw?.();
     dialog.close();
   }, true);
   const update = () => {
@@ -100,27 +99,26 @@ export function openModelFilter(options, existing = null, returnTarget = null) {
 }
 
 export function renderModelFilters(host, options) {
-  const redraw = () => renderModelFilters(host, options);
-  host.replaceChildren(helpHeading("Model filters", "scopes"), note("Required rules, fixed conditions, and report parameters. Open a filter to edit its inputs and source bindings."));
-  if (!options.draft.scopes?.length) host.append(note("No model filters yet. Add a fixed rule or a report parameter to control which records contribute to queries."));
+  host.replaceChildren(helpHeading("Model filters", "scopes"));
+  if (!options.draft.scopes?.length) host.append(note("No model filters yet. Add a fixed rule for every query or let report users supply a value."));
   for (const scope of options.draft.scopes || []) {
-    const title = button(scope.label, () => openModelFilter({ ...options, redraw }, scope, title));
+    const title = button(scope.label, () => openModelFilter(options, scope, title));
     title.classList.add("mf-filter-title");
     title.setAttribute("aria-label", `Open filter ${scope.label}`);
-    const edit = icon("edit", `Edit filter ${scope.label}`, () => openModelFilter({ ...options, redraw }, scope, edit));
+    const edit = icon("edit", `Edit filter ${scope.label}`, () => openModelFilter(options, scope, edit));
     const remove = icon("delete", `Delete scope ${scope.label}`, () => {
       if (!confirm(`Remove “${scope.label}”? This removes its restrictions from the model draft, not data from the database.`)) return;
       options.draft.scopes = options.draft.scopes.filter(s => s !== scope);
       delete options.draft.selections?.[scope.id];
       options.onSelect?.(null);
-      options.onChange?.({ structure: true }); redraw();
+      options.onChange?.({ structure: true });
     });
     const card = element("section", { className: "mf-filter-card", attrs: { "data-filter-id": scope.id } }, [element("header", {}, [title, edit, remove]), summary(scope, options.draft)]);
     const issue = modelFilterIssue(scope, options.draft, options.catalog);
     if (issue) card.append(element("p", { className: "warning mf-filter-issue", text: issue, attrs: {role: "status"} }));
     host.append(card);
   }
-  const add = button("Add model filter", () => openModelFilter({ ...options, redraw }, null, add), true);
+  const add = button("Add model filter", () => openModelFilter(options, null, add), true);
   add.setAttribute("aria-label", "Add model filter scope");
   host.append(add);
 }

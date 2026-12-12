@@ -1,6 +1,6 @@
 import { dimensionKey } from './chart-dimensions.js';
 
-const palette = ['#65a9ff', '#f4b942', '#71d49a', '#ba92f6', '#f7828c', '#55c5c2', '#efa66b', '#98b4ee', '#c3ce71', '#e49cca', '#8cd1ee', '#bba784'];
+const palette = ['#45e0c2', '#83baff', '#bc9aff', '#fb95b3', '#89d9fc', '#97df90', '#efa66b', '#98b4ee', '#c3ce71', '#e49cca', '#8cd1ee', '#bba784'];
 export const barColor = index => palette[index] || `hsl(${(index * 137.508) % 360} 65% 68%)`;
 const humanize = value => value.replace(/_/g, ' ').replace(/^./, letter => letter.toUpperCase());
 export function dimensionName(tile, index) {

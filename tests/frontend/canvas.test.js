@@ -504,26 +504,30 @@ test("relationship mode exposes graphical source and eligible target columns", (
     primaryKey: null,
     uniqueConstraints: [],
   };
+  let scans = 0;
   const targetTable = {
     name: "customers",
-    columns: [{ name: "id" }, { name: "email" }],
+    columns: [{ name: "id" }, { name: "email" }, { name: "name" }],
     primaryKey: { columns: ["id"] },
-    uniqueConstraints: [],
+    get uniqueConstraints() { scans++; return [{ columns: ["email"] }]; },
   };
   const sourceRow = new PointerTarget();
   const targetRow = new PointerTarget();
+  const uniqueRow = new PointerTarget();
   const invalidRow = new PointerTarget();
   canvas.catalog.tables = [sourceTable, targetTable];
   canvas.tableByName = new Map([[sourceTable.name, sourceTable], [targetTable.name, targetTable]]);
   canvas.columnRows.set("orders\u0000customer_id", { row: sourceRow, table: sourceTable, column: sourceTable.columns[0] });
   canvas.columnRows.set("customers\u0000id", { row: targetRow, table: targetTable, column: targetTable.columns[0] });
-  canvas.columnRows.set("customers\u0000email", { row: invalidRow, table: targetTable, column: targetTable.columns[1] });
+  canvas.columnRows.set("customers\u0000email", { row: uniqueRow, table: targetTable, column: targetTable.columns[1] });
+  canvas.columnRows.set("customers\u0000name", { row: invalidRow, table: targetTable, column: targetTable.columns[2] });
 
   canvas.setRelationshipMode({ enabled: true, source: { tableName: "orders", columnName: "customer_id" } });
 
   assert.equal(canvas.canvas.classList.contains("relationship-mode"), true);
   assert.equal(sourceRow.classList.contains("relationship-source"), true);
   assert.equal(targetRow.classList.contains("relationship-target"), true);
+  assert.equal(uniqueRow.classList.contains("relationship-target"), true);
   assert.equal(invalidRow.classList.contains("relationship-invalid"), true);
   assert.equal(targetRow.attributes.get("role"), "button");
   assert.equal(canvas.selectRelationshipColumn("customers", "id"), true);
@@ -532,6 +536,7 @@ test("relationship mode exposes graphical source and eligible target columns", (
   canvas.setRelationshipMode({ enabled: false });
   assert.equal(canvas.canvas.classList.contains("relationship-mode"), false);
   assert.equal(targetRow.attributes.has("role"), false);
+  assert.equal(scans, 1, "relationship targets share one unique key index per table");
 });
 
 test("key mode preserves ordered same-table graphical column selection", () => {

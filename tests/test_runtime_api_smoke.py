@@ -1,4 +1,4 @@
-"""Synthetic protocol/ownership controls; no deployment or device execution."""
+"""Synthetic protocol/ownership controls; no live deployment."""
 
 from __future__ import annotations
 
@@ -149,7 +149,7 @@ def test_common_entrypoint_exercises_real_shapes_and_shared_fixture_without_doma
     client = FakeClient(value)
     result = smoke.smoke(client, value)
     assert result["passed"] and result["session_cleanup"] == "verified"
-    assert result["device_lifecycle_acceptance"] == "pending"
+    assert result["lifecycle_acceptance"] == "pending"
     assert [call[1] for call in client.calls][-2:] == [
         "/api/v1/auth/logout",
         "/api/v1/auth/me",
@@ -249,8 +249,8 @@ def test_transport_reuses_existing_client_with_ca_cookie_isolation_and_no_redire
     monkeypatch.setattr(
         urllib.request, "build_opener", lambda *args: handlers.append(args)
     )
-    first = smoke.Client("https://phone-fixture.invalid", ca_file="owned-ca.crt")
-    second = smoke.Client("https://desktop-fixture.invalid")
+    first = smoke.Client("https://private-ca-fixture.invalid", ca_file="owned-ca.crt")
+    second = smoke.Client("https://system-ca-fixture.invalid")
     assert isinstance(first, smoke.qa.Client) and isinstance(second, smoke.qa.Client)
     assert contexts == ["owned-ca.crt", None]
     assert handlers[0][0].cookiejar is not handlers[1][0].cookiejar

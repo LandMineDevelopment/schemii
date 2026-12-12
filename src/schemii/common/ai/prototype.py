@@ -127,8 +127,9 @@ def cancel(login_id: str, request: Request, principal: Principal = Depends(get_c
 @router.delete("/api/v1/ai/prototype/credentials")
 def disconnect(request: Request, principal: Principal = Depends(get_current_principal)):
     _, store = _services(request)
-    store.delete(principal.user_id, "codex-prototype")
     runtime = request.app.state.ai_service.runtime
     if runtime is not None:
         runtime.disconnect(principal.user_id, "codex-prototype")
+    else:
+        store.delete(principal.user_id, "codex-prototype")
     return {"status": "disconnected"}

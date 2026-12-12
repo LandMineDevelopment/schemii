@@ -7,14 +7,13 @@ import secrets
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Callable, Iterator, Protocol
 
 from schemii.common.postgres.console.execution import ConsoleQueryResult
 from schemii.common.postgres.console.models import (
     ConsoleExecution,
     ConsoleResultColumn,
-    ConsoleResultPage,
     ConsoleResultSummary,
     ConsoleTransaction,
 )
@@ -70,6 +69,7 @@ class ConsoleExecutionRecord:
     page_size: int
     backend_pid: int | None = None
     cancel_requested: bool = False
+    report_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +118,7 @@ class ConsoleRepository(Protocol):
         page_size: int,
         now: datetime,
         *,
+        report_only: bool = False,
         transaction_id: str | None = None,
         expected_transaction_revision: int | None = None,
         transaction_expires_at: datetime | None = None,
@@ -195,17 +196,9 @@ class ConsoleRepository(Protocol):
 
     def get(self, owner_id: str, execution_id: str) -> ConsoleExecutionRecord: ...
 
-    def request_cancel(self, owner_id: str, execution_id: str, now: datetime) -> ConsoleExecutionRecord: ...
+    def is_shared_report_execution(self, execution_id: str) -> bool: ...
 
-    def page(
-        self,
-        owner_id: str,
-        workspace_id: str,
-        execution_id: str,
-        result_id: str,
-        cursor: str | None,
-        now: datetime,
-    ) -> ConsoleResultPage: ...
+    def request_cancel(self, owner_id: str, execution_id: str, now: datetime) -> ConsoleExecutionRecord: ...
 
     def close_result(
         self,
@@ -283,7 +276,6 @@ class InMemoryConsoleRepository:
         self._records: dict[str, ConsoleExecutionRecord] = {}
         self._transactions: dict[str, ConsoleTransactionRecord] = {}
         self._results: dict[str, _StoredResult] = {}
-        self._cursors: dict[str, tuple[str, int, datetime, bool]] = {}
         self._saved_queries: dict[str, tuple[str, ConsoleSavedQuery]] = {}
         self._history: list[tuple[str, str, ConsoleHistoryEntry]] = []
         self._settings: dict[str, tuple[int, int]] = {}
@@ -377,7 +369,7 @@ class InMemoryConsoleRepository:
 
     def reserve(
         self, owner_id, workspace_id, console_id, workspace_revision, target,
-        statements, page_size, now, *, transaction_id=None,
+        statements, page_size, now, *, report_only=False, transaction_id=None,
         expected_transaction_revision=None, transaction_expires_at=None,
     ):
         with self._lock:
@@ -433,6 +425,7 @@ class InMemoryConsoleRepository:
                 target=target,
                 statements=statements,
                 page_size=page_size,
+                report_only=report_only,
             )
             self._records[identifier] = record
             if transaction_record is not None:
@@ -568,10 +561,6 @@ class InMemoryConsoleRepository:
         }
         for identifier in expired_results:
             self._results.pop(identifier, None)
-        self._cursors = {
-            token: value for token, value in self._cursors.items()
-            if value[0] not in expired_results and value[2] > now
-        }
 
     def claim(self, owner_id, execution_id, now):
         with self._lock:
@@ -683,6 +672,11 @@ class InMemoryConsoleRepository:
         with self._lock:
             return self._record(owner_id, execution_id)
 
+    def is_shared_report_execution(self, execution_id):
+        with self._lock:
+            record = self._records.get(execution_id)
+            return record is not None and record.report_only
+
     def request_cancel(self, owner_id, execution_id, now):
         with self._lock:
             record = self._record(owner_id, execution_id)
@@ -707,23 +701,6 @@ class InMemoryConsoleRepository:
             )
             self._records[execution_id] = updated
             return updated
-
-    def page(self, owner_id, workspace_id, execution_id, result_id, cursor, now):
-        with self._lock:
-            record = self._record(owner_id, execution_id)
-            if record.execution.workspace_id != workspace_id:
-                raise ConsoleNotFoundError()
-            result = self._result(execution_id, result_id, now)
-            offset = 0
-            if cursor is not None:
-                try:
-                    cursor_result, offset, expires_at, consumed = self._cursors[cursor]
-                except KeyError as error:
-                    raise ConsoleResultGoneError() from error
-                if consumed or cursor_result != result_id or expires_at <= now:
-                    raise ConsoleResultGoneError()
-                self._cursors[cursor] = (cursor_result, offset, expires_at, True)
-            raise ConsoleResultGoneError()
 
     def close_result(self, owner_id, workspace_id, execution_id, result_id, now):
         with self._lock:
@@ -877,6 +854,7 @@ class InMemoryConsoleRepository:
             "page_size": record.page_size,
             "backend_pid": record.backend_pid,
             "cancel_requested": record.cancel_requested,
+            "report_only": record.report_only,
             **changes,
         }
         return ConsoleExecutionRecord(**values)
@@ -1048,7 +1026,7 @@ class PostgresConsoleRepository:
 
     def reserve(
         self, owner_id, workspace_id, console_id, workspace_revision, target,
-        statements, page_size, now, *, transaction_id=None,
+        statements, page_size, now, *, report_only=False, transaction_id=None,
         expected_transaction_revision=None, transaction_expires_at=None,
     ):
         identifier = f"cex_{secrets.token_hex(16)}"
@@ -1085,9 +1063,10 @@ class PostgresConsoleRepository:
                     INSERT INTO schemii.console_executions (
                         id, owner_id, workspace_id, console_id, workspace_revision,
                         connection_id, connection_revision, database_name, namespace,
-                        transaction_id, status, statements, page_size, created_at, updated_at, connection_owner_id
+                        transaction_id, status, statements, page_size, created_at, updated_at, connection_owner_id,
+                        report_only
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
-                              %s, 'reserved', %s::jsonb, %s, %s, %s, %s)
+                              %s, 'reserved', %s::jsonb, %s, %s, %s, %s, %s)
                     RETURNING *
                     """,
                     (
@@ -1095,6 +1074,7 @@ class PostgresConsoleRepository:
                         workspace_revision, target.connection_id,
                         target.connection_revision, target.database, target.namespace,
                         transaction_id, json.dumps(statements), page_size, now, now, target.connection_owner_id or owner_id,
+                        report_only,
                     ),
                 )
                 record = self._record_from_row(cursor.fetchone())
@@ -1348,6 +1328,13 @@ class PostgresConsoleRepository:
                     raise ConsoleNotFoundError()
                 return self._record_from_row(row, summaries=self._summaries(cursor, execution_id))
 
+    def is_shared_report_execution(self, execution_id):
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT report_only FROM schemii.console_executions WHERE id = %s", (execution_id,))
+                row = cursor.fetchone()
+                return row is not None and row["report_only"]
+
     def request_cancel(self, owner_id, execution_id, now):
         with self._transaction() as connection:
             with connection.cursor() as cursor:
@@ -1370,26 +1357,6 @@ class PostgresConsoleRepository:
                     (now, owner_id, execution_id),
                 )
                 return self._record_from_row(cursor.fetchone())
-
-    def page(self, owner_id, workspace_id, execution_id, result_id, cursor, now):
-        with self._transaction() as connection:
-            with connection.cursor() as db_cursor:
-                self._owned_execution(db_cursor, owner_id, workspace_id, execution_id)
-                db_cursor.execute(
-                    """
-                    SELECT * FROM schemii.console_results
-                    WHERE id = %s AND execution_id = %s
-                    FOR UPDATE
-                    """,
-                    (result_id, execution_id),
-                )
-                result = db_cursor.fetchone()
-                if result is None or result["closed_at"] is not None or result["expires_at"] <= now:
-                    raise ConsoleResultGoneError()
-                # Raw values are process-bound data-plane state. The repository
-                # verifies ownership/lifecycle only and can never reconstruct a
-                # page from metadata.
-                raise ConsoleResultGoneError()
 
     def close_result(self, owner_id, workspace_id, execution_id, result_id, now):
         with self._transaction() as connection:
@@ -1674,6 +1641,7 @@ class PostgresConsoleRepository:
             statements=tuple(row["statements"]), page_size=int(row["page_size"]),
             backend_pid=row["backend_pid"],
             cancel_requested=bool(row["cancel_requested"]),
+            report_only=row.get("report_only", row["workspace_id"] is None),
         )
 
     @staticmethod

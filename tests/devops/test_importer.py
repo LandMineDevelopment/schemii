@@ -136,6 +136,8 @@ def selected(root):
     [
         ("passed", ("passed",), "passed", 1),
         ("failed", ("failed",), "failed", 1),
+        ("incomplete", ("passed",), None, 1),
+        ("incomplete", ("skipped",), "passed", 1),
         ("incomplete", ("failed", "passed"), "passed", 2),
         ("feedback-passed", ("passed",), "passed", 1),
         ("cancelled", ("cancelled",), "cancelled", 0),
@@ -155,10 +157,52 @@ def test_original_states(tmp_path, status, attempts, terminal, count):
     run = p["body"]["rows"]["ci_runs"][0]
     assert run["outcome"] == status and run["dirty"] is True
     assert run["base_sha"] is run["policy_sha256"] is run["cohort_key"] is None
-    assert len(p["body"]["rows"]["test_attempts"]) == count
+    observed = p["body"]["rows"]["test_attempts"]
+    assert len(observed) == count
+    assert sorted((a["attempt_number"], a["outcome"]) for a in observed) == list(
+        enumerate(attempts[:count])
+    )
     assert run["acceptance"] is (status == "passed")
     if status == "feedback-passed":
         assert run["completeness"] == "complete" and not run["acceptance"]
+    if not terminal:
+        assert "missing-terminal-or-cases" in p["body"]["gaps"]
+
+
+@pytest.mark.parametrize("status", ["passed", "failed", "incomplete"])
+@pytest.mark.parametrize("damage", ["early-footer", "after-pass", "late-plan"])
+def test_import_rejects_impossible_order_without_a_saved_summary(
+    tmp_path, status, damage
+):
+    _, _, records = fixture_input(tmp_path, status=status, saved_summary=False)
+    start, plan, first, end = records
+    if damage == "early-footer":
+        records = [start, plan, end, first]
+    elif damage == "after-pass":
+        records.insert(-1, dict(first, attempt=1, outcome="failed"))
+    else:
+        records = [start, first, plan, end]
+    (tmp_path / "run/command-00/timing.jsonl").write_text(
+        "".join(json.dumps(v) + "\n" for v in records)
+    )
+    with pytest.raises(ValueError, match="timing"):
+        selected(tmp_path)
+
+
+def test_import_preserves_interleaved_node_success_and_skip(tmp_path):
+    _, _, records = fixture_input(tmp_path, saved_summary=False)
+    records[0]["planned"] = None
+    second = {"test_id": "c" * 64}
+    records[-1:-1] = [
+        records[1] | second,
+        dict(records[2], **second, outcome="skipped", skip="declared-or-runtime"),
+    ]
+    (tmp_path / "run/command-00/timing.jsonl").write_text(
+        "".join(json.dumps(v) + "\n" for v in records)
+    )
+    rows = selected(tmp_path)["body"]["rows"]
+    assert rows["ci_runs"][0]["acceptance"] is True
+    assert sorted(a["outcome"] for a in rows["test_attempts"]) == ["passed", "skipped"]
 
 
 def test_missing_summary_and_original_unstarted(tmp_path):

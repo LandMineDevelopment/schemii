@@ -21,7 +21,7 @@ export function createAsyncValueSelect({
   const id = `ui-async-value-select-${++sequence}`;
   let selected = new Set(multiple ? (Array.isArray(value) ? value : value == null ? [] : [value]) : value == null ? [] : [value]);
   const labels = new Map();
-  let options = [], active = -1, open = false, destroyed = false, request = 0, timer;
+  let options = [], active = -1, open = false, destroyed = false, request = 0, timer, pending;
   const root = doc.createElement("div");
   root.className = "ui-async-value-select";
   const chips = doc.createElement("div");
@@ -156,20 +156,30 @@ export function createAsyncValueSelect({
     list.setAttribute("aria-busy", "true");
     status("Loading values…");
     try {
-      const result = await loadOptions(search);
+      // A model selector may return a cancellable task through the existing
+      // loadOptions adapter. Plain arrays and promises remain supported.
+      pending = loadOptions(search);
+      const result = await pending;
       if (destroyed || !open || token !== request) return;
       options = uniqueValueOptions(result);
+      for (const value of labels.keys()) if (!selected.has(value)) labels.delete(value);
       options.forEach(option => labels.set(option.value, option.label));
       renderChips(); renderOptions();
     } catch (error) {
       if (!destroyed && open && token === request) status(error?.message || "Could not load values. Search again to retry.");
     } finally {
-      if (token === request) list.setAttribute("aria-busy", "false");
+      if (token === request) { pending = null; list.setAttribute("aria-busy", "false"); }
     }
   }
   const outside = event => { if (!root.contains(event.target) && !list.contains(event.target)) close(); };
+  function onVisibility() { if (doc.hidden) close(); }
+  function cancelLoad() {
+    clearTimeout(timer); request += 1;
+    pending?.abort?.(); pending = null;
+  }
   function listen(add) {
     const method = add ? "addEventListener" : "removeEventListener";
+    doc[method]("visibilitychange", onVisibility);
     doc[method]("pointerdown", outside, true);
     doc[method]("scroll", position, true);
     win[method]("resize", position);
@@ -177,7 +187,7 @@ export function createAsyncValueSelect({
     win.visualViewport?.[method]("scroll", position);
   }
   function close() {
-    clearTimeout(timer); request += 1;
+    cancelLoad();
     if (open) {
       open = false; listen(false);
       if (typeof list.hidePopover === "function" && list.matches(":popover-open")) list.hidePopover();
@@ -188,7 +198,7 @@ export function createAsyncValueSelect({
     input.removeAttribute("aria-activedescendant");
     restoreInput();
   }
-  function show() {
+  function show(loadInitial = true) {
     if (destroyed || open) return;
     (root.closest("dialog[open]") || doc.body).append(list);
     open = true;
@@ -197,7 +207,7 @@ export function createAsyncValueSelect({
     toggle.setAttribute("aria-expanded", "true");
     list.hidden = false;
     if (typeof list.showPopover === "function") list.showPopover();
-    listen(true); load(""); position();
+    listen(true); if (loadInitial) load(""); position();
   }
   // Focus alone deliberately does not reopen after selecting a value.
   input.addEventListener("click", show);
@@ -205,9 +215,9 @@ export function createAsyncValueSelect({
     event.stopPropagation();
     if (destroyed) return;
     const query = input.value;
-    if (!open) show();
+    if (!open) show(false);
     input.value = query;
-    clearTimeout(timer); request += 1;
+    cancelLoad();
     options = []; active = -1; input.removeAttribute("aria-activedescendant");
     status("Loading values…");
     timer = setTimeout(() => load(query), 200);

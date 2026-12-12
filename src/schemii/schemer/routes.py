@@ -1,8 +1,11 @@
 """Model-driven report planning and bounded execution."""
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from typing import Annotated
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemoo.routes import api_errors
+from .admission import run_native
 from .models import ReportQuery
 from .service import query_report, report_plan
 
@@ -22,15 +25,18 @@ def plan_report(body: ReportQuery, request: Request,
 async def run_report(body: ReportQuery, request: Request,
                      principal: Principal = Depends(get_current_principal)) -> dict:
     with api_errors():
-        return await query_report(owned_report_services(request, principal.user_id, body.model_id), principal.user_id, body, request)
+        services = await run_native(owned_report_services, request, principal.user_id, body.model_id)
+        return await query_report(services, principal.user_id, body, request)
 
 
 # Dashboard queries accept saved tile IDs, not client-authored SQL or models.
-import asyncio
 from pydantic import Field
 from schemii.schemoo.models import Contract, ScopeSelection
 from schemii.common.api.errors import ApiProblem
-from .dashboard_routes import dashboard_errors
+from .dashboard_routes import dashboard_errors, report_planning
+from .viewer import (check_viewer_parameter, parameter_lookup_errors, project_viewer_dashboard,
+                     viewer_control, viewer_planning, viewer_scopes)
+from .streaming import viewer_plan
 from .tile_queries import DashboardPlanning, tile_plan
 from .access import prepare_dashboard, owned_report_services
 
@@ -47,19 +53,26 @@ def _dashboard(request, owner, dashboard_id, body, *, export=False):
     if dashboard.revision != body.expected_revision:
         raise ApiProblem(409, "dashboard_revision_conflict", "This dashboard changed. Reload it before running this tile.",
                          details={"currentRevision": dashboard.revision})
-    if getattr(body, "selections", None) is not None:
-        dashboard = dashboard.model_copy(update={"selections": body.selections})
-    return dashboard, services
+    planning = None
+    if permissions["edit"]:
+        if body.selections is not None:
+            dashboard = dashboard.model_copy(update={"selections": body.selections})
+    elif body.selections or dashboard.selections:
+        with report_planning(permissions):
+            planning = viewer_planning(services, owner, dashboard, body.selections)
+            dashboard = planning.dashboard
+    return dashboard, services, permissions, planning
 
 
 @router.post("/dashboards/{dashboard_id}/tiles/{tile_id}/plan")
 def plan_tile(dashboard_id: str, tile_id: str, body: TileRequest, request: Request,
               principal: Principal = Depends(get_current_principal)) -> dict:
     with dashboard_errors():
-        dashboard, services = _dashboard(request, principal.user_id, dashboard_id, body)
-        _, plan = tile_plan(services, principal.user_id, dashboard, tile_id,
-                            selection=body.selection)
-        return plan
+        dashboard, services, permissions, planning = _dashboard(request, principal.user_id, dashboard_id, body)
+        with report_planning(permissions):
+            _, plan = tile_plan(services, principal.user_id, dashboard, tile_id,
+                                selection=body.selection, planning=planning)
+        return plan if permissions["edit"] else viewer_plan(plan)
 
 
 @router.post("/dashboards/{dashboard_id}/tiles/{tile_id}/executions")
@@ -88,9 +101,11 @@ async def stream_tile(dashboard_id: str, tile_id: str, body: TileRequest, reques
                       principal: Principal = Depends(get_current_principal)):
     from .streaming import response
     with dashboard_errors():
-        dashboard, services = await asyncio.to_thread(_dashboard, request, principal.user_id, dashboard_id, body)
-        model, plan = await asyncio.to_thread(tile_plan, services, principal.user_id, dashboard,
-                                              tile_id, selection=body.selection, fresh=True)
+        dashboard, services, permissions, planning = await run_native(
+            _dashboard, request, principal.user_id, dashboard_id, body)
+        with report_planning(permissions):
+            model, plan = await run_native(tile_plan, services, principal.user_id, dashboard,
+                                          tile_id, selection=body.selection, fresh=True, planning=planning)
         return response(services, principal.user_id, model, [{"tileId": tile_id, "plan": plan}])
 
 
@@ -99,24 +114,26 @@ async def stream_dashboard(dashboard_id: str, body: DashboardExecutionRequest, r
                            principal: Principal = Depends(get_current_principal)):
     from .streaming import response
     with dashboard_errors():
-        dashboard, services = await asyncio.to_thread(_dashboard, request, principal.user_id, dashboard_id, body)
+        dashboard, services, permissions, planning = await run_native(
+            _dashboard, request, principal.user_id, dashboard_id, body)
         maximum = min(20, services.admin_config.console.maximum_statements_per_run)
         if len(dashboard.tiles) > maximum:
             raise ApiProblem(422, "dashboard_tile_execution_limit",
                              f"A dashboard can run at most {maximum} tiles together.")
         tiles, errors, model = [], [], None
-        planning = DashboardPlanning(services, principal.user_id, dashboard)
+        planning = planning or DashboardPlanning(services, principal.user_id, dashboard)
         for tile in dashboard.tiles:
             try:
-                model, plan = await asyncio.to_thread(tile_plan, services, principal.user_id,
-                                                      dashboard, tile.id, planning=planning)
+                with report_planning(permissions):
+                    model, plan = await run_native(tile_plan, services, principal.user_id,
+                                                 dashboard, tile.id, planning=planning)
             except ApiProblem as error:
                 if error.status_code != 422:
                     raise
                 errors.append({"tileId": tile.id, "message": error.message, "code": error.code})
                 continue
             tiles.append({"tileId": tile.id, "plan": plan})
-        await asyncio.to_thread(planning.check_current)
+        await run_native(planning.check_current)
         return response(services, principal.user_id, model, tiles, errors)
 
 
@@ -125,9 +142,9 @@ async def stream_report(body: ReportQuery, request: Request,
                         principal: Principal = Depends(get_current_principal)):
     from .streaming import response
     with api_errors():
-        services = owned_report_services(request, principal.user_id, body.model_id)
-        model, plan = await asyncio.to_thread(report_plan, services, principal.user_id, body,
-                                              fresh=True, bounded=False)
+        services = await run_native(owned_report_services, request, principal.user_id, body.model_id)
+        model, plan = await run_native(report_plan, services, principal.user_id, body,
+                                      fresh=True, bounded=False)
         return response(services, principal.user_id, model, [{"tileId": "report", "plan": plan}])
 
 
@@ -147,9 +164,11 @@ async def export_tile(dashboard_id: str, tile_id: str, request: Request,
                 body = TileRequest.model_validate(await request.json())
         except (ValidationError, ValueError, KeyError, IndexError) as error:
             raise ApiProblem(422, "invalid_export_request", "Supply the dashboard revision and optional selection.") from error
-        dashboard, services = await asyncio.to_thread(_dashboard, request, principal.user_id, dashboard_id, body, export=True)
-        model, plan = await asyncio.to_thread(tile_plan, services, principal.user_id, dashboard,
-                                              tile_id, selection=body.selection, fresh=True)
+        dashboard, services, permissions, planning = await run_native(
+            _dashboard, request, principal.user_id, dashboard_id, body, export=True)
+        with report_planning(permissions):
+            model, plan = await run_native(tile_plan, services, principal.user_id, dashboard,
+                                          tile_id, selection=body.selection, fresh=True, planning=planning)
         return response(services, principal.user_id, model, [{"tileId": tile_id, "plan": plan}], export=True)
 
 
@@ -158,16 +177,18 @@ async def export_report(body: ReportQuery, request: Request,
                         principal: Principal = Depends(get_current_principal)):
     from .streaming import response
     with api_errors():
-        services = owned_report_services(request, principal.user_id, body.model_id)
-        model, plan = await asyncio.to_thread(report_plan, services, principal.user_id, body,
-                                              fresh=True, bounded=False)
+        services = await run_native(owned_report_services, request, principal.user_id, body.model_id)
+        model, plan = await run_native(report_plan, services, principal.user_id, body,
+                                      fresh=True, bounded=False)
         return response(services, principal.user_id, model,
                         [{"tileId": "report", "plan": plan}], export=True)
 
 
 @router.get("/dashboards/{dashboard_id}/context")
 def dashboard_context(dashboard_id: str, request: Request,
-                      principal: Principal = Depends(get_current_principal)):
+                      principal: Principal = Depends(get_current_principal),
+                      include_dashboard: Annotated[bool, Query(alias="includeDashboard")] = False) -> dict:
+    """Optionally include the selected dashboard using this context's authorization and catalog."""
     from schemii.schemoo.service import load_model, model_catalog, document
     with dashboard_errors():
         dashboard, services, permissions = prepare_dashboard(request, principal.user_id, dashboard_id)
@@ -175,7 +196,19 @@ def dashboard_context(dashboard_id: str, request: Request,
         # dashboard update when its saved model revision is stale.
         model = load_model(services, principal.user_id, dashboard.model_id)
         catalog = model_catalog(services, principal.user_id, model, fresh=True)
-        return {"model": document(model), "catalog": catalog, "permissions": permissions}
+        if permissions["edit"]:
+            source = document(model)
+        else:
+            source = model.model_dump(include={"id", "name", "database", "namespace", "revision"})
+            if include_dashboard:
+                dashboard, scopes = project_viewer_dashboard(model, dashboard, catalog)
+            else:
+                scopes = viewer_scopes(model, dashboard, catalog)
+            source["definition"] = {"scopes": [viewer_control(model, scope) for scope in scopes]}
+        context = {"model": source, "catalog": catalog, "permissions": permissions}
+        if include_dashboard:
+            context["dashboard"] = dashboard
+        return context
 
 
 from schemii.schemoo.routes import ParameterValuesRequest
@@ -187,11 +220,20 @@ async def dashboard_parameter_values(dashboard_id: str, body: ParameterValuesReq
     from schemii.schemoo.service import load_model, model_catalog, domain_query
     from .service import execute_prepared
     with dashboard_errors():
-        dashboard, services, _ = await asyncio.to_thread(prepare_dashboard, request, principal.user_id, dashboard_id)
-        model = await asyncio.to_thread(load_model, services, principal.user_id, dashboard.model_id, body.expected_revision)
+        dashboard, services, permissions = await run_native(
+            prepare_dashboard, request, principal.user_id, dashboard_id)
+        model = await run_native(load_model, services, principal.user_id, dashboard.model_id, body.expected_revision)
         scope = next((item for item in model.definition.scopes if item.id == body.scope_id), None)
         if scope is None or (scope.requirement == "optional" and scope.id not in dashboard.optional_filters):
             raise ApiProblem(403, "report_parameter_forbidden", "This filter is not available on the dashboard.")
-        catalog = await asyncio.to_thread(model_catalog, services, principal.user_id, model, fresh=True)
-        plan = domain_query(catalog, model, body)
-        return await execute_prepared(services, principal.user_id, model, plan, 100, request)
+        if not permissions["edit"] and model.revision != dashboard.model_revision:
+            raise ApiProblem(409, "model_revision_conflict", "Ask the report owner to update this dashboard.")
+        with parameter_lookup_errors(permissions):
+            catalog = await run_native(model_catalog, services, principal.user_id, model, fresh=True)
+            if not permissions["edit"]:
+                check_viewer_parameter(viewer_scopes(model, dashboard, catalog), body)
+            plan = await run_native(domain_query, catalog, model, body)
+            result = await execute_prepared(services, principal.user_id, model, plan, 100, request)
+        if permissions["edit"]:
+            return result
+        return {key: result[key] for key in ("rows", "limitReached", "rowLimit", "elapsedMs")}

@@ -28,8 +28,14 @@ also works.
 tests use built-in Node modules. Default pytest discovery includes `tests/` and
 the deterministic provisioning, cleanup and
 native-agent regressions under `testing/`, once each. No launcher rebuild is needed
-for these checks. PostgreSQL cases report skips unless their explicit integration
-credentials are supplied; live browser specs and load experiments are separate
+for these checks. Both `./ci.sh --feedback` and
+`python scripts/test-changes.py --feedback` remove the metadata and source
+database pairs and the [five DevOps PostgreSQL opt-ins](../docs/testing-feedback.md#during-development)
+before discovery. Complete runs isolate the same deterministic steps. Only the
+integration command receives the endpoint pairs, and DevOps fixtures remain
+opt-in through direct test invocation. Clear these variables for offline work
+when invoking pytest or `scripts/ci/python-tests.py` directly.
+Live browser specs and load experiments are separate
 commands, never implicit pytest discovery. Launcher subprocess tests still acquire
 the shared deployment lease; wait for active manual QA to finish before running
 the broad command.
@@ -47,13 +53,15 @@ checks, reviewers inspect their actual evidence, and a handoff or merge does not
 justify another local full suite. Private source-bound receipts retain failed,
 blocked and pending layers; a successful feedback command is not acceptance.
 
-Full database acceptance requires an explicitly provisioned disposable external
-PostgreSQL database, `SCHEMII_TEST_METADATA_DSN` and
-`SCHEMII_TEST_METADATA_PASSWORD`. The integration suite creates and removes owned
-schemas; never point it at user data or the launcher's private metadata database.
+Full database acceptance requires both endpoint pairs below before integration
+can start. A missing or blank value blocks the lane after deterministic checks.
+Set `SCHEMII_TEST_METADATA_DSN` and `SCHEMII_TEST_METADATA_PASSWORD` for a
+disposable external PostgreSQL metadata database. The integration suite creates
+and removes owned schemas. Keep it away from user data and the launcher's
+private metadata database.
 The assembled metadata saturation/recovery case also requires
 `SCHEMII_TEST_SOURCE_DSN` and `SCHEMII_TEST_SOURCE_PASSWORD` for a separately
-provisioned disposable source PostgreSQL endpoint. Its role needs `CREATE DATABASE`
+provisioned disposable source PostgreSQL endpoint. Its role needs `CREATEDB`
 so the case can create and remove its UUID-owned source database. A different
 database on the metadata host/port is insufficient: the application deliberately
 blocks that entire endpoint as a query target. These request-composition checks
@@ -61,11 +69,13 @@ do not establish served HTTPS, lifespan, native UI or deployment capacity accept
 Browser acceptance requires an owned test account through private
 `SCHEMII_E2E_CREDENTIALS_FILE` or explicit environment credentials, or explicit
 `SCHEMII_E2E_BOOTSTRAP=1` consent on a fresh disposable stack. It runs the selected
-desktop and Android shards and, where selected, isolated backup recovery. The
-local runner retains one mode-0600 bootstrap credential file privately for all
-shards and later explicit reuse. It never adopts an existing administrator; do
-not share that credential file with report evidence. The
-coordinator schedules this work, waits for manual QA leases to release, and uses
+desktop and touch Chromium shards and, where selected, isolated backup recovery.
+The `android-chromium` project uses Playwright's Pixel 7 browser emulation.
+Both browser profiles target the same server. The local runner retains one
+mode-0600 bootstrap credential file privately for all shards and later explicit
+reuse. It never adopts an existing administrator. Keep that credential file
+separate from report evidence. The coordinator schedules this work, waits for
+manual QA leases to release, and uses
 `./start.sh` as the only application lifecycle command. Keep account state,
 screenshots, traces and receipts private. Missing prerequisites remain blocked
 rather than silently skipped; there are no hosted artifact uploads or required

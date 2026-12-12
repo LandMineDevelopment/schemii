@@ -78,6 +78,15 @@ def _response(
     )
 
 
+def report_capacity_response(request: Request) -> JSONResponse:
+    return _response(
+        request,
+        ApiProblem(503, "report_capacity_exceeded", "Reports are busy. Try again shortly.",
+                   retryable=True),
+        headers={"Retry-After": "1"},
+    )
+
+
 def metadata_storage_error_response(
     request: Request, error: MetadataStorageUnavailableError
 ) -> JSONResponse:

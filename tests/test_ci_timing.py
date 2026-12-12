@@ -450,6 +450,73 @@ def test_duplicate_or_missing_retry_index_is_not_complete_evidence():
             summarize(records(*values))
 
 
+@pytest.mark.parametrize(
+    "order",
+    [
+        (1, 0, 2, 3),  # late start
+        (0, 2, 1, 3),  # attempt before its plan
+        (0, 1, 3, 2),  # attempt after footer
+        (0, 3, 1),  # plan after footer, even for an incomplete stream
+        (0, 1, 0, 2, 3),
+        (0, 1, 1, 2, 3),
+        (0, 1, 2, 3, 3),
+    ],
+)
+def test_timing_requires_ordered_lifecycle_even_for_partial_evidence(order):
+    raw = records(attempt(0, "passed"))
+    with pytest.raises(ValueError):
+        summarize([raw[i] for i in order])
+
+
+@pytest.mark.parametrize("outcome", ["passed", "skipped", "cancelled", "not-run"])
+def test_only_failures_and_timeouts_can_be_retried(outcome):
+    with pytest.raises(ValueError, match="attempt"):
+        summarize(records(attempt(0, outcome), attempt(1, "failed")))
+
+
+def test_retry_must_stay_with_its_case_and_cannot_continue_past_recovery():
+    failed, recovered = attempt(0, "failed"), attempt(1, "passed")
+    for change in ({"source_id": "3" * 64}, {"source_line": 2}):
+        with pytest.raises(ValueError, match="attempt"):
+            summarize(records(failed, recovered | change))
+    with pytest.raises(ValueError, match="attempt"):
+        summarize(records(failed, recovered, attempt(2, "passed")))
+
+
+def test_node_can_plan_more_cases_after_observing_an_attempt():
+    start, plan, first, end = records(attempt(0, "passed"))
+    second = {"test_id": "3" * 64}
+    raw = [start | {"planned": None}, plan, first, plan | second, first | second, end]
+    node = [dict(value, lane="node", project="none", shard=0) for value in raw]
+    result = summarize(node)
+    assert result["complete"] and result["first_attempt_passes"] == 2
+    partial = summarize(node[:-2])
+    assert not partial["complete"] and partial["missing"] == 1
+    assert partial["first_attempt_passes"] == 1 and partial["wall_ms"] is None
+    with pytest.raises(ValueError):
+        summarize([*node[:3], node[4], node[3], node[5]])
+    with pytest.raises(ValueError, match="late timing plan"):
+        summarize(raw)
+
+
+def test_timeout_retry_preserves_other_case_and_first_attempt_denominator():
+    start, plan, first, end = records(attempt(0, "timed-out"))
+    other = {"test_id": "3" * 64}
+    raw = [
+        start | {"planned": 2},
+        plan,
+        plan | other,
+        first,
+        attempt(0, "passed") | other,
+        attempt(1, "passed"),
+        end,
+    ]
+    result = summarize(raw)
+    assert result["complete"] and result["attempts"] == 3
+    assert result["first_attempt_pass_rate"] == 0.5
+    assert result["retry_recovered"] == result["first_attempt_failures"] == 1
+
+
 def run_pytest(tmp_path, source, extra_files=None, options=()):
     test_file = tmp_path / "test_synthetic.py"
     test_file.write_text(source)

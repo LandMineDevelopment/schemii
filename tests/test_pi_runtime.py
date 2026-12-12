@@ -1,6 +1,5 @@
 import io
 import json
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +7,7 @@ import pytest
 from schemii.common.ai.credential_store import MemoryAiCredentialStore
 from schemii.common.ai.instance_provider_store import MemoryInstanceAiProviderStore
 from schemii.common.ai.pi import PiError, PiRuntime
+from schemii.common.auth.store import AuthStore
 
 
 class Client:
@@ -145,7 +145,7 @@ def test_refresh_intersects_static_sdk_support_and_is_not_called_by_passive_stat
     assert all(path != "/models/refresh" for path, _ in runtime.client.calls)
     assert runtime.status("alice", refresh=True)["providers"][0]["models"] == [
         {"id": "model", "name": "Model", "status": "active", "reasoningLevels": ["default"]}]
-    assert runtime._identities == set()
+    assert not runtime._identities
 
 
 def test_failed_refresh_keeps_bounded_snapshot_and_exposes_only_safe_error():
@@ -185,12 +185,15 @@ def test_discovery_cannot_restore_credentials_or_models_after_generation_change(
 
 
 def test_refresh_does_not_race_oauth_rotation_during_a_chat():
-    runtime, _, _ = discovery_runtime({"type": "result", "models": []})
-    runtime._identities.add(("alice", "codex-prototype"))
-    status = runtime.status("alice", refresh=True)
-    assert "current request finishes" in status["message"]
+    statuses = []
+    runtime, store, _ = setup([{"type": "result", "text": "done", "generation": 1,
+                                "credential": {"refresh": "rotated"}}],
+                              before=lambda _: statuses.append(runtime.status("alice", refresh=True)))
+    assert run(runtime).text == "done"
+    assert "current request finishes" in statuses[0]["message"]
     assert all(path != "/models/refresh" for path, _ in runtime.client.calls)
-    assert runtime._identities == {("alice", "codex-prototype")}
+    assert store.get("alice", "codex-prototype")["credential"]["refresh"] == "rotated"
+    assert not runtime._identities
     assert runtime._account_catalogs == {}
 
 
@@ -404,6 +407,42 @@ def test_zen_revoked_grant_stops_a_running_turn_before_accepting_reply():
     assert caught.value.code == "permission_changed"
 
 
+def test_instance_authority_rechecks_generation_before_streaming(monkeypatch):
+    instance = MemoryInstanceAiProviderStore()
+    instance.set_key("first")
+    instance.upsert_grant("alice", "schemii")
+    clock = [100.0]
+    monkeypatch.setattr("schemii.common.ai.pi.time.monotonic", lambda: clock[0])
+
+    def replace_key(_):
+        instance.set_key("second")
+        clock[0] += 2
+
+    runtime, _, _ = setup([{"type": "text", "text": "hidden"}], before=replace_key)
+    runtime.instance_store = instance
+    text = []
+    with pytest.raises(PiError) as caught:
+        runtime.run("alice", "turn", "opencode", "free", "system", "hello", [],
+                    zen_scope=lambda: ("schemii", None, None), on_text=text.append)
+    assert caught.value.code == "permission_changed" and not text
+
+
+def test_disconnect_evicts_only_the_revoked_account_without_rereading_metadata(monkeypatch):
+    runtime, store, _ = discovery_runtime({"type": "result", "generation": 1, "models": []})
+    store.begin_login("bob", "codex-prototype", "openai-codex")
+    assert store.save("bob", "codex-prototype", "openai-codex", {"refresh": "bob"}, 1)
+    for owner in ("alice", "bob"):
+        assert runtime.status(owner, refresh=True)["healthy"]
+        runtime._deny_model(owner, "openai-codex", "model", 1)
+
+    monkeypatch.setattr(store, "list", lambda owner: pytest.fail("re-read after durable delete"))
+    runtime.disconnect("alice")
+    assert set(runtime._account_catalogs) == {("bob", "openai-codex", 1)}
+    assert set(runtime._model_denials) == {("bob", "openai-codex", 1, "model")}
+    assert runtime.client.calls[-1] == ("/credentials/remove", {
+        "owner": "alice", "credentialId": "codex-prototype", "generation": 1})
+
+
 def test_disconnect_fences_database_even_if_sidecar_is_unavailable():
     runtime, store, _ = setup([])
     def failed_call(*args):
@@ -556,6 +595,50 @@ def test_shared_codex_grant_revision_fences_running_turn():
     assert len(requests) == 1
 
 
+def actor_auth(roles):
+    store = AuthStore()
+    store.state["users"]["alice"] = {"disabled": False}
+    store.state["roles"] = roles
+    return SimpleNamespace(enabled=True, store=store)
+
+
+def test_scoped_status_reads_actor_once_for_both_providers_and_rechecks_disabled(monkeypatch):
+    runtime, _, _ = setup([])
+    instance = runtime.instance_store = MemoryInstanceAiProviderStore()
+    instance.set_key("fixture-zen-key")
+    instance.set_credential("openai-codex", {"refresh": "fixture"})
+    instance.upsert_grant("alice", "schemii")
+    instance.upsert_grant("bob", "schemii", provider_id="openai-codex", model_id="other")
+    instance.upsert_role_grant("role_ai", "schemii", provider_id="openai-codex", model_id="model")
+    runtime.auth = actor_auth({"role_ai": dict(user_ids=["alice"], capabilities=["schemii:access"],
+                                               connections=[], dashboards=[])})
+    store = runtime.auth.store
+    reads = []
+    read_roles = store.memory_actor_roles
+
+    def read(actor):
+        reads.append(actor)
+        return read_roles(actor)
+
+    monkeypatch.setattr(store, "memory_actor_roles", read)
+    monkeypatch.setattr(store, "transaction", lambda: pytest.fail("full account inventory"))
+    monkeypatch.setattr(instance, "list_grants", lambda *_: pytest.fail("all direct grants"))
+    monkeypatch.setattr(instance, "list_role_grants", lambda *_: pytest.fail("all role grants"))
+    scopes = []
+
+    def scope():
+        scopes.append(1)
+        return ("schemii", None, None)
+
+    providers = runtime.status("alice", zen_scope=scope)["providers"]
+    assert [p["available"] for p in providers[2:]] == [True, True]
+    assert reads == ["alice"] and len(scopes) == 1
+    store.state["users"]["alice"]["disabled"] = True
+    providers = runtime.status("alice", zen_scope=scope)["providers"]
+    assert [p["available"] for p in providers[2:]] == [False, False]
+    assert reads == ["alice", "alice"] and len(scopes) == 2
+
+
 def test_role_policy_requires_active_same_role_app_and_database_authority():
     from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 
@@ -569,30 +652,13 @@ def test_role_policy_requires_active_same_role_app_and_database_authority():
             "dashboards": []}
     roles = {"role_shared": role}
 
-    class Auth:
-        enabled = True
-        store = None
-
-        def __init__(self):
-            self.store = self
-
-        def user(self, user_id):
-            return {"id": user_id} if user_id == "alice" else None
-
-        def capabilities(self, user_id):
-            return ["schemii:access"] if user_id == "alice" else []
-
-        @contextmanager
-        def transaction(self):
-            yield {"roles": roles}
-
     instance.upsert_role_grant("role_shared", "schemii", SCHEMII_CONNECTION_OWNER_ID,
                                source, provider_id="openai-codex", model_id="gpt-6-luna",
                                reasoning_effort="high")
     runtime, _, requests = setup([{"type": "result", "text": "late", "generation": 1}],
         before=lambda _: role["user_ids"].clear())
     runtime.instance_store = instance
-    runtime.auth = Auth()
+    runtime.auth = actor_auth(roles)
     runtime._supported = [{"providerId": "openai-codex", "id": "gpt-6-luna",
                            "reasoningLevels": ["default", "high"]}]
     runtime._supported_until = float("inf")
@@ -615,14 +681,9 @@ def test_direct_and_role_codex_policies_are_a_union_per_exact_scope():
                                model_id="gpt-6-luna", reasoning_effort="high")
     runtime, _, _ = setup([])
     runtime.instance_store = instance
-    @contextmanager
-    def read_roles():
-        yield {"roles": {"role_ai": {"user_ids": ["alice"],
-                                    "capabilities": ["schemii:access"],
-                                    "connections": [], "dashboards": []}}}
-    runtime.auth = SimpleNamespace(enabled=True, user=lambda owner: {"id": owner},
-                                   capabilities=lambda owner: ["schemii:access"],
-                                   store=SimpleNamespace(transaction=read_roles))
+    runtime.auth = actor_auth({"role_ai": {"user_ids": ["alice"],
+                                           "capabilities": ["schemii:access"],
+                                           "connections": [], "dashboards": []}})
     runtime._supported = [
         {"providerId": "openai-codex", "id": "gpt-6-luna", "reasoningLevels": ["default", "high"]},
         {"providerId": "openai-codex", "id": "gpt-6-sol", "reasoningLevels": ["default", "high"]}]
@@ -646,15 +707,9 @@ def test_zen_role_grant_is_enforced_and_revocation_removes_access():
     roles = {"role_ai": {"user_ids": ["alice"], "capabilities": ["schemii:access"],
                          "connections": [], "dashboards": []}}
 
-    @contextmanager
-    def read_roles():
-        yield {"roles": roles}
-
     runtime, _, _ = setup([])
     runtime.instance_store = instance
-    runtime.auth = SimpleNamespace(enabled=True, user=lambda owner: {"id": owner},
-                                   capabilities=lambda owner: ["schemii:access"],
-                                   store=SimpleNamespace(transaction=read_roles))
+    runtime.auth = actor_auth(roles)
     scope = lambda: ("schemii", None, None)
     assert runtime.require_instance_access("alice", scope) == scope()
     instance.delete_role_grant("role_ai", "schemii")

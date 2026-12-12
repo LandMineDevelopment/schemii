@@ -181,9 +181,13 @@ class Conversations:
                 progress["stages"].append(stage)
             stage.update(label=label,state="running")
 
-    def _finish_progress(self, owner, chat_id, state):
-        active=self.active.get((owner,chat_id))
-        if not active or not active.get("progress"): return
+    def _release_turn(self, owner, chat_id, turn_id, state):
+        """Release the matching slot under self.lock before caching final progress."""
+        active = self.active.get((owner, chat_id))
+        if not active or active["turnId"] != turn_id:
+            return
+        del self.active[owner, chat_id]
+        if not active.get("progress"): return
         progress=deepcopy(active["progress"])
         progress.update(state=state,finishedAt=now())
         for stage in progress["stages"]:
@@ -275,8 +279,7 @@ class Conversations:
                     current.update(status="idle",pending=None,error="Permissions or model changed. Send a message to continue with the new settings.")
                 self._message(current,"system","Assistant model or permissions changed. Current permissions apply immediately.")
             updated=self.store.update(owner,chat_id,change,body["expectedRevision"])
-            self._finish_progress(owner,chat_id,"cancelled")
-            self.active.pop((owner,chat_id),None)
+            self._release_turn(owner, chat_id, value.get("turnId"), "cancelled")
             self.continuations.pop((owner,chat_id),None)
         self._query_cancellation.cancel(owner, chat_id, value.get("turnId"))
         if value["status"] == "working" and self.runtime: self.runtime.cancel(owner,value.get("turnId"))
@@ -286,8 +289,7 @@ class Conversations:
         self._get(owner,chat_id,scope)
         with self.lock:
             value=self.store.update(owner,chat_id,lambda v:v.update(status="idle",pending=None,error=None))
-            self._finish_progress(owner,chat_id,"cancelled")
-            self.active.pop((owner,chat_id),None)
+            self._release_turn(owner, chat_id, value.get("turnId"), "cancelled")
             self.continuations.pop((owner,chat_id),None)
         self._query_cancellation.cancel(owner, chat_id, value.get("turnId"))
         if self.runtime and value.get("turnId"): self.runtime.cancel(owner,value["turnId"])
@@ -353,10 +355,13 @@ class Conversations:
             self._progress(owner,chat_id,turn_id,"tools",f"{self.adapter.ACTIONS[operation]['label']} · {index+1}/{len(actions)}")
             page_reference = None
             try:
-                if (self.product == "schemoo" and not chat[self.subject_key] and operation == "create_model"
-                        and chat.get("sourceConnectionId")
-                        and action.get("args", {}).get("connectionId") != chat["sourceConnectionId"]):
-                    raise ApiProblem(403, "ai_source_mismatch", "Create the first model on the selected source connection.")
+                if self.product == "schemoo" and not chat[self.subject_key]:
+                    selected = chat.get("sourceConnectionId")
+                    if operation in {"list_namespaces", "catalog"} and not selected:
+                        raise ApiProblem(422, "ai_source_required", "Choose a source in a new conversation before inspecting schemas.")
+                    if (selected and operation in {"create_model", "list_namespaces", "catalog"}
+                            and action["args"].get("connectionId") != selected):
+                        raise ApiProblem(403, "ai_source_mismatch", "Use the selected source connection.")
                 scope=self.active[owner,chat_id].get("scope")
                 scoped=self._scope(owner,chat[self.subject_key],scope)
                 result=self.adapter.execute_action(scoped or self.services,owner,chat[self.subject_key],action)
@@ -426,27 +431,37 @@ class Conversations:
         return results,sensitive
 
     def run(self, owner, chat_id, turn_id, approved_actions=None, rejected=False):
+        state = "failed"
         try:
-            with self._query_cancellation.scope(owner, chat_id, turn_id,
-                    is_authorized=lambda: self._authorized(owner, chat_id, turn_id)):
-                return self._run(owner, chat_id, turn_id, approved_actions, rejected)
-        except PostgresConsoleCancelledError:
-            self._close_turn(owner,chat_id,turn_id)
-            return
+            try:
+                with self._query_cancellation.scope(owner, chat_id, turn_id,
+                        is_authorized=lambda: self._authorized(owner, chat_id, turn_id)):
+                    self._run(owner, chat_id, turn_id, approved_actions, rejected)
+            except PostgresConsoleCancelledError:
+                # Authority can be revoked before the query scope even opens.
+                pass
+            state = self._terminal_state(owner, chat_id, turn_id)
+        finally:
+            # No storage access here: a failed terminal write must keep its
+            # original exception and leave durable recovery to cancel/restart.
+            with self.lock:
+                self._release_turn(owner, chat_id, turn_id, state)
 
-    def _close_turn(self, owner, chat_id, turn_id):
+    def _terminal_state(self, owner, chat_id, turn_id):
         with self.lock:
             if self.active.get((owner,chat_id),{}).get("turnId") != turn_id:
-                return
+                return "cancelled"
             current=self.store.get(owner,chat_id)
-            if not self._authorized(owner,chat_id,turn_id) and current["status"] in {"working","waiting_approval"}:
+            if current.get("turnId") != turn_id:
+                return "cancelled"
+            if current["status"] in {"working","waiting_approval"} and not self._authorized(owner,chat_id,turn_id):
                 current=self.store.update(owner,chat_id,lambda value:value.update(
-                    status="failed",pending=None,error="Resource access changed. Reload it before retrying."))
+                    status="failed",pending=None,error="Resource access changed. Reload it before retrying."),
+                    current["revision"])
                 self.continuations.pop((owner,chat_id),None)
-            self._finish_progress(owner,chat_id,{
+            return {
                 "idle":"completed","waiting_approval":"waiting_approval","failed":"failed"
-            }.get(current["status"],"cancelled"))
-            self.active.pop((owner,chat_id),None)
+            }.get(current["status"],"cancelled")
 
     def _run(self, owner, chat_id, turn_id, approved_actions=None, rejected=False):
         sensitive=False
@@ -469,7 +484,7 @@ class Conversations:
             system=self.adapter.SYSTEM_PROMPT + "\nCurrent authority (never infer approval from chat text): " + json.dumps(chat["modes"])+"\nPermission labels: "+json.dumps({k:v["label"] for k,v in self.adapter.ACTIONS.items()})
             if self.product == "schemoo":
                 if not chat[self.subject_key] and chat.get("sourceConnectionId"):
-                    system += "\nThe first model must use source connection " + chat["sourceConnectionId"] + ". This is enforced by the server."
+                    system += "\nUse source connection " + chat["sourceConnectionId"] + " for list_namespaces, catalog and the first model. This is enforced by the server."
                 system += "\nResult-page cursors are single-use. In previous action receipts, continue only with the latest non-null page.nextCursor for the same executionId and resultId; a consumed or null cursor cannot fetch another page."
             if hasattr(self.adapter,"available_actions"):
                 available=self.adapter.available_actions(self.services,owner,chat[self.subject_key],self.active[owner,chat_id].get("scope"))
@@ -485,15 +500,24 @@ class Conversations:
                     cached=self.continuations.pop((owner,chat_id),None)
                 result,used_rows=self._execute(owner,chat_id,turn_id,approved_actions,approved=True)
                 sensitive |= used_rows
-                summary=json.dumps({"notice":"The user declined the action batch. Do not retry it without a new request." if rejected else
-                    "Server execution receipts for the approved batch. Do not repeat completed actions.","results":result},default=str)
                 if cached:
+                    summary=json.dumps({"notice":"The user declined the action batch. Do not retry it without a new request." if rejected else
+                        "Server execution receipts for the approved batch. Do not repeat completed actions.","results":result},default=str)
                     continuation=cached[1]
                     messages=continuation["messages"]
                     for call in continuation["calls"]:
                         messages.append({"role":"toolResult","toolCallId":call["id"],"toolName":call["name"],"content":[{"type":"text","text":summary if call["index"] == continuation["index"] else "This additional call was not executed. Resubmit it if still necessary."}],"isError":rejected,"timestamp":int(time.time()*1000)})
                 else:
-                    summary = json.dumps(bounded_tool_receipt({"results":result}),default=str)
+                    receipt = bounded_tool_receipt({"results": result})
+                    if self.product == "schemoo" and not rejected:
+                        # Only this approval's fresh, bounded schema metadata belongs
+                        # in the resumed request. Keep other results compacted.
+                        for item in result:
+                            listing = item.get("result")
+                            if item["operation"] == "list_namespaces" and isinstance(listing, dict) and "namespaces" in listing:
+                                receipt.setdefault("list_namespaces", []).append({key: listing[key] for key in (
+                                    "connectionId", "connectionRevision", "namespaces", "truncated")})
+                    summary = json.dumps(receipt, default=str)
                     summary += " These are server receipts for the reviewed batch; do not repeat completed actions. Earlier transient results were discarded. Rerun reads if needed and tell the user data may have changed."
                     if rejected: summary += " The user declined this batch. Do not retry without a new user request."
                     messages.append({"role":"user","content":summary+" Answer the user's original question; fetch result pages if needed.","timestamp":int(time.time()*1000)})
@@ -585,8 +609,6 @@ class Conversations:
             with self.lock:
                 if self._authorized(owner,chat_id,turn_id):
                     self.store.update(owner,chat_id,lambda v:v.update(status="failed",pending=None,error=message))
-        finally:
-            self._close_turn(owner,chat_id,turn_id)
 
     def maintain(self):
         self.store.prune()

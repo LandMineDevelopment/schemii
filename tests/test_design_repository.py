@@ -19,6 +19,7 @@ from schemii.schemii.designs.store import (
     InMemoryDesignRepository,
     authored_content_document,
     design_fingerprint,
+    validate_design_content,
 )
 
 
@@ -590,6 +591,24 @@ def test_design_validation_rejects_non_query_view_definitions() -> None:
                 {"expectedDesignRevision": 0, "content": invalid}
             ),
         )
+
+
+def test_export_preserves_quoted_not_null_names_and_unnamed_columns() -> None:
+    document = content()
+    column = document.tables[0].columns[1]
+    column.not_null_constraint_name = 'email "required"'
+    design = InMemoryDesignRepository().replace(
+        OWNER, WORKSPACE, SchemiiDesignReplace(expected_design_revision=0, content=document)
+    )
+    sql = export_design(
+        design, SchemiiDesignExportRequest(expected_design_revision=1, format="postgresql_sql")
+    ).content
+    assert 'CONSTRAINT "email ""required""" NOT NULL' in sql
+    assert '"id" bigint GENERATED ALWAYS AS IDENTITY NOT NULL' in sql
+
+    column.not_null_constraint_name = document.tables[0].keys[0].name
+    with pytest.raises(DesignValidationError, match="unique"):
+        validate_design_content(document)
 
 
 def test_exports_are_deterministic_quoted_and_bound_to_the_saved_revision() -> None:

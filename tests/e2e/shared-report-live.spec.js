@@ -56,7 +56,16 @@ test('granted viewers retain deep links, isolate filters and rows, recover edits
     expect((await east.request.get(`/api/v1/schemoo/models/${fixture.model.id}`)).status()).toBe(403);
     expect((await east.request.put(path, { data: { ...fixture.dashboardBody, expectedRevision: 1 } })).status()).toBe(403);
     const context = await checked(await east.request.get(`${path}/context`));
-    expect(JSON.stringify(context.catalog)).not.toContain('"secret"');
+    expect(JSON.stringify(context)).not.toContain('"secret"');
+    expect(context.model).not.toHaveProperty('explore');
+    expect(context.model.definition).not.toHaveProperty('sourceContract');
+    expect(context.model.definition.scopes[0].alternatives[0].inputs[0].label).toBe('Minimum amount');
+    const plan = await checked(await east.request.post(`${path}/tiles/sales/plan`, { data: body(0) }));
+    expect(plan.outputLabels).toHaveLength(2);
+    expect(plan).not.toHaveProperty('sql');
+    expect(plan).not.toHaveProperty('sourceIssues');
+    const owner = await checked(await request.get(`${path}/context`));
+    expect(owner.model.definition.sourceContract).toEqual(fixture.model.definition.sourceContract);
     expect((await east.request.post(`${path}/tiles/sales/export`, { data: body(0) })).status()).toBe(403);
     expect((await east.request.post(`${path}/tiles/sales/executions/stream`, { data: { ...body(0), selection } })).status()).toBe(403);
 
@@ -126,7 +135,7 @@ test('granted viewers retain deep links, isolate filters and rows, recover edits
     const temporaryFailure = route => route.fulfill({ status: 503, json: {
       error: { code: 'metadata_unavailable', message: 'Temporary report metadata outage' },
     } });
-    const dashboardURL = new URL(path, baseURL).href;
+    const dashboardURL = new URL(path + '/context?includeDashboard=true', baseURL).href;
     await eastPage.route(dashboardURL, temporaryFailure);
     await eastPage.getByRole('button', { name: 'Refresh dashboard', exact: true }).click();
     await expect(eastPage.locator('#notice')).toContainText('Temporary report metadata outage');

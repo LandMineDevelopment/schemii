@@ -64,3 +64,26 @@ test('chart mark budget bounds multi-series DOM without discarding cached groups
   assert.equal(chartPreview({ kind: 'detail' }, result), result);
   assert.equal(chartPreview({ kind: 'donut', measures: [{}] }, result).rows.length, 2000);
 });
+
+test('only a typed pre-admission response carries the report cooldown', async () => {
+  for (const [status, code, busy] of [[503, 'report_capacity_exceeded', true], [503, 'server_failure', false], [422, 'invalid_dashboard', false]]) {
+    const start = (emit, signal) => readResultStream('/stream', {}, emit, signal, async () =>
+      Response.json({ error: { message: 'Unable to start', code } }, { status, headers: { 'Retry-After': '2' } }));
+    const result = await new ResultCache({ start }).loadMore();
+    assert.equal(result.failure.status, status);
+    assert.equal(result.failure.busy, busy);
+    assert.equal(result.failure.retryAfterMs, busy ? 2000 : 0);
+    assert.equal(result.error, 'Unable to start');
+  }
+});
+
+test('revoked streams immediately release partial rows and their plans', async () => {
+  const budget = new CacheBudget();
+  const result = await new ResultCache({ budget, start: async emit => {
+    emit(startFrame); emit(rows([1])); emit({ type: 'error', code: 'report_access_revoked', message: 'Access removed.' });
+  } }).loadMore();
+  assert.equal(result.error, 'Access removed.');
+  assert.equal(result.plan, null);
+  assert.equal(result.rows.length, 0);
+  assert.equal(budget.bytes, 0);
+});

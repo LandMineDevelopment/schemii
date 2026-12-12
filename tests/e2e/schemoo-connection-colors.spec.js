@@ -3,7 +3,7 @@ import { importedDraft } from "../../src/schemii/schemoo/web/model-draft.js";
 import { splitDraft } from "../../src/schemii/schemoo/web/model-state.js";
 import { chooseModelOption } from "./helpers/schemoo-select.js";
 
-test("enabled historical connections become purple only when Preview uses them, with mobile-accessible color help", async ({ page }) => {
+test("enabled historical connections become teal only when Preview uses them, with mobile-accessible color help", async ({ page }) => {
   const catalog = {
     database: "fixture", namespace: "public", fingerprint: "colors-v1", notice: "Isolated color fixture",
     tables: [
@@ -51,6 +51,6 @@ test("enabled historical connections become purple only when Preview uses them, 
   await page.getByRole("button", { name: "Add preview output", exact: true }).click();
   await expect(historical).toHaveClass(/sc-used/);
   await expect(historical).toHaveAttribute("aria-label", /current preview path$/);
-  await expect(historical).toHaveCSS("color", "rgb(173, 141, 239)");
+  await expect(historical).toHaveCSS("color", "rgb(69, 224, 194)");
   expect(writes).toEqual([]);
 });

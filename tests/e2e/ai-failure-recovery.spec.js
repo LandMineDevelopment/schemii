@@ -57,3 +57,30 @@ test('terminal failure unlocks Send even after a temporary progress-request fail
   await expect.poll(() => state.sent().length).toBe(1);
   expect(state.sent()[0].text).toBe('Continue from the failure');
 });
+
+test('opening without a model settles, offers setup and keeps an unsent draft through retry', async ({ page, request }) => {
+  const { workspaces } = await (await request.get('/api/v1/schemii/workspaces')).json();
+  const workspace = workspaces.find(item => item.connectionId);
+  let offline = true;
+  const writes = [];
+  await page.route('**/api/v1/ai/status*', route => route.fulfill(offline
+    ? { status: 503, json: { error: { message: 'Connection interrupted' } } }
+    : { json: { healthy: true, providers: [] } }));
+  await page.route('**/api/v1/schemii/ai/**', route => {
+    if (route.request().method() !== 'GET') writes.push(route.request().method());
+    return route.fulfill({ json: route.request().url().includes('/settings') ? { revision: 1 } : { chats: [] } });
+  });
+  await page.goto(`/?workspace=${workspace.id}`);
+  await page.getByRole('button', { name: 'AI schema assistant' }).click();
+  const panel = page.locator('#ai-assistant');
+  await expect(panel.locator('#ai-assistant-status')).toHaveText('Unavailable');
+  await panel.locator('textarea').fill('Explain the schema');
+  offline = false;
+  await panel.getByRole('button', { name: 'Retry' }).click();
+  await expect(panel.locator('#ai-assistant-status')).toHaveText('Setup needed');
+  await expect(panel.getByRole('button', { name: 'Open settings' })).toBeVisible();
+  await panel.locator('textarea').press('Enter');
+  await expect(panel.locator('textarea')).toHaveValue('Explain the schema');
+  await expect(panel.getByRole('button', { name: 'Send message' })).toBeDisabled();
+  expect(writes).toEqual([]);
+});

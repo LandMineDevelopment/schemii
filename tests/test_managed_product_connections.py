@@ -15,6 +15,95 @@ def _user(identifier):
                 password_hash="unused", is_admin=False, disabled=False)
 
 
+def test_picker_keeps_private_precedence_and_requires_one_authoring_role(monkeypatch):
+    auth = AuthService(enabled=True, setup_token="unused")
+    connections = ConnectionService(InMemoryConnectionRepository(), ())
+    connections.set_authority(auth)
+    picker = connections.for_product("schemer")
+    request = PostgresConnectionCreate(
+        name="Private", host="localhost", database="reports", username="reader", password="unused")
+    personal = connections.create("reader", request)
+    with monkeypatch.context() as patch:
+        patch.setattr("schemii.common.connections.store.secrets.token_hex", lambda _: personal.id[3:])
+        shadowed = connections.create_schemii_owned(request)
+    shared = connections.create_schemii_owned(request.model_copy(update={"name": "alpha"}))
+    viewer_only = connections.create_schemii_owned(request)
+
+    def grant(profile, allow=True):
+        return dict(owner_id=profile.owner_id, connection_id=profile.id, allow_authoring=allow)
+
+    with auth.store.transaction(write=True) as state:
+        state["users"]["reader"] = _user("reader")
+        state["roles"]["viewer"] = dict(
+            id="viewer", user_ids=["reader"], capabilities=["schemer:access"],
+            connections=[grant(viewer_only), grant(shared)])
+        for role in ("author", "duplicate"):
+            state["roles"][role] = dict(
+                id=role, user_ids=["reader"], capabilities=["schemer:access", "schemer:author"],
+                connections=[grant(shared), grant(shadowed), grant(viewer_only, allow=False)])
+
+    assert picker.list("reader") == [shared, personal]
+    with auth.store.transaction(write=True) as state:
+        for role in ("author", "duplicate"):
+            state["roles"][role]["connections"].clear()
+    assert picker.list("reader") == [personal]
+    with auth.store.transaction(write=True) as state:
+        state["users"]["reader"]["disabled"] = True
+    with pytest.raises(ConnectionNotFoundError):
+        picker.list("reader")
+
+
+@pytest.mark.parametrize("change", ["none", "grant", "product", "disabled", "revision"])
+def test_queued_use_rechecks_access_to_the_original_profile(monkeypatch, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+    from schemii.common.connections.models import PostgresConnectionUpdate
+    from tests.test_schemii_managed_background_connections import _application
+
+    app, auth, profile, _, _ = _application()
+    connections = app.state.services.connections
+    access = connections.for_product("schemii")
+    queued = Event()
+    dispatched = []
+    use = connections.use
+
+    @contextmanager
+    def waiting(owner, identifier):
+        # The worker selected its owner and must now wait on the real use lock.
+        queued.set()
+        with use(owner, identifier) as target:
+            yield target
+
+    def worker():
+        with access.use("reader", profile.id) as target:
+            dispatched.append((target.owner_id, target.revision))
+
+    monkeypatch.setattr(connections, "use", waiting)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with use(SCHEMII_CONNECTION_OWNER_ID, profile.id):
+            future = pool.submit(worker)
+            assert queued.wait(2)
+            if change == "revision":
+                connections.update_schemii_owned(profile.id, PostgresConnectionUpdate(
+                    expected_revision=profile.revision, name="Replacement"))
+            elif change != "none":
+                with auth.store.transaction(write=True) as state:
+                    if change == "disabled":
+                        state["users"]["reader"]["disabled"] = True
+                    elif change == "product":
+                        state["roles"]["readers"]["capabilities"] = ["schemoo:access"]
+                    else:
+                        state["roles"]["readers"]["connections"] = []
+        if change == "none":
+            future.result(timeout=2)
+            assert dispatched == [(SCHEMII_CONNECTION_OWNER_ID, profile.revision)]
+        else:
+            with pytest.raises(ConnectionNotFoundError):
+                future.result(timeout=2)
+            assert dispatched == []
+
+
 def test_managed_profile_is_product_scoped_and_revoked_without_moving_credential():
     auth = AuthService(enabled=True, setup_token="unused")
     repository = InMemoryConnectionRepository()
@@ -155,6 +244,40 @@ def managed_export(product, postgres=None):
     receipt = service.get_owned("friend", receipt.id)
     assert receipt.status == "succeeded"
     return api, auth, service, access, profile, receipt, receipt.results[0].id
+
+
+@pytest.mark.parametrize("product", ["schemii", "schemoo"])
+def test_common_reads_load_one_owned_receipt_and_recheck_access_before_advancing(product, monkeypatch):
+    from unittest.mock import Mock
+    from schemii.common.metadata.models import Principal, get_current_principal
+
+    api, auth, service, _, _, receipt, result_id = managed_export(product)
+    api.app.dependency_overrides[get_current_principal] = lambda: Principal(
+        user_id="friend", authentication_source="local_prototype")
+    repository = service._repository
+    lookup = Mock(wraps=repository.get)
+    monkeypatch.setattr(repository, "get", lookup)
+    base = f"/api/v1/common/query-executions/{receipt.id}"
+    page = f"{base}/results/{result_id}"
+
+    def read(path, status=200, **params):
+        lookup.reset_mock()
+        response = api.get(path, params=params)
+        assert response.status_code == status
+        lookup.assert_called_once_with("friend", receipt.id)
+        return response.json()
+
+    assert read(base)["status"] == "succeeded"
+    assert read(base + "/activity")["executionId"] == receipt.id
+    cursor = read(page)["nextCursor"]
+    with auth.store.transaction(write=True) as state:
+        grants = state["roles"]["readers"]["connections"]
+        state["roles"]["readers"]["connections"] = []
+    assert read(page, 403, cursor=cursor)["error"]["code"] == "console_connection_revoked"
+    with auth.store.transaction(write=True) as state:
+        state["roles"]["readers"]["connections"] = grants
+    assert read(page, cursor=cursor)["rows"] == [[i] for i in range(100, 105)]
+    assert read(page, 410, cursor=cursor)["error"]["code"] == "console_result_gone"
 
 
 @pytest.mark.parametrize(("product", "route"), [

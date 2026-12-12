@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import resources
 import re
 from threading import Condition, Lock
@@ -21,6 +21,8 @@ from .secrets import read_secret_file
 
 _MIGRATION_FILE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
 _MIGRATION_LOCK = 0x534348454D4949
+_REPORT_ORIGIN_SHA256 = "195a4c2a5af4b5eb1fc0a5c45070964a787368b72e8a9098e4c5439afda5c5c5"
+_IMPORT_SAFETY_SHA256 = "0f164c4990be15053bfd6b55509a4403a963a0e8e25222470bd5ff07b0a98349"
 _CONNECTION_FAILURES = (
     psycopg.OperationalError,
     psycopg.InterfaceError,
@@ -344,10 +346,7 @@ class MetadataMigrator:
                         ORDER BY version
                         """
                     )
-                    applied = self._validate_applied(cursor.fetchall())
-                    for migration in self._migrations:
-                        if migration.version in applied:
-                            continue
+                    for migration in self._pending_migrations(cursor.fetchall()):
                         cursor.execute(migration.sql)
                         cursor.execute(
                             """
@@ -379,19 +378,41 @@ class MetadataMigrator:
             connection.close()
         return len(self._migrations)
 
-    def _validate_applied(self, rows: list[dict[str, Any]]) -> set[int]:
-        if len(rows) > len(self._migrations):
+    def _pending_migrations(self, rows: list[dict[str, Any]]) -> tuple[Migration, ...]:
+        """Validate the entire locked prefix before returning any SQL to run."""
+        plan = self._migrations
+        if len(rows) > len(plan):
             raise MetadataMigrationError(
                 "metadata schema is newer than this application"
             )
-        applied: set[int] = set()
+
+        # Two releases shipped different 0046s. Only the safety-first ledger
+        # needs the opposite order, using the exact same two packaged bodies.
+        if len(rows) >= 46 and len(plan) >= 47:
+            report, safety = plan[45:47]
+            first = rows[45]
+            if (
+                report.name == "0046_console_report_origin.sql"
+                and report.checksum == _REPORT_ORIGIN_SHA256
+                and safety.name == "0047_workspace_import_safety.sql"
+                and safety.checksum == _IMPORT_SAFETY_SHA256
+                and first["version"] == 46
+                and first["name"] == "0046_workspace_import_safety.sql"
+                and first["checksum"] == safety.checksum
+            ):
+                plan = (
+                    *plan[:45],
+                    replace(safety, version=46, name="0046_workspace_import_safety.sql"),
+                    replace(report, version=47, name="0047_console_report_origin.sql"),
+                    *plan[47:],
+                )
+
         for index, row in enumerate(rows):
-            version = int(row["version"])
-            if version != index + 1:
+            migration = plan[index]
+            if row["version"] != migration.version:
                 raise MetadataMigrationError(
                     "metadata migration history is not a contiguous prefix"
                 )
-            migration = self._migrations[index]
             if (row["name"], row["checksum"]) != (
                 migration.name,
                 migration.checksum,
@@ -399,5 +420,4 @@ class MetadataMigrator:
                 raise MetadataMigrationError(
                     "an applied metadata migration does not match this application"
                 )
-            applied.add(version)
-        return applied
+        return plan[len(rows):]

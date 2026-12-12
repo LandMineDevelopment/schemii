@@ -42,6 +42,23 @@ def _service(compose: str, name: str) -> str:
     return "\n".join(lines[start:end])
 
 
+@pytest.mark.parametrize(
+    ("path", "service", "user", "database"),
+    [
+        ("compose.test.yaml", "metadata-postgres", "$$POSTGRES_USER", "$$POSTGRES_DB"),
+        ("compose.test.yaml", "demo-postgres", "schemii_demo_admin", "postgres"),
+        ("testing/compose.yaml", "qa-postgres", "qa_admin", "schemii_qa"),
+        ("dev/recovery/compose.yaml", "database", "verifier", "schemii_verify"),
+    ],
+)
+def test_postgres_health_requires_tcp(path, service, user, database) -> None:
+    # A temporary init server can accept Unix socket connections before TCP is ready.
+    postgres = _service((ROOT / path).read_text(encoding="utf-8"), service)
+    probe = f"pg_isready -h 127.0.0.1 -p 5432 -U {user} -d {database}"
+    assert f'    healthcheck:\n      test: ["CMD-SHELL", "{probe}"]\n' in postgres
+    assert "ports:" not in postgres
+
+
 def test_compose_keeps_postgres_private_and_never_mounts_docker_socket() -> None:
     compose = (ROOT / "compose.test.yaml").read_text(encoding="utf-8")
     schemii = _service(compose, "schemii")
@@ -156,6 +173,30 @@ def test_containerized_application_is_non_root_and_read_only() -> None:
     assert "no-new-privileges:true" in demo_bootstrap
 
 
+def test_both_pi_services_build_from_current_sources_without_archive_exceptions() -> None:
+    compose = (ROOT / "compose.test.yaml").read_text(encoding="utf-8")
+    for service in ("ai-prototype", "ai-prototype-runtime"):
+        assert "      context: .\n      dockerfile: ai/prototype/Dockerfile" in _service(
+            compose, service
+        )
+    dockerfile = (ROOT / "ai/prototype/Dockerfile").read_text(encoding="utf-8")
+    sources = {
+        source
+        for line in dockerfile.splitlines()
+        if line.startswith("COPY ")
+        for source in shlex.split(line)[1:-1]
+    }
+    assert sources == {
+        "ai/prototype/package*.json",
+        "ai/prototype/*.js",
+        "ai/prototype/test/",
+    }
+    assert all(any(ROOT.glob(pattern)) for pattern in sources)
+    rules = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    assert "archive" in rules
+    assert not any(rule.startswith("!archive") for rule in rules)
+
+
 def test_pi_sidecar_is_default_and_has_no_chat_data_volume() -> None:
     compose = (ROOT / "compose.test.yaml").read_text(encoding="utf-8")
     runtime = _service(compose, "ai-prototype-runtime")
@@ -168,7 +209,15 @@ def test_pi_sidecar_is_default_and_has_no_chat_data_volume() -> None:
     assert "/opencode/data" not in runtime
     assert "/var/run/docker.sock" not in compose
     assert "SCHEMII_PI_PROTOTYPE_URL: http://ai-prototype-runtime:4097" in app
-    assert "ai-prototype-runtime:" in app
+    assert "ai-prototype-runtime:\n        condition: service_healthy" in app
+    assert 'command: ["node", "server.js"]' in runtime
+    assert "SCHEMII_PI_PASSWORD_FILE: /run/secrets/opencode_password" in runtime
+    assert ":/run/secrets/opencode_password:ro" in runtime
+    probe = runtime.split("    healthcheck:", 1)[1]
+    assert "readFileSync('/run/secrets/opencode_password','utf8').trim()" in probe
+    assert "fetch('http://127.0.0.1:4097/health'" in probe
+    assert "Authorization:'Bearer '+secret" in probe
+    assert "process.exit(r.ok?0:1)" in probe
 
 
 def test_database_roles_are_split_by_control_plane_and_demo_responsibility() -> None:

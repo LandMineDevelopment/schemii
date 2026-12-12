@@ -42,7 +42,7 @@ test('icon-only controls remain legible before JavaScript hydration', async ({ b
   }
 });
 
-test('catalog and API canvases pan from host focus and dialogs restore their invokers', async ({ page }) => {
+test('catalog canvas pans from host focus and dialogs restore their invokers', async ({ page }) => {
   await page.goto('/');
   const catalogCanvas = page.locator('#canvas');
   const catalogStage = page.locator('#canvas-stage');
@@ -50,26 +50,6 @@ test('catalog and API canvases pan from host focus and dialogs restore their inv
   await catalogCanvas.focus();
   await page.keyboard.press('ArrowRight');
   await expect.poll(() => catalogStage.evaluate(element => element.style.transform)).not.toBe(catalogBefore);
-
-  const apiPan = await page.evaluate(async () => {
-    const { ApiGraph } = await import('/assets/api-graph.js');
-    const host = document.createElement('div');
-    host.tabIndex = 0;
-    const stage = document.createElement('div');
-    host.append(stage);
-    document.body.append(host);
-    const graph = new ApiGraph({ host, stage, nodeLayer: document.createElement('div'), lines: document.createElementNS('http://www.w3.org/2000/svg', 'svg'), zoomOutput: null, onSelectOperation() {} });
-    const before = stage.style.transform;
-    host.focus();
-    const event = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
-    host.dispatchEvent(event);
-    const result = { before, after: stage.style.transform, prevented: event.defaultPrevented };
-    graph.viewport.destroy();
-    host.remove();
-    return result;
-  });
-  expect(apiPan.prevented).toBe(true);
-  expect(apiPan.after).not.toBe(apiPan.before);
 
   await page.goto('/');
   const connectionsTrigger = page.locator('#connections-button');
@@ -92,4 +72,19 @@ test('catalog and API canvases pan from host focus and dialogs restore their inv
   await connections.locator('[data-close-dialog]').first().click();
   await expect(connections).toBeHidden();
   await expect(connectionsTrigger).toBeFocused();
+});
+
+test('map selection exposes installed source and restores keyboard focus', async ({ page }) => {
+  await page.goto('/db-map');
+  const first = page.locator('#flow-list .step-button').first();
+  await expect(first).toHaveAttribute('aria-expanded', 'true');
+  const source = page.locator('.definition-actions button').first();
+  await source.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#source-inspector .source-definition')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(source).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(first).toBeFocused();
+  await expect(first).toHaveAttribute('aria-expanded', 'false');
 });

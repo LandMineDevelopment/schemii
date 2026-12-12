@@ -37,6 +37,30 @@ async function assistantFixture(page, request, workspaceId) {
   return { chat: () => chat };
 }
 
+async function expectAssistantDialogLayout(dialog, widthCap) {
+  const offsets = await dialog.evaluate((node, cap) => {
+    const frame = node.getBoundingClientRect();
+    const shell = node.querySelector(".ui-dialog__shell").getBoundingClientRect();
+    const left = frame.left + node.clientLeft;
+    const top = frame.top + node.clientTop;
+    return {
+      width: frame.width - Math.min(cap, innerWidth - 28),
+      centerX: frame.left + frame.width / 2 - innerWidth / 2,
+      centerY: frame.top + frame.height / 2 - (visualViewport.offsetTop + visualViewport.height / 2),
+      shellLeft: shell.left - left,
+      shellRight: shell.right - (left + node.clientWidth),
+      shellTop: shell.top - top,
+      shellBottom: shell.bottom - (top + node.clientHeight),
+      pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  }, widthCap);
+  for (const [edge, offset] of Object.entries(offsets)) {
+    expect(Math.abs(offset), edge).toBeLessThanOrEqual(1);
+  }
+  await expect(dialog.locator(".ui-dialog__head button")).toBeInViewport({ ratio: 1 });
+  await expect(dialog.locator(".ui-dialog__actions")).toBeInViewport({ ratio: 1 });
+}
+
 test("header and settings model pickers refresh availability without changing conversation or draft selections", async ({ page, request }) => {
   const activeWorkspace = await workspace(request);
   const chat = { id: "chat_model_picker_fixture", workspaceId: activeWorkspace.id, providerId: "openai", modelId: "old-model", title: "Retained conversation", status: "idle", capabilities: {}, revision: 1 };
@@ -201,6 +225,7 @@ test("assistant keeps proposals and outcomes with the turn that created them", a
   await expect(draftReview).toContainText("CREATE INDEX idx_example");
   await expect(draftReview.getByRole("button", { name: "Open Console" })).toBeVisible();
   await draftReview.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(turns.nth(0).getByRole("button", { name: "Review draft" })).toBeFocused();
   await expect(turns.nth(0)).not.toContainText("Delete the temporary table");
   await expect(turns.nth(1)).toContainText("Delete the temporary table");
   await expect(turns.nth(1)).toContainText("PROPOSED design change");
@@ -240,9 +265,11 @@ test("assistant keeps proposals and outcomes with the turn that created them", a
   expect(buttonBounds.x + buttonBounds.width).toBeLessThanOrEqual(bodyBounds.x + bodyBounds.width);
   // Freeze only this review's arming window; content checks must not consume it.
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
-  await turns.nth(1).getByRole("button", { name: "Review design changes" }).click();
+  const reviewChanges = turns.nth(1).getByRole("button", { name: "Review design changes" });
+  await reviewChanges.click();
   const review = page.getByRole("dialog", { name: "Review proposed action" });
   await expect(review).toBeVisible();
+  await expectAssistantDialogLayout(review, 620);
   await expect(review).toContainText("delete_object");
   await expect(review).toContainText("2 changes saved together in one design revision");
   await expect(review).toContainText("idx_project_team");
@@ -256,6 +283,7 @@ test("assistant keeps proposals and outcomes with the turn that created them", a
   expect(executionRequests).toBe(0);
   await review.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(review).toBeHidden();
+  await expect(reviewChanges).toBeFocused();
   expect(executionRequests).toBe(0);
   await page.clock.resume();
 });
@@ -301,7 +329,7 @@ test("migration recovery approval explains bundled conflict choices and outcome 
   expect(submitted.items.every(item => item.confirmed)).toBe(true);
 });
 
-test("read batch approval resumes the answer inline", async ({ page, request }) => {
+test("a failed transcript read after approval resumes inline without approving twice", async ({ page, request }) => {
   const activeWorkspace = await workspace(request);
   const fixture = await assistantFixture(page, request, activeWorkspace.id);
   const turnId = `turn_${"8".repeat(32)}`;
@@ -338,7 +366,20 @@ test("read batch approval resumes the answer inline", async ({ page, request }) 
   await turn.locator("summary").filter({ hasText: "Read queries" }).click();
   await expect(turn).toContainText("SELECT 1 AS current_total");
   await expect(turn).toContainText("SELECT 2 AS earlier_total");
-  await turn.getByRole("button", { name: "Approve reads" }).click();
+  await page.route("**/api/v1/schemii/ai/chats/*/messages", route => route.fulfill({
+    status: 503, json: { error: { message: "Transcript unavailable" } },
+  }), { times: 1 });
+  // Both clicks occur before the first proposal lookup can resolve.
+  const locked = await turn.getByRole("button", { name: "Approve reads" }).evaluate(button => {
+    button.click();
+    button.click();
+    return button.disabled && button.parentElement.querySelector("[data-dismiss]").disabled;
+  });
+  expect(locked).toBe(true);
+  const retry = page.locator("#ai-assistant-notice").getByRole("button", { name: "Retry" });
+  await expect(retry).toBeVisible();
+  await expect(turn.getByRole("button", { name: "Approve reads" })).toHaveCount(0);
+  await retry.click();
   await expect(turn).toContainText("The current total is one lower");
   await expect(page.getByRole("dialog", { name: "Review proposed action" })).toBeHidden();
   await expect(turn.getByRole("button", { name: "Show rows" })).toBeVisible();
@@ -349,9 +390,34 @@ test("read batch approval resumes the answer inline", async ({ page, request }) 
   await page.screenshot({ path: test.info().outputPath("continuous-read-success.png"), fullPage: true, animations: "disabled" });
 });
 
-test("assistant provides formatted messages, model, permissions, and history", async ({ page, request }) => {
+test("a failed send respects a replacement draft that was typed and cleared", async ({ page, request }) => {
   const activeWorkspace = await workspace(request);
   await assistantFixture(page, request, activeWorkspace.id);
+  await page.route("**/api/v1/schemii/ai/chats/*/messages", route => route.fulfill({ json: { messages: [
+    { id: "prior", turnId: "previous", role: "assistant", sequence: 1, text: "Earlier successful answer", createdAt: new Date().toISOString() },
+  ] } }), { times: 1 });
+  await page.goto(`/?workspace=${activeWorkspace.id}`);
+  await page.getByRole("button", { name: "AI schema assistant" }).click();
+  await expect(page.locator("#ai-assistant-status")).toHaveText("Ready");
+  const input = page.locator("#ai-assistant-input");
+  await page.route("**/api/v1/schemii/ai/chats/*/messages", async route => {
+    await expect(page.locator("#ai-assistant-body > #ai-assistant-activity .ai-run")).toBeVisible();
+    await input.fill("New draft");
+    await input.clear();
+    await route.fulfill({ status: 503, json: { error: { message: "Send failed" } } });
+  }, { times: 1 });
+  await input.fill("Original question");
+  await input.press("Enter");
+  await expect(page.locator("#ai-assistant-notice")).toContainText("Send failed");
+  await expect(page.locator("#ai-assistant-body .ai-run")).toHaveCount(0);
+  await expect(page.getByText("Earlier successful answer")).toBeVisible();
+  await expect(input).toHaveValue("");
+});
+
+test("assistant provides formatted messages, model, permissions, and history", async ({ page, request }) => {
+  const activeWorkspace = await workspace(request);
+  const fixture = await assistantFixture(page, request, activeWorkspace.id);
+  fixture.chat().title = "Review the bookstore inventory, supplier catalog, and replenishment schedule";
   let submitted = null;
   await page.route("**/api/v1/schemii/ai/chats/*/messages", async route => {
     if (route.request().method() === "POST") {
@@ -425,12 +491,9 @@ test("assistant provides formatted messages, model, permissions, and history", a
   if (!(await openAiProvider.evaluate(card => card.open))) await openAiProvider.locator("summary").click();
   await expect(openAiProvider.getByRole("button", { name: /Connect|Disconnect/ })).toBeVisible();
   const saveSettings = settings.getByRole("button", { name: "Save settings" });
-  await expect(saveSettings).toBeVisible();
-  const saveBounds = await saveSettings.boundingBox();
-  const viewport = page.viewportSize();
-  expect(saveBounds).not.toBeNull();
-  expect(viewport).not.toBeNull();
-  expect(saveBounds.y + saveBounds.height).toBeLessThanOrEqual(viewport.height);
+  await expectAssistantDialogLayout(settings, 650);
+  await expect(saveSettings).toBeInViewport({ ratio: 1 });
+  expect(await saveSettings.evaluate(button => button.form?.id)).toBe("ai-settings-form");
   const writePermission = settings.locator('select[name="query.draft"]');
   const originalWritePermission = await writePermission.inputValue();
   const changedWritePermission = originalWritePermission === "disabled" ? "ask" : "disabled";
@@ -468,7 +531,13 @@ test("assistant provides formatted messages, model, permissions, and history", a
   await assistant.getByRole("button", { name: "Conversation history" }).click();
   const history = page.getByRole("dialog", { name: "Conversation history" });
   await expect(history).toBeVisible();
-  await expect(history.getByRole("button", { name: /Rename/ }).first()).toBeVisible();
+  await expectAssistantDialogLayout(history, 620);
+  await expect(history.getByRole("button", { name: /^Delete / })).toBeInViewport({ ratio: 1 });
+  await history.getByRole("button", { name: /^Rename / }).click();
+  const name = history.getByRole("textbox", { name: "Conversation name" });
+  await expect(name).toBeFocused();
+  await expect(name).toHaveValue(fixture.chat().title);
+  await history.getByRole("button", { name: "Cancel rename" }).click();
   await history.getByRole("button", { name: "Done" }).click();
 
   const input = assistant.getByRole("textbox", { name: "Ask about this workspace" });

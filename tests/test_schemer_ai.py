@@ -12,9 +12,11 @@ from schemii.common.ai.conversations import Conversations
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.middleware import permits_api
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.postgres import PostgresColumn
 from schemii.schemer import ai_tools
 from schemii.schemer.dashboard_models import DashboardCreate
 from schemii.schemer.dashboard_store import InMemoryDashboardRepository
+from schemii.schemoo.catalog import ModelCatalogs
 from schemii.schemoo.models import ModelCreate
 from schemii.schemoo.store import InMemoryModelRepository
 
@@ -60,16 +62,18 @@ def report():
         "can_export":False, "can_drill":False}
     db_grant = {"role_id":"east", "owner_id":SCHEMII_CONNECTION_OWNER_ID,
                 "connection_id":shared_id}
-    state = {"grant":True, "viewer_author":False, "active":True}
+    state = {"grant":True, "viewer_author":False, "active":True, "actor":"viewer"}
     def capabilities(actor):
         if actor == "author" or state["viewer_author"]:
             return ["schemer:access", "schemer:author"]
         return ["schemer:access"] if actor == "viewer" else []
     auth = NS(enabled=True, capabilities=capabilities, resolve=lambda token:
-              {"id":"viewer", "disabled":False} if state["active"] else None,
+              {"id":state["actor"], "disabled":False} if state["active"] else None,
               user=lambda actor:{"disabled":False}, audit=lambda *args:None,
               dashboard_grants=lambda actor:[deepcopy(grant)] if actor == "viewer" and state["grant"] else [],
               connection_grants=lambda actor:[deepcopy(db_grant)] if actor == "viewer" and state["grant"] else [])
+    from test_shared_report_access import report_store
+    auth.store = report_store(auth)
     calls=[]
     class Console:
         def reserve_read_target(self, actor, **kwargs):
@@ -88,8 +92,14 @@ def report():
             calls.append(("close", actor, {}))
         def cancel(self, actor, unused, execution_id):
             calls.append(("cancel", actor, {}))
+    live = NS(fingerprint="live", relationships=[], tables=[NS(name="sales", columns=[
+        PostgresColumn(name=name, ordinal=i, data_type="text", nullable=True)
+        for i, name in enumerate(("region", "secret"), 1)])])
+    state["readable"] = {("sales", "region")}
     services = NS(models=models, dashboards=dashboards, connections=Connections(),
-                  console=Console(), model_catalogs=None,
+                  console=Console(), model_catalogs=ModelCatalogs(),
+                  postgres=NS(introspect=lambda *args: live,
+                              introspect_readable=lambda *args: (live, set(state["readable"]))),
                   admin_config=NS(ai=AiPolicy(),console=NS(maximum_statements_per_run=20)))
     request = NS(app=NS(state=NS(services=services, auth=auth)),
                  cookies={"schemii_session":"session"})
@@ -130,6 +140,23 @@ def test_viewer_get_dashboard_lists_only_exposed_filter_inputs(report):
             "inputs":[{"id":"region_value", "label":"Choose region", "type":"text"}]}]}]
     assert "modelFields" not in summary
     assert "secret_input" not in str(summary)
+    report.state["readable"].clear()
+    assert ai_tools.execute_action(scope, "viewer", report.dashboard.id,
+        {"operation": "get_dashboard", "args": {}})["filterScopes"] == []
+
+
+def test_viewer_plan_keeps_repetition_notice_without_source_paths(report, monkeypatch):
+    plan = {"sql": "private_sql", "warnings": ["private_source"], "parameterValues": {"x": "private_value"},
+            "outputLabels": ["Sales"], "repetitionDiagnostics": [{
+                "code": "measure_repetition", "outputIndex": 0,
+                "measure": {"aggregate": "sum", "label": "Sales", "table": "private_alias"},
+                "relationships": [{"path": ["private_path"]}]}]}
+    monkeypatch.setattr(ai_tools, "tile_plan", lambda *args, **kwargs: (report.model, plan))
+    scope = ai_tools.authorize(report.services, "viewer", report.dashboard.id, report.request)
+    result = ai_tools.execute_action(scope, "viewer", report.dashboard.id,
+        {"operation": "plan_tile", "args": {"tileId": "sales"}})
+    assert "private_" not in str(result)
+    assert result["plan"]["repetitionDiagnostics"][0]["measure"] == {"aggregate": "sum", "label": "Sales"}
 
 
 def test_viewer_cannot_edit_selected_dashboard_even_with_automatic_mode(report):
@@ -145,6 +172,7 @@ def test_viewer_cannot_edit_selected_dashboard_even_with_automatic_mode(report):
 
 
 def test_author_can_edit_owned_dashboard_with_current_revision(report):
+    report.state["actor"] = "author"
     scope = ai_tools.authorize(report.services, "author", report.dashboard.id, report.request)
     assert scope.permissions["edit"]
     assert "update_dashboard" in ai_tools.available_actions(report.services,"author",report.dashboard.id,report.request)
@@ -161,10 +189,12 @@ def test_author_can_edit_owned_dashboard_with_current_revision(report):
 def test_viewer_executes_bounded_tile_under_own_identity(report, monkeypatch):
     scope = ai_tools.authorize(report.services,"viewer",report.dashboard.id,report.request)
     monkeypatch.setattr(ai_tools,"tile_plan",lambda services, owner, dashboard, tile_id, **kwargs:
-        (NS(connection_id="pg_"+"b"*32,database="sales",namespace="public"),{"sql":"SELECT 7"}))
+        (NS(connection_id="pg_"+"b"*32,database="sales",namespace="public"),
+         {"sql":"SELECT 7", "outputLabels": ["Sales", "Region"]}))
     result = ai_tools.execute_action(scope,"viewer",report.dashboard.id,
         {"operation":"execute_tile","args":{"tileId":"tile-1"}})
     assert result["sample"]["rows"] == [[7,"East"]]
+    assert result["sample"]["columns"] == [{"name": "Sales"}, {"name": "Region"}]
     assert result["sample"]["sampling"]["returnedRows"] == 1
     assert [actor for _, actor, _ in report.calls] == ["viewer"]*4
     assert report.calls[0][2]["connection_access"] is scope.services.report_access or report.calls[0][2]["connection_access"].actor == "viewer"
@@ -185,24 +215,40 @@ def test_viewer_value_lookup_requires_exposed_optional_filter(report):
     assert "drill_tile" not in ai_tools.available_actions(report.services,"viewer",report.dashboard.id,report.request)
 
 
-def test_viewer_value_lookup_uses_granted_model_and_exposed_input(report, monkeypatch):
+@pytest.mark.parametrize("row, headings", [(["East", 3], ["value", "count"]),
+                                          ([7, "East", 3], ["value", "label", "count"])])
+def test_viewer_value_lookup_uses_granted_model_and_exposed_input(report, monkeypatch, row, headings):
     captured = {}
-    monkeypatch.setattr(ai_tools,"model_catalog",lambda services, owner, model, **kwargs:
-        captured.setdefault("source", (owner, model.connection_id, model.connection_owner_id)) or {})
+    def catalog(services, owner, model, **kwargs):
+        captured["source"] = (owner, model.connection_id, model.connection_owner_id)
+        return {"tables": [{"name": "sales", "columns": [{"name": "region"}]}]}
+    monkeypatch.setattr(ai_tools, "model_catalog", catalog)
     def plan(catalog, model, body):
         captured["request"] = body
         return {"sql":"SELECT region"}
     monkeypatch.setattr(ai_tools,"domain_query",plan)
-    monkeypatch.setattr(ai_tools,"_sample_plan",lambda bundle, model, plan:
-        {"sample":{"rows":[["East"]]}})
+    monkeypatch.setattr(report.services.console, "page", lambda *args: {
+        "columns": [{"name": f"private_sales.{key}"} for key in headings],
+        "rows": [row], "truncated": False})
     scope = ai_tools.authorize(report.services,"viewer",report.dashboard.id,report.request)
-    result = ai_tools.execute_action(scope,"viewer",report.dashboard.id,
-        {"operation":"parameter_values","args":{"scopeId":"region",
-            "alternativeId":"region_one","parameterId":"region_value"}})
-    assert result["sample"]["rows"] == [["East"]]
+    action = {"operation": "parameter_values", "args": {"scopeId": "region",
+              "alternativeId": "region_one", "parameterId": "region_value"}}
+    result = ai_tools.execute_action(scope, "viewer", report.dashboard.id, action)
+    assert result["sample"]["rows"] == [row]
+    assert result["sample"]["columns"] == [{"name": name} for name in headings]
+    assert "private_" not in str(result)
     assert captured["source"][0] == "viewer"
     assert captured["source"][2] == SCHEMII_CONNECTION_OWNER_ID
     assert captured["request"].scope_id == "region"
+
+    def failed_lookup(*args, **kwargs):
+        raise ApiProblem(422, "private_code", "private_failure", details={"sql": "private_sql"})
+
+    monkeypatch.setattr(ai_tools, "_sample_plan", failed_lookup)
+    with pytest.raises(ApiProblem) as failure:
+        ai_tools.execute_action(scope, "viewer", report.dashboard.id, action)
+    assert failure.value.code == "report_parameter_lookup_failed"
+    assert not failure.value.details and "private_" not in failure.value.message
 
 
 def test_viewer_http_access_is_narrow():
@@ -253,3 +299,22 @@ def test_revocation_before_background_turn_starts_releases_capacity(report):
     service.run("viewer", chat["id"], turn["turnId"])
     assert service.store.get("viewer",chat["id"])["status"] == "failed"
     assert service.active == {}
+
+
+def test_revocation_write_failure_still_releases_capacity(report, monkeypatch):
+    service, chat = _chat(report)
+    service.runtime = NS(require_available_model=lambda *args: None, cancel=lambda *args: None)
+    turn = service.send("viewer", chat["id"], {"text": "Summarize the report",
+        "expectedRevision": chat["revision"]}, report.request)
+    report.state["grant"] = False
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("revocation write failed")
+
+    with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="revocation write failed"):
+        patch.setattr(service.store, "update", unavailable)
+        service.run("viewer", chat["id"], turn["turnId"])
+    assert not service.active
+    report.state["grant"] = True
+    assert service.snapshot("viewer", chat["id"], report.request)["progress"]["state"] == "failed"
+    assert service.cancel("viewer", chat["id"], report.request)["status"] == "idle"

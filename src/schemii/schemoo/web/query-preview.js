@@ -1,0 +1,122 @@
+import { element } from "#common/dom.js";
+import { createDataGrid } from "#common/data-grid.js";
+import { createQueryPlanView, parseQueryPlan } from "#common/query-plan.js";
+import { confirmAction } from "#common/confirmation.js";
+import { formatElapsed } from "#common/elapsed-time.js";
+import { executePreview } from "./model-api.js";
+
+const $ = id => document.getElementById(id);
+
+export function createQueryPreview({ getContext, setBusy, showError, syncTools }) {
+  const stop = $("stop"), results = $("results"), status = $("result-status");
+  let controller, comparisonPlan;
+
+  function enable(ready) {
+    for (const id of ["run", "explain", "analyze"]) $(id).disabled = !ready || !!controller;
+  }
+
+  function dock(tab) {
+    $("query-dock").hidden = false;
+    $("show-query").setAttribute("aria-pressed", "true");
+    for (const id of ["sql", "results"]) {
+      $(id).hidden = id !== tab;
+      $(`${id}-tab`).classList.toggle("active", id === tab);
+      $(`${id}-tab`).setAttribute("aria-pressed", String(id === tab));
+    }
+  }
+
+  function maximize(maximized) {
+    $("workbench").classList.toggle("query-maximized", maximized);
+    const button = $("maximize-query"), label = maximized ? "Restore split view" : "Maximize query preview";
+    button.setAttribute("aria-pressed", String(maximized));
+    button.setAttribute("aria-label", label);
+    button.dataset.uiTooltip = label;
+    syncTools();
+  }
+
+  function showRows(result) {
+    const grid = createDataGrid(result);
+    grid.tabIndex = 0;
+    grid.setAttribute("role", "region");
+    grid.setAttribute("aria-label", "Preview rows");
+    results.replaceChildren(grid);
+    if (!result.rows.length) grid.append(element("p", {
+      className: "empty", text: "No matching rows. Check the selected filters and dates, then run again.",
+    }));
+  }
+
+  async function run(analyze = null) {
+    const context = getContext();
+    if (!context.ready || controller) return;
+    controller = new AbortController();
+    enable(false);
+    setBusy(true);
+    stop.hidden = false;
+    stop.disabled = false;
+    showError();
+    dock("results");
+    results.setAttribute("aria-busy", "true");
+    const started = Date.now();
+    const progress = activity => {
+      const waits = activity.waitEvent ? ` · waiting: ${activity.waitEvent}` : "";
+      const blockers = activity.blockerPids?.length ? ` · blocked by ${activity.blockerPids.join(", ")}` : "";
+      status.textContent = `${activity.phase || "Preparing query"} · ${formatElapsed(Date.now() - started)}${waits}${blockers}${activity.monitorUnavailable || activity.monitoringAvailable === false ? " · live details unavailable" : ""}`;
+    };
+    progress({});
+    const timer = setInterval(() => progress({}), 100);
+    try {
+      const result = await executePreview(context, analyze, {
+        signal: controller.signal, onActivity: progress, onReceipt: () => clearInterval(timer),
+      });
+      if (analyze === null) showRows(result);
+      else {
+        const record = { plan: parseQueryPlan(result.rows[0]?.[0]), sql: result.plan.sql, analyze, capturedAt: new Date().toISOString() };
+        results.replaceChildren(createQueryPlanView(record, { comparison: comparisonPlan, onCompare: value => { comparisonPlan = value; } }));
+      }
+      status.textContent = `${analyze === null ? `${result.rows.length} rows · preview` : analyze ? "Analyzed plan" : "Estimated plan"} · ${formatElapsed(Date.now() - started)}`;
+      $("sql").textContent = result.plan.sql;
+      if (result.cleanupWarning) showError(result.cleanupWarning);
+    } catch (error) {
+      showError(error.message);
+      status.textContent = `${controller.signal.aborted && error.message === "Query cancelled." ? "Cancelled" : "Query failed"} · ${formatElapsed(Date.now() - started)}`;
+      results.replaceChildren(element("p", { className: "empty", text: error.message }));
+    } finally {
+      clearInterval(timer);
+      results.removeAttribute("aria-busy");
+      controller = null;
+      stop.hidden = true;
+      setBusy(false);
+      enable(getContext().ready);
+    }
+  }
+
+  stop.onclick = () => { controller?.abort(); stop.disabled = true; };
+  $("run").onclick = () => void run();
+  $("explain").onclick = () => void run(false);
+  $("analyze").onclick = () => void confirmAction({
+    title: "Run & Analyze", message: "Execute the full read-only query on a fresh snapshot to measure its plan? This can take as long as the query itself.",
+    confirmLabel: "Run & Analyze", onConfirm: () => { void run(true); },
+  });
+  for (const tab of ["sql", "results"]) $(`${tab}-tab`).onclick = () => dock(tab);
+  $("show-query").onclick = () => dock("sql");
+  $("close-query").onclick = () => {
+    maximize(false);
+    $("query-dock").hidden = true;
+    $("show-query").setAttribute("aria-pressed", "false");
+    $("show-query").focus();
+  };
+  const toggle = () => maximize(!$("workbench").classList.contains("query-maximized"));
+  $("maximize-query").onclick = toggle;
+  document.querySelector("#query-dock .dock-header").addEventListener("contextmenu", event => {
+    if (event.target.closest("#query-actions")) return;
+    event.preventDefault();
+    toggle();
+  });
+
+  return { enable, maximize, reset() {
+    comparisonPlan = null;
+    enable(false);
+    results.replaceChildren(element("p", { className: "empty", text: "Run a read-only preview." }));
+    status.textContent = "Nothing run yet";
+  } };
+}

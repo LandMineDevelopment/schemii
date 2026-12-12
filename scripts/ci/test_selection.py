@@ -72,6 +72,15 @@ PYTHON_PATHS = {
     "load": ("testing/agents", "testing/harness", "tests/test_load_planner.py"),
 }
 BROWSER_PROJECTS = ("desktop-chromium", "android-chromium")
+POSTGRES_COMMAND = [
+    "python",
+    "-m",
+    "pytest",
+    "-q",
+    "-p",
+    "scripts.ci.pytest_timing",
+    "tests/integration",
+]
 SOURCE_JOB_NAMES = {
     "Incremental Python static quality": "static",
     "Node and deterministic Python behavior": "unit",
@@ -551,17 +560,7 @@ def commands(profile: str, base: str) -> list[list[str]]:
         )
         result.append(["python", "-m", "compileall", "-q", "src", "tests", "testing"])
     if "postgres" in selected:
-        result.append(
-            [
-                "python",
-                "-m",
-                "pytest",
-                "-q",
-                "-p",
-                "scripts.ci.pytest_timing",
-                "tests/integration",
-            ]
-        )
+        result.append(POSTGRES_COMMAND.copy())
     if "browser" in selected:
         result.extend(
             [

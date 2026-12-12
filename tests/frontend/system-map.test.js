@@ -11,8 +11,10 @@ import {
   buildVisibleFlow,
   entriesForLens,
   journeyStageFlow,
+  filterSteps,
+  mapLocation,
   routeFeatureGroups,
-} from "../../src/schemii/schemii/web/assets/system-map.js";
+} from "../../src/schemii/schemii/web/assets/system-graph.js";
 
 function sourceObject(id, name, kind, qualname = name) {
   return {
@@ -440,7 +442,7 @@ test("standalone API, internal, and database entries use focused journey drill-d
   const api = buildFocusedJourneyOverview(model, apiEntry, "api");
   assert.equal(api.scope, "focused");
   assert.deepEqual(api.stages.map(stage => stage.id), ["api"]);
-  assert.match(api.guide.title, /Read one widget/);
+  assert.equal(api.stages[0].title, "GET /widgets/{widget_id}");
   assert.ok(buildJourneyStageSteps(model, apiEntry, api, "api").every(step => !step.nextStage));
 
   const internalEntry = entriesForLens(model, "internals")
@@ -466,6 +468,10 @@ test("standalone API, internal, and database entries use focused journey drill-d
     "Read through Example Gateway",
     "Run Widget query",
   ]);
+  const scoped = filterSteps(databaseSteps, "pg_catalog.pg_class");
+  assert.deepEqual(scoped.visible, databaseSteps);
+  assert.deepEqual([...scoped.matches], [databaseSteps[1]]);
+  assert.deepEqual(filterSteps(databaseSteps, "unrelated").visible, []);
   assert.equal(databaseSteps[1].dataFlow.outputObjects[0].dataShape.fields[0].name, "oid");
   assert.ok(databaseSteps.every(step => !step.nextStage));
 });
@@ -550,6 +556,7 @@ test("every non-API journey area uses narrative data-flow drill-downs", () => {
   ]);
   assert.deepEqual(response.map(step => step.kind), ["success", "outcome"]);
   assert.ok(response.every(step => step.dataFlow));
+  assert.deepEqual(filterSteps(response, "404").visible, [response[1]]);
   assert.ok(response[0].dataFlow.outputContract);
   assert.ok(response[1].dataFlow.outputContract);
   assert.match(response[0].explanation, /read_widget returns Widget/);
@@ -620,4 +627,14 @@ test("API lens stays shallow and search retains the path to a matching descendan
   const filtered = buildVisibleFlow(model, { entry, lens: "e2e", depth: 3, query: "pg_catalog.pg_class" });
   assert.ok(filtered.nodes.some(node => node.object?.name === "read_widget"));
   assert.ok(filtered.nodes.some(node => node.query?.name === "WIDGET_QUERY"));
+});
+
+test("map paths select a lens and keep explicit selection and depth", () => {
+  assert.equal(mapLocation({ pathname: "/api-map" }).lens, "api");
+  assert.equal(mapLocation({ pathname: "/db-map", search: "?lens=unknown" }).lens, "database");
+  assert.deepEqual(mapLocation({
+    pathname: "/system-map", search: "?entry=get%3A%2Fwidgets&stage=response&depth=all&outcomes=1",
+  }, true), {
+    lens: "e2e", entryId: "get:/widgets", stage: "response", depth: "all", showOutcomes: true, rootObjectId: null,
+  });
 });

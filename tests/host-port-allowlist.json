@@ -1,20 +1,4 @@
 {
-  "Android endpoint profiles and runtime parity checks are separate from desktop ingress": {
-    "dev/android/host.py": {"100.100.100.100:53": 1, "https://127.0.0.1:8001": 1},
-    "dev/android/runtime.py": {"8001": 1},
-    "dev/android/tailnet-proxy/README.md": {"100.100.100.100:53": 2, "8001": 1, "https://127.0.0.1:8001": 1},
-    "dev/android/tailnet-proxy/apk_android.go": {"8001": 1, "https://127.0.0.1:18443": 1},
-    "dev/android/tailnet-proxy/command_linux.go": {"https://127.0.0.1:8001": 1},
-    "dev/android/tailnet-proxy/interfaces_linux_test.go": {"127.0.0.1:53": 1},
-    "dev/android/tailnet-proxy/main_test.go": {"100.64.0.2:12345": 1, "http://127.0.0.1:8001": 1, "https://127.0.0.1:4097": 1, "https://127.0.0.1:5433": 1, "https://127.0.0.1:8001": 1, "https://example.com:8001": 1, "https://user:secret@127.0.0.1:8001": 1},
-    "dev/android/tailnet-proxy/network.go": {"100.100.100.100:53": 1, "https://127.0.0.1:8001": 3},
-    "dev/runtime-contract.json": {"8001": 1},
-    "docs/android-agent-operations.md": {"8001": 1},
-    "docs/android-apk-network.md": {"100.100.100.100:53": 1, "8001": 1, "https://127.0.0.1:18443": 1, "https://127.0.0.1:8001": 1},
-    "docs/android-apk-runtime.md": {"8001": 2},
-    "docs/android-release.md": {"127.0.0.1:5433": 1, "127.0.0.1:5434": 1, "8001": 2, "https://PHONE.YOUR-TAILNET.ts.net:8001": 1, "https://localhost:8001": 2},
-    "scripts/check_runtime_parity.py": {"8001": 2, "port=5432": 1, "port=5433": 1}
-  },
   "Canonical QA, load, and retired hosted acceptance deliberately pin their deployment boundary": {
     "testing/agents/verify_browser_isolation.py": {"https://localhost:8001": 1},
     "testing/ci/hosted-workflow.yml": {"- 5432:5432": 1, "port=5432": 1},
@@ -25,6 +9,7 @@
     "testing/provision.py": {"https://localhost:8001": 1}
   },
   "Compose canonical interpolation fallbacks and internal container endpoints": {
+    "scripts/check_runtime_parity.py": {"port=5432": 1},
     "compose.test.yaml": {"8001": 1, "PGPORT: 5432": 3, "SCHEMII_DEMO_POSTGRES_PORT: 5432": 1, "http://127.0.0.1:4097": 1, "http://ai-prototype-runtime:4097": 1, "https://127.0.0.1:8443": 1, "https://localhost:8001": 1, "port=5432": 2}
   },
   "Container-only app, ingress, or database endpoints": {
@@ -64,7 +49,6 @@
   },
   "Offline boundary fixtures and assertion examples use deliberate numeric endpoints": {
     "scripts/ci/browser-shards.test.mjs": {"port = '9123": 1},
-    "ai/prototype/test/listener.test.js": {"SCHEMII_PI_PORT: '14097": 1},
     "scripts/ci/browser-parallel-runner.test.mjs": {"https://localhost:8001": 1},
     "testing/agents/test_browser.py": {"http://example.invalid:9222": 1, "http://localhost:9222": 1},
     "testing/agents/test_browser_probe.py": {"http://localhost:8001": 1},
@@ -79,7 +63,6 @@
     "testing/load/runtime.test.mjs": {"https://localhost:8001": 1},
     "tests/devops/test_analysis.py": {"port=5432": 1},
     "tests/devops/test_dashboard_pack.py": {"https://localhost:8001": 1},
-    "tests/devops/test_phone_upgrade_check.py": {"https://localhost:8001": 1},
     "tests/devops/test_receipt_queue.py": {"port=5432": 1},
     "tests/frontend/ai-copy-handoff.test.js": {"https://localhost:8001": 1},
     "tests/frontend/ai-download.test.js": {"https://localhost:8001": 1},
@@ -92,9 +75,6 @@
     "tests/integration/test_metadata_runtime_limits.py": {"https://localhost:8001": 3},
     "tests/integration/test_schemoo_postgres.py": {"port=5432": 2},
     "tests/test_account_auth.py": {"https://localhost:8001": 2, "https://localhost:9123": 1},
-    "tests/test_android_host.py": {"100.100.100.100:53": 1},
-    "tests/test_android_portable_restore.py": {"PGPORT=\"5432": 1, "port=5432": 1},
-    "tests/test_android_runtime.py": {"100.64.2.3:8001": 1, "127.0.0.1:8001": 1, "8001": 1, "https://100.64.2.3:8001": 2, "https://localhost:8001": 2, "https://name.example.ts.net:443": 1, "https://phone.example.ts.net:8001": 3, "port = 5433": 1, "port=5433": 1},
     "tests/test_demo_prepare.py": {"http://localhost:8001": 1, "https://localhost:8001": 4},
     "tests/test_host_ports.py": {"--port 9157": 1, "--publish 9157": 1, "192.168.1.2:9157": 1, "HOST_PORT = 9157": 1, "SCHEMII_TEST_APP_PORT=9157": 1, "https://localhost:9157": 1, "https://some-host.invalid:9157": 1, "listen 9157": 1, "published: \"9157": 1},
     "tests/test_instances.py": {"127.0.0.1:8101": 1, "127.0.0.1:8112": 2, "8001": 5, "localhost:8123": 1, "https://localhost:8123": 1, "https://localhost:8100": 1, "https://localhost:8102": 1, "https://localhost:8112": 1, "https://localhost:9000": 3},
@@ -102,14 +82,13 @@
     "tests/test_metadata_admission.py": {"https://localhost:8001": 2},
     "tests/test_postgres_gateway.py": {"port=5432": 1},
     "tests/test_runtime_hardening.py": {"port=5432": 2, "port=5433": 3},
-    "tests/test_runtime_parity.py": {"127.0.0.1:8000": 1},
     "tests/test_schemer_ai.py": {"port=5432": 2},
     "tests/test_schemer_routes.py": {"https://localhost:8001": 2},
     "tests/test_schemii_managed_connections_api.py": {"https://localhost:8001": 2},
     "tests/test_schemoo_ai_routes.py": {"https://localhost:8001": 1},
     "tests/test_shared_report_access.py": {"port=5432": 2},
-    "tests/test_startup.py": {"127.0.0.1:8123": 4, "8001": 5, "SCHEMII_TEST_APP_PORT=\"80": 1, "[::1]:8123": 1, "http://ai-prototype-runtime:4097": 3, "https://localhost:8001": 6, "https://localhost:8123": 4, "port=8001": 2, "port=8123": 1},
+    "tests/test_startup.py": {"127.0.0.1:8001": 1, "127.0.0.1:8123": 4, "8001": 6, "SCHEMII_TEST_APP_PORT=\"80": 1, "[::1]:8123": 1, "http://ai-prototype-runtime:4097": 3, "https://localhost:8001": 6, "https://localhost:8123": 4, "port=5432": 1, "port=8001": 2, "port=8123": 1},
     "tests/test_system_inspection.py": {"http://127.0.0.1:4097": 1, "port=5432": 1},
-    "tests/test_test_deployment.py": {"8001": 1, "http://ai-prototype-runtime:4097": 1, "https://127.0.0.1:8443": 1, "https://localhost:8001": 1, "listen 8443": 1}
+    "tests/test_test_deployment.py": {"8001": 1, "http://127.0.0.1:4097": 1, "http://ai-prototype-runtime:4097": 1, "https://127.0.0.1:8443": 1, "https://localhost:8001": 1, "listen 8443": 1}
   }
 }

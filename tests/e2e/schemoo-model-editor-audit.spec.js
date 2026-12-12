@@ -135,8 +135,6 @@ async function assertKeyboardToggle(page, field, observations, label = keyboardF
 
 async function fieldScrollGeometry(page, { bottom = false } = {}) {
   return page.evaluate(bottom => {
-    // Resolve, scroll and measure in one browser callback. A locator's resolved
-    // element can have been detached by the canvas validation redraw.
     const list = document.querySelector('.sc-node[data-node-id="people"] .sc-node-fields');
     const row = list?.querySelector('[data-column-name="field_20"]');
     const anchor = document.querySelector('[data-edge-id="late_field"] circle');
@@ -214,6 +212,80 @@ test("wide saved models open on a readable starting object; Fit still shows the 
   await expect(page.locator("#save-model")).toBeDisabled();
 });
 
+test("keyboard focus pans to distant links and sources without editing the layout", async ({ page }) => {
+  await openFixture(page, { wideSavedLayout: true });
+  await expect(page.locator("#run")).toBeEnabled();
+  const canvas = page.locator("#canvas-host");
+  await canvas.focus();
+  await page.keyboard.press("Tab");
+  const link = page.locator('[data-edge-id="late_field"]');
+  await expect(link).toBeFocused();
+  expect(await link.evaluate(group => {
+    const path = group.querySelector(".sc-edge-line");
+    const point = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());
+    const box = group.closest("#canvas-host").getBoundingClientRect();
+    return point.x > box.left && point.x < box.right && point.y > box.top && point.y < box.bottom;
+  })).toBe(true);
+  const header = page.locator('[data-node-id="teams"] .sc-node-header');
+  await header.focus();
+  await expect(header).toBeInViewport({ ratio: 1 });
+  await expect(page.locator("#save-model")).toBeDisabled();
+});
+
+test("overlay inspectors skip the graph and transfer focus across the split layout breakpoint", async ({ page }) => {
+  const resize = width => page.setViewportSize({ width, height: 839 });
+  await resize(430);
+  await openFixture(page);
+  const area = page.locator("#canvas-area");
+  const model = page.locator("#show-model");
+  const header = page.locator(".sc-root .sc-node-header");
+  for (const [opener, first, close] of [
+    [model, "#model-tab", "#close-inspector"],
+    [header, "#close-table-inspector", "#close-table-inspector"],
+  ]) {
+    await opener.press("Enter");
+    await expect(area).toHaveJSProperty("inert", true);
+    await expect(page.locator(first)).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(page.locator("#delete-model")).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(page.locator(first)).toBeFocused();
+
+    await resize(851);
+    await expect(area).toHaveJSProperty("inert", false);
+    await page.locator("#delete-model").press("Tab");
+    await expect(page.locator("#add-table")).toBeFocused();
+    await resize(850);
+    await expect(area).toHaveJSProperty("inert", true);
+    await expect(page.locator(first)).toBeFocused();
+    await resize(430);
+
+    await page.locator(close).press("Enter");
+    await expect(opener).toBeFocused();
+    await expect(area).toHaveJSProperty("inert", false);
+    await page.locator("#delete-model").press("Tab");
+    await expect(page.locator("#add-table")).toBeFocused();
+  }
+});
+
+test("a failed save revalidates the pending preview edit without another change", async ({ page }) => {
+  await openFixture(page);
+  await expect(page.locator("#run")).toBeEnabled();
+  await page.route(`**/api/v1/schemoo/models/${modelId}/explore`, route => route.fulfill({
+    status: 503, json: { error: { message: "Save unavailable" } },
+  }));
+  // Both clicks happen in one task before the validation debounce can expire.
+  await page.evaluate(() => {
+    document.querySelector('[data-column-name="field_1"] .sc-quick').click();
+    document.querySelector("#save-model").click();
+  });
+  await expect(page.locator("#error")).toContainText("Save unavailable");
+  await expect(page.locator("#run")).toBeEnabled();
+  await expect(page.locator("#plan-status")).toContainText("one row per person");
+  await expect(page.locator("#fields .preview-output")).toHaveCount(2);
+  await expect(page.locator("#save-model")).toBeEnabled();
+});
+
 test("long model names show truncation while keeping the full accessible value", async ({ page }) => {
   const modelName = "QA report-author model qa_reports_orders_dashboard";
   await openFixture(page, { modelName });
@@ -264,6 +336,7 @@ test("missing saved positions stay clean; tall fields scroll with visible relati
     observations.initial = await keyboardSnapshot(page);
     const card = page.locator('.sc-node[data-node-id="people"]');
     const list = card.locator(".sc-node-fields");
+    const path = await page.locator('[data-edge-id="late_field"] .sc-edge-line').elementHandle();
     expect(await card.evaluate(node => node.getBoundingClientRect().height)).toBeLessThan(370);
     expect(await list.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
     observations.gesture = await page.evaluate(() => {
@@ -317,6 +390,13 @@ test("missing saved positions stay clean; tall fields scroll with visible relati
     observations.alreadyBottom = await fieldScrollGeometry(page, { bottom: true });
     expect(observations.alreadyBottom.atBottom).toBe(true);
     expect(observations.alreadyBottom.anchorAligned).toBe(true);
+    expect(await path.evaluate(node => node.isConnected), "field scrolling retains the SVG path").toBe(true);
+    const before = await path.getAttribute("d");
+    await card.locator(".sc-node-header").press("ArrowRight");
+    expect(await path.evaluate(node => node.isConnected), "moving the source retains the same path").toBe(true);
+    expect(await path.getAttribute("d")).not.toBe(before);
+    await card.locator(".sc-node-header").press("ArrowLeft");
+    expect(await path.getAttribute("d")).toBe(before);
     const field = list.getByRole("checkbox", { name: keyboardFieldLabel, exact: true });
     await assertKeyboardToggle(page, field, observations);
   } finally {

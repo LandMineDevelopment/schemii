@@ -1,8 +1,15 @@
-import { scrollPosition, restoreScroll, createResultGrid, appendStreamStatus } from './scroll-results.js';
+import { resultCount, scrollPosition, restoreScroll, createResultGrid, appendStreamStatus } from './scroll-results.js';
 import { element } from '#common/dom.js';
 import { createIconButton, downloadContent } from '#common/ui.js';
 import { renderVisualization } from './visualizations.js';
 import { csvContent } from './report-state.js';
+function showStatus(host, tile, data, note = '') {
+  const state = data.error ? (data.rows.length ? 'Interrupted · partial result' : 'Query failed')
+    : data.limitReached ? 'Preview limit reached' : data.loading ? 'Loading…' : '';
+  const time = data.snapshotAt && new Date(data.snapshotAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+  host.classList.toggle('attention', !!(data.error || data.limitReached));
+  host.textContent = [resultCount(tile, data), state, time && 'Started ' + time, note].filter(Boolean).join(' · ');
+}
 function icon(name, label, callback) { const button = createIconButton({ icon: name, label, className: 'ui-button' }); button.onclick = callback; return button; }
 export function openSql(plan, title = 'Executed SQL') {
   const dialog = element('dialog', { className: 'ui-dialog sql-dialog', attrs: { 'aria-label': title } });
@@ -36,10 +43,10 @@ function gridInteractions(host, result) {
   });
   viewport.addEventListener('keydown', event => { if (event.key === 'Enter' && event.target.matches('td:not(.drill-mark)')) { event.preventDefault(); event.target.click(); } });
 }
-export function openExpanded({ tile, modelId, cache, createDrillCache, onRefresh, canExport = true, canDrill = true, canViewSql = true }) {
+export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill, retryAt, onRefresh, verifyExport, canExport = true, canDrill = true, canViewSql = true }) {
   const dialog = element('dialog', { className: 'expanded-dialog', attrs: { 'aria-label': tile.title } });
   const chartPane = element('section', { className: 'expanded-chart-pane' });
-  const chartBody = element('div', { className: 'expanded-chart-body' });
+  const chartBody = element('div', { className: 'expanded-chart-body', attrs: { role: 'region', 'aria-label': `${tile.title} results` } });
   const detailPane = element('section', { className: 'drill-pane', hidden: true });
   const detailBody = element('div', { className: 'drill-body' });
   const chartTitle = element('button', { type: 'button', className: 'pane-title', text: tile.title });
@@ -51,49 +58,122 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, onRefresh
   const detailStatus = element('span', { className: 'viewer-status', attrs: { role: 'status' } });
   const chartActions = element('div', { className: 'actions' });
   const detailActions = element('div', { className: 'actions' });
-  const chart = !['detail', 'aggregate'].includes(tile.kind);
+  let currentSelection, exportRequest;
   let detailCache, unsubscribeDrill, mainScheduled = false, detailScheduled = false;
   const scheduleMain = () => { if (!mainScheduled) { mainScheduled = true; requestAnimationFrame(() => { mainScheduled = false; renderMain(); }); } };
   const scheduleDetails = () => { if (!detailScheduled) { detailScheduled = true; requestAnimationFrame(() => { detailScheduled = false; renderDetails(); }); } };
   function pane(which) { dialog.classList.toggle('show-details', which === 'details'); chartTitle.setAttribute('aria-expanded', which === 'chart'); detailTitle.setAttribute('aria-expanded', which === 'details'); }
-  chartTitle.onclick = () => pane('chart'); detailTitle.onclick = () => pane('details');
+  function closeDetails() {
+    exportRequest?.abort();
+    unsubscribeDrill?.(); unsubscribeDrill = null;
+    hideDrill(detailCache);
+    detailCache = currentSelection = null;
+    detailBody.replaceChildren(); detailFooter.replaceChildren(); chips.replaceChildren();
+    detailStatus.textContent = '';
+    detailPane.hidden = true;
+  }
+  function returnToChart(close = false) {
+    if (close || detailCache?.loading || detailCache?.disposed) closeDetails();
+    pane('chart');
+    (chartBody.querySelector('[aria-pressed=true]') || chartTitle).focus();
+  }
+  function onVisibilityChange() {
+    if (document.hidden) {
+      exportRequest?.abort();
+      if (detailCache?.loading || detailCache?.disposed) returnToChart(true);
+    }
+  }
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  chartTitle.onclick = () => returnToChart();
+  detailTitle.onclick = () => pane('details');
+  function showDetails(selected, refresh = false) {
+    if (Date.now() < retryAt()) return;
+    closeDetails();
+    currentSelection = selected;
+    detailCache = createDrillCache(selected, refresh);
+    unsubscribeDrill = detailCache.subscribe(scheduleDetails);
+    chips.replaceChildren(...selected.dimensions.map(d => element('span', { text: `${d.column}: ${d.value === null ? 'NULL' : d.value}` })));
+    detailPane.hidden = false; pane('details'); detailTitle.focus();
+    void detailCache.loadMore();
+    scheduleDetails();
+  }
   function footer(host, stream) {
     host.replaceChildren(); if (!stream) return;
-    const data = stream.snapshot();
-    host.append(element('span', { className: 'hint', text: `${data.rows.length} cached · ${data.loading ? 'receiving rows' : data.error ? 'interrupted' : data.limitReached ? 'Preview limit reached' : 'end of result'}` }),
-      ...(canExport ? [icon('download', 'Export cached rows as CSV', () => downloadContent(csvContent(data), 'schemer-cached-rows.csv', 'text/csv;charset=utf-8'))] : []));
+    host.hidden = !canExport;
     if (!canExport) return;
+    const data = stream.snapshot();
+    const status = element('span', { className: 'hint', attrs: { role: 'status' } });
+    host.append(status);
+    if (verifyExport && data.rows.length) {
+      const csv = icon('download', 'Export cached rows as CSV', async () => {
+        exportRequest?.abort();
+        const controller = exportRequest = new AbortController();
+        csv.disabled = true;
+        try {
+          if (await verifyExport(stream, controller.signal) && dialog.open && !stream.disposed) {
+            downloadContent(csvContent(data), 'schemer-cached-rows.csv', 'text/csv;charset=utf-8');
+          }
+        } catch (error) { status.textContent = error.message; }
+        finally { csv.disabled = false; }
+      });
+      host.append(csv);
+    }
     const download = element('button', { type: 'button', className: 'ui-button', text: 'Download full results', attrs: { title: 'Runs the full query against a fresh snapshot. Results may differ from this preview.' } });
     download.onclick = () => stream.download?.(); download.disabled = !stream.download; host.append(download);
     host.append(element('small', { className: 'export-snapshot-note', text: 'Full download uses a fresh snapshot.' }));
   }
   function renderMain() {
-    if (!dialog.isConnected) return;
+    if (!dialog.open) return;
     const position = scrollPosition(chartBody), result = cache.snapshot();
-    renderVisualization(chartBody, tile, result, { modelId, onDrill: !canDrill || tile.kind === 'detail' ? null : selected => {
-      unsubscribeDrill?.(); detailCache = createDrillCache(selected); unsubscribeDrill = detailCache.subscribe(scheduleDetails);
-      chips.replaceChildren(...selected.dimensions.map(d => element('span', { text: `${d.column}: ${d.value === null ? 'NULL' : d.value}` })));
-      detailPane.hidden = false; pane('details'); renderDetails(); void detailCache.loadMore();
-    } });
+    renderVisualization(chartBody, tile, result, { modelId, canExport, canExportCached: canExport && !!verifyExport, onDrill: !canDrill || tile.kind === 'detail' ? null : showDetails });
     gridInteractions(chartBody, result); appendStreamStatus(chartBody, result); restoreScroll(chartBody, position);
-    chartStatus.textContent = `${cache.rows.length} ${chart ? 'groups' : 'rows'} cached${cache.snapshotAt ? ` · Started ${new Date(cache.snapshotAt).toLocaleString()}` : ''}`;
+    showStatus(chartStatus, tile, result);
     footer(chartFooter, cache);
   }
   function renderDetails() {
-    if (!dialog.isConnected || !detailCache) return;
+    if (!dialog.open || !detailCache) return;
     const position = scrollPosition(detailBody), data = detailCache.snapshot();
-    detailBody.replaceChildren(createResultGrid(data)); gridInteractions(detailBody, data); appendStreamStatus(detailBody, data); restoreScroll(detailBody, position);
-    detailStatus.textContent = `Model detail rows · ${data.rows.length} cached${data.plan?.warnings?.some(w => w.includes('repeat') || w.includes('DISTINCT')) ? ' · Related or repeated rows may differ from the measure count' : ''}`;
+    if (data.rows.length) {
+      detailBody.replaceChildren(createResultGrid(data));
+      gridInteractions(detailBody, data); appendStreamStatus(detailBody, data); restoreScroll(detailBody, position);
+    } else {
+      const text = data.error || (data.limitReached ? 'No rows fit in this preview.' : data.loading ? 'Loading detail rows…' : 'No matching detail rows.');
+      detailBody.replaceChildren(element('p', { className: 'empty-state', text }));
+    }
+    if (data.error) {
+      const retry = element('button', { type: 'button', className: 'ui-button', text: 'Retry detail rows' });
+      retry.classList.add('report-retry');
+      retry.disabled = Date.now() < retryAt();
+      retry.onclick = () => showDetails(currentSelection, true);
+      detailBody.append(retry);
+    }
+    const warning = data.plan?.warnings?.some(w => w.includes('repeat') || w.includes('DISTINCT'));
+    showStatus(detailStatus, { kind: 'detail' }, data, warning ? 'Related or repeated rows may differ from the measure count' : '');
     footer(detailFooter, detailCache);
   }
   if (canViewSql) chartActions.append(icon('sql', 'Show tile SQL', () => { if (cache.plan) openSql(cache.plan, `${tile.title} · SQL`); }));
   chartActions.append( icon('refresh', 'Refresh tile', () => { dialog.close(); onRefresh(); }), icon('close', 'Close expanded tile', () => dialog.close()));
   if (canViewSql) detailActions.append(icon('sql', 'Show detail SQL', () => { if (detailCache?.plan) openSql(detailCache.plan, 'Detail rows · SQL'); }));
-  detailActions.append( icon('close', 'Close detail rows', () => { detailPane.hidden = true; pane('chart'); }));
+  detailActions.append( icon('close', 'Close detail rows', () => returnToChart(true)));
   chartPane.append(element('header', { className: 'expanded-pane-header' }, [element('div', {}, [chartTitle, chartStatus]), chartActions]), chartBody, chartFooter);
   detailPane.append(element('header', { className: 'expanded-pane-header' }, [element('div', {}, [detailTitle, chips, detailStatus]), detailActions]), detailBody, detailFooter);
   dialog.append(chartPane, detailPane);
+  dialog.onkeydown = event => {
+    if (event.key !== 'Tab' || event.defaultPrevented) return;
+    // Without an export footer the active mark or cell may be the final
+    // focusable element. Wrap both directions within the current panes.
+    const stops = [...dialog.querySelectorAll('button:enabled, select:enabled, [tabindex="0"]')]
+      .filter(node => node.getClientRects().length);
+    const first = stops[0], last = stops.at(-1);
+    if (event.target === (event.shiftKey ? first : last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    }
+  };
   const unsubscribe = cache.subscribe(scheduleMain);
-  dialog.onclose = () => { unsubscribe(); unsubscribeDrill?.(); dialog.remove(); };
+  dialog.onclose = () => {
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    unsubscribe(); closeDetails(); dialog.remove();
+  };
   document.body.append(dialog); pane('chart'); dialog.showModal(); renderMain(); void cache.loadMore();
 }

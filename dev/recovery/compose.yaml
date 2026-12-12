@@ -13,7 +13,7 @@ services:
     cpus: 2.0
     pids_limit: 256
     healthcheck:
-      test: [CMD-SHELL, "pg_isready -U verifier -d schemii_verify"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U verifier -d schemii_verify"]
       interval: 1s
       timeout: 3s
       retries: 30

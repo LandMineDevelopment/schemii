@@ -60,6 +60,8 @@ test('user detail shows source and stages role and direct permissions behind one
   await expect(page.getByRole('heading', {name:'App access without a database'})).toBeVisible();
   await page.getByRole('checkbox', {name:'Reporting analysts',exact:true}).check();
   await page.getByRole('checkbox', {name:'Schemoo — semantic models'}).check();
+  await page.getByRole('searchbox', {name:'Search available roles'}).press('Enter');
+  await expect(page.getByText('Unsaved changes', {exact:true})).toBeVisible();
   expect(state.writes).toHaveLength(0);
   await page.getByRole('button', {name:'Save user',exact:true}).click();
   await expect(page).toHaveURL(/#users$/);
@@ -72,6 +74,60 @@ test('user detail shows source and stages role and direct permissions behind one
   await page.getByRole('button',{name:'Remove account',exact:true}).click();
   await page.getByRole('dialog',{name:'Remove user account?'}).getByRole('button',{name:'Remove account',exact:true}).click();
   await expect(page.getByText('No users match your search.')).toBeVisible();
+});
+
+test('dashboard search tracks only assigned connections and cannot save a role', async ({ page }) => {
+  const state = await fixture(page);
+  state.role.capabilities.push('schemer:access');
+  const archive = { ...profile, id: 'archive', name: 'Archive' };
+  state.role.connections.push({ connection_id: archive.id, owner_id: POOL, allow_authoring: false });
+  const dashboards = Array.from({ length: 6 }, (_, i) => ({ id: `d${i}`, owner_id: 'owner', name: `Report ${i}` }));
+  await page.route('**/api/v1/admin/resources', route => route.fulfill({ json: { connections: [profile, archive], dashboards } }));
+  await page.goto('/admin#roles/role_admin_fixture');
+  const search = page.getByRole('searchbox', { name: 'Search dashboards' });
+  const dashboard = page.getByRole('checkbox', { name: 'Report 1', exact: true });
+  const connection = page.getByRole('combobox', { name: 'Database connection for Report 1' });
+  await dashboard.check();
+  await connection.selectOption({ label: 'Schemii-owned · Archive' });
+  await search.fill('archive');
+  await search.press('Enter');
+  await expect(dashboard).toBeChecked();
+  await expect(page.getByRole('checkbox', { name: 'Report 2' })).toBeHidden();
+  await connection.selectOption({ label: 'Schemii-owned · Reporting database' });
+  await expect(dashboard).toBeHidden();
+  await search.fill('reporting database');
+  await expect(dashboard).toBeVisible();
+  await dashboard.uncheck();
+  await expect(dashboard).toBeHidden();
+  await search.fill('Report 1');
+  await expect(dashboard).toBeVisible();
+  expect(state.writes).toHaveLength(0);
+});
+
+test('sign-out clears dirty administration in both tabs before navigation', async ({ page, context }) => {
+  const peer = await context.newPage();
+  const prompts = [], states = [];
+  for (const tab of [page, peer]) {
+    states.push(await fixture(tab));
+    await tab.goto('/admin#roles/role_admin_fixture');
+    await tab.getByLabel('Role name').fill('Pending name');
+    tab.on('dialog', dialog => { prompts.push(dialog.type()); return dialog.dismiss(); });
+    await tab.evaluate(() => window.addEventListener('beforeunload', () => {
+      sessionStorage.setItem('cleared', String(!document.querySelector('.admin-workspace, .accounts-header')));
+    }, { once: true }));
+  }
+  // Keep the shared test session valid for other tests.
+  await page.route('**/api/v1/auth/logout', route => route.fulfill({ json: { ok: true } }));
+  await context.route('**/api/v1/auth/status', route => route.fulfill({ json: { enabled: true, authenticated: false } }));
+  const menu = page.locator('#account-mobile-navigation summary');
+  if (await menu.isVisible()) await menu.click();
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  for (const tab of [page, peer]) {
+    await expect(tab.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
+    expect(await tab.evaluate(() => sessionStorage.getItem('cleared'))).toBe('true');
+  }
+  expect(prompts).toEqual([]);
+  for (const state of states) expect(state.writes).toHaveLength(0);
 });
 
 test('cancel and section navigation protect pending edits', async ({page}) => {

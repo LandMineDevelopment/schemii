@@ -8,7 +8,7 @@ COPY pyproject.toml constraints.docker.txt README.md LICENSE ./
 COPY src ./src
 COPY Dockerfile compose.test.yaml start.sh ./
 COPY dev/runtime-contract.json dev/runtime_manifest.py ./dev/
-COPY dev/schemii.toml ./dev/
+COPY dev/instances.sh dev/schemii.toml ./dev/
 COPY dev/ingress/nginx.conf ./dev/ingress/
 COPY dev/postgres/*.sh dev/postgres/*.sql ./dev/postgres/
 COPY ai/prototype/*.js ai/prototype/package.json ai/prototype/package-lock.json ai/prototype/Dockerfile ./ai/prototype/

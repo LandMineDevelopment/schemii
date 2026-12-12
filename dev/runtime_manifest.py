@@ -21,6 +21,7 @@ INPUTS = (
     "dev/schemii.toml",
     "dev/ingress/nginx.conf",
     "start.sh",
+    "dev/instances.sh",
     "ai/prototype/Dockerfile",
     "ai/prototype/package.json",
     "ai/prototype/package-lock.json",
@@ -55,7 +56,7 @@ def manifest(root: Path, commit: str) -> dict:
             )
             and not excluded.intersection(path.relative_to(root).parts)
             and not any(
-                part.startswith((".env", ".venv"))
+                part.startswith((".env", ".venv")) or part.endswith(".egg-info")
                 for part in path.relative_to(root).parts
             )
             and path.suffix
@@ -73,9 +74,7 @@ def manifest(root: Path, commit: str) -> dict:
         "platform": "docker",
         "commit": commit,
         "source_files": hashes,
-        "runtime_contract": json.loads(
-            (root / "dev/runtime-contract.json").read_text()
-        ),
+        "runtime_contract": contract,
         "live_acceptance": "pending",
     }
 

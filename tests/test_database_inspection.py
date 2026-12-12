@@ -58,10 +58,11 @@ def test_database_inspection_derives_the_runtime_contract_calls_and_queries(
         "test_connection",
         "namespace_exists",
         "list_namespaces",
-            "introspect",
-            "table_emptiness",
-            "table_column_rebuild_blockers",
-            "execute_console",
+        "introspect",
+        "introspect_readable",
+        "table_emptiness",
+        "table_column_rebuild_blockers",
+        "execute_console",
         "open_console_read_session",
         "open_console_transaction",
         "cancel_console",
@@ -89,7 +90,12 @@ def test_database_inspection_derives_the_runtime_contract_calls_and_queries(
 
     callables = {item["objectId"]: item for item in document["callables"]}
     introspect = callables[operations["introspect"]["implementationObjectId"]]
-    call_names = [objects[item["objectId"]]["name"] for item in introspect["calls"]]
+    readable = callables[operations["introspect_readable"]["implementationObjectId"]]
+    snapshot_id, = [call["objectId"] for call in introspect["calls"]
+                    if objects[call["objectId"]]["name"] == "_catalog_snapshot"]
+    assert snapshot_id in {call["objectId"] for call in readable["calls"]}
+    snapshot = callables[snapshot_id]
+    call_names = [objects[item["objectId"]]["name"] for item in snapshot["calls"]]
     assert call_names[:3] == ["_validated_namespace", "_connect", "_begin_read_only"]
     assert "_introspect_connection" in call_names
     assert call_names[-1] == "_cleanup"
@@ -104,6 +110,7 @@ def test_database_inspection_derives_the_runtime_contract_calls_and_queries(
         "METADATA_QUERY",
         "NAMESPACE_EXISTS_QUERY",
         "NAMESPACES_QUERY",
+        "READABLE_COLUMNS_QUERY",
         "TABLES_QUERY",
         "TRIGGERS_QUERY",
         "TYPES_QUERY",
@@ -111,10 +118,11 @@ def test_database_inspection_derives_the_runtime_contract_calls_and_queries(
     }
     introspection_callables = [
         introspect,
+        snapshot,
         callables[
             next(
                 item["objectId"]
-                for item in introspect["calls"]
+                for item in snapshot["calls"]
                 if objects[item["objectId"]]["name"] == "_introspect_connection"
             )
         ],
@@ -129,7 +137,11 @@ def test_database_inspection_derives_the_runtime_contract_calls_and_queries(
         query["name"]
         for query in document["queries"]
         if query["id"] in introspection_query_ids
-    } == query_names - {"CONNECTION_TEST_QUERY", "NAMESPACES_QUERY"}
+    } == query_names - {"CONNECTION_TEST_QUERY", "NAMESPACES_QUERY", "READABLE_COLUMNS_QUERY"}
+    readable_ids = {query_id for call in readable["calls"] for query_id in call["queryIds"]}
+    assert {query["name"] for query in document["queries"] if query["id"] in readable_ids} == {
+        "READABLE_COLUMNS_QUERY"
+    }
 
     for query in document["queries"]:
         assert query["statement"] == "SELECT"
