@@ -1,0 +1,206 @@
+import { element as el } from './dom.js';
+import { requestJson } from './http.js';
+import { button, field, formWithSubmit, icon, link } from './accounts-controls.js';
+import { confirmAction } from './confirmation.js';
+
+const ADMIN = '/api/v1/admin';
+
+export function zenAdministration(zen, reload) {
+  const panel = el('section', { className: 'account-panel', attrs: { 'aria-labelledby': 'zen-administration-title' } }, [
+    el('h2', { text: 'OpenCode Zen for this installation', attrs: { id: 'zen-administration-title' } }),
+    el('p', { text: 'Share an encrypted installation key. People with a Zen policy can use it without seeing the key.' }),
+  ]);
+  panel.querySelector('h2').prepend(icon('key'));
+  if (zen.error) {
+    panel.append(
+      el('p', {
+        className: 'account-error',
+        text: `Zen administration could not be loaded: ${zen.error.message}`,
+        attrs: { role: 'alert' },
+      }),
+      button('Retry loading Zen settings', () => reload()),
+    );
+    return panel;
+  }
+
+  const key = field(zen.connected ? 'Replace Zen API key' : 'Zen API key', { type: 'password', maxLength: 16384 });
+  key.input.spellcheck = false;
+  const connectionStatus = el('p', {
+    className: zen.connected ? 'account-message' : 'account-inline-status',
+    text: zen.connected ? 'Installation key stored. Its value is never displayed.' : 'No installation key stored.',
+  });
+  const keyForm = formWithSubmit(
+    zen.connected ? 'Replace installation key' : 'Save installation key',
+    async () => {
+      try {
+        const apiKey = key.input.value.trim();
+        if (!apiKey) throw new Error('Enter a Zen API key.');
+        await requestJson(`${ADMIN}/ai/zen/credential`, { method: 'PUT', body: { apiKey } });
+        await reload('Zen key saved.');
+      } finally {
+        key.input.value = '';
+      }
+    },
+    [
+      key.node,
+      el('p', { text: 'Create a key in your OpenCode account.' }),
+      el('a', {
+        className: 'ui-button',
+        text: 'Get a Zen API key',
+        attrs: { href: 'https://opencode.ai/auth', target: '_blank', rel: 'noopener noreferrer' },
+      }),
+    ],
+    { reset: true },
+  );
+  keyForm.classList.add('account-ai-key-form');
+  const keyActions = el('div', { className: 'account-actions' }, [keyForm]);
+  if (zen.connected)
+    keyActions.append(
+      button('Remove installation key', () =>
+        confirmAction({
+          title: 'Remove installation Zen key?',
+          message: 'Zen will stop working for everyone on this installation.',
+          details: 'Existing grants remain saved. Add a new key to restore access to granted users.',
+          confirmLabel: 'Remove key',
+          onConfirm: async () => {
+            await requestJson(`${ADMIN}/ai/zen/credential`, { method: 'DELETE' });
+            await reload('Zen key removed.');
+          },
+        }),
+      ),
+    );
+  const keyDetails = el('details', {}, [
+    el('summary', { text: zen.connected ? 'Replace or remove connection' : 'Connect OpenCode Zen' }),
+    keyActions,
+  ]);
+  panel.append(connectionStatus, keyDetails);
+
+  return panel;
+}
+export function sharedCodexAdministration(shared, reload) {
+  const panel = el(
+    'section',
+    { className: 'account-panel', attrs: { 'aria-labelledby': 'shared-codex-administration-title' } },
+    [
+      el('h2', { text: 'Shared ChatGPT Codex for this installation', attrs: { id: 'shared-codex-administration-title' } }),
+      el('p', {
+        text: 'Share your ChatGPT Codex sign-in through an encrypted connection. People receive only the models you grant.',
+      }),
+    ],
+  );
+  panel.querySelector('h2').prepend(icon('assistant'));
+  if (shared.error) {
+    panel.append(
+      el('p', {
+        className: 'account-error',
+        text: `Shared Codex administration could not be loaded: ${shared.error.message}`,
+        attrs: { role: 'alert' },
+      }),
+      button('Retry loading shared Codex settings', () => reload()),
+    );
+    return panel;
+  }
+  panel.append(
+    el('p', {
+      className: shared.connected ? 'account-message' : 'account-inline-status',
+      attrs: { role: 'status' },
+      text: shared.connected
+        ? 'Installation connection stored. Granted people can use their assigned Codex model without their own sign-in.'
+        : 'No installation connection stored.',
+    }),
+  );
+  const verified = shared.verifiedModels || [];
+  const catalog = el('p', {
+    className: 'account-inline-status',
+    text: shared.catalogCheckedAt
+      ? `Verified for this account: ${
+          verified.length ? verified.map((model) => model.name || model.id).join(', ') : 'No supported Codex models'
+        }.`
+      : `Supported model catalog (unverified): ${
+          (shared.models || []).map((model) => model.name || model.id).join(', ') || 'Unavailable'
+        }. Test the shared connection before granting access.`,
+  });
+  panel.append(
+    shared.catalogCheckedAt
+      ? catalog
+      : el('details', {}, [el('summary', { text: 'Supported models · unverified' }), catalog]),
+  );
+  const testStatus = el('p', { className: 'account-inline-status', attrs: { role: 'status' } });
+  if (shared.connected)
+    panel.append(
+      button('Test shared Codex connection', async (event) => {
+        const trigger = event.currentTarget;
+        trigger.disabled = true;
+        testStatus.textContent = 'Checking available Codex models…';
+        try {
+          const result = await requestJson(`${ADMIN}/ai/shared-codex/test`, { method: 'POST' });
+          const models = result.models || [];
+          testStatus.textContent = result.connected
+            ? `Connection verified. ${models.length} ${models.length === 1 ? 'model' : 'models'} available.`
+            : `Connection unavailable: ${result.error || 'Codex sign-in could not be verified.'}`;
+          if (result.connected) {
+            shared.verifiedModels = models;
+            shared.catalogCheckedAt = result.checkedAt || new Date().toISOString();
+            await reload(testStatus.textContent);
+          }
+        } catch (error) {
+          testStatus.textContent = `Connection test failed: ${error.message}`;
+        } finally {
+          trigger.disabled = false;
+        }
+      }),
+      testStatus,
+    );
+  const credentialActions = el('div', { className: 'account-actions' });
+  if (shared.sourceConnected) {
+    credentialActions.append(
+      button(
+        shared.connected ? 'Replace shared Codex connection' : 'Share my Codex sign-in',
+        async (event) => {
+          const trigger = event.currentTarget;
+          trigger.disabled = true;
+          try {
+            await requestJson(`${ADMIN}/ai/shared-codex/credential`, { method: 'PUT', body: {} });
+            await reload('Shared Codex connection saved.');
+          } catch (error) {
+            trigger.disabled = false;
+            panel.append(
+              el('p', {
+                className: 'account-error',
+                text: `Could not share Codex sign-in: ${error.message}`,
+                attrs: { role: 'alert' },
+              }),
+            );
+          }
+        },
+        !shared.connected,
+      ),
+    );
+  } else {
+    panel.append(
+      el('p', {
+        className: 'account-inline-status',
+        text: 'Sign in to Codex in your AI assistant first, then return here.',
+      }),
+    );
+    credentialActions.append(link('Open Schemii assistant', '/'));
+  }
+  if (shared.connected)
+    credentialActions.append(
+      button('Remove shared Codex connection', () =>
+        confirmAction({
+          title: 'Remove shared Codex connection?',
+          message: 'Shared Codex will stop working for everyone on this installation.',
+          details: 'Existing grants remain saved. Share a new Codex sign-in to restore access to granted people.',
+          confirmLabel: 'Remove connection',
+          onConfirm: async () => {
+            await requestJson(`${ADMIN}/ai/shared-codex/credential`, { method: 'DELETE' });
+            await reload('Shared Codex connection removed.');
+          },
+        }),
+      ),
+    );
+  panel.append(credentialActions);
+
+  return panel;
+}

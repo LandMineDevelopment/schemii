@@ -86,7 +86,7 @@ export function installProductNavigation(host, { activeProduct = null, account =
   const trigger = element("summary", {
     className: "ui-icon-button",
     title: "Switch application",
-    attrs: { "aria-label": "Switch application" },
+    attrs: { "aria-label": "Apps — Switch application" },
   }, [createIconElement("applications"), element("span", { text: "Apps" })]);
   const surface = element("nav", {
     className: "ui-menu__surface ui-product-navigation__surface",

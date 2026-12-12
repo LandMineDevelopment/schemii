@@ -4,6 +4,7 @@ test("application menu stays visible near either viewport edge and after resizin
   await page.goto("/schemoo");
   await page.getByRole("button", { name: "Close model library", exact: true }).click();
   const trigger = page.locator(".ui-product-navigation > summary");
+  await expect(trigger).toHaveAccessibleName(/Apps.*Switch application/);
   const surface = page.getByRole("navigation", { name: "Schemii applications" });
   for (const width of [412, 320, 1280]) {
     await page.setViewportSize({ width, height: 850 });
