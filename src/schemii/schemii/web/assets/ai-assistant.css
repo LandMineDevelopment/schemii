@@ -11,10 +11,12 @@
 .ai-result-set > time, .ai-result-note { color: var(--muted); font-size: var(--ui-type-helper); }
 .ai-context-attachment { display: flex; grid-area: attachment; align-items: center; justify-content: space-between; gap: 8px; color: var(--accent); font-size: var(--ui-type-helper); }
 
-.ai-settings-dialog .ui-dialog__shell,
-.ai-history-dialog .ui-dialog__shell { grid-template-rows: auto minmax(0, 1fr) auto; }
-.ai-settings-dialog .ui-dialog__shell { width: min(650px, calc(100vw - 28px)); height: min(780px, calc(var(--ui-visual-viewport-height) - 28px)); overflow: hidden; }
-.ai-history-dialog .ui-dialog__shell { width: min(620px, calc(100vw - 28px)); max-height: min(680px, calc(var(--ui-visual-viewport-height) - 28px)); overflow: hidden; }
+.ui-dialog.ai-settings-dialog { width: min(650px, calc(100vw - 28px)); height: min(780px, calc(var(--ui-visual-viewport-height) - 28px)); }
+.ui-dialog.ai-history-dialog { width: min(620px, calc(100vw - 28px)); max-height: min(680px, calc(var(--ui-visual-viewport-height) - 28px)); }
+.ui-dialog.ai-proposal-dialog { width: min(620px, calc(100vw - 28px)); max-height: min(760px, calc(var(--ui-visual-viewport-height) - 28px)); }
+/* Stretch the shell inside the dialog borders, even at the viewport height limit. */
+:is(.ai-settings-dialog, .ai-history-dialog, .ai-proposal-dialog)[open] { display: grid; grid-template-rows: minmax(0, 1fr); }
+:is(.ai-settings-dialog, .ai-history-dialog, .ai-proposal-dialog) > .ui-dialog__shell { max-height: none; grid-template-rows: auto minmax(0, 1fr) auto; }
 .ai-settings-body { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; padding: 18px 20px; gap: 18px; overflow-y: auto; }
 .ai-settings-preferences { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .ai-settings-model { display: grid; gap: 7px; color: var(--text); font-size: var(--ui-type-helper); font-weight: 700; }
@@ -70,7 +72,6 @@
 .ai-history-rename-form input:focus { box-shadow: var(--focus); }
 .ai-history-rename-form .ui-icon-button { width: 34px; height: 34px; }
 
-.ai-proposal-dialog .ui-dialog__shell { width: min(620px, calc(100vw - 28px)); max-height: min(760px, calc(var(--ui-visual-viewport-height) - 28px)); grid-template-rows: auto minmax(0, 1fr) auto; overflow: hidden; }
 .ai-proposal-review { min-height: 0; padding: 18px 20px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .ai-proposal-review__content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; overflow-wrap: anywhere; }
 .ai-proposal-review__content + .ai-proposal-review__content { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 20px; }
