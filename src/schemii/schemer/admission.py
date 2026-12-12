@@ -22,8 +22,8 @@ class ReportAdmission:
         # take the workers needed to interrupt them or the default executor.
         self.workers = anyio.CapacityLimiter(2 * (interactive + exports))
         self.cleanup = anyio.CapacityLimiter(2)
-        self._active: set[anyio.CancelScope] = set()
-        self._drained = asyncio.Event()
+        # A response may outlive its source permit and still need metadata.
+        self._active: dict[anyio.CancelScope, asyncio.Task] = {}
         self._closing = False
 
     async def acquire(self, lane):
@@ -45,26 +45,27 @@ class ReportAdmission:
 
     async def close(self):
         self._closing = True
-        for scope in tuple(self._active):
+        pending = []
+        for scope, task in tuple(self._active.items()):
+            # A terminal send may itself initiate shutdown. Never join oneself.
             scope.cancel()
-        if self._active:
-            await self._drained.wait()
+            if task is not asyncio.current_task():
+                pending.append(task)
+        if pending:
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait(pending)
 
 
 class _Source:
-    def __init__(self, admission, lane, scope):
+    def __init__(self, admission, lane):
         self.admission = admission
         self.lane = lane
-        self.scope = scope
-        admission._active.add(scope)
-        admission._drained.clear()
+        self.rejection_timeout = None
 
     def release(self):
-        if self.scope in self.admission._active:
-            self.admission._active.remove(self.scope)
+        if self.lane is not None:
             self.lane.release()
-            if not self.admission._active:
-                self.admission._drained.set()
+            self.lane = None
 
 
 _source: ContextVar[_Source | None] = ContextVar("report_source", default=None)
@@ -75,6 +76,23 @@ def release_source():
     source = _source.get()
     if source is not None:
         source.release()
+
+
+async def send_busy(scope, receive, send, timeout=1):
+    # Busy responses have no delivery reservation. Give the transport at most
+    # the retry interval, even for a rejected long-running CSV request.
+    with anyio.fail_after(min(timeout, 1)):
+        await report_capacity_response(Request(scope))(scope, receive, send)
+
+
+def defer_rejection(timeout):
+    """Unwind FastAPI's request, plan and stream before sending a busy response."""
+    source = _source.get()
+    if source is None:
+        return False
+    source.release()
+    source.rejection_timeout = timeout
+    return True
 
 
 class ReportAdmissionMiddleware:
@@ -102,10 +120,10 @@ class ReportAdmissionMiddleware:
             else admission.interactive
         )
         if not await admission.acquire(lane):
-            return await report_capacity_response(Request(scope))(scope, receive, send)
+            return await send_busy(scope, receive, send)
 
         owner = anyio.CancelScope()
-        source = _Source(admission, lane, owner)
+        source = _Source(admission, lane)
         started = finished = False
 
         async def send_response(message):
@@ -127,28 +145,33 @@ class ReportAdmissionMiddleware:
                 token = _source.set(source)
                 try:
                     await self.app(scope, receive, send_response)
+                    if source.rejection_timeout is not None:
+                        await send_busy(
+                            scope, receive, send_response, source.rejection_timeout
+                        )
                 finally:
+                    source.release()
                     _source.reset(token)
+                    admission._active.pop(owner, None)
 
         # Translate raw ASGI task cancellation to cooperative scope cancellation.
         # This lets FastAPI join synchronous handlers before returning a permit,
         # without putting a response queue between the producer and the socket.
         task = asyncio.create_task(dispatch())
+        admission._active[owner] = task
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
             owner.cancel()
             await join(task)
             raise
-        finally:
-            source.release()
 
         if owner.cancel_called and not finished:
             if started:
                 # Headers are committed. Abort the transport without a terminal
                 # body so a partial CSV cannot look like a successful download.
                 raise asyncio.CancelledError("Report interrupted by shutdown")
-            await report_capacity_response(Request(scope))(scope, receive, send)
+            await send_busy(scope, receive, send)
 
 
 async def join(task):

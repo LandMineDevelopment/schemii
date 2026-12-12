@@ -50,8 +50,9 @@ This synchronous, idempotent call uses the request context inherited by producer
 tasks. It returns only the source permit. The outer ASGI call provides fallback
 release for validation errors, disconnects and failures. Cancellation joins
 late native operations, retires late reservations and interrupts running work
-before closing results. Shutdown stops admission and drains sources before the
-console and metadata close.
+before closing results. A failed metadata close still retires the matching
+local lease without replaying the write. Shutdown stops admission and joins
+both sources and pending delivery before the console and metadata close.
 
 Shutdown before response headers returns the same retryable 503. Once headers
 are committed, interrupted streams abort the transfer. The authentication and
@@ -90,7 +91,9 @@ deadline, two delivery slots and 128 MiB per process. Each reserves
 over `2 × page_bytes + 8 MiB` aborts the transfer. Preview caps do not truncate
 exports. Both budgets reject immediately with the same retryable 503 if either
 slots or bytes are exhausted, including when a configured page or preview is
-too large to admit. The default Console page is 4 MiB. Multiply both budgets
+too large to admit. A rejected stream drops its plan and releases its source
+before sending the 503. That send has at most one second or the shorter
+stream deadline. The default Console page is 4 MiB. Multiply both budgets
 by the number of application processes.
 
 ## Short synthetic control

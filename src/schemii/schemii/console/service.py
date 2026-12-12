@@ -1321,9 +1321,18 @@ class ConsoleService:
             )
         except ConsoleRepositoryError as error:
             raise self._repository_error(error) from error
+        finally:
+            # A failed metadata write cannot keep a request-owned cursor alive.
+            # The local lease is independently bound to the full caller identity.
+            self._retire_local_result(owner_id, workspace_id, execution_id, result_id)
+
+    def _retire_local_result(self, owner_id, workspace_id, execution_id, result_id):
         with self._transient_results_lock:
             current = self._transient_results.get(result_id)
-            if current is not None and current.active_exports:
+            if (current is None or current.owner_id != owner_id
+                    or current.workspace_id != workspace_id or current.execution_id != execution_id):
+                return
+            if current.active_exports:
                 current.pending_close = True
             else:
                 self._transient_results.pop(result_id, None)

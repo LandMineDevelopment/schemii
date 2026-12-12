@@ -622,3 +622,55 @@ def test_delivery_joins_failed_close_once_and_recovers_capacity():
         assert b"private" not in b"".join(frame.get("body", b"") for frame in sent)
 
     asyncio.run(run())
+
+
+def test_metadata_close_failure_retires_only_the_owned_live_result(monkeypatch):
+    from test_console import RetainedReadGateway, console_client, target_workspace
+    from schemii.schemii.console.repository import ConsoleStorageUnavailableError
+
+    api, gateway = console_client(RetainedReadGateway())
+    target_workspace(api)
+    profile, = api.get("/api/v1/connections").json()["connections"]
+    console = api.app.state.services.console
+    model = NS(connection_id=profile["id"], database="analytics", namespace="public")
+    owner = "user_local_prototype"
+    writes, closes = [], []
+    failure = ConsoleStorageUnavailableError("metadata unavailable")
+
+    def fail_write(*args):
+        writes.append(args[:4])
+        raise failure
+
+    def page(*args):
+        result, = console._transient_results.values()
+        for actor, workspace, execution in [
+            ("other", None, result.execution_id),
+            (owner, "other", result.execution_id),
+            (owner, None, "other"),
+        ]:
+            with pytest.raises(ConsoleServiceError):
+                console.close_result(actor, workspace, execution, result.result_id)
+        assert result.result_id in console._transient_results and not closes
+        return ((1,),)
+
+    from test_console import BlockingReadSession
+    monkeypatch.setattr(BlockingReadSession, "page", page)
+    monkeypatch.setattr(BlockingReadSession, "close", lambda self: closes.append(self))
+    monkeypatch.setattr(console._repository, "close_result", fail_write)
+
+    async def run():
+        report = streaming.response(api.app.state.services, owner, model,
+            [{"tileId": "t", "plan": {"sql": "SELECT 1"}}])
+
+        async def send(message):
+            pass
+
+        with pytest.raises(ConsoleServiceError) as caught:
+            await report.stream_response(send)
+        assert caught.value.__cause__ is failure
+        assert report.budget.active == report.budget.reserved == 0
+
+    asyncio.run(run())
+    assert len(writes) == 4 and closes == gateway.sessions and len(closes) == 1
+    assert not console._active_read_sessions and not console._transient_results
+    assert not console._result_cursors and not console._protected_results

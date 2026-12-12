@@ -9,14 +9,14 @@ import json
 import os
 
 from fastapi.responses import StreamingResponse
-from starlette.requests import ClientDisconnect, Request
+from starlette.requests import ClientDisconnect
 from schemii.common.admin_config import ConsoleResultPolicy
-from schemii.common.api.errors import ApiProblem, report_capacity_response
+from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.schemer import delivery
 from schemii.schemer.delivery import encode
 from schemii.schemer.access import OwnerReportAccess, ReportAccess
-from schemii.schemer.admission import join, release_source, run_cleanup, run_native
+from schemii.schemer.admission import defer_rejection, join, release_source, run_cleanup, run_native, send_busy
 from schemii.schemer.service import reserve_read
 from schemii.schemoo.service import document
 
@@ -68,7 +68,7 @@ async def _close_result(console, owner, receipt, result, close_attempts):
     await run_native(console.close_result, owner, None, receipt.id, result.id)
 
 
-async def _cleanup(console, owner, receipt, pending, close_attempts, closing):
+async def _cleanup(console, owner, receipt, execution, pending, close_attempts, closing):
     # Interrupt any database call before joining its worker. Never close a cursor
     # concurrently with a worker that is still fetching from it.
     cancel_error = None
@@ -83,8 +83,9 @@ async def _cleanup(console, owner, receipt, pending, close_attempts, closing):
             # A failed run/fetch already has a stream error or was interrupted.
             # Preserve a failed close even when cancellation raced its await.
             if closing:
-                cancel_error = cancel_error or error
-    execution = await run_native(console.get_owned, owner, receipt.id)
+                cancel_error = error
+    if execution is None:
+        execution = await run_native(console.get_owned, owner, receipt.id)
     first_error = cancel_error
     for result in execution.results:
         if result.id in close_attempts:
@@ -114,7 +115,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False, chec
     if isinstance(access, ReportAccess):
         visible_tiles = [{"tileId": tile["tileId"], "plan": viewer_plan(tile["plan"])} for tile in tiles]
     released = False
-    console, receipt, pending = services.console, None, None
+    console, receipt, execution, pending = services.console, None, None, None
     close_attempts: set[str] = set()
     closing = False
     tile_id = None
@@ -212,7 +213,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False, chec
         try:
             if receipt is not None:
                 await join(asyncio.create_task(
-                    _cleanup(console, owner, receipt, pending, close_attempts, closing)
+                    _cleanup(console, owner, receipt, execution, pending, close_attempts, closing)
                 ))
         finally:
             if not released:
@@ -248,8 +249,12 @@ class ReportStreamingResponse(StreamingResponse):
             try:
                 await self.stream_response(send_to_client)
             except delivery.DeliveryFull:
-                release_source()
-                await report_capacity_response(Request(scope))(scope, receive, send_to_client)
+                # No producer started. Drop all references to the prepared
+                # model and plan even if the caller retains this response.
+                self.preview = None
+                await self.body_iterator.aclose()
+                if not defer_rejection(self.lifetime_seconds):
+                    await send_busy(scope, receive, send_to_client, self.lifetime_seconds)
             finally:
                 listener.cancel()
                 with anyio.CancelScope(shield=True):
