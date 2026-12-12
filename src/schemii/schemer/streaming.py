@@ -12,7 +12,6 @@ from fastapi.responses import StreamingResponse
 from starlette.requests import ClientDisconnect
 from schemii.common.admin_config import ConsoleResultPolicy
 from schemii.common.api.errors import ApiProblem
-from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.schemer import delivery
 from schemii.schemer.delivery import encode
 from schemii.schemer.access import OwnerReportAccess, ReportAccess, ReportConsole
@@ -297,19 +296,9 @@ def _delivery_check(access, owner, model):
     if not isinstance(access, OwnerReportAccess) or model is None:
         return access.check if access is not None else None
 
-    # Author rights alone do not confer access to a role-managed connection.
-    revision = None
-
     def check():
-        nonlocal revision
-        try:
-            source_owner, database, current = access.source_identity(owner, model.connection_id)
-        except ConnectionNotFoundError as error:
-            raise ApiProblem(403, "report_access_revoked", "Your report access has been removed.") from error
-        if (source_owner != (model.connection_owner_id or owner) or database != model.database
-                or (revision is not None and current != revision)):
-            raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
-        revision = current
+        access.check_source(owner, model.connection_id, model.database, model.connection_owner_id or owner)
+
     return check
 
 

@@ -77,9 +77,12 @@ def test_author_frames_check_current_actor_and_same_role_source(report):
         model = SimpleNamespace(
             connection_id=key, connection_owner_id=owner, database="sales"
         )
-        check = _delivery_check(access, actor, model)
+        scoped = OwnerReportAccess(
+            access.services, access.auth, actor, "report", access.token
+        )
+        check = _delivery_check(scoped, actor, model)
         reads.clear()
-        assert access.get(actor, key).owner_id == owner
+        assert scoped.get(actor, key).owner_id == owner
         check()
         db.execute(
             "UPDATE metadata.postgres_connections SET revision=2 WHERE id=%s", (key,)

@@ -137,7 +137,10 @@ class ReportConsole:
         self.console, self.access = console, access
 
     def reserve_read_target(self, owner, **kwargs):
-        self.access.check()
+        if isinstance(self.access, OwnerReportAccess):
+            self.access.check_source(owner, kwargs["connection_id"], kwargs["database"])
+        else:
+            self.access.check()
         self.access.auth.audit(owner, "report.execute", f"{self.access.resource_id}:{kwargs.get('connection_id', '')}")
         return self.console.reserve_read_target(owner, connection_access=self.access, **kwargs)
 
@@ -264,6 +267,7 @@ class OwnerReportAccess:
         self.connection_owner_id = actor
         self.connections = services.connections.for_product("schemer")
         self.store = _postgres_store(auth)
+        self._source = None
 
     def _authorize(self, actor, connection_id=None, *, identity_only=False):
         if actor != self.actor:
@@ -283,22 +287,42 @@ class OwnerReportAccess:
                 return None
         raise ApiProblem(403, "report_access_revoked", "Your report access has been removed. Sign in again or contact an administrator.")
 
+    def _bind(self, connection_id, owner, database, revision):
+        # One request, one source. Pin identity before starting any workers,
+        # never the authorization decision or a live connection.
+        identity = (connection_id, owner, database, revision)
+        if self._source is None:
+            self._source = identity
+            self.connection_owner_id = owner
+        elif self._source != identity:
+            raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
+
     def check(self):
-        self._authorize(self.actor)
+        if self._source is None:
+            self._authorize(self.actor)
+        else:
+            self.check_source(self.actor, self._source[0])
 
     def get(self, actor, connection_id):
         row = self._authorize(actor, connection_id)
         profile = (PostgresConnectionRepository.profile_from_row(row) if row is not None
                    else self.connections.get(actor, connection_id))
-        self.connection_owner_id = profile.owner_id or actor
+        self._bind(connection_id, profile.owner_id or actor, profile.database, profile.revision)
         return profile
 
-    def source_identity(self, actor, connection_id):
-        row = self._authorize(actor, connection_id, identity_only=True)
-        if row is not None:
-            return row["owner_id"], row["database_name"], row["revision"]
-        profile = self.connections.get(actor, connection_id)
-        return profile.owner_id, profile.database, profile.revision
+    def check_source(self, actor, connection_id, database=None, owner_id=None):
+        try:
+            row = self._authorize(actor, connection_id, identity_only=True)
+            if row is not None:
+                owner, name, revision = row["owner_id"], row["database_name"], row["revision"]
+            else:
+                profile = self.connections.get(actor, connection_id)
+                owner, name, revision = profile.owner_id or actor, profile.database, profile.revision
+        except ConnectionNotFoundError as error:
+            raise ApiProblem(403, "report_access_revoked", "Your report access has been removed.") from error
+        if (owner_id is not None and owner != owner_id) or (database is not None and name != database):
+            raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
+        self._bind(connection_id, owner, name, revision)
 
     @contextmanager
     def use(self, actor, connection_id):
@@ -307,10 +331,10 @@ class OwnerReportAccess:
         # session, same-role grant and current private-first identity together.
         owner = profile.owner_id or actor
         with self.services.connections.use(owner, connection_id) as target:
-            current = self.source_identity(actor, connection_id)
-            if (current != (owner, profile.database, profile.revision)
-                    or target.id != connection_id or target.owner_id != owner
-                    or target.ownership != profile.ownership or target.revision != profile.revision):
+            self.check()
+            if (target.id != connection_id or target.owner_id != owner
+                    or target.ownership != profile.ownership or target.database != profile.database
+                    or target.revision != profile.revision):
                 raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
             yield target
 
