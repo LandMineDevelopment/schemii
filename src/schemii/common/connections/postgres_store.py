@@ -77,7 +77,7 @@ class PostgresConnectionRepository:
                     """,
                     (owner_id,),
                 )
-                return [self._profile(row) for row in cursor.fetchall()]
+                return [self.profile_from_row(row) for row in cursor.fetchall()]
 
     def list_for_picker(
         self, actor_id: str, managed_ids: set[str],
@@ -92,7 +92,7 @@ class PostgresConnectionRepository:
                     """,
                     (actor_id, SCHEMII_CONNECTION_OWNER_ID, list(managed_ids)),
                 )
-                return [self._profile(row) for row in cursor.fetchall()]
+                return [self.profile_from_row(row) for row in cursor.fetchall()]
 
     def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile:
         with self._transaction() as connection:
@@ -100,7 +100,7 @@ class PostgresConnectionRepository:
                 row = self._select_profile(cursor, owner_id, connection_id)
                 if row is None:
                     raise ConnectionNotFoundError("PostgreSQL connection was not found")
-                return self._profile(row)
+                return self.profile_from_row(row)
 
     def list_for_owners(self, owner_ids: tuple[str, ...]) -> builtins.list[PostgresConnectionProfile]:
         """Read selected owners' metadata in one transaction, never credentials."""
@@ -115,7 +115,7 @@ class PostgresConnectionRepository:
                     """,
                     (list(dict.fromkeys(owner_ids)),),
                 )
-                return [self._profile(row) for row in cursor.fetchall()]
+                return [self.profile_from_row(row) for row in cursor.fetchall()]
 
     def create(
         self,
@@ -173,7 +173,7 @@ class PostgresConnectionRepository:
                 if encrypted is not None:
                     self._store_credential(cursor, owner_id, connection_id, encrypted)
                 row["credential_stored"] = encrypted is not None
-                return self._profile(row)
+                return self.profile_from_row(row)
 
     def update(
         self,
@@ -279,7 +279,7 @@ class PostgresConnectionRepository:
                     (owner_id, connection_id),
                 )
                 row["credential_stored"] = cursor.fetchone()["credential_stored"]
-                return self._profile(row)
+                return self.profile_from_row(row)
 
     def delete(self, owner_id: str, connection_id: str, expected_revision: int) -> None:
         with self._transaction() as connection:
@@ -437,7 +437,7 @@ class PostgresConnectionRepository:
             connection.close()
 
     @staticmethod
-    def _profile(row: dict[str, Any]) -> PostgresConnectionProfile:
+    def profile_from_row(row: dict[str, Any]) -> PostgresConnectionProfile:
         return PostgresConnectionProfile(
             id=row["id"],
             owner_id=row["owner_id"],

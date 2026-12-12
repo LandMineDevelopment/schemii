@@ -15,7 +15,7 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.schemer import delivery
 from schemii.schemer.delivery import encode
-from schemii.schemer.access import OwnerReportAccess, ReportAccess
+from schemii.schemer.access import OwnerReportAccess, ReportAccess, ReportConsole
 from schemii.schemer.admission import defer_rejection, join, release_source, run_cleanup, run_native, send_busy
 from schemii.schemer.service import reserve_read
 from schemii.schemoo.service import document
@@ -160,7 +160,12 @@ async def events(services, owner, model, tiles, errors=(), *, export=False, chec
                 pending = asyncio.create_task(run_native(console.page, owner, None,
                     receipt.id, result.id, cursor))
                 while access is not None and not pending.done():
-                    await asyncio.wait({pending}, timeout=0.5)
+                    done, _ = await asyncio.wait({pending}, timeout=0.5)
+                    # ReportConsole.page checks this authority on the worker
+                    # immediately after fetching. Poll only while it is busy.
+                    # The sender still checks every buffered frame/CSV chunk.
+                    if done and isinstance(console, ReportConsole) and console.access is access:
+                        break
                     await run_native(access.check)
                 page = await asyncio.shield(pending)
                 pending = None
@@ -298,13 +303,13 @@ def _delivery_check(access, owner, model):
     def check():
         nonlocal revision
         try:
-            profile = access.get(owner, model.connection_id)
+            source_owner, database, current = access.source_identity(owner, model.connection_id)
         except ConnectionNotFoundError as error:
             raise ApiProblem(403, "report_access_revoked", "Your report access has been removed.") from error
-        if (profile.owner_id != (model.connection_owner_id or owner) or profile.database != model.database
-                or (revision is not None and profile.revision != revision)):
+        if (source_owner != (model.connection_owner_id or owner) or database != model.database
+                or (revision is not None and current != revision)):
             raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
-        revision = profile.revision
+        revision = current
     return check
 
 
