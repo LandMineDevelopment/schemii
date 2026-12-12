@@ -13,6 +13,7 @@ from pydantic import SecretStr
 from schemii.common.errors import MetadataStorageUnavailableError
 
 from .models import (
+    SCHEMII_CONNECTION_OWNER_ID,
     PostgresConnectionCreate,
     PostgresConnectionMetadata,
     PostgresConnectionProfile,
@@ -94,6 +95,10 @@ class ConnectionMutationGuardRegistrar(Protocol):
 class ConnectionRepository(Protocol):
     def list(self, owner_id: str) -> list[PostgresConnectionProfile]: ...
 
+    def list_for_picker(
+        self, actor_id: str, managed_ids: set[str],
+    ) -> builtins.list[PostgresConnectionProfile]: ...
+
     def list_for_owners(self, owner_ids: tuple[str, ...]) -> builtins.list[PostgresConnectionProfile]: ...
 
     def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile: ...
@@ -139,6 +144,16 @@ class InMemoryConnectionRepository:
             records = self._records.get(owner_id, {})
             profiles = [record.profile.model_copy(deep=True) for record in records.values()]
         return sorted(profiles, key=lambda profile: (profile.name.casefold(), profile.id))
+
+    def list_for_picker(
+        self, actor_id: str, managed_ids: set[str],
+    ) -> builtins.list[PostgresConnectionProfile]:
+        with self._lock:
+            personal = self._records.get(actor_id, {})
+            pool = self._records.get(SCHEMII_CONNECTION_OWNER_ID, {})
+            return [record.profile.model_copy(deep=True) for record in personal.values()] + [
+                pool[key].profile.model_copy(deep=True) for key in managed_ids if key in pool
+            ]
 
     def list_for_owners(self, owner_ids: tuple[str, ...]) -> builtins.list[PostgresConnectionProfile]:
         """Read selected owners' metadata together, without resolving passwords."""
