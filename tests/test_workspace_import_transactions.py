@@ -4,14 +4,17 @@ from datetime import datetime, timezone
 import json
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
 
 from schemii.common.connections.store import ConnectionInUseError
 from schemii.common.postgres.models import build_postgres_catalog
+from schemii.schemii.designs import importer
 from schemii.schemii.designs.importer import import_postgres_catalog
 from schemii.schemii.designs.store import InMemoryDesignRepository
+from schemii.schemii.migrations.planner import new_baseline_content
 from schemii.schemii.migrations.repository import InMemoryMigrationRepository
 from schemii.schemii.migrations.service import MigrationService
 from schemii.schemii.workspaces.models import WorkspaceCreateRecord
@@ -140,6 +143,39 @@ def test_in_memory_import_commits_workspace_design_layout_and_baseline_together(
     assert saved_baseline is not None
     assert saved_baseline.content == baseline.content
     assert saved_baseline.connection_revision == baseline.connection_revision
+
+
+def test_first_baseline_uses_one_import_and_preserves_source_warnings() -> None:
+    from tests.test_design_import import catalog
+
+    source = catalog()
+    source = build_postgres_catalog(
+        **source.model_dump(exclude={"fingerprint", "relationships"}),
+        relationships=(source.relationships[0].model_copy(update={"validated": False}),),
+    )
+    designs = InMemoryDesignRepository()
+    migrations = InMemoryMigrationRepository(designs)
+    service = MigrationService(
+        repository=migrations,
+        connection_access=SimpleNamespace(),  # type: ignore[arg-type]
+        postgres=SimpleNamespace(),  # type: ignore[arg-type]
+        workspaces=InMemoryWorkspaceRepository(designs=designs),
+        designs=designs,
+    )
+    with patch.object(
+        importer, "validate_design_content", wraps=importer.validate_design_content
+    ) as validate:
+        workspace = service.create_import_workspace(OWNER_ID, _request(), 1, source)
+        validate.assert_called_once()
+
+    saved = migrations.current_baseline(OWNER_ID, workspace.id)
+    assert saved is not None and saved.catalog == source
+    desired = designs.get(OWNER_ID, workspace.id).content
+    refreshed, warnings, complete = new_baseline_content(source, desired)
+    assert saved.content == refreshed == desired
+    assert saved.complete is complete is False
+    assert saved.issues == [warning.model_dump(mode="json", by_alias=True) for warning in warnings]
+    assert saved.issues[0]["objectPath"] == "relationship.public.orders.orders_customer_id_fkey"
 
 
 def test_in_memory_import_rolls_back_workspace_and_design_when_baseline_fails() -> None:

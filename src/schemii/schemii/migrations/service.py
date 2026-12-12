@@ -13,7 +13,7 @@ from schemii.common.metadata.limit_events import LimitEventRecorder
 from schemii.common.postgres import PostgresGateway
 from schemii.common.postgres.errors import PostgresGatewayError
 from schemii.common.postgres.models import PostgresCatalog
-from schemii.schemii.designs.importer import ImportedDesign
+from schemii.schemii.designs.importer import import_postgres_catalog
 from schemii.schemii.designs.history import design_change_summary
 from schemii.schemii.designs.models import (
     DesignBaselineResetPreview,
@@ -66,7 +66,7 @@ from .planner import (
     column_order_differences,
     compile_migration_steps,
     content_fingerprint,
-    new_baseline_content,
+    import_warnings,
     random_plan_id,
     reconcile_designs,
     tables_requiring_empty_for_required_columns,
@@ -102,16 +102,14 @@ def _create_import_workspace(
     baselines: MigrationRepository,
     owner_id: str,
     request: WorkspaceCreateRecord,
-    imported: ImportedDesign,
     connection_revision: int,
     catalog: PostgresCatalog,
 ) -> SchemiiWorkspace:
     """Build and persist one imported design through its atomic repository boundary."""
 
-    baseline_content, warnings, complete = new_baseline_content(
-        catalog,
-        imported.content,
-    )
+    # The initial desired design and baseline share source identities. Only
+    # subsequent inspections need to align new IDs against an existing design.
+    imported = import_postgres_catalog(catalog)
     try:
         return workspaces.create_import(
             owner_id,
@@ -123,12 +121,12 @@ def _create_import_workspace(
             ),
             baseline=WorkspaceImportBaseline(
                 connection_revision=connection_revision,
-                content=baseline_content,
+                content=imported.content,
                 catalog=catalog,
-                complete=complete,
+                complete=imported.summary.complete,
                 issues=[
                     warning.model_dump(mode="json", by_alias=True)
-                    for warning in warnings
+                    for warning in import_warnings(imported)
                 ],
             ),
             baselines=baselines,
@@ -206,7 +204,6 @@ class MigrationService:
         self,
         owner_id: str,
         request: WorkspaceCreateRecord,
-        imported: ImportedDesign,
         connection_revision: int,
         catalog: PostgresCatalog,
     ) -> SchemiiWorkspace:
@@ -217,7 +214,6 @@ class MigrationService:
             self._repository,
             owner_id,
             request,
-            imported,
             connection_revision,
             catalog,
         )

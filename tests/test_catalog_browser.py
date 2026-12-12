@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -94,7 +95,33 @@ def test_relation_browser_derives_refs_details_rows_and_view_analysis():
     lineage = browser.lineage("owner", listing.workspace_id, view.ref)
     assert lineage.analysis is not None
     assert lineage.analysis.sources[0].name == "customers"
+    assert lineage.nodes[1].relation_ref == table.ref
     assert any(edge.classification == "dependency" for edge in lineage.edges)
+
+
+def test_lineage_resolves_shared_targets_once_per_live_catalog():
+    from tests.test_design_import import catalog as order_catalog
+
+    browser, postgres = service()
+    source = order_catalog()
+    fk = source.relationships[0]
+    postgres.value = build_postgres_catalog(
+        **source.model_dump(exclude={"fingerprint", "relationships"}),
+        relationships=(fk, fk.model_copy(update={"name": "second_customer_fk"})),
+    )
+    workspace_id = "ws_" + "4" * 32
+    listing = browser.list("owner", workspace_id, cursor=None, page_size=10, search=None)
+    customers, orders, _ = listing.relations
+    with patch.object(browser, "_relations", wraps=browser._relations) as relations:
+        lineage = browser.lineage("owner", workspace_id, customers.ref)
+        relations.assert_called_once()
+    assert lineage.relation_fingerprint == customers.fingerprint
+    assert [node.relation_ref for node in lineage.nodes] == [customers.ref, orders.ref, orders.ref]
+    assert [edge.target_id for edge in lineage.edges] == ["selected", "selected"]
+
+    postgres.value = source
+    with pytest.raises(RelationBrowserError, match="not found"):
+        browser.lineage("owner", workspace_id, customers.ref)
 
 
 def test_relation_cursor_is_bound_to_search_and_catalog_fingerprint():

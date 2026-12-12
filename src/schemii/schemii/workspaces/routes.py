@@ -13,7 +13,6 @@ from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.postgres.errors import PostgresGatewayError
 from schemii.common.postgres.models import PostgresCatalog
-from schemii.schemii.designs.importer import import_postgres_catalog
 from schemii.schemii.designs.models import SchemiiDesign, SchemiiDesignLayout
 from schemii.schemii.designs.store import DesignRepository
 from schemii.schemii.migrations.service import MigrationServiceError
@@ -208,7 +207,6 @@ def open_postgres_workspace(
                     connection,
                     body.namespace,
                 )
-                imported = import_postgres_catalog(catalog)
                 migrations = request.app.state.services.migrations
                 assert migrations is not None
                 try:
@@ -221,7 +219,6 @@ def open_postgres_workspace(
                             database=connection.database,
                             namespace=body.namespace,
                         ),
-                        imported,
                         connection.revision,
                         catalog,
                     )
