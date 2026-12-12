@@ -42,12 +42,15 @@ async function expectAssistantDialogLayout(dialog, widthCap) {
     const frame = node.getBoundingClientRect();
     const shell = node.querySelector(".ui-dialog__shell").getBoundingClientRect();
     const left = frame.left + node.clientLeft;
+    const top = frame.top + node.clientTop;
     return {
       width: frame.width - Math.min(cap, innerWidth - 28),
       centerX: frame.left + frame.width / 2 - innerWidth / 2,
       centerY: frame.top + frame.height / 2 - (visualViewport.offsetTop + visualViewport.height / 2),
       shellLeft: shell.left - left,
       shellRight: shell.right - (left + node.clientWidth),
+      shellTop: shell.top - top,
+      shellBottom: shell.bottom - (top + node.clientHeight),
       pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     };
   }, widthCap);
