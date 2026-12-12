@@ -136,6 +136,12 @@ def test_ingress_limits_only_report_work_and_preserves_retryable_errors():
         ),
         (
             "compose.test.yaml",
+            "      metadata-postgres:\n        condition: service_healthy",
+            "      metadata-postgres:\n        condition: service_started",
+            "bootstrap dependency metadata-postgres",
+        ),
+        (
+            "compose.test.yaml",
             "      metadata-bootstrap:\n        condition: service_completed_successfully",
             "      metadata-bootstrap:\n        condition: service_started",
             "bootstrap dependency",

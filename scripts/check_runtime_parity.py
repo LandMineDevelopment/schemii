@@ -192,21 +192,21 @@ def check(root: Path = ROOT) -> dict:
             in compose[name],
             f"{name}: PostgreSQL connection budget drift",
         )
-    for name, dependency in [
-        ("schemii", "metadata-bootstrap"),
-        ("schemii", "postgres-seed"),
-        ("postgres-seed", "demo-bootstrap"),
+    for name, dependency, condition in [
+        ("metadata-bootstrap", "metadata-postgres", "service_healthy"),
+        ("demo-bootstrap", "demo-postgres", "service_healthy"),
+        ("postgres-seed", "demo-bootstrap", "service_completed_successfully"),
+        ("schemii", "metadata-bootstrap", "service_completed_successfully"),
+        ("schemii", "postgres-seed", "service_completed_successfully"),
     ]:
         require(
             re.search(
-                r"^      "
-                + dependency
-                + r":\n        condition: service_completed_successfully$",
+                rf"^      {dependency}:\n        condition: {condition}$",
                 compose[name],
                 re.M,
             )
             is not None,
-            f"{name}: missing bootstrap dependency {dependency}",
+            f"{name}: missing bootstrap dependency {dependency} ({condition})",
         )
     require(
         "ai-prototype-runtime:\n        condition: service_healthy"
