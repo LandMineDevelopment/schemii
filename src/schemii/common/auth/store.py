@@ -99,6 +99,17 @@ class AuthStore:
                 for audit in state['audit']:
                     cursor.execute('INSERT INTO metadata.auth_audit(actor_id,action,target_id) VALUES(%s,%s,%s)',audit)
 
+    def memory_actor_roles(self, actor):
+        """Read only the active actor's rights, without copying other members or sessions."""
+        with self.lock:
+            user = self.state["users"].get(actor)
+            if not user or user["disabled"]:
+                return {}
+            return {
+                role_id: {key: deepcopy(role[key]) for key in ("capabilities", "connections", "dashboards")}
+                for role_id, role in self.state["roles"].items() if actor in role["user_ids"]
+            }
+
     def memory_report_grants(self, actor, token, dashboard_id):
         # Read under the writer lock without cloning the whole account inventory.
         with self.lock:
