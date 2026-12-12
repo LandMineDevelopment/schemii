@@ -88,6 +88,7 @@ const turns = new Map();
 let loading = false;
 let loadFailed = false;
 let sending = false;
+let draftRevision = 0;
 let changingModel = false;
 let pendingDeleteChatId = null;
 let providerLogin = null;
@@ -169,7 +170,7 @@ function emptyTranscript() {
     title: "Ask about the current workspace",
     description: "Start with the saved design or prepare a change for review.",
     prompts: ["Explain this schema", "Trace table relationships", "Review the migration plan"],
-    onPrompt: prompt => { elements.input.value = prompt; updateSend(); elements.input.focus(); },
+    onPrompt: prompt => { elements.input.value = prompt; draftRevision++; updateSend(); elements.input.focus(); },
     issue: modelProblem(),
     onSettings: openSettings, onRetry: openAssistant,
   });
@@ -868,15 +869,32 @@ async function refresh({ includeChat = true } = {}) {
   if (follow) elements.body.scrollTop = elements.body.scrollHeight;
 }
 
-function showRefreshFailure(message) {
+function showRefreshFailure(message, onRetry = openAssistant) {
   loadFailed = true;
   globalThis.clearInterval(elapsedTimer); elapsedTimer = null;
   setNotice(message, "error");
   const retry = document.createElement("button");
   retry.className = "ui-button"; retry.type = "button"; retry.textContent = "Retry";
-  retry.onclick = openAssistant;
+  retry.onclick = () => { retry.disabled = true; return onRetry(); };
   elements.notice.append(retry);
   updateContextControls();
+}
+
+async function refreshAfterDecision(chatId) {
+  if (chat?.id !== chatId) return;
+  // The server accepted the decision. Only a fresh transcript can offer another one.
+  for (const control of elements.messages.querySelectorAll(".ai-proposal footer, [data-review-batch]")) control.remove();
+  try {
+    await refresh();
+    if (chat?.id === chatId && loadFailed) {
+      loadFailed = false;
+      setNotice("");
+      updateContextControls();
+      elements.input.focus({ preventScroll: true });
+    }
+  } catch {
+    if (chat?.id === chatId) showRefreshFailure("Decision received. Retry to check the result.", () => refreshAfterDecision(chatId));
+  }
 }
 
 function showError(error) {
@@ -1041,7 +1059,7 @@ elements.close?.addEventListener("click", closeAssistant);
 elements.panel?.addEventListener("keydown", event => {
   if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeAssistant(); }
 });
-elements.input?.addEventListener("input", updateSend);
+elements.input?.addEventListener("input", () => { draftRevision++; updateSend(); });
 elements.settingsButton?.addEventListener("click", () => void openSettings());
 elements.permissions?.addEventListener("click", () => void openSettings());
 elements.historyButton?.addEventListener("click", () => void openHistory());
@@ -1097,9 +1115,11 @@ elements.form?.addEventListener("submit", async event => {
   const provider = runtime?.providers?.find(item => item.id === chat.providerId);
   const requiresAcknowledgment = chat.providerId === "opencode";
   if (requiresAcknowledgment && !window.confirm(`${provider?.privacy || provider?.privacyNotice || "OpenCode Zen free models may use prompts and responses for training. Do not send sensitive, private, or confidential data."}\n\nSend this message and the conversation context to this provider?`)) return;
-  const draft = elements.input.value;
+  const draft = elements.input.value, revision = draftRevision;
+  const follow = nearBottom(elements.body);
   let sent = false;
   sending = true; elements.input.value = ""; updateContextControls(); beginActivity(); setNotice("");
+  if (follow) elements.body.scrollTop = elements.body.scrollHeight;
   try {
     design = await requestJson(`/api/v1/schemii/workspaces/${workspaceId()}/design`);
     const turn = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/messages`, { method: "POST", body: { text, expectedChatRevision: chat.revision, expectedDesignRevision: design.revision, resultContextOperationId, ...(requiresAcknowledgment ? { acknowledgeProviderDataPolicy: true } : {}) } });
@@ -1110,7 +1130,7 @@ elements.form?.addEventListener("submit", async event => {
     if (sent) {
       showRefreshFailure("Message sent. Refresh to check the current turn.");
     } else {
-      if (!elements.input.value) elements.input.value = draft;
+      if (revision === draftRevision && !elements.input.value) elements.input.value = draft;
       finishActivity("failed"); showError(error);
     }
   }
@@ -1154,19 +1174,21 @@ elements.proposalConfirm?.addEventListener("click", async () => {
   const proposal = pendingProposal; const batch = pendingProposalBatch;
   if ((!proposal && !batch) || !chat) return;
   if (Date.now() - proposalReviewOpenedAt < 350) return;
+  const chatId = chat.id;
   elements.proposalConfirm.disabled = true;
   try {
     if (batch) {
       const result = await requestJson(`/api/v1/schemii/ai/chats/${batch.chatId}/proposal-batch/executions`, { method: "POST", body: { items: batch.items } });
       closeProposalReview();
       setNotice(result.message || (result.status === "completed" ? "Approved batch completed." : "Batch stopped. Review completed and unattempted actions."), result.status === "completed" ? "" : "error");
-      await refresh();
+      await refreshAfterDecision(batch.chatId);
       return;
     }
     const operation = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/proposals/${proposal.id}/executions`, { method: "POST", body: { expectedChatRevision: chat.revision, expectedProposalRevision: proposal.revision, proposalDigest: proposal.digest, confirmed: true } });
     closeProposalReview();
     if (operation.kind === "console_script" && operation.status === "succeeded") openConsole(proposal.details.sql);
-    await refresh(); if (operation.kind === "data_read") await showQueryResult(operation.id);
+    await refreshAfterDecision(chatId);
+    if (chat?.id === chatId && !loadFailed && operation.kind === "data_read") await showQueryResult(operation.id);
   } catch (error) { showError(error); }
   finally { if (elements.proposalDialog.open && (pendingProposal || pendingProposalBatch)) elements.proposalConfirm.disabled = false; }
 });
@@ -1235,14 +1257,17 @@ elements.body?.addEventListener("click", async event => {
     const list = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/proposals`); const proposal = list.proposals.find(item => item.id === operationCard.dataset.proposalId); if (proposal?.details?.sql) openConsole(proposal.details.sql); return;
   }
   if (!proposalCard || operationCard) return;
+  const chatId = chat.id;
   try {
-    const list = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/proposals`); const proposal = list.proposals.find(item => item.id === proposalCard.dataset.proposalId); if (!proposal) return;
-    if (event.target.closest("[data-dismiss]")) { await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/proposals/${proposal.id}`, { method: "DELETE" }); await refresh(); return; }
+    const list = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/proposals`);
+    const proposal = list.proposals.find(item => item.id === proposalCard.dataset.proposalId);
+    if (chat?.id !== chatId || proposal?.status !== "pending") return;
+    if (event.target.closest("[data-dismiss]")) { await requestJson(`/api/v1/schemii/ai/chats/${chatId}/proposals/${proposal.id}`, { method: "DELETE" }); await refreshAfterDecision(chatId); return; }
     if (!event.target.closest("[data-apply]")) return;
     if (proposal.actionType === "data_read") {
       event.target.closest("[data-apply]").disabled = true;
       await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/proposals/${proposal.id}/executions`, { method: "POST", body: { expectedChatRevision: chat.revision, expectedProposalRevision: proposal.revision, proposalDigest: proposal.digest, confirmed: true } });
-      await refresh(); return;
+      await refreshAfterDecision(chatId); return;
     }
     openProposalReview(proposal);
   } catch (error) {

@@ -301,7 +301,7 @@ test("migration recovery approval explains bundled conflict choices and outcome 
   expect(submitted.items.every(item => item.confirmed)).toBe(true);
 });
 
-test("read batch approval resumes the answer inline", async ({ page, request }) => {
+test("a failed transcript read after approval resumes inline without approving twice", async ({ page, request }) => {
   const activeWorkspace = await workspace(request);
   const fixture = await assistantFixture(page, request, activeWorkspace.id);
   const turnId = `turn_${"8".repeat(32)}`;
@@ -338,7 +338,14 @@ test("read batch approval resumes the answer inline", async ({ page, request }) 
   await turn.locator("summary").filter({ hasText: "Read queries" }).click();
   await expect(turn).toContainText("SELECT 1 AS current_total");
   await expect(turn).toContainText("SELECT 2 AS earlier_total");
+  await page.route("**/api/v1/schemii/ai/chats/*/messages", route => route.fulfill({
+    status: 503, json: { error: { message: "Transcript unavailable" } },
+  }), { times: 1 });
   await turn.getByRole("button", { name: "Approve reads" }).click();
+  const retry = page.locator("#ai-assistant-notice").getByRole("button", { name: "Retry" });
+  await expect(retry).toBeVisible();
+  await expect(turn.getByRole("button", { name: "Approve reads" })).toHaveCount(0);
+  await retry.click();
   await expect(turn).toContainText("The current total is one lower");
   await expect(page.getByRole("dialog", { name: "Review proposed action" })).toBeHidden();
   await expect(turn.getByRole("button", { name: "Show rows" })).toBeVisible();
@@ -347,6 +354,24 @@ test("read batch approval resumes the answer inline", async ({ page, request }) 
   await expect.poll(() => turn.locator(".ai-message.assistant p").evaluate(node => node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().right <= node.closest(".ai-message__surface").getBoundingClientRect().right)).toBe(true);
   await page.mouse.move(0, 0);
   await page.screenshot({ path: test.info().outputPath("continuous-read-success.png"), fullPage: true, animations: "disabled" });
+});
+
+test("a failed send respects a replacement draft that was typed and cleared", async ({ page, request }) => {
+  const activeWorkspace = await workspace(request);
+  await assistantFixture(page, request, activeWorkspace.id);
+  await page.goto(`/?workspace=${activeWorkspace.id}`);
+  await page.getByRole("button", { name: "AI schema assistant" }).click();
+  await expect(page.locator("#ai-assistant-status")).toHaveText("Ready");
+  const input = page.locator("#ai-assistant-input");
+  await page.route("**/api/v1/schemii/ai/chats/*/messages", async route => {
+    await input.fill("New draft");
+    await input.clear();
+    await route.fulfill({ status: 503, json: { error: { message: "Send failed" } } });
+  }, { times: 1 });
+  await input.fill("Original question");
+  await input.press("Enter");
+  await expect(page.locator("#ai-assistant-notice")).toContainText("Send failed");
+  await expect(input).toHaveValue("");
 });
 
 test("assistant provides formatted messages, model, permissions, and history", async ({ page, request }) => {
