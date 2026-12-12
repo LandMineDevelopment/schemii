@@ -50,9 +50,10 @@ def _dashboard(request, owner, dashboard_id, body, *, export=False):
         raise ApiProblem(409, "dashboard_revision_conflict", "This dashboard changed. Reload it before running this tile.",
                          details={"currentRevision": dashboard.revision})
     planning = None
-    if permissions["edit"] and body.selections is not None:
-        dashboard = dashboard.model_copy(update={"selections": body.selections})
-    elif body.selections:
+    if permissions["edit"]:
+        if body.selections is not None:
+            dashboard = dashboard.model_copy(update={"selections": body.selections})
+    elif body.selections or dashboard.selections:
         with report_planning(permissions):
             planning = viewer_planning(services, owner, dashboard, body.selections)
             dashboard = planning.dashboard

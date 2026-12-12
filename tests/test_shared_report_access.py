@@ -364,14 +364,16 @@ def test_viewer_plan_restores_hidden_saved_inputs_and_rejects_overrides(report_a
         name="Sales", expected_revision=1, definition=definition))
     saved = report.services.dashboards.update("admin", report.dashboard.id, DashboardUpdate(
         expected_revision=1, name="Sales", model_id=report.model.id, model_revision=2,
-        optional_filters=["regions"], tiles=report.dashboard.tiles,
-        selections={"regions": {"active": True, "values": {"region": ["East"], "legacy": "private_saved"}}}))
+        optional_filters=["regions", "fixed"], tiles=report.dashboard.tiles,
+        selections={"regions": {"active": True, "values": {"region": ["East"], "legacy": "private_saved"}},
+                    "fixed": {"active": False, "alternativeId": "private_removed"}}))
     selections = report.client.get(report.url).json()["selections"]
+    assert "fixed" not in selections
     assert selections["regions"]["values"] == {"region": ["East"]}
     url = report.url + "/tiles/sales/plan"
-    assert report.client.post(url, json={"expectedRevision": saved.revision}).status_code == 200
     body = {"expectedRevision": saved.revision, "selections": selections}
     assert report.client.post(url, json=body).status_code == 200
+    assert report.client.post(url, json={"expectedRevision": saved.revision}).status_code == 200
     selections["regions"]["values"]["region"] = ["West"]
     response = report.client.post(url, json=body)
     assert response.status_code == 200 and "private_" not in response.text
@@ -387,17 +389,36 @@ def test_viewer_plan_restores_hidden_saved_inputs_and_rejects_overrides(report_a
 
 
 def test_report_cancellation_keeps_failed_receipts_private_and_still_stops_work():
+    from dataclasses import replace
+    from datetime import timedelta
     from schemii.common.metadata.models import LOCAL_PROTOTYPE_USER_ID as owner
+    from schemii.schemii.console.service import ConsoleService
     from test_shared_query_executions import setup_target
 
-    api, _, service, args = setup_target()
-    access = NS(resource_id="dashboard_test", get=service._connections.get)
+    api, postgres, service, args = setup_target()
+    access = NS(resource_id="dashboard_test", get=service._connections.get, use=service._connections.use)
+    complete = service.reserve_read_target(owner, connection_access=access, **args)
+    service.run(owner, complete.id, connection_access=access)
+    result = service.get_owned(owner, complete.id).results[0]
+    service.close_result(owner, None, complete.id, result.id)
     receipt = service.reserve_read_target(owner, connection_access=access, **args)
     service._repository.fail(owner, receipt.id, code="private_code", message="private_diagnostic",
                              statement_index=0, cancelled=False, now=service._clock())
     path = f"/shared-test/query-executions/{receipt.id}"
     assert api.get(path).status_code == 403
     assert api.delete(path).json() == {"id": receipt.id, "status": "failed"}
+    service = ConsoleService(repository=service._repository, connection_access=service._connections,
+                             postgres=postgres, workspaces=service._workspaces)
+    api.app.state.services = replace(api.app.state.services, console=service)
+    now = service._clock()
+    service._clock = lambda: now + service._result_ttl + timedelta(hours=2)
+    assert service.get_owned(owner, receipt.id).error_message == "private_diagnostic"
+    assert api.delete(path).json() == {"id": receipt.id, "status": "failed"}
+    complete_path = f"/shared-test/query-executions/{complete.id}"
+    page = f"{complete_path}/results/{result.id}"
+    for url in (path, complete_path, page, page + "/export.csv", complete_path + "/activity"):
+        assert api.get(url).status_code == 403
+    assert api.delete(complete_path).json() == {"id": complete.id, "status": "succeeded"}
     pending = service.reserve_read_target(owner, connection_access=access, **args)
     assert api.delete(f"/shared-test/query-executions/{pending.id}").json() == {
         "id": pending.id, "status": "cancelled"}

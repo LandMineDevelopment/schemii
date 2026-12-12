@@ -70,6 +70,7 @@ class ConsoleExecutionRecord:
     page_size: int
     backend_pid: int | None = None
     cancel_requested: bool = False
+    report_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +119,7 @@ class ConsoleRepository(Protocol):
         page_size: int,
         now: datetime,
         *,
+        report_only: bool = False,
         transaction_id: str | None = None,
         expected_transaction_revision: int | None = None,
         transaction_expires_at: datetime | None = None,
@@ -194,6 +196,8 @@ class ConsoleRepository(Protocol):
     ) -> ConsoleExecutionRecord: ...
 
     def get(self, owner_id: str, execution_id: str) -> ConsoleExecutionRecord: ...
+
+    def is_shared_report_execution(self, execution_id: str) -> bool: ...
 
     def request_cancel(self, owner_id: str, execution_id: str, now: datetime) -> ConsoleExecutionRecord: ...
 
@@ -377,7 +381,7 @@ class InMemoryConsoleRepository:
 
     def reserve(
         self, owner_id, workspace_id, console_id, workspace_revision, target,
-        statements, page_size, now, *, transaction_id=None,
+        statements, page_size, now, *, report_only=False, transaction_id=None,
         expected_transaction_revision=None, transaction_expires_at=None,
     ):
         with self._lock:
@@ -433,6 +437,7 @@ class InMemoryConsoleRepository:
                 target=target,
                 statements=statements,
                 page_size=page_size,
+                report_only=report_only,
             )
             self._records[identifier] = record
             if transaction_record is not None:
@@ -683,6 +688,11 @@ class InMemoryConsoleRepository:
         with self._lock:
             return self._record(owner_id, execution_id)
 
+    def is_shared_report_execution(self, execution_id):
+        with self._lock:
+            record = self._records.get(execution_id)
+            return record is not None and record.report_only
+
     def request_cancel(self, owner_id, execution_id, now):
         with self._lock:
             record = self._record(owner_id, execution_id)
@@ -877,6 +887,7 @@ class InMemoryConsoleRepository:
             "page_size": record.page_size,
             "backend_pid": record.backend_pid,
             "cancel_requested": record.cancel_requested,
+            "report_only": record.report_only,
             **changes,
         }
         return ConsoleExecutionRecord(**values)
@@ -1048,7 +1059,7 @@ class PostgresConsoleRepository:
 
     def reserve(
         self, owner_id, workspace_id, console_id, workspace_revision, target,
-        statements, page_size, now, *, transaction_id=None,
+        statements, page_size, now, *, report_only=False, transaction_id=None,
         expected_transaction_revision=None, transaction_expires_at=None,
     ):
         identifier = f"cex_{secrets.token_hex(16)}"
@@ -1085,9 +1096,10 @@ class PostgresConsoleRepository:
                     INSERT INTO schemii.console_executions (
                         id, owner_id, workspace_id, console_id, workspace_revision,
                         connection_id, connection_revision, database_name, namespace,
-                        transaction_id, status, statements, page_size, created_at, updated_at, connection_owner_id
+                        transaction_id, status, statements, page_size, created_at, updated_at, connection_owner_id,
+                        report_only
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
-                              %s, 'reserved', %s::jsonb, %s, %s, %s, %s)
+                              %s, 'reserved', %s::jsonb, %s, %s, %s, %s, %s)
                     RETURNING *
                     """,
                     (
@@ -1095,6 +1107,7 @@ class PostgresConsoleRepository:
                         workspace_revision, target.connection_id,
                         target.connection_revision, target.database, target.namespace,
                         transaction_id, json.dumps(statements), page_size, now, now, target.connection_owner_id or owner_id,
+                        report_only,
                     ),
                 )
                 record = self._record_from_row(cursor.fetchone())
@@ -1347,6 +1360,13 @@ class PostgresConsoleRepository:
                 if row is None:
                     raise ConsoleNotFoundError()
                 return self._record_from_row(row, summaries=self._summaries(cursor, execution_id))
+
+    def is_shared_report_execution(self, execution_id):
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT report_only FROM schemii.console_executions WHERE id = %s", (execution_id,))
+                row = cursor.fetchone()
+                return row is not None and row["report_only"]
 
     def request_cancel(self, owner_id, execution_id, now):
         with self._transaction() as connection:
@@ -1674,6 +1694,7 @@ class PostgresConsoleRepository:
             statements=tuple(row["statements"]), page_size=int(row["page_size"]),
             backend_pid=row["backend_pid"],
             cancel_requested=bool(row["cancel_requested"]),
+            report_only=row.get("report_only", row["workspace_id"] is None),
         )
 
     @staticmethod

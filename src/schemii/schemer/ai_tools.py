@@ -249,14 +249,14 @@ def _plan_tile(bundle, tile_id, selections, selection=None):
     dashboard = bundle.dashboard
     planning = None
     with report_planning(bundle.permissions):
-        if selections:
-            if set(selections) - set(dashboard.optional_filters):
-                raise ApiProblem(403, "report_filter_forbidden", "This filter is not exposed by the dashboard.")
-            if bundle.permissions["edit"]:
+        if selections and set(selections) - set(dashboard.optional_filters):
+            raise ApiProblem(403, "report_filter_forbidden", "This filter is not exposed by the dashboard.")
+        if bundle.permissions["edit"]:
+            if selections:
                 dashboard = dashboard.model_copy(update={"selections": {**dashboard.selections, **selections}})
-            else:
-                planning = viewer_planning(bundle.services, bundle.owner, dashboard, selections)
-                dashboard = planning.dashboard
+        elif selections or dashboard.selections:
+            planning = viewer_planning(bundle.services, bundle.owner, dashboard, selections)
+            dashboard = planning.dashboard
         return tile_plan(bundle.services, bundle.owner, dashboard, tile_id,
                          selection=selection, fresh=True, planning=planning)
 

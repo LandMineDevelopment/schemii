@@ -25,14 +25,14 @@ def _service(request: Request, execution_id=None, *, read=False, owner_id=None):
     service = request.app.state.services.console
     if service is None:
         raise ApiProblem(503, "query_execution_unavailable", "Query execution is unavailable")
-    if read and service.is_shared_report_execution(execution_id):
-        raise ApiProblem(403, "report_result_private", "Shared report results are available only through their authorized report stream.")
     # Schemoo's owner-private result route is also used by models backed by a
     # role-managed credential. Recheck the role before exposing retained rows;
     # the original SQL may have run before access was revoked.
     if read and owner_id is not None and execution_id is not None:
         try:
             receipt = service.get_owned(owner_id, execution_id)
+            if service.is_shared_report_execution(execution_id):
+                raise ApiProblem(403, "report_result_private", "Shared report results are available only through their authorized report stream.")
             connections = request.app.state.services.connections
             if hasattr(connections, "for_product"):
                 service.authorize_managed_result(

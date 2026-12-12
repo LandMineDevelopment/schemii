@@ -156,13 +156,31 @@ def viewer_dashboard(services, actor, dashboard):
     }), scopes
 
 
+def _saved_selections(model, dashboard):
+    selections = {}
+    for scope in model.definition.scopes:
+        saved = dashboard.selections.get(scope.id)
+        if saved is None:
+            continue
+        option = _option(scope, saved)
+        if option is None:
+            if scope.requirement == "optional" and not saved.active:
+                continue
+            # A broken active rule must not silently switch to another predicate.
+            raise ApiProblem(422, "invalid_model_query", "Ask the report owner to review the saved filters.")
+        values = {item.id: saved.values[item.id] for item in option.inputs if item.id in saved.values}
+        selections[scope.id] = saved.model_copy(update={"values": values})
+    return selections
+
+
 def viewer_planning(services, actor, dashboard, submitted):
     """Validate edits against the same request-local catalog used to compile the tiles."""
     planning = DashboardPlanning(services, actor, dashboard)
+    model = planning.load_model()
+    selections = _saved_selections(model, dashboard)
     scopes = {scope.id: scope for scope in viewer_scopes(
-        planning.load_model(), dashboard, planning.model_catalog())}
-    selections = dict(dashboard.selections)
-    for key, choice in submitted.items():
+        model, dashboard, planning.model_catalog())} if submitted else {}
+    for key, choice in (submitted or {}).items():
         scope = scopes.get(key)
         option = _option(scope, choice) if scope else None
         public = _public_inputs(option) if option else set()
@@ -171,9 +189,10 @@ def viewer_planning(services, actor, dashboard, submitted):
             raise ApiProblem(403, "report_filter_forbidden", "This filter is not available on the dashboard.")
         # The compiler validates even legacy unbound inputs. Only the saved
         # dashboard can supply those values, never a browser or assistant.
-        saved = dashboard.selections.get(key)
-        hidden = {item.id: saved.values[item.id] for item in option.inputs
-                  if item.id not in public and saved and item.id in saved.values}
+        saved = selections.get(key)
+        hidden = {}
+        if saved and _option(scope, saved) is option:
+            hidden = {name: value for name, value in saved.values.items() if name not in public}
         selections[key] = choice.model_copy(update={"values": {**hidden, **choice.values}})
     planning.dashboard = dashboard.model_copy(update={"selections": selections})
     return planning
