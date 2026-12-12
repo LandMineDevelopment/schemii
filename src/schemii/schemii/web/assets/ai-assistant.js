@@ -536,7 +536,14 @@ function columnReviewNode(column) {
   return row;
 }
 
-function openProposalReview(proposal) {
+function showProposalDialog(invoker) {
+  // The lookup disabled the button. Let showModal remember it for focus restoration.
+  invoker.disabled = false;
+  invoker.focus({ preventScroll: true });
+  openDialog(elements.proposalDialog);
+}
+
+function openProposalReview(proposal, invoker) {
   pendingProposalBatch = null;
   pendingProposal = proposal;
   proposalReviewOpenedAt = Date.now();
@@ -546,13 +553,13 @@ function openProposalReview(proposal) {
   elements.proposalConfirm.classList.toggle("danger", Boolean(proposal.destructive));
   elements.proposalConfirm.classList.toggle("primary", !proposal.destructive);
   elements.proposalConfirm.disabled = true;
-  openDialog(elements.proposalDialog);
+  showProposalDialog(invoker);
   proposalArmTimer = globalThis.setTimeout(() => {
     if (elements.proposalDialog.open && pendingProposal?.id === proposal.id) elements.proposalConfirm.disabled = false;
   }, 350);
 }
 
-function openProposalBatchReview(proposals) {
+function openProposalBatchReview(proposals, invoker) {
   closeProposalReview();
   pendingProposalBatch = { chatId: chat.id, items: proposals.map(proposal => ({
     proposalId: proposal.id, expectedChatRevision: chat.revision,
@@ -566,7 +573,7 @@ function openProposalBatchReview(proposals) {
   elements.proposalConfirm.classList.toggle("primary", !proposals.some(proposal => proposal.destructive));
   elements.proposalConfirm.disabled = true;
   proposalReviewOpenedAt = Date.now();
-  openDialog(elements.proposalDialog);
+  showProposalDialog(invoker);
   proposalArmTimer = globalThis.setTimeout(() => {
     if (elements.proposalDialog.open && pendingProposalBatch) elements.proposalConfirm.disabled = false;
   }, 350);
@@ -1244,7 +1251,7 @@ async function handleProposalAction(button) {
     if (button.hasAttribute("data-review-batch")) {
       const batch = pending.filter(item => item.turnId === button.dataset.reviewBatch);
       if (batch.length < 2) await refresh();
-      else openProposalBatchReview(batch);
+      else openProposalBatchReview(batch, button);
       return;
     }
     const id = button.closest("[data-proposal-id]").dataset.proposalId;
@@ -1256,7 +1263,7 @@ async function handleProposalAction(button) {
     } else if (proposal.actionType === "data_read") {
       await requestJson(`${path}/executions`, { method: "POST", body: { expectedChatRevision: chat.revision, expectedProposalRevision: proposal.revision, proposalDigest: proposal.digest, confirmed: true } });
     } else {
-      openProposalReview(proposal);
+      openProposalReview(proposal, button);
       return;
     }
     await refreshAfterDecision(chatId);

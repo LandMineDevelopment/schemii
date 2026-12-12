@@ -201,6 +201,7 @@ test("assistant keeps proposals and outcomes with the turn that created them", a
   await expect(draftReview).toContainText("CREATE INDEX idx_example");
   await expect(draftReview.getByRole("button", { name: "Open Console" })).toBeVisible();
   await draftReview.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(turns.nth(0).getByRole("button", { name: "Review draft" })).toBeFocused();
   await expect(turns.nth(0)).not.toContainText("Delete the temporary table");
   await expect(turns.nth(1)).toContainText("Delete the temporary table");
   await expect(turns.nth(1)).toContainText("PROPOSED design change");
