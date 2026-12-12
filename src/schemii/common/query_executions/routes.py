@@ -21,26 +21,15 @@ from .streaming import QueryExportStreamingResponse
 router = APIRouter(tags=["common-query-executions"])
 
 
-def _service(request: Request, execution_id=None, *, read=False, owner_id=None):
+def _service(request: Request):
     service = request.app.state.services.console
     if service is None:
         raise ApiProblem(503, "query_execution_unavailable", "Query execution is unavailable")
-    # Schemoo's owner-private result route is also used by models backed by a
-    # role-managed credential. Recheck the role before exposing retained rows;
-    # the original SQL may have run before access was revoked.
-    if read and owner_id is not None and execution_id is not None:
-        try:
-            receipt = service.get_owned(owner_id, execution_id)
-            if service.is_shared_report_execution(execution_id):
-                raise ApiProblem(403, "report_result_private", "Shared report results are available only through their authorized report stream.")
-            connections = request.app.state.services.connections
-            if hasattr(connections, "for_product"):
-                service.authorize_managed_result(
-                    owner_id, execution_id,
-                    connections.for_product("schemoo" if receipt.workspace_id is None else "schemii"))
-        except ConsoleServiceError as error:
-            raise _problem(error) from error
     return service
+
+
+def _read(request: Request, owner_id: str, execution_id: str):
+    return _service(request).read_owned(owner_id, execution_id, request.app.state.services.connections)
 
 
 def _problem(error: ConsoleServiceError) -> ApiProblem:
@@ -57,7 +46,7 @@ def get_execution(
 ) -> ConsoleExecution:
     """Read one owned execution receipt without rerunning its SQL."""
     try:
-        return _service(request, execution_id, read=True, owner_id=principal.user_id).get_owned(principal.user_id, execution_id)
+        return _read(request, principal.user_id, execution_id).execution
     except ConsoleServiceError as error:
         raise _problem(error) from error
 
@@ -76,10 +65,9 @@ def cancel_execution(
     """Cancel a retained execution using its original, owner-bound target."""
     service = _service(request)
     try:
-        receipt = service.get_owned(principal.user_id, execution_id)
-        protected = service.is_shared_report_execution(execution_id)
-        result = service.cancel(principal.user_id, receipt.workspace_id, execution_id)
-        if protected:
+        record = service.cancel_owned(principal.user_id, execution_id)
+        result = record.execution
+        if record.report_only:
             return ReportCancellation(id=result.id, status=result.status)
         return result
     except ConsoleServiceError as error:
@@ -97,13 +85,8 @@ def get_result_page(
     principal: Principal = Depends(get_current_principal),
 ) -> ConsoleResultPage:
     """Page a transient result with the shared cursor and memory-limit policy."""
-    service = _service(request, execution_id, read=True, owner_id=principal.user_id)
     try:
-        receipt = service.get_owned(principal.user_id, execution_id)
-        return service.page(
-            principal.user_id, receipt.workspace_id, execution_id, result_id, cursor,
-            **({"page_size": page_size} if page_size is not None else {}),
-        )
+        return _read(request, principal.user_id, execution_id).page(result_id, cursor, page_size=page_size)
     except ConsoleServiceError as error:
         raise _problem(error) from error
 
@@ -129,13 +112,8 @@ def export_result(
     principal: Principal = Depends(get_current_principal),
 ) -> StreamingResponse:
     """Stream the result directly, without persisting its rows in metadata."""
-    service = _service(request, execution_id, read=True, owner_id=principal.user_id)
     try:
-        receipt = service.get_owned(principal.user_id, execution_id)
-        connections = request.app.state.services.connections
-        access = connections.for_product("schemoo" if receipt.workspace_id is None else "schemii") if hasattr(connections, "for_product") else None
-        rows = service.export_csv(principal.user_id, receipt.workspace_id, execution_id, result_id,
-                                  connection_access=access)
+        rows = _read(request, principal.user_id, execution_id).export_csv(result_id)
     except ConsoleServiceError as error:
         raise _problem(error) from error
     return QueryExportStreamingResponse(
@@ -154,6 +132,6 @@ def get_execution_activity(
 ) -> dict:
     """Inspect only this owner's execution, using bounded independent monitoring."""
     try:
-        return _service(request, execution_id, read=True, owner_id=principal.user_id).activity(principal.user_id, execution_id)
+        return _read(request, principal.user_id, execution_id).activity()
     except ConsoleServiceError as error:
         raise _problem(error) from error

@@ -7,14 +7,13 @@ import secrets
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Callable, Iterator, Protocol
 
 from schemii.common.postgres.console.execution import ConsoleQueryResult
 from schemii.common.postgres.console.models import (
     ConsoleExecution,
     ConsoleResultColumn,
-    ConsoleResultPage,
     ConsoleResultSummary,
     ConsoleTransaction,
 )
@@ -201,16 +200,6 @@ class ConsoleRepository(Protocol):
 
     def request_cancel(self, owner_id: str, execution_id: str, now: datetime) -> ConsoleExecutionRecord: ...
 
-    def page(
-        self,
-        owner_id: str,
-        workspace_id: str,
-        execution_id: str,
-        result_id: str,
-        cursor: str | None,
-        now: datetime,
-    ) -> ConsoleResultPage: ...
-
     def close_result(
         self,
         owner_id: str,
@@ -287,7 +276,6 @@ class InMemoryConsoleRepository:
         self._records: dict[str, ConsoleExecutionRecord] = {}
         self._transactions: dict[str, ConsoleTransactionRecord] = {}
         self._results: dict[str, _StoredResult] = {}
-        self._cursors: dict[str, tuple[str, int, datetime, bool]] = {}
         self._saved_queries: dict[str, tuple[str, ConsoleSavedQuery]] = {}
         self._history: list[tuple[str, str, ConsoleHistoryEntry]] = []
         self._settings: dict[str, tuple[int, int]] = {}
@@ -573,10 +561,6 @@ class InMemoryConsoleRepository:
         }
         for identifier in expired_results:
             self._results.pop(identifier, None)
-        self._cursors = {
-            token: value for token, value in self._cursors.items()
-            if value[0] not in expired_results and value[2] > now
-        }
 
     def claim(self, owner_id, execution_id, now):
         with self._lock:
@@ -717,23 +701,6 @@ class InMemoryConsoleRepository:
             )
             self._records[execution_id] = updated
             return updated
-
-    def page(self, owner_id, workspace_id, execution_id, result_id, cursor, now):
-        with self._lock:
-            record = self._record(owner_id, execution_id)
-            if record.execution.workspace_id != workspace_id:
-                raise ConsoleNotFoundError()
-            result = self._result(execution_id, result_id, now)
-            offset = 0
-            if cursor is not None:
-                try:
-                    cursor_result, offset, expires_at, consumed = self._cursors[cursor]
-                except KeyError as error:
-                    raise ConsoleResultGoneError() from error
-                if consumed or cursor_result != result_id or expires_at <= now:
-                    raise ConsoleResultGoneError()
-                self._cursors[cursor] = (cursor_result, offset, expires_at, True)
-            raise ConsoleResultGoneError()
 
     def close_result(self, owner_id, workspace_id, execution_id, result_id, now):
         with self._lock:
@@ -1390,26 +1357,6 @@ class PostgresConsoleRepository:
                     (now, owner_id, execution_id),
                 )
                 return self._record_from_row(cursor.fetchone())
-
-    def page(self, owner_id, workspace_id, execution_id, result_id, cursor, now):
-        with self._transaction() as connection:
-            with connection.cursor() as db_cursor:
-                self._owned_execution(db_cursor, owner_id, workspace_id, execution_id)
-                db_cursor.execute(
-                    """
-                    SELECT * FROM schemii.console_results
-                    WHERE id = %s AND execution_id = %s
-                    FOR UPDATE
-                    """,
-                    (result_id, execution_id),
-                )
-                result = db_cursor.fetchone()
-                if result is None or result["closed_at"] is not None or result["expires_at"] <= now:
-                    raise ConsoleResultGoneError()
-                # Raw values are process-bound data-plane state. The repository
-                # verifies ownership/lifecycle only and can never reconstruct a
-                # page from metadata.
-                raise ConsoleResultGoneError()
 
     def close_result(self, owner_id, workspace_id, execution_id, result_id, now):
         with self._transaction() as connection:
