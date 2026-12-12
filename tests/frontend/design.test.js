@@ -310,8 +310,15 @@ test("table edits keep a retained NOT NULL name only on the same required column
   ], nextId);
   assert.equal(Object.hasOwn(edited.columns[0], "notNullConstraintName"), false);
   assert.equal(edited.columns[1].notNullConstraintName, "items_value_not_null");
+  const constraints = savedTable => designToCatalog({ name: "Inventory" }, {
+    content: { tables: [savedTable], relationships: [], views: [], functions: [] },
+  }).tables[0].notNullConstraints;
+  assert.deepEqual(constraints(edited).map(item => [item.name, item.columns]), [
+    ["items_value_not_null", ["stock"]],
+  ]);
   const optional = updateDesignTable(content, table.id, "items", [{ ...saved, nullable: true }]);
   assert.equal(Object.hasOwn(optional.columns[0], "notNullConstraintName"), false);
+  assert.deepEqual(constraints(optional), []);
 });
 
 test("column value behaviors and generated dependencies are authored from one table editor payload", () => {

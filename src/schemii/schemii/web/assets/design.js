@@ -55,7 +55,16 @@ function tableCatalogEntry(table, columns, triggers = []) {
       deferrable: false,
       initiallyDeferred: false,
     })),
-    notNullConstraints: [],
+    notNullConstraints: table.columns
+      .filter(column => !column.nullable && column.notNullConstraintName)
+      .map(column => ({
+        name: column.notNullConstraintName,
+        columns: [column.name],
+        definition: "NOT NULL",
+        validated: true,
+        deferrable: false,
+        initiallyDeferred: false,
+      })),
     exclusionConstraints: [],
     indexes: table.indexes.map(index => ({
       designId: index.id,
