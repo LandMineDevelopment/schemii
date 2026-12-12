@@ -91,7 +91,6 @@ def test_assistant_exposes_legacy_quality_controls_and_safe_rich_messages() -> N
     assert 'data-ui-icon="new-chat"' in index
     assert 'data-ui-icon="settings"' in index
     markdown = files("schemii.common").joinpath("web", "assets", "ai-markdown.js").read_text(encoding="utf-8")
-    assert 'import { renderMarkdown } from "#common/ai-markdown.js"' in source
     assert "function renderMarkdown(source)" in markdown
     assert "document.createTextNode" in markdown
     assert 'event.key === "Enter" && !event.shiftKey && !event.isComposing' in source
@@ -106,6 +105,7 @@ def test_assistant_exposes_legacy_quality_controls_and_safe_rich_messages() -> N
     assert '/api/v1/schemii/ai/chats/${chatId}/stream' in source
     shared_presentation = files("schemii.common").joinpath("web", "assets", "ai-presentation.js").read_text(encoding="utf-8")
     shared_styles = files("schemii.common").joinpath("web", "assets", "ai-chat.css").read_text(encoding="utf-8")
+    assert 'import { renderMarkdown } from "./ai-markdown.js"' in shared_presentation
     assert 'createMessageNode(message' in source
     assert 'Temporary · not saved' in shared_presentation
     assert '/assets/common/ai-chat.css' in styles
@@ -118,13 +118,9 @@ def test_assistant_exposes_legacy_quality_controls_and_safe_rich_messages() -> N
     assert 'renderAiActivity(activityRun, { existing' in source
     assert 'renderAiActivity(activityRun, { existing' in model_assistant
     assert '/assets/common/ai-chat.css' in model_styles
-    assert "index < 25" in shared_activity
-    assert "card.dataset.stages !== signature" in shared_activity
+    assert "updateElapsed(card, run)" in shared_activity
     assert 'stop.dataset.cancelTurn = run.turnId' in shared_activity
-    for animation in ("ai-dot-wave", "ai-text-shimmer", "ai-stage-pulse"):
-        assert f"@keyframes {animation}" in shared_styles
-        assert f"@keyframes {animation}" not in styles
-        assert f"@keyframes {animation}" not in model_styles
+    assert "@keyframes ai-spin" in shared_styles
     assert "prefers-reduced-motion" in shared_styles
     assert ".ai-markdown-table" in shared_styles
 

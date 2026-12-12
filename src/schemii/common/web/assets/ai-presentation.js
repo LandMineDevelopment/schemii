@@ -1,5 +1,5 @@
 import { element } from "./dom.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton, createIconElement } from "./ui.js";
 import { renderMarkdown } from "./ai-markdown.js";
 import { reasoningLabel } from "./ai-reasoning.js";
 
@@ -52,7 +52,7 @@ export function availableModels(status) {
 export function populateModelOptions(select, models, providerId, modelId) {
   const current = modelValue(providerId, modelId);
   select.replaceChildren(...models.map(model => element("option", {
-    text: `${model.name} · ${model.providerName}`, attrs: { value: modelValue(model.providerId, model.id) },
+    text: `${model.name} · ${model.providerName}`, dataset: { provider: model.providerName }, attrs: { value: modelValue(model.providerId, model.id) },
   })));
   if (modelId && !models.some(model => modelValue(model.providerId, model.id) === current)) {
     select.prepend(element("option", { text: `${modelId} · unavailable — choose another model`, attrs: { value: current, disabled: "" } }));
@@ -60,31 +60,110 @@ export function populateModelOptions(select, models, providerId, modelId) {
   if (modelId) select.value = current;
 }
 
-/** One message surface for both products, including safe Markdown and clipboard feedback. */
-export function createMessageNode(message, { assistantName = "Assistant", onError = () => {}, existing = null } = {}) {
-  const signature = JSON.stringify([message.role, message.text, message.createdAt, message.transient, assistantName]);
-  if (existing?.dataset.signature === signature) {
-    existing.style.animation = "none";
-    return existing;
+/** Only an active model from a healthy runtime can receive a new prompt. */
+export function modelIssue(runtime, models, selected) {
+  if (runtime?.enabled === false) {
+    return { status: "Unavailable", title: "Assistant disabled", description: "Ask your administrator to enable the assistant for this deployment.", retry: true };
   }
+  if (!runtime || runtime.healthy === false) {
+    return { status: "Unavailable", title: "Assistant unavailable", description: runtime?.message || "The assistant service is unavailable. Check the connection and try again.", retry: true };
+  }
+  if (!models.length) {
+    return { status: "Setup needed", title: "No models available", description: "Connect a provider in settings or ask your administrator for model access." };
+  }
+  if (!selected) {
+    return { status: "Choose model", title: "Choose an available model", description: "Select a model above to continue. Your conversation and draft will stay here." };
+  }
+  return null;
+}
+
+export function setAssistantStatus(node, label) {
+  if (node.textContent !== label) node.textContent = label;
+  node.dataset.status = label.toLowerCase();
+}
+
+export function assistantEmpty({ title, description, prompts = [], onPrompt, issue, onSettings, onRetry }) {
+  const section = element("section", { className: "ai-empty-state" }, [
+    createIconElement(issue?.retry ? "refresh" : issue ? "settings" : "assistant"),
+    element("h3", { text: issue?.title || title }),
+    element("p", { text: issue?.description || description }),
+  ]);
+  function action(label, handler, className) {
+    const button = element("button", { type: "button", text: label, className });
+    button.onclick = handler;
+    section.append(button);
+    return button;
+  }
+  if (issue) {
+    if (issue.retry) action("Retry", onRetry, "ui-button primary");
+    else action("Open settings", onSettings, "ui-button primary");
+  } else {
+    for (const prompt of prompts) action(prompt, () => onPrompt(prompt), "ai-prompt").append(createIconElement("later"));
+  }
+  return section;
+}
+
+// Keep raw message text out of HTML attributes. The copy control and focus
+// survive partial responses, while only changed Markdown needs parsing.
+const messageViews = new WeakMap();
+
+export function createMessageNode(message, { assistantName = "Assistant", onError = () => {}, existing = null } = {}) {
   const role = ["user", "assistant", "system"].includes(message.role) ? message.role : "system";
-  const article = element("article", { className: `ai-message ${role}`, dataset: { messageId: message.id || "", messageRole: role, messageTurnId: message.turnId || "", timestamp: message.createdAt || "" } });
-  article.dataset.signature = signature;
-  // Streaming updates must not restart the message-arrival animation.
-  if (existing) article.style.animation = "none";
-  const label = element("span", { text: role === "assistant" ? assistantName : role === "user" ? "You" : "System" });
-  const content = element("div", { className: "ai-message__content" }, [renderMarkdown(message.text)]);
-  const copy = createIconButton({ icon: "copy", label: "Copy message", placement: "left", className: "compact ai-message__copy" });
-  copy.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(message.text);
-      copy.classList.add("copied"); copy.setAttribute("aria-label", "Copied");
-      globalThis.setTimeout(() => { copy.classList.remove("copied"); copy.setAttribute("aria-label", "Copy message"); }, 1200);
-    } catch { onError("Could not copy the message. Select its text and copy it manually."); }
-  });
-  const surface = element("div", { className: "ai-message__surface" }, [content, copy]);
-  if (message.transient) surface.append(element("span", { className: "ai-message__privacy", text: "Temporary · not saved" }));
-  const time = element("time", { text: formatDate(message.createdAt), attrs: { datetime: message.createdAt || "" } });
-  article.append(label, surface, time);
+  let view = messageViews.get(existing);
+  if (!view || existing.dataset.messageRole !== role) {
+    const article = element("article", { className: `ai-message ${role}`, dataset: { messageId: message.id || "", messageRole: role, messageTurnId: message.turnId || "" } });
+    const label = element("strong");
+    const time = element("time");
+    const content = element("div", { className: "ai-message__content" });
+    const privacy = element("span", { className: "ai-message__privacy", text: "Temporary · not saved" });
+    const meta = element("div", { className: "ai-message__meta" }, [label, time]);
+    if (role !== "user") {
+      const copy = createIconButton({ icon: "copy", label: "Copy message", placement: "left", className: "ai-message__copy" });
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(view.text);
+          copy.classList.add("copied"); copy.setAttribute("aria-label", "Copied");
+          globalThis.setTimeout(() => { copy.classList.remove("copied"); copy.setAttribute("aria-label", "Copy message"); }, 1200);
+        } catch { onError("Could not copy the message. Select its text and copy it manually."); }
+      });
+      meta.append(copy);
+    }
+    article.append(meta, element("div", { className: "ai-message__surface" }, [content]));
+    view = { article, label, time, content, privacy };
+    messageViews.set(article, view);
+  }
+  const { article, label, time, content, privacy } = view;
+  const name = role === "assistant" ? assistantName : role === "user" ? "You" : "System";
+  if (label.textContent !== name) label.textContent = name;
+  if (article.dataset.timestamp !== (message.createdAt || "")) {
+    article.dataset.timestamp = message.createdAt || "";
+    time.dateTime = article.dataset.timestamp;
+    time.textContent = formatDate(message.createdAt);
+  }
+  if (view.text !== message.text) {
+    view.text = message.text;
+    content.replaceChildren(renderMarkdown(message.text));
+  }
+  if (message.transient && !privacy.parentElement) article.append(privacy);
+  if (!message.transient && privacy.parentElement) privacy.remove();
   return article;
+}
+
+/** Streaming is a separate tail, never a reason to regroup saved turns. */
+export function updateStream(parent, existing, { text, turnId, assistantName, onError, transient = false }) {
+  if (!text || !parent) {
+    existing?.remove();
+    return null;
+  }
+  if (existing && existing.dataset.messageTurnId !== (turnId || "")) {
+    existing.remove();
+    existing = null;
+  }
+  const message = {
+    id: turnId ? `stream:${turnId}` : "stream", role: "assistant", turnId, text, transient,
+    createdAt: existing?.dataset.timestamp || new Date().toISOString(),
+  };
+  const node = createMessageNode(message, { assistantName, existing, onError });
+  if (node.parentElement !== parent) parent.append(node);
+  return node;
 }
