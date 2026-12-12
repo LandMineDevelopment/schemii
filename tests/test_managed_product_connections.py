@@ -246,6 +246,40 @@ def managed_export(product, postgres=None):
     return api, auth, service, access, profile, receipt, receipt.results[0].id
 
 
+@pytest.mark.parametrize("product", ["schemii", "schemoo"])
+def test_common_reads_load_one_owned_receipt_and_recheck_access_before_advancing(product, monkeypatch):
+    from unittest.mock import Mock
+    from schemii.common.metadata.models import Principal, get_current_principal
+
+    api, auth, service, _, _, receipt, result_id = managed_export(product)
+    api.app.dependency_overrides[get_current_principal] = lambda: Principal(
+        user_id="friend", authentication_source="local_prototype")
+    repository = service._repository
+    lookup = Mock(wraps=repository.get)
+    monkeypatch.setattr(repository, "get", lookup)
+    base = f"/api/v1/common/query-executions/{receipt.id}"
+    page = f"{base}/results/{result_id}"
+
+    def read(path, status=200, **params):
+        lookup.reset_mock()
+        response = api.get(path, params=params)
+        assert response.status_code == status
+        lookup.assert_called_once_with("friend", receipt.id)
+        return response.json()
+
+    assert read(base)["status"] == "succeeded"
+    assert read(base + "/activity")["executionId"] == receipt.id
+    cursor = read(page)["nextCursor"]
+    with auth.store.transaction(write=True) as state:
+        grants = state["roles"]["readers"]["connections"]
+        state["roles"]["readers"]["connections"] = []
+    assert read(page, 403, cursor=cursor)["error"]["code"] == "console_connection_revoked"
+    with auth.store.transaction(write=True) as state:
+        state["roles"]["readers"]["connections"] = grants
+    assert read(page, cursor=cursor)["rows"] == [[i] for i in range(100, 105)]
+    assert read(page, 410, cursor=cursor)["error"]["code"] == "console_result_gone"
+
+
 @pytest.mark.parametrize(("product", "route"), [
     ("schemii", "service"), ("schemoo", "service"),
     ("schemii", "common"), ("schemoo", "common"), ("schemii", "legacy"),
