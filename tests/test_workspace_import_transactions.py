@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -101,6 +102,17 @@ def test_postgres_import_reads_legacy_and_typed_issues_without_inferring_safety(
     assert summary.issues[0].identity is None
     assert summary.issues[0].dependency_complete is False
     assert summary.issues[1].model_dump(mode="json") == retained
+    # The 4 MiB JSONB limit applies to the whole array. Keep legacy entries
+    # compact but retain explicit false values and empty arrays.
+    bootstrap, _ = _import_records()
+    connection = _MetadataConnection(_MetadataState())
+    PostgresWorkspaceRepository(lambda: connection).create(
+        OWNER_ID,
+        _request(),
+        bootstrap=WorkspaceDesignBootstrap(bootstrap.content, bootstrap.layout, summary),
+        expected_connection_revision=1,
+    )
+    assert connection.cursor_instance.saved_issues == [legacy, retained]
     with pytest.raises(ValidationError, match="extra_forbidden"):
         PostgresWorkspaceRepository._import_summary(
             dict(row, issues=[dict(retained, unexpected=True)])
@@ -229,6 +241,7 @@ class _MetadataCursor:
     def __init__(self, connection: "_MetadataConnection") -> None:
         self.connection = connection
         self._row: dict[str, Any] | None = None
+        self.saved_issues: list[dict[str, Any]] = []
 
     def __enter__(self) -> "_MetadataCursor":
         return self
@@ -274,6 +287,7 @@ class _MetadataCursor:
         elif statement.startswith("INSERT INTO schemii.workspace_design_layouts"):
             self.connection.state.pending.append("layout")
         elif statement.startswith("INSERT INTO schemii.workspace_design_imports"):
+            self.saved_issues = json.loads(parameters[6])
             self.connection.state.pending.append("provenance")
         elif statement.startswith("DELETE FROM schemii.workspaces"):
             self.connection.state.pending.append("workspace_delete")

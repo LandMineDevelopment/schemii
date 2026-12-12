@@ -391,7 +391,10 @@ class PostgresWorkspaceRepository:
                         sort_keys=True,
                     ),
                     json.dumps(
-                        [issue.model_dump(mode="json") for issue in summary.issues],
+                        [
+                            issue.model_dump(mode="json", exclude_unset=True)
+                            for issue in summary.issues
+                        ],
                         ensure_ascii=False,
                         separators=(",", ":"),
                         sort_keys=True,

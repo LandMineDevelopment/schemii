@@ -7,7 +7,16 @@ import json
 from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 
@@ -120,6 +129,14 @@ class PostgresNotNullConstraint(_PostgresModel):
     columns: Annotated[tuple[PostgresIdentifier, ...], Field(min_length=1, max_length=1)]
     definition: CatalogText
     validated: bool
+    is_local: bool | None = None
+    inheritance_count: Annotated[int, Field(ge=0)] | None = None
+    no_inherit: bool | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_constraint(self, handler: SerializerFunctionWrapHandler):
+        # Catalogs captured before ownership evidence omit these fields entirely.
+        return {key: value for key, value in handler(self).items() if value is not None}
 
 
 class PostgresExclusionConstraint(_PostgresModel):
@@ -227,6 +244,116 @@ class PostgresTable(_PostgresModel):
     triggers: tuple[PostgresTrigger, ...] = ()
 
 
+class PostgresDependency(_PostgresModel):
+    source: PostgresObjectIdentity
+    target: PostgresObjectIdentity
+    kind: CatalogText
+
+
+class PostgresGrant(_PostgresModel):
+    grantor: PostgresIdentifier
+    grantee: PostgresIdentifier
+    privilege: Literal[
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "TRUNCATE",
+        "REFERENCES",
+        "TRIGGER",
+        "MAINTAIN",
+        "USAGE",
+    ]
+    grantable: bool
+
+
+class PostgresColumnGrant(PostgresGrant):
+    privilege: Literal["SELECT", "INSERT", "UPDATE", "REFERENCES"]
+    column: PostgresIdentifier
+    ordinal: Annotated[int, Field(ge=1, le=1600)]
+
+
+class PostgresIdentitySequenceOwner(_PostgresModel):
+    table: PostgresObjectIdentity
+    column: PostgresIdentifier
+    ordinal: Annotated[int, Field(ge=1, le=1600)]
+    table_owner: PostgresIdentifier
+    dependency_kind: Literal["i"]
+
+
+class PostgresPreservation(_PostgresModel):
+    identity: PostgresObjectIdentity
+    relation_kind: Literal["r", "p", "v", "m", "f", "S", "c"]
+    owner: PostgresIdentifier
+    actor: PostgresIdentifier
+    acl: tuple[PostgresGrant, ...]
+    # None means historical evidence did not inspect column privileges.
+    column_acl: (
+        Annotated[tuple[PostgresColumnGrant, ...], Field(max_length=160_000)] | None
+    ) = None
+    identity_sequence_owner: PostgresIdentitySequenceOwner | None = None
+    reloptions: tuple[CatalogText, ...]
+    tablespace: PostgresIdentifier | None
+    access_method: PostgresIdentifier | None
+    partition_bound: CatalogText | None
+    partition_parents: tuple[PostgresObjectIdentity, ...]
+    indexes: tuple[PostgresIndex, ...]
+    default_grantees: tuple[PostgresIdentifier, ...]
+    properties: CatalogText
+
+
+class PostgresSafetyEvidence(_PostgresModel):
+    version: Literal[1, 2] = 1
+    dependencies: tuple[PostgresDependency, ...]
+    preservation: tuple[PostgresPreservation, ...]
+    dependency_complete: bool
+    unknown_reasons: tuple[CatalogText, ...]
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def strict_evidence_version(cls, value: Any) -> int:
+        if type(value) is not int or value not in {1, 2}:
+            raise ValueError("unknown catalog evidence version")
+        return value
+
+    @model_validator(mode="after")
+    def honest_completeness(self) -> "PostgresSafetyEvidence":
+        if self.dependency_complete == bool(self.unknown_reasons):
+            raise ValueError("dependency completeness must agree with unknown reasons")
+        if self.version == 1 and any(
+            item.column_acl is not None or item.identity_sequence_owner is not None
+            for item in self.preservation
+        ):
+            raise ValueError(
+                "historical evidence cannot acquire new preservation authority"
+            )
+        if self.version == 2 and any(
+            item.column_acl is None for item in self.preservation
+        ):
+            raise ValueError(
+                "current evidence must inspect column privilege presence or absence"
+            )
+        if self.version == 2 and self.dependency_complete:
+            for item in self.preservation:
+                owner = item.identity_sequence_owner
+                if owner is not None and (
+                    item.relation_kind != "S"
+                    or not any(
+                        edge.source == item.identity
+                        and edge.target == owner.table
+                        and edge.kind == "i"
+                        for edge in self.dependencies
+                    )
+                ):
+                    raise ValueError(
+                        "complete identity ownership evidence requires the exact internal dependency"
+                    )
+        identities = [item.identity for item in self.preservation]
+        if len(identities) != len(set(identities)):
+            raise ValueError("preservation identities must be unique")
+        return self
+
+
 class _PostgresCatalogContent(_PostgresModel):
     database: PostgresIdentifier
     namespace: PostgresIdentifier
@@ -242,10 +369,17 @@ class _PostgresCatalogContent(_PostgresModel):
 
 
 def _catalog_digest(catalog: Any) -> str:
-    payload = catalog.model_dump(
-        mode="json",
-        exclude={"captured_at", "fingerprint"},
-    )
+    # The first evidence format predates column ACLs and sequence ownership.
+    # Neither missing field contributed to the original fingerprint.
+    exclude: dict[str, Any] = {"captured_at": True, "fingerprint": True}
+    if isinstance(catalog, PostgresCatalog) and catalog.safety is not None:
+        if catalog.safety.version == 1:
+            exclude["safety"] = {
+                "preservation": {"__all__": {"column_acl", "identity_sequence_owner"}}
+            }
+    else:
+        exclude.update(fingerprint_version=True, safety=True)
+    payload = catalog.model_dump(mode="json", exclude=exclude)
     canonical = json.dumps(
         payload,
         ensure_ascii=False,
@@ -260,6 +394,28 @@ class PostgresCatalog(_PostgresCatalogContent):
     captured_at: datetime
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
+    # Only retained catalogs supply these fields. Live introspection still
+    # produces the original unversioned format and gains no new authority.
+    fingerprint_version: Literal[1, 2] = 1
+    safety: PostgresSafetyEvidence | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_catalog(self, handler: SerializerFunctionWrapHandler):
+        document = handler(self)
+        if "fingerprint_version" not in self.model_fields_set:
+            document.pop("fingerprint_version", None)
+            document.pop("fingerprintVersion", None)
+        if "safety" not in self.model_fields_set:
+            document.pop("safety", None)
+        return document
+
+    @field_validator("fingerprint_version", mode="before")
+    @classmethod
+    def strict_fingerprint_version(cls, value: Any) -> int:
+        if type(value) is not int or value not in {1, 2}:
+            raise ValueError("unknown catalog fingerprint version")
+        return value
+
     @field_validator("captured_at")
     @classmethod
     def require_utc_timestamp(cls, value: datetime) -> datetime:
@@ -269,6 +425,29 @@ class PostgresCatalog(_PostgresCatalogContent):
 
     @model_validator(mode="after")
     def require_matching_fingerprint(self) -> "PostgresCatalog":
+        if any(
+            constraint.is_local is not None
+            or constraint.inheritance_count is not None
+            or constraint.no_inherit is not None
+            for table in self.tables
+            for constraint in table.not_null_constraints
+        ) and (
+            self.fingerprint_version != 2
+            or self.safety is None
+            or self.safety.version != 2
+        ):
+            raise ValueError(
+                "historical catalog cannot carry new NOT NULL ownership evidence"
+            )
+        if (self.fingerprint_version == 2) != (self.safety is not None):
+            raise ValueError("only version 2 catalogs must carry safety evidence")
+        if self.safety is not None and self.safety.dependency_complete:
+            expected = {
+                PostgresObjectIdentity(kind="relation", namespace=item.namespace, name=item.name)
+                for item in (*self.tables, *self.views, *self.materialized_views)
+            }
+            if not expected.issubset({item.identity for item in self.safety.preservation}):
+                raise ValueError("complete safety evidence requires every selected relation descriptor")
         if self.fingerprint != _catalog_digest(self):
             raise ValueError("fingerprint does not match the catalog")
         return self
