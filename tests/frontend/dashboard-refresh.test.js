@@ -26,6 +26,15 @@ test('refresh drops removed filters and resets changed filter contracts or sourc
   assert.deepEqual(refreshedSelections(previous, model(before), { ...next, modelId: 'other' }, model(before)), next.selections);
 });
 
+test('identical visible controls reset only the viewer selection whose binding changed', () => {
+  const before = [{ ...scope('region'), bindingKey: 'old' }, { ...scope('area'), bindingKey: 'same' }];
+  const after = [{ ...scope('region'), bindingKey: 'new' }, before[1]];
+  const previous = { modelId: 'm', selections: { region: selection('east'), area: selection('north') } };
+  const next = { modelId: 'm', optionalFilters: ['region', 'area'], selections: { region: selection('west') } };
+  assert.deepEqual(refreshedSelections(previous, model(before), next, model(after)),
+    { ...next.selections, area: previous.selections.area });
+});
+
 test('stale report guidance gives viewers an achievable recovery step', () => {
   assert.match(staleModelMessage(false), /owner.*refresh/);
   assert.match(staleModelMessage(true), /Schemoo/);

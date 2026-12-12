@@ -30,7 +30,8 @@ import asyncio
 from pydantic import Field
 from schemii.schemoo.models import Contract, ScopeSelection
 from schemii.common.api.errors import ApiProblem
-from .dashboard_routes import check_viewer_parameter, dashboard_errors, report_planning, viewer_control, viewer_scopes
+from .dashboard_routes import dashboard_errors, report_planning
+from .viewer import check_viewer_parameter, parameter_lookup_errors, viewer_control, viewer_scopes
 from .streaming import viewer_plan
 from .tile_queries import DashboardPlanning, tile_plan
 from .access import prepare_dashboard, owned_report_services
@@ -185,7 +186,7 @@ def dashboard_context(dashboard_id: str, request: Request,
         else:
             source = model.model_dump(include={"id", "name", "database", "namespace", "revision"})
             scopes = viewer_scopes(model, dashboard, catalog)
-            source["definition"] = {"scopes": [viewer_control(scope) for scope in scopes]}
+            source["definition"] = {"scopes": [viewer_control(model, scope) for scope in scopes]}
         return {"model": source, "catalog": catalog, "permissions": permissions}
 
 
@@ -204,14 +205,14 @@ async def dashboard_parameter_values(dashboard_id: str, body: ParameterValuesReq
         scope = next((item for item in model.definition.scopes if item.id == body.scope_id), None)
         if scope is None or (scope.requirement == "optional" and scope.id not in dashboard.optional_filters):
             raise ApiProblem(403, "report_parameter_forbidden", "This filter is not available on the dashboard.")
-        catalog = await asyncio.to_thread(model_catalog, services, principal.user_id, model, fresh=True)
-        if not permissions["edit"]:
-            if model.revision != dashboard.model_revision:
-                raise ApiProblem(409, "model_revision_conflict", "Ask the report owner to update this dashboard.")
-            check_viewer_parameter(viewer_scopes(model, dashboard, catalog), body)
-        with report_planning(permissions):
+        if not permissions["edit"] and model.revision != dashboard.model_revision:
+            raise ApiProblem(409, "model_revision_conflict", "Ask the report owner to update this dashboard.")
+        with parameter_lookup_errors(permissions):
+            catalog = await asyncio.to_thread(model_catalog, services, principal.user_id, model, fresh=True)
+            if not permissions["edit"]:
+                check_viewer_parameter(viewer_scopes(model, dashboard, catalog), body)
             plan = domain_query(catalog, model, body)
-        result = await execute_prepared(services, principal.user_id, model, plan, 100, request)
+            result = await execute_prepared(services, principal.user_id, model, plan, 100, request)
         if permissions["edit"]:
             return result
         return {key: result[key] for key in ("rows", "limitReached", "rowLimit", "elapsedMs")}

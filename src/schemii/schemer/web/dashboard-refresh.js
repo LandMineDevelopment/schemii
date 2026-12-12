@@ -6,6 +6,7 @@ export function refreshedSelections(previous, previousModel, next, nextModel) {
   const offered = new Set(next.optionalFilters || []);
   for (const scope of nextModel.definition.scopes) {
     const available = scope.kind === 'required' && scope.requirement !== 'optional' || offered.has(scope.id);
+    // Shared scopes include an opaque bindingKey for conditions and domains hidden from viewers.
     if (available && Object.hasOwn(previous.selections || {}, scope.id)
       && JSON.stringify(previousScopes.get(scope.id)) === JSON.stringify(scope)) {
       selections[scope.id] = structuredClone(previous.selections[scope.id]);

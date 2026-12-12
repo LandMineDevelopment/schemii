@@ -16,7 +16,8 @@ from schemii.schemoo.service import load_model, model_catalog, domain_query
 from schemii.schemoo.routes import ParameterValuesRequest
 from .access import available_dashboards, prepare_dashboard
 from .dashboard_models import DashboardUpdate
-from .dashboard_routes import check_viewer_parameter, report_planning, viewer_dashboard, viewer_scopes
+from .dashboard_routes import report_planning
+from .viewer import check_viewer_parameter, parameter_lookup_errors, viewer_dashboard, viewer_scopes
 from .dashboard_store import DashboardNotFoundError, DashboardConflictError
 from .streaming import viewer_plan
 from .tile_queries import tile_plan
@@ -201,19 +202,15 @@ def available_actions(services, owner, dashboard_id, request):
 
 def _dashboard_summary(bundle, *, with_fields=False):
     dashboard = bundle.dashboard
-    if not bundle.permissions["edit"]:
-        dashboard = viewer_dashboard(dashboard, bundle.services.report_access.model)
-    result = {"dashboard": _json(dashboard), "permissions": bundle.permissions}
     model = None
     scopes = []
-    if bundle.dashboard.optional_filters or with_fields and bundle.permissions["edit"]:
-        model = load_model(bundle.services, bundle.owner, bundle.dashboard.model_id,
-                           bundle.dashboard.model_revision)
+    if not bundle.permissions["edit"]:
+        dashboard, scopes = viewer_dashboard(bundle.services, bundle.owner, dashboard)
+    elif dashboard.optional_filters or with_fields:
+        model = load_model(bundle.services, bundle.owner, dashboard.model_id, dashboard.model_revision)
         scopes = model.definition.scopes
-        if not bundle.permissions["edit"]:
-            catalog = model_catalog(bundle.services, bundle.owner, model, fresh=True)
-            scopes = viewer_scopes(model, dashboard, catalog)
-    exposed = set(bundle.dashboard.optional_filters)
+    result = {"dashboard": _json(dashboard), "permissions": bundle.permissions}
+    exposed = set(dashboard.optional_filters)
     result["filterScopes"] = [{"id": scope.id, "label": scope.label,
         "alternatives": [{"id": alternative.id, "label": alternative.label,
             "inputs": [{"id": item.id, "label": item.label, "type": item.type}
@@ -310,13 +307,13 @@ def _run_parameter_values(bundle, args):
     body = ParameterValuesRequest(expectedRevision=model.revision, scopeId=args.scope_id,
         alternativeId=args.alternative_id, parameterId=args.parameter_id,
         search=args.search, consoleId="con_" + secrets.token_hex(16))
-    catalog = model_catalog(services, owner, model, fresh=True)
-    if not bundle.permissions["edit"]:
-        check_viewer_parameter(viewer_scopes(model, dashboard, catalog), body)
-    with report_planning(bundle.permissions):
+    with parameter_lookup_errors(bundle.permissions):
+        catalog = model_catalog(services, owner, model, fresh=True)
+        if not bundle.permissions["edit"]:
+            check_viewer_parameter(viewer_scopes(model, dashboard, catalog), body)
         plan = domain_query(catalog, model, body)
-    return {"dashboardId": dashboard.id, "scopeId": args.scope_id,
-            **_sample_plan(bundle, model, plan)}
+        return {"dashboardId": dashboard.id, "scopeId": args.scope_id,
+                **_sample_plan(bundle, model, plan)}
 
 
 def execute_action(bundle, owner, dashboard_id, action):

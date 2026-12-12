@@ -10,11 +10,11 @@ from fastapi.testclient import TestClient
 from schemii.common.api.errors import ApiProblem, install_api_error_handlers
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.metadata.models import Principal, get_current_principal
-from schemii.schemer import dashboard_routes, routes
+from schemii.schemer import ai_tools, dashboard_routes, routes
 from schemii.schemer.access import available_dashboards, prepare_dashboard, ReportCatalogs
-from schemii.schemer.dashboard_models import DashboardCreate
+from schemii.schemer.dashboard_models import DashboardCreate, DashboardUpdate
 from schemii.schemer.dashboard_store import InMemoryDashboardRepository, DashboardNotFoundError
-from schemii.schemoo.models import ModelCreate
+from schemii.schemoo.models import ModelCreate, ModelUpdate
 from schemii.schemoo.service import document, load_model
 from schemii.schemoo.store import InMemoryModelRepository, ModelNotFoundError
 
@@ -263,6 +263,7 @@ def test_shared_context_serializes_only_dashboard_controls_and_preserves_owner_d
         assert response.status_code == 200, response.text
         assert "private_" not in response.text
     assert dashboard.json()["selections"]["regions"]["values"] == {"region": ["East"]}
+    assert dashboard.json()["tiles"][0]["detailFields"][0]["column"] == "twice"
     context = source.json()
     assert context["permissions"] == {"edit": False, "export": False, "drill": False}
     assert set(context["model"]) == {"id", "name", "database", "namespace", "revision", "definition"}
@@ -283,6 +284,53 @@ def test_shared_context_serializes_only_dashboard_controls_and_preserves_owner_d
     assert "private_predicate" in report.client.get(report.url).text
 
 
+def test_dashboard_and_assistant_apply_current_grants_to_fields_and_saved_choices(report_api):
+    report = report_api
+    report.services.dashboards.update("admin", report.dashboard.id, DashboardUpdate(
+        expected_revision=1, name="Sales", model_id=report.model.id, model_revision=1,
+        optional_filters=["fixed", "private_removed"],
+        selections={"regions": {"values": {"region": ["private_choice"]}},
+                    "fixed": {"alternativeId": "private_removed"}},
+        tiles=[{"id": "sales", "title": "Sales", "kind": "detail", "detailFields": [
+            {"table": "s", "column": "private_column"}, {"table": "s", "column": "amount"}]}]))
+    report.readable.remove(("sales", "name"))  # Revoke the label column of the regions domain.
+    response = report.client.get(report.url)
+    assert response.status_code == 200, response.text
+    bundle = ai_tools.authorize(report.services, "viewer", report.dashboard.id, report.request)
+    summary = ai_tools.execute_action(bundle, "viewer", report.dashboard.id,
+        {"operation": "get_dashboard", "args": {}})
+    for dashboard in (response.json(), summary["dashboard"]):
+        assert "private_" not in str(dashboard)
+        assert dashboard["selections"] == {} and dashboard["optionalFilters"] == ["fixed"]
+        assert [field["column"] for field in dashboard["tiles"][0]["detailFields"]] == ["amount"]
+    report.readable.clear()
+    assert report.client.get(report.url).json()["tiles"][0]["detailFields"] == []
+    report.actor = "admin"
+    owner = report.client.get(report.url).text
+    assert all(marker in owner for marker in ("private_column", "private_choice", "private_removed"))
+
+
+def test_viewer_refresh_distinguishes_private_bindings_without_disclosing_them(report_api):
+    report = report_api
+    def scopes():
+        return report.client.get(report.url + "/context").json()["model"]["definition"]["scopes"]
+
+    before, fixed = scopes()
+    definition = report.model.definition.model_copy(deep=True)
+    choice = definition.scopes[0].alternatives[0]
+    choice.conditions[0].column = "name"
+    choice.inputs[0].domain.column, choice.inputs[0].domain.labelColumn = "name", "region"
+    report.services.models.update("admin", report.model.id, ModelUpdate(
+        name="Sales", expected_revision=1, definition=definition))
+    report.services.dashboards.update("admin", report.dashboard.id, DashboardUpdate(
+        expected_revision=1, name="Sales", model_id=report.model.id, model_revision=2,
+        optional_filters=["fixed"]))
+    after, unchanged = scopes()
+    assert fixed == unchanged
+    assert before.pop("bindingKey") != after.pop("bindingKey")
+    assert before == after and "private_" not in str(after)
+
+
 def test_shared_plan_compiles_calculation_without_serializing_predicates_or_source_drift(report_api):
     report = report_api
     url = report.url + "/tiles/sales/plan"
@@ -296,6 +344,7 @@ def test_shared_plan_compiles_calculation_without_serializing_predicates_or_sour
     assert "East" in owner["sql"]
     report.actor = "viewer"
     report.readable.remove(("sales", "amount"))
+    assert report.client.get(report.url).json()["tiles"][0]["detailFields"] == []
     failure = report.client.post(url, json={"expectedRevision": 1})
     assert failure.status_code == 422 and failure.json()["error"]["code"] == "model_source_drift"
     assert failure.json()["error"]["details"] == {} and "private_" not in failure.text
@@ -319,6 +368,21 @@ def test_shared_parameter_lookup_uses_saved_domain_but_returns_only_results(repo
     assert "plan" not in result.json() and "private_" not in result.text
     report_api.readable.remove(("sales", "name"))
     assert report_api.client.post(url, json=body).status_code == 403
+
+
+def test_shared_lookup_hides_execution_diagnostics_only_for_viewers(report_api):
+    console = report_api.services.console
+    console.reserve_read_target = lambda *args, **kwargs: NS(id="lookup")
+    console.get_owned = lambda *args: NS(status="failed", results=[], error_code="private_code",
+                                        error_message="private_database_diagnostic")
+    url = report_api.url + "/parameter-values"
+    body = {"expectedRevision": 1, "scopeId": "regions", "alternativeId": "choose",
+            "parameterId": "region", "consoleId": "con_" + "a" * 32}
+    failure = report_api.client.post(url, json=body)
+    assert failure.status_code == 422 and "private_" not in failure.text
+    assert failure.json()["error"]["code"] == "report_parameter_lookup_failed"
+    report_api.actor = "admin"
+    assert "private_database_diagnostic" in report_api.client.post(url, json=body).text
 
 
 def test_stranger_cannot_read_shared_dashboard(shared):

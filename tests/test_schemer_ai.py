@@ -219,13 +219,22 @@ def test_viewer_value_lookup_uses_granted_model_and_exposed_input(report, monkey
     monkeypatch.setattr(ai_tools,"_sample_plan",lambda bundle, model, plan:
         {"sample":{"rows":[["East"]]}})
     scope = ai_tools.authorize(report.services,"viewer",report.dashboard.id,report.request)
-    result = ai_tools.execute_action(scope,"viewer",report.dashboard.id,
-        {"operation":"parameter_values","args":{"scopeId":"region",
-            "alternativeId":"region_one","parameterId":"region_value"}})
+    action = {"operation": "parameter_values", "args": {"scopeId": "region",
+              "alternativeId": "region_one", "parameterId": "region_value"}}
+    result = ai_tools.execute_action(scope, "viewer", report.dashboard.id, action)
     assert result["sample"]["rows"] == [["East"]]
     assert captured["source"][0] == "viewer"
     assert captured["source"][2] == SCHEMII_CONNECTION_OWNER_ID
     assert captured["request"].scope_id == "region"
+
+    def failed_lookup(*args):
+        raise ApiProblem(422, "private_code", "private_failure", details={"sql": "private_sql"})
+
+    monkeypatch.setattr(ai_tools, "_sample_plan", failed_lookup)
+    with pytest.raises(ApiProblem) as failure:
+        ai_tools.execute_action(scope, "viewer", report.dashboard.id, action)
+    assert failure.value.code == "report_parameter_lookup_failed"
+    assert not failure.value.details and "private_" not in failure.value.message
 
 
 def test_viewer_http_access_is_narrow():
