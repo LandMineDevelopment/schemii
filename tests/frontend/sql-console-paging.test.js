@@ -13,13 +13,20 @@ class TestNode extends EventTarget {
     this.children = [];
     this.attributes = {};
     this.dataset = {};
-    this.classList = { add() {} };
+    this.style = {};
+    this.classList = { add() {}, toggle() {} };
     this.text = "";
     if (tag === "template") this.content = { firstElementChild: new TestNode("svg", ownerDocument) };
   }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   removeAttribute(name) { delete this.attributes[name]; }
-  before(node) { if (node.className === "sql-diagnostics") this.diagnostics = node; }
+  before(node) {
+    if (node.className === "sql-diagnostics") this.diagnostics = node;
+    if (node.className === "query-plan-actions") this.actions = node;
+  }
+  showModal() {}
+  close() { this.dispatchEvent(new Event("close")); }
+  remove() {}
   focus() { this.ownerDocument.activeElement = this; }
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
   append(...nodes) {
@@ -42,7 +49,7 @@ const page = (value, nextCursor = null) => ({
   columns: [{ name: "id", dataType: "integer" }], rows: [[value]], nextCursor,
 });
 
-function fixture(t, ids = ["one"], { withQueries = false } = {}) {
+function fixture(t, ids = ["one"], { withQueries = false, withWrite = false } = {}) {
   const frames = [], polls = [], requests = [], submissions = [], errors = [], panes = [];
   const document = Object.assign(new EventTarget(), {
     createElement: tag => new TestNode(tag, document),
@@ -50,6 +57,7 @@ function fixture(t, ids = ["one"], { withQueries = false } = {}) {
     createTextNode: text => Object.assign(document.createElement("text"), { textContent: text }),
   });
   const globals = { Node: TestNode, document, requestAnimationFrame: callback => frames.push(callback) };
+  if (withWrite) globals.addEventListener = () => {};
   for (const [name, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name);
     globalThis[name] = value;
@@ -88,10 +96,22 @@ function fixture(t, ids = ["one"], { withQueries = false } = {}) {
     closeConsoleResult: async () => {},
     consoleResultExportUrl: () => "/export.csv",
   };
+  const confirmations = [], toasts = [];
+  const write = {};
+  if (withWrite) {
+    document.body = document.createElement("body");
+    draft.closest = () => null;
+    api.explainConsoleQuery = () => {};
+    write.writeModeToggleButton = document.createElement("button");
+    write.transactionStatus = document.createElement("span");
+    write.commitButton = document.createElement("button");
+    write.rollbackButton = document.createElement("button");
+    write.confirm = action => confirmations.push(action);
+  }
   const console = createSqlConsole({
-    api, results, resultTabs, runButton, draft, queryTabs, initialDraft: draft.value,
+    ...write, api, results, resultTabs, runButton, draft, queryTabs, initialDraft: draft.value,
     cancelButton: document.createElement("button"), editorStatus: document.createElement("p"),
-    getWorkspace: () => workspace, showToast() {}, onError: error => errors.push(error), onPaneRequest: pane => panes.push(pane),
+    getWorkspace: () => workspace, showToast: message => toasts.push(message), onError: error => errors.push(error), onPaneRequest: pane => panes.push(pane),
   });
   console.syncWorkspace(workspace);
   const frame = async () => {
@@ -100,7 +120,7 @@ function fixture(t, ids = ["one"], { withQueries = false } = {}) {
   };
   const poll = () => polls.shift().callback();
   return {
-    api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame, poll, polls,
+    write, confirmations, toasts, api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame, poll, polls,
     activity: () => results.diagnostics.querySelector("summary").textContent,
     exportCsv: () => results.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Export complete result as CSV").click(),
     pin: () => resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Pin Result 1").click(),
@@ -554,9 +574,51 @@ test("reconnecting to the same running status removes the failure without resubm
   reconnect.click();
   await settle();
   assert.match(f.results.textContent, /PostgreSQL is executing/);
+  assert.match(f.toasts.at(-1), /Reconnected/);
   assert.equal(f.button("Reconnect to execution"), undefined);
   f.api.getConsoleExecution = complete;
   await f.poll();
   assert.deepEqual(f.rows(), ["one"]);
   assert.equal(f.submissions.length, 1);
 });
+
+for (const outcome of ["intrans", undefined]) {
+  test(`COPY protects ${outcome ?? "unconfirmed"} changes after a failed final session read`, async t => {
+    const f = fixture(t, [], { withWrite: true });
+    const session = { id: "session", status: "open", transactionStatus: "idle" };
+    f.api.createRawSession = async () => session;
+    f.api.closeRawSession = t.mock.fn(async () => {});
+    f.api.getRawSession = t.mock.fn(async () => ({ ...session, transactionStatus: "intrans" }));
+    f.api.runRawSql = t.mock.fn(async () => {});
+    t.mock.method(globalThis, "fetch", async (_, { method }) => {
+      if (method === "POST") return Response.json({ id: "ticket" });
+      if (method === "PUT") return Response.json({ id: "ticket", status: "succeeded", transactionStatus: outcome });
+      throw new Error("Session read failed");
+    });
+
+    f.write.writeModeToggleButton.click();
+    f.console.setDraft("COPY foo FROM STDIN");
+    const copy = f.draft.actions.querySelectorAll("button").find(b => b.attributes["aria-label"] === "COPY file");
+    const closed = copy.onclick();
+    await settle();
+    const dialog = document.body.querySelector("dialog");
+    dialog.querySelector("input").files = [new Blob(["1"])];
+    await dialog.querySelector("button").onclick();
+    assert.match(dialog.textContent, /Could not refresh session/);
+    dialog.close();
+    await closed;
+    assert.equal(f.console.hasOpenTransaction(), true);
+
+    if (!outcome) {
+      await f.console.run();
+      assert.equal(f.api.runRawSql.mock.callCount(), 0);
+      assert.equal(f.api.getRawSession.mock.callCount(), 1);
+    }
+    assert.match(f.write.transactionStatus.textContent, /changes uncommitted/);
+    f.write.writeModeToggleButton.click();
+    assert.equal(f.api.closeRawSession.mock.callCount(), 0);
+    assert.equal(f.confirmations[0].title, "Leave write session");
+    await f.confirmations[0].callback();
+    assert.deepEqual(f.api.closeRawSession.mock.calls[0].arguments, ["ws", "session"]);
+  });
+}

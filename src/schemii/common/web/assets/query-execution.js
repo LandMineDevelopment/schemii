@@ -18,7 +18,7 @@ export function scheduleExecutionPoll(attempt, callback) {
     clearTimeout(timer);
     timer = setTimeout(check, doc.hidden ? 2000 : 0);
   }
-  timer = setTimeout(check, doc?.hidden ? 2000 : Math.min(50 * 2 ** attempt, 750));
+  timer = setTimeout(check, doc?.hidden ? 2000 : Math.min(50 * 2 ** attempt, 700));
   doc?.addEventListener?.("visibilitychange", visibility);
   return cancel;
 }

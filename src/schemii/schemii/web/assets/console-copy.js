@@ -62,7 +62,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
   async function perform(kind) {
     if (busy) return;
     if (kind === "upload" && !file.files?.[0]) { error.textContent = "Choose the file to upload first."; file.focus(); return; }
-    let writable = null;
+    let writable = null, receipt = null;
     // The picker must be invoked during the button's user activation, before HTTP work.
     if (kind === "download" && typeof globalThis.showSaveFilePicker === "function") {
       try { const handle = await globalThis.showSaveFilePicker({ suggestedName: "copy-data" }); writable = await handle.createWritable(); }
@@ -82,7 +82,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
           method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: file.files[0],
           credentials: "same-origin", signal: controller.signal,
         }));
-        await response.json();
+        receipt = await response.json();
         transferred = file.files[0].size;
         status.textContent = "COPY upload completed.";
       } else if (writable) {
@@ -105,8 +105,17 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       // A progress sample may predate completion. Always finish on a fresh
       // session view before enabling another transfer.
       await Promise.allSettled([polling, stopping]);
-      await refresh().catch(failure => { error.textContent += ` Could not refresh session status: ${failure.message}`; });
-      setBusy(false);
+      // Upload receipts carry the transaction outcome, but their id/status
+      // describe the transfer. Never replace a session with the ticket.
+      await onStatus({ id: sessionId, transactionStatus: receipt?.transactionStatus ?? "unknown" });
+      try {
+        await refresh();
+        setBusy(false);
+      } catch (failure) {
+        setBusy(false);
+        upload.disabled = download.disabled = true;
+        error.textContent += ` Could not refresh session status: ${failure.message} Close this dialog and check the transaction before another transfer.`;
+      }
     }
   }
   async function browserDownload() {

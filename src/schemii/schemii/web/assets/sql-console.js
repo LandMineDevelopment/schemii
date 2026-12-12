@@ -79,6 +79,11 @@ function transactionOpen(transaction) {
 
 function sessionOpen(session) { return Boolean(session && session.status !== "closed"); }
 
+function sessionUncertain(session) {
+  return sessionOpen(session) && (session.status === "running"
+    || !["idle", "intrans", "inerror"].includes(session.transactionStatus));
+}
+
 function executionActive(execution) {
   return Boolean(execution && !TERMINAL_EXECUTION_STATUSES.has(execution.status));
 }
@@ -256,6 +261,7 @@ export function createSqlConsole({
   beginButton.onclick = () => void executeControl("BEGIN");
   copyButton.onclick = async () => {
     if (busy || operationActive() || mode !== "explicit") return;
+    if (sessionUncertain(transaction)) return reconcileSession();
     const current = workspace(), copyGeneration = generation;
     const sql = selectedSource();
     busy = true; updateControls();
@@ -267,7 +273,7 @@ export function createSqlConsole({
       await openConsoleCopy({ workspaceId: current.id, sessionId: session.id, sql, commitMode: selectedCommitMode(),
         onError, onStatus(state) {
           if (copyGeneration !== generation || transaction?.id !== state.id) return;
-          transaction = state;
+          transaction = { ...transaction, ...state };
           updateModeControls();
         } });
     } catch (error) { if (copyGeneration === generation) onError(error); }
@@ -528,14 +534,15 @@ export function createSqlConsole({
     }
 
     const open = transactionOpen(transaction);
+    const uncertain = sessionUncertain(transaction);
     commitButton.hidden = !isWrite;
     rollbackButton.hidden = !isWrite;
     beginButton.hidden = !isWrite;
     commitButton.disabled = busy || active || !open || transaction?.transactionStatus === "inerror";
     rollbackButton.disabled = busy || active || !open;
-    beginButton.disabled = busy || active || open;
-    autoCommit.disabled = busy || active || open;
-    commitTiming.disabled = busy || active || open || !autoCommit.checked;
+    beginButton.disabled = busy || active || open || uncertain;
+    autoCommit.disabled = busy || active || open || uncertain;
+    commitTiming.disabled = busy || active || open || uncertain || !autoCommit.checked;
     if (!isWrite) transactionStatus.textContent = "Read-only · database changes are not permitted";
     else if (transaction?.status === "running" && transaction.transactionStartedAt) {
       transactionStatus.textContent = "Transaction open · statement running";
@@ -543,8 +550,8 @@ export function createSqlConsole({
       transactionStatus.textContent = "Transaction aborted · use ROLLBACK or ROLLBACK TO SAVEPOINT";
     } else if (transaction?.transactionStatus === "intrans") {
       transactionStatus.textContent = "Transaction open · changes uncommitted";
-    } else if (transaction?.transactionStatus === "unknown") {
-      transactionStatus.textContent = "Connection state unknown · verify PostgreSQL before retrying writes";
+    } else if (uncertain) {
+      transactionStatus.textContent = "Session status unconfirmed · use Run to check before continuing";
     } else transactionStatus.textContent = autoCommit.checked
       ? `No transaction open · auto-commit ${commitTiming.value === "whole_run" ? "after the whole run" : "after each statement"}`
       : "No transaction open · next Run starts a transaction";
@@ -1032,6 +1039,25 @@ export function createSqlConsole({
     );
   }
 
+  // A failed status read after a transfer must not authorize another write
+  // or discard a transaction. Reconcile first and let the user review it.
+  async function reconcileSession() {
+    const expected = generation;
+    busy = true;
+    updateControls();
+    try {
+      await refreshTransaction(workspace(), expected);
+      if (expected !== generation) return;
+      showToast(sessionUncertain(transaction)
+        ? "Session status is still unconfirmed. Check again before continuing."
+        : "Session refreshed. Review the transaction before continuing.");
+    } catch (error) {
+      if (expected === generation) onError(error);
+    } finally {
+      if (expected === generation) { busy = false; updateControls(); }
+    }
+  }
+
   function schedulePoll(runGeneration, attempt) {
     const cancel = scheduleExecutionPoll(attempt, () => {
       if (cancelPoll !== cancel) return;
@@ -1052,11 +1078,14 @@ export function createSqlConsole({
       if (mode === "explicit") await refreshTransaction(current, runGeneration);
       if (runGeneration !== generation) return;
       const changed = execution.status !== receipt.status;
+      const reconnected = runInfo.phase === "unavailable";
+      if (reconnected) {
+        runInfo.phase = receipt.status;
+        showToast("Reconnected to execution.");
+      }
       execution = receipt;
       if (executionActive(receipt)) {
-        // An explicit reconnect (attempt zero) replaces the error panel
-        // even when the last known status still matches the new receipt.
-        if (changed || attempt === 0) renderExecutionState();
+        if (changed || reconnected) renderExecutionState();
         schedulePoll(runGeneration, attempt);
         return;
       }
@@ -1143,6 +1172,7 @@ export function createSqlConsole({
     const current = workspace();
     const source = controlSql ?? selectedSource(all);
     if (!available(current) || busy || operationActive() || !source) return;
+    if (sessionUncertain(transaction)) return reconcileSession();
     toggleQueryDrawer(false);
     if (typeof onRunStart === "function") onRunStart();
     stopPolling();
@@ -1340,6 +1370,7 @@ export function createSqlConsole({
     if (!supportsWrite || !available() || operationActive() || busy) return;
     const next = nextMode === "explicit" ? "explicit" : "managed_read";
     if (next === mode) return;
+    if (sessionUncertain(transaction)) return reconcileSession();
     const leave = async () => {
       busy = true; updateControls();
       try {
@@ -1557,6 +1588,6 @@ export function createSqlConsole({
     run: () => run(false),
     runAll: () => run(true),
     cancel,
-    hasOpenTransaction: () => transactionOpen(transaction),
+    hasOpenTransaction: () => transactionOpen(transaction) || sessionUncertain(transaction),
   });
 }
