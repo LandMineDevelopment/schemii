@@ -63,7 +63,7 @@ export function createHandler({ secret, service = createLoginService(), turns = 
         // JSON escaping without lowering the actual text budget for fine streams.
         const wireBudget = 32 * (Number.isSafeInteger(configuredBytes) && configuredBytes > 0
           ? Math.min(configuredBytes, 8 * 1024 * 1024) : 256 * 1024) + 65536;
-        const emit = async event => {
+        const write = async event => {
           if (response.destroyed) return;
           const line = JSON.stringify(event) + '\n';
           if (event.type === 'text') {
@@ -76,12 +76,43 @@ export function createHandler({ secret, service = createLoginService(), turns = 
             ]) });
           }
         };
+        // Send first text immediately. Fold only bursts already available in
+        // this event-loop turn, flushing before a terminal event or backpressure.
+        let pending = '', pendingBytes = 0, scheduled, draining;
+        const flush = () => {
+          clearImmediate(scheduled);
+          scheduled = undefined;
+          const text = pending;
+          pending = '';
+          pendingBytes = 0;
+          if (text) return write({ type: 'text', text });
+        };
+        const emit = async event => {
+          if (draining) {
+            const ready = draining;
+            draining = undefined;
+            await ready;
+          }
+          if (event.type !== 'text' || !textWireBytes) {
+            if (pending) await flush();
+            return write(event);
+          }
+          pending += event.text;
+          pendingBytes += Buffer.byteLength(event.text);
+          if (pendingBytes >= 4096) return flush();
+          scheduled ??= setImmediate(() => {
+            draining = flush();
+            // A disconnected or stalled reader must also stop a quiet provider.
+            draining?.catch(() => controller.abort());
+          });
+        };
         try {
           await turns.run(input, { signal: controller.signal, emit });
         } catch (error) {
           const safe = error instanceof TurnError ? error : new TurnError('provider_failed');
           await emit({ type: 'error', code: safe.code, message: safe.message, limit: safe.limit });
         } finally {
+          clearImmediate(scheduled);
           response.off('close', disconnected);
           response.end();
         }

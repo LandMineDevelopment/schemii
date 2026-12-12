@@ -267,7 +267,14 @@ test('provider HTTP limits and account failures have useful fixed messages witho
 test('private HTTP turns use authenticated NDJSON and return no credential in text events', async () => {
   const turns = { async run(_input, { emit }) {
     await emit({ type: 'text', text: 'Readable' });
-    await emit({ type: 'result', text: 'Readable', toolCalls: [], credential: { key: 'private' } });
+    await emit({ type: 'text', text: ' answer' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(chunks.length, 2);
+    const terminal = emit({ type: 'result', text: 'Readable answer', toolCalls: [], credential: { key: 'private' } });
+    await Promise.resolve();
+    assert.equal(chunks.length, 2);
+    output.emit('drain');
+    await terminal;
   } };
   const handler = createHandler({ secret: 'private-sidecar', turns });
   const request = Readable.from([Buffer.from(JSON.stringify(input()))]);
@@ -279,33 +286,37 @@ test('private HTTP turns use authenticated NDJSON and return no credential in te
     assert.equal(status, 200);
     assert.equal(headers['Content-Type'], 'application/x-ndjson');
   };
-  output.write = chunk => { chunks.push(chunk); return true; };
+  output.write = chunk => { chunks.push(chunk); return chunks.length !== 2; };
   output.end = () => {};
   await handler(request, output);
-  assert.equal(chunks.length, 2);
-  assert.doesNotMatch(chunks[0], /private/);
-  assert.equal(JSON.parse(chunks[1]).type, 'result');
+  assert.equal(chunks.length, 3);
+  assert.doesNotMatch(chunks.slice(0, 2).join(''), /private/);
+  assert.equal(JSON.parse(chunks[2]).type, 'result');
 });
 
-test('one-character NDJSON chunks do not spend the response budget on framing', async () => {
+test('one-character NDJSON bursts preserve first text, byte budget and terminal order', async () => {
   const turns = { async run(_input, { emit }) {
+    await emit({ type: 'text', text: '📊' });
+    assert.deepEqual(texts, ['📊']);
     for (let i = 0; i < 50000; i++) await emit({ type: 'text', text: 'x' });
-    await emit({ type: 'result', text: 'x'.repeat(50000), toolCalls: [] });
+    await emit({ type: 'result', text: '📊' + 'x'.repeat(50000), toolCalls: [] });
   } };
   const handler = createHandler({ secret: 'private-sidecar', turns });
   const request = Readable.from([Buffer.from(JSON.stringify(input({ limits: { responseBytes: 65536 } })))]);
   request.method = 'POST'; request.url = '/turns';
   request.headers = { authorization: 'Bearer private-sidecar', 'content-type': 'application/json' };
   const output = new EventEmitter();
-  let last, texts = 0;
+  let last;
+  const texts = [];
   output.writeHead = () => {};
   output.write = chunk => {
     last = JSON.parse(chunk);
-    if (last.type === 'text') texts++;
+    if (last.type === 'text') texts.push(last.text);
     return true;
   };
   output.end = () => {};
   await handler(request, output);
-  assert.equal(texts, 50000);
+  assert.equal(texts.join(''), '📊' + 'x'.repeat(50000));
+  assert.ok(texts.length < 50000);
   assert.equal(last.type, 'result');
 });
