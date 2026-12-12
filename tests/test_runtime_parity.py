@@ -248,6 +248,9 @@ def test_real_source_drift_fails(source, path, old, new, failure):
     change(source, path, old, new)
     with pytest.raises(ParityError, match=failure):
         check(source)
+    if failure == "dependency input":
+        with pytest.raises(ValueError, match="Dependency inputs"):
+            manifest(source, "a" * 40)
 
 
 @pytest.mark.parametrize(
@@ -285,6 +288,8 @@ def test_contract_cannot_drop_a_dependency_input(source):
     path.write_text(json.dumps(contract))
     with pytest.raises(ParityError, match="dependency input inventory"):
         check(source)
+    with pytest.raises(ValueError, match="Dependency inputs"):
+        manifest(source, "a" * 40)
 
 
 def test_docker_provenance_binds_source_and_dependencies_not_private_state(tmp_path):

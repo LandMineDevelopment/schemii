@@ -31,7 +31,7 @@ def arguments(root, action="plan"):
 def test_offline_and_human_json_parity_no_writes(tmp_path, capsys, monkeypatch):
     fixture_input(tmp_path)
     monkeypatch.setattr(
-        importer.psycopg, "connect", lambda **kw: pytest.fail("offline connected")
+        psycopg, "connect", lambda **kw: pytest.fail("offline connected")
     )
     before = sorted(str(v.relative_to(tmp_path)) for v in tmp_path.rglob("*"))
     assert cli.main(arguments(tmp_path) + ["--json"]) == 0
@@ -56,7 +56,7 @@ def test_help_and_arguments_are_private(capsys):
             cli.main(args)
         assert "SECRET_SENTINEL" not in capsys.readouterr().out
     run = subprocess.run(
-        [sys.executable, "scripts/devops/cli.py", "--help"],
+        [sys.executable, "-S", "scripts/devops/cli.py", "--help"],
         capture_output=True,
         text=True,
     )
@@ -65,6 +65,18 @@ def test_help_and_arguments_are_private(capsys):
         and "resume" in run.stdout
         and "--collector-profile" in run.stdout
     )
+
+
+def test_offline_actions_without_site_packages(tmp_path):
+    fixture_input(tmp_path)
+    for args in (["schema"], ["metrics"], arguments(tmp_path)):
+        run = subprocess.run(
+            [sys.executable, "-S", "scripts/devops/cli.py", *args, "--json"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert json.loads(run.stdout)["ok"]
 
 
 def test_known_private_fields_never_persist_or_affect_public_digest(tmp_path, capsys):
@@ -316,7 +328,7 @@ def test_historical_and_current_public_offline_contract(
 
     historical_fixture(tmp_path, current=current)
     monkeypatch.setattr(
-        importer.psycopg, "connect", lambda **kw: pytest.fail("offline connected")
+        psycopg, "connect", lambda **kw: pytest.fail("offline connected")
     )
     plan_id = None
     for action in ("plan", "dry-run", "explain", "export"):
