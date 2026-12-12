@@ -42,6 +42,8 @@ class TestNode extends EventTarget {
   closest() { return null; }
   contains(node) { return this === node || this.querySelectorAll("*").includes(node); }
   focus() { this.ownerDocument.activeElement = this; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   setCustomValidity() {}
   scrollIntoView() {}
   getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, width: 200 }; }
@@ -55,6 +57,7 @@ const conversation = (subject, id = `chat-${subject}`) => ({ id, modelId: subjec
 async function fixture(t, { existing = true, create, message, chatRead } = {}) {
   const document = Object.assign(new EventTarget(), { activeElement: null });
   document.createElement = tag => new TestNode(tag, document);
+  document.createDocumentFragment = () => new TestNode("fragment", document);
   document.createTextNode = text => Object.assign(new TestNode("#text", document), { textContent: text });
   document.body = document.createElement("body");
   document.defaultView = Object.assign(new EventTarget(), { innerWidth: 1000, innerHeight: 800 });
@@ -79,7 +82,9 @@ async function fixture(t, { existing = true, create, message, chatRead } = {}) {
   await assistant.open();
   const input = document.body.querySelector("textarea"), form = document.body.querySelector("form"), notice = document.body.querySelector(".model-ai-notice");
   const edit = text => { input.value = text; input.dispatchEvent(new Event("input")); };
-  return { assistant, requests, input, notice, edit, document,
+  const button = label => document.body.querySelectorAll("button").find(node =>
+    node.getAttribute("aria-label") === label || node.textContent === label);
+  return { assistant, requests, input, notice, edit, document, button,
     submit(text) { edit(text); return form.onsubmit({ preventDefault() {} }); },
     async switchTo(id) { subject = id; await assistant.subjectChanged(); },
   };
@@ -251,4 +256,306 @@ test("same-subject reopen preserves the next draft during first-chat creation", 
   create.resolve(conversation("A")); await pending;
   assert.equal(f.input.value, "Next draft");
   assert.equal(f.requests.filter(item => item.path.endsWith("/messages")).length, 1);
+});
+
+test("reopening refreshes the current chat without relisting or rebuilding unchanged controls and receipts", async t => {
+  let revision = 0;
+  const f = await fixture(t, { chatRead: () => ({
+    ...conversation("A"), revision: ++revision,
+    activity: [{ id: "a", operation: "inspect", status: "succeeded", result: { rows: 4 } }],
+  }) });
+  const original = f.document.body.querySelector(".model-ai-operation");
+  original.querySelector("details").open = true;
+  const option = f.document.body.querySelector("option");
+  await f.assistant.open();
+  assert.equal(revision, 2);
+  assert.equal(f.requests.filter(request => request.path.endsWith("/chats")).length, 1);
+  assert.equal(f.document.body.querySelector("option"), option);
+  assert.equal(f.document.body.querySelector(".model-ai-operation"), original);
+  assert.ok(original.querySelector("details").open);
+});
+
+test("hidden polls are cancelled and a fresh denial on resume clears the transcript", async t => {
+  let reads = 0;
+  const f = await fixture(t, { chatRead: () => {
+    reads++;
+    return { ...conversation("A"), status: "working", turnId: "turn",
+      activity: [{ id: "a", operation: "inspect", status: "succeeded" }] };
+  } });
+  const hide = hidden => {
+    f.document.hidden = hidden;
+    f.document.dispatchEvent(new Event("visibilitychange"));
+  };
+  assert.ok(f.document.body.querySelector(".model-ai-operation"));
+  hide(true);
+  assert.equal(reads, 1);
+  const pending = deferred();
+  let signal;
+  globalThis.fetch = (_, options) => { signal = options.signal; return pending.promise; };
+  hide(false);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  hide(true);
+  assert.ok(signal.aborted);
+  globalThis.fetch = async () => new Response("{}", { status: 403 });
+  hide(false);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.ok(!f.document.body.querySelector(".model-ai-operation"));
+  pending.resolve(new Response(JSON.stringify({ ...conversation("A"), status: "working" })));
+  await settle();
+  assert.equal(f.document.body.querySelector(".model-ai-status").textContent, "Unavailable");
+});
+
+test("a provider outage cannot mask a later denial of the selected chat", async t => {
+  const f = await fixture(t, { chatRead: () => ({ ...conversation("A"), activity: [{ operation: "private" }] }) });
+  const fetch = globalThis.fetch, denied = deferred();
+  globalThis.fetch = (path, options) => path.endsWith("/chat-A") ? denied.promise
+    : path.includes("/ai/status") ? Promise.resolve(new Response("{}", { status: 503 })) : fetch(path, options);
+  const reopening = f.assistant.open();
+  await settle();
+  denied.resolve(new Response("{}", { status: 403 }));
+  await reopening; await settle();
+  assert.ok(!f.document.body.querySelector(".model-ai-operation"));
+});
+
+test("revocation while editing invalidates Save without writing account defaults", async t => {
+  const f = await fixture(t, { chatRead: () => ({ ...conversation("A"), status: "working", turnId: "t" }) });
+  f.button("Assistant settings").onclick();
+  const save = f.button("Save settings");
+  await until(() => !save.disabled);
+  const fetch = globalThis.fetch;
+  globalThis.fetch = (path, options) => path.endsWith("/chat-A")
+    ? Promise.resolve(new Response("{}", { status: 403 })) : fetch(path, options);
+  f.document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  save.onclick(); await settle();
+  assert.equal(f.requests.some(request => request.method === "PUT"), false);
+  assert.equal(save.disabled, true);
+});
+
+test("settings finish with a single provider read when the working turn fails", async t => {
+  let reads = 0;
+  const f = await fixture(t, { chatRead: () => ({ ...conversation("A"), revision: ++reads, status: reads === 1 ? "working" : "failed", turnId: "t" }) });
+  f.button("Assistant settings").onclick();
+  await settle();
+  assert.equal(f.button("Save settings").disabled, false);
+  assert.equal(f.requests.filter(request => request.path.endsWith("/ai/status")).length, 2);
+});
+
+test("history can recover from an expired chat and send to its replacement", async t => {
+  const f = await fixture(t, { chatRead: id => conversation("A", id) });
+  const fetch = globalThis.fetch;
+  globalThis.fetch = (path, options) => path.endsWith("/chat-A")
+    ? Promise.resolve(new Response("{}", { status: 404 }))
+    : path.includes("/chats?") ? Promise.resolve(Response.json({ chats: [{ id: "chat-new", title: "Replacement" }] })) : fetch(path, options);
+  await f.assistant.open();
+  f.button("Conversation history").onclick();
+  await until(() => f.button("Replacement"));
+  await f.button("Replacement").onclick();
+  await f.submit("Hello");
+  assert.ok(f.requests.some(request => request.path.endsWith("/chats/chat-new/messages")));
+});
+
+for (const denied of ["settings", "chat-A"]) {
+  for (const denialFirst of [true, false]) {
+    test(`mixed failures clear private content when ${denied} returns 403 ${denialFirst ? "before" : "after"} a 503`, async t => {
+      const f = await fixture(t, { chatRead: () => ({ ...conversation("A"), activity: [{ operation: "private" }] }) });
+      const fetch = globalThis.fetch, denial = deferred(), outage = deferred();
+      globalThis.fetch = (path, options) => path.endsWith("/" + denied) ? denial.promise
+        : /\/(chat-A|settings)$/.test(path) ? outage.promise : fetch(path, options);
+      const reopening = f.assistant.open();
+      const deny = () => denial.resolve(new Response("{}", { status: 403 }));
+      const fail = () => outage.resolve(new Response("{}", { status: 503 }));
+      if (denialFirst) deny(); else fail();
+      await settle();
+      const visible = Boolean(f.document.body.querySelector(".model-ai-operation"));
+      if (denialFirst) fail(); else deny();
+      await reopening;
+      assert.equal(visible, !denialFirst);
+      assert.ok(!f.document.body.querySelector(".model-ai-operation"));
+      assert.equal(f.button("Send").disabled, true);
+    });
+  }
+}
+
+for (const denied of [false, true]) {
+  test(`a superseded settings read cannot ${denied ? "invalidate the reopened editor" : "restore expired text"}`, async t => {
+    const snapshot = text => ({ ...conversation("A"), messages: [{ id: "m", role: "assistant", text, transient: true }] });
+    const f = await fixture(t, { chatRead: () => snapshot("Temporary rows") });
+    const fetch = globalThis.fetch, previous = deferred();
+    let reads = 0;
+    globalThis.fetch = (path, options) => !path.endsWith("/chat-A") ? fetch(path, options)
+      : ++reads === 1 ? previous.promise : Promise.resolve(Response.json(snapshot("Rows expired")));
+    const messages = f.document.body.querySelector(".model-ai-messages");
+    assert.match(messages.textContent, /Temporary rows/);
+    f.button("Assistant settings").onclick();
+    await until(() => reads === 1);
+    f.document.body.querySelector(".model-ai-settings").parentElement.close();
+    f.button("Assistant settings").onclick();
+    const save = f.button("Save settings");
+    await until(() => !save.disabled);
+    assert.match(messages.textContent, /Rows expired/);
+    previous.resolve(denied ? new Response("{}", { status: 403 }) : Response.json(snapshot("Temporary rows")));
+    await settle();
+    assert.match(messages.textContent, /Rows expired/);
+    assert.doesNotMatch(messages.textContent, /Temporary rows/);
+    assert.equal(save.disabled, false);
+  });
+}
+
+for (const code of ["instance_access_denied", "chat_access_denied"]) {
+  test(`a draft blocked by ${code} cannot be redirected to a different chat on refresh`, async t => {
+    const f = await fixture(t, { chatRead: id => conversation("A", id) });
+    const fetch = globalThis.fetch, posts = [];
+    let listed = false;
+    globalThis.fetch = (path, options) => {
+      if (path.endsWith("/messages")) {
+        posts.push(path);
+        if (posts.length === 1) return Promise.resolve(Response.json({ error: { code } }, { status: 403 }));
+      }
+      if (path.includes("/chats?")) {
+        listed = true;
+        return Promise.resolve(Response.json({ chats: [{ id: "another" }] }));
+      }
+      return fetch(path, options);
+    };
+    await f.submit("Keep this draft");
+    assert.equal(f.input.value, "Keep this draft");
+    f.button("Refresh").onclick();
+    await until(() => !f.button("Send").disabled);
+    assert.equal(listed, false);
+    assert.equal(f.input.value, "Keep this draft");
+    assert.deepEqual(posts, ["/test/ai/chats/chat-A/messages"]);
+    await f.submit(f.input.value);
+    assert.equal(posts[1], posts[0]);
+  });
+}
+
+test("a changed provider on the same chat requires an explicit model choice for a recovered draft", async t => {
+  const f = await fixture(t);
+  const fetch = globalThis.fetch, changed = { ...conversation("A"), providerId: "other" };
+  const provider = { id: "other", name: "Other", available: true, models: [{ id: "fixture-model", name: "Fixture", status: "active" }] };
+  let sends = 0;
+  globalThis.fetch = async (path, options) => {
+    if (path.endsWith("/messages")) {
+      sends++;
+      return Response.json({ error: { code: "instance_access_denied" } }, { status: 403 });
+    }
+    if (path.includes("/ai/status")) return Response.json({ healthy: true, providers: [provider] });
+    if (path.endsWith("/chat-A") || path.endsWith("/preferences")) return Response.json(changed);
+    return fetch(path, options);
+  };
+  await f.submit("Only this provider");
+  await f.assistant.open();
+  const model = f.document.body.querySelectorAll("select").find(node => node.getAttribute("aria-label") === "Assistant model");
+  assert.equal(model.value, "");
+  assert.equal(f.button("Send").disabled, true);
+  assert.equal(f.input.value, "Only this provider");
+  model.value = model.options[0].value;
+  model.onchange();
+  await until(() => !f.button("Send").disabled);
+  assert.equal(sends, 1);
+});
+
+const working = (text, revision = 1) => ({
+  ...conversation("A"), revision, status: "working", turnId: "turn",
+  messages: [{ id: "m", role: "assistant", text, transient: true }],
+});
+
+for (const [first, revision, reversed] of [
+  ["settings", 1, true], ["poll", 1, true], ["poll", 2, true],
+  ["settings", 2, false], ["poll", 1, false],
+]) {
+  test(`overlapping reads with ${first} first, revision ${revision}, ${reversed ? "reversed" : "ordered"} replies keep fresh rows and one poll`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const tick = async () => { t.mock.timers.tick(900); await settle(); };
+    const older = deferred(), newer = deferred(), last = deferred();
+    let reads = 0;
+    const f = await fixture(t, { chatRead: () => [working("Temporary rows"), older.promise, newer.promise, last.promise][reads++] });
+    if (first === "settings") {
+      const fetch = globalThis.fetch;
+      globalThis.fetch = (path, options) => path.includes("/ai/status") ? Promise.resolve(new Response("{}", { status: 503 })) : fetch(path, options);
+    } else await tick();
+    f.button("Assistant settings").onclick();
+    if (first === "settings") await tick();
+    assert.equal(reads, 3);
+    const expire = () => newer.resolve(working("Rows expired", revision));
+    const delayed = () => older.resolve(working("Temporary rows"));
+    if (reversed) expire(); else delayed();
+    await settle();
+    if (first === "poll" && reversed) {
+      await tick();
+      assert.equal(reads, 3, "the previous poll is still in flight");
+    }
+    if (reversed) delayed(); else expire();
+    await settle();
+    const messages = f.document.body.querySelector(".model-ai-messages");
+    assert.match(messages.textContent, /Rows expired/);
+    assert.doesNotMatch(messages.textContent, /Temporary rows/);
+    await tick();
+    assert.equal(reads, 4, "exactly one follow-up poll");
+    await tick();
+    assert.equal(reads, 4, "no concurrent poll");
+    last.resolve({ ...conversation("A"), revision: 3 });
+    await settle(); await tick();
+    assert.equal(reads, 4, "polling stops on a completed turn");
+  });
+}
+
+test("a live poll denial still clears a newer settings snapshot and stops the loop", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t, { chatRead: () => working("Temporary rows") });
+  const fetch = globalThis.fetch, poll = deferred();
+  let reads = 0;
+  globalThis.fetch = (path, options) => !path.endsWith("/chat-A") ? fetch(path, options)
+    : ++reads === 1 ? poll.promise : Promise.resolve(Response.json(working("Newer rows", 2)));
+  t.mock.timers.tick(900);
+  f.button("Assistant settings").onclick();
+  await settle();
+  const messages = f.document.body.querySelector(".model-ai-messages");
+  assert.match(messages.textContent, /Newer rows/);
+  assert.equal(f.button("Save settings").disabled, false);
+  poll.resolve(new Response("{}", { status: 403 }));
+  await settle();
+  t.mock.timers.tick(1800);
+  assert.equal(reads, 2);
+  assert.doesNotMatch(messages.textContent, /rows/);
+  assert.equal(f.button("Save settings").disabled, true);
+});
+
+test("cancellation supersedes a poll and only resumes the recovered turn once visible", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t, { chatRead: () => working("Temporary rows") });
+  const fetch = globalThis.fetch, poll = deferred(), recovery = deferred();
+  let reads = 0, signal;
+  globalThis.fetch = async (path, options) => {
+    if (path.endsWith("/cancel")) return new Response("{}", { status: 409 });
+    if (!path.endsWith("/chat-A")) return fetch(path, options);
+    if (++reads === 1) { signal = options.signal; return poll.promise; }
+    if (reads === 2) return recovery.promise;
+    return Response.json({ ...conversation("A"), revision: 3 });
+  };
+  const hidden = value => {
+    f.document.hidden = value;
+    f.document.dispatchEvent(new Event("visibilitychange"));
+  };
+  t.mock.timers.tick(900);
+  f.button("Stop").onclick();
+  await until(() => reads === 2);
+  assert.ok(signal.aborted);
+  f.button("Close assistant").onclick();
+  await f.assistant.open();
+  assert.equal(reads, 2, "reopening preserves the pending recovery read");
+  hidden(true);
+  recovery.resolve(Response.json(working("Rows expired", 2)));
+  await settle();
+  poll.resolve(new Response("{}", { status: 403 }));
+  await settle();
+  t.mock.timers.tick(1800);
+  assert.equal(reads, 2);
+  assert.match(f.document.body.querySelector(".model-ai-messages").textContent, /Rows expired/);
+  hidden(false);
+  t.mock.timers.tick(0); await settle();
+  t.mock.timers.tick(1800);
+  assert.equal(reads, 3);
+  assert.equal(f.document.body.querySelector(".model-ai-status").textContent, "Ready");
 });

@@ -409,9 +409,10 @@ def test_history_retention_expiration_and_restart_recovery():
     recovered = store.get("alice", queued["id"])
     assert recovered["status"] == "failed" and recovered["pending"] is None
     store.memory["alice", chat["id"]]["updatedAt"] = (datetime.now(timezone.utc) - timedelta(days=policy.chat_retention_days + 1)).isoformat()
-    store.prune()
     with pytest.raises(ApiProblem):
-        store.get("alice", chat["id"])
+        conversations.snapshot("alice", chat["id"])
+    store.prune()
+    assert ("alice", chat["id"]) not in store.memory
 
 
 def test_owner_isolation_includes_snapshot_approval_and_delete():
@@ -677,3 +678,31 @@ def test_current_authority_preserves_personal_credential_disconnect_fence(curren
     saved = fixture.run()
     assert fixture.writes == [] and len(fixture.requests) == 1
     assert saved["status"] == "failed" and not any(m["role"] == "assistant" for m in saved["messages"])
+
+
+def test_chat_trim_uses_exact_json_budget_and_keeps_last_message(monkeypatch):
+    policy = replace(AiPolicy(), context_bytes=16384, result_context_bytes=16384,
+                     proposal_bytes=16384, proposal_bytes_per_turn=16384)
+    _, store, _, _, chat = setup([], policy=policy)
+    chat["messages"] = [{"text": "line\n☃😀" * 500}, {"text": "last"}]
+    chat["activity"] = [{"summary": "é" * 6000}, {"summary": "retained"}]
+    expected = {**chat, "messages": chat["messages"][-1:], "activity": chat["activity"][-1:]}
+    budget = policy.context_bytes + policy.proposal_bytes_per_turn
+    padding = "x" * (budget - len(json.dumps(expected).encode()))
+    chat["messages"][-1]["text"] += padding
+    dumps = json.dumps
+    whole = []
+
+    def measured(value, **kwargs):
+        if value is chat:
+            whole.append(value)
+        return dumps(value, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", measured)
+    store._save(None, "alice", chat)
+    assert chat == expected and len(whole) == 1
+    chat["messages"][0]["text"] += "x" * 100
+    with pytest.raises(ApiProblem) as error:
+        store._save(None, "alice", chat)
+    assert chat["activity"] == [] and len(chat["messages"]) == 1
+    assert error.value.limit_event.observed_value == len(dumps(chat).encode())

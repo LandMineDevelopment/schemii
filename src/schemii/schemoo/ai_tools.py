@@ -8,7 +8,7 @@ validation, revisions, source ownership and query execution. No SQL input exists
 from __future__ import annotations
 
 from copy import deepcopy
-from functools import reduce
+from functools import lru_cache, reduce
 from operator import or_
 import secrets
 from types import SimpleNamespace
@@ -349,10 +349,16 @@ class ActionBatch(Contract):
     actions: list[Action] = Field(min_length=1, max_length=8)
 
 
+@lru_cache(maxsize=1)
+def _action_schema():
+    # Only the static typed contract is shared. Each caller owns its copy.
+    return provider_schema(ActionBatch.model_json_schema(by_alias=True))
+
+
 def tool_definitions():
     return [{"name": "schemoo_actions",
              "description": "Use the existing Schemoo API through typed actions. Actions execute in order, each under its own permission. Independent actions may share a batch; dependent mutations need the preceding receipt's actual revision. Model writes update semantic metadata, never PostgreSQL schema. Query actions use saved rules, never raw SQL. Use existing object IDs; omit consoleId to allocate it on the server.",
-             "parameters": provider_schema(ActionBatch.model_json_schema(by_alias=True))}]
+             "parameters": deepcopy(_action_schema())}]
 
 
 def validate_action(action):
@@ -495,6 +501,12 @@ def execute_action(services, owner, current_model_id, action):
     if name == "get_model":
         return _model_context(result)
     return _bounded_page(services, result) if name == "get_result_page" else result
+
+
+def check_subject(services, owner, model_id):
+    """Opening a chat needs ownership, not the entire provider context."""
+    if model_id:
+        services.models.get(owner, model_id)
 
 
 def context(services, owner, model_id):
