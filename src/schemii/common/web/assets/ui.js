@@ -1,6 +1,12 @@
-// Shared visual primitives for every Schemii product. Icon paths intentionally
-// preserve the vetted legacy vocabulary instead of allowing product-local glyphs.
+// Shared 20-unit icon grid for every product.
 const ICON_PATHS = Object.freeze({
+  applications: '<path fill="currentColor" stroke="none" d="M2 2h4v4H2zm6 0h4v4H8zm6 0h4v4h-4zM2 8h4v4H2zm6 0h4v4H8zm6 0h4v4h-4zM2 14h4v4H2zm6 0h4v4H8zm6 0h4v4h-4z"/>',
+  schemii: '<rect x="2" y="3" width="7" height="9" rx="1"/><rect x="11" y="8" width="7" height="9" rx="1"/><path d="M2 6h7m2 5h7m-5-3V5H9m-2 7v3h4"/>',
+  schemoo: '<path d="m8 5-3 7m7-7 3 7m-8 3h6"/><circle cx="10" cy="4" r="2.5"/><circle cx="4.5" cy="15" r="2.5"/><circle cx="15.5" cy="15" r="2.5"/>',
+  schemer: '<rect x="2" y="3" width="16" height="14" rx="1.5"/><path d="M2 7h16M6 14v-2m4 2V9.5m4 4.5v-3"/>',
+  account: '<circle cx="10" cy="6" r="3.3"/><path d="M3.5 17c0-3.2 2.6-5 6.5-5s6.5 1.8 6.5 5"/>',
+  administration: '<path d="M10 2 3.5 4.5V9q0 5.5 6.5 9 6.5-3.5 6.5-9V4.5Z"/><path d="m7.2 9.5 2 2 3.8-4"/>',
+  "sign-out": '<path d="M9 3H3v14h6m-1-7h10m-4-4 4 4-4 4"/>',
   filter: '<path d="M3 4h14l-5.5 6.5V16l-3 1v-6.5Z"/>',
   close: '<path d="m5 5 10 10M15 5 5 15"/>',
   sql: '<rect x="3" y="3.5" width="14" height="13" rx="2"/><path d="m6.5 8 2 2-2 2M10.5 12h3"/>',
@@ -273,17 +279,26 @@ export function closeDetailsMenus(root = document, { except = null } = {}) {
   }
 }
 
+// A product may mount its launcher before or after initializeUi scans the page.
+const menuControllers = new WeakMap();
+
 export function installDetailsMenu(menu) {
+  if (menuControllers.has(menu)) return menuControllers.get(menu);
+  const trigger = menu.querySelector("summary");
   const close = () => menu.removeAttribute("open");
   const viewport = menu.ownerDocument.defaultView;
   const position = () => {
     if (!menu.open) return;
     const surface = menu.querySelector(".ui-menu__surface");
     if (!surface) return;
+    const visual = viewport.visualViewport;
+    const left = visual?.offsetLeft || 0;
+    const width = visual?.width || viewport.innerWidth;
+    const bottom = (visual?.offsetTop || 0) + (visual?.height || viewport.innerHeight);
+    surface.style.maxWidth = `${width - 16}px`;
     surface.style.transform = "";
     const rect = surface.getBoundingClientRect();
-    const left = viewport.visualViewport?.offsetLeft || 0;
-    const width = viewport.visualViewport?.width || viewport.innerWidth;
+    surface.style.setProperty("--ui-menu-space", `${Math.max(0, bottom - rect.top - 8)}px`);
     const shift = Math.max(left + 8 - rect.left, Math.min(0, left + width - 8 - rect.right));
     surface.style.transform = `translateX(${shift}px)`;
   };
@@ -291,37 +306,57 @@ export function installDetailsMenu(menu) {
     if (menu.open) { closeDetailsMenus(menu.ownerDocument, { except: menu }); position(); }
   };
   const onMenuClick = event => {
-    if (!event.target.closest?.("button, a, [role='menuitem']")) return;
+    if (event.defaultPrevented || !event.target.closest?.("button, a, [role='menuitem']")) return;
     const restoreFocus = menu.contains(menu.ownerDocument.activeElement);
     close();
     queueMicrotask(() => {
-      if (restoreFocus) menu.querySelector("summary")?.focus();
+      if (restoreFocus) trigger.focus();
     });
   };
-  const onDocumentClick = event => {
+  const onOutside = event => {
     if (menu.open && !menu.contains(event.target)) close();
   };
   const onKeydown = event => {
-    if (event.key !== "Escape" || !menu.open) return;
-    close();
-    menu.querySelector("summary")?.focus();
+    if (event.key === "Escape" && menu.open) {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      trigger.focus();
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey || !menu.contains(event.target)) return;
+    const { key } = event;
+    if (key !== "ArrowDown" && key !== "ArrowUp" && !(menu.open && (key === "Home" || key === "End"))) return;
+    event.preventDefault();
+    menu.open = true;
+    const items = [...menu.querySelectorAll("a[href], button:enabled")].filter(item => item.getClientRects().length);
+    if (!items.length) return;
+    const index = items.indexOf(event.target);
+    if (key === "Home" || (index < 0 && key === "ArrowDown")) items[0].focus();
+    else if (key === "End" || index < 0) items.at(-1).focus();
+    else items[(index + (key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();
   };
   menu.addEventListener("toggle", onToggle);
   menu.addEventListener("click", onMenuClick);
-  menu.ownerDocument.addEventListener("click", onDocumentClick);
-  menu.ownerDocument.addEventListener("keydown", onKeydown);
+  menu.ownerDocument.addEventListener("click", onOutside);
+  menu.ownerDocument.addEventListener("focusin", onOutside);
+  menu.ownerDocument.addEventListener("keydown", onKeydown, true);
   viewport?.addEventListener("resize", position);
   viewport?.visualViewport?.addEventListener("resize", position);
-  return Object.freeze({
+  const controller = Object.freeze({
     destroy() {
+      menuControllers.delete(menu);
       menu.removeEventListener("toggle", onToggle);
       menu.removeEventListener("click", onMenuClick);
-      menu.ownerDocument.removeEventListener("click", onDocumentClick);
-      menu.ownerDocument.removeEventListener("keydown", onKeydown);
+      menu.ownerDocument.removeEventListener("click", onOutside);
+      menu.ownerDocument.removeEventListener("focusin", onOutside);
+      menu.ownerDocument.removeEventListener("keydown", onKeydown, true);
       viewport?.removeEventListener("resize", position);
       viewport?.visualViewport?.removeEventListener("resize", position);
     },
   });
+  menuControllers.set(menu, controller);
+  return controller;
 }
 
 function createTooltipController(documentRef) {
