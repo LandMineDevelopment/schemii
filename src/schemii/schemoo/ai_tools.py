@@ -26,7 +26,7 @@ from schemii.common.metadata.models import Principal
 from schemii.common.query_executions import routes as query_routes
 from . import routes
 from .models import Contract, ExploreState, ExploreUpdate, LayoutUpdate, ModelDuplicate, ModelPatch, ModelUpdate, PreviewCreate, PreviewUpdate, SelectedField
-from .service import load_model, model_catalog, validate_model_definition
+from .service import replace_model_definition
 
 
 SYSTEM_PROMPT = """You are Schemoo's semantic modeling assistant. Help the user build,
@@ -371,8 +371,8 @@ def _model_context(value):
 
 def _model_receipt(result):
     """Writes acknowledge actual revisions without echoing the saved documents."""
-    return {"status": "succeeded", **{key: result[key] for key in
-        ("id", "name", "revision", "layoutRevision", "exploreRevision", "catalogFingerprint") if key in result}}
+    return {"status": "succeeded", **result.model_dump(mode="json", by_alias=True, include={
+        "id", "name", "revision", "layout_revision", "explore_revision", "catalog_fingerprint"})}
 
 
 def _preview_receipt(result):
@@ -410,6 +410,9 @@ def execute_action(services, owner, current_model_id, action):
         if not model_id:
             raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
         kwargs["model_id"] = model_id
+    if name == "update_model":
+        with routes.api_errors():
+            return _model_receipt(replace_model_definition(services, owner, kwargs["model_id"], args, assistant=True))
     if name in _BODIES:
         kwargs["body"] = _BODIES[name].model_validate(args.model_dump(exclude={"model_id", "preview_id"}))
     elif name == "catalog":
@@ -431,15 +434,6 @@ def execute_action(services, owner, current_model_id, action):
     if name in {"execute_model", "explain_model", "analyze_model", "parameter_values", "domain_values"}:
         tasks = BackgroundTasks()
         kwargs["background_tasks"] = tasks
-    if name == "update_model":
-        # GUI draft saves may be incomplete. Assistant writes cannot persist an
-        # unbound condition and then discover that failure after the save.
-        with routes.api_errors():
-            current = load_model(services, owner, kwargs["model_id"], kwargs["body"].expected_revision)
-            body = kwargs["body"]
-            definition = body.definition.model_copy(update={"sourceContract": current.definition.sourceContract})
-            validate_model_definition(model_catalog(services, owner, current), definition)
-            kwargs["body"] = body.model_copy(update={"definition": definition, "catalog_fingerprint": current.catalog_fingerprint})
     result = handler(**kwargs)
     if tasks is not None:
         # These product routes reserve synchronous ConsoleService.run jobs. A
@@ -450,9 +444,9 @@ def execute_action(services, owner, current_model_id, action):
                 raise RuntimeError("Schemoo execution requires a synchronous query runner")
             task.func(*task.args, **task.kwargs)
         result["execution"] = _json(services.console.get_owned(owner, result["execution"]["id"]))
-    result = _json(result)
-    if name in {"create_model", "duplicate_model", "update_model", "patch_model", "update_layout", "update_explore"}:
+    if name in {"create_model", "duplicate_model", "patch_model", "update_layout", "update_explore"}:
         return _model_receipt(result)
+    result = _json(result)
     if name in {"create_preview", "update_preview"}:
         return _preview_receipt(result)
     if name == "get_model":

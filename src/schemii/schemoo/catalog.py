@@ -6,6 +6,12 @@ import hashlib
 from threading import RLock
 from time import monotonic
 
+from schemii.common.api.errors import ApiProblem
+
+
+def _identity(profile, owner):
+    return (profile.owner_id or owner, profile.id, profile.ownership, profile.revision, profile.database)
+
 
 class ModelCatalogs:
     def __init__(self, *, maximum_entries=8, refresh_seconds=30):
@@ -14,20 +20,23 @@ class ModelCatalogs:
         self._cache = OrderedDict()
         self._lock = RLock()
 
-    def get(self, services, owner, connection_id, namespace, *, fresh=False):
-        # Recheck ownership and connection revision even for cached catalogs.
-        profile = services.connections.get(owner, connection_id)
-        profile_owner = getattr(profile, "owner_id", None) or owner
-        managed = profile_owner != owner or getattr(profile, "ownership", None) == "schemii"
-        key = (owner, profile_owner, connection_id, profile.revision, namespace)
-        if not managed and not fresh:
+    def get(self, services, owner, connection_id, namespace, *, fresh=False, expected_profile=None):
+        # A save supplies its already authorized metadata solely to fence a live
+        # read. Never consult or populate the editing cache for that snapshot.
+        profile = expected_profile or services.connections.get(owner, connection_id)
+        identity = _identity(profile, owner)
+        profile_owner, _, ownership, revision, database = identity
+        managed = profile_owner != owner or ownership == "schemii"
+        key = (owner, profile_owner, connection_id, revision, namespace)
+        if not managed and not fresh and expected_profile is None:
             with self._lock:
                 cached = self._cache.get(key)
                 if cached and monotonic() - cached[0] < self.refresh_seconds:
                     self._cache.move_to_end(key)
                     return deepcopy(cached[1])
         with services.connections.use(owner, connection_id) as connection:
-            database = connection.database
+            if _identity(connection, owner) != identity:
+                raise ApiProblem(409, "model_source_changed", "The database connection changed. Reload its source.")
             # Grants can change without a profile revision. Managed catalogs
             # always use the privileges from this same live snapshot.
             if managed:
@@ -75,13 +84,19 @@ class ModelCatalogs:
                 "sourceColumn": rel.source_columns[0], "targetTable": rel.target_table,
                 "targetColumn": rel.target_columns[0],
             })
-        result = {"connectionId": connection_id, "connectionRevision": profile.revision,
+        result = {"connectionId": connection_id, "connectionRevision": revision,
                   "namespace": namespace, "database": database, "fingerprint": live.fingerprint,
                   "tables": tables, "relationships": relationships,
                   "notice": f"Live schema · {omitted} composite or cross-schema relationships omitted. Model saves never change the database.",
                   "positions": []}
         if not managed:
             with self._lock:
+                if expected_profile is not None:
+                    # A subsequent editor preview must not reuse known-stale metadata.
+                    cached = self._cache.get(key)
+                    if cached and cached[1]["fingerprint"] != live.fingerprint:
+                        del self._cache[key]
+                    return result
                 self._cache[key] = (monotonic(), deepcopy(result))
                 self._cache.move_to_end(key)
                 while len(self._cache) > self.maximum_entries:
