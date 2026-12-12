@@ -8,7 +8,7 @@ import threading
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.json_delta import json_delta
@@ -770,8 +770,8 @@ class InMemoryDesignRepository:
         with self._lock:
             design = self._design(owner_id, workspace_id)
             self._ensure_history(owner_id, workspace_id, design)
-            entries, _ = self._active_chain(owner_id, workspace_id)
-            root = entries[0]
+            entries = self._history[(owner_id, workspace_id)]
+            root = next(entry for entry in entries.values() if entry.parent_id is None)
             return root.source_design_revision, root.content.model_copy(deep=True)
 
     def get_layout(self, owner_id: str, workspace_id: str) -> SchemiiDesignLayout:
@@ -979,9 +979,19 @@ def _history_state(
     entries: list[Any],
     cursor_index: int,
     baseline: DesignHistoryBaseline,
+    *,
+    load_targets: Callable[[list[int]], dict[int, SchemiiDesignContent]] | None = None,
 ) -> DesignHistoryState:
     undo_index = history_target_index(entries, cursor_index, "undo")
     redo_index = history_target_index(entries, cursor_index, "redo")
+    targets = [entries[index] for index in (undo_index, redo_index) if index is not None]
+    contents = (
+        load_targets([entry.id for entry in targets])
+        if load_targets is not None and targets
+        else {entry.id: entry.content for entry in targets}
+    )
+    # The locked design is the cursor document, even after a revision-advancing undo.
+    current = design.content.model_dump(mode="json", by_alias=True) if targets else None
     baseline_index = next(
         (
             index
@@ -994,10 +1004,12 @@ def _history_state(
     def action(target_index: int | None, direction: str) -> DesignHistoryAction | None:
         if target_index is None:
             return None
-        before_index, after_index = (
-            (target_index, cursor_index) if direction == "undo" else (cursor_index, target_index)
+        target = contents[entries[target_index].id]
+        summary = (
+            design_change_summary(target, design.content)
+            if direction == "undo"
+            else design_change_summary(design.content, target)
         )
-        summary = design_change_summary(entries[before_index].content, entries[after_index].content)
         crosses = bool(
             baseline_index is not None
             and (
@@ -1010,10 +1022,7 @@ def _history_state(
             title=summary.title,
             change_count=max(1, summary.change_count),
             crosses_baseline=crosses,
-            delta=json_delta(
-                entries[cursor_index].content.model_dump(mode="json", by_alias=True),
-                entries[target_index].content.model_dump(mode="json", by_alias=True),
-            ),
+            delta=json_delta(current, target.model_dump(mode="json", by_alias=True)),
         )
 
     blocked_reason = None
