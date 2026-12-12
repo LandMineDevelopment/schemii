@@ -9,8 +9,8 @@ import { renderDataFlow } from "./detail-map.js";
 import { sourceLocation } from "./inspection-map.js";
 import { codeBlock, sourceDefinitionContent } from "./source-inspection.js";
 import {
-  buildEntryCatalog, buildJourneyStageSteps, buildSelectedJourneyOverview, buildSystemMapModel,
-  buildVisibleFlow, entriesForLens, filterSteps, mapLocation, routeFeatureGroups, sourceNarrativeStep,
+  buildEntryCatalog, buildJourneyStageSteps, buildSelectedJourneyOverview, createMapController,
+  buildVisibleFlow, filterSteps, mapLocation, routeFeatureGroups, sourceNarrativeStep,
 } from "./system-graph.js";
 
 const byId = id => document.getElementById(id);
@@ -32,6 +32,7 @@ const lensLabels = {
 
 let model;
 let entries = [];
+const entryButtons = new WeakMap();
 let entry;
 let overview;
 let steps = [];
@@ -70,6 +71,11 @@ function methodBadge(method) {
 }
 
 function entryButton(item) {
+  const existing = entryButtons.get(item);
+  if (existing) {
+    existing.setAttribute("aria-current", String(item === entry));
+    return existing;
+  }
   const copy = element("span", { className: "entry-copy" }, [
     element("strong", { text: item.title }),
     element("code", {}, technicalLabel(item.path || item.subtitle)),
@@ -87,6 +93,7 @@ function entryButton(item) {
     selectEntry(item);
     syncUrl();
   };
+  entryButtons.set(item, button);
   return button;
 }
 
@@ -169,7 +176,7 @@ function showLens(lens, { refresh = false } = {}) {
   byId("entry-dialog-title").textContent = prompt;
   railSearch.disabled = false;
   railSearch.placeholder = dialogSearch.placeholder = placeholder;
-  entries = entriesForLens(model, lens);
+  entries = snapshots.entries(lens);
   const match = entries.find(item => item.id === locationState.entryId);
   selectEntry(match || entries[0], { preserve: refresh && Boolean(match || !locationState.entryId) });
   renderEntries({ refreshGroups: true });
@@ -588,43 +595,55 @@ function bindControls() {
   byId("refresh-system").onclick = loadSystem;
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") loadSystem();
-    else clearTimeout(refreshTimer);
+    else {
+      clearTimeout(refreshTimer);
+      activeRequest?.abort();
+    }
   });
 }
 
-let fingerprint;
 let refreshTimer;
-let loading = false;
+let activeRequest;
+
+const snapshots = createMapController(readSnapshot, next => {
+  model = next;
+  showLens(locationState.lens, { refresh: true });
+});
+
+function readSnapshot(validator, signal) {
+  // Keep the shared no-store, same-origin, timeout and sign-in handling.
+  return requestJson("/_developer/inspection", {
+    signal,
+    fetcher: (path, options) => {
+      if (validator) options.headers["If-None-Match"] = validator;
+      return fetch(path, options);
+    },
+  });
+}
 
 async function loadSystem() {
-  if (loading || document.hidden) return;
-  loading = true;
+  if (document.hidden || (activeRequest && !activeRequest.signal.aborted)) return;
+  const controller = new AbortController();
+  activeRequest = controller;
   const refresh = byId("refresh-system");
   const status = byId("inspection-status");
   setControlLoading(refresh, true, { loadingLabel: "Refreshing system map" });
   try {
-    const snapshot = await requestJson("/_developer/inspection");
-    if (snapshot?.schemaVersion !== 1 || snapshot.generation !== "application-startup" ||
-        typeof snapshot.snapshotId !== "string" || snapshot.snapshotId.length !== 64) {
-      throw new Error("The server returned an unsupported inspection snapshot.");
-    }
-    if (snapshot.snapshotId !== fingerprint) {
-      const { system, routes, database, openapi } = snapshot.documents;
-      model = buildSystemMapModel(system, routes, database, openapi);
-      showLens(locationState.lens, { refresh: true });
-      fingerprint = snapshot.snapshotId;
-    }
+    await snapshots.refresh(controller.signal);
+    if (controller.signal.aborted) return;
     const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
     status.classList.remove("error");
     status.textContent = `${model.system.analysis.generation === "application-startup" ? "Startup snapshot" : "Source-derived"} · ${time}`;
   } catch (error) {
+    if (controller.signal.aborted) return;
     status.classList.add("error");
-    if (fingerprint && ![401, 403].includes(error.status)) {
+    if (snapshots.loaded && ![401, 403, 404].includes(error.status)) {
       status.textContent = "Refresh failed · showing last snapshot";
     } else {
-      if (fingerprint) {
+      if (snapshots.loaded) {
         // A revoked session must not retain the previous source tree or search results.
-        location.reload();
+        document.body.replaceChildren();
+        if (error.status !== 401) location.reload();
         return;
       }
       status.textContent = "Snapshot unavailable";
@@ -641,10 +660,12 @@ async function loadSystem() {
       });
     }
   } finally {
-    loading = false;
-    setControlLoading(refresh, false);
-    clearTimeout(refreshTimer);
-    if (!document.hidden) refreshTimer = setTimeout(loadSystem, 30_000);
+    if (activeRequest === controller) {
+      activeRequest = null;
+      setControlLoading(refresh, false);
+      clearTimeout(refreshTimer);
+      if (!document.hidden && refresh.isConnected) refreshTimer = setTimeout(loadSystem, 30_000);
+    }
   }
 }
 

@@ -199,3 +199,23 @@ def test_database_inspection_is_static_bounded_and_contains_no_runtime_values(
         "SET",
     }
     assert all(item["readOnly"] for item in document["inlineStatements"])
+
+
+def test_query_module_locations_are_parsed_once_per_document(monkeypatch):
+    from schemii.common.postgres import inspection
+
+    reads = []
+    source = "ONE_QUERY = 'SELECT 1'\nTWO_QUERY = 'SELECT 2'\n"
+
+    def read(module):
+        reads.append(module)
+        return source
+
+    monkeypatch.setattr(inspection.inspect, "getsource", read)
+    for expected in (1, 2):
+        queries = inspection._QueryRegistry()
+        for name in ("ONE_QUERY", "TWO_QUERY", "ONE_QUERY"):
+            key = queries.register(name, "SELECT 1", subject=read)
+            assert queries.records[key]["location"]["definitionLine"] == expected + (name == "TWO_QUERY")
+        assert len(reads) == expected
+        source = "\n" + source

@@ -131,9 +131,9 @@ def _build_installed_run(initial_counts, *, repeat_compatibility):
         for module, name, key in builders:
             original = getattr(module, name)
 
-            def tracked(application, *, original=original, key=key):
+            def tracked(application, *, original=original, key=key, **kwargs):
                 counters[key] += 1
-                return original(application)
+                return original(application, **kwargs)
 
             patch.setattr(module, name, tracked)
         return _capture_installed_run(

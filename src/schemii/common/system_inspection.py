@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from schemii.common.postgres.gateway import PostgresGateway
 from schemii.common.route_contexts import public_route_contexts
 from schemii.common.source_inspection import (
+    SourceAnalysis,
     SourceInspectionLimits,
     SourceControlContext,
     SourceRegistry,
@@ -42,7 +43,7 @@ _MAX_CALLS_PER_CALLABLE = 128
 _MAX_BINDINGS = 128
 # Keep the whole registered application visible as implemented route families grow.
 # This remains a hard bound; it is not a pagination or runtime discovery setting.
-_MAX_OBJECTS = 1792
+MAX_OBJECTS = 1792
 _MAX_BINDING_DEPTH = 5
 _MAX_MODELS_PER_ROUTE_ROLE = 32
 _MAX_JOURNEY_NODES = 768
@@ -878,15 +879,18 @@ def _build_route_journey(
     }
 
 
-def build_developer_system_document(application: FastAPI) -> dict[str, Any]:
+def build_developer_system_document(
+    application: FastAPI, *, analysis: SourceAnalysis | None = None,
+) -> dict[str, Any]:
     """Describe route-rooted and internal calls without executing application work."""
 
     registry = SourceRegistry(
         SourceInspectionLimits(
-            object_limit=_MAX_OBJECTS,
+            object_limit=MAX_OBJECTS,
             source_limit=128_000,
             total_source_limit=2_560_000,
-        )
+        ),
+        analysis=analysis,
     )
     runtime = RuntimeBindingIndex(
         application.state.services, registry, application_state=application.state._state,

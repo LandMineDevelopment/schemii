@@ -626,3 +626,24 @@ def test_schemer_frontend_serves_modules_with_authorized_import_map(api: TestCli
     assert api.head("/schemer").status_code == 200
     for name in ("studio.js", "studio.css", "report-state.js"):
         assert api.get(f"/schemer-assets/{name}").status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/", "/schemoo", "/schemer", "/login", "/system-map"])
+def test_packaged_pages_revalidate_the_negotiated_document(api: TestClient, path: str) -> None:
+    headers = {"Accept-Encoding": "gzip"}
+    page = api.get(path, headers=headers)
+    assert page.headers["content-encoding"] == "gzip"
+    assert int(page.headers["content-length"]) < len(page.content)
+    assert api.head(path, headers=headers).headers["content-length"] == page.headers["content-length"]
+    headers["If-None-Match"] = f'"old", W/{page.headers["etag"]}'
+    unchanged = api.get(path, headers=headers)
+    assert unchanged.status_code == 304 and not unchanged.content
+    for name in ("etag", "vary", "cache-control", "content-security-policy"):
+        assert unchanged.headers[name] == page.headers[name]
+    headers["If-Modified-Since"] = page.headers["last-modified"]
+    plain = api.get(path, headers={**headers, "Accept-Encoding": "gzip;q=0"})
+    assert plain.status_code == 200 and plain.content == page.content
+    assert "content-encoding" not in plain.headers
+    assert plain.headers["etag"] != page.headers["etag"]
+    part = api.get(path, headers={**headers, "Range": "bytes=0-12"})
+    assert part.status_code == 206 and part.content == page.content[:13]

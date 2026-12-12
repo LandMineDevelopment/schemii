@@ -9,6 +9,7 @@ import {
   buildJourneyStageSteps,
   buildSystemMapModel,
   buildVisibleFlow,
+  createMapController,
   entriesForLens,
   journeyStageFlow,
   filterSteps,
@@ -637,4 +638,55 @@ test("map paths select a lens and keep explicit selection and depth", () => {
   }, true), {
     lens: "e2e", entryId: "get:/widgets", stage: "response", depth: "all", showOutcomes: true, rootObjectId: null,
   });
+});
+
+test("a rebuilt catalog drops old search evidence and falls back to exact plain source for bad tokens", () => {
+  const changed = structuredClone(systemDocument);
+  const endpoint = changed.objects.find(object => object.id === handler.id);
+  endpoint.docstring = "Fresh evidence";
+  endpoint.source.tokens = [["keyword", endpoint.source.text.slice(0, -1)]];
+  for (const [document, count] of [[systemDocument, 0], [changed, 1]]) {
+    const model = buildSystemMapModel(document, routeDocument, databaseDocument, openapiDocument);
+    const entries = entriesForLens(model, "api");
+    assert.equal(buildEntryCatalog(entries, { query: "FRESH EVIDENCE" }).visibleCount, count);
+    assert.equal(buildEntryCatalog(entries, { query: "no such result" }).visibleCount, 0);
+    assert.equal(buildEntryCatalog(entries, { query: "fresh evidence" }).visibleCount, count);
+    if (count) assert.deepEqual(entries[0].route.endpoint.source.tokens, [["plain", endpoint.source.text]]);
+  }
+});
+
+test("map refresh retains a validated catalog and replaces it only on a successful change", async () => {
+  const initial = {
+    schemaVersion: 1, generation: "application-startup", snapshotId: "a".repeat(64),
+    documents: { system: systemDocument, routes: routeDocument, database: databaseDocument, openapi: openapiDocument },
+  };
+  const changed = structuredClone(initial);
+  changed.snapshotId = "b".repeat(64);
+  changed.documents.openapi.paths["/widgets/{widget_id}"].get.summary = "Replacement title";
+  const validators = [], titles = [];
+  let response = initial;
+  const controller = createMapController(async validator => {
+    validators.push(validator);
+    if (response === 304) throw Object.assign(new Error(), { status: 304 });
+    return response;
+  }, () => titles.push(controller.entries("api")[0].title));
+  const { signal } = new AbortController();
+  await controller.refresh(signal);
+  const old = controller.entries("e2e");
+  response = 304;
+  await controller.refresh(signal);
+  response = { ...changed, documents: {} };
+  await assert.rejects(controller.refresh(signal));
+  assert.equal(controller.entries("api"), old);
+  response = changed;
+  await controller.refresh(signal);
+  const updated = controller.entries("e2e");
+  assert.notEqual(updated, old);
+  assert.equal(buildEntryCatalog(updated, { query: "read one widget" }).visibleCount, 0);
+  assert.equal(buildEntryCatalog(updated, { query: "replacement title" }).visibleCount, 1);
+  response = 304;
+  await controller.refresh(signal);
+  const a = `W/"${initial.snapshotId}"`, b = `W/"${changed.snapshotId}"`;
+  assert.deepEqual(validators, [undefined, a, a, a, b]);
+  assert.deepEqual(titles, ["Read one widget", "Replacement title"]);
 });
