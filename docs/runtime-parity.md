@@ -46,6 +46,49 @@ separately.
 | Dashboard preview | 50,000 rows, 32 MiB |
 | Preview stream and export deadlines | 120 and 900 seconds respectively |
 
+## HTTPS socket budget
+
+The shared Compose ingress stays at one nginx worker, 0.5 CPU and 128 MiB.
+Its [3,072 connection slots](https://nginx.org/en/docs/ngx_core_module.html#worker_connections)
+cover both ends of each active proxy request. Compose sets the ingress process's
+soft and hard open-file limits to 4,096, leaving 1,024 descriptors above the
+socket ceiling for logs, files and other process needs. This requires no host
+limit change or additional capabilities.
+
+For a sizing example, 2,048 idle client sockets plus 128 active report clients
+and their 128 upstream sockets need 2,304 slots. The old 256-slot worker fell
+2,048 short. The new worker leaves 768 slots for listeners, DNS, handshakes,
+extra browser sockets and other traffic, including control requests. All traffic
+shares those slots. Count each HTTP/1.1 connection separately. A browser loading
+assets can open several, and the proxy keeps no idle backend pool.
+
+The [report limit](https://nginx.org/en/docs/http/ngx_http_limit_conn_module.html#limit_conn)
+keeps long requests within the old best-case ceiling of 128 proxy pairs. It
+counts requests after headers are read, across all clients of the listener.
+It covers Schemer queries, plans, dashboard context, selectors, executions and
+tiles including exports. Static files, authentication, cancellation, cleanup
+and readiness do not compete for that counter. Excess report requests get an
+uncached JSON 503 with `ingress_capacity_exceeded`, a request ID and
+`Retry-After: 1`. The proxy does not replay them or replace application errors.
+Application admission, metadata and target SQL limits remain independent.
+
+Idle TLS sockets expire after 10 seconds. A connection serves at most 256
+requests before recycling. These [reuse limits](https://nginx.org/en/docs/http/ngx_http_core_module.html#keepalive_requests)
+allow short asset bursts without cutting off active streams. The 1 MiB TLS
+session cache helps resumption, but full handshakes still consume CPU. Even
+reserving 32 MiB for processes, shared zones, temporary storage and overhead
+leaves only 32 KiB per slot on average at the ceiling. Actual usage needs
+measurement. TLS state, request and kernel buffers and slow readers can
+exhaust memory first.
+
+Before quoting viewer capacity, [#135](https://github.com/LandMineDevelopment/schemii/issues/135)
+must measure effective file limits, client and upstream sockets, TLS churn,
+CPU throttling, cgroup memory, report rejections and control traffic during
+authenticated dashboard loads. [#136](https://github.com/LandMineDevelopment/schemii/issues/136)
+must establish sustainable rates and first failure with realistic browser
+fan-out, first-row and completion latency, overload recovery and resource
+drain under the [single-server measurement plan](single-server-capacity.md).
+
 ## Build identity and private state
 
 The application image includes `/usr/share/schemii/runtime-build.json` with

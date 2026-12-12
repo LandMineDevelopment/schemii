@@ -71,6 +71,33 @@ def source_module(root: Path, name: str):
     return module
 
 
+def check_ingress(service: str, nginx: str, budget: dict) -> None:
+    slots = budget["worker_connections"]
+    reports = budget["report_requests"]
+    nofile = budget["nofile"]
+    require(
+        0 < reports and 2048 + 2 * reports < slots < nofile,
+        "ingress needs room for idle clients, proxy pairs and other descriptors",
+    )
+    require(
+        f"    mem_limit: ${{SCHEMII_INGRESS_MEMORY:-{budget['memory']}}}\n" in service
+        and f"    cpus: ${{SCHEMII_INGRESS_CPUS:-{budget['cpus']}}}\n" in service
+        and f"    ulimits:\n      nofile:\n        soft: {nofile}\n        hard: {nofile}\n"
+        in service,
+        "ingress resource budget drift",
+    )
+    lines = [line.strip() for line in nginx.splitlines()]
+    for directive in (
+        "worker_processes 1;",
+        f"worker_connections {slots};",
+        f"keepalive_timeout {budget['keepalive_timeout']};",
+        f"keepalive_requests {budget['keepalive_requests']};",
+        "limit_conn_zone $server_port zone=reports:64k;",
+        f"limit_conn reports {reports};",
+    ):
+        require(lines.count(directive) == 1, f"ingress directive drift: {directive}")
+
+
 def check(root: Path = ROOT) -> dict:
     contract = json.loads((root / "dev/runtime-contract.json").read_text())
     require(contract["schema"] == 1, "unsupported runtime contract")
@@ -138,6 +165,11 @@ def check(root: Path = ROOT) -> dict:
     require(
         set(compose) == set(contract["services"]["docker"]),
         "Docker service inventory drift",
+    )
+    check_ingress(
+        compose["ingress"],
+        (root / "dev/ingress/nginx.conf").read_text(),
+        profile["ingress"],
     )
     actual = environment(compose["schemii"])
     expected = contract["shared_environment"] | profile["environment"]

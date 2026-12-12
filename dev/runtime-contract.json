@@ -32,6 +32,15 @@
         "SCHEMER_DASHBOARD_PREVIEW_BYTES": "33554432",
         "SCHEMER_STREAM_SECONDS": "120"
       },
+      "ingress": {
+        "memory": "128m",
+        "cpus": "0.5",
+        "nofile": 4096,
+        "worker_connections": 3072,
+        "keepalive_timeout": "10s",
+        "keepalive_requests": 256,
+        "report_requests": 128
+      },
       "target_admission": {
         "maximum_total": 20,
         "maximum_per_identity": 4
