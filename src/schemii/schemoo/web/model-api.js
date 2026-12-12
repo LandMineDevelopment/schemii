@@ -1,31 +1,46 @@
 import { requestJson } from "#common/http.js";
 import { readExecution } from "#common/query-execution.js";
-import { changedParts, splitDraft } from "./model-state.js";
+import { changedParts, draftDefinition, draftLayout, draftExplore, sameDocument } from "./model-state.js";
 
 const API = "/api/v1/schemoo";
 const TIMEOUT = 900_000;
 const consoleId = `con_${crypto.randomUUID().replaceAll("-", "")}`;
 const modelPath = id => `${API}/models/${encodeURIComponent(id)}`;
 
-export async function fetchModel(id) {
-  const model = await requestJson(modelPath(id));
-  const search = new URLSearchParams({ connection_id: model.connectionId, namespace: model.namespace });
-  const catalog = await requestJson(`${API}/catalog?${search}`, { timeoutMs: TIMEOUT });
-  return { model, catalog };
+function fetchCatalog({ connectionId, namespace }, signal) {
+  const search = new URLSearchParams({ connection_id: connectionId, namespace });
+  return requestJson(`${API}/catalog?${search}`, { timeoutMs: TIMEOUT, signal });
 }
 
-export function validateModel(model, draft) {
-  const { definition, explore } = splitDraft(draft);
+// A library summary or the open model identifies the source, never the
+// current revision. Only a just-completed create returns a full saved model.
+export async function fetchModel(id, { source, created, signal } = {}) {
+  if (created?.id === id && created.definition) {
+    return { model: created, catalog: await fetchCatalog(created, signal) };
+  }
+  const hint = source?.id === id && source.connectionId && source.namespace ? source : null;
+  const [model, catalog] = await Promise.all([
+    requestJson(modelPath(id), { signal }),
+    hint && fetchCatalog(hint, signal),
+  ]);
+  const matches = hint && hint.connectionId === model.connectionId && hint.namespace === model.namespace;
+  return { model, catalog: matches ? catalog : await fetchCatalog(model, signal) };
+}
+
+export function validateModel(model, draft, signal) {
   return requestJson(`${modelPath(model.id)}/validate`, {
-    method: "POST", body: { expectedRevision: model.revision, definition, explore }, timeoutMs: TIMEOUT,
+    method: "POST", signal, timeoutMs: TIMEOUT,
+    body: { expectedRevision: model.revision, definition: draftDefinition(draft), explore: draftExplore(draft) },
   });
 }
 
 // Capture all three revisions before the first write. A definition response
 // must never authorize overwriting another tab's layout or preview.
 export async function persistModel({ model, draft, catalog, name, initialLayout, onSaved }) {
-  const parts = splitDraft(draft);
   const changes = changedParts(model, draft, name, initialLayout);
+  const definition = changes.definition || model.catalogFingerprint !== catalog.fingerprint ? draftDefinition(draft) : null;
+  const layout = changes.layout && draftLayout(draft);
+  const explore = changes.explore && draftExplore(draft);
   const expected = { revision: model.revision, layoutRevision: model.layoutRevision, exploreRevision: model.exploreRevision };
   async function write(suffix, revision, payload) {
     const next = await requestJson(modelPath(model.id) + suffix, {
@@ -39,36 +54,46 @@ export async function persistModel({ model, draft, catalog, name, initialLayout,
       }
     }
     expected[revision] = next[revision];
-    onSaved(next);
+    onSaved(next, revision);
   }
-  if (changes.definition || model.catalogFingerprint !== catalog.fingerprint) {
-    await write("", "revision", { name, definition: parts.definition, catalogFingerprint: catalog.fingerprint });
+  if (definition) {
+    await write("", "revision", { name, definition, catalogFingerprint: catalog.fingerprint });
   }
-  if (changes.layout) await write("/layout", "layoutRevision", { layout: parts.layout });
-  if (changes.explore) await write("/explore", "exploreRevision", { explore: parts.explore });
+  if (layout) await write("/layout", "layoutRevision", { layout });
+  if (explore) await write("/explore", "exploreRevision", { explore });
 }
 
 export async function executePreview({ model, draft, name }, analyze, options) {
-  if (changedParts(model, draft, name).definition) {
+  if (name !== model.name || !sameDocument(draftDefinition(draft), model.definition)) {
     throw new Error("Save model changes before running. Preview executes the saved server model.");
   }
   const action = analyze === null ? "executions" : "explain";
   const response = await requestJson(`${modelPath(model.id)}/${action}`, {
     method: "POST", timeoutMs: TIMEOUT,
-    body: { expectedRevision: model.revision, explore: splitDraft(draft).explore, consoleId, ...(analyze === null ? {} : { analyze }) },
+    body: { expectedRevision: model.revision, explore: draftExplore(draft), consoleId, ...(analyze === null ? {} : { analyze }) },
   });
   options.onReceipt();
   return readExecution(response, options);
 }
 
-export async function domainOptions({ model, draft, name }, context) {
+// The shared selector aborts this task on input, close, hide and destruction.
+// Always consume the POST receipt: aborting it could orphan a reserved query.
+export function domainOptions(state, context) {
+  const controller = new AbortController();
+  const task = loadDomain(state, context, controller.signal);
+  task.abort = () => controller.abort();
+  return task;
+}
+
+async function loadDomain({ model, draft, name }, context, signal) {
   const authoring = !!context.draft;
-  if (!authoring && changedParts(model, draft, name).definition) throw new Error("Save model changes before browsing its configured values.");
+  if (!authoring && (name !== model.name || !sameDocument(draftDefinition(draft), model.definition))) throw new Error("Save model changes before browsing its configured values.");
   const domain = context.domain || context.input?.domain;
   const target = authoring ? "domain-values" : "parameter-values";
-  const binding = authoring ? { definition: splitDraft(context.draft).definition, domain } : { scopeId: context.scope.id, alternativeId: context.alternative.id, parameterId: context.input.id };
-  const response = await requestJson(`${modelPath(model.id)}/${target}`, { method: "POST", body: { expectedRevision: model.revision, ...binding, search: context.search, consoleId } });
-  const result = await readExecution(response);
+  const binding = authoring ? { definition: draftDefinition(context.draft), domain } : { scopeId: context.scope.id, alternativeId: context.alternative.id, parameterId: context.input.id };
+  const response = await requestJson(`${modelPath(model.id)}/${target}`, { method: "POST", body: { expectedRevision: model.revision, ...binding, search: context.search, consoleId: `con_${crypto.randomUUID().replaceAll("-", "")}` } });
+  const result = await readExecution(response, { signal });
+  if (result.cleanupWarning) throw new Error(result.cleanupWarning);
   const hasLabel = domain?.labelColumn && domain.labelColumn !== domain.column;
   return result.rows.filter(row => row[0] !== null).map(row => ({ value: row[0], label: String(hasLabel ? row[1] ?? row[0] : row[0]), description: hasLabel ? String(row[0]) : "" }));
 }

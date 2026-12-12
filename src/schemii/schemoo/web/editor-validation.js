@@ -23,8 +23,12 @@ export function showEditorValidation(body, summary, issues, scrollBody = body) {
   if (!issues.length) return false;
   summary.textContent = [...new Set(issues.map(issue => issue.message))].join(" ");
   const controls = new Map();
+  const roots = new Map();
+  for (const candidate of body.querySelectorAll("[data-validation-key]")) {
+    if (!roots.has(candidate.dataset.validationKey)) roots.set(candidate.dataset.validationKey, candidate);
+  }
   for (const issue of issues) {
-    const root = [...body.querySelectorAll("[data-validation-key]")].find(candidate => candidate.dataset.validationKey === issue.key);
+    const root = roots.get(issue.key);
     if (!root) continue;
     const control = root.matches("input, select, textarea, button") ? root : root.querySelector("input, select, textarea, button");
     if (!control) continue;

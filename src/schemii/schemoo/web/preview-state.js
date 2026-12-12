@@ -1,5 +1,4 @@
-import { splitDraft, exposedFields } from "./model-state.js";
-import { reconcileSourceCatalog } from "./source-reconciliation.js";
+import { draftExplore, exposedFields, sameDocument } from "./model-state.js";
 import { nodeColumns } from "./model-columns.js";
 
 export const PREVIEW_OUTPUT_LIMIT = 64;
@@ -15,29 +14,27 @@ export function tablePreviewAdditions(draft, catalog, table) {
   return { fields, total: columns.length, remaining, canAdd: fields.length > 0 && fields.length <= remaining };
 }
 
-export const previewState = draft => structuredClone(splitDraft(draft).explore);
-export function samePreview(a, b) {
-  const stable = value => JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
-    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
-  return stable(a) === stable(b);
-}
+export const previewState = draft => structuredClone(draftExplore(draft));
+export const samePreview = sameDocument;
 
-/** Reuse source reconciliation without copying saved schemas or widening filters. */
+// The open draft already owns the reconciled source. Only output choices
+// and selections can be pruned here. Keep missing tables, roots, obsolete
+// alternatives and report predicates visible for explicit repair.
 export function reconcilePreview(explore, draft, catalog) {
-  const next = structuredClone(draft);
-  Object.assign(next, structuredClone(explore));
-  reconcileSourceCatalog(next, catalog);
-  const nodes = new Set(next.nodes.map(node => node.id));
-  const exposure = next.exposedFields == null ? null : new Set(next.exposedFields.map(f => JSON.stringify([f.table, f.column])));
-  next.fields = next.fields.filter(field => nodes.has(field.table)
-    && (exposure == null || exposure.has(JSON.stringify([field.table, field.column])))
-    && (!next.nodes.find(node => node.id === field.table)?.derivation
-      || nodeColumns(next, catalog, next.nodes.find(node => node.id === field.table)).some(column => column.name === field.column)));
-  const scopes = new Map(next.scopes.map(scope => [scope.id, scope]));
+  const next = previewState({ ...draftExplore(draft), ...explore });
+  const nodes = new Map(draft.nodes.map(node => [node.id, node]));
+  const tables = new Map(catalog.tables.map(table => [table.name, table]));
+  const exposure = draft.exposedFields && new Set(draft.exposedFields.map(f => JSON.stringify([f.table, f.column])));
+  const columns = new Map();
+  next.fields = next.fields.filter(field => {
+    const node = nodes.get(field.table);
+    if (!node || (exposure && !exposure.has(JSON.stringify([field.table, field.column])))) return false;
+    if (!node.derivation && !tables.has(node.table)) return true;
+    if (!columns.has(node)) columns.set(node, new Set(nodeColumns(draft, catalog, node).map(c => c.name)));
+    return columns.get(node).has(field.column);
+  });
+  const scopes = new Set(draft.scopes.map(scope => scope.id));
   next.selections = Object.fromEntries(Object.entries(next.selections || {}).filter(([id]) => scopes.has(id)));
-  // An obsolete alternative or report predicate remains visible for repair.
-  // Removing it silently could broaden the requested population.
-  const state = previewState(next);
-  return { explore: state, removedOutputs: (explore.fields || []).length - state.fields.length,
-    changed: !samePreview(explore, state) };
+  return { explore: next, removedOutputs: (explore.fields || []).length - next.fields.length,
+    changed: !samePreview(explore, next) };
 }

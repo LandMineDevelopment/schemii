@@ -10,24 +10,46 @@ import { splitDraft } from "./model-state.js";
 
 const API = "/api/v1/schemoo";
 
-let libraryTicket = 0;
+let libraryRequest;
 let refreshActions = [];
 export function refreshModelLibraryActions() {
   if (!document.getElementById("model-library")?.open) return;
   for (const refresh of refreshActions) refresh();
 }
 export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete = () => true, onAssistant = null } = {}) {
-  const ticket = ++libraryTicket;
+  libraryRequest?.abort();
+  libraryRequest = new AbortController();
+  const { signal } = libraryRequest;
   refreshActions = [];
   const dialog = document.getElementById("model-library"), content = document.getElementById("library-content");
+  dialog.addEventListener("close", () => {
+    if (dialog.open) return;
+    libraryRequest.abort();
+    refreshActions = [];
+    disposeSelects(content);
+  }, { signal });
   disposeSelects(content); content.replaceChildren(element("p", { text: "Loading your models and connections…", attrs: { role: "status" } }));
   if (!dialog.open) dialog.showModal();
   try {
-    const [{ models }, { connections }] = await Promise.all([requestJson(`${API}/models`), requestJson("/api/v1/connections?product=schemoo")]);
-    if (ticket !== libraryTicket || !dialog.open) return;
+    const [{ models }, { connections }] = await Promise.all([requestJson(`${API}/models`, { signal }), requestJson("/api/v1/connections?product=schemoo", { signal })]);
+    if (signal.aborted || !dialog.open) return;
     content.replaceChildren();
     const status = element("p", { className: "hint", attrs: { role: "status" } });
-    const choose = async model => { try { if (await onOpen(model.id) !== false) dialog.close(); } catch (error) { status.textContent = error.message; } };
+    let selection = 0;
+    const choose = async (model, created = false) => {
+      if (signal.aborted || !dialog.open) return;
+      const ticket = ++selection;
+      status.textContent = `Opening ${model.name}…`;
+      try {
+        const opened = await onOpen(model.id, { source: model, created: created ? model : null, signal });
+        if (signal.aborted || !dialog.open || ticket !== selection) return;
+        if (opened !== false) dialog.close();
+        else if (created) await openModelLibrary(onOpen, { onDeleted, canDelete, onAssistant });
+        else status.textContent = "";
+      } catch (error) {
+        if (!signal.aborted && ticket === selection) status.textContent = error.message;
+      }
+    };
     if (!models.length && onAssistant) {
       const assistant = element("button", { type: "button", className: "ui-button primary", text: "Create with model assistant" });
       assistant.onclick = () => { dialog.close(); onAssistant(); };
@@ -74,10 +96,7 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
                 }
               },
             });
-            if (copied) {
-              await openModelLibrary(onOpen, { onDeleted, canDelete });
-              if (await onOpen(copied.id) !== false) dialog.close();
-            }
+            if (copied) await choose(copied, true);
           } catch (error) {
             const target = content.querySelector('[role="status"]');
             if (target) target.textContent = error.message;
@@ -101,42 +120,46 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
       }
       const refresh = createIconButton({ icon: "refresh", label: "Refresh models" });
       refresh.title = "Refresh models";
-      refresh.onclick = () => openModelLibrary(onOpen, { onDeleted, canDelete });
+      refresh.onclick = () => openModelLibrary(onOpen, { onDeleted, canDelete, onAssistant });
       content.append(element("div", { className: "model-list-heading" }, [element("h3", { text: "Your saved models" }), refresh]), list);
     } else content.append(element("p", { className: "hint", text: "No saved models yet. Create one from an existing PostgreSQL connection. This does not change the database." }));
     if (!connections.length) { content.append(element("p", { text: "Add a PostgreSQL connection in Schemii first." }), element("a", { text: "Open Schemii", attrs: { href: "/" } }), status); return; }
     const form = element("form", { className: "model-create-form" });
     const name = element("input", { attrs: { "aria-label": "Model name", maxlength: "128", required: "", placeholder: "Organization model" } });
-    let connectionId = "", namespace = "", namespaceTicket = 0;
+    let connectionId = "", namespace = "", namespaceRequest;
     const namespaceHost = element("div");
     const create = element("button", { type: "submit", className: "ui-button primary", text: "Create model" }); create.disabled = true;
     const connection = modelSelect("Source connection", [["", "Choose connection"], ...connections.map(c => [c.id, `${c.name} · ${c.database} · ${c.username}`])], "", async value => {
       connectionId = value; namespace = ""; create.disabled = true;
-      const ticket = ++namespaceTicket;
+      namespaceRequest?.abort();
+      status.textContent = "";
       disposeSelects(namespaceHost); namespaceHost.replaceChildren();
       if (!value) return;
+      namespaceRequest = new AbortController();
+      const lookup = AbortSignal.any([signal, namespaceRequest.signal]);
       status.textContent = "Loading visible schemas…";
       try {
-        const data = await requestJson(`/api/v1/connections/${value}/namespaces?product=schemoo`, { timeoutMs: 30000 });
-        if (ticket !== namespaceTicket) return;
+        const data = await requestJson(`/api/v1/connections/${value}/namespaces?product=schemoo`, { timeoutMs: 30000, signal: lookup });
+        if (lookup.aborted) return;
         const available = data.namespaces.filter(n => !n.system);
         namespaceHost.append(modelSelect("Source schema", [["", "Choose schema"], ...available.map(n => [n.name, n.name])], "", value => { namespace = value; create.disabled = !namespace; }));
         status.textContent = available.length ? "" : "No accessible non-system schemas on this connection.";
-      } catch (error) { if (ticket === namespaceTicket) status.textContent = error.message; }
+      } catch (error) { if (!lookup.aborted) status.textContent = error.message; }
     });
     form.append(element("h3", { text: "Create a model" }), element("label", { className: "stack" }, ["Model name", name]), element("label", { className: "stack" }, ["Connection", connection]), namespaceHost, create);
     form.onsubmit = async event => {
-      event.preventDefault(); if (!connectionId || !namespace || !name.value.trim()) return;
+      event.preventDefault(); if (form.inert || !connectionId || !namespace || !name.value.trim()) return;
       form.inert = true; status.textContent = "Inspecting source and creating model…";
       try {
-        const catalog = await requestJson(`${API}/catalog?connection_id=${encodeURIComponent(connectionId)}&namespace=${encodeURIComponent(namespace)}`, { timeoutMs: 30000 });
+        const catalog = await requestJson(`${API}/catalog?connection_id=${encodeURIComponent(connectionId)}&namespace=${encodeURIComponent(namespace)}`, { timeoutMs: 30000, signal });
+        if (signal.aborted || !dialog.open) return;
         if (!catalog.tables.length) throw new Error("This schema has no visible tables to model.");
         const parts = splitDraft(importedDraft(catalog));
         const model = await requestJson(`${API}/models`, { method: "POST", body: { name: name.value.trim(), connectionId, namespace, ...parts, catalogFingerprint: catalog.fingerprint }, timeoutMs: 30000 });
-        await choose(model);
+        await choose(model, true);
       } catch (error) { status.textContent = error.message; }
       finally { form.inert = false; }
     };
     content.append(form, status);
-  } catch (error) { if (ticket === libraryTicket && dialog.open) content.replaceChildren(element("p", { className: "warning", text: error.message })); }
+  } catch (error) { if (!signal.aborted && dialog.open) content.replaceChildren(element("p", { className: "warning", text: error.message })); }
 }

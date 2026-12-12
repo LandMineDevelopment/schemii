@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { splitDraft, joinModel, changedParts, exposedFields, setFieldExposure, inheritAliasExposure, initializeExposureFromPreview } from "../../src/schemii/schemoo/web/model-state.js";
+import { domainOptions, persistModel } from "#model/model-api.js";
+import { layoutChanged, splitDraft, joinModel, changedParts, exposedFields, setFieldExposure, inheritAliasExposure, initializeExposureFromPreview } from "../../src/schemii/schemoo/web/model-state.js";
 import { importedDraft } from "../../src/schemii/schemoo/web/model-draft.js";
 import { ICONS } from "../../src/schemii/common/web/assets/ui.js";
 
@@ -111,4 +112,48 @@ test("server-normalized defaults and reordered JSON keys remain clean after save
   model.definition={...model.definition,scopes:[{id:"time",kind:"conditional",label:"Time",alternatives:[{id:"all",label:"All",inputs:[{id:"day",label:"Day",type:"date",defaultValue:"",domain:null}],conditions:[{table:"people",column:"id",operator:"eq",parameterId:"day",value:null,allowNull:false}]}]}],exposedFields:null};
   model.definition.nodes=[{label:"People",table:"people",id:"people"}];
   assert.deepEqual(changedParts(model,joinModel(model),"HR"),{definition:false,layout:false,explore:false});
+});
+
+test("layout comparisons never read model rules or preview choices, including on undo", () => {
+  const current = draft();
+  const initial = splitDraft(current).layout;
+  for (const key of ["scopes", "sourceContract", "fields"]) {
+    Object.defineProperty(current, key, { get() { assert.fail(`layout read ${key}`); } });
+  }
+  current.nodes[0].x++;
+  assert.equal(layoutChanged(current, initial), true);
+  current.nodes[0].x--;
+  assert.equal(layoutChanged(current, initial), false);
+});
+
+test("a successful layout followed by a failed Explore write keeps only Explore dirty", async t => {
+  const model = { ...splitDraft(draft()), name: "M", id: "m", revision: 2, layoutRevision: 3, exploreRevision: 4 };
+  const current = joinModel(model);
+  current.nodes[0].x++;
+  current.fields = [];
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, { body }) => {
+    const { expectedRevision, layout } = JSON.parse(body);
+    calls.push([path.split("/").at(-1), expectedRevision]);
+    return layout ? Response.json({ ...model, layout, layoutRevision: 4 })
+      : Response.json({ error: { message: "stale preview" } }, { status: 409 });
+  });
+  let saved;
+  await assert.rejects(persistModel({ model, draft: current, name: model.name, catalog, onSaved: next => { saved = next; } }), /stale preview/);
+  assert.deepEqual(calls, [["layout", 3], ["explore", 4]]);
+  assert.deepEqual(changedParts(saved, current, model.name), { definition: false, layout: false, explore: true });
+});
+
+test("a superseded selector cancels even a late reservation and releases the result", async t => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, { method, signal }) => {
+    if (method === "POST") return Response.json({ executionUrl: "/query", execution: { status: "succeeded", results: [{ id: "r" }] } });
+    signal.throwIfAborted();
+    calls.push([method, path]);
+    return new Response(null, { status: 204 });
+  });
+  const task = domainOptions({ model: { id: "m", revision: 7 } }, { draft: draft(), domain: { column: "id" }, search: "a" });
+  task.abort();
+  await assert.rejects(task, /cancelled/);
+  assert.deepEqual(calls, [["DELETE", "/query"], ["DELETE", "/query/results/r"]]);
 });
