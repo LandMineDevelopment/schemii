@@ -78,6 +78,7 @@ function fixture(t, ids = ["one"], { withQueries = false } = {}) {
       return new Promise((resolve, reject) => requests.push({ id, cursor, resolve, reject }));
     },
     closeConsoleResult: async () => {},
+    consoleResultExportUrl: () => "/export.csv",
   };
   const console = createSqlConsole({
     api, results, resultTabs, runButton, draft, queryTabs, initialDraft: draft.value,
@@ -93,6 +94,7 @@ function fixture(t, ids = ["one"], { withQueries = false } = {}) {
   return {
     api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame, poll,
     activity: () => results.diagnostics.querySelector("summary").textContent,
+    exportCsv: () => results.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Export complete result as CSV").click(),
     pin: () => resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Pin Result 1").click(),
     run: async () => { await console.run(); await poll(); },
     scroll: async () => {
@@ -296,6 +298,31 @@ test("a late reserved activity sample cannot replace a terminal receipt", async 
   assert.equal(f.results.querySelector("tbody"), grid);
 });
 
+test("a pending CSV poll cannot replace another query's rejection", async t => {
+  const f = fixture(t, ["one"], { withQueries: true });
+  const submit = f.api.createConsoleExecution;
+  f.api.createConsoleExecution = async () => { throw new Error("Rejected"); };
+  await f.console.run();
+  f.console.addQuery();
+  f.console.setDraft("SELECT 2");
+  f.api.createConsoleExecution = submit;
+  await f.run();
+
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const activity = t.mock.fn(async () => ({ executionId: "execution", phase: "ready", cancellable: false }));
+  f.api.getConsoleActivity = activity;
+  f.exportCsv();
+  await settle();
+  f.queryTabs.querySelectorAll("[role]")[0].click();
+  assert.match(f.activity(), /^failed/);
+  now = 750;
+  await f.poll(); // Exercise even a callback already queued when the query changed.
+  assert.match(f.activity(), /^failed/);
+  assert.match(f.results.diagnostics.textContent, /Rejected/);
+  assert.equal(activity.mock.callCount(), 1);
+});
+
 test("a CSV monitoring timeout restores the selected result and releases Stop", async t => {
   const f = fixture(t, ["one", "other"]);
   f.api.getConsoleResultPage = async (_, execution, id) => {
@@ -305,9 +332,8 @@ test("a CSV monitoring timeout restores the selected result and releases Stop", 
   await f.run();
   let now = 0;
   t.mock.method(Date, "now", () => now);
-  f.api.consoleResultExportUrl = () => "/export.csv";
   f.api.getConsoleActivity = async () => ({ phase: "exporting", cancellable: true });
-  f.results.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Export complete result as CSV").click();
+  f.exportCsv();
   await settle();
   assert.equal(f.runButton.hidden, true);
   f.tab(1);

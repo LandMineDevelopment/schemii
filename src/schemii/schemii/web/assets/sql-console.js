@@ -160,8 +160,7 @@ export function createSqlConsole({
   let busy = false;
   let operationExecutionId = null;
   let cancelling = false;
-  let activityTimer = null;
-  let activityGeneration = 0;
+  let activityMonitor = null;
   let explainRequest = null;
   let comparisonPlan = null;
   let elapsedLabel = "Elapsed";
@@ -204,8 +203,8 @@ export function createSqlConsole({
   }
 
   function stopMonitoring() {
-    globalThis.clearTimeout(activityTimer);
-    ++activityGeneration;
+    if (activityMonitor) globalThis.clearTimeout(activityMonitor.timer);
+    activityMonitor = null;
   }
 
   function finishElapsed(label) {
@@ -294,21 +293,36 @@ export function createSqlConsole({
     displayTabInfo(selectedTab(activeQuery()));
   }
 
-  async function monitor(runGeneration, executionId, monitorGeneration, exportWatch) {
-    if (!api.getConsoleActivity || (runGeneration !== generation || monitorGeneration !== activityGeneration)) return;
-    activityPanel.hidden = false;
+  function ownsActivity(watch) {
+    return activityMonitor === watch && watch.generation === generation && watch.query === activeQuery();
+  }
+
+  function showsActivity(watch, tab) {
+    return !watch?.exportWatch || tab?.executionId === watch.executionId;
+  }
+
+  async function monitor(watch) {
+    if (!api.getConsoleActivity || !ownsActivity(watch)) return;
+    const { executionId, exportWatch } = watch;
     try {
       const activity = execution?.sessionId && execution.id === executionId
         ? await api.getRawActivity(workspaceId, execution.sessionId)
         : await api.getConsoleActivity(executionId);
-      if ((runGeneration !== generation || monitorGeneration !== activityGeneration)) return;
+      if (!ownsActivity(watch)) return;
       if (exportWatch) {
-        if (activity.phase === "exporting") exportWatch.started = true;
-        else if (exportWatch.started || Date.now() > exportWatch.deadline) return finishExportMonitoring();
+        if (activity.executionId != null && activity.executionId !== executionId) return finishExportMonitoring();
+        if (activity.phase !== "exporting") {
+          if (exportWatch.started || Date.now() > exportWatch.deadline) return finishExportMonitoring();
+          // A quick download can finish between samples. Keep the result's
+          // own receipt until the server confirms an active export.
+          return displayTabInfo(exportWatch.tab);
+        }
+        exportWatch.started = true;
         operationExecutionId = activity.cancellable ? executionId : null;
         updateControls();
+        if (!showsActivity(watch, selectedTab(watch.query))) return;
       }
-      const currentExecution = execution?.id === executionId && !operationExecutionId ? execution : null;
+      const currentExecution = !exportWatch && execution?.id === executionId && !operationExecutionId ? execution : null;
       activityPanel.dataset.phase = currentExecution?.sessionId ? currentExecution.status : activity.phase;
       if (!exportWatch && !operationActive()) {
         displayTabInfo(selectedTab(activeQuery()));
@@ -336,22 +350,26 @@ export function createSqlConsole({
       ].filter(Boolean);
       activityBody.textContent = parts.join(" · ");
     } catch (error) {
-      if ((runGeneration !== generation || monitorGeneration !== activityGeneration)) return;
+      if (!ownsActivity(watch)) return;
       if (exportWatch && Date.now() > exportWatch.deadline) return finishExportMonitoring();
+      if (!showsActivity(watch, selectedTab(watch.query))) return;
       activityBody.textContent = `Live monitoring unavailable: ${error.message}. Query execution is independent of monitoring.`;
-    }
-    if (runGeneration === generation && monitorGeneration === activityGeneration && (operationActive() || exportWatch)) {
-      activityTimer = globalThis.setTimeout(() => monitor(runGeneration, executionId, monitorGeneration, exportWatch), 750);
+    } finally {
+      if (ownsActivity(watch) && (operationActive() || exportWatch)) {
+        watch.timer = globalThis.setTimeout(() => monitor(watch), 750);
+      }
     }
   }
 
   function startMonitoring(executionId, exportWatch = null) {
-    globalThis.clearTimeout(activityTimer);
+    stopMonitoring();
+    activityMonitor = { generation, query: activeQuery(), executionId, exportWatch };
     const phase = exportWatch ? "exporting" : operationExecutionId ? "fetching" : execution.status;
+    activityPanel.hidden = false;
     activitySummary.textContent = formatConsoleActivitySummary({ phase });
     activityPanel.dataset.phase = phase;
     activityBody.textContent = "";
-    void monitor(generation, executionId, ++activityGeneration, exportWatch);
+    void monitor(activityMonitor);
   }
 
   async function duringOperation(tab, callback) {
@@ -842,7 +860,8 @@ export function createSqlConsole({
     const columns = tab.page?.columns?.length;
     const shape = columns ? ` · ${columns} column${columns === 1 ? "" : "s"}` : "";
     setResultsSummary(tab.kind === "error" ? tab.meta : `Statement ${tab.summary.statementIndex + 1}${shape}`);
-    if (!operationActive()) displayTabInfo(tab);
+    if (!operationActive() || !showsActivity(activityMonitor, tab)) displayTabInfo(tab);
+    else if (activityMonitor?.exportWatch) displayInfo({ ...tab.info, phase: "exporting", serverMs: null, details: "" });
     view.render(tab, comparisonPlan);
     if (tab.page?.nextCursor) paging.check();
   }
@@ -850,6 +869,10 @@ export function createSqlConsole({
   function renderResults() {
     const query = activeQuery();
     const tab = selectedTab(query);
+    // Pending downloads do not lock navigation. Leaving the source result
+    // retires its timer and any in-flight sample, even if we later return.
+    const pending = activityMonitor?.exportWatch;
+    if (pending && !operationExecutionId && pending.tab !== tab) stopMonitoring();
     if (!tab) return renderIdle();
     resultStrip(query.resultTabs, query.activeResultTabId);
     displayResult(tab);
@@ -1190,6 +1213,7 @@ export function createSqlConsole({
 
   function exportResult(tab) {
     const current = workspace();
+    if (tab !== selectedTab(activeQuery())) return;
     if (tab?.rawSessionId && tab.page) {
       downloadArtifact("displayed-result.csv", new Blob([rawResultCsv(tab.page)], { type: "text/csv" }));
       return;
@@ -1200,7 +1224,7 @@ export function createSqlConsole({
       download: `${tab.label.replace(/[^a-z0-9_-]+/gi, "-") || "result"}.csv`,
     } });
     link.click();
-    if (api.getConsoleActivity) startMonitoring(tab.executionId, { started: false, deadline: Date.now() + 15000 });
+    if (api.getConsoleActivity) startMonitoring(tab.executionId, { tab, started: false, deadline: Date.now() + 15000 });
   }
 
   async function releaseExecution(previousWorkspaceId, previousExecution) {
