@@ -9,6 +9,7 @@ from dataclasses import asdict, replace
 import hashlib
 import json
 import os
+from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, sleep, time
 from uuid import uuid4
@@ -29,6 +30,7 @@ from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.api.errors import ApiProblem, install_api_error_handlers
 from schemii.common.auth.routes import AccountCreate
 from schemii.common.auth.service import AuthService, COOKIE
+from schemii.common.auth.store import AuthStore
 from schemii.common.auth.middleware import AuthenticationMiddleware
 from schemii.common.errors import MetadataCapacityError, MetadataStorageUnavailableError
 from schemii.common.metadata.config import MetadataConfig
@@ -1023,3 +1025,126 @@ def test_canceled_async_lock_wait_retains_permit_until_native_timeout(
     finally:
         factory.close()
     assert_backends_closed(postgres_metadata, factory._application_name)
+
+
+def test_auth_reads_reset_then_expire_and_yield_capacity(postgres_metadata):
+    factory = runtime_factory(postgres_metadata, maximum_connections=1)
+    store = AuthStore(factory)
+    identity = "SELECT pg_backend_pid() AS pid, transaction_timestamp() AS started"
+    try:
+        first = store.query(
+            identity + ", set_config('application_name','changed',false), "
+            "set_config('statement_timeout','1s',false); PREPARE sentinel AS SELECT 1"
+        )[0]
+        second = store.query(
+            identity + ", current_setting('application_name') AS name, "
+            "current_setting('transaction_read_only') AS ro, "
+            "(SELECT count(*) FROM pg_prepared_statements) AS prepared"
+        )[0]
+        assert first["pid"] == second["pid"] and first["started"] < second["started"]
+        assert second["name"] == factory._application_name
+        assert second["ro"] == "on" and second["prepared"] == 0
+        snapshot = factory.admission_snapshot()
+        assert (snapshot.admitted, snapshot.physical_opens, snapshot.reuse_hits) == (
+            2,
+            1,
+            1,
+        )
+        assert (snapshot.active, snapshot.idle, snapshot.peak_reserved) == (0, 1, 1)
+        with factory() as ordinary:
+            assert ordinary.info.backend_pid != first["pid"]
+            assert (
+                ordinary.execute("SHOW transaction_read_only").fetchone()[
+                    "transaction_read_only"
+                ]
+                == "off"
+            )
+            with pytest.raises(MetadataCapacityError):
+                store.query(identity)
+        idle = store.query(identity)[0]
+        with postgres_metadata.connection_factory() as monitor:
+            assert monitor.execute(
+                "SELECT pg_terminate_backend(pid, 1000) AS stopped FROM pg_stat_activity "
+                "WHERE pid=%s AND application_name=%s AND state='idle'",
+                (idle["pid"], factory._application_name),
+            ).fetchone()["stopped"]
+        assert store.query(identity)[0]["pid"] != idle["pid"]
+        assert factory.admission_snapshot().idle == 1
+        assert_backends_closed(postgres_metadata, factory._application_name)
+        assert factory.admission_snapshot().idle == 0
+    finally:
+        factory.close()
+
+
+def test_failed_auth_statement_and_reset_never_replay(postgres_metadata):
+    factory = runtime_factory(postgres_metadata, statement_timeout_ms=100)
+    store = AuthStore(factory)
+    submitted = []
+
+    class FailReset(psycopg.Cursor):
+        def execute(self, query, *args, **kwargs):
+            if query == "DISCARD ALL":
+                raise psycopg.OperationalError("reset failed")
+            submitted.append(query)
+            return super().execute(query, *args, **kwargs)
+
+    try:
+        factory._connect = lambda *args, **kw: psycopg.connect(
+            *args, cursor_factory=FailReset, **kw
+        )
+        with pytest.raises(MetadataStorageUnavailableError):
+            store.query("SELECT 1")
+        assert submitted == ["SELECT 1"]
+        assert factory.admission_snapshot().reset_failures == 1
+        factory._connect = None
+        with pytest.raises(MetadataStorageUnavailableError) as timeout:
+            store.query("SELECT pg_sleep(1)")
+        assert isinstance(timeout.value.__cause__, psycopg.errors.QueryCanceled)
+        assert factory.admission_snapshot().idle == 0
+        assert_backends_closed(postgres_metadata, factory._application_name)
+        assert store.query("SELECT 1 AS ok") == [{"ok": 1}]
+    finally:
+        factory.close()
+    assert_backends_closed(postgres_metadata, factory._application_name)
+
+
+def test_cancelled_auth_reset_keeps_lease_and_rejects_late_return(
+    postgres_metadata, monkeypatch
+):
+    factory = runtime_factory(postgres_metadata, maximum_connections=2)
+    store = AuthStore(factory)
+    password = Path(factory._config.password_file)
+    original = password.read_bytes()
+    entered, release = Event(), Event()
+    reset = factory._reset_read
+
+    def hold_reset(connection):
+        entered.set()
+        assert release.wait(5)
+        reset(connection)
+
+    async def cancel_and_rotate():
+        task = asyncio.create_task(asyncio.to_thread(store.query, "SELECT 1"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert factory.admission_snapshot().active == 1
+            password.unlink()
+            with pytest.raises(MetadataStorageUnavailableError):
+                store.query("SELECT 2")
+            assert factory.admission_snapshot().physical_opens == 1
+        finally:
+            password.write_bytes(original)
+            release.set()
+
+    try:
+        monkeypatch.setattr(factory, "_reset_read", hold_reset)
+        asyncio.run(cancel_and_rotate())  # Joins the native executor.
+        snapshot = factory.admission_snapshot()
+        assert snapshot.active == snapshot.idle == 0
+        assert_backends_closed(postgres_metadata, factory._application_name)
+        assert store.query("SELECT 3 AS value") == [{"value": 3}]
+    finally:
+        factory.close()

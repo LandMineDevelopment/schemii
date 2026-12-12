@@ -1,12 +1,27 @@
 # Metadata resource budgets
 
 Normal metadata repositories and targeted authentication share one process-local
-connection factory. Admission is fail-fast: a full factory rejects before reading
-secrets or connecting to PostgreSQL, without an admission wait queue. A permit
-counts connection establishment and remains occupied until the native connection
-closes. Canceling an `asyncio.to_thread` awaiter does not stop its native work or
-release its permit. No connection pool, executor tuning or transaction replay is
-introduced.
+connection factory. When every permit is busy, admission fails before reading
+secrets or connecting to PostgreSQL. There is no wait queue. A permit covers
+connection establishment, work, reset, idle time and the native close. Canceling
+an `asyncio.to_thread` awaiter leaves the native worker responsible for its permit.
+
+Only `AuthStore.query` can reuse a connection. The factory runs each decision in
+a new read-only transaction, fetches the entire result and commits before
+returning rows. It never hands out these connections. Automatic preparation is
+disabled. Outside the transaction, `DISCARD ALL` clears session state and a check
+confirms the three startup deadlines and idle transaction status. A failed read,
+commit or reset discards the connection. An empty probe can detect a dead idle
+socket before the decision starts. Submitted SQL is never replayed.
+
+There is no warmup. At most two reset sessions across the process may remain
+idle. A temporary worker expires them after two seconds even without new traffic.
+Ordinary transactions always open fresh connections and can reclaim an idle
+permit at capacity by closing that socket first. Readiness, migrations and source
+connections stay separate. The factory checks the password file on admission
+and again before retaining a read connection. A changed or unreadable secret
+invalidates older generations, including late returns. An unreadable secret
+fails the request. File and database operations occur outside the admission lock.
 
 | Lifecycle | Concurrent admitted connections | Connect budget | Statement budget | Lock wait | Idle transaction |
 | --- | --- | --- | --- | --- | --- |
@@ -62,10 +77,13 @@ Bulk jobs and AI metadata use the shared connection context to keep native
 commit/rollback/close and timeout classification at this owner. Both retain their
 existing transaction commit and business-conflict rollback behavior.
 
-`MetadataConnectionFactory.admission_snapshot()` reports active and peak admitted
-connections, admitted/rejected totals, connection-establishment failures and total
-connection-establishment seconds. Admission has no queue wait; this is not source
-query latency or a measured user-concurrency capacity claim.
+`MetadataConnectionFactory.admission_snapshot()` counts logical admissions and
+rejections separately from successful `physical_opens` and `reuse_hits`.
+`active + idle` is the current reservation count, bounded by the configured
+maximum. `peak_reserved` includes idle reservations and `peak_active` excludes
+them. Connection establishment and reset have separate cumulative timings and
+failure counts. An unconfirmed native close increments `eviction_failures` and
+keeps its permit until an explicit shutdown confirms closure.
 
 ## Focused verification
 
@@ -85,7 +103,7 @@ and verify backend cleanup after cancellation and shutdown. They record timing
 and admission properties in JUnit output. The auth test creates/removes its own
 account/session without adding anonymous sign-in audit records.
 
-## Observed PostgreSQL verification
+## Earlier PostgreSQL verification before read reuse
 
 An isolated host PostgreSQL **18.6** cluster ran on a unique private Unix socket
 with `listen_addresses=''`, 40 server connections and 32 MiB shared buffers. It
