@@ -360,6 +360,7 @@ export function renderParameterValues(host, options) {
     if (alternative && !alternative.inputs.length) {
       block.append(note(alternative.conditions.length ? "Fixed model rule · no input required" : "No restriction · no input required"));
       for (const condition of alternative.conditions) {
+        if (condition.fixed) continue; // Shared controls omit the author's predicate.
         block.append(note(describeFilterCondition(condition, alternative, draft)));
       }
     }

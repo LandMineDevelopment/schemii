@@ -16,6 +16,111 @@ from .dashboard_store import (DashboardNotFoundError, DashboardConflictError,
 router = APIRouter(prefix="/api/v1/schemer/dashboards", tags=["schemer"])
 
 
+def _dashboard_scopes(model, dashboard):
+    # Required conditional rules are set on tiles. New model revisions are
+    # unpublished until the author updates the dashboard.
+    if model.revision != dashboard.model_revision:
+        return []
+    return [scope for scope in model.definition.scopes
+            if (scope.requirement == "optional" and scope.id in dashboard.optional_filters)
+            or (scope.requirement == "required" and scope.kind == "required")]
+
+
+def viewer_scopes(model, dashboard, catalog):
+    """Limit dashboard controls to bindings available on the viewer's connection."""
+    columns = {table["name"]: {c["name"] for c in table["columns"]} for table in catalog["tables"]}
+    sources = {node.id: node.table for node in model.definition.nodes if not node.derivation}
+
+    def readable_domain(domain):
+        if domain is None:
+            return True
+        # Like domain_query, resolve aliases before considering any saved table hint.
+        table = sources.get(domain.nodeId) if domain.nodeId is not None else domain.table
+        fields = columns.get(table, ())
+        return domain.column in fields and (not domain.labelColumn or domain.labelColumn in fields)
+
+    def readable_rule(condition):
+        fields = columns.get(sources.get(condition.table), ())
+        return (condition.column in fields
+                and (not condition.compareColumn or condition.compareColumn in fields)
+                and readable_domain(condition.domain))
+
+    def available(option):
+        return (all(readable_rule(c) for c in option.conditions)
+                and all(readable_domain(item.domain) for item in option.inputs))
+
+    # Dropping individual alternatives could silently change the default.
+    return [scope for scope in _dashboard_scopes(model, dashboard)
+            if all(available(option) for option in scope.alternatives)]
+
+
+def viewer_control(scope):
+    def control(item):
+        result = item.model_dump(include={"id", "label", "type", "defaultValue"})
+        if item.domain:
+            label = item.domain.labelColumn
+            result["domain"] = {"hasLabel": bool(label and label != item.domain.column)}
+        return result
+
+    alternatives = []
+    for option in scope.alternatives:
+        bindings = [{"parameterId": c.parameterId, "operator": c.operator}
+                    for c in option.conditions if c.parameterId is not None]
+        bound = {binding["parameterId"] for binding in bindings}
+        alternatives.append({"id": option.id, "label": option.label,
+                             "inputs": [control(item) for item in option.inputs if item.id in bound],
+                             "conditions": bindings or ([{"fixed": True}] if option.conditions else [])})
+    return {"id": scope.id, "label": scope.label, "kind": scope.kind,
+            "requirement": scope.requirement, "alternatives": alternatives}
+
+
+def check_viewer_parameter(scopes, body):
+    if not any(scope.id == body.scope_id and option.id == body.alternative_id
+               and any(item.id == body.parameter_id for item in option.inputs)
+               and any(c.parameterId == body.parameter_id for c in option.conditions)
+               for scope in scopes for option in scope.alternatives):
+        raise ApiProblem(403, "report_parameter_forbidden", "This filter is not available on the dashboard.")
+
+
+def viewer_dashboard(dashboard, model):
+    # The browser sends tile IDs. Fixed predicates and tile-specific parameters
+    # only belong to the saved query, even when the user can drill or export.
+    tiles = [tile.model_copy(update={
+        "report_filters": [], "selections": {},
+        "detail_fields": tile.detail_fields if tile.kind == "detail" else [],
+    }) for tile in dashboard.tiles]
+    # Saved dashboards can retain selections from removed scopes and inputs.
+    selections = {}
+    for scope in _dashboard_scopes(model, dashboard):
+        selected = dashboard.selections.get(scope.id)
+        if selected is None:
+            continue
+        bound = {c.parameterId for option in scope.alternatives for c in option.conditions}
+        values = {key: value for key, value in selected.values.items() if key in bound}
+        selections[scope.id] = selected.model_copy(update={"values": values})
+    return dashboard.model_copy(update={"tiles": tiles, "selections": selections})
+
+
+@contextmanager
+def report_planning(permissions):
+    """Keep author diagnostics, including source drift and bindings, out of viewer errors."""
+    try:
+        yield
+    except ValueError as error:
+        if permissions["edit"]:
+            raise
+        raise ApiProblem(422, "invalid_dashboard", "Ask the report owner to review this tile.") from error
+    except ApiProblem as error:
+        if permissions["edit"] or error.code not in {
+            "model_source_drift", "field_not_exposed", "invalid_model_query", "parameter_unbound",
+        }:
+            raise
+        message = ("Check the report filters and try again. If the problem persists, contact the report owner."
+                   if error.code == "invalid_model_query" else
+                   "This report uses unavailable fields. Ask the report owner to review it.")
+        raise ApiProblem(error.status_code, error.code, message) from error
+
+
 @contextmanager
 def dashboard_errors():
     with api_errors():
@@ -104,8 +209,13 @@ def validate_dashboard(services, owner, body):
 @router.get("")
 def list_dashboards(request: Request, principal: Principal = Depends(get_current_principal)):
     with dashboard_errors():
-        return {"dashboards": [d.model_dump(mode="json", by_alias=True) for d in
-                               available_dashboards(request, principal.user_id)]}
+        actor = principal.user_id
+        auth = getattr(request.app.state, "auth", None)
+        author = not auth or not auth.enabled or {"schemer:access", "schemer:author"}.issubset(auth.capabilities(actor))
+        summary = {"id": True, "name": True, "revision": True, "tiles": {"__all__": {"id", "title", "kind"}}}
+        return {"dashboards": [d.model_dump(mode="json", by_alias=True,
+                               include=None if author and d.owner_id == actor else summary)
+                               for d in available_dashboards(request, actor)]}
 
 
 @router.post("", response_model=Dashboard, status_code=201)
@@ -121,7 +231,8 @@ def create_dashboard(body: DashboardCreate, request: Request,
 def get_dashboard(dashboard_id: str, request: Request,
                   principal: Principal = Depends(get_current_principal)):
     with dashboard_errors():
-        return prepare_dashboard(request, principal.user_id, dashboard_id)[0]
+        dashboard, services, permissions = prepare_dashboard(request, principal.user_id, dashboard_id)
+        return dashboard if permissions["edit"] else viewer_dashboard(dashboard, services.report_access.model)
 
 
 @router.put("/{dashboard_id}", response_model=Dashboard)

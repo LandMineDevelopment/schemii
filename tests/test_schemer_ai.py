@@ -88,8 +88,11 @@ def report():
             calls.append(("close", actor, {}))
         def cancel(self, actor, unused, execution_id):
             calls.append(("cancel", actor, {}))
+    catalog = {"database": "sales", "relationships": [], "tables": [
+        {"name": "sales", "columns": [{"name": "region"}, {"name": "secret"}]}]}
     services = NS(models=models, dashboards=dashboards, connections=Connections(),
-                  console=Console(), model_catalogs=None,
+                  console=Console(), model_catalogs=NS(get=lambda *args, **kwargs: deepcopy(catalog)),
+                  postgres=NS(readable_columns=lambda *args: {("sales", "region")}),
                   admin_config=NS(ai=AiPolicy(),console=NS(maximum_statements_per_run=20)))
     request = NS(app=NS(state=NS(services=services, auth=auth)),
                  cookies={"schemii_session":"session"})
@@ -130,6 +133,23 @@ def test_viewer_get_dashboard_lists_only_exposed_filter_inputs(report):
             "inputs":[{"id":"region_value", "label":"Choose region", "type":"text"}]}]}]
     assert "modelFields" not in summary
     assert "secret_input" not in str(summary)
+    report.services.postgres.readable_columns = lambda *args: set()
+    assert ai_tools.execute_action(scope, "viewer", report.dashboard.id,
+        {"operation": "get_dashboard", "args": {}})["filterScopes"] == []
+
+
+def test_viewer_plan_keeps_repetition_notice_without_source_paths(report, monkeypatch):
+    plan = {"sql": "private_sql", "warnings": ["private_source"], "parameterValues": {"x": "private_value"},
+            "outputLabels": ["Sales"], "repetitionDiagnostics": [{
+                "code": "measure_repetition", "outputIndex": 0,
+                "measure": {"aggregate": "sum", "label": "Sales", "table": "private_alias"},
+                "relationships": [{"path": ["private_path"]}]}]}
+    monkeypatch.setattr(ai_tools, "tile_plan", lambda *args, **kwargs: (report.model, plan))
+    scope = ai_tools.authorize(report.services, "viewer", report.dashboard.id, report.request)
+    result = ai_tools.execute_action(scope, "viewer", report.dashboard.id,
+        {"operation": "plan_tile", "args": {"tileId": "sales"}})
+    assert "private_" not in str(result)
+    assert result["plan"]["repetitionDiagnostics"][0]["measure"] == {"aggregate": "sum", "label": "Sales"}
 
 
 def test_viewer_cannot_edit_selected_dashboard_even_with_automatic_mode(report):
@@ -188,8 +208,10 @@ def test_viewer_value_lookup_requires_exposed_optional_filter(report):
 
 def test_viewer_value_lookup_uses_granted_model_and_exposed_input(report, monkeypatch):
     captured = {}
-    monkeypatch.setattr(ai_tools,"model_catalog",lambda services, owner, model, **kwargs:
-        captured.setdefault("source", (owner, model.connection_id, model.connection_owner_id)) or {})
+    def catalog(services, owner, model, **kwargs):
+        captured["source"] = (owner, model.connection_id, model.connection_owner_id)
+        return {"tables": [{"name": "sales", "columns": [{"name": "region"}]}]}
+    monkeypatch.setattr(ai_tools, "model_catalog", catalog)
     def plan(catalog, model, body):
         captured["request"] = body
         return {"sql":"SELECT region"}

@@ -131,6 +131,10 @@ def test_request_projection_preserves_single_tile_sql_and_results(planning_sourc
     _, expected = tile_plan(scoped, "viewer", dashboard, "people", fresh=True)
     source.counts.clear()
     events = asyncio.run(plan_dashboard(source, 5))
+    assert source.console.target["statements"] == [expected["sql"]] * 5
+    if source.mode == "shared":
+        expected = {key: expected[key] for key in (
+            "outputLabels", "rowLimit", "grain", "warnings", "repetitionDiagnostics")}
     assert [tile["plan"] for tile in events[0]["tiles"]] == [expected] * 5
     for index in range(5):
         batches = [event["rows"] for event in events if event["type"] == "rows" and event["tileId"] == f"tile-{index}"]
@@ -146,9 +150,12 @@ def test_request_projection_preserves_empty_and_invalid_tiles(planning_source, c
     events = asyncio.run(plan_dashboard(source, count, invalid=invalid))
     start = events[0]
     assert [tile["tileId"] for tile in start["tiles"]] == [f"tile-{i}" for i in range(count) if i not in invalid]
+    message = ("This report uses unavailable fields. Ask the report owner to review it."
+               if source.mode == "shared" else
+               "These preview fields or report filters are not exposed by this model: people.id. "
+               "Expose them in the model or remove them from the preview.")
     assert start["tileErrors"] == [{"tileId": f"tile-{i}", "code": "field_not_exposed",
-        "message": "These preview fields or report filters are not exposed by this model: people.id. "
-                   "Expose them in the model or remove them from the preview."} for i in invalid]
+                                     "message": message} for i in invalid]
     assert source.counts["introspect"] == (1 if count else 0)
     assert len(source.console.runs) == (1 if count > len(invalid) else 0)
     assert events[-1] == {"type": "end"}

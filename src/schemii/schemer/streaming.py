@@ -10,6 +10,7 @@ import secrets
 
 from fastapi.responses import StreamingResponse
 from schemii.common.api.errors import ApiProblem
+from schemii.schemer.access import ReportAccess
 from schemii.schemoo.service import document
 
 
@@ -30,6 +31,26 @@ EXPORT_SECONDS = _limit("SCHEMER_EXPORT_SECONDS", 900)
 
 def encode(value):
     return (json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+def viewer_plan(plan):
+    """Return result metadata only. Compiler warnings can quote the author's schema."""
+    result = {key: plan[key] for key in (
+        "outputLabels", "rowLimit", "grain", "drill", "timeAnalysis", "timeDimensionIndex", "computedOutputs"
+    ) if key in plan}
+    # Retain the affected measures for the repetition inspector, without join paths.
+    result["repetitionDiagnostics"] = [
+        {"code": "measure_repetition", "outputIndex": item["outputIndex"],
+         "measure": {key: item["measure"][key] for key in ("label", "aggregate")},
+         "relationships": []}
+        for item in plan.get("repetitionDiagnostics", []) if item["code"] == "measure_repetition"
+    ]
+    result["warnings"] = []
+    if result["repetitionDiagnostics"]:
+        result["warnings"].append("Repeated records may affect aggregation.")
+    if plan.get("drill") and any("repeat" in w or "DISTINCT" in w for w in plan.get("warnings", [])):
+        result["warnings"].append("Related or repeated rows may differ from the measure count.")
+    return result
 
 
 async def reserve(services, owner, model, tiles):
@@ -87,7 +108,11 @@ async def _cleanup(console, owner, receipt, pending, closed_results):
 async def events(services, owner, model, tiles, errors=(), *, export=False):
     """Every yielded batch is bounded; no source lease survives the stream."""
     snapshot_at = datetime.now(timezone.utc).isoformat()
-    yield {"type": "start", "snapshotAt": snapshot_at, "tiles": tiles,
+    # The reservation below still needs the original compiled statements.
+    visible_tiles = tiles
+    if isinstance(getattr(services, "report_access", None), ReportAccess):
+        visible_tiles = [{"tileId": tile["tileId"], "plan": viewer_plan(tile["plan"])} for tile in tiles]
+    yield {"type": "start", "snapshotAt": snapshot_at, "tiles": visible_tiles,
            "tileErrors": list(errors), "limits": LIMITS}
     if not tiles:
         yield {"type": "end"}

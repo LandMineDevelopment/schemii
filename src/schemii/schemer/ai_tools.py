@@ -16,7 +16,9 @@ from schemii.schemoo.service import load_model, model_catalog, domain_query
 from schemii.schemoo.routes import ParameterValuesRequest
 from .access import available_dashboards, prepare_dashboard
 from .dashboard_models import DashboardUpdate
+from .dashboard_routes import check_viewer_parameter, report_planning, viewer_dashboard, viewer_scopes
 from .dashboard_store import DashboardNotFoundError, DashboardConflictError
+from .streaming import viewer_plan
 from .tile_queries import tile_plan
 
 SUBJECT_KEY = "dashboardId"
@@ -198,11 +200,19 @@ def available_actions(services, owner, dashboard_id, request):
 
 
 def _dashboard_summary(bundle, *, with_fields=False):
-    result = {"dashboard": _json(bundle.dashboard), "permissions": bundle.permissions}
+    dashboard = bundle.dashboard
+    if not bundle.permissions["edit"]:
+        dashboard = viewer_dashboard(dashboard, bundle.services.report_access.model)
+    result = {"dashboard": _json(dashboard), "permissions": bundle.permissions}
     model = None
+    scopes = []
     if bundle.dashboard.optional_filters or with_fields and bundle.permissions["edit"]:
         model = load_model(bundle.services, bundle.owner, bundle.dashboard.model_id,
                            bundle.dashboard.model_revision)
+        scopes = model.definition.scopes
+        if not bundle.permissions["edit"]:
+            catalog = model_catalog(bundle.services, bundle.owner, model, fresh=True)
+            scopes = viewer_scopes(model, dashboard, catalog)
     exposed = set(bundle.dashboard.optional_filters)
     result["filterScopes"] = [{"id": scope.id, "label": scope.label,
         "alternatives": [{"id": alternative.id, "label": alternative.label,
@@ -210,7 +220,7 @@ def _dashboard_summary(bundle, *, with_fields=False):
                 for item in alternative.inputs if any(condition.parameterId == item.id
                     for condition in alternative.conditions)]}
             for alternative in scope.alternatives]}
-        for scope in model.definition.scopes if scope.id in exposed and scope.requirement == "optional"] if model else []
+        for scope in scopes if scope.id in exposed and scope.requirement == "optional"]
     if with_fields and bundle.permissions["edit"]:
         catalog = model_catalog(bundle.services, bundle.owner, model, fresh=True)
         result["modelFields"] = {
@@ -249,7 +259,8 @@ def _selected_dashboard(bundle, selections):
 
 def _run_tile(bundle, tile_id, selections=None, selection=None):
     dashboard, services, owner = _selected_dashboard(bundle, selections), bundle.services, bundle.owner
-    model, plan = tile_plan(services, owner, dashboard, tile_id, selection=selection, fresh=True)
+    with report_planning(bundle.permissions):
+        model, plan = tile_plan(services, owner, dashboard, tile_id, selection=selection, fresh=True)
     return {"dashboardId": dashboard.id, "tileId": tile_id,
             **_sample_plan(bundle, model, plan)}
 
@@ -300,7 +311,10 @@ def _run_parameter_values(bundle, args):
         alternativeId=args.alternative_id, parameterId=args.parameter_id,
         search=args.search, consoleId="con_" + secrets.token_hex(16))
     catalog = model_catalog(services, owner, model, fresh=True)
-    plan = domain_query(catalog, model, body)
+    if not bundle.permissions["edit"]:
+        check_viewer_parameter(viewer_scopes(model, dashboard, catalog), body)
+    with report_planning(bundle.permissions):
+        plan = domain_query(catalog, model, body)
     return {"dashboardId": dashboard.id, "scopeId": args.scope_id,
             **_sample_plan(bundle, model, plan)}
 
@@ -343,7 +357,9 @@ def execute_action(bundle, owner, dashboard_id, action):
             return _run_tile(current, args.tile_id, selections, selection)
         if name == "execute_tile":
             return _run_tile(current, args.tile_id, selections)
-        _, plan = tile_plan(current.services, owner, _selected_dashboard(current, selections), args.tile_id, fresh=True)
+        with report_planning(current.permissions):
+            _, plan = tile_plan(current.services, owner, _selected_dashboard(current, selections), args.tile_id, fresh=True)
         return {"dashboardId": dashboard_id, "tileId": args.tile_id,
-                "plan": {key: value for key, value in plan.items() if key != "sql"}}
+                "plan": {key: value for key, value in plan.items() if key != "sql"}
+                if current.permissions["edit"] else viewer_plan(plan)}
     raise ApiProblem(422, "ai_action_invalid", "Unknown dashboard action.")

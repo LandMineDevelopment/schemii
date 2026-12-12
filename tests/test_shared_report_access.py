@@ -4,14 +4,18 @@ from copy import deepcopy
 from types import SimpleNamespace as NS
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from schemii.common.api.errors import ApiProblem
+from schemii.common.api.errors import ApiProblem, install_api_error_handlers
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.metadata.models import Principal, get_current_principal
+from schemii.schemer import dashboard_routes, routes
 from schemii.schemer.access import available_dashboards, prepare_dashboard, ReportCatalogs
 from schemii.schemer.dashboard_models import DashboardCreate
 from schemii.schemer.dashboard_store import InMemoryDashboardRepository, DashboardNotFoundError
 from schemii.schemoo.models import ModelCreate
-from schemii.schemoo.service import load_model
+from schemii.schemoo.service import document, load_model
 from schemii.schemoo.store import InMemoryModelRepository, ModelNotFoundError
 
 
@@ -188,6 +192,133 @@ def test_shared_catalog_hides_forbidden_columns_and_relationships(shared):
     assert visible['tables'][0]['columns']==[{'name':'id'}]
     assert visible['relationships']==[]
     assert visible['tables'][0]['uniqueKeys']==[]
+
+
+@pytest.fixture
+def report_api(shared):
+    """Mount the real routes, grant resolver, repositories and compiler on a restricted catalog."""
+    services = shared.services
+    columns = [{"name": "region", "dataType": "text"}, {"name": "name", "dataType": "text"},
+               {"name": "amount", "dataType": "integer"}, {"name": "private_column", "dataType": "text"}]
+    tables = [{"name": "sales", "columns": columns}]
+    catalog = {"tables": tables, "relationships": [], "database": "sales", "namespace": "public",
+               "fingerprint": "live", "connectionRevision": 1}
+    shared.readable = {("sales", c["name"]) for c in columns[:-1]}
+    services.postgres = NS(readable_columns=lambda *args: shared.readable)
+    services.model_catalogs = NS(get=lambda *args, **kwargs: deepcopy(catalog))
+    services.connections.for_product = lambda product: services.connections
+    shared.actor = "viewer"
+    shared.auth.resolve = lambda token: {"id": shared.actor}
+    # Even authors of other reports get the viewer projection for this grant.
+    shared.auth.capabilities = lambda actor: ["schemer:access", "schemer:author"]
+    binding = {"table": "s", "column": "region"}
+    definition = {"root": "s", "sourceContract": {"tables": tables}, "nodes": [
+        {"id": "s", "table": "sales", "label": "Sales"},
+        {"id": "calc", "table": "sales", "label": "Totals", "derivation": {
+            "kind": "row", "source": "s", "outputs": [
+                {"id": "twice", "label": "Double", "operation": "add", "column": "amount",
+                 "operand": "amount", "conditions": [{**binding, "value": "private_calculation"}]}]}}],
+        "scopes": [
+            {"id": "regions", "label": "Regions", "kind": "required", "alternatives": [
+                {"id": "choose", "label": "Choose", "inputs": [
+                    {"id": "region", "label": "Region", "defaultValue": ["East"],
+                     "domain": {"nodeId": "s", "table": "private_hint", "column": "region", "labelColumn": "name"}}],
+                 "conditions": [{**binding, "operator": "in", "parameterId": "region"}]}]},
+            {"id": "fixed", "kind": "conditional", "requirement": "optional", "alternatives": [
+                {"id": "one", "label": "Active", "conditions": [{**binding, "value": "private_fixed"}]}]},
+            {"id": "private_tile", "kind": "conditional", "alternatives": [{"id": "one"}]},
+            {"id": "private_unlisted", "kind": "required", "requirement": "optional",
+             "alternatives": [{"id": "one"}]}]}
+    shared.model = services.models.create("admin", ModelCreate(
+        name="Sales", connection_id=shared.model.connection_id, database="sales", namespace="public",
+        definition=definition, catalog_fingerprint="private_baseline",
+        layout={"positions": [{"id": "private_layout", "x": 1, "y": 2}]},
+        explore={"selections": {"regions": {"values": {"region": "private_explore"}}}}))
+    shared.dashboard = services.dashboards.create("admin", DashboardCreate(
+        name="Sales", model_id=shared.model.id, model_revision=1, optional_filters=["fixed"],
+        selections={"regions": {"values": {"region": ["East"], "old": "private_input"}},
+                    "private_removed": {"values": {"removed": "private_removed"}}},
+        tiles=[{"id": "sales", "title": "Sales", "kind": "detail",
+                "detailFields": [{"table": "calc", "column": "twice"}],
+                "reportFilters": [{"conditions": [{**binding, "value": "private_predicate"}]}]}]))
+    shared.grant["dashboard_id"] = shared.dashboard.id
+    app = FastAPI()
+    app.state.services, app.state.auth = services, shared.auth
+    app.include_router(routes.router)
+    app.include_router(dashboard_routes.router)
+    install_api_error_handlers(app)
+    app.dependency_overrides[get_current_principal] = lambda: Principal(
+        user_id=shared.actor, authentication_source="local_prototype")
+    shared.url = f"/api/v1/schemer/dashboards/{shared.dashboard.id}"
+    with TestClient(app) as shared.client:
+        yield shared
+
+
+def test_shared_context_serializes_only_dashboard_controls_and_preserves_owner_document(report_api):
+    report = report_api
+    library = report.client.get("/api/v1/schemer/dashboards")
+    dashboard = report.client.get(report.url)
+    source = report.client.get(report.url + "/context")
+    for response in (library, dashboard, source):
+        assert response.status_code == 200, response.text
+        assert "private_" not in response.text
+    assert dashboard.json()["selections"]["regions"]["values"] == {"region": ["East"]}
+    context = source.json()
+    assert context["permissions"] == {"edit": False, "export": False, "drill": False}
+    assert set(context["model"]) == {"id", "name", "database", "namespace", "revision", "definition"}
+    assert set(context["model"]["definition"]) == {"scopes"}
+    regions, fixed = context["model"]["definition"]["scopes"]
+    assert regions["alternatives"] == [{"id": "choose", "label": "Choose",
+        "inputs": [{"id": "region", "type": "text", "label": "Region",
+                    "defaultValue": ["East"], "domain": {"hasLabel": True}}],
+        "conditions": [{"operator": "in", "parameterId": "region"}]}]
+    assert fixed["alternatives"][0]["conditions"] == [{"fixed": True}]
+    report.readable.remove(("sales", "name"))
+    assert report.client.get(report.url + "/context").json()["model"]["definition"]["scopes"] == [fixed]
+
+    report.actor = "admin"
+    owner = report.client.get(report.url + "/context").json()
+    assert owner["permissions"]["edit"] and owner["model"] == document(report.model)
+    assert report.services.models.get("admin", report.model.id) == report.model
+    assert "private_predicate" in report.client.get(report.url).text
+
+
+def test_shared_plan_compiles_calculation_without_serializing_predicates_or_source_drift(report_api):
+    report = report_api
+    url = report.url + "/tiles/sales/plan"
+    response = report.client.post(url, json={"expectedRevision": 1})
+    assert response.status_code == 200, response.text
+    assert response.json()["outputLabels"] == ["Totals.Double"]
+    assert "private_" not in response.text and "sql" not in response.json()
+    report.actor = "admin"
+    owner = report.client.post(url, json={"expectedRevision": 1}).json()
+    assert "private_calculation" in owner["sql"] and "private_predicate" in owner["sql"]
+    assert "East" in owner["sql"]
+    report.actor = "viewer"
+    report.readable.remove(("sales", "amount"))
+    failure = report.client.post(url, json={"expectedRevision": 1})
+    assert failure.status_code == 422 and failure.json()["error"]["code"] == "model_source_drift"
+    assert failure.json()["error"]["details"] == {} and "private_" not in failure.text
+
+
+def test_shared_parameter_lookup_uses_saved_domain_but_returns_only_results(report_api, monkeypatch):
+    from schemii.schemer import service
+
+    async def execute(services, actor, model, plan, limit, request):
+        assert actor == "viewer" and model.connection_id == report_api.grant["connection_id"]
+        assert '"name"' in plan["sql"] and '"region"' in plan["sql"]
+        return {"rows": [["E", "East", 1]], "plan": plan, "rowLimit": limit,
+                "elapsedMs": 1, "limitReached": False, "warnings": ["private_warning"]}
+
+    monkeypatch.setattr(service, "execute_prepared", execute)
+    url = report_api.url + "/parameter-values"
+    body = {"expectedRevision": 1, "scopeId": "regions", "alternativeId": "choose",
+            "parameterId": "region", "consoleId": "con_" + "a" * 32}
+    result = report_api.client.post(url, json=body)
+    assert result.json()["rows"] == [["E", "East", 1]]
+    assert "plan" not in result.json() and "private_" not in result.text
+    report_api.readable.remove(("sales", "name"))
+    assert report_api.client.post(url, json=body).status_code == 403
 
 
 def test_stranger_cannot_read_shared_dashboard(shared):
