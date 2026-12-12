@@ -6,11 +6,12 @@ from datetime import datetime, timezone
 import io
 import json
 import os
-import secrets
 
 from fastapi.responses import StreamingResponse
 from schemii.common.api.errors import ApiProblem
 from schemii.schemer.access import ReportAccess
+from schemii.schemer.admission import join, release_source, run_cleanup, run_native
+from schemii.schemer.service import reserve_read
 from schemii.schemoo.service import document
 
 
@@ -54,45 +55,32 @@ def viewer_plan(plan):
 
 
 async def reserve(services, owner, model, tiles):
-    console = services.console
-    if console is None:
-        raise ApiProblem(503, "console_unavailable", "Report execution is unavailable.")
-    task = asyncio.create_task(asyncio.to_thread(console.reserve_read_target, owner,
-        connection_id=model.connection_id, database=model.database, namespace=model.namespace,
-        console_id=f"con_{secrets.token_hex(16)}", statements=[tile["plan"]["sql"] for tile in tiles],
-        protect_result=True))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        with anyio.CancelScope(shield=True):
-            try:
-                receipt = await asyncio.shield(task)
-            except Exception:
-                pass
-            else:
-                await asyncio.to_thread(console.cancel, owner, None, receipt.id)
-        raise
+    return await reserve_read(services.console, owner, model,
+                              [tile["plan"]["sql"] for tile in tiles], protect_result=True)
 
 
 async def _close_result(console, owner, receipt, result, closed_results):
-    await asyncio.to_thread(console.close_result, owner, None, receipt.id, result.id)
+    await run_native(console.close_result, owner, None, receipt.id, result.id)
     closed_results.add(result.id)
 
 
-async def _cleanup(console, owner, receipt, pending, closed_results):
+async def _cleanup(console, owner, receipt, pending, closed_results, closing):
     # Interrupt any database call before joining its worker. Never close a cursor
     # concurrently with a worker that is still fetching from it.
     cancel_error = None
     try:
-        await asyncio.to_thread(console.cancel, owner, None, receipt.id)
+        await run_cleanup(console.cancel, owner, None, receipt.id)
     except Exception as error:
         cancel_error = error
     if pending is not None:
         try:
             await asyncio.shield(pending)
-        except Exception:
-            pass
-    execution = await asyncio.to_thread(console.get_owned, owner, receipt.id)
+        except Exception as error:
+            # A failed run/fetch already has a stream error or was interrupted.
+            # Preserve a failed close even when cancellation raced its await.
+            if closing:
+                cancel_error = cancel_error or error
+    execution = await run_native(console.get_owned, owner, receipt.id)
     first_error = cancel_error
     for result in execution.results:
         if result.id in closed_results:
@@ -115,10 +103,12 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
     yield {"type": "start", "snapshotAt": snapshot_at, "tiles": visible_tiles,
            "tileErrors": list(errors), "limits": LIMITS}
     if not tiles:
+        release_source()
         yield {"type": "end"}
         return
     console, receipt, pending = services.console, None, None
     closed_results: set[str] = set()
+    closing = False
     tile_id = None
     total_bytes = 0
     total_rows = 0
@@ -126,14 +116,14 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
     try:
         receipt = await reserve(services, owner, model, tiles)
         yield {"type": "execution", "executionId": receipt.id}
-        pending = asyncio.create_task(asyncio.to_thread(console.run, owner, receipt.id))
+        pending = asyncio.create_task(run_native(console.run, owner, receipt.id))
         access = getattr(services, "report_access", None)
         while access is not None and not pending.done():
             await asyncio.wait({pending}, timeout=0.5)
-            await asyncio.to_thread(access.check)
+            await run_native(access.check)
         await asyncio.shield(pending)
         pending = None
-        execution = await asyncio.to_thread(console.get_owned, owner, receipt.id)
+        execution = await run_native(console.get_owned, owner, receipt.id)
         if execution.status != "succeeded":
             raise ApiProblem(422, execution.error_code or "report_query_failed",
                              "The report query did not complete. Refresh to try again.")
@@ -142,11 +132,11 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
         for index, (tile, result) in enumerate(zip(tiles, execution.results)):
             tile_id, cursor, count, byte_count, reason = tile["tileId"], None, 0, 0, None
             while True:
-                pending = asyncio.create_task(asyncio.to_thread(console.page, owner, None,
+                pending = asyncio.create_task(run_native(console.page, owner, None,
                     receipt.id, result.id, cursor))
                 while access is not None and not pending.done():
                     await asyncio.wait({pending}, timeout=0.5)
-                    await asyncio.to_thread(access.check)
+                    await run_native(access.check)
                 page = await asyncio.shield(pending)
                 pending = None
                 columns = [document(column) for column in page.columns]
@@ -182,13 +172,16 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
             # Keep the close and its ownership update together. If cancellation
             # arrives while the worker is closing, cleanup joins this task before
             # inspecting which results still belong to the stream.
+            closing = True
             pending = asyncio.create_task(
                 _close_result(console, owner, receipt, result, closed_results)
             )
             await asyncio.shield(pending)
             pending = None
+            closing = False
             if index == len(tiles) - 1:
                 receipt = None  # All source results are closed before final completion.
+                release_source()
             yield {"type": "complete", "tileId": tile_id, "rowCount": count,
                    "limitReached": reason is not None, "reason": reason, "snapshotAt": snapshot_at}
     except asyncio.CancelledError:
@@ -202,15 +195,10 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
                    "The report stream stopped. Refresh to try again."}
     finally:
         if receipt is not None:
-            with anyio.CancelScope(shield=True):
-                cleanup = asyncio.create_task(
-                    _cleanup(console, owner, receipt, pending, closed_results)
-                )
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    await asyncio.shield(cleanup)
-                    raise
+            await join(asyncio.create_task(
+                _cleanup(console, owner, receipt, pending, closed_results, closing)
+            ))
+        release_source()
     if failure is not None:
         yield failure
     yield {"type": "end"}

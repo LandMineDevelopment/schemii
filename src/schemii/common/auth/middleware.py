@@ -1,7 +1,6 @@
 """Authenticate APIs and enforce product capabilities at the HTTP boundary."""
 import re
 import os
-import asyncio
 from urllib.parse import urlsplit
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -10,6 +9,7 @@ from starlette.responses import JSONResponse
 from schemii.common.api.errors import metadata_storage_error_response
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.metadata.models import Principal
+from schemii.schemer.admission import run_native
 from .service import COOKIE, PRODUCT_CAPABILITIES, SCHEMER_AUTHOR, PROVISION_CAPABILITY
 
 # The tailnet preview routes only to the canonical desktop port.
@@ -92,13 +92,13 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
             response.headers['Cache-Control']='no-store'
             return response
         try:
-            user=await asyncio.to_thread(service.resolve,request.cookies.get(COOKIE))
+            user=await run_native(service.resolve,request.cookies.get(COOKIE))
         except MetadataStorageUnavailableError as error:
             return metadata_storage_error_response(request, error)
         if not user: return JSONResponse({'detail':'Sign in required'},status_code=401)
         request.state.principal=Principal(user_id=user['id'],authentication_source='session')
         try:
-            capabilities=await asyncio.to_thread(service.capabilities,user['id'])
+            capabilities=await run_native(service.capabilities,user['id'])
         except MetadataStorageUnavailableError as error:
             return metadata_storage_error_response(request, error)
         allowed=permits_api(path,request.method,capabilities)
