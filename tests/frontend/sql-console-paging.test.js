@@ -582,27 +582,31 @@ test("reconnecting to the same running status removes the failure without resubm
   assert.equal(f.submissions.length, 1);
 });
 
+async function copyFixture(t, fetch) {
+  const f = fixture(t, [], { withWrite: true });
+  const session = { id: "session", status: "open", transactionStatus: "idle" };
+  f.api.createRawSession = async () => session;
+  f.api.closeRawSession = t.mock.fn(async () => {});
+  t.mock.method(globalThis, "fetch", fetch);
+  f.write.writeModeToggleButton.click();
+  f.console.setDraft("COPY foo FROM STDIN");
+  const copy = f.draft.actions.querySelectorAll("button").find(b => b.attributes["aria-label"] === "COPY file");
+  const closed = copy.onclick();
+  await settle();
+  const dialog = document.body.querySelector("dialog");
+  dialog.querySelector("input").files = [new Blob(["1"])];
+  return { f, session, copy, closed, dialog };
+}
+
 for (const outcome of ["intrans", undefined]) {
   test(`COPY protects ${outcome ?? "unconfirmed"} changes after a failed final session read`, async t => {
-    const f = fixture(t, [], { withWrite: true });
-    const session = { id: "session", status: "open", transactionStatus: "idle" };
-    f.api.createRawSession = async () => session;
-    f.api.closeRawSession = t.mock.fn(async () => {});
-    f.api.getRawSession = t.mock.fn(async () => ({ ...session, transactionStatus: "intrans" }));
-    f.api.runRawSql = t.mock.fn(async () => {});
-    t.mock.method(globalThis, "fetch", async (_, { method }) => {
+    const { f, session, closed, dialog } = await copyFixture(t, async (_, { method }) => {
       if (method === "POST") return Response.json({ id: "ticket" });
       if (method === "PUT") return Response.json({ id: "ticket", status: "succeeded", transactionStatus: outcome });
       throw new Error("Session read failed");
     });
-
-    f.write.writeModeToggleButton.click();
-    f.console.setDraft("COPY foo FROM STDIN");
-    const copy = f.draft.actions.querySelectorAll("button").find(b => b.attributes["aria-label"] === "COPY file");
-    const closed = copy.onclick();
-    await settle();
-    const dialog = document.body.querySelector("dialog");
-    dialog.querySelector("input").files = [new Blob(["1"])];
+    f.api.getRawSession = t.mock.fn(async () => ({ ...session, transactionStatus: "intrans" }));
+    f.api.runRawSql = t.mock.fn(async () => {});
     await dialog.querySelector("button").onclick();
     assert.match(dialog.textContent, /Could not refresh session/);
     dialog.close();
@@ -622,3 +626,55 @@ for (const outcome of ["intrans", undefined]) {
     assert.deepEqual(f.api.closeRawSession.mock.calls[0].arguments, ["ws", "session"]);
   });
 }
+
+test("an unreachable COPY session can be disconnected only after confirming rollback", async t => {
+  const { f, closed, dialog } = await copyFixture(t, async (_, { method }) => {
+    if (method === "POST") return Response.json({ id: "ticket" });
+    throw new Error("Connection lost");
+  });
+  await dialog.querySelector("button").onclick();
+  dialog.close();
+  await closed;
+  f.api.getRawSession = t.mock.fn(async () => {
+    throw new ApiError("Connection changed", { status: 409, code: "console_connection_changed" });
+  });
+  f.write.writeModeToggleButton.click();
+  await settle();
+  assert.equal(f.api.getRawSession.mock.callCount(), 1);
+  assert.equal(f.console.hasOpenTransaction(), true);
+  assert.equal(f.api.closeRawSession.mock.callCount(), 0);
+  assert.equal(f.confirmations.length, 1);
+  assert.match(f.confirmations[0].label, /roll back and disconnect/i);
+  await f.confirmations[0].callback();
+  assert.deepEqual(f.api.closeRawSession.mock.calls.map(call => call.arguments), [["ws", "session"]]);
+  assert.equal(f.console.hasOpenTransaction(), false);
+  assert.match(f.write.transactionStatus.textContent, /Read-only/);
+});
+
+test("Stop keeps COPY disabled until the raw session has settled", async t => {
+  const calls = [];
+  const { f, session, copy, closed, dialog } = await copyFixture(t, async (url, { method, signal }) => {
+    calls.push(url.endsWith("/cancel") ? "cancel" : method);
+    if (method === "POST") return Response.json({ id: "ticket" });
+    if (method === "PUT") return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+    return Response.json({ ...session, status: "running", transactionStatus: "active" });
+  });
+  const [upload, download, stop, close] = dialog.querySelectorAll("button");
+  const transfer = upload.onclick();
+  await settle();
+  await stop.onclick();
+  await transfer;
+  assert.equal(upload.disabled, true);
+  assert.equal(download.disabled, true);
+  assert.equal(close.disabled, false);
+  assert.match(dialog.textContent, /check the transaction before another transfer/);
+  await download.onclick();
+  assert.deepEqual(calls, ["POST", "PUT", "cancel", "GET"]);
+  close.onclick();
+  await closed;
+  assert.equal(f.console.hasOpenTransaction(), true);
+  f.api.getRawSession = t.mock.fn(async () => session);
+  await copy.onclick();
+  assert.equal(f.api.getRawSession.mock.callCount(), 1);
+  assert.equal(f.console.hasOpenTransaction(), false);
+});

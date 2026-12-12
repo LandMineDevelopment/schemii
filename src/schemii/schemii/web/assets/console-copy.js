@@ -2,6 +2,14 @@ import { element } from "#common/dom.js";
 import { ApiError, requestJson } from "#common/http.js";
 import { createElapsedTimer, formatElapsed } from "#common/elapsed-time.js";
 
+export function sessionSettled(session) {
+  return session?.status === "open" && ["idle", "intrans", "inerror"].includes(session.transactionStatus);
+}
+
+export function canStartCopy(session) {
+  return sessionSettled(session) && session.transactionStatus !== "inerror";
+}
+
 async function checked(response) {
   if (response.ok) return response;
   const body = await response.json().catch(() => null);
@@ -47,20 +55,22 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       details, element("label", { text: "Input file for COPY FROM STDIN" }, [file]), status, browserLink, elapsed, error,
     ]), element("footer", { className: "ui-dialog__actions" }, [upload, download, stop, close]));
   let busy = false, controller = null, stopping = null, transferred = 0, poll = null, polling = null;
-  let resolveClosed;
+  let canTransfer = true, resolveClosed;
   const closed = new Promise(resolve => { resolveClosed = resolve; });
   const timer = createElapsedTimer({ onTick: value => { elapsed.textContent = `${formatElapsed(value)}${transferred ? ` · ${transferred.toLocaleString()} bytes` : ""}`; } });
   function setBusy(value) {
-    busy = value; file.disabled = value; upload.disabled = value; download.disabled = value;
+    busy = value;
+    file.disabled = upload.disabled = download.disabled = value || !canTransfer;
     close.disabled = value; stop.hidden = !value; stop.disabled = false;
   }
   async function refresh() {
     const state = await requestJson(base);
     await onStatus(state);
     await onActivity(state);
+    return state;
   }
   async function perform(kind) {
-    if (busy) return;
+    if (busy || !canTransfer) return;
     if (kind === "upload" && !file.files?.[0]) { error.textContent = "Choose the file to upload first."; file.focus(); return; }
     let writable = null, receipt = null;
     // The picker must be invoked during the button's user activation, before HTTP work.
@@ -98,7 +108,8 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       }
     } catch (failure) {
       if (writable) await writable.abort().catch(() => {});
-      error.textContent = failure.name === "AbortError" ? "COPY transfer interrupted. Check the session status before continuing." : failure.message;
+      status.textContent = "";
+      error.textContent = failure.name === "AbortError" ? "COPY transfer interrupted." : failure.message;
       onError(failure);
     } finally {
       clearInterval(poll); poll = null; timer.stop(); controller = null; browserLink.hidden = true; stop.hidden = true;
@@ -109,13 +120,14 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       // describe the transfer. Never replace a session with the ticket.
       await onStatus({ id: sessionId, transactionStatus: receipt?.transactionStatus ?? "unknown" });
       try {
-        await refresh();
-        setBusy(false);
+        const state = await refresh();
+        canTransfer = state?.id === sessionId && canStartCopy(state);
       } catch (failure) {
-        setBusy(false);
-        upload.disabled = download.disabled = true;
-        error.textContent += ` Could not refresh session status: ${failure.message} Close this dialog and check the transaction before another transfer.`;
+        canTransfer = false;
+        error.textContent += ` Could not refresh session status: ${failure.message}`;
       }
+      if (!canTransfer) error.textContent += " Close this dialog and check the transaction before another transfer.";
+      setBusy(false);
     }
   }
   async function browserDownload() {
