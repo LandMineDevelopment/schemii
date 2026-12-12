@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { domainOptions } from "#model/model-api.js";
 import { createAsyncValueSelect, uniqueValueOptions } from "../../src/schemii/common/web/assets/async-value-select.js";
 
 function documentStub() {
@@ -70,4 +71,54 @@ test("loader failure is visible rather than becoming an empty list",async()=>{
   const {documentRef,select,input}=setup({loadOptions:async()=>{throw new Error("Read permission denied");}});
   input.dispatchEvent(new Event("click")); await settle();
   assert.equal(documentRef.body.children[0].children[0].textContent,"Read permission denied"); select.destroy();
+});
+
+test("hiding and reopening aborts the old task and ignores its late result", async () => {
+  let resolve, aborted = 0, reads = 0;
+  const first = new Promise(done => { resolve = done; });
+  first.abort = () => { aborted++; };
+  const { documentRef, select, input } = setup({
+    value: 2, loadOptions: () => ++reads === 1 ? first : [{ value: 1 }, { value: 2 }],
+  });
+  input.dispatchEvent(new Event("click"));
+  documentRef.hidden = true;
+  documentRef.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(aborted, 1);
+  documentRef.hidden = false;
+  input.dispatchEvent(new Event("click"));
+  resolve([{ value: "late" }]);
+  await settle();
+  const list = documentRef.body.children[0];
+  assert.equal(list.children.length, 2);
+  assert.equal(input.attributes["aria-activedescendant"], list.children[1].id);
+  list.querySelectorAll = () => assert.fail("arrow navigation scanned the list");
+  input.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowUp" }));
+  assert.equal(input.attributes["aria-activedescendant"], list.children[0].id);
+  assert.equal(list.children[1].attributes["aria-selected"], "true");
+  select.destroy();
+});
+
+test("closing a Schemoo value picker cancels a late reservation and releases the cursor", async t => {
+  const calls = [];
+  let release;
+  t.mock.method(globalThis, "fetch", async (path, { method }) => {
+    if (method === "POST") return new Promise(resolve => { release = resolve; });
+    calls.push([method, path]);
+    return new Response(null, { status: 204 });
+  });
+  let task;
+  const { input, select } = setup({
+    loadOptions: search => {
+      task = domainOptions({ model: { id: "m", revision: 1 } }, {
+        draft: { nodes: [], edges: [], fields: [], scopes: [] }, domain: { column: "id" }, search,
+      });
+      return task;
+    },
+  });
+  input.dispatchEvent(new Event("click"));
+  input.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+  release(Response.json({ executionUrl: "/query", execution: { status: "succeeded", results: [{ id: "r" }] } }));
+  await assert.rejects(task, /cancelled/);
+  assert.deepEqual(calls, [["DELETE", "/query"], ["DELETE", "/query/results/r"]]);
+  select.destroy();
 });

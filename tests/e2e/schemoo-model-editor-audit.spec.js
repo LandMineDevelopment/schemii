@@ -182,7 +182,7 @@ async function openFixture(page, { wideSavedLayout = false, modelName = "Editor 
     draft.nodes[0].x = 0; draft.nodes[0].y = 0;
     draft.nodes[1].x = 2400; draft.nodes[1].y = 0;
   }
-  const saved = { id: modelId, connectionId: "fixture_connection", namespace: "public", name: modelName, revision: 1,
+  const saved = { id: modelId, connectionId: "fixture_connection", database: catalog.database, namespace: "public", name: modelName, revision: 1,
     layoutRevision: 1, exploreRevision: 1, catalogFingerprint: catalog.fingerprint, ...splitDraft(draft),
     ...(wideSavedLayout ? {} : { layout: { positions: [] } }) };
   await page.route(`**/api/v1/schemoo/models/${modelId}`, route => route.fulfill({ json: saved }));

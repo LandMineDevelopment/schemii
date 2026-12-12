@@ -1,7 +1,7 @@
 import { requestJson } from './http.js';
 import { element as el } from './dom.js';
 import { button, formWithSubmit, icon, link, passwordField } from './accounts-controls.js';
-import { canAccessProduct, sessionChanged, signOut } from './accounts-session.js';
+import { canAccessProduct, landingPath, sessionChanged, signOut } from './accounts-session.js';
 import { installProductNavigation } from './product-navigation.js';
 
 const nav = document.getElementById('account-navigation');
@@ -71,7 +71,8 @@ export function showAccount(account, main) {
     ['schemoo', 'Schemoo', '/schemoo', 'Semantic models'],
     ['schemer', 'Schemer', '/schemer', account.capabilities?.includes('schemer:author') ? 'View and edit dashboards' : 'View shared dashboards'],
   ].filter(([product]) => canAccessProduct(account, product));
+  document.querySelector('.accounts-header .ui-brand').href = landingPath(account);
   navigation(account, apps);
-  if (!mobileNav.hasChildNodes()) installProductNavigation(mobileNav, { account });
+  installProductNavigation(mobileNav, { account });
   if (location.pathname !== '/admin') accountPage(main, account, apps);
 }

@@ -47,8 +47,9 @@ export function searchList(name, rows, empty, { filters = [], searchText } = {})
     let visible = 0;
     rows.forEach((row, i) => {
       const matches = !query || (terms ? terms[i] : normalizedSearch(searchText(i))).includes(query);
-      row.hidden = !matches || (filter.value && !row.dataset.filter.split(' ').includes(filter.value));
-      if (!row.hidden) visible++;
+      const hidden = !matches || (!!filter.value && !row.dataset.filter.split(' ').includes(filter.value));
+      if (row.hidden !== hidden) row.hidden = hidden;
+      if (!hidden) visible++;
     });
     count.textContent = `${visible} of ${rows.length}`;
     list.hidden = !visible;
@@ -83,7 +84,7 @@ export function editButton(label, action) {
   return edit;
 }
 
-export function editorTabs(form, content, definitions, selected) {
+export function editorTabs(form, content, definitions, selected, onActivate) {
   const bar = el('div', { className: 'admin-detail-tabs', attrs: { role: 'tablist', 'aria-label': 'Editor sections' } });
   const panels = definitions.map(([id, title, nodes]) => {
     const panel = el('div', { attrs: { role: 'tabpanel', id: `admin-panel-${id}`, 'aria-labelledby': `admin-tab-${id}` } }, nodes);
@@ -101,6 +102,7 @@ export function editorTabs(form, content, definitions, selected) {
       item.tab.tabIndex = active ? 0 : -1;
       item.panel.hidden = !active;
     }
+    onActivate?.(id);
   }
   bar.onkeydown = event => {
     const index = panels.findIndex(item => item.tab === document.activeElement);

@@ -2,6 +2,7 @@ import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button as btn, field, label } from './accounts-controls.js';
 import { paragraph, section } from './admin-components.js';
+import { rolesByUser } from './admin-data.js';
 import { directAccess, roleAiScopes } from './admin-access.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
@@ -13,21 +14,24 @@ const POOL = 'user_schemii_connection_pool';
 export function databaseWorkspace({
   users,
   roles,
-  providers,
   body,
   page,
   editor,
   go,
   removed,
   roleSummary,
-  subjectPolicies,
   appNames,
+  signal,
+  readPolicies,
 }) {
   function databasePage(connection) {
+    const userNames = new Map(users.map(user => [user.id, user.display_name || user.username]));
+    const memberships = rolesByUser(roles);
     const owner = connection.ownerId || connection.owner_id || POOL;
     const grantsDb = (grant) => grant.connection_id === connection.id && grant.owner_id === owner;
     const scopedRoles = roles.filter((role) => role.connections.some(grantsDb));
     const directUsers = users.filter((user) => directAccess(user).connections.some(grantsDb));
+    const policyCells = [];
     page(
       connection.name,
       `${connection.database} · ${connection.username}@${connection.host}:${connection.port}`,
@@ -76,28 +80,8 @@ export function databaseWorkspace({
       for (const subject of subjects) {
         const access = kind === 'role' ? subject : directAccess(subject);
         const grant = access.connections.find(grantsDb);
-        const policies = subjectPolicies(kind, subject.id).filter(
-          (p) => p.connectionOwnerId === owner && p.connectionId === connection.id,
-        );
-        const allowedScopes =
-          kind === 'role'
-            ? roleAiScopes(subject)
-            : [...roleAiScopes(access), ...roles.filter((r) => r.user_ids.includes(subject.id)).flatMap(roleAiScopes)];
-        const policyLines = policies.map((p) => {
-          const provider = providers.find((item) => item.path === p.path);
-          const active =
-            !subject.disabled &&
-            p.active !== false &&
-            provider.state.connected &&
-            allowedScopes.some((s) => scopeIdentity(s) === scopeIdentity(p)) &&
-            (p.path !== 'shared-codex' || (provider.state.verifiedModels || []).some((model) => model.id === p.modelId));
-          return el('div', {}, [
-            el('strong', { text: `${p.product} · ${p.modelId || 'Zen'}` }),
-            el('small', {
-              text: `${p.modelId ? reasoningLabel(p.reasoningEffort) + ' · ' : ''}${active ? 'Active' : 'Inactive'}`,
-            }),
-          ]);
-        });
+        const policyCell = el('div', { className: 'admin-policy-cell', text: 'Loading…' });
+        policyCells.push({ kind, subject, access, policyCell });
         const cells = [
           el('div', {}, [
             el('strong', { text: kind === 'role' ? subject.name : subject.display_name || subject.username }),
@@ -108,12 +92,7 @@ export function databaseWorkspace({
                       subject.connections.length > 1 ? ` · ${subject.connections.length} databases` : ''
                     } · ${
                       subject.user_ids
-                        .map(
-                          (id) =>
-                            users.find((user) => user.id === id)?.display_name ||
-                            users.find((user) => user.id === id)?.username ||
-                            'Unavailable user',
-                        )
+                        .map(id => userNames.get(id) || 'Unavailable user')
                         .join(', ') || 'No members'
                     }`
                   : 'Direct user access',
@@ -124,11 +103,7 @@ export function databaseWorkspace({
             el('small', { text: grant.allow_authoring ? 'App tools enabled' : 'Dashboard use only' }),
           ]),
           el('span', { text: `${connection.username} · ${connection.credentialStored ? 'Stored' : 'Missing'}` }),
-          el(
-            'div',
-            { className: 'admin-policy-cell' },
-            policyLines.length ? policyLines : [el('span', { text: 'No AI access' })],
-          ),
+          policyCell,
           btn(kind === 'role' ? 'Edit role' : 'Edit user', () =>
             go(`${kind === 'role' ? 'roles' : 'users'}/${encodeURIComponent(subject.id)}`),
           ),
@@ -168,6 +143,57 @@ export function databaseWorkspace({
         ],
       ),
     );
+
+    // Profile actions and membership are usable even when a provider is slow.
+    if (policyCells.length) void showPolicies();
+    async function showPolicies() {
+      const status = el('div', { attrs: { role: 'status' } });
+      let data;
+      try {
+        data = await readPolicies();
+      } catch (error) {
+        if (signal.aborted) return;
+        for (const { policyCell } of policyCells) policyCell.textContent = 'Unavailable';
+        status.append(paragraph(error.message), btn('Retry AI policies', () => {
+          status.remove();
+          for (const { policyCell } of policyCells) policyCell.textContent = 'Loading…';
+          void showPolicies();
+        }));
+        body.append(status);
+        return;
+      }
+      if (signal.aborted) return;
+      const { providers, subjectPolicies } = data;
+      for (const { kind, subject, access, policyCell } of policyCells) {
+        const policies = subjectPolicies(kind, subject.id).filter(
+          (p) => p.connectionOwnerId === owner && p.connectionId === connection.id,
+        );
+        if (!policies.length) {
+          policyCell.textContent = 'No AI access';
+          continue;
+        }
+        const allowedScopes =
+          kind === 'role'
+            ? roleAiScopes(subject)
+            : [...roleAiScopes(access), ...(memberships.get(subject.id) || []).flatMap(roleAiScopes)];
+        const policyLines = policies.map((p) => {
+          const provider = providers.find((item) => item.path === p.path);
+          const active =
+            !subject.disabled &&
+            p.active !== false &&
+            provider.state.connected &&
+            allowedScopes.some((s) => scopeIdentity(s) === scopeIdentity(p)) &&
+            (p.path !== 'shared-codex' || (provider.state.verifiedModels || []).some((model) => model.id === p.modelId));
+          return el('div', {}, [
+            el('strong', { text: `${p.product} · ${p.modelId || 'Zen'}` }),
+            el('small', {
+              text: `${p.modelId ? reasoningLabel(p.reasoningEffort) + ' · ' : ''}${active ? 'Active' : 'Inactive'}`,
+            }),
+          ]);
+        });
+        policyCell.replaceChildren(...policyLines);
+      }
+    }
   }
   function chooseUser(connection) {
     const d = el('dialog', { className: 'account-dialog admin-small-dialog', attrs: { 'aria-label': 'Choose user' } }, [

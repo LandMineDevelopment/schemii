@@ -3,6 +3,8 @@ import { requestJson } from './http.js';
 let pending;
 const channel = typeof window !== 'undefined' && typeof BroadcastChannel === 'function' ? new BroadcastChannel('schemii-session') : null;
 function clearSession() {
+  pending?.controller.abort();
+  pending = null;
   sessionStorage.clear();
   window.dispatchEvent(new Event('schemii:sessionchange'));
 }
@@ -19,7 +21,15 @@ export function sessionChanged() {
   channel?.postMessage('changed');
 }
 export function currentAccount() {
-  return pending ||= requestJson('/api/v1/auth/me');
+  // Share concurrent bootstrap reads, never a settled permission snapshot.
+  if (!pending) {
+    const controller = new AbortController();
+    const read = requestJson('/api/v1/auth/me', { signal: controller.signal }).finally(() => {
+      if (pending?.controller === controller) pending = null;
+    });
+    pending = { read, controller };
+  }
+  return pending.read;
 }
 export function canAccessProduct(account, product) {
   if (!['schemii', 'schemoo', 'schemer'].includes(product)) return false;

@@ -3,7 +3,6 @@ import { requestJson } from './http.js';
 import { button as btn, field, check } from './accounts-controls.js';
 import { paragraph, record, section, searchList } from './admin-components.js';
 import { accessEditor, directAccess, roleAiScopes, aiScopeLabel } from './admin-access.js';
-import { stagedAi } from './admin-policy-editor.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
 import { confirmAction } from './confirmation.js';
@@ -49,7 +48,7 @@ function groupedAccess(access) {
 }
 
 export function editSubject(
-  { users, roles, providers, resources, editor, go, removed, dbName, roleSummary, subjectPolicies, appNames },
+  { users, roles, resources, editor, go, removed, dbName, roleSummary, appNames, signal, actor, refreshAccess, readPolicies },
   kind,
   subject,
   selectedConnection,
@@ -119,25 +118,32 @@ export function editSubject(
       }
     : direct;
   const access = accessEditor(accessValue, resources, { selectedConnection });
+  const originalMembers = new Set(subject?.user_ids);
+  let includedActor = originalMembers.has(actor);
   const memberships = (isRole ? users : roles).map((item) => ({
     item,
     ...check(
       isRole ? `${item.display_name || item.username} (${item.username})` : item.name,
-      isRole ? subject?.user_ids.includes(item.id) : item.user_ids.includes(subject?.id),
+      isRole ? originalMembers.has(item.id) : !!subject && item.user_ids.includes(subject.id),
     ),
   }));
   const membershipValues = () => memberships.filter((m) => m.input.checked).map((m) => m.item);
-  const getScopes = () => {
+  const originalRoles = new Set(isRole ? [] : membershipValues());
+  const getScopes = providers => {
     const own = access.values();
     const scopes = roleAiScopes(own);
     if (!isRole) {
-      for (const role of membershipValues()) scopes.push(...roleAiScopes(role));
+      const selected = membershipValues();
+      const capabilities = new Set(own.capabilities);
+      for (const role of selected) {
+        scopes.push(...roleAiScopes(role));
+        for (const capability of role.capabilities) capabilities.add(capability);
+      }
       // Existing personal database profiles remain eligible for direct AI policies.
       for (const provider of providers)
         for (const connection of provider.state.connections || []) {
           if (connection.userId !== subject?.id || connection.ownership === 'schemii') continue;
-          const capabilities = [...own.capabilities, ...membershipValues().flatMap((role) => role.capabilities)];
-          if (capabilities.includes(`${connection.product}:access`))
+          if (capabilities.has(`${connection.product}:access`))
             scopes.push({
               product: connection.product,
               connectionOwnerId: connection.connectionOwnerId ?? connection.owner_id,
@@ -145,7 +151,7 @@ export function editSubject(
             });
         }
     }
-    return scopes.filter((s, i, list) => list.findIndex((other) => scopeIdentity(other) === scopeIdentity(s)) === i);
+    return [...new Map(scopes.map(scope => [scopeIdentity(scope), scope])).values()];
   };
   const legacyGrants = (isRole ? subject?.connections || [] : directAccess(subject).connections).filter(
     (g) => g.owner_id !== POOL,
@@ -170,7 +176,7 @@ export function editSubject(
         throw error;
       }
       try {
-        ai.validate();
+        ai?.validate();
       } catch (error) {
         activate('ai');
         throw error;
@@ -192,8 +198,18 @@ export function editSubject(
       savedId = result.id || savedId;
       password.input.value = '';
       password.input.required = false;
+      const affectsActor = isRole ? includedActor || payload.user_ids.includes(actor) : savedId === actor;
+      if (isRole) includedActor = payload.user_ids.includes(actor);
+      if (affectsActor && !signal.aborted) {
+        try {
+          await refreshAccess();
+        } catch (error) {
+          if (error.status === 401) throw error;
+          throw new Error(`Permissions saved. Could not refresh your account. Review pending AI changes before retrying: ${error.message}`);
+        }
+      }
       try {
-        await ai.save(savedId);
+        if (!signal.aborted) await ai?.save(savedId);
       } catch (error) {
         throw new Error(
           `The ${kind} and its app/database permissions were saved. Some AI changes remain unsaved: ${error.message}. Retry Save to finish, or cancel to leave the saved changes in place.`,
@@ -215,21 +231,22 @@ export function editSubject(
     identity.append(admin.node);
     if (subject) identity.append(disabled.node);
   }
+  const lastAdmin = !isRole && subject?.is_admin && !subject.disabled &&
+    !users.some(user => user.id !== subject.id && user.is_admin && !user.disabled);
+  if (lastAdmin) {
+    admin.input.disabled = disabled.input.disabled = true;
+    identity.append(paragraph('Keep at least one active administrator. Assign another before disabling or removing this account.'));
+  }
   const accessCards = [];
-  if (!isRole && subject)
-    accessCards.push(
-      effectiveAccess(
-        subject,
-        roles.filter((r) => r.user_ids.includes(subject.id)),
-      ),
-    );
+  if (!isRole && subject) accessCards.push(effectiveAccess(subject, membershipValues()));
   const memberSummary = paragraph('');
   memberSummary.setAttribute('role', 'status');
   const syncMembers = () => {
-    const count = new Set([...(subject?.user_ids || []), ...membershipValues().map((u) => u.id)]).size;
+    const selected = membershipValues();
+    const count = originalMembers.size + selected.filter(item => !originalMembers.has(item.id)).length;
     memberSummary.textContent = isRole
       ? `This save affects ${count} ${count === 1 ? 'user' : 'users'}, including removed members.`
-      : `${membershipValues().length} of ${memberships.length} roles selected`;
+      : `${selected.length} of ${memberships.length} roles selected`;
   };
   memberships.forEach((m) => m.input.addEventListener('change', syncMembers));
   syncMembers();
@@ -264,18 +281,36 @@ export function editSubject(
       ),
     );
   accessCards.push(...groupedAccess(access));
-  ai = stagedAi({
-    kind,
-    subject,
-    getScopes,
-    changed: detail.markDirty,
-    providers,
-    resources,
-    policies: subjectPolicies(kind, subject?.id),
-  });
-  detail.content.addEventListener('change', (event) => {
-    if (!event.target.closest('.admin-ai-composer') && event.target.type !== 'search') ai.refresh();
-  });
+  const aiPanel = el('div');
+  let loading = false;
+  async function openPolicies(tab) {
+    if (tab !== 'ai' || ai || loading || signal.aborted) return;
+    loading = true;
+    aiPanel.replaceChildren(el('p', { text: 'Loading AI access…', attrs: { role: 'status' } }));
+    try {
+      const [{ stagedAi }, { providers, subjectPolicies }] = await Promise.all([
+        import('./admin-policy-editor.js'), readPolicies(),
+      ]);
+      if (signal.aborted) return;
+      ai = stagedAi({
+        kind, subject, getScopes: () => getScopes(providers), changed: detail.markDirty,
+        providers, resources, policies: subjectPolicies(kind, subject?.id),
+      });
+      aiPanel.replaceChildren(ai.node);
+      detail.content.addEventListener('change', event => {
+        if (!event.target.closest('.admin-ai-composer') && event.target.type !== 'search') ai.refresh();
+      });
+      if (!isRole) showInherited(providers, subjectPolicies);
+    } catch (error) {
+      if (signal.aborted) return;
+      aiPanel.replaceChildren(section('AI access unavailable', error.message, [
+        btn('Retry', () => openPolicies('ai'), false, 'refresh'),
+      ]));
+    } finally {
+      loading = false;
+    }
+  }
+
   const removal = [];
   if (subject) {
     const confirmLabel = isRole ? 'Delete role' : 'Remove account';
@@ -291,13 +326,15 @@ export function editSubject(
             await requestJson(`${API}/${isRole ? 'roles' : 'accounts'}/${encodeURIComponent(subject.id)}`, {
               method: 'DELETE',
             });
-            await removed(returnTo, isRole ? 'Role deleted.' : 'Account removed.');
+            await removed(returnTo, isRole ? 'Role deleted.' : 'Account removed.',
+              isRole ? includedActor : subject.id === actor);
           },
         }),
       false,
       'delete',
     );
     remove.classList.add('danger');
+    remove.disabled = lastAdmin;
     removal.push(
       section(
         'Remove access',
@@ -313,12 +350,25 @@ export function editSubject(
       [
         ['permissions', 'Permissions', [identity, ...accessCards, ...removal]],
         ['members', 'Members', [members]],
-        ['ai', 'AI', [ai.node]],
+        ['ai', 'AI', [aiPanel]],
       ],
-      initialTab || 'permissions',
+      initialTab || 'permissions', openPolicies,
     );
   } else {
+    activate = detail.tabs(
+      [
+        ['account', 'Account', [identity, ...removal]],
+        ['access', 'Access', accessCards],
+        ['ai', 'AI', [aiPanel]],
+      ],
+      selectedConnection || subject ? 'access' : 'account', openPolicies,
+    );
+  }
+  if (preselectDirect || (isRole && !subject && selectedConnection)) detail.markDirty();
+
+  function showInherited(providers, subjectPolicies) {
     const inheritedAi = section('AI access through roles');
+    aiPanel.append(inheritedAi);
     const refreshInheritedAi = () => {
       const rows = [];
       for (const role of membershipValues())
@@ -335,8 +385,8 @@ export function editSubject(
               aiScopeLabel(policy, resources),
               `${provider.name}${policy.modelId ? ` · ${policy.modelId} · ${reasoningLabel(policy.reasoningEffort)}` : ''}`,
               `${
-                active ? (role.user_ids.includes(subject?.id) ? 'Active' : 'Active after save') : 'Inactive'
-              } · Source: role ${role.name}${role.user_ids.includes(subject?.id) ? '' : ' · Pending role assignment'}`,
+                active ? (originalRoles.has(role) ? 'Active' : 'Active after save') : 'Inactive'
+              } · Source: role ${role.name}${originalRoles.has(role) ? '' : ' · Pending role assignment'}`,
               btn(`Edit role ${role.name}`, () => go(`roles/${encodeURIComponent(role.id)}`)),
             ),
           );
@@ -350,16 +400,7 @@ export function editSubject(
       );
     };
     refreshInheritedAi();
-    detail.content.addEventListener('change', refreshInheritedAi);
-
-    activate = detail.tabs(
-      [
-        ['account', 'Account', [identity, ...removal]],
-        ['access', 'Access', accessCards],
-        ['ai', 'AI', [ai.node, inheritedAi]],
-      ],
-      selectedConnection || subject ? 'access' : 'account',
-    );
+    for (const membership of memberships) membership.input.addEventListener('change', refreshInheritedAi);
+    disabled.input.addEventListener('change', refreshInheritedAi);
   }
-  if (preselectDirect || (isRole && !subject && selectedConnection)) detail.markDirty();
 }

@@ -85,9 +85,11 @@ export function createSearchableSelect({
   let committed = matchingSearchableSelectOption(available, value)?.value ?? "";
   let filtered = [];
   let activeIndex = -1;
+  const optionNodes = [];
   let open = false;
   let destroyed = false;
   let dispatchingCommit = false;
+  let searching = false;
   let refreshPromise = null;
   let refreshError = "";
   const displayValue = () => displayLabel
@@ -152,20 +154,16 @@ export function createSearchableSelect({
     list.style.top = `${top}px`;
   };
 
-  const updateActive = nextIndex => {
-    if (!filtered.length) activeIndex = -1;
-    else activeIndex = Math.max(0, Math.min(nextIndex, filtered.length - 1));
-    const optionNodes = [...list.querySelectorAll("[role='option']")];
-    optionNodes.forEach((node, index) => {
-      const active = index === activeIndex;
-      node.classList.toggle("active", active);
-      node.setAttribute("aria-selected", active ? "true" : "false");
-      if (active) {
-        input.setAttribute("aria-activedescendant", node.id);
-        node.scrollIntoView({ block: "nearest" });
-      }
-    });
-    if (activeIndex < 0) input.removeAttribute("aria-activedescendant");
+  const updateActive = (nextIndex, scroll = true) => {
+    const next = filtered.length ? Math.max(0, Math.min(nextIndex, filtered.length - 1)) : -1;
+    if (next === activeIndex) return;
+    optionNodes[activeIndex]?.classList.toggle("active", false);
+    activeIndex = next;
+    const node = optionNodes[next];
+    if (!node) return;
+    node.classList.toggle("active", true);
+    input.setAttribute("aria-activedescendant", node.id);
+    if (scroll) node.scrollIntoView({ block: "nearest" });
   };
 
   const commit = option => {
@@ -182,8 +180,11 @@ export function createSearchableSelect({
     }
   };
 
-  const render = (query, { showAll = false } = {}) => {
-    filtered = filterSearchableSelectOptions(available, showAll ? "" : query);
+  const render = (query, { showAll = false, activeValue } = {}) => {
+    activeIndex = -1;
+    optionNodes.length = 0;
+    input.removeAttribute("aria-activedescendant");
+    filtered = refreshPromise ? [] : filterSearchableSelectOptions(available, showAll ? "" : query);
     list.replaceChildren();
     list.setAttribute("aria-busy", String(Boolean(refreshPromise)));
     if (refreshPromise || refreshError) {
@@ -201,7 +202,7 @@ export function createSearchableSelect({
         retry.addEventListener("click", () => refresh());
         list.append(retry);
       }
-      if (refreshPromise) { filtered = []; updateActive(-1); return; }
+      if (refreshPromise) return;
     }
     if (!filtered.length) {
       const empty = documentRef.createElement("p");
@@ -212,7 +213,10 @@ export function createSearchableSelect({
       return;
     }
     let previousGroup = null;
+    let selectedIndex = -1;
+    let restoredIndex = -1;
     for (const [index, option] of filtered.entries()) {
+      if (option.value === activeValue) restoredIndex = index;
       if (option.group !== previousGroup) {
         const group = documentRef.createElement("span");
         group.className = "ui-searchable-select__group";
@@ -238,7 +242,10 @@ export function createSearchableSelect({
         copy.append(description);
       }
       control.append(copy);
-      if (normalized(option.value) === normalized(committed)) {
+      const selected = option.value === committed;
+      control.setAttribute("aria-selected", String(selected));
+      if (selected) {
+        selectedIndex = index;
         const mark = documentRef.createElement("b");
         mark.setAttribute("aria-hidden", "true");
         mark.textContent = "✓";
@@ -246,16 +253,18 @@ export function createSearchableSelect({
       }
       control.addEventListener("pointerdown", event => event.preventDefault());
       control.addEventListener("click", () => {
+        if (!open || filtered[index] !== option) return;
         input.focus();
         commit(option);
       });
+      optionNodes.push(control);
       list.append(control);
     }
-    const selectedIndex = filtered.findIndex(option => normalized(option.value) === normalized(committed));
-    updateActive(selectedIndex >= 0 ? selectedIndex : 0);
+    const initialIndex = showAll && selectedIndex >= 0 ? selectedIndex : 0;
+    updateActive(restoredIndex >= 0 ? restoredIndex : initialIndex, false);
   };
 
-  const onViewportChange = () => position();
+  const onViewportChange = event => { if (event.target !== list) position(); };
   const onOutsidePointer = event => {
     if (root.contains(event.target) || list.contains(event.target)) return;
     const exact = matchingInput();
@@ -268,6 +277,7 @@ export function createSearchableSelect({
   };
 
   function close({ restore = false } = {}) {
+    searching = false;
     if (restore) {
       input.value = displayValue();
       input.setCustomValidity("");
@@ -286,9 +296,8 @@ export function createSearchableSelect({
     documentRef.defaultView.visualViewport?.removeEventListener("scroll", onViewportChange);
   }
 
-  function show({ showAll = false } = {}) {
-    if (destroyed || input.disabled || (!available.length && !onOpen)) return;
-    render(input.value, { showAll });
+  function show({ showAll = false, activeValue } = {}) {
+    if (destroyed || input.disabled || (!available.length && !onOpen && !searching)) return;
     if (!open) {
       // A modal dialog makes the rest of the document inert. A top-layer
       // popover outside that dialog may be visible but cannot receive clicks.
@@ -305,9 +314,11 @@ export function createSearchableSelect({
       documentRef.defaultView.addEventListener("resize", onViewportChange);
       documentRef.defaultView.visualViewport?.addEventListener("resize", onViewportChange);
       documentRef.defaultView.visualViewport?.addEventListener("scroll", onViewportChange);
-      if (onOpen) refresh();
+      if (onOpen && !refreshPromise) { refresh(); return; }
     }
+    render(input.value, { showAll, activeValue });
     position();
+    optionNodes[activeIndex]?.scrollIntoView({ block: "nearest" });
   }
 
   function refresh() {
@@ -317,7 +328,7 @@ export function createSearchableSelect({
       refreshError = error?.message || "Could not check available models.";
     }).finally(() => {
       refreshPromise = null;
-      if (open && !destroyed) { render(input.value, { showAll: true }); position(); }
+      if (open && !destroyed) show({ showAll: !searching });
     });
     render(input.value, { showAll: true });
     position();
@@ -326,14 +337,14 @@ export function createSearchableSelect({
 
   input.addEventListener("focus", () => {
     input.select();
-    show({ showAll: true });
+    if (!open) show({ showAll: true });
   });
-  input.addEventListener("click", () => { if (onOpen && !open) show({ showAll: true }); });
+  input.addEventListener("click", () => { if (!open) show({ showAll: true }); });
   input.addEventListener("input", event => {
     event.stopPropagation();
+    searching = true;
     setValidity();
     show();
-    updateActive(0);
   });
   input.addEventListener("change", event => {
     if (destroyed) {
@@ -394,7 +405,7 @@ export function createSearchableSelect({
     if (open) close({ restore: true });
     else {
       input.focus();
-      show({ showAll: true });
+      if (!open) show({ showAll: true });
     }
   });
   setValidity();
@@ -419,15 +430,17 @@ export function createSearchableSelect({
       available = normalizeSearchableSelectOptions(nextOptions);
       const exact = matchingSearchableSelectOption(available, committed);
       committed = exact?.value ?? "";
-      input.value = displayValue();
+      if (!open || !searching) input.value = displayValue();
       setValidity();
-      if (open) show({ showAll: true });
+      if (!available.length && !onOpen && !searching) close();
+      else if (open && !refreshPromise) show({ showAll: !searching, activeValue: filtered[activeIndex]?.value });
     },
     setValue(nextValue) {
       const exact = matchingSearchableSelectOption(available, nextValue);
       committed = exact?.value ?? "";
-      input.value = displayValue();
+      if (!open || !searching) input.value = displayValue();
       setValidity();
+      if (open && !refreshPromise) show({ showAll: !searching, activeValue: searching ? filtered[activeIndex]?.value : undefined });
     },
     setLabel(nextLabel) {
       const accessibleLabel = String(nextLabel || label);

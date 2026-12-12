@@ -207,3 +207,63 @@ test("PostgreSQL type modifier limits reject invalid ranges", () => {
   assert.throws(() => composePostgresTypeModifier(numeric, { precision: "1001" }), /between 1 and 1000/);
   assert.throws(() => composePostgresTypeModifier(varchar, { length: "0" }), /between 1/);
 });
+
+test("arrow navigation moves focus without rewriting the list or changing the committed option", () => {
+  const documentRef = selectDocument();
+  const control = createSearchableSelect({ documentRef, options: ["one", "two", "three"], value: "two" });
+  control.input.focus();
+  const list = documentRef.body.children[0];
+  const options = list.querySelectorAll();
+  list.querySelectorAll = () => assert.fail("arrow navigation scanned the list");
+  control.input.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowDown" }));
+  assert.equal(control.input.attributes["aria-activedescendant"], options[2].id);
+  assert.equal(options[1].attributes["aria-selected"], "true");
+  assert.equal(control.getValue(), "two");
+  control.input.dispatchEvent(Object.assign(new Event("keydown"), { key: "Enter" }));
+  assert.equal(control.getValue(), "three");
+  assert.equal(control.input.attributes["aria-activedescendant"], undefined);
+  control.destroy();
+});
+
+test("catalog replacement preserves a pending search and restores the latest selection on Escape", async () => {
+  const documentRef = selectDocument();
+  let resolve;
+  const refresh = new Promise(done => { resolve = done; });
+  const control = createSearchableSelect({
+    documentRef, options: ["one"], value: "one", onOpen: () => refresh,
+  });
+  control.input.focus();
+  control.input.value = "th";
+  control.input.dispatchEvent(new Event("input"));
+  control.setOptions(["two", "three"]);
+  control.setValue("two");
+  resolve();
+  await new Promise(done => setImmediate(done));
+  assert.equal(control.input.value, "th");
+  const options = documentRef.body.children[0].querySelectorAll();
+  assert.deepEqual(options.map(node => node.children[0].children[0].textContent), ["three"]);
+  control.input.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+  assert.equal(control.input.value, "two");
+  control.destroy();
+});
+
+test("a late or reordered catalog keeps typed input and keyboard focus by value", () => {
+  const documentRef = selectDocument();
+  const control = createSearchableSelect({ documentRef, options: [] });
+  const { input } = control;
+  input.focus();
+  input.value = "ma";
+  input.dispatchEvent(new Event("input"));
+  control.setOptions(["marketing", "materials", "design"]);
+  assert.equal(input.value, "ma");
+  const list = documentRef.body.children[0];
+  assert.equal(list.querySelectorAll().length, 2);
+  input.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowDown" }));
+  control.setOptions(["management", "marketing", "materials"]);
+  control.setValue("marketing");
+  assert.equal(input.value, "ma");
+  assert.equal(input.attributes["aria-activedescendant"], list.querySelectorAll()[2].id);
+  input.dispatchEvent(Object.assign(new Event("keydown"), { key: "Enter" }));
+  assert.equal(control.getValue(), "materials");
+  control.destroy();
+});

@@ -1,4 +1,5 @@
 import { element as el } from './dom.js';
+import { scopeIdentity } from './admin-policy.js';
 import { check, label } from './accounts-controls.js';
 
 const AI_PRODUCTS = [
@@ -22,10 +23,12 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
     ...check(label, current.capabilities.includes(id)),
   }));
   const managed = resources.connections.filter((connection) => connection.ownership === 'schemii');
+  const key = (owner, id) => JSON.stringify([owner, id]);
+  const byProfile = new Map(current.connections.map(grant => [key(grant.owner_id, grant.connection_id), grant]));
+  const byDashboard = new Map(current.dashboards.map(grant => [key(grant.owner_id, grant.dashboard_id), grant]));
+  const profileIndex = new Map(managed.map((connection, i) => [key(connection.owner_id, connection.id), i]));
   const profiles = managed.map((connection) => {
-    const grant = current.connections.find(
-      (item) => item.connection_id === connection.id && item.owner_id === connection.owner_id,
-    );
+    const grant = byProfile.get(key(connection.owner_id, connection.id));
     const preselected = !access && selectedConnection?.id === connection.id;
     const enabled = check(`${connection.name || connection.database} · ${connection.username}`, !!grant || preselected);
     const authoring = check('Use in Schemii and Schemoo tools or Schemer editing', grant?.allow_authoring);
@@ -44,38 +47,32 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
     };
   });
   const dashboards = resources.dashboards.map((dashboard) => {
-    const saved = current.dashboards.find(
-      (grant) => grant.dashboard_id === dashboard.id && grant.owner_id === dashboard.owner_id,
-    );
-    const grant =
-      saved &&
-      managed.some(
-        (connection) => connection.id === saved.connection_id && connection.owner_id === saved.connection_owner_id,
-      )
-        ? saved
-        : null;
+    const saved = byDashboard.get(key(dashboard.owner_id, dashboard.id));
+    const index = saved && profileIndex.get(key(saved.connection_owner_id, saved.connection_id));
+    const grant = index === undefined ? null : saved;
     const enabled = check(dashboard.name || dashboard.id, !!grant);
     const exp = check('Allow export', grant?.can_export),
       drill = check('Allow drill-through', grant?.can_drill);
     const select = el('select', { attrs: { 'aria-label': `Database connection for ${dashboard.name || dashboard.id}` } });
-    select.append(el('option', { text: 'Choose an authorized connection', attrs: { value: '' } }));
-    managed.forEach((connection, index) =>
-      select.append(
-        el('option', { text: `Schemii-owned · ${connection.name || connection.id}`, attrs: { value: String(index) } }),
-      ),
-    );
-    if (grant)
-      select.value = String(
-        managed.findIndex(
-          (connection) => connection.id === grant.connection_id && connection.owner_id === grant.connection_owner_id,
-        ),
+    // Unassigned dashboards do not need a hidden copy of the entire database list.
+    function populate() {
+      if (select.length) return;
+      select.append(el('option', { text: 'Choose an authorized connection', attrs: { value: '' } }));
+      managed.forEach((connection, i) =>
+        select.append(el('option', {
+          text: `Schemii-owned · ${connection.name || connection.id}`, attrs: { value: String(i) },
+        })),
       );
+      if (grant) select.value = String(index);
+    }
+    if (grant) populate();
     const options = el('div', { className: 'account-editor', hidden: !grant }, [
       label('Run using', select),
       exp.node,
       drill.node,
     ]);
     enabled.input.onchange = () => {
+      if (enabled.input.checked) populate();
       options.hidden = !enabled.input.checked;
     };
     return {
@@ -88,7 +85,7 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
     };
   });
   function values() {
-    const selected = profiles.filter((profile) => profile.input.checked).map((profile) => profile.connection);
+    const selected = new Set(profiles.filter(profile => profile.input.checked).map(profile => profile.connection));
     const chosenCapabilities = capabilities
       .filter((capability) => capability.input.checked)
       .map((capability) => capability.id);
@@ -105,7 +102,7 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
       .filter((item) => item.enabled.input.checked)
       .map((item) => {
         const connection = item.select.value === '' ? null : managed[Number(item.select.value)];
-        if (!connection || !selected.includes(connection))
+        if (!connection || !selected.has(connection))
           throw new Error(`Select an authorized connection for “${item.dashboard.name || item.dashboard.id}”.`);
         return {
           dashboard_id: item.dashboard.id,
@@ -135,16 +132,10 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
 }
 export function roleAiScopes(role) {
   if (!role) return [];
-  const scopes = [];
+  const scopes = new Map();
   const add = (product, connectionOwnerId, connectionId) => {
-    if (
-      !scopes.some(
-        (scope) =>
-          scope.product === product && scope.connectionOwnerId === connectionOwnerId && scope.connectionId === connectionId,
-      )
-    ) {
-      scopes.push({ product, connectionOwnerId, connectionId });
-    }
+    const scope = { product, connectionOwnerId, connectionId };
+    scopes.set(scopeIdentity(scope), scope);
   };
   for (const [product] of AI_PRODUCTS) {
     if (!role.capabilities.includes(`${product}:access`)) continue;
@@ -164,7 +155,7 @@ export function roleAiScopes(role) {
           add(product, grant.connection_owner_id, grant.connection_id);
       }
   }
-  return scopes;
+  return [...scopes.values()];
 }
 export function aiScopeLabel(scope, resources) {
   const app = AI_PRODUCTS.find(([id]) => id === scope.product)?.[1] || scope.product;

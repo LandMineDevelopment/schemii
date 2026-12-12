@@ -69,6 +69,7 @@ export function formWithSubmit(
   form.onsubmit = async (event) => {
     event.preventDefault();
     if (save.disabled) return;
+    const previous = document.activeElement;
     save.disabled = true;
     form.inert = true;
     save.textContent = busy;
@@ -83,6 +84,9 @@ export function formWithSubmit(
       form.inert = false;
       save.disabled = false;
       save.textContent = text;
+      if (error.textContent && document.activeElement === document.body && form.isConnected && form.contains(previous)) {
+        previous.focus({ preventScroll: true });
+      }
     }
   };
   return form;
