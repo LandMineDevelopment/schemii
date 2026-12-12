@@ -150,6 +150,7 @@ def test_ingress_limits_only_report_work_and_preserves_retryable_errors():
         ("Dockerfile", "dev/instances.sh ", "", "shared dependency/source boundary"),
         (".dockerignore", "!dev/instances.sh\n", "", "isolated launcher helper"),
         (".dockerignore", "**/*.egg-info", "*.egg-info", "generated package metadata"),
+        ("pyproject.toml", "psycopg[binary]", "psycopg", "dependency input"),
         (
             "constraints.docker.txt",
             "psycopg==3.3.4",
@@ -304,6 +305,39 @@ def test_docker_provenance_binds_source_and_dependencies_not_private_state(tmp_p
     assert manifest(ROOT, "a" * 40 + "+dirty")["commit"].endswith("+dirty")
     with pytest.raises(ValueError):
         manifest(tmp_path, "not-a-source-id")
+
+
+def test_dependency_layers_precede_application_source_and_revision():
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    builder, runtime = dockerfile.split("\nFROM ")
+    backend, package = builder.split("COPY README.md LICENSE ./")
+    assert re.findall(r"^COPY (.*)$", backend, re.M) == [
+        "pyproject.toml constraints.docker.txt ./"
+    ]
+    assert '["build-system"]["requires"]' in backend
+    assert "pip wheel --no-index --no-build-isolation --no-deps" in package
+    dependencies, application = runtime.split("RUN --mount=type=bind,from=builder")
+    assert "source=pyproject.toml," in dependencies
+    assert "source=constraints.docker.txt," in dependencies
+    assert '["project"]["dependencies"]' in dependencies
+    assert "--constraint constraints.docker.txt" in dependencies
+    assert "source=/wheels,target=/wheels" in application
+    assert "COPY --from=builder /wheels" not in runtime
+    assert "--no-index" in application and "pip check" in application
+
+    sidecar = (ROOT / "ai/prototype/Dockerfile").read_text()
+    node, scripts = sidecar.split("npm ci --omit=dev --ignore-scripts")
+    assert re.findall(r"^COPY (.*)$", node, re.M) == [
+        "ai/prototype/package.json ai/prototype/package-lock.json ./"
+    ]
+    for stable, revised in (
+        (backend, package),
+        (dependencies, application),
+        (node, scripts),
+    ):
+        assert "SCHEMII_SOURCE_COMMIT" not in stable
+        assert "ARG SCHEMII_SOURCE_COMMIT" in revised
+    assert "org.opencontainers.image.revision=$SCHEMII_SOURCE_COMMIT" in scripts
 
 
 def test_full_ci_runs_parity_before_expensive_layers():
