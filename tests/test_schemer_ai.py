@@ -182,10 +182,12 @@ def test_author_can_edit_owned_dashboard_with_current_revision(report):
 def test_viewer_executes_bounded_tile_under_own_identity(report, monkeypatch):
     scope = ai_tools.authorize(report.services,"viewer",report.dashboard.id,report.request)
     monkeypatch.setattr(ai_tools,"tile_plan",lambda services, owner, dashboard, tile_id, **kwargs:
-        (NS(connection_id="pg_"+"b"*32,database="sales",namespace="public"),{"sql":"SELECT 7"}))
+        (NS(connection_id="pg_"+"b"*32,database="sales",namespace="public"),
+         {"sql":"SELECT 7", "outputLabels": ["Sales", "Region"]}))
     result = ai_tools.execute_action(scope,"viewer",report.dashboard.id,
         {"operation":"execute_tile","args":{"tileId":"tile-1"}})
     assert result["sample"]["rows"] == [[7,"East"]]
+    assert result["sample"]["columns"] == [{"name": "Sales"}, {"name": "Region"}]
     assert result["sample"]["sampling"]["returnedRows"] == 1
     assert [actor for _, actor, _ in report.calls] == ["viewer"]*4
     assert report.calls[0][2]["connection_access"] is scope.services.report_access or report.calls[0][2]["connection_access"].actor == "viewer"
@@ -206,7 +208,9 @@ def test_viewer_value_lookup_requires_exposed_optional_filter(report):
     assert "drill_tile" not in ai_tools.available_actions(report.services,"viewer",report.dashboard.id,report.request)
 
 
-def test_viewer_value_lookup_uses_granted_model_and_exposed_input(report, monkeypatch):
+@pytest.mark.parametrize("row, headings", [(["East", 3], ["value", "count"]),
+                                          ([7, "East", 3], ["value", "label", "count"])])
+def test_viewer_value_lookup_uses_granted_model_and_exposed_input(report, monkeypatch, row, headings):
     captured = {}
     def catalog(services, owner, model, **kwargs):
         captured["source"] = (owner, model.connection_id, model.connection_owner_id)
@@ -216,18 +220,21 @@ def test_viewer_value_lookup_uses_granted_model_and_exposed_input(report, monkey
         captured["request"] = body
         return {"sql":"SELECT region"}
     monkeypatch.setattr(ai_tools,"domain_query",plan)
-    monkeypatch.setattr(ai_tools,"_sample_plan",lambda bundle, model, plan:
-        {"sample":{"rows":[["East"]]}})
+    monkeypatch.setattr(report.services.console, "page", lambda *args: {
+        "columns": [{"name": f"private_sales.{key}"} for key in headings],
+        "rows": [row], "truncated": False})
     scope = ai_tools.authorize(report.services,"viewer",report.dashboard.id,report.request)
     action = {"operation": "parameter_values", "args": {"scopeId": "region",
               "alternativeId": "region_one", "parameterId": "region_value"}}
     result = ai_tools.execute_action(scope, "viewer", report.dashboard.id, action)
-    assert result["sample"]["rows"] == [["East"]]
+    assert result["sample"]["rows"] == [row]
+    assert result["sample"]["columns"] == [{"name": name} for name in headings]
+    assert "private_" not in str(result)
     assert captured["source"][0] == "viewer"
     assert captured["source"][2] == SCHEMII_CONNECTION_OWNER_ID
     assert captured["request"].scope_id == "region"
 
-    def failed_lookup(*args):
+    def failed_lookup(*args, **kwargs):
         raise ApiProblem(422, "private_code", "private_failure", details={"sql": "private_sql"})
 
     monkeypatch.setattr(ai_tools, "_sample_plan", failed_lookup)

@@ -17,7 +17,7 @@ from schemii.schemoo.routes import ParameterValuesRequest
 from .access import available_dashboards, prepare_dashboard
 from .dashboard_models import DashboardUpdate
 from .dashboard_routes import report_planning
-from .viewer import check_viewer_parameter, parameter_lookup_errors, viewer_dashboard, viewer_scopes
+from .viewer import check_viewer_parameter, parameter_lookup_errors, viewer_dashboard, viewer_planning, viewer_scopes
 from .dashboard_store import DashboardNotFoundError, DashboardConflictError
 from .streaming import viewer_plan
 from .tile_queries import tile_plan
@@ -245,24 +245,29 @@ def redact_context(context):
     return {"dashboardId": context["dashboardId"], "permissions": context["permissions"]}
 
 
-def _selected_dashboard(bundle, selections):
-    if selections is None:
-        return bundle.dashboard
-    if set(selections) - set(bundle.dashboard.optional_filters):
-        raise ApiProblem(403, "report_filter_forbidden", "This filter is not exposed by the dashboard.")
-    return bundle.dashboard.model_copy(update={"selections": {
-        **bundle.dashboard.selections, **selections}})
+def _plan_tile(bundle, tile_id, selections, selection=None):
+    dashboard = bundle.dashboard
+    planning = None
+    with report_planning(bundle.permissions):
+        if selections:
+            if set(selections) - set(dashboard.optional_filters):
+                raise ApiProblem(403, "report_filter_forbidden", "This filter is not exposed by the dashboard.")
+            if bundle.permissions["edit"]:
+                dashboard = dashboard.model_copy(update={"selections": {**dashboard.selections, **selections}})
+            else:
+                planning = viewer_planning(bundle.services, bundle.owner, dashboard, selections)
+                dashboard = planning.dashboard
+        return tile_plan(bundle.services, bundle.owner, dashboard, tile_id,
+                         selection=selection, fresh=True, planning=planning)
 
 
 def _run_tile(bundle, tile_id, selections=None, selection=None):
-    dashboard, services, owner = _selected_dashboard(bundle, selections), bundle.services, bundle.owner
-    with report_planning(bundle.permissions):
-        model, plan = tile_plan(services, owner, dashboard, tile_id, selection=selection, fresh=True)
-    return {"dashboardId": dashboard.id, "tileId": tile_id,
+    model, plan = _plan_tile(bundle, tile_id, selections, selection)
+    return {"dashboardId": bundle.dashboard.id, "tileId": tile_id,
             **_sample_plan(bundle, model, plan)}
 
 
-def _sample_plan(bundle, model, plan):
+def _sample_plan(bundle, model, plan, *, lookup=False):
     services, owner = bundle.services, bundle.owner
     if services.console is None:
         raise ApiProblem(503, "console_unavailable", "Report execution is unavailable.")
@@ -283,8 +288,16 @@ def _sample_plan(bundle, model, plan):
             services.report_access.check()
         from schemii.common.ai.results import bounded_page
         page_data = _json(page)
+        columns = page_data["columns"]
+        if not bundle.permissions["edit"]:
+            # PostgreSQL headings can include source bindings and SQL expressions.
+            labels = plan.get("outputLabels", [])
+            if lookup:
+                labels = ["value", "label", "count"] if len(columns) == 3 else ["value", "count"]
+            columns = [{"name": labels[i] if i < len(labels) else f"Column {i + 1}"}
+                       for i in range(len(columns))]
         sample = bounded_page(services, {"rows": page_data["rows"],
-            "columns": page_data["columns"],
+            "columns": columns,
             "nextCursor": page_data.get("nextCursor"), "truncated": page_data["truncated"]})
         return {"snapshotAt": execution.updated_at.isoformat() if hasattr(execution, "updated_at") and execution.updated_at else None,
                 "sample": sample}
@@ -313,7 +326,7 @@ def _run_parameter_values(bundle, args):
             check_viewer_parameter(viewer_scopes(model, dashboard, catalog), body)
         plan = domain_query(catalog, model, body)
         return {"dashboardId": dashboard.id, "scopeId": args.scope_id,
-                **_sample_plan(bundle, model, plan)}
+                **_sample_plan(bundle, model, plan, lookup=True)}
 
 
 def execute_action(bundle, owner, dashboard_id, action):
@@ -354,8 +367,7 @@ def execute_action(bundle, owner, dashboard_id, action):
             return _run_tile(current, args.tile_id, selections, selection)
         if name == "execute_tile":
             return _run_tile(current, args.tile_id, selections)
-        with report_planning(current.permissions):
-            _, plan = tile_plan(current.services, owner, _selected_dashboard(current, selections), args.tile_id, fresh=True)
+        _, plan = _plan_tile(current, args.tile_id, selections)
         return {"dashboardId": dashboard_id, "tileId": args.tile_id,
                 "plan": {key: value for key, value in plan.items() if key != "sql"}
                 if current.permissions["edit"] else viewer_plan(plan)}

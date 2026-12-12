@@ -1,3 +1,17 @@
+// The editor remembers values while switching alternatives. Only the chosen
+// alternative's inputs belong in a viewer request.
+export function viewerRequestSelections(scopes, selections) {
+  const applied = structuredClone(selections);
+  for (const scope of scopes) {
+    if (scope.alternatives.length < 2 || !Object.hasOwn(applied, scope.id)) continue;
+    const choice = applied[scope.id];
+    const option = scope.alternatives.find(item => item.id === choice.alternativeId) || scope.alternatives[0];
+    const inputs = new Set(option.inputs.map(input => input.id));
+    choice.values = Object.fromEntries(Object.entries(choice.values || {}).filter(([key]) => inputs.has(key)));
+  }
+  return applied;
+}
+
 // Preserve personal viewer choices only while their filter contract is unchanged.
 export function refreshedSelections(previous, previousModel, next, nextModel) {
   const selections = structuredClone(next.selections || {});

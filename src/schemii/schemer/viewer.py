@@ -8,6 +8,7 @@ from schemii.common.api.errors import ApiProblem
 from schemii.schemoo.catalog import source_issues
 from schemii.schemoo.routes import api_errors
 from schemii.schemoo.service import document, load_model, model_catalog
+from .tile_queries import DashboardPlanning
 
 
 # A refresh hint, never an authorization token. A restart safely resets local choices.
@@ -63,6 +64,16 @@ def _binding_key(model, scope):
     return hmac.digest(_BINDING_KEY, json.dumps(binding, sort_keys=True).encode(), "sha256").hex()
 
 
+def _option(scope, selection):
+    return next((item for item in scope.alternatives
+                 if selection.alternativeId is None or item.id == selection.alternativeId), None)
+
+
+def _public_inputs(option):
+    bound = {condition.parameterId for condition in option.conditions}
+    return {item.id for item in option.inputs if item.id in bound}
+
+
 def viewer_control(model, scope):
     def control(item):
         result = item.model_dump(include={"id", "label", "type", "defaultValue"})
@@ -75,7 +86,7 @@ def viewer_control(model, scope):
     for option in scope.alternatives:
         bindings = [{"parameterId": c.parameterId, "operator": c.operator}
                     for c in option.conditions if c.parameterId is not None]
-        bound = {binding["parameterId"] for binding in bindings}
+        bound = _public_inputs(option)
         alternatives.append({"id": option.id, "label": option.label,
                              "inputs": [control(item) for item in option.inputs if item.id in bound],
                              "conditions": bindings or ([{"fixed": True}] if option.conditions else [])})
@@ -85,8 +96,7 @@ def viewer_control(model, scope):
 
 def check_viewer_parameter(scopes, body):
     if not any(scope.id == body.scope_id and option.id == body.alternative_id
-               and any(item.id == body.parameter_id for item in option.inputs)
-               and any(c.parameterId == body.parameter_id for c in option.conditions)
+               and body.parameter_id in _public_inputs(option)
                for scope in scopes for option in scope.alternatives):
         raise ApiProblem(403, "report_parameter_forbidden", "This filter is not available on the dashboard.")
 
@@ -134,18 +144,39 @@ def viewer_dashboard(services, actor, dashboard):
         selected = dashboard.selections.get(scope.id)
         if selected is None:
             continue
-        option = next((item for item in scope.alternatives
-                       if selected.alternativeId is None or item.id == selected.alternativeId), None)
+        option = _option(scope, selected)
         if option is None:
             continue
-        bound = {c.parameterId for c in option.conditions}
-        values = {item.id: selected.values[item.id] for item in option.inputs
-                  if item.id in bound and item.id in selected.values}
+        bound = _public_inputs(option)
+        values = {key: value for key, value in selected.values.items() if key in bound}
         selections[scope.id] = selected.model_copy(update={"values": values})
     return dashboard.model_copy(update={
         "tiles": tiles, "selections": selections,
         "optional_filters": [key for key in dashboard.optional_filters if key in optional],
     }), scopes
+
+
+def viewer_planning(services, actor, dashboard, submitted):
+    """Validate edits against the same request-local catalog used to compile the tiles."""
+    planning = DashboardPlanning(services, actor, dashboard)
+    scopes = {scope.id: scope for scope in viewer_scopes(
+        planning.load_model(), dashboard, planning.model_catalog())}
+    selections = dict(dashboard.selections)
+    for key, choice in submitted.items():
+        scope = scopes.get(key)
+        option = _option(scope, choice) if scope else None
+        public = _public_inputs(option) if option else set()
+        if (option is None or (choice.active and scope.requirement != "optional")
+                or choice.values.keys() - public):
+            raise ApiProblem(403, "report_filter_forbidden", "This filter is not available on the dashboard.")
+        # The compiler validates even legacy unbound inputs. Only the saved
+        # dashboard can supply those values, never a browser or assistant.
+        saved = dashboard.selections.get(key)
+        hidden = {item.id: saved.values[item.id] for item in option.inputs
+                  if item.id not in public and saved and item.id in saved.values}
+        selections[key] = choice.model_copy(update={"values": {**hidden, **choice.values}})
+    planning.dashboard = dashboard.model_copy(update={"selections": selections})
+    return planning
 
 
 @contextmanager

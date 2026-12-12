@@ -31,7 +31,7 @@ from pydantic import Field
 from schemii.schemoo.models import Contract, ScopeSelection
 from schemii.common.api.errors import ApiProblem
 from .dashboard_routes import dashboard_errors, report_planning
-from .viewer import check_viewer_parameter, parameter_lookup_errors, viewer_control, viewer_scopes
+from .viewer import check_viewer_parameter, parameter_lookup_errors, viewer_control, viewer_planning, viewer_scopes
 from .streaming import viewer_plan
 from .tile_queries import DashboardPlanning, tile_plan
 from .access import prepare_dashboard, owned_report_services
@@ -49,18 +49,24 @@ def _dashboard(request, owner, dashboard_id, body, *, export=False):
     if dashboard.revision != body.expected_revision:
         raise ApiProblem(409, "dashboard_revision_conflict", "This dashboard changed. Reload it before running this tile.",
                          details={"currentRevision": dashboard.revision})
-    if getattr(body, "selections", None) is not None:
+    planning = None
+    if permissions["edit"] and body.selections is not None:
         dashboard = dashboard.model_copy(update={"selections": body.selections})
-    return dashboard, services, permissions
+    elif body.selections:
+        with report_planning(permissions):
+            planning = viewer_planning(services, owner, dashboard, body.selections)
+            dashboard = planning.dashboard
+    return dashboard, services, permissions, planning
 
 
 @router.post("/dashboards/{dashboard_id}/tiles/{tile_id}/plan")
 def plan_tile(dashboard_id: str, tile_id: str, body: TileRequest, request: Request,
               principal: Principal = Depends(get_current_principal)) -> dict:
     with dashboard_errors():
-        dashboard, services, permissions = _dashboard(request, principal.user_id, dashboard_id, body)
+        dashboard, services, permissions, planning = _dashboard(request, principal.user_id, dashboard_id, body)
         with report_planning(permissions):
-            _, plan = tile_plan(services, principal.user_id, dashboard, tile_id, selection=body.selection)
+            _, plan = tile_plan(services, principal.user_id, dashboard, tile_id,
+                                selection=body.selection, planning=planning)
         return plan if permissions["edit"] else viewer_plan(plan)
 
 
@@ -90,10 +96,11 @@ async def stream_tile(dashboard_id: str, tile_id: str, body: TileRequest, reques
                       principal: Principal = Depends(get_current_principal)):
     from .streaming import response
     with dashboard_errors():
-        dashboard, services, permissions = await asyncio.to_thread(_dashboard, request, principal.user_id, dashboard_id, body)
+        dashboard, services, permissions, planning = await asyncio.to_thread(
+            _dashboard, request, principal.user_id, dashboard_id, body)
         with report_planning(permissions):
             model, plan = await asyncio.to_thread(tile_plan, services, principal.user_id, dashboard,
-                                                  tile_id, selection=body.selection, fresh=True)
+                                                  tile_id, selection=body.selection, fresh=True, planning=planning)
         return response(services, principal.user_id, model, [{"tileId": tile_id, "plan": plan}])
 
 
@@ -102,13 +109,14 @@ async def stream_dashboard(dashboard_id: str, body: DashboardExecutionRequest, r
                            principal: Principal = Depends(get_current_principal)):
     from .streaming import response
     with dashboard_errors():
-        dashboard, services, permissions = await asyncio.to_thread(_dashboard, request, principal.user_id, dashboard_id, body)
+        dashboard, services, permissions, planning = await asyncio.to_thread(
+            _dashboard, request, principal.user_id, dashboard_id, body)
         maximum = min(20, services.admin_config.console.maximum_statements_per_run)
         if len(dashboard.tiles) > maximum:
             raise ApiProblem(422, "dashboard_tile_execution_limit",
                              f"A dashboard can run at most {maximum} tiles together.")
         tiles, errors, model = [], [], None
-        planning = DashboardPlanning(services, principal.user_id, dashboard)
+        planning = planning or DashboardPlanning(services, principal.user_id, dashboard)
         for tile in dashboard.tiles:
             try:
                 with report_planning(permissions):
@@ -151,11 +159,11 @@ async def export_tile(dashboard_id: str, tile_id: str, request: Request,
                 body = TileRequest.model_validate(await request.json())
         except (ValidationError, ValueError, KeyError, IndexError) as error:
             raise ApiProblem(422, "invalid_export_request", "Supply the dashboard revision and optional selection.") from error
-        dashboard, services, permissions = await asyncio.to_thread(
+        dashboard, services, permissions, planning = await asyncio.to_thread(
             _dashboard, request, principal.user_id, dashboard_id, body, export=True)
         with report_planning(permissions):
             model, plan = await asyncio.to_thread(tile_plan, services, principal.user_id, dashboard,
-                                                  tile_id, selection=body.selection, fresh=True)
+                                                  tile_id, selection=body.selection, fresh=True, planning=planning)
         return response(services, principal.user_id, model, [{"tileId": tile_id, "plan": plan}], export=True)
 
 

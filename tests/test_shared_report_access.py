@@ -350,6 +350,62 @@ def test_shared_plan_compiles_calculation_without_serializing_predicates_or_sour
     assert failure.json()["error"]["details"] == {} and "private_" not in failure.text
 
 
+def test_viewer_plan_restores_hidden_saved_inputs_and_rejects_overrides(report_api):
+    from schemii.schemoo.models import ParameterInput
+    from schemii.schemoo.service import validate_model_definition
+
+    report = report_api
+    definition = report.model.definition.model_copy(deep=True)
+    regions = definition.scopes[0]
+    regions.requirement = "optional"
+    regions.alternatives[0].inputs.append(ParameterInput(id="legacy", label="private_legacy"))
+    validate_model_definition(report.services.model_catalogs.get(), definition)
+    report.services.models.update("admin", report.model.id, ModelUpdate(
+        name="Sales", expected_revision=1, definition=definition))
+    saved = report.services.dashboards.update("admin", report.dashboard.id, DashboardUpdate(
+        expected_revision=1, name="Sales", model_id=report.model.id, model_revision=2,
+        optional_filters=["regions"], tiles=report.dashboard.tiles,
+        selections={"regions": {"active": True, "values": {"region": ["East"], "legacy": "private_saved"}}}))
+    selections = report.client.get(report.url).json()["selections"]
+    assert selections["regions"]["values"] == {"region": ["East"]}
+    url = report.url + "/tiles/sales/plan"
+    assert report.client.post(url, json={"expectedRevision": saved.revision}).status_code == 200
+    body = {"expectedRevision": saved.revision, "selections": selections}
+    assert report.client.post(url, json=body).status_code == 200
+    selections["regions"]["values"]["region"] = ["West"]
+    response = report.client.post(url, json=body)
+    assert response.status_code == 200 and "private_" not in response.text
+    bundle = ai_tools.authorize(report.services, "viewer", saved.id, report.request)
+    action = {"operation": "plan_tile", "args": {"tileId": "sales", "selections": selections}}
+    assert "private_" not in str(ai_tools.execute_action(bundle, "viewer", saved.id, action))
+    selections["regions"]["values"]["legacy"] = "override"
+    assert report.client.post(url, json=body).status_code == 403
+    with pytest.raises(ApiProblem) as denial:
+        ai_tools.execute_action(bundle, "viewer", saved.id, action)
+    assert denial.value.status_code == 403
+    assert report.services.dashboards.get("admin", saved.id) == saved
+
+
+def test_report_cancellation_keeps_failed_receipts_private_and_still_stops_work():
+    from schemii.common.metadata.models import LOCAL_PROTOTYPE_USER_ID as owner
+    from test_shared_query_executions import setup_target
+
+    api, _, service, args = setup_target()
+    access = NS(resource_id="dashboard_test", get=service._connections.get)
+    receipt = service.reserve_read_target(owner, connection_access=access, **args)
+    service._repository.fail(owner, receipt.id, code="private_code", message="private_diagnostic",
+                             statement_index=0, cancelled=False, now=service._clock())
+    path = f"/shared-test/query-executions/{receipt.id}"
+    assert api.get(path).status_code == 403
+    assert api.delete(path).json() == {"id": receipt.id, "status": "failed"}
+    pending = service.reserve_read_target(owner, connection_access=access, **args)
+    assert api.delete(f"/shared-test/query-executions/{pending.id}").json() == {
+        "id": pending.id, "status": "cancelled"}
+    assert service.get_owned(owner, pending.id).status == "cancelled"
+    ordinary = service.reserve_read_target(owner, **args)
+    assert api.delete(f"/shared-test/query-executions/{ordinary.id}").json()["consoleId"] == args["console_id"]
+
+
 def test_shared_parameter_lookup_uses_saved_domain_but_returns_only_results(report_api, monkeypatch):
     from schemii.schemer import service
 

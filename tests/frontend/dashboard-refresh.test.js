@@ -1,10 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { refreshedSelections, staleModelMessage } from '../../src/schemii/schemer/web/dashboard-refresh.js';
+import { refreshedSelections, staleModelMessage, viewerRequestSelections } from '../../src/schemii/schemer/web/dashboard-refresh.js';
 
 const scope = (id, requirement = 'optional') => ({ id, kind: 'required', requirement, alternatives: [{ id: 'a', inputs: [{ id: 'value', type: 'text' }] }] });
 const selection = value => ({ alternativeId: 'a', active: true, values: { value } });
 const model = scopes => ({ definition: { scopes } });
+
+test('applying a different viewer alternative submits only its inputs and leaves the draft intact', () => {
+  const region = scope('region');
+  region.alternatives.push({ id: 'byId', inputs: [{ id: 'id' }] });
+  const selections = { region: { alternativeId: 'byId', active: true, values: { value: 'east', id: 2 } } };
+  const applied = viewerRequestSelections([region], selections);
+  assert.deepEqual(applied.region, { alternativeId: 'byId', active: true, values: { id: 2 } });
+  assert.equal(selections.region.values.value, 'east');
+});
 
 test('refresh keeps compatible viewer filters and accepts new server defaults', () => {
   const scopes = [scope('region'), scope('required', 'required'), scope('new')];

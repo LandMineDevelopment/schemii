@@ -1,4 +1,4 @@
-import { refreshedSelections, staleModelMessage } from './dashboard-refresh.js';
+import { refreshedSelections, staleModelMessage, viewerRequestSelections } from './dashboard-refresh.js';
 import { scrollPosition, restoreScroll, appendStreamStatus } from './scroll-results.js';
 import { element } from '#common/dom.js';
 import { requestJson } from '#common/http.js';
@@ -22,7 +22,9 @@ let dashboard, model, catalog, library = [], modelList = [], slicerDraft, slicer
 let slicerEditVersion = 0;
 let filtersExpanded = false, author = false, modelAuthor = false;
 let permissions = { edit: false, export: false, drill: false };
-const selectionBody = (source = dashboard) => ({ selections: source.selections });
+const selectionBody = (source = dashboard) => ({
+  selections: permissions.edit ? source.selections : viewerRequestSelections(model.definition.scopes, source.selections),
+});
 function renderAccess() {
   for (const id of ['create-dashboard', 'welcome-create']) $(id).hidden = !author || !modelAuthor;
   for (const id of ['rename-dashboard', 'duplicate-dashboard', 'delete-dashboard', 'add-tile', 'manage-dashboard-filters', 'update-dashboard-model', 'review-dashboard-model']) $(id).hidden = !permissions.edit;
