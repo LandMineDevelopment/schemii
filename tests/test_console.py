@@ -302,6 +302,8 @@ def test_console_runs_multi_statement_script_and_pages_retained_rows() -> None:
     assert receipt["completedStatementIndexes"] == [0, 1]
     assert [result["rowCount"] for result in receipt["results"]] == [105, 1]
     assert postgres.executed == [("SELECT 1", "SELECT 2")]
+    history = api.get(f"/api/v1/schemii/workspaces/{workspace['id']}/console/history").json()
+    assert [item["sql"] for item in history["queries"]] == ["SELECT 2", "SELECT 1"]
 
     first_result = receipt["results"][0]
     first_page = api.get(

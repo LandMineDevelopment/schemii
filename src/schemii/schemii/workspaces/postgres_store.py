@@ -41,6 +41,7 @@ from .store import (
     WorkspaceNotFoundError,
     WorkspaceRepositoryError,
     WorkspaceStorageUnavailableError,
+    WorkspaceTarget,
     WorkspaceTargetExistsError,
     WorkspaceDesignBootstrap,
 )
@@ -120,6 +121,20 @@ class PostgresWorkspaceRepository:
                     self._workspace_positions(cursor, owner_id, workspace_id),
                     self._workspace_column_orders(cursor, owner_id, workspace_id),
                     self._workspace_import_summary(cursor, owner_id, workspace_id),
+                )
+
+    def get_target(self, owner_id: str, workspace_id: str) -> WorkspaceTarget:
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                row = self._select_workspace(cursor, owner_id, workspace_id)
+                if row is None:
+                    raise WorkspaceNotFoundError("Schemii workspace was not found")
+                return WorkspaceTarget(
+                    revision=row["revision"],
+                    connection_id=row["connection_id"],
+                    connection_owner_id=row["connection_owner_id"],
+                    database=row["database_name"],
+                    namespace=row["namespace"],
                 )
 
     def find_by_target(

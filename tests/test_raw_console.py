@@ -151,7 +151,7 @@ def test_raw_worker_rechecks_reserved_target_before_begin(managed_raw, change, m
         monkeypatch.setattr(manager.connections, "get", lambda *args: changed)
     elif change == "workspace":
         changed = replace(session["target"], namespace="elsewhere")
-        monkeypatch.setattr(manager.console._workspaces, "get", lambda *args: changed)
+        monkeypatch.setattr(manager.console._workspaces, "get_target", lambda *args: changed)
     manager.run(session, receipt, body)
     if change == "none":
         assert session["raw"].sent == ["BEGIN", body.sql, "COMMIT"]
@@ -378,6 +378,10 @@ def test_idle_reaper_uses_disclosed_timeout_and_never_expires_running_work(monke
     running.update(id="raw_running", status="running", used=1)
     running["raw"].close = lambda: closed.append("running")
     service.sessions.update({idle["id"]: idle, running["id"]: running})
+    assert service.get("me", "ws_test", running["id"]) is running
+    assert not closed
+    with pytest.raises(ApiProblem, match="expired"):
+        service.get("me", "ws_test", idle["id"])
     service.reap()
     assert closed == ["idle"]
     assert list(service.sessions) == ["raw_running"]

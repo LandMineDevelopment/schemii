@@ -108,12 +108,11 @@ class BulkJobService:
         return target
 
     def create(self, owner, workspace, body):
-        self.console._validate_settings_revision(owner, body.expected_settings_revision)
+        settings = self.console._validate_settings_revision(owner, body.expected_settings_revision)
         target = self._target(owner, workspace, body.expected_workspace_revision)
         # Validate the entire plan before any SQL is submitted.
-        limit = self.console.settings(owner).statement_limit
         for batch in body.batches:
-            self.validate_batch(batch.sql, limit)
+            self.validate_batch(batch.sql, settings.statement_limit)
         timestamp = now()
         value = dict(id="bjob_" + secrets.token_hex(16), ownerId=owner, workspaceId=workspace,
                      consoleId=body.console_id, workspaceRevision=body.expected_workspace_revision,
@@ -144,7 +143,7 @@ class BulkJobService:
 
     def get(self, owner, workspace, identifier):
         self._authorize(owner, workspace)
-        return self.public(self.repository.change(owner, workspace, identifier))
+        return self.public(self.repository.get(owner, workspace, identifier))
 
     def list(self, owner, workspace):
         self._authorize(owner, workspace)
@@ -214,7 +213,7 @@ class BulkJobService:
         with self.lock:
             if identifier in self.active:
                 return
-            value = self.repository.change(owner, workspace, identifier)
+            value = self.repository.get(owner, workspace, identifier)
             if value["status"] != "queued":
                 return
             if self.closed:
@@ -272,7 +271,7 @@ class BulkJobService:
             committing = False
             index = None
             try:
-                value = self.repository.change(owner, workspace, identifier)
+                value = self.repository.get(owner, workspace, identifier)
                 index = next((i for i,b in enumerate(value["batches"]) if b["status"] != "committed"), None)
                 if index is None or stopped.is_set():
                     def finish(value):
@@ -282,8 +281,8 @@ class BulkJobService:
                     self.repository.change(owner, workspace, identifier, finish)
                     return
                 target = self._batch_target(owner, workspace, value)
-                self.console._validate_settings_revision(owner, value["settingsRevision"])
-                statements = self.validate_batch(value["batches"][index]["sql"], self.console.settings(owner).statement_limit)
+                settings = self.console._validate_settings_revision(owner, value["settingsRevision"])
+                statements = self.validate_batch(value["batches"][index]["sql"], settings.statement_limit)
                 with self.connections.use(owner, target.connection_id) as resolved:
                     if not matches_target(owner, target, resolved):
                         raise ApiProblem(409, "bulk_target_changed", "The saved database target changed.")

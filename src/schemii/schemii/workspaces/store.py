@@ -33,6 +33,17 @@ MAX_COLUMN_DISPLAY_ORDER_ENTRIES_PER_OWNER = 100_000
 
 
 @dataclass(frozen=True, slots=True)
+class WorkspaceTarget:
+    """Current revision and optional database binding, independent of layout."""
+
+    revision: int
+    connection_id: str | None
+    connection_owner_id: str | None
+    database: str | None
+    namespace: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class WorkspaceDesignBootstrap:
     """Validated initial design state written with a brand-new workspace."""
 
@@ -146,6 +157,8 @@ class WorkspaceRepository(Protocol):
     def list(self, owner_id: str) -> list[SchemiiWorkspace]: ...
 
     def get(self, owner_id: str, workspace_id: str) -> SchemiiWorkspace: ...
+
+    def get_target(self, owner_id: str, workspace_id: str) -> WorkspaceTarget: ...
 
     def rename(self, owner_id: str, workspace_id: str, request: WorkspaceMetadataUpdate) -> SchemiiWorkspace: ...
 
@@ -262,6 +275,17 @@ class InMemoryWorkspaceRepository:
     def get(self, owner_id: str, workspace_id: str) -> SchemiiWorkspace:
         with self._lock:
             return self._record(owner_id, workspace_id).model_copy(deep=True)
+
+    def get_target(self, owner_id: str, workspace_id: str) -> WorkspaceTarget:
+        with self._lock:
+            workspace = self._record(owner_id, workspace_id)
+            return WorkspaceTarget(
+                revision=workspace.revision,
+                connection_id=workspace.connection_id,
+                connection_owner_id=workspace.connection_owner_id,
+                database=workspace.database,
+                namespace=workspace.namespace,
+            )
 
     def find_by_target(
         self,
