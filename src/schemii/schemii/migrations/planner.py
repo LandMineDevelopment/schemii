@@ -16,7 +16,7 @@ from pglast.stream import RawStream
 
 from schemii.common.postgres.models import PostgresCatalog
 from schemii.common.postgres.query_analysis import referenced_relations
-from schemii.schemii.designs.importer import import_postgres_catalog
+from schemii.schemii.designs.importer import ImportedDesign, import_postgres_catalog
 from schemii.schemii.designs.models import (
     DesignColumn,
     DesignFunction,
@@ -499,7 +499,13 @@ def catalog_design(
 ) -> tuple[SchemiiDesignContent, list[MigrationWarning], bool]:
     imported = import_postgres_catalog(catalog)
     content = _aligned_content(imported.content, *references)
-    warnings = [
+    return content, import_warnings(imported), imported.summary.complete
+
+
+def import_warnings(imported: ImportedDesign) -> list[MigrationWarning]:
+    """Report unrepresented objects consistently on import and later inspections."""
+
+    return [
         MigrationWarning(
             code="unrepresented_postgresql_object",
             message=issue.reason,
@@ -507,7 +513,6 @@ def catalog_design(
         )
         for issue in imported.summary.issues
     ]
-    return content, warnings, imported.summary.complete
 
 
 def reconcile_designs(

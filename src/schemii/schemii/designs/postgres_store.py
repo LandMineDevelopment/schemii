@@ -111,7 +111,8 @@ class PostgresDesignRepository:
                     (self._layout_json(layout), owner_id, workspace_id),
                 )
                 layout_row = cursor.fetchone()
-                self._remember_positions(cursor, owner_id, workspace_id, layout.objects)
+                if layout.objects:
+                    self._remember_positions(cursor, owner_id, workspace_id)
                 design = SchemiiDesign(
                     workspace_id=workspace_id,
                     revision=1,
@@ -345,7 +346,8 @@ class PostgresDesignRepository:
                     ),
                 )
                 row = cursor.fetchone()
-                self._remember_positions(cursor, owner_id, workspace_id, request.content.objects)
+                if request.content.objects:
+                    self._remember_positions(cursor, owner_id, workspace_id)
                 return self._layout(workspace_id, row)
 
     def _move_history(
@@ -549,26 +551,31 @@ class PostgresDesignRepository:
         )
         row = cursor.fetchone()
         current = SchemiiDesignLayoutContent(objects=self._json(row["objects"]))
-        self._remember_positions(cursor, owner_id, workspace_id, current.objects)
+        # An imported layout can predate its first memory rows. Capture it
+        # before the edit drops objects that undo could bring back.
+        if current.objects:
+            self._remember_positions(cursor, owner_id, workspace_id)
         allowed = design_object_ids(design.content)
         positions = {
             item.object_id: item
             for item in current.objects
             if allowed.get(item.object_id) == item.layer
         }
-        cursor.execute(
-            """
-            SELECT object_id, layer, x, y
-            FROM schemii.workspace_design_position_memory
-            WHERE owner_id = %s AND workspace_id = %s
-            ORDER BY updated_at, object_id
-            """,
-            (owner_id, workspace_id),
-        )
-        for memory in cursor.fetchall():
-            object_id = memory["object_id"]
-            if object_id not in positions and allowed.get(object_id) == memory["layer"]:
-                positions[object_id] = DesignObjectPosition.model_validate(memory)
+        missing = allowed.keys() - positions.keys()
+        if missing:
+            cursor.execute(
+                """
+                SELECT object_id, layer, x, y
+                FROM schemii.workspace_design_position_memory
+                WHERE owner_id = %s AND workspace_id = %s AND object_id = ANY(%s)
+                ORDER BY updated_at, object_id
+                """,
+                (owner_id, workspace_id, list(missing)),
+            )
+            for memory in cursor.fetchall():
+                object_id = memory["object_id"]
+                if allowed[object_id] == memory["layer"]:
+                    positions[object_id] = DesignObjectPosition.model_validate(memory)
         content = SchemiiDesignLayoutContent(objects=list(positions.values()))
         cursor.execute(
             """
@@ -588,23 +595,34 @@ class PostgresDesignRepository:
         cursor: Any,
         owner_id: str,
         workspace_id: str,
-        positions: list[DesignObjectPosition],
     ) -> None:
-        for position in positions:
-            cursor.execute(
-                """
-                INSERT INTO schemii.workspace_design_position_memory (
-                    workspace_id, owner_id, object_id, layer, x, y
-                ) VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (owner_id, workspace_id, object_id) DO UPDATE
-                SET layer = EXCLUDED.layer, x = EXCLUDED.x, y = EXCLUDED.y,
-                    updated_at = clock_timestamp()
-                """,
-                (
-                    workspace_id, owner_id, position.object_id, position.layer,
-                    position.x, position.y,
-                ),
+        """Read the locked layout in place and avoid locking unchanged memory rows."""
+
+        cursor.execute(
+            """
+            INSERT INTO schemii.workspace_design_position_memory (
+                workspace_id, owner_id, object_id, layer, x, y
             )
+            SELECT layout.workspace_id, layout.owner_id,
+                   COALESCE(pos.object_id, pos."objectId"), pos.layer, pos.x, pos.y
+            FROM schemii.workspace_design_layouts AS layout
+            CROSS JOIN LATERAL ROWS FROM (
+                jsonb_to_recordset(layout.objects) AS (
+                    object_id text, "objectId" text, layer text, x double precision, y double precision
+                )
+            ) WITH ORDINALITY AS pos
+            LEFT JOIN schemii.workspace_design_position_memory AS saved
+              ON saved.owner_id = layout.owner_id AND saved.workspace_id = layout.workspace_id
+             AND saved.object_id = COALESCE(pos.object_id, pos."objectId")
+            WHERE layout.owner_id = %s AND layout.workspace_id = %s
+              AND (saved.layer, saved.x, saved.y) IS DISTINCT FROM (pos.layer, pos.x, pos.y)
+            ORDER BY pos.ordinality
+            ON CONFLICT (owner_id, workspace_id, object_id) DO UPDATE
+            SET layer = EXCLUDED.layer, x = EXCLUDED.x, y = EXCLUDED.y,
+                updated_at = clock_timestamp()
+            """,
+            (owner_id, workspace_id),
+        )
 
     @staticmethod
     def _guard_mutation(

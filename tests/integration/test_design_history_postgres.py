@@ -1,14 +1,78 @@
 """Behavior parity for durable design-history retention."""
 
+import pytest
+
 from schemii.schemii.designs.history_retention import (
     MAX_RETAINED_HISTORY_ACTIONS,
     MAX_RETAINED_HISTORY_TRANSITIONS,
 )
-from schemii.schemii.designs.models import SchemiiDesignContent, SchemiiDesignReplace
+from schemii.schemii.designs.models import (
+    SchemiiDesignContent,
+    SchemiiDesignLayoutReplace,
+    SchemiiDesignReplace,
+)
 from schemii.schemii.designs.postgres_store import PostgresDesignRepository
+from schemii.schemii.designs.store import DesignLayoutConflictError
 from schemii.schemii.workspaces.models import WorkspaceCreateRecord
 from schemii.schemii.workspaces.postgres_store import PostgresWorkspaceRepository
 from tests.integration.postgres_fixture import PostgresMetadataHarness
+from tests.integration.test_metadata_postgres import _import_documents, _target
+
+
+def test_first_edit_remembers_imported_positions_without_rewriting_unchanged_rows(
+    postgres_metadata: PostgresMetadataHarness,
+) -> None:
+    target = _target(postgres_metadata)
+    imported, bootstrap, _ = _import_documents(target.revision)
+    owner = postgres_metadata.owner_id
+    factory = postgres_metadata.connection_factory
+    workspace = PostgresWorkspaceRepository(factory).create(
+        owner,
+        WorkspaceCreateRecord(
+            name="Position history",
+            connection_id=target.id,
+            database=target.database,
+            namespace="public",
+        ),
+        bootstrap=bootstrap,
+        expected_connection_revision=target.revision,
+    )
+    designs = PostgresDesignRepository(factory)
+
+    def memory():
+        with factory() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT object_id, layer, x, y, updated_at
+                FROM schemii.workspace_design_position_memory
+                WHERE owner_id = %s AND workspace_id = %s
+                """,
+                (owner, workspace.id),
+            )
+            return cursor.fetchall()
+
+    removed = designs.replace(
+        owner,
+        workspace.id,
+        SchemiiDesignReplace(expected_design_revision=1, content=SchemiiDesignContent()),
+    )
+    remembered = memory()
+    assert len(remembered) == 1
+    restored = designs.undo(owner, workspace.id, removed.revision)
+    layout = designs.get_layout(owner, workspace.id)
+    assert layout.content == imported.layout
+    request = SchemiiDesignLayoutReplace(
+        expected_design_revision=restored.revision,
+        expected_layout_revision=layout.revision,
+        content=layout.content,
+    )
+    saved = designs.replace_layout(owner, workspace.id, request)
+    assert saved.revision == layout.revision + 1
+    with pytest.raises(DesignLayoutConflictError):
+        designs.replace_layout(owner, workspace.id, request)
+    designs.redo(owner, workspace.id, restored.revision)
+    assert not designs.get_layout(owner, workspace.id).content.objects
+    assert memory() == remembered
 
 
 def _content(name: str) -> SchemiiDesignContent:
