@@ -386,6 +386,49 @@ def test_concurrent_commit_cannot_accept_an_unsuccessful_write(monkeypatch, fail
     assert opened.id not in console._active_transactions
 
 
+@pytest.mark.parametrize("cancel", [False, True], ids=["failed", "late-cancel"])
+def test_failed_write_releases_session_when_metadata_admission_fails(monkeypatch, cancel):
+    from psycopg import pq
+    from schemii.common.errors import MetadataCapacityError
+    from schemii.schemii.console.repository import PostgresConsoleRepository
+    from tests.test_raw_console import PgResult
+
+    console, _, _, connection, _, opened = _open_write(monkeypatch)
+    key = ("reader", opened.workspace_id, opened.id)
+    sql = "UPDATE items SET id = 1 / 0"
+    receipt = console.reserve_transaction_execution(*key, ConsoleTransactionExecutionCreate(
+        expected_revision=opened.revision, statements=[sql]))
+    wait = connection.wait
+
+    def reject_query(action):
+        response = wait(action)
+        if action == "fetch" and response is not None:
+            connection.pgconn.transaction_status = pq.TransactionStatus.INERROR
+            return PgResult(pq.ExecStatus.FATAL_ERROR, error=(b"division by zero", b"22012"))
+        return response
+
+    def deny_admission():
+        # The active backend has already been unpublished. Cancellation can
+        # still reach the execution receipt while failure is being recorded.
+        if cancel and opened.id in console._active_transactions:
+            console.cancel("reader", opened.workspace_id, receipt.id)
+        raise MetadataCapacityError()
+
+    connection.wait = reject_query
+    unavailable = PostgresConsoleRepository(deny_admission)
+    console._repository.fail_transaction = unavailable.fail_transaction
+    console._repository.expire_transaction = unavailable.expire_transaction
+    console.run_transaction("reader", receipt.id)
+
+    assert connection.executed == [sql] and connection.commits == 0
+    connection.rollback.assert_called_once()
+    connection.close.assert_called_once()
+    assert opened.id not in console._active_transactions
+    final = console.get_owned("reader", receipt.id)
+    assert final.status == ("cancelled" if cancel else "failed")
+    assert final.error_code == ("postgres_console_cancelled" if cancel else "postgres_console_query_failed")
+
+
 @pytest.mark.parametrize("stage", ["profile", "admission"])
 def test_open_transaction_denial_never_registers_a_session(monkeypatch, stage):
     from contextlib import contextmanager

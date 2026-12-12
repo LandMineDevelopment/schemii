@@ -921,13 +921,18 @@ class ConsoleService:
                 # A commit may already hold a reference to this session. Even
                 # if metadata is unavailable it must never see a writable one.
                 session.rollback_only = True
-                if active.cancelled or isinstance(error, (_StatementAccessError, PostgresConsoleCancelledError)):
-                    self._expire_live_transaction(session.owner_id, transaction_id, session, self._clock())
-                else:
-                    try:
-                        # Keep ordinary failed transactions for explicit rollback.
-                        self._repository.fail_transaction(session.owner_id, transaction_id, self._clock())
-                    except ConsoleRepositoryError:
+                keep_for_rollback = False
+                try:
+                    if not active.cancelled and not isinstance(
+                        error, (_StatementAccessError, PostgresConsoleCancelledError)
+                    ):
+                        failed = self._repository.fail_transaction(session.owner_id, transaction_id, self._clock())
+                        keep_for_rollback = failed.transaction.status == "failed"
+                except Exception:
+                    # Admission can fail before the repository wraps the error.
+                    LOGGER.warning("Could not record failed Console transaction, rolling back")
+                finally:
+                    if not keep_for_rollback:
                         self._expire_live_transaction(session.owner_id, transaction_id, session, self._clock())
                 raise
 
@@ -1799,8 +1804,10 @@ class ConsoleService:
             session.postgres.close()
         try:
             self._repository.expire_transaction(owner_id, transaction_id, now)
-        except ConsoleRepositoryError:
-            pass
+        except Exception:
+            # Expiry is best effort. Preserve the original execution failure
+            # even when the metadata connection itself is unavailable.
+            LOGGER.warning("Could not record expiry of a retired Console transaction")
 
     def _drop_session(self, transaction_id: str) -> None:
         with self._active_transactions_lock:
