@@ -2,14 +2,20 @@
 import asyncio
 import anyio
 import csv
+from contextlib import aclosing
 from datetime import datetime, timezone
 import io
 import json
 import os
 
 from fastapi.responses import StreamingResponse
-from schemii.common.api.errors import ApiProblem
-from schemii.schemer.access import ReportAccess
+from starlette.requests import ClientDisconnect, Request
+from schemii.common.admin_config import ConsoleResultPolicy
+from schemii.common.api.errors import ApiProblem, report_capacity_response
+from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.schemer import delivery
+from schemii.schemer.delivery import encode
+from schemii.schemer.access import OwnerReportAccess, ReportAccess
 from schemii.schemer.admission import join, release_source, run_cleanup, run_native
 from schemii.schemer.service import reserve_read
 from schemii.schemoo.service import document
@@ -28,10 +34,6 @@ LIMITS = {"rows": _limit("SCHEMER_PREVIEW_ROWS", 10000),
           "totalBytes": _limit("SCHEMER_DASHBOARD_PREVIEW_BYTES", 32 * 1024 * 1024)}
 STREAM_SECONDS = _limit("SCHEMER_STREAM_SECONDS", 120)
 EXPORT_SECONDS = _limit("SCHEMER_EXPORT_SECONDS", 900)
-
-
-def encode(value):
-    return (json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
 
 
 def viewer_plan(plan):
@@ -59,12 +61,14 @@ async def reserve(services, owner, model, tiles):
                               [tile["plan"]["sql"] for tile in tiles], protect_result=True)
 
 
-async def _close_result(console, owner, receipt, result, closed_results):
+async def _close_result(console, owner, receipt, result, close_attempts):
+    # A close may commit and then fail. Join it and surface that failure,
+    # never replay the close against an uncertain result.
+    close_attempts.add(result.id)
     await run_native(console.close_result, owner, None, receipt.id, result.id)
-    closed_results.add(result.id)
 
 
-async def _cleanup(console, owner, receipt, pending, closed_results, closing):
+async def _cleanup(console, owner, receipt, pending, close_attempts, closing):
     # Interrupt any database call before joining its worker. Never close a cursor
     # concurrently with a worker that is still fetching from it.
     cancel_error = None
@@ -83,41 +87,55 @@ async def _cleanup(console, owner, receipt, pending, closed_results, closing):
     execution = await run_native(console.get_owned, owner, receipt.id)
     first_error = cancel_error
     for result in execution.results:
-        if result.id in closed_results:
+        if result.id in close_attempts:
             continue
         try:
-            await _close_result(console, owner, receipt, result, closed_results)
+            await _close_result(console, owner, receipt, result, close_attempts)
         except Exception as error:
             first_error = first_error or error
     if first_error:
         raise first_error
 
 
-async def events(services, owner, model, tiles, errors=(), *, export=False):
+def _failure(error, tile_id):
+    # Never expose database diagnostics or source values.
+    return {"type": "error", "tileId": tile_id,
+            "code": error.code if isinstance(error, ApiProblem) else "report_stream_failed",
+            "message": error.message if isinstance(error, ApiProblem) else
+                "The report stream stopped. Refresh to try again."}
+
+
+async def events(services, owner, model, tiles, errors=(), *, export=False, check=None):
     """Every yielded batch is bounded; no source lease survives the stream."""
     snapshot_at = datetime.now(timezone.utc).isoformat()
     # The reservation below still needs the original compiled statements.
     visible_tiles = tiles
-    if isinstance(getattr(services, "report_access", None), ReportAccess):
+    access = getattr(services, "report_access", None)
+    if isinstance(access, ReportAccess):
         visible_tiles = [{"tileId": tile["tileId"], "plan": viewer_plan(tile["plan"])} for tile in tiles]
-    yield {"type": "start", "snapshotAt": snapshot_at, "tiles": visible_tiles,
-           "tileErrors": list(errors), "limits": LIMITS}
-    if not tiles:
-        release_source()
-        yield {"type": "end"}
-        return
+    released = False
     console, receipt, pending = services.console, None, None
-    closed_results: set[str] = set()
+    close_attempts: set[str] = set()
     closing = False
     tile_id = None
     total_bytes = 0
     total_rows = 0
     failure = None
     try:
+        if check is not None and isinstance(access, OwnerReportAccess):
+            # Bind the author's current connection revision before the first
+            # send can stall. Shared viewers already have a bound ReportAccess.
+            await run_native(check)
+        yield {"type": "start", "snapshotAt": snapshot_at, "tiles": visible_tiles,
+               "tileErrors": list(errors), "limits": LIMITS}
+        if not tiles:
+            release_source()
+            released = True
+            yield {"type": "end"}
+            return
         receipt = await reserve(services, owner, model, tiles)
         yield {"type": "execution", "executionId": receipt.id}
         pending = asyncio.create_task(run_native(console.run, owner, receipt.id))
-        access = getattr(services, "report_access", None)
         while access is not None and not pending.done():
             await asyncio.wait({pending}, timeout=0.5)
             await run_native(access.check)
@@ -167,6 +185,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
                 if page.truncated:
                     raise ApiProblem(422, "report_result_truncated", "The database stopped this result at a resource limit.")
                 cursor = page.next_cursor
+                del page, accepted
                 if reason or cursor is None:
                     break
             # Keep the close and its ownership update together. If cancellation
@@ -174,7 +193,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
             # inspecting which results still belong to the stream.
             closing = True
             pending = asyncio.create_task(
-                _close_result(console, owner, receipt, result, closed_results)
+                _close_result(console, owner, receipt, result, close_attempts)
             )
             await asyncio.shield(pending)
             pending = None
@@ -182,78 +201,162 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
             if index == len(tiles) - 1:
                 receipt = None  # All source results are closed before final completion.
                 release_source()
+                released = True
             yield {"type": "complete", "tileId": tile_id, "rowCount": count,
                    "limitReached": reason is not None, "reason": reason, "snapshotAt": snapshot_at}
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        # Database diagnostic strings can contain source values. Only explicit
-        # report errors are safe to send to browser clients.
-        failure = {"type": "error", "tileId": tile_id,
-               "code": error.code if isinstance(error, ApiProblem) else "report_stream_failed",
-               "message": error.message if isinstance(error, ApiProblem) else
-                   "The report stream stopped. Refresh to try again."}
+        failure = _failure(error, tile_id)
     finally:
-        if receipt is not None:
-            await join(asyncio.create_task(
-                _cleanup(console, owner, receipt, pending, closed_results, closing)
-            ))
-        release_source()
+        try:
+            if receipt is not None:
+                await join(asyncio.create_task(
+                    _cleanup(console, owner, receipt, pending, close_attempts, closing)
+                ))
+        finally:
+            if not released:
+                release_source()
     if failure is not None:
         yield failure
     yield {"type": "end"}
 
 
 class ReportStreamingResponse(StreamingResponse):
-    """Own the iterator and its deadline in the same task that sends bytes.
+    """Keep delivery charged until the last send or a fully joined discard."""
 
-    Starlette does not close body iterators when ASGI send fails. Closing here
-    also covers disconnect-task cancellation on older ASGI implementations.
-    """
-
-    def __init__(self, *args, lifetime_seconds, **kwargs):
+    def __init__(self, *args, lifetime_seconds, budget, size, preview, **kwargs):
         super().__init__(*args, **kwargs)
         self.lifetime_seconds = lifetime_seconds
+        self.budget, self.size, self.preview = budget, size, preview
+
+    async def __call__(self, scope, receive, send):
+        # ASGI 2.4 may report a disconnect on receive before a blocked send
+        # can fail. Listen throughout, including while waiting for first data.
+        async def listen():
+            await self.listen_for_disconnect(receive)
+            connected.cancel()
+
+        async def send_to_client(message):
+            try:
+                await send(message)
+            except OSError as error:
+                raise ClientDisconnect() from error
+
+        with anyio.CancelScope() as connected:
+            listener = asyncio.create_task(listen())
+            try:
+                await self.stream_response(send_to_client)
+            except delivery.DeliveryFull:
+                release_source()
+                await report_capacity_response(Request(scope))(scope, receive, send_to_client)
+            finally:
+                listener.cancel()
+                with anyio.CancelScope(shield=True):
+                    await asyncio.wait({listener})
+                if not listener.cancelled():
+                    listener.result()
+
+    async def _close(self):
+        try:
+            await self.body_iterator.aclose()
+        finally:
+            if self.preview is not None:
+                await self.preview.close()
 
     async def stream_response(self, send):
+        with self.budget.reserve(self.size):
+            try:
+                with anyio.fail_after(self.lifetime_seconds):
+                    if self.preview is not None:
+                        # Even the response headers may block.
+                        self.preview.start()
+                    await super().stream_response(send)
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await join(asyncio.create_task(self._close()))
+
+
+def _delivery_check(access, owner, model):
+    if not isinstance(access, OwnerReportAccess) or model is None:
+        return access.check if access is not None else None
+
+    # Author rights alone do not confer access to a role-managed connection.
+    revision = None
+
+    def check():
+        nonlocal revision
         try:
-            with anyio.fail_after(self.lifetime_seconds):
-                await super().stream_response(send)
-        finally:
-            # A suspended generator may own a database cursor even though no
-            # database call is currently running. Never rely on generator GC.
-            with anyio.CancelScope(shield=True):
-                await self.body_iterator.aclose()
+            profile = access.get(owner, model.connection_id)
+        except ConnectionNotFoundError as error:
+            raise ApiProblem(403, "report_access_revoked", "Your report access has been removed.") from error
+        if (profile.owner_id != (model.connection_owner_id or owner) or profile.database != model.database
+                or (revision is not None and profile.revision != revision)):
+            raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
+        revision = profile.revision
+    return check
+
+
+async def _deliver(preview, check):
+    async with aclosing(aiter(preview)) as frames:
+        async for frame in frames:
+            if check is not None:
+                try:
+                    await run_native(check)
+                except Exception as error:
+                    # Do not send even the buffered plan, execution ID or tile
+                    # name. Stop and join the source before reporting denial.
+                    await join(asyncio.create_task(preview.close()))
+                    yield encode(_failure(error, None))
+                    yield encode({"type": "end"})
+                    return
+            yield frame
+
+
+async def _csv(source, check, page_bytes):
+    header = False
+    async with aclosing(source):
+        async for event in source:
+            if event["type"] == "error":
+                # A partial CSV must never look like a successful download.
+                raise RuntimeError(event["message"])
+            if event["type"] != "rows":
+                continue
+            buffer = io.StringIO(newline="")
+            writer = csv.writer(buffer)
+            if not header:
+                writer.writerow([column["name"] for column in event["columns"]])
+                header = True
+            for row in event["rows"]:
+                writer.writerow([_csv_value(value) for value in row])
+            chunk = buffer.getvalue().encode("utf-8")
+            buffer.close()
+            if len(chunk) > 2 * page_bytes + delivery.METADATA_BYTES:
+                raise RuntimeError("Report export exceeded the batch limit.")
+            if check is not None:
+                await run_native(check)
+            yield chunk
+            del chunk
 
 
 def response(services, owner, model, tiles, errors=(), *, export=False):
-    async def body():
-        source = events(services, owner, model, tiles, errors, export=export)
-        header = False
-        try:
-            async for event in source:
-                if not export:
-                    yield encode(event)
-                elif event["type"] == "error":
-                    # Fail the HTTP stream rather than producing a seemingly
-                    # successful but incomplete CSV file.
-                    raise RuntimeError(event["message"])
-                elif event["type"] == "rows":
-                    buffer = io.StringIO(newline="")
-                    writer = csv.writer(buffer)
-                    if not header:
-                        writer.writerow([column["name"] for column in event["columns"]])
-                        header = True
-                    for row in event["rows"]:
-                        writer.writerow([_csv_value(value) for value in row])
-                    yield buffer.getvalue().encode("utf-8")
-        finally:
-            await source.aclose()
+    check = _delivery_check(getattr(services, "report_access", None), owner, model)
+    source = events(services, owner, model, tiles, errors, export=export, check=check)
+    policy = getattr(getattr(services, "admin_config", None), "console_results", None)
+    page_bytes = (policy or ConsoleResultPolicy()).page_memory_bytes
     headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
     if export:
         headers["Content-Disposition"] = 'attachment; filename="schemer-full-results.csv"'
         headers["X-Schemer-Snapshot"] = "fresh"
-    return ReportStreamingResponse(body(), lifetime_seconds=EXPORT_SECONDS if export else STREAM_SECONDS, media_type="text/csv" if export else "application/x-ndjson", headers=headers)
+        return ReportStreamingResponse(
+            _csv(source, check, page_bytes), lifetime_seconds=EXPORT_SECONDS,
+            budget=delivery.EXPORTS, size=6 * page_bytes + 2 * delivery.METADATA_BYTES,
+            preview=None, media_type="text/csv", headers=headers)
+    preview = delivery.Preview(source, len(tiles), LIMITS, page_bytes)
+    return ReportStreamingResponse(
+        _deliver(preview, check), lifetime_seconds=STREAM_SECONDS,
+        budget=delivery.PREVIEWS, size=preview.size, preview=preview,
+        media_type="application/x-ndjson", headers=headers)
 
 
 def _csv_value(value):

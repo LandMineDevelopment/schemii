@@ -217,6 +217,21 @@ def test_cancellation_during_fetch_joins_worker_and_closes():
 def test_asgi_transport_failures_release_source(monkeypatch, spec_version, failure):
     console, services, model = setup([[[1]], [[2]]])
     monkeypatch.setattr(streaming, "STREAM_SECONDS", .05)
+    # A stalled send alone no longer keeps a source alive. Make the *fetch*
+    # block so every transport failure must still interrupt and join it.
+    release = threading.Event()
+    fetch = console.page
+
+    def page(*args):
+        if args[-1]:
+            assert release.wait(1)
+        return fetch(*args)
+
+    def cancel(*args):
+        console.cancelled = True
+        release.set()
+
+    console.page, console.cancel = page, cancel
 
     async def run():
         rows_sent = asyncio.Event()
@@ -231,13 +246,12 @@ def test_asgi_transport_failures_release_source(monkeypatch, spec_version, failu
                 await asyncio.Event().wait()
 
         async def receive():
-            if failure == "disconnect" and spec_version == "2.3":
+            if failure == "disconnect":
                 await rows_sent.wait()
                 return {"type": "http.disconnect"}
             await asyncio.Event().wait()
 
-        # ASGI2.4 reports disconnect through send(), not receive(). A blocked
-        # send still falls under the same overall response deadline.
+        # A stalled send can be interrupted by receive even on ASGI 2.4.
         try:
             await report({"type": "http", "asgi": {"spec_version": spec_version}}, receive, send)
         except (OSError, TimeoutError):
@@ -246,6 +260,7 @@ def test_asgi_transport_failures_release_source(monkeypatch, spec_version, failu
             from starlette.requests import ClientDisconnect
             assert isinstance(error, ClientDisconnect)
         assert rows_sent.is_set()
+        assert report.budget.active == report.budget.reserved == 0
         assert console.cancelled
         assert console.closed == ["result"]
 
@@ -579,3 +594,31 @@ def test_multi_result_cleanup_propagates_unknown_failures(operation):
         ["first", "second"] if operation == "cancel" else ["first"]
     )
     assert console.cancelled
+
+
+def test_delivery_joins_failed_close_once_and_recovers_capacity():
+    console, services, model, tiles = setup_multi_result()
+    close = console.close_result
+
+    def fail_after_close(*args):
+        close(*args)
+        if args[-1] == "first":
+            raise RuntimeError("private close failure")
+
+    console.close_result = fail_after_close
+
+    async def run():
+        report = streaming.response(services, "owner", model, tiles)
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        with pytest.raises(RuntimeError, match="private close failure"):
+            await report.stream_response(send)
+        assert_results_released_once(console)
+        assert report.budget.active == report.budget.reserved == 0
+        assert all(frame.get("more_body", True) for frame in sent)
+        assert b"private" not in b"".join(frame.get("body", b"") for frame in sent)
+
+    asyncio.run(run())
