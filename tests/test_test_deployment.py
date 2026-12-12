@@ -187,7 +187,8 @@ def test_both_pi_services_build_from_current_sources_without_archive_exceptions(
         for source in shlex.split(line)[1:-1]
     }
     assert sources == {
-        "ai/prototype/package*.json",
+        "ai/prototype/package.json",
+        "ai/prototype/package-lock.json",
         "ai/prototype/*.js",
         "ai/prototype/test/",
     }

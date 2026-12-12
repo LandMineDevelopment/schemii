@@ -9,13 +9,18 @@ import json
 from pathlib import Path
 import re
 
+DEPENDENCY_INPUTS = (
+    "pyproject.toml",
+    "constraints.docker.txt",
+    "ai/prototype/package.json",
+    "ai/prototype/package-lock.json",
+)
 INPUTS = (
+    *DEPENDENCY_INPUTS,
     "Dockerfile",
     "README.md",
     "LICENSE",
     "compose.test.yaml",
-    "pyproject.toml",
-    "constraints.docker.txt",
     "dev/runtime-contract.json",
     "dev/runtime_manifest.py",
     "dev/schemii.toml",
@@ -23,8 +28,6 @@ INPUTS = (
     "start.sh",
     "dev/instances.sh",
     "ai/prototype/Dockerfile",
-    "ai/prototype/package.json",
-    "ai/prototype/package-lock.json",
 )
 PREFIXES = ("src", "ai/prototype", "dev/postgres")
 
@@ -69,6 +72,10 @@ def manifest(root: Path, commit: str) -> dict:
         hashes[str(path.relative_to(root))] = hashlib.sha256(
             path.read_bytes()
         ).hexdigest()
+    # Refuse to stamp a build with a contract for a different dependency graph.
+    dependency_hashes = {name: hashes[name] for name in DEPENDENCY_INPUTS}
+    if dependency_hashes != contract["dependency_inputs"]:
+        raise ValueError("Dependency inputs differ from the runtime contract")
     return {
         "schema": 1,
         "platform": "docker",

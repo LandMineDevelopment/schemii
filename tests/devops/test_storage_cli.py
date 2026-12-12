@@ -66,7 +66,7 @@ def test_unsupported_profile_and_private_error_output(tmp_path, capsys):
 def test_documented_help_and_no_default_connection():
     script = Path(storage.__file__)
     result = subprocess.run(
-        [sys.executable, str(script), "--help"],
+        [sys.executable, "-S", str(script), "--help"],
         capture_output=True,
         text=True,
         env={k: v for k, v in os.environ.items() if not k.startswith("PG")},
@@ -104,7 +104,7 @@ def test_commit_acknowledgement_loss_requires_reconciliation(
     monkeypatch.setattr(
         storage, "connection_config", lambda _path: {"dbname": "devops_analytics_test"}
     )
-    monkeypatch.setattr(storage.psycopg, "connect", lambda **_kw: Connection())
+    monkeypatch.setattr(psycopg, "connect", lambda **_kw: Connection())
     monkeypatch.setattr(storage, "operate", operated)
     assert (
         storage.main(
