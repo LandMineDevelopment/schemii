@@ -16,10 +16,11 @@ export function refreshModelLibraryActions() {
   if (!document.getElementById("model-library")?.open) return;
   for (const refresh of refreshActions) refresh();
 }
-export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete = () => true, onAssistant = null } = {}) {
+export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete = () => true, onAssistant = null, openError = "" } = {}) {
   libraryRequest?.abort();
   libraryRequest = new AbortController();
   const { signal } = libraryRequest;
+  const refreshLibrary = error => openModelLibrary(onOpen, { onDeleted, canDelete, onAssistant, openError: error });
   refreshActions = [];
   const dialog = document.getElementById("model-library"), content = document.getElementById("library-content");
   dialog.addEventListener("close", () => {
@@ -28,26 +29,39 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
     refreshActions = [];
     disposeSelects(content);
   }, { signal });
-  disposeSelects(content); content.replaceChildren(element("p", { text: "Loading your models and connections…", attrs: { role: "status" } }));
+  const loading = element("p", { text: "Loading your models and connections…", attrs: { role: "status" } });
+  const alert = element("p", { className: "warning", text: openError, attrs: { role: "alert" } });
+  disposeSelects(content);
+  content.replaceChildren(alert, loading);
+  if (openError) dialog.scrollTop = 0;
   if (!dialog.open) dialog.showModal();
   try {
     const [{ models }, { connections }] = await Promise.all([requestJson(`${API}/models`, { signal }), requestJson("/api/v1/connections?product=schemoo", { signal })]);
     if (signal.aborted || !dialog.open) return;
-    content.replaceChildren();
+    loading.remove();
     const status = element("p", { className: "hint", attrs: { role: "status" } });
     let selection = 0;
     const choose = async (model, created = false) => {
       if (signal.aborted || !dialog.open) return;
       const ticket = ++selection;
+      alert.textContent = "";
       status.textContent = `Opening ${model.name}…`;
       try {
         const opened = await onOpen(model.id, { source: model, created: created ? model : null, signal });
         if (signal.aborted || !dialog.open || ticket !== selection) return;
         if (opened !== false) dialog.close();
-        else if (created) await openModelLibrary(onOpen, { onDeleted, canDelete, onAssistant });
+        else if (created) await refreshLibrary();
         else status.textContent = "";
       } catch (error) {
-        if (!signal.aborted && ticket === selection) status.textContent = error.message;
+        if (signal.aborted || !dialog.open || ticket !== selection) return;
+        // The write committed. Show the saved record even if its fresh
+        // catalog is unavailable, and never repeat the create on recovery.
+        if (created) await refreshLibrary(`“${model.name}” was saved but could not be opened. ${error.message}`);
+        else {
+          status.textContent = "";
+          alert.textContent = error.message;
+          dialog.scrollTop = 0;
+        }
       }
     };
     if (!models.length && onAssistant) {
@@ -98,8 +112,7 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
             });
             if (copied) await choose(copied, true);
           } catch (error) {
-            const target = content.querySelector('[role="status"]');
-            if (target) target.textContent = error.message;
+            if (!signal.aborted) status.textContent = error.message;
           } finally { copying = false; duplicate.disabled = !canDelete(model); }
         };
         let deleting = false;
@@ -120,7 +133,7 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
       }
       const refresh = createIconButton({ icon: "refresh", label: "Refresh models" });
       refresh.title = "Refresh models";
-      refresh.onclick = () => openModelLibrary(onOpen, { onDeleted, canDelete, onAssistant });
+      refresh.onclick = () => refreshLibrary();
       content.append(element("div", { className: "model-list-heading" }, [element("h3", { text: "Your saved models" }), refresh]), list);
     } else content.append(element("p", { className: "hint", text: "No saved models yet. Create one from an existing PostgreSQL connection. This does not change the database." }));
     if (!connections.length) { content.append(element("p", { text: "Add a PostgreSQL connection in Schemii first." }), element("a", { text: "Open Schemii", attrs: { href: "/" } }), status); return; }
@@ -149,17 +162,22 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
     form.append(element("h3", { text: "Create a model" }), element("label", { className: "stack" }, ["Model name", name]), element("label", { className: "stack" }, ["Connection", connection]), namespaceHost, create);
     form.onsubmit = async event => {
       event.preventDefault(); if (form.inert || !connectionId || !namespace || !name.value.trim()) return;
+      const ticket = selection;
       form.inert = true; status.textContent = "Inspecting source and creating model…";
       try {
         const catalog = await requestJson(`${API}/catalog?connection_id=${encodeURIComponent(connectionId)}&namespace=${encodeURIComponent(namespace)}`, { timeoutMs: 30000, signal });
-        if (signal.aborted || !dialog.open) return;
+        if (signal.aborted || !dialog.open || selection !== ticket) return;
         if (!catalog.tables.length) throw new Error("This schema has no visible tables to model.");
         const parts = splitDraft(importedDraft(catalog));
         const model = await requestJson(`${API}/models`, { method: "POST", body: { name: name.value.trim(), connectionId, namespace, ...parts, catalogFingerprint: catalog.fingerprint }, timeoutMs: 30000 });
-        await choose(model, true);
-      } catch (error) { status.textContent = error.message; }
+        if (ticket === selection) await choose(model, true);
+      } catch (error) { if (ticket === selection) status.textContent = error.message; }
       finally { form.inert = false; }
     };
     content.append(form, status);
-  } catch (error) { if (!signal.aborted && dialog.open) content.replaceChildren(element("p", { className: "warning", text: error.message })); }
+  } catch (error) {
+    if (signal.aborted || !dialog.open) return;
+    loading.remove();
+    alert.textContent = [openError, error.message].filter(Boolean).join(" ");
+  }
 }

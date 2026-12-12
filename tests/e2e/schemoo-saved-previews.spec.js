@@ -108,6 +108,23 @@ test("duplicate a saved model with independent layout, rules and named previews"
   expect((await request.get(url)).ok()).toBe(true);
 });
 
+test("a committed copy remains visible when its catalog fails to open", async ({ page, request }) => {
+  const source = await (await request.get(`/api/v1/schemoo/models/${modelId}`)).json();
+  await page.goto("/schemoo");
+  await page.getByRole("button", { name: `Duplicate model ${source.name}`, exact: true }).click();
+  await page.route("**/api/v1/schemoo/catalog?*", route => route.fulfill({
+    status: 503, json: { error: { message: "Catalog unavailable" } },
+  }), { times: 1 });
+  const response = page.waitForResponse(r => r.url().endsWith(`/${modelId}/duplicate`));
+  await page.getByRole("button", { name: "Create copy", exact: true }).click();
+  const copied = await (await response).json();
+  copiedModelId = copied.id;
+  const library = page.locator("#model-library");
+  await expect(library.getByRole("alert")).toContainText("was saved but could not be opened. Catalog unavailable");
+  await library.locator(".model-option").filter({ hasText: copied.name }).click();
+  await expect(page).toHaveURL(new RegExp(copied.id));
+});
+
 async function saveAs(page, name) {
   await page.getByRole("button", { name: "Save preview as", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Save preview as", exact: true });
