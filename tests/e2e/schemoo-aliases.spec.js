@@ -81,6 +81,7 @@ test("creating and deleting aliases preserves the user's zoom and pan", async ({
   await expect(page.locator(".sc-node")).toHaveCount(13);
   await expect(page.locator("#plan-status")).not.toHaveText("Checking model and required parameters…");
   await expect(stage).toHaveAttribute("style", view);
+  await page.getByRole("button", { name: "Close inspector", exact: true }).click();
   await page.getByRole("button", { name: "Fit model", exact: true }).click();
   await expect(stage).not.toHaveAttribute("style", view);
 });
