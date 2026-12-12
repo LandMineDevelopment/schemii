@@ -19,17 +19,20 @@ def _enabled(request):
     return auth if auth is not None and auth.enabled else None
 
 
-def available_dashboards(request, actor):
-    services = request.app.state.services
+def available_dashboards(request, actor, *, summary=False):
+    repository = request.app.state.services.dashboards
     auth = _enabled(request)
     author = auth is None or {"schemer:access", "schemer:author"}.issubset(auth.capabilities(actor))
-    dashboards = {item.id: item for item in services.dashboards.list(actor)} if author else {}
+    owned = repository.list(actor, summary=summary) if author else []
+    dashboards = {item.id: item for item in owned}
     if auth:
-        for grant in auth.dashboard_grants(actor):
-            try:
-                item = services.dashboards.get(grant["owner_id"], grant["dashboard_id"])
-            except DashboardNotFoundError:
-                continue
+        # Deduplicate library entries only. Opening still checks all current
+        # roles for ambiguity and binds the selected role to its connection.
+        keys = dict.fromkeys(
+            (grant["owner_id"], grant["dashboard_id"])
+            for grant in auth.dashboard_grants(actor) if grant["dashboard_id"] not in dashboards
+        )
+        for item in repository.shared(keys, summary=summary):
             dashboards.setdefault(item.id, item)
     return list(dashboards.values())
 
@@ -86,7 +89,7 @@ class ReportAccess:
             if dashboard_revision is None:
                 raise DashboardNotFoundError("Dashboard was not found")
         else:
-            dashboard_revision = self.services.dashboards.get(self.grant["owner_id"], self.resource_id).revision
+            dashboard_revision = self.services.dashboards.revision(self.grant["owner_id"], self.resource_id)
         if dashboard_revision != self.dashboard.revision:
             raise ApiProblem(409, "dashboard_revision_conflict", "The dashboard changed. Reload the report.")
 

@@ -123,15 +123,11 @@ def validate_dashboard(services, owner, body):
 
 
 @router.get("")
-def list_dashboards(request: Request, principal: Principal = Depends(get_current_principal)):
+def list_dashboards(request: Request, principal: Principal = Depends(get_current_principal),
+                    summary: bool = False) -> dict:
+    """With summary=true, return only id, name and tileCount for every entry."""
     with dashboard_errors():
-        actor = principal.user_id
-        auth = getattr(request.app.state, "auth", None)
-        author = not auth or not auth.enabled or {"schemer:access", "schemer:author"}.issubset(auth.capabilities(actor))
-        summary = {"id": True, "name": True, "revision": True, "tiles": {"__all__": {"id", "title", "kind"}}}
-        return {"dashboards": [d.model_dump(mode="json", by_alias=True,
-                               include=None if author and d.owner_id == actor else summary)
-                               for d in available_dashboards(request, actor)]}
+        return {"dashboards": available_dashboards(request, principal.user_id, summary=summary)}
 
 
 @router.post("", response_model=Dashboard, status_code=201)

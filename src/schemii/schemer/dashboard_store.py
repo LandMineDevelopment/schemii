@@ -7,7 +7,9 @@ import secrets
 from psycopg.types.json import Jsonb
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.schemoo.store import ModelNotFoundError
-from .dashboard_models import Dashboard, DashboardCreate, DashboardUpdate
+from .dashboard_models import (
+    Dashboard, DashboardCreate, DashboardSummary, DashboardUpdate, SharedDashboardSummary,
+)
 
 
 class DashboardNotFoundError(RuntimeError):
@@ -52,15 +54,35 @@ class InMemoryDashboardRepository:
         if models is not None:
             models._dashboards = self
 
-    def list(self, owner):
+    @staticmethod
+    def _summary(item):
+        return DashboardSummary(id=item.id, name=item.name, tile_count=len(item.tiles))
+
+    def list(self, owner, *, summary=False):
         with self._lock:
-            return [v.model_copy(deep=True) for (o, _), v in self._records.items() if o == owner]
+            return [self._summary(v) if summary else v.model_copy(deep=True)
+                    for (o, _), v in self._records.items() if o == owner]
+
+    def shared(self, keys, *, summary=False):
+        with self._lock:
+            items = (self._records[key] for key in keys if key in self._records)
+            if summary:
+                return [self._summary(item) for item in items]
+            return [SharedDashboardSummary.model_validate(item, from_attributes=True) for item in items]
+
+    def _record(self, owner, dashboard_id):
+        try:
+            return self._records[owner, dashboard_id]
+        except KeyError:
+            raise DashboardNotFoundError("Dashboard was not found") from None
+
+    def revision(self, owner, dashboard_id):
+        with self._lock:
+            return self._record(owner, dashboard_id).revision
 
     def get(self, owner, dashboard_id):
         with self._lock:
-            if (owner, dashboard_id) not in self._records:
-                raise DashboardNotFoundError("Dashboard was not found")
-            return self._records[owner, dashboard_id].model_copy(deep=True)
+            return self._record(owner, dashboard_id).model_copy(deep=True)
 
     def create(self, owner, request):
         request = DashboardCreate.model_validate(request)
@@ -93,6 +115,14 @@ class InMemoryDashboardRepository:
 
 
 class PostgresDashboardRepository:
+    _SUMMARY = "d.id, d.name, jsonb_array_length(d.tiles) AS tile_count"
+    _SHARED = """
+        d.id, d.name, d.revision,
+        ARRAY(SELECT jsonb_build_object('id', tile->>'id', 'title', tile->>'title', 'kind', tile->>'kind')
+              FROM jsonb_array_elements(d.tiles) WITH ORDINALITY AS t(tile, ordinal)
+              ORDER BY ordinal) AS tiles
+    """
+
     def __init__(self, connection_factory):
         self._factory = connection_factory
 
@@ -116,10 +146,27 @@ class PostgresDashboardRepository:
             raise DashboardNotFoundError("Dashboard was not found")
         return Dashboard.model_validate(row)
 
-    def list(self, owner):
+    def list(self, owner, *, summary=False):
+        columns, model = (self._SUMMARY, DashboardSummary) if summary else ("d.*", Dashboard)
         with self._transaction() as cursor:
-            cursor.execute("SELECT * FROM schemer.dashboards WHERE owner_id=%s ORDER BY created_at,id", (owner,))
-            return [Dashboard.model_validate(row) for row in cursor.fetchall()]
+            cursor.execute(f"SELECT {columns} FROM schemer.dashboards d WHERE owner_id=%s ORDER BY created_at,id",
+                           (owner,))
+            return [model.model_validate(row) for row in cursor.fetchall()]
+
+    def shared(self, keys, *, summary=False):
+        """Match exact granted pairs in grant order, skipping deleted dashboards."""
+        if not keys:
+            return []
+        columns, model = (self._SUMMARY, DashboardSummary) if summary else (self._SHARED, SharedDashboardSummary)
+        owners, ids = zip(*keys)
+        with self._transaction() as cursor:
+            cursor.execute(f"""
+                SELECT {columns}
+                FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY AS g(owner_id, dashboard_id, ordinal)
+                JOIN schemer.dashboards d ON d.owner_id = g.owner_id AND d.id = g.dashboard_id
+                ORDER BY g.ordinal
+            """, (list(owners), list(ids)))
+            return [model.model_validate(row) for row in cursor.fetchall()]
 
     def get(self, owner, dashboard_id):
         with self._transaction() as cursor:

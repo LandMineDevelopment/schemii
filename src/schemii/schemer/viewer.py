@@ -121,6 +121,11 @@ def viewer_dashboard(services, actor, dashboard):
     """Use one current grant-scoped catalog for both the dashboard and assistant controls."""
     model = load_model(services, actor, dashboard.model_id)
     catalog = model_catalog(services, actor, model, fresh=True)
+    return project_viewer_dashboard(model, dashboard, catalog)
+
+
+def project_viewer_dashboard(model, dashboard, catalog):
+    """Project the report and its controls against the same authorized catalog."""
     scopes = viewer_scopes(model, dashboard, catalog)
     fields = _viewer_fields(model.definition, catalog)
     exposed = model.definition.exposedFields
