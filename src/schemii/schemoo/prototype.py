@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from functools import cached_property
 import math
 import re
 from uuid import UUID
@@ -132,7 +133,8 @@ class _Model:
         self.column_details = {table["name"]: {column["name"]: column for column in table["columns"]} for table in catalog["tables"]}
         self.table_details = {table["name"]: table for table in catalog["tables"]}
         self.nodes = {}
-        for node in _list(request.get("nodes", [{"id": name, "table": name} for name in self.tables]), "Nodes", 100):
+        nodes = request["nodes"] if "nodes" in request else [{"id": name, "table": name} for name in self.tables]
+        for node in _list(nodes, "Nodes", 100):
             key = _id(node.get("id"), "Node ID")
             if key in self.nodes or not isinstance(node.get("table"), str) or node["table"] not in self.tables:
                 raise ValueError("Model nodes need unique IDs and known physical tables.")
@@ -303,11 +305,43 @@ class _SelectedScope:
     enabled: bool
 
 
+class PreparedPreview:
+    """Graph facts for one catalog and authored definition, never query inputs."""
+
+    def __init__(self, catalog: dict, rules: dict):
+        self.catalog = catalog
+        self.model = _Model(catalog, rules)
+        self.cycle_edges = self.model.cycles()
+        self._routes = {}
+        self._relationships = {key: rules[key] for key in ("edges", "relationships") if key in rules}
+
+    def paths_from(self, root):
+        if root not in self._routes:
+            self._routes[root] = _traverse_model(self.model, root)
+        return self._routes[root]
+
+    @cached_property
+    def physical(self):
+        # All ordinary edges were checked to have physical endpoints. Summary
+        # subqueries must still exclude calculated nodes from field validation.
+        nodes = [node for key, node in self.model.nodes.items() if key not in self.model.derived]
+        return PreparedPreview(self.catalog, {"nodes": nodes, **self._relationships})
+
+    def compile(self, request, *, outputs=None, output_labels=None, bounded=True, today=None,
+                participation_fields=None, scope_outer_nodes=None):
+        validated = _validate_preview_request(
+            self, request, today=today, participation_fields=participation_fields,
+            scope_outer_nodes=scope_outer_nodes,
+        )
+        return _PreviewCompiler(
+            _plan_preview(validated), outputs=outputs, output_labels=output_labels, bounded=bounded,
+        ).compile()
+
+
 @dataclass
 class _ValidatedPreview:
-    catalog: dict
+    prepared: PreparedPreview
     request: dict
-    model: _Model
     root: str
     fields: list[dict]
     limit: int
@@ -417,7 +451,7 @@ def _path_nodes(
 
 
 def _validate_preview_request(
-    catalog: dict,
+    prepared: PreparedPreview,
     request: dict,
     *,
     today: str | None,
@@ -425,12 +459,11 @@ def _validate_preview_request(
     scope_outer_nodes: Collection[str] | None,
 ) -> _ValidatedPreview:
     """Validate request shape and resolve authored scope alternatives."""
-    model = _Model(catalog, request)
-    cycle_edges = model.cycles()
-    if cycle_edges:
+    model = prepared.model
+    if prepared.cycle_edges:
         raise ModelValidationError(
             "Enabled relationships contain cycles or ambiguous paths. Disable cycle edges or create separate aliases.",
-            cycleEdges=cycle_edges,
+            cycleEdges=list(prepared.cycle_edges),
         )
     root = request.get("root")
     if not isinstance(root, str) or root not in model.nodes:
@@ -501,9 +534,8 @@ def _validate_preview_request(
         selected_scopes.append(_SelectedScope(scope, alternative, selection, conditions, enabled))
 
     return _ValidatedPreview(
-        catalog=catalog,
+        prepared=prepared,
         request=request,
-        model=model,
         root=root,
         fields=fields,
         limit=limit,
@@ -558,7 +590,8 @@ def _resolve_scope_participation(
             if domain is not None:
                 if not isinstance(domain, dict) or not isinstance(domain.get("table"), str) or not isinstance(domain.get("column"), str):
                     raise ValueError("Choose a domain value column in the parameter setup.")
-                domain_columns = validated.model.tables.get(domain_table(domain, validated.model.nodes.values()), set())
+                model = validated.prepared.model
+                domain_columns = model.tables.get(domain_table(domain, model.nodes.values()), set())
                 label_column = domain.get("labelColumn", "")
                 if not isinstance(label_column, str) or domain["column"] not in domain_columns or (label_column and label_column not in domain_columns):
                     raise ValueError("The parameter domain references an unknown source column or display label.")
@@ -618,8 +651,8 @@ def _resolve_scope_participation(
 
 def _plan_preview(validated: _ValidatedPreview) -> _PreviewPlan:
     """Plan relation participation, active scopes, and stable aliases."""
-    model, root = validated.model, validated.root
-    parents = _traverse_model(model, root)
+    model, root = validated.prepared.model, validated.root
+    parents = validated.prepared.paths_from(root)
     participating = {root, *(model.validate(field) for field in validated.participation_fields)}
     participating.update(validated.report_condition_nodes)
     participating.update(item["table"] for item in validated.row_filters)
@@ -673,7 +706,7 @@ class _PreviewCompiler:
     def __init__(self, plan: _PreviewPlan, *, outputs=None, output_labels=None, bounded=True):
         self.plan = plan
         self.validated = plan.validated
-        self.model = self.validated.model
+        self.model = self.validated.prepared.model
         self.outputs = outputs
         self.output_labels = output_labels
         self.bounded = bounded
@@ -742,8 +775,6 @@ class _PreviewCompiler:
         owner = definition["source"]
         needed = {field["column"] for field in self.validated.fields if field["table"] == node}
         outputs = [output for output in definition["outputs"] if output["id"] in needed]
-        base_nodes = [value for key, value in model.nodes.items() if key not in model.derived]
-        base_edges = [value for value in request.get("edges", []) if value.get("source") not in model.derived and value.get("target") not in model.derived]
         inner_fields = [{"table": owner, "column": name} for name in definition["groupBy"]]
         labels = {index: name for index, name in enumerate(definition["groupBy"])}
         operations = {}
@@ -754,24 +785,15 @@ class _PreviewCompiler:
             labels[index] = output["id"]
         inner_request = {
             **request,
-            "nodes": base_nodes,
             "root": owner,
             "fields": inner_fields,
             "filters": [],
             "reportFilters": [],
         }
-        if "edges" in request:
-            inner_request["edges"] = base_edges
         # A single summary may follow a chain (owner -> facts -> lookup), but
         # two independent contributing branches would multiply its inputs.
-        base_model = _Model(self.validated.catalog, inner_request)
-        routes, queue = {owner: None}, deque([owner])
-        while queue:
-            previous = queue.popleft()
-            for other, edge in base_model.graph[previous]:
-                if other not in routes:
-                    routes[other] = (previous, edge)
-                    queue.append(other)
+        physical = self.validated.prepared.physical
+        routes = physical.paths_from(owner)
         contributor_paths = []
         for output in outputs:
             contributor = output.get("nodeId", owner)
@@ -781,7 +803,7 @@ class _PreviewCompiler:
             while contributor != owner:
                 route.add(contributor)
                 previous, edge_id = routes[contributor]
-                if definition.get("connection") and contributor != base_model.edges[edge_id]["target"]:
+                if definition.get("connection") and contributor != physical.model.edges[edge_id]["target"]:
                     raise ValueError("Summary lookups must not multiply source records. Summarize the many-side source separately before connecting its result.")
                 contributor = previous
             contributor_paths.append(route)
@@ -791,16 +813,12 @@ class _PreviewCompiler:
         for output, contributor_path in zip(outputs, contributor_paths):
             for extra in longest - contributor_path:
                 previous, edge_id = routes[extra]
-                edge = base_model.edges[edge_id]
+                edge = physical.model.edges[edge_id]
                 if extra == edge["source"] and output["operation"] not in {"min", "max", "count_distinct"} and not output.get("distinct"):
                     raise ValueError("These outputs summarize different record grains. Use separate aggregate sources so related rows cannot multiply a count, total, or list.")
-        inner = compile_preview(
-            self.validated.catalog,
-            inner_request,
-            _outputs=operations,
-            _output_labels=labels,
-            _bounded=False,
-            _today=self.validated.today,
+        inner = physical.compile(
+            inner_request, outputs=operations, output_labels=labels,
+            bounded=False, today=self.validated.today,
         )
         self.aggregate_plans.append(inner)
         self.aggregate_relations[node] = "(\n" + inner["sql"].removesuffix(";") + "\n)"
@@ -809,7 +827,7 @@ class _PreviewCompiler:
     def relation(self, node: str) -> str:
         if node in self.model.derived:
             return self.compile_aggregate_relation(node)
-        namespace = self.validated.catalog.get("namespace", "public")
+        namespace = self.validated.prepared.catalog.get("namespace", "public")
         physical = f"{_identifier(namespace)}.{_identifier(self.model.nodes[node]['table'])}"
         clauses = self.plan.source_filters.get(node, [])
         return "(SELECT * FROM " + physical + " WHERE " + " AND ".join(
@@ -1035,10 +1053,11 @@ class _PreviewCompiler:
             if output.aggregated
             else "Joined detail rows (related records can repeat root rows)"
         )
+        used_nodes = self.plan.participating | self.plan.outer
         used_relationships = [
             self.plan.parents[node][1]
             for node in self.plan.parents
-            if node != self.validated.root and node in self.plan.participating | self.plan.outer
+            if node != self.validated.root and node in used_nodes
         ]
         required_nodes = [node for node in self.plan.parents if node in self.plan.participating]
         active_scopes = list(self.plan.active_scopes)
@@ -1081,17 +1100,7 @@ def compile_preview(
     _scope_outer_nodes: Collection[str] | None = None,
 ) -> dict:
     """Validate, plan participation, then compile a bounded semantic preview."""
-    validated = _validate_preview_request(
-        catalog,
-        request,
-        today=_today,
-        participation_fields=_participation_fields,
-        scope_outer_nodes=_scope_outer_nodes,
+    return PreparedPreview(catalog, request).compile(
+        request, outputs=_outputs, output_labels=_output_labels, bounded=_bounded,
+        today=_today, participation_fields=_participation_fields, scope_outer_nodes=_scope_outer_nodes,
     )
-    plan = _plan_preview(validated)
-    return _PreviewCompiler(
-        plan,
-        outputs=_outputs,
-        output_labels=_output_labels,
-        bounded=_bounded,
-    ).compile()

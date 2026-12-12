@@ -6,7 +6,7 @@ from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemoo.models import ExploreState
 from schemii.schemoo.derived import type_family
 from schemii.schemoo.routes import api_errors
-from schemii.schemoo.service import load_model, model_catalog, plan_query
+from schemii.schemoo.service import QueryPlanner, load_model, model_catalog
 from .time_analysis import validate_time_analysis
 from .viewer import viewer_dashboard
 from .access import available_dashboards, owned_report_services, prepare_dashboard
@@ -82,6 +82,7 @@ def validate_dashboard(services, owner, body):
     # Saving is independent of runtime slicer values. The real query keeps every
     # model scope; this validation copy only checks authored fields and filters.
     definition = model.definition.model_copy(update={"scopes": []})
+    planner = QueryPlanner(catalog, definition, model.catalog_fingerprint)
     nodes = {node.id: node for node in model.definition.nodes}
     tables = {table["name"]: table for table in catalog["tables"]}
 
@@ -107,8 +108,8 @@ def validate_dashboard(services, owner, body):
             raise ValueError("Tile selections may only override required source-conditional model filters")
         for fields in (tile.dimensions + tile.measures, tile.detail_fields):
             if fields:
-                plan_query(catalog, definition, ExploreState(root=definition.root, fields=fields,
-                    reportFilters=tile.report_filters, limit=tile.limit), model.catalog_fingerprint)
+                planner.plan(ExploreState(root=definition.root, fields=fields,
+                                          reportFilters=tile.report_filters, limit=tile.limit))
         validate_time_analysis(tile, catalog, definition)
         for field in tile.measures:
             if tile.kind in {"bar", "line", "donut"} and field.aggregate not in {"count", "count_distinct"} and not numeric(field.table, field.column):

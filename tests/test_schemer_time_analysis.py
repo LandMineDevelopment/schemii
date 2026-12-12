@@ -38,6 +38,22 @@ def test_time_plan_is_unbounded_and_partitions_other_dimensions(context):
     assert parse_one(sql, read='postgres')
 
 
+def test_same_base_sql_keeps_calendar_settings_and_metadata_per_tile(context):
+    dashboard, tile, _ = timed(context, granularity="month", runningTotal=True)
+    weekly = tile.model_copy(update={"id": "weekly", "time_analysis": TimeAnalysis(
+        table="people", column="created_at", granularity="week")})
+    duplicate = tile.model_copy(update={"id": "duplicate"})
+    dashboard.tiles.extend([weekly, duplicate])
+    planning = queries.DashboardPlanning(None, None, dashboard)
+    monthly, weekly, copy = [queries.tile_plan(None, None, dashboard, item.id, planning=planning)[1]
+                             for item in dashboard.tiles]
+    assert monthly == copy
+    assert "DATE_TRUNC('MONTH'" in monthly["sql"] and "DATE_TRUNC('WEEK'" in weekly["sql"]
+    assert monthly["computedOutputs"] and not weekly["computedOutputs"]
+    monthly["computedOutputs"].clear()
+    assert copy["computedOutputs"]
+
+
 def test_week_sunday_and_prior_year_use_calendar_lookup(context):
     dashboard, tile, _ = timed(context, granularity='week', weekStart='sunday', comparison='prior_year')
     _, plan = queries.tile_plan(None, None, dashboard, tile.id)
