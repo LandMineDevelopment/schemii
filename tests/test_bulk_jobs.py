@@ -29,8 +29,6 @@ class Console:
 
     def _validate_settings_revision(self, owner, revision):
         assert revision == 1
-
-    def settings(self, owner):
         return SimpleNamespace(statement_limit=100)
 
 
@@ -274,7 +272,7 @@ def test_bounds_ownership_revision_and_delete():
     with pytest.raises(ApiProblem):
         service.get("other", WORKSPACE, job["id"])
     with pytest.raises(ApiProblem):
-        repo.change("other", WORKSPACE, job["id"])
+        repo.get("other", WORKSPACE, job["id"])
     with pytest.raises(ApiProblem, match="changed"):
         service.command(OWNER, WORKSPACE, job["id"], 99, "cancel")
     with pytest.raises(ApiProblem):
@@ -309,6 +307,7 @@ def test_resume_requires_reviewed_current_settings_and_workspace():
     def current_settings(owner, revision):
         if revision != 2:
             raise ApiProblem(409, "settings_changed", "Settings changed")
+        return SimpleNamespace(statement_limit=100)
     service.console._validate_settings_revision = current_settings
     with pytest.raises(ApiProblem, match="Settings changed"):
         service.command(OWNER, WORKSPACE, job["id"], paused["revision"], "resume", workspace_revision=1, settings_revision=1)
@@ -334,7 +333,10 @@ def test_global_worker_admission_precedes_persistence():
 def test_list_omits_sql_but_detail_retains_reviewed_batches():
     service, repo, gateway, job, body = setup_job()
     assert "sql" not in service.list(OWNER, WORKSPACE)["jobs"][0]["batches"][0]
+    original = repo.memory[job["id"]]
+    service.get(OWNER, WORKSPACE, job["id"])["batches"][0]["sql"] = "modified"
     assert service.get(OWNER, WORKSPACE, job["id"])["batches"][0]["sql"] == body.batches[0].sql
+    assert repo.memory[job["id"]] is original
 
 
 def test_workspace_deletion_is_blocked_until_queued_job_stops():

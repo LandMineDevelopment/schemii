@@ -228,11 +228,11 @@ class RawSessionService:
                 self.opening_finished.notify_all()
 
     def get(self, owner, workspace, session_id, validate_target=True):
-        self.reap()
         with self.lock:
             session = self.sessions.get(session_id)
-            if session is None or session["owner"] != owner or session["workspaceId"] != workspace:
-                raise ApiProblem(404, "console_session_not_found", "Database session closed or expired; uncommitted work was rolled back. Open a new session.")
+        if (session is None or session["owner"] != owner or session["workspaceId"] != workspace
+                or self._expire_idle(session)):
+            raise ApiProblem(404, "console_session_not_found", "Database session closed or expired; uncommitted work was rolled back. Open a new session.")
         if validate_target:
             self._validate_target(owner, workspace, session["target"])
         return session
@@ -490,12 +490,13 @@ class RawSessionService:
 
     def list_sessions(self, owner, workspace):
         self.console._require_workspace(owner, workspace)
-        self.reap()
         with self.lock:
             selected = tuple(s for s in self.sessions.values()
                              if s["owner"] == owner and s["workspaceId"] == workspace)
         sessions = []
         for session in selected:
+            if self._expire_idle(session):
+                continue
             try:
                 sessions.append(self.view(session))
             except ApiProblem as error:
@@ -579,17 +580,23 @@ class RawSessionService:
         with self.lock:
             sessions = tuple(self.sessions.values())
         for session in sessions:
-            # Recheck the deadline under the same lock used by claim/release:
-            # a session touched after registry selection must remain alive.
-            with session["signalLock"]:
-                if session["status"] != "open" or self._clock() - session["used"] < RAW_SESSION_IDLE_SECONDS:
-                    continue
-                if not session["operation"].acquire(blocking=False):
-                    continue
-                try:
-                    self._close_claimed(session)
-                finally:
-                    session["operation"].release()
+            self._expire_idle(session)
+
+    def _expire_idle(self, session):
+        # Polls only inspect their own session. Admission and maintenance still
+        # sweep all sessions. Recheck the deadline under the claim/release lock.
+        with session["signalLock"]:
+            if session["status"] == "closed":
+                return True
+            if session["status"] != "open" or self._clock() - session["used"] < RAW_SESSION_IDLE_SECONDS:
+                return False
+            if not session["operation"].acquire(blocking=False):
+                return False
+            try:
+                self._close_claimed(session)
+                return True
+            finally:
+                session["operation"].release()
 
     async def maintain(self, stop):
         """Sweep idle sessions without raw requests; stop waits for any sweep."""

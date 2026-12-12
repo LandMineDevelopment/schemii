@@ -58,6 +58,7 @@ from schemii.common.postgres.console.execution import ConsoleQueryResult
 from schemii.schemii.workspaces.store import (
     WorkspaceNotFoundError,
     WorkspaceRepository,
+    WorkspaceTarget,
 )
 
 from .repository import (
@@ -509,10 +510,7 @@ class ConsoleService:
             raise self._repository_error(error) from error
 
     def _require_workspace(self, owner_id: str, workspace_id: str) -> None:
-        try:
-            workspace = self._workspaces.get(owner_id, workspace_id)
-        except WorkspaceNotFoundError as error:
-            raise ConsoleServiceError(404, "workspace_not_found", str(error)) from error
+        workspace = self._workspace(owner_id, workspace_id)
         if not workspace.connection_id or not workspace.database or not workspace.namespace:
             raise ConsoleServiceError(
                 409,
@@ -1095,7 +1093,7 @@ class ConsoleService:
 
     def _owned_record(self, owner_id: str, execution_id: str) -> ConsoleExecutionRecord:
         try:
-            return self._repository.get(owner_id, execution_id)
+            return self._repository.get_receipt(owner_id, execution_id)
         except ConsoleRepositoryError as error:
             raise self._repository_error(error) from error
 
@@ -1497,20 +1495,18 @@ class ConsoleService:
     def _record_history(self, record: ConsoleExecutionRecord) -> None:
         if self._query_history_limit == 0 or record.execution.workspace_id is None:
             return
-        ran_at = self._clock()
-        for statement in record.statements:
-            try:
-                self._repository.record_history(
-                    record.owner_id,
-                    record.execution.workspace_id,
-                    statement,
-                    ran_at,
-                    self._query_history_limit,
-                )
-            except ConsoleRepositoryError:
-                # History is convenience state and must never prevent PostgreSQL
-                # execution after the authoritative target accepted the request.
-                return
+        try:
+            self._repository.record_history(
+                record.owner_id,
+                record.execution.workspace_id,
+                record.statements,
+                self._clock(),
+                self._query_history_limit,
+            )
+        except ConsoleRepositoryError:
+            # History is convenience state and must never prevent PostgreSQL
+            # execution after the authoritative target accepted the request.
+            return
 
     def _retain_results(
         self,
@@ -2028,9 +2024,9 @@ class ConsoleService:
             })
         return ConsoleServiceError(502, error.code, str(error))
 
-    def _workspace(self, owner_id: str, workspace_id: str):
+    def _workspace(self, owner_id: str, workspace_id: str) -> WorkspaceTarget:
         try:
-            return self._workspaces.get(owner_id, workspace_id)
+            return self._workspaces.get_target(owner_id, workspace_id)
         except WorkspaceNotFoundError as error:
             raise ConsoleServiceError(404, "workspace_not_found", str(error)) from error
 
