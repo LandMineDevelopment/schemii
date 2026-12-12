@@ -6,11 +6,14 @@ change a required scope's correlation. They can repeat contributors, which is
 reported explicitly rather than implying a drill row count equals a measure.
 """
 
+from copy import deepcopy
+from functools import cached_property
+
 from sqlglot import exp, parse_one
 
 from schemii.common.api.errors import ApiProblem
 from schemii.schemoo.models import ExploreState
-from schemii.schemoo.service import document, load_model, model_catalog, plan_query
+from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
 from schemii.schemoo.prototype import _literal
 from .models import ReportQuery
 from .time_analysis import bucket_expression, compile_time_analysis, validate_time_analysis
@@ -34,6 +37,12 @@ class DashboardPlanning:
     def __init__(self, services, owner, dashboard):
         self.services, self.owner, self.dashboard = services, owner, dashboard
         self.model = self.catalog = self.catalog_error = None
+        self.rendered = {}
+
+    @cached_property
+    def planner(self):
+        model = self.load_model()
+        return QueryPlanner(self.model_catalog(), model.definition, model.catalog_fingerprint)
 
     def load_model(self):
         if self.model is None:
@@ -111,20 +120,44 @@ def _ordered(plan, sql, page_size, text_order_fields=()):
     # compact, deterministic SQL aliases for the nested result and retain the
     # complete labels as response metadata for the dashboard UI.
     aliases = [f"output_{index + 1}" for index in range(len(output_labels))]
+    # This AST belongs to this render alone. Avoid copying the entire joined
+    # query at each wrapper step, and retain only the finished SQL and labels.
     sql.set("expressions", [
-        (output.this if isinstance(output, exp.Alias) else output).as_(alias, quoted=True)
+        (output.this if isinstance(output, exp.Alias) else output).as_(alias, quoted=True, copy=False)
         for output, alias in zip(sql.expressions, aliases)
     ])
-    sql = exp.select(*(exp.column(alias, table="page_rows", quoted=True) for alias in aliases)).from_(sql.subquery("page_rows"))
+    sql = exp.select(*(exp.column(alias, table="page_rows", quoted=True) for alias in aliases)).from_(
+        sql.subquery("page_rows", copy=False), copy=False)
     ordering = []
     for index, alias in enumerate(aliases):
         expression = exp.column(alias, table="page_rows", quoted=True)
         if index in text_order_fields:
             expression = exp.Cast(this=expression, to=exp.DataType.build("text"))
         ordering.append(expression)
-    sql = sql.order_by(*ordering)
-    return {**plan, "sql": sql.sql(dialect="postgres") + ";", "rowLimit": page_size,
+    sql = sql.order_by(*ordering, copy=False)
+    return {**plan, "sql": sql.sql(dialect="postgres", copy=False) + ";", "rowLimit": page_size,
             "outputLabels": output_labels}
+
+
+def _render_tile(planning, tile, plan, fields, catalog, definition):
+    # Validation and binding always run first. Only identical SQL and output
+    # semantics can share the SQLGlot rewrite, never a tile's own diagnostics.
+    analysis = getattr(tile, "time_analysis", None)
+    reuse = planning is not None and len(planning.dashboard.tiles) > 1
+    if reuse:
+        key = (plan["sql"], tuple((f.table, f.column, f.aggregate) for f in fields),
+               len(tile.dimensions), analysis.model_dump_json() if analysis else None)
+        if key in planning.rendered:
+            return deepcopy(planning.rendered[key])
+
+    statement = parse_one(plan["sql"], read="postgres")
+    metadata = {}
+    if analysis:
+        statement, metadata = compile_time_analysis(tile, statement, catalog, definition)
+    rendered = _ordered(metadata, statement, tile.limit, _text_order_fields(catalog, definition, fields))
+    if reuse and len(planning.rendered) < len(planning.dashboard.tiles):
+        planning.rendered[key] = deepcopy(rendered)
+    return rendered
 
 
 def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection=None, fresh=False,
@@ -156,17 +189,16 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         _problem("This optional model filter is not available on the dashboard.")
     query.explore.selections = {**query.explore.selections, **optional_selections}
     catalog = planning.model_catalog() if planning is not None else model_catalog(services, owner, model, fresh=fresh)
-    original = plan_query(catalog, model.definition, query.explore, model.catalog_fingerprint, _bounded=False)
-    time_analysis = getattr(tile, "time_analysis", None)
+    planner = planning.planner if planning is not None else QueryPlanner(
+        catalog, model.definition, model.catalog_fingerprint)
+    original = planner.plan(query.explore, bounded=False)
     time_kind = validate_time_analysis(tile, catalog, model.definition)
     if selection is None:
-        statement = parse_one(original["sql"], read="postgres")
-        if time_analysis:
-            statement, metadata = compile_time_analysis(tile, statement, catalog, model.definition)
-            metadata["warnings"] = [*original.get("warnings", []), *metadata["warnings"]]
-            original.update(metadata)
-        return model, _ordered(original, statement, tile.limit,
-                            _text_order_fields(catalog, model.definition, query.explore.fields))
+        rendered = _render_tile(planning, tile, original, query.explore.fields, catalog, model.definition)
+        return model, {**original, **rendered, "rowLimit": tile.limit,
+                       "warnings": [*original["warnings"], *rendered.get("warnings", [])]}
+
+    time_analysis = getattr(tile, "time_analysis", None)
     if hasattr(selection, "model_dump"):
         selection = selection.model_dump(mode="json", by_alias=True)
     if tile.kind == "detail" or not tile.detail_fields:
@@ -197,9 +229,9 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     if len(raw_fields) > 64:
         _problem("Tile and detail columns together must use at most 64 source fields.")
     raw = query.explore.model_copy(update={"fields": raw_fields})
-    plan = plan_query(catalog, model.definition, raw, model.catalog_fingerprint, _bounded=False,
-                      _participation_fields=[document(field) for field in query.explore.fields],
-                      _scope_outer_nodes=original["outerNodes"])
+    plan = planner.plan(raw, bounded=False,
+                        participation_fields=[document(field) for field in query.explore.fields],
+                        scope_outer_nodes=original["outerNodes"])
     statement = parse_one(plan["sql"], read="postgres")
     labels = {_key(field): output.alias for field, output in zip(raw_fields, statement.expressions)}
     # The contributor relation is another nesting boundary: display labels may

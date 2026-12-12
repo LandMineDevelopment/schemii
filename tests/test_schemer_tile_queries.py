@@ -133,6 +133,36 @@ def test_request_projection_keeps_each_tiles_optional_inputs_independent(context
     assert dashboard.selections == {} and other.selections == {}
 
 
+def test_preparation_and_rendering_are_request_local(context):
+    from copy import deepcopy
+    from unittest.mock import patch
+    from schemii.schemoo import prototype, service
+
+    dashboard, tile, model = context
+    other = deepcopy(tile)
+    other.id, other.limit = "other", 3
+    dashboard.tiles.append(other)
+    model.definition.exposedFields = [*tile.dimensions, *tile.measures]
+    with (patch.object(prototype, "_Model", wraps=prototype._Model) as builds,
+          patch.object(service, "source_issues", wraps=service.source_issues) as checks,
+          patch.object(queries, "parse_one", wraps=queries.parse_one) as parses):
+        planning = queries.DashboardPlanning(None, "alice", dashboard)
+        _, first = queries.tile_plan(None, "alice", dashboard, tile.id, planning=planning)
+        first["outputLabels"].clear()
+        with pytest.raises(ApiProblem, match="not exposed"):
+            queries.tile_plan(None, "alice", dashboard, tile.id, planning=planning, selection=selection())
+        _, second = queries.tile_plan(None, "alice", dashboard, other.id, planning=planning)
+        assert second["sql"] == first["sql"] and second["outputLabels"]
+        assert (first["rowLimit"], second["rowLimit"]) == (100, 3)
+        assert builds.call_count == checks.call_count == parses.call_count == 1
+        with pytest.raises(ValueError, match="belong to this request"):
+            queries.tile_plan(None, "bob", dashboard, other.id, planning=planning)
+
+        fresh = queries.DashboardPlanning(None, "bob", dashboard)
+        queries.tile_plan(None, "bob", dashboard, other.id, planning=fresh)
+        assert builds.call_count == checks.call_count == parses.call_count == 2
+
+
 def test_new_detail_branch_preserves_required_exists(context):
     dashboard, tile, model = context
     from schemii.schemoo.models import ModelScope

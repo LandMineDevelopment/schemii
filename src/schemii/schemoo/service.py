@@ -1,12 +1,15 @@
 """Saved semantic rules are authoritative; exploration supplies only query inputs."""
 
+from copy import deepcopy
+from functools import cached_property
+
 from schemii.common.api.errors import ApiProblem
 from pydantic import ValidationError
 from sqlglot import exp, parse_one
 from .catalog import catalog_contract, source_issues
 from .models import ModelDefinition, ModelUpdate, ExploreState, SourceContract
 from .store import ModelConflictError
-from .prototype import analyze_model, compile_preview, validate_connections, validate_definition
+from .prototype import PreparedPreview, validate_connections, validate_definition
 from .domain import domain_table
 
 
@@ -149,44 +152,71 @@ def patch_model_definition(services, owner, model_id, body):
         definition=definition, catalog_fingerprint=current.catalog_fingerprint))
 
 
-def plan_query(catalog, definition, explore, fingerprint="", *, _bounded=True,
-               _participation_fields=None, _scope_outer_nodes=None):
-    rules, query = document(definition), document(explore)
-    if not query.get("root"):
-        query["root"] = rules.get("root", "")
-    exposed = rules.get("exposedFields")
-    if exposed is not None:
-        allowed = {(f["table"], f["column"]) for f in exposed}
+class QueryPlanner:
+    """One authorized catalog and definition snapshot for a single request."""
+
+    def __init__(self, catalog, definition, fingerprint=""):
+        self.catalog = catalog
+        self.rules = document(definition)
+        self.fingerprint = fingerprint
+        exposed = self.rules.get("exposedFields")
+        self.allowed = None if exposed is None else {(f["table"], f["column"]) for f in exposed}
+
+    @cached_property
+    def issues(self):
+        return source_issues(self.catalog, self.rules)
+
+    @cached_property
+    def preview(self):
+        return PreparedPreview(self.catalog, self.rules)
+
+    def _check_exposure(self, query):
+        if self.allowed is None:
+            return
         requested = query["fields"] + [c for group in query["reportFilters"] for c in group["conditions"]]
         requested += [{"table": condition["table"], "column": condition["compareColumn"]}
                       for group in query["reportFilters"] for condition in group["conditions"]
                       if condition.get("compareColumn") is not None]
         hidden = list(dict.fromkeys((f["table"], f["column"]) for f in requested
-                                    if (f["table"], f["column"]) not in allowed))
+                                    if (f["table"], f["column"]) not in self.allowed))
         if hidden:
             labels = ", ".join(f"{table}.{column}" for table, column in hidden)
             raise ApiProblem(422, "field_not_exposed",
                              f"These preview fields or report filters are not exposed by this model: {labels}. "
                              "Expose them in the model or remove them from the preview.",
                              details={"fields": [{"table": table, "column": column} for table, column in hidden]})
-    issues = source_issues(catalog, rules)
-    blocking = [issue for issue in issues if issue.get("severity", "breaking") == "breaking"]
-    if blocking:
-        raise ApiProblem(422, "model_source_drift", "Source references need repair. Your saved model has not been replaced.", details={"issues": issues})
-    diagnostics = {}
-    try:
-        combined = {**rules, **query}
-        diagnostics = analyze_model(catalog, combined)
-        result = compile_preview(catalog, combined, _bounded=_bounded,
-                                 _participation_fields=_participation_fields,
-                                 _scope_outer_nodes=_scope_outer_nodes)
-    except ValueError as error:
-        raise ApiProblem(422, "invalid_model_query", str(error),
-                         details={**diagnostics, **getattr(error, "details", {})}) from error
-    if fingerprint and fingerprint != catalog["fingerprint"]:
-        result["warnings"].append("The source schema changed since this model was saved. Referenced objects were revalidated; the model was not replaced.")
-    result["warnings"].extend(issue["message"] for issue in issues)
-    return {**diagnostics, **result, "sourceIssues": issues, "catalogFingerprint": catalog["fingerprint"]}
+
+    def plan(self, explore, *, bounded=True, participation_fields=None, scope_outer_nodes=None):
+        query = document(explore)
+        if not query.get("root"):
+            query["root"] = self.rules.get("root", "")
+        # Keep the original error precedence. Hidden fields must fail before
+        # disclosing drift or graph diagnostics, even on later tiles.
+        self._check_exposure(query)
+        if any(issue.get("severity", "breaking") == "breaking" for issue in self.issues):
+            raise ApiProblem(422, "model_source_drift", "Source references need repair. Your saved model has not been replaced.",
+                             details={"issues": deepcopy(self.issues)})
+        diagnostics = {}
+        try:
+            preview = self.preview
+            diagnostics = {"cycleEdges": list(preview.cycle_edges)}
+            result = preview.compile({**self.rules, **query}, bounded=bounded,
+                                     participation_fields=participation_fields,
+                                     scope_outer_nodes=scope_outer_nodes)
+        except ValueError as error:
+            raise ApiProblem(422, "invalid_model_query", str(error),
+                             details={**diagnostics, **getattr(error, "details", {})}) from error
+        if self.fingerprint and self.fingerprint != self.catalog["fingerprint"]:
+            result["warnings"].append("The source schema changed since this model was saved. Referenced objects were revalidated; the model was not replaced.")
+        result["warnings"].extend(issue["message"] for issue in self.issues)
+        return {**diagnostics, **result, "sourceIssues": deepcopy(self.issues), "catalogFingerprint": self.catalog["fingerprint"]}
+
+
+def plan_query(catalog, definition, explore, fingerprint="", *, _bounded=True,
+               _participation_fields=None, _scope_outer_nodes=None):
+    return QueryPlanner(catalog, definition, fingerprint).plan(
+        explore, bounded=_bounded, participation_fields=_participation_fields, scope_outer_nodes=_scope_outer_nodes,
+    )
 
 
 def execute_query(services, owner, model, console_id, plan, tasks, *, row_page_size=None):
@@ -205,7 +235,10 @@ def execute_query(services, owner, model, console_id, plan, tasks, *, row_page_s
 
 def domain_query(catalog, model, body):
     """Resolve lookup sources from saved author rules, never client-supplied tables."""
-    definition = document(model.definition)
+    definition = model.definition.model_dump(
+        mode="json", by_alias=True, exclude_none=True,
+        include={"scopes": True, "nodes": {"__all__": {"id", "table"}}},
+    )
     scope = next((s for s in definition["scopes"] if s["id"] == body.scope_id), None)
     alternative = next((a for a in (scope or {}).get("alternatives", []) if a["id"] == body.alternative_id), None)
     parameter = next((p for p in (alternative or {}).get("inputs", []) if p["id"] == body.parameter_id), None)
