@@ -118,14 +118,15 @@ sandbox_shell({run: "<id>", command: "time node --test tests/frontend/schemer-re
 Check the file list against the recipe before writing the fixture. Require
 `exitCode: 0` after **each** shell call, even when MCP succeeds. Record tool
 availability, Node version and test elapsed time separately from sandbox startup.
-Only the fixture overrides `--brand-mark` because `/assets/favicon.svg` resolves
-against the filesystem root under `file:`.
+The app serves `/assets/favicon.svg` over HTTPS. In the fixture, set the
+background image directly so the relative URL resolves from `smoke.html`
+instead of the stylesheet that uses `--brand-mark`.
 
 ```js
 sandbox_shell({run: "<id>", command: `cat > /work/smoke.html <<'HTML'
 <!doctype html>
 <link rel="stylesheet" href="src/schemii/common/web/assets/ui.css">
-<style>:root { --brand-mark: url("src/schemii/schemii/web/assets/favicon.svg"); }</style>
+<style>.ui-brand-mark { background-image: url("src/schemii/schemii/web/assets/favicon.svg"); }</style>
 <header class="ui-topbar ui-brand" style="padding:16px">
   <span class="ui-brand-mark"></span><strong>Schemer</strong>
   <details class="ui-menu" style="margin-left:auto">
@@ -143,8 +144,8 @@ sandbox_browser({run: "<id>", actions: [
 ```
 
 Inspect the PNG for the logo, focus ring on **Results** and visible **View chart**
-item. If a wait fails, capture immediately with `sandbox_browser({run: "<id>"})`
-and retain the failure privately under a fresh filename. Always call
+item. If a wait fails, capture immediately with `sandbox_browser({run: "<id>"})`.
+Keep failed attempts and PNGs private, using a fresh filename each time. Call
 `sandbox_destroy({run: "<id>"})` in `finally` and confirm that ID is gone with
 `sandbox_status({})`. This checks native disclosure behavior and styling only.
 Mounted application checks still require an isolated HTTPS instance via
