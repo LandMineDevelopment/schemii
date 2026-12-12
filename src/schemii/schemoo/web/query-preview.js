@@ -73,7 +73,7 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools }
         const record = { plan: parseQueryPlan(result.rows[0]?.[0]), sql: result.plan.sql, analyze, capturedAt: new Date().toISOString() };
         results.replaceChildren(createQueryPlanView(record, { comparison: comparisonPlan, onCompare: value => { comparisonPlan = value; } }));
       }
-      status.textContent = `${analyze === null ? `${result.rows.length} rows · preview` : analyze ? "Analyzed plan" : "Estimated plan"} · ${formatElapsed(Date.now() - started)}`;
+      status.textContent = `${analyze === null ? `${result.rows.length} row${result.rows.length === 1 ? "" : "s"} · preview` : analyze ? "Analyzed plan" : "Estimated plan"} · ${formatElapsed(Date.now() - started)}`;
       $("sql").textContent = result.plan.sql;
       if (result.cleanupWarning) showError(result.cleanupWarning);
     } catch (error) {

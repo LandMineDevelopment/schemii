@@ -41,43 +41,75 @@ export function initializeExposureFromPreview(draft) {
   return true;
 }
 
+export function draftDefinition(draft) {
+  return { root: draft.defaultRoot ?? draft.root, nodes: draft.nodes.map(({ x, y, ...node }) => node),
+    edges: draft.edges, scopes: draft.scopes,
+    ...(draft.sourceContract !== undefined ? { sourceContract: draft.sourceContract } : {}),
+    ...(draft.exposedFields !== undefined ? { exposedFields: draft.exposedFields } : {}) };
+}
+
+export function draftLayout(draft) {
+  return { positions: draft.nodes.filter(n => Number.isFinite(n.x) && Number.isFinite(n.y)).map(({ id, x, y }) => ({ id, x, y })) };
+}
+
+export function draftExplore(draft) {
+  return { root: draft.root, fields: draft.fields, selections: draft.selections, reportFilters: draft.reportFilters, limit: draft.limit || 100 };
+}
+
 export function splitDraft(draft) {
-  return {
-    definition: { root: draft.defaultRoot ?? draft.root, nodes: draft.nodes.map(({ x, y, ...node }) => node), edges: draft.edges, scopes: draft.scopes,
-      ...(draft.sourceContract !== undefined ? {sourceContract:draft.sourceContract} : {}),
-      ...(draft.exposedFields !== undefined ? { exposedFields: draft.exposedFields } : {}) },
-    layout: { positions: draft.nodes.filter(n => Number.isFinite(n.x) && Number.isFinite(n.y)).map(({ id, x, y }) => ({ id, x, y })) },
-    explore: { root: draft.root, fields: draft.fields, selections: draft.selections, reportFilters: draft.reportFilters, limit: draft.limit || 100 },
-  };
+  return { definition: draftDefinition(draft), layout: draftLayout(draft), explore: draftExplore(draft) };
+}
+
+// Legacy previews may omit the root or store an empty one.
+function savedExplore(model) {
+  const explore = model.explore || {};
+  return { root: explore.root || model.definition.root, fields: explore.fields || [],
+    selections: explore.selections || {}, reportFilters: explore.reportFilters || [], limit: explore.limit || 100 };
 }
 
 export function joinModel(model) {
   const positions = new Map((model.layout?.positions || []).map(p => [p.id, p]));
-  return structuredClone({ ...model.definition, ...model.explore,
-    fields: model.explore?.fields || [], selections: model.explore?.selections || {}, reportFilters: model.explore?.reportFilters || [],
-    defaultRoot: model.definition.root, root: model.explore?.root || model.definition.root, limit: model.explore?.limit || 100,
+  return structuredClone({ ...model.definition, ...savedExplore(model), defaultRoot: model.definition.root,
     nodes: model.definition.nodes.map(n => ({ ...n, ...(positions.has(n.id) ? { x: positions.get(n.id).x, y: positions.get(n.id).y } : {}) })),
   });
 }
 
-export function changedParts(model, draft, name, initialLayout = model.layout) {
-  const parts = splitDraft(draft);
-  // Older saved previews can omit an Explore root or store an empty one. Compare
-  // against the same effective defaults used by joinModel, while retaining
-  // the saved model itself for revision-checked writes.
-  const initialExplore = {
-    root: model.explore?.root || model.definition.root,
-    fields: model.explore?.fields || [],
-    selections: model.explore?.selections || {},
-    reportFilters: model.explore?.reportFilters || [],
-    limit: model.explore?.limit || 100,
-  };
-  return Object.fromEntries(Object.keys(parts).map(key => [key,
-    stableJson(parts[key]) !== stableJson(key === "layout" ? initialLayout : key === "explore" ? initialExplore : model[key]) || (key === "definition" && name !== model.name),
-  ]));
+// Model documents contain JSON data. Ignore object key order and omitted
+// optional properties, but preserve array order and scalar types.
+export function sameDocument(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    return Array.isArray(b) && a.length === b.length && a.every((item, i) => sameDocument(item, b[i]));
+  }
+  if (Array.isArray(b)) return false;
+  for (const key of Object.keys(a)) {
+    if (a[key] !== undefined && (!Object.hasOwn(b, key) || !sameDocument(a[key], b[key]))) return false;
+  }
+  for (const key of Object.keys(b)) {
+    if (b[key] !== undefined && (!Object.hasOwn(a, key) || a[key] === undefined)) return false;
+  }
+  return true;
 }
 
-function stableJson(value) {
-  return JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
-    ? Object.fromEntries(Object.keys(item).sort().map(key => [key,item[key]])) : item);
+export function layoutChanged(draft, initialLayout) {
+  let index = 0;
+  for (const { id, x, y } of draft.nodes) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const saved = initialLayout?.positions?.[index++];
+    if (!saved || saved.id !== id || saved.x !== x || saved.y !== y) return true;
+  }
+  return index !== initialLayout?.positions?.length;
+}
+
+export function exploreChanged(model, draft) {
+  return !sameDocument(draftExplore(draft), savedExplore(model));
+}
+
+export function changedParts(model, draft, name, initialLayout = model.layout) {
+  return {
+    definition: name !== model.name || !sameDocument(draftDefinition(draft), model.definition),
+    layout: layoutChanged(draft, initialLayout),
+    explore: exploreChanged(model, draft),
+  };
 }

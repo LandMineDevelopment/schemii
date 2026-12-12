@@ -2,8 +2,8 @@ import { element } from "#common/dom.js";
 import { createIconButton } from "#common/ui.js";
 import { helpHeading } from "./help.js";
 import { nodeColumns } from "./model-columns.js";
-import { exposedFields, setFieldExposure } from "./model-state.js";
-import { columnFilterBindings, describeFilterCondition } from "./model-filter-links.js";
+import { setFieldExposure } from "./model-state.js";
+import { indexColumnBindings, describeFilterCondition } from "./model-filter-links.js";
 import { createColumnFilterEditor } from "./column-filter-editor.js";
 import { disposeSelects } from "./select.js";
 
@@ -35,16 +35,17 @@ export function createColumnInspector({ onChange, onLoadDomain, onOpenFilters, o
 
   function render({ host, node, draft, catalog }) {
     host.replaceChildren(helpHeading("Exposed columns", "fields"), element("p", {className:"hint", text:"Hiding a field removes it from preview outputs. Check any filters that still use it."}));
-    const exposed = new Set(exposedFields(draft, catalog).filter(f => f.table === node.id).map(f => f.column));
+    const bindingsFor = indexColumnBindings(draft);
+    const exposed = draft.exposedFields && new Set(draft.exposedFields.filter(f => f.table === node.id).map(f => f.column));
     for (const column of nodeColumns(draft, catalog, node)) {
       const toggle = element("input", {attrs:{type:"checkbox", "aria-label":`Expose ${node.label}.${column.name}`}});
-      toggle.checked = exposed.has(column.name);
+      toggle.checked = !exposed || exposed.has(column.name);
       toggle.onchange = () => {
         setFieldExposure(draft, catalog, node.id, column.name, toggle.checked);
-        onChange({ exposure: true, inspector: true });
+        onChange({ exposure: true, inspector: true, key, checked: toggle.checked });
       };
       const key = JSON.stringify([node.id, column.name]);
-      const bindings = columnFilterBindings(draft, node.id, column.name);
+      const bindings = bindingsFor(node.id, column.name);
       const details = element("div", {className:"column-filter-details", attrs:{id:`column-filters-${crypto.randomUUID()}`}});
       details.hidden = !expandedFilterColumns.has(key);
       const expand = icon("expand", `Show filters for ${node.label}.${column.name}`, () => {

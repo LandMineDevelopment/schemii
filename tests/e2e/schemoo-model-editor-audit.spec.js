@@ -196,6 +196,42 @@ async function openFixture(page, { wideSavedLayout = false, modelName = "Editor 
   await page.route(`**/api/v1/schemoo/models/${modelId}/previews`, route => route.fulfill({ json: { previews: [] } }));
   await page.goto(`/schemoo?model=${modelId}`);
   await expect(page.locator(".sc-node")).toHaveCount(2);
+  return saved;
+}
+
+for (const fails of [false, true]) {
+  test(`declining another selection keeps the accepted open visible through ${fails ? "failure" : "success"}`, async ({ page }) => {
+    const saved = await openFixture(page);
+    const other = { ...saved, id: "other_model", name: "Other model" };
+    await page.route("**/api/v1/schemoo/models", route => route.fulfill({ json: { models: [saved, other] } }));
+    await page.route("**/api/v1/connections?*", route => route.fulfill({ json: { connections: [] } }));
+    let release;
+    const paused = new Promise(resolve => { release = resolve; });
+    await page.route("**/api/v1/schemoo/catalog?*", async route => {
+      await paused;
+      if (fails) await route.fulfill({ status: 503, json: { error: { message: "Catalog offline" } } });
+      else await route.fallback();
+    });
+    const library = page.locator("#model-library");
+    try {
+      await page.locator("#model-name").fill("Unsaved name");
+      await page.locator("#open-models").click();
+      await expect(library.getByRole("button", { name: `Duplicate model ${saved.name}` })).toBeEnabled();
+      page.once("dialog", dialog => dialog.accept());
+      await library.getByText(saved.name, { exact: true }).click();
+      await expect(library.getByRole("status")).toHaveText(`Opening ${saved.name}…`);
+      page.once("dialog", dialog => dialog.dismiss());
+      await library.getByText(other.name, { exact: true }).click();
+      await expect(library.getByRole("status")).toHaveText(`Opening ${saved.name}…`);
+      release();
+      if (fails) await expect(library.getByRole("alert")).toHaveText("Catalog offline");
+      else await expect(library).toBeHidden();
+      await expect(page.locator("#model-name")).toHaveValue(fails ? "Unsaved name" : saved.name);
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: "wait" });
+    }
+  });
 }
 
 test("wide saved models open on a readable starting object; Fit still shows the full graph", async ({ page }) => {

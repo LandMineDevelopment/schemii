@@ -4,6 +4,7 @@ import { createIconButton } from "#common/ui.js";
 import { confirmAction } from "#common/confirmation.js";
 import { namedAction } from "#common/named-action.js";
 import { modelSelect, disposeSelects } from "./select.js";
+import { draftExplore } from "./model-state.js";
 import { previewState, reconcilePreview, samePreview } from "./preview-state.js";
 
 function icon(name, label, callback) {
@@ -32,8 +33,8 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
   };
   const active = () => records.find(preview => preview.id === activeId);
   const modified = () => {
-    const preview = current();
-    return baseline != null && preview != null && !samePreview(preview, baseline);
+    const { draft } = getContext();
+    return baseline != null && draft != null && !samePreview(draftExplore(draft), baseline);
   };
   const blocked = () => pending || isBlocked() || !loaded;
   function checkSave() {
@@ -48,7 +49,7 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     const selected = id ? records.find(preview => preview.id === id)?.explore : working;
     if (!selected) { render(); return; }
     const reconciled = reconcilePreview(selected, getContext().draft, getContext().catalog);
-    activeId = id; baseline = structuredClone(selected); error = "";
+    activeId = id; baseline = selected; error = "";
     notice = reconciled.changed ? `${reconciled.removedOutputs} unavailable output${reconciled.removedOutputs === 1 ? "" : "s"} removed. Review and save this updated preview. Filters are kept for repair.` : "";
     applyExplore(reconciled.explore); render();
   }
@@ -60,19 +61,19 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     for (let n = 2; names.has(initial.toLocaleLowerCase()); n++) initial = `Preview ${n}`;
     await nameDialog({ title: "Save preview as", initial, onSave: async name => {
       checkSave(); if (modelId !== origin) throw new Error("The selected model changed. Close this dialog and try again.");
-      setPending(true); render();
+      setPending(true); update();
       try {
         const saved = await requestJson(path(), { method: "POST", body: { name, explore } });
-        records.push(saved); activeId = saved.id; baseline = structuredClone(saved.explore); error = ""; notice = "Preview saved";
+        records.push(saved); activeId = saved.id; baseline = saved.explore; error = ""; notice = "Preview saved";
       } finally { setPending(false); render(); }
     } });
   }
   async function saveSelected() {
     try {
       checkSave(); const selected = active(); if (!selected) return;
-      setPending(true); render();
+      setPending(true); update();
       const saved = await requestJson(`${path()}/${selected.id}`, { method: "PUT", body: { expectedRevision: selected.revision, name: selected.name, explore: current() } });
-      records = records.map(record => record.id === saved.id ? saved : record); baseline = structuredClone(saved.explore); notice = "Preview saved"; error = "";
+      records = records.map(record => record.id === saved.id ? saved : record); baseline = saved.explore; notice = "Preview saved"; error = "";
     } catch (failure) { error = `${failure.message} Your preview edits are kept. Refresh the saved preview list to review newer changes before retrying.`; }
     finally { setPending(false); render(); }
   }
@@ -83,25 +84,28 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
       details: "Only this saved query setup is removed. The model, other previews, and PostgreSQL data remain unchanged. Your current choices stay available as a working preview.",
       confirmLabel: "Delete preview", busyLabel: "Deleting…", onConfirm: async () => {
         if (modelId !== origin || blocked()) throw new Error("The model changed or is busy. Close this dialog and try again.");
-        setPending(true); render();
+        setPending(true); update();
         try { await requestJson(`${path()}/${selected.id}?expected_revision=${selected.revision}`, { method: "DELETE" }); }
         finally { setPending(false); render(); }
       } });
-    if (deleted) { records = records.filter(record => record.id !== selected.id); activeId = ""; working = current(); baseline = current(); notice = "Saved preview deleted; current choices kept"; error = ""; render(); }
+    if (deleted) { records = records.filter(record => record.id !== selected.id); activeId = ""; working = baseline = current(); notice = "Saved preview deleted; current choices kept"; error = ""; render(); }
   }
+  let loading;
   async function load(id, reset = true) {
+    loading?.abort();
+    loading = new AbortController();
     const version = ++ticket;
     modelId = id; setPending(true); loaded = false; error = "";
-    if (reset) { records = []; activeId = ""; baseline = current(); working = current(); notice = ""; }
+    if (reset) { records = []; activeId = ""; working = baseline = current(); notice = ""; }
     render();
     if (!id) { setPending(false); render(); return; }
     try {
-      const response = await requestJson(path());
+      const response = await requestJson(path(), { signal: loading.signal });
       if (version !== ticket) return;
       records = response.previews; loaded = true;
       // Never silently adopt a new revision as permission to overwrite it.
       if (!reset) {
-        activeId = ""; working = current(); baseline = current();
+        activeId = ""; working = baseline = current();
         notice = "List refreshed. Current choices kept as a working preview; open a saved preview to review its latest version.";
       }
     } catch (failure) { if (version === ticket) error = failure.message; }

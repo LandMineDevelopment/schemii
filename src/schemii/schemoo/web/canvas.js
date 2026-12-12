@@ -3,9 +3,9 @@ import { PREVIEW_OUTPUT_LIMIT } from "./preview-state.js";
 import { comparableTypes, validateLogicalRelationship } from "./logical-relationships.js";
 import { GraphViewport } from "#common/graph-viewport.js";
 import { isAlias } from "./alias-model.js";
-import { exposedFields, setFieldExposure } from "./model-state.js";
+import { setFieldExposure } from "./model-state.js";
 import { nodeColumns } from "./model-columns.js";
-import { columnFilterBindings } from "./model-filter-links.js";
+import { indexColumnBindings } from "./model-filter-links.js";
 import { createIconElement } from "/assets/common/ui.js";
 
 const WIDTH = 286, HEADER = 60, CARD_GAP = 24;
@@ -33,14 +33,77 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
   const controls=el("div","sc-connection-tools"), connect=connectionButton, notice=el("span","sc-connection-status");
   connect.disabled=false;notice.setAttribute("role","status");
   controls.append(notice);host.append(controls);
-  function connectionMode(enabled, redraw = true) {connecting=enabled;connectionSource=null;connect.title=enabled?"Cancel connection":"Draw connection";connect.setAttribute("aria-label",connect.title);connect.setAttribute("aria-pressed",String(enabled));notice.textContent=enabled?"Choose the first column, then a compatible column. Query direction follows the starting object.":"";if(redraw)render();}
+  function connectionMode(enabled) {
+    connecting = enabled;
+    connectionSource = null;
+    connect.title = enabled ? "Cancel connection" : "Draw connection";
+    connect.setAttribute("aria-label", connect.title);
+    connect.setAttribute("aria-pressed", String(enabled));
+    notice.textContent = enabled ? "Choose the first column, then a compatible column. Query direction follows the starting object." : "";
+    syncConnection();
+  }
+
+  function syncConnection() {
+    const focused = document.activeElement?.closest(".sc-column");
+    let focusTarget;
+    const compatibleTypes = new Map();
+    for (const view of fieldViews.values()) {
+      const { row, node, column, input, quick, label } = view;
+      if (input.disabled !== connecting) {
+        input.disabled = connecting;
+        quick.hidden = connecting || !input.checked;
+        if (connecting) {
+          row.tabIndex = 0;
+          row.setAttribute("role", "button");
+        } else {
+          row.classList.remove("sc-connection-source", "sc-connection-target", "sc-connection-invalid");
+          for (const attr of ["role", "tabindex", "aria-disabled", "aria-pressed", "aria-label"]) row.removeAttribute(attr);
+        }
+      }
+      if (connecting) {
+        const chosen = connectionSource?.node.id === node.id && connectionSource.column.name === column.name;
+        const type = column.dataType;
+        if (!compatibleTypes.has(type)) compatibleTypes.set(type, comparableTypes(connectionSource ? connectionSource.column.dataType : type, type));
+        const compatible = !node.derivation && compatibleTypes.get(type);
+        row.classList.toggle("sc-connection-source", chosen);
+        row.classList.toggle("sc-connection-target", !!connectionSource && compatible && !chosen);
+        row.classList.toggle("sc-connection-invalid", !compatible);
+        if (row.getAttribute("aria-disabled") !== String(!compatible)) {
+          row.setAttribute("aria-disabled", String(!compatible));
+        }
+        if (row.getAttribute("aria-pressed") !== String(chosen)) row.setAttribute("aria-pressed", String(chosen));
+        const action = `Connect ${label}${compatible ? "" : " · incompatible type"}`;
+        if (row.getAttribute("aria-label") !== action) row.setAttribute("aria-label", action);
+      }
+      if (row === focused) focusTarget = connecting ? row : input;
+    }
+    focusTarget?.focus({ preventScroll: true });
+  }
+
+  function activateColumn(event) {
+    if (!connecting || (event.type === "keydown" && !["Enter", " "].includes(event.key))) return;
+    const row = event.target.closest(".sc-column");
+    if (!row) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (row.getAttribute("aria-disabled") === "true") return;
+    const view = fieldViews.get(JSON.stringify([row.closest(".sc-node").dataset.nodeId, row.dataset.columnName]));
+    chooseColumn(view.node, view.column);
+  }
+  cards.addEventListener("click", activateColumn);
+  cards.addEventListener("keydown", activateColumn);
   connect.onclick=()=>connectionMode(!connecting);
   function chooseColumn(node,column) {
-    if(!connectionSource){connectionSource={node,column};notice.textContent=`${node.label}.${column.name} selected. Choose a highlighted column.`;render();return;}
+    if (!connectionSource) {
+      connectionSource = { node, column };
+      notice.textContent = `${node.label}.${column.name} selected. Choose a highlighted column.`;
+      syncConnection();
+      return;
+    }
     const edge={id:`logical_${crypto.randomUUID().replaceAll("-","")}`,kind:"logical",source:connectionSource.node.id,sourceColumn:connectionSource.column.name,target:node.id,targetColumn:column.name,enabled:true};
     const error=validateLogicalRelationship(edge,getDraft(),catalog);
     if(error){notice.textContent=error;return;}
-    connectionMode(false, false);onCreateConnection(edge);
+    connectionMode(false);onCreateConnection(edge);
   }
   const viewport = new GraphViewport({ host, stage, zoomOutput, minZoom: 0.08, maxZoom: 1.8,
     canStartPan: event => !event.target.closest(".sc-node, .sc-edge, .sc-connection-tools") });
@@ -57,10 +120,17 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
   const height = node => HEADER + Math.min(columns(node).length, VISIBLE_ROWS) * ROW + 2;
   const fieldLists = new Map(), portIndexes = new Map(), cardViews = new Map();
   const fieldViews = new Map();
+  // Reuse the parsed SVG for the icons repeated across all field rows.
+  const fieldIcons = new Map();
+  function fieldIcon(name) {
+    if (!fieldIcons.has(name)) fieldIcons.set(name, createIconElement(name));
+    return fieldIcons.get(name).cloneNode(true);
+  }
+  const scrollOffsets = new Map();
   const port = (node, column) => {
     const index = portIndexes.get(node.id)?.get(column) ?? -1;
     if (index < 0) return HEADER / 2;
-    const offset = fieldLists.get(node.id)?.scrollTop || 0;
+    const offset = scrollOffsets.get(node.id) || 0;
     return Math.max(HEADER + ROW / 2, Math.min(HEADER + Math.min(portIndexes.get(node.id).size, VISIBLE_ROWS) * ROW - ROW / 2, HEADER + (index + .5) * ROW - offset));
   };
   const position = node => viewport.dragPosition(node.id) || { x: node.x, y: node.y };
@@ -88,12 +158,13 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       yOptions.add(other.y - nodeHeight - CARD_GAP);
       yOptions.add(other.y + height(other) + CARD_GAP);
     }
-    const candidates = [];
+    let best;
     for (const x of xOptions) for (const y of yOptions) {
-      candidates.push({ x, y, distance: (x - desired.x) ** 2 + (y - desired.y) ** 2 });
+      const distance = (x - desired.x) ** 2 + (y - desired.y) ** 2;
+      if (best && (distance > best.distance || (distance === best.distance && (y > best.y || (y === best.y && x >= best.x))))) continue;
+      if (clear({ x, y })) best = { x, y, distance };
     }
-    candidates.sort((a, b) => a.distance - b.distance || a.y - b.y || a.x - b.x);
-    const selected = candidates.find(clear) || desired;
+    const selected = best || desired;
     return { x: selected.x, y: selected.y };
   }
 
@@ -132,6 +203,7 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
     });
   }
 
+  let previousOutputs, atLimit;
   function updatePreview() {
     const draft = getDraft();
     const plain = new Set(), included = new Set();
@@ -141,20 +213,27 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       if (!field.aggregate || field.aggregate === "none") plain.add(key);
     }
     for (const [id, { card, root }] of cardViews) {
-      card.classList.toggle("sc-root", id === draft.root);
-      root.hidden = id !== draft.root;
+      const isRoot = id === draft.root;
+      card.classList.toggle("sc-root", isRoot);
+      if (root.hidden === isRoot) root.hidden = !isRoot;
     }
-    for (const [key, { row, quick, label }] of fieldViews) {
+    const full = draft.fields.length >= PREVIEW_OUTPUT_LIMIT;
+    const keys = !previousOutputs || full !== atLimit ? fieldViews.keys() : new Set([...previousOutputs, ...included]);
+    previousOutputs = included;
+    atLimit = full;
+    for (const key of keys) {
+      const view = fieldViews.get(key);
+      if (!view) continue;
+      const { row, quick, label } = view;
       row.classList.toggle("sc-output", included.has(key));
-      if (!quick) continue;
       const selected = plain.has(key);
-      const disabled = !selected && draft.fields.length >= PREVIEW_OUTPUT_LIMIT;
+      const disabled = !selected && full;
       if (quick.disabled !== disabled) quick.disabled = disabled;
       const action = selected ? `Remove ${label} from preview` : `Add ${label} to preview`;
       if (quick.title === action) continue;
       quick.title = action;
       quick.setAttribute("aria-label", action);
-      quick.replaceChildren(createIconElement(selected ? "check" : "add"));
+      quick.replaceChildren(fieldIcon(selected ? "check" : "add"));
     }
   }
 
@@ -172,10 +251,50 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       }
       for (const [id, view] of cardViews) {
         view.card.classList.toggle("sc-source-changed", sourceIssueNodes.has(id));
-        view.issue.hidden = !sourceIssueNodes.has(id);
+        if (view.issue.hidden === sourceIssueNodes.has(id)) view.issue.hidden = !sourceIssueNodes.has(id);
       }
     }
     links.update(cycleEdges, usedEdges, sourceIssueEdges);
+  }
+
+  function setBadge({ badges, primary }, bindings) {
+    const description = bindings.length ? `Model filters: ${[...new Set(bindings.map(binding => binding.scope.label))].join(", ")}` : "";
+    if (badges.title === (description || (primary ? "Primary key" : ""))) return;
+    badges.replaceChildren();
+    badges.title = description || (primary ? "Primary key" : "");
+    if (description) {
+      const marker = el("span", "sc-column-filter");
+      marker.title = description;
+      marker.setAttribute("aria-label", description);
+      marker.append(fieldIcon("filter"));
+      badges.append(marker);
+    } else if (primary) badges.append(fieldIcon("key"));
+  }
+
+  function syncBindings() {
+    const bindingsFor = indexColumnBindings(getDraft());
+    for (const view of fieldViews.values()) setBadge(view, bindingsFor(view.node.id, view.column.name));
+  }
+
+  function rename(node) {
+    const { card, title } = cardViews.get(node.id);
+    const fields = fieldLists.get(node.id);
+    fields.setAttribute("aria-label", `${node.label} fields; scroll to see all ${fields.childElementCount} fields`);
+    title.title = title.textContent = node.label;
+    card.setAttribute("aria-label", `${node.label} model source`);
+    for (const derived of getDraft().nodes) {
+      if (derived.derivation?.source !== node.id) continue;
+      const detail = cardViews.get(derived.id).source;
+      detail.title = detail.textContent = node.label;
+    }
+    for (const view of fieldViews.values()) {
+      if (view.node !== node) continue;
+      view.label = `${node.label}.${view.column.name}`;
+      view.input.setAttribute("aria-label", `Expose ${view.label}`);
+    }
+    previousOutputs = null;
+    updatePreview();
+    if (connecting) syncConnection();
   }
 
   function render() {
@@ -188,9 +307,13 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
     const focusedRow = document.activeElement?.closest?.(".sc-column");
     const focusKey = focusedRow && [focusedRow.closest(".sc-node")?.dataset.nodeId, focusedRow.dataset.columnName];
     fieldLists.clear(); portIndexes.clear(); cardViews.clear(); fieldViews.clear();
-    cards.replaceChildren();
+    previousOutputs = null;
+    scrollOffsets.clear();
+    const fragment = document.createDocumentFragment();
     const draft = getDraft();
-    const exposed = new Set(exposedFields(draft, catalog).map(field => JSON.stringify([field.table, field.column])));
+    if (connectionSource && !draft.nodes.includes(connectionSource.node)) connectionMode(false);
+    const bindingsFor = indexColumnBindings(draft);
+    const exposed = draft.exposedFields && new Set(draft.exposedFields.map(field => JSON.stringify([field.table, field.column])));
     for (const node of draft.nodes) {
       const card = el("section", `sc-node${isAlias(node) ? " sc-alias" : ""}${node.derivation ? " sc-derived" : ""}${filterNodes.has(node.id) ? " sc-filter-bound" : ""}`);
       const table = catalog.tables.find(table => table.name === node.table);
@@ -214,7 +337,7 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       if (node.derivation) flags.append(el("span", "sc-alias-badge", node.derivation.kind === "row" ? "CALC" : "SUMMARY"));
       flags.append(root, issue);
       header.append(createIconElement(node.derivation ? "schemas" : "tables"), title, source, flags);
-      cardViews.set(node.id, { card, root, issue });
+      cardViews.set(node.id, { card, root, issue, title, source });
       let moved = false;
       header.addEventListener("pointerdown", event => {
         event.stopPropagation(); moved = false;
@@ -241,69 +364,58 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       fields.tabIndex = 0;
       fields.setAttribute("role", "group");
       fields.setAttribute("aria-label", `${node.label || node.table} fields; scroll to see all ${nodeFields.length} fields`);
-      fields.addEventListener("scroll", () => links.reposition(node.id), { passive: true });
+      fields.addEventListener("scroll", () => {
+        scrollOffsets.set(node.id, fields.scrollTop);
+        links.reposition(node.id);
+      }, { passive: true });
       for (const column of nodeFields) {
         const row = el("div", "sc-column"), input = document.createElement("input");
-        const field = el(connecting ? "div" : "label", "sc-field");
+        const field = el("label", "sc-field");
         row.dataset.columnName = column.name;
         input.type = "checkbox";
-        if(connecting) {
-          input.disabled=true;
-          const chosen=connectionSource?.node.id===node.id && connectionSource?.column.name===column.name;
-          const compatible=!node.derivation && (connectionSource ? comparableTypes(connectionSource.column.dataType,column.dataType) : comparableTypes(column.dataType,column.dataType));
-          row.classList.toggle("sc-connection-source",Boolean(chosen));row.classList.toggle("sc-connection-target",Boolean(connectionSource && compatible && !chosen));row.classList.toggle("sc-connection-invalid",!compatible);
-          row.tabIndex=0;row.setAttribute("role","button");row.setAttribute("aria-disabled",String(!compatible));row.setAttribute("aria-pressed",String(Boolean(chosen)));row.setAttribute("aria-label",`Connect ${node.label}.${column.name}${compatible ? "" : " · incompatible type"}`);
-          const choose=event=>{event.preventDefault();event.stopPropagation();if(compatible)chooseColumn(node,column);};
-          row.addEventListener("click",choose);row.addEventListener("keydown",event=>{if(["Enter"," "].includes(event.key))choose(event);});
-        }
-        input.checked = exposed.has(JSON.stringify([node.id, column.name]));
+        const key = JSON.stringify([node.id, column.name]);
+        input.checked = !exposed || exposed.has(key);
         input.setAttribute("aria-label", `Expose ${node.label || node.table}.${column.name}`);
         input.title = "Expose this field to reports";
         input.addEventListener("change", () => {
           const current = getDraft();
           setFieldExposure(current, catalog, node.id, column.name, input.checked);
-          onChange?.({ exposure: true });
+          onChange?.({ exposure: true, key, checked: input.checked });
         });
         const name = el("span", "sc-column-name", column.label || column.name), type = el("small", "sc-column-type", column.dataType?.replace("character varying", "varchar"));
         name.title = column.label || column.name; type.title = column.dataType;
-        const bindings = columnFilterBindings(draft, node.id, column.name);
         const badges = el("span", "sc-column-badges");
-        if (bindings.length) {
-          const marker = el("span", "sc-column-filter");
-          const description = `Model filters: ${[...new Set(bindings.map(binding => binding.scope.label))].join(", ")}`;
-          marker.title = description;
-          marker.setAttribute("aria-label", description);
-          marker.append(createIconElement("filter"));
-          badges.append(marker);
-        }
-        if (!bindings.length && !node.derivation && table?.primaryKey?.includes(column.name)) {
-          badges.append(createIconElement("key"));
-          badges.title = "Primary key";
-        }
         field.append(input, badges, name, type);
         row.append(field);
         const label = `${node.label || node.table}.${column.name}`;
-        const quick = connecting ? null : el("button", "sc-quick");
-        if (quick) {
-          quick.type = "button";
-          quick.hidden = !input.checked;
-          quick.onclick = () => {
-            const { fields } = getDraft();
-            const index = fields.findIndex(f => f.table === node.id && f.column === column.name && (!f.aggregate || f.aggregate === "none"));
-            if (index >= 0) fields.splice(index, 1);
-            else if (fields.length < PREVIEW_OUTPUT_LIMIT) fields.push({ table: node.id, column: column.name, aggregate: "none" });
-            onChange({ outputs: true });
-          };
-          row.append(quick);
-        }
-        fieldViews.set(JSON.stringify([node.id, column.name]), { row, quick, input, label });
+        const quick = el("button", "sc-quick");
+        quick.type = "button";
+        quick.hidden = !input.checked;
+        quick.onclick = () => {
+          const { fields } = getDraft();
+          const index = fields.findIndex(f => f.table === node.id && f.column === column.name && (!f.aggregate || f.aggregate === "none"));
+          if (index >= 0) fields.splice(index, 1);
+          else if (fields.length < PREVIEW_OUTPUT_LIMIT) fields.push({ table: node.id, column: column.name, aggregate: "none" });
+          onChange({ outputs: true });
+        };
+        row.append(quick);
+        const view = { row, quick, input, label, badges, node, column, primary: !node.derivation && table?.primaryKey?.includes(column.name) };
+        fieldViews.set(key, view);
+        setBadge(view, bindingsFor(node.id, column.name));
         fields.append(row);
       }
       card.append(fields);
       fieldLists.set(node.id, fields);
-      cards.append(card);
-      fields.scrollTop = scrollPositions.get(node.id) || 0;
+      fragment.append(card);
     }
+    cards.replaceChildren(fragment);
+    for (const [id, offset] of scrollPositions) {
+      if (!offset || !fieldLists.has(id)) continue;
+      const list = fieldLists.get(id);
+      list.scrollTop = offset;
+      scrollOffsets.set(id, list.scrollTop);
+    }
+    if (connecting) syncConnection();
     if (focusKey) {
       const row = [...fieldLists.get(focusKey[0])?.children || []].find(candidate => candidate.dataset.columnName === focusKey[1]);
       (connecting ? row : row?.querySelector("input"))?.focus({ preventScroll: true });
@@ -377,12 +489,13 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
     if (event.target === host && event.key.toLowerCase() === "f") { event.preventDefault(); fit(); }
   };
   host.addEventListener("keydown", keyboard);
-  return { render, fit, update, updatePreview, select,
-    syncExposure() {
-      const exposed = new Set(exposedFields(getDraft(), catalog).map(f => JSON.stringify([f.table, f.column])));
-      for (const [key, { input, quick }] of fieldViews) {
-        input.checked = exposed.has(key);
-        if (quick) quick.hidden = !input.checked;
+  return { render, fit, update, updatePreview, select, syncBindings, rename,
+    rebuildLinks() { links.rebuild(getDraft()); links.select(selection?.edge); },
+    syncExposure(key, checked) {
+      const view = fieldViews.get(key);
+      if (view) {
+        view.input.checked = checked;
+        view.quick.hidden = connecting || !view.input.checked;
       }
       updatePreview();
     },

@@ -18,7 +18,8 @@ export function createModelOutline({ onLocate, onInspect, onToggle }) {
     const query = search.value.trim().toLocaleLowerCase();
     let matches = 0;
     for (const { button, text } of sources.values()) {
-      button.hidden = !text.includes(query);
+      const hidden = !text.includes(query);
+      if (button.hidden !== hidden) button.hidden = hidden;
       if (!button.hidden) matches++;
     }
     empty.hidden = matches > 0;
@@ -55,6 +56,11 @@ export function createModelOutline({ onLocate, onInspect, onToggle }) {
     $("sources").replaceChildren(...Array.from(sources.values(), s => s.button), empty);
     filter();
     updateCounts(draft, catalog);
+    renderRelationships(draft, catalog);
+  }
+
+  function renderRelationships(draft, catalog) {
+    connections.clear();
     rows.clear();
     const names = new Map(draft.nodes.map(node => [node.id, node.label || node.table]));
     for (const edge of draft.edges) {
@@ -92,13 +98,14 @@ export function createModelOutline({ onLocate, onInspect, onToggle }) {
         const cycle = edge.enabled && cycles.has(edge.id);
         const label = cycle ? `${text} · CYCLE` : text;
         if (edit.textContent !== label) edit.textContent = label;
-        checkbox.checked = edge.enabled;
+        if (checkbox.checked !== edge.enabled) checkbox.checked = edge.enabled;
         row.classList.toggle("cyclic", cycle);
         row.classList.toggle("in-preview", edge.enabled && used.has(edge.id));
-        edit.title = !edge.enabled ? "Disabled" : cycle ? "Cycle" : used.has(edge.id) ? "Current preview path" : "Enabled";
+        const title = !edge.enabled ? "Disabled" : cycle ? "Cycle" : used.has(edge.id) ? "Current preview path" : "Enabled";
+        if (edit.title !== title) edit.title = title;
       }
     }
   }
 
-  return { render, update, updateCounts, inspectNode };
+  return { render, renderRelationships, update, updateCounts, inspectNode };
 }

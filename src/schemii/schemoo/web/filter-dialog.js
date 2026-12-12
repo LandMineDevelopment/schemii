@@ -99,6 +99,7 @@ export function openModelFilter(options, existing = null, returnTarget = null) {
 }
 
 export function renderModelFilters(host, options) {
+  let issues = 0;
   host.replaceChildren(helpHeading("Model filters", "scopes"));
   if (!options.draft.scopes?.length) host.append(note("No model filters yet. Add a fixed rule for every query or let report users supply a value."));
   for (const scope of options.draft.scopes || []) {
@@ -115,10 +116,12 @@ export function renderModelFilters(host, options) {
     });
     const card = element("section", { className: "mf-filter-card", attrs: { "data-filter-id": scope.id } }, [element("header", {}, [title, edit, remove]), summary(scope, options.draft)]);
     const issue = modelFilterIssue(scope, options.draft, options.catalog);
+    if (issue) issues++;
     if (issue) card.append(element("p", { className: "warning mf-filter-issue", text: issue, attrs: {role: "status"} }));
     host.append(card);
   }
   const add = button("Add model filter", () => openModelFilter(options, null, add), true);
   add.setAttribute("aria-label", "Add model filter scope");
   host.append(add);
+  return issues;
 }

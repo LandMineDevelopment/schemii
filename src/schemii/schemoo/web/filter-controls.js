@@ -78,19 +78,24 @@ function domainControls(domain, { draft, catalog, prefix, refresh, inputId }) {
 }
 
 export function conditionsEditor(conditions, { draft, catalog, onChange, refresh, inputs = [], prefix, validationPrefix = prefix, onLoadDomain, exposedOnly = false, allowedSources = null, defaultSource = null, allowToday = false, fixedField = null, singleCondition = false, compact = false }) {
-  const allowed = new Set(exposedFields(draft, catalog).map(f => JSON.stringify([f.table, f.column])));
-  const choices = fields(draft, catalog).filter(f => (!allowedSources || allowedSources.has(f.table)) && (!exposedOnly || allowed.has(JSON.stringify([f.table, f.column]))));
+  const allowed = exposedOnly && new Set(exposedFields(draft, catalog).map(f => JSON.stringify([f.table, f.column])));
+  const choices = fixedField ? [] : fields(draft, catalog).filter(f => (!allowedSources || allowedSources.has(f.table)) && (!exposedOnly || allowed.has(JSON.stringify([f.table, f.column]))));
+  const options = choices.map(f => [JSON.stringify([f.table, f.column]), f.label]);
+  const available = new Set(options.map(([key]) => key));
   const body = element("div", { className: "mf-conditions" });
   conditions.forEach((condition, index) => {
     if (condition.domain) condition.domain = sourceDomain(condition, draft);
     const row = element("div", { className: "mf-condition" });
     const fieldValue = JSON.stringify([condition.table, condition.column]);
     const preselected = !condition.column && draft.nodes.find(n=>n.id===condition.table);
-    const fieldChoices=preselected ? [...choices.filter(f=>f.table===condition.table),...choices.filter(f=>f.table!==condition.table)] : [...choices];
-    const unavailable = condition.column && !choices.some(f => f.table === condition.table && f.column === condition.column);
-    if (unavailable) fieldChoices.unshift({ table: condition.table, column: condition.column,
-      label: `${draft.nodes.find(n => n.id === condition.table)?.label || condition.table} · ${condition.column} (unavailable)` });
-    const field = fixedField ? element("span", {text: `${draft.nodes.find(n => n.id === fixedField.table)?.label || fixedField.table}.${fixedField.column}`}) : select(`${prefix} condition ${index + 1} field`, fieldChoices.map(f => [JSON.stringify([f.table, f.column]), f.label]), fieldValue, value => {
+    const source = draft.nodes.find(n => n.id === condition.table);
+    const sourceColumn = catalog.tables.find(t => t.name === source?.table)?.columns.find(c => c.name === condition.column);
+    const sourceType = sourceColumn?.dataType;
+    const unavailable = condition.column && (fixedField ? !sourceColumn : !available.has(fieldValue));
+    let fieldChoices = options;
+    if (preselected) fieldChoices = [...options.filter((_, i) => choices[i].table === condition.table), ...options.filter((_, i) => choices[i].table !== condition.table)];
+    if (unavailable) fieldChoices = [[fieldValue, `${source?.label || condition.table} · ${condition.column} (unavailable)`], ...fieldChoices];
+    const field = fixedField ? element("span", {text: `${draft.nodes.find(n => n.id === fixedField.table)?.label || fixedField.table}.${fixedField.column}`}) : select(`${prefix} condition ${index + 1} field`, fieldChoices, fieldValue, value => {
       const previousSource = condition.table;
       [condition.table, condition.column] = JSON.parse(value);
       if (condition.compareColumn != null && previousSource !== condition.table) condition.compareColumn = "";
@@ -99,7 +104,6 @@ export function conditionsEditor(conditions, { draft, catalog, onChange, refresh
       refresh();
     });
     if (!fixedField) field.querySelector("input").placeholder = preselected ? `Choose a column from ${preselected.label}` : "Search source or column";
-    const sourceType = catalog.tables.find(t => t.name === draft.nodes.find(n => n.id === condition.table)?.table)?.columns.find(c => c.name === condition.column)?.dataType;
     const operatorChoices = operators.filter(([value]) => value !== "range_contains_date" || (!allowToday && sourceType === "daterange") || condition.operator === value);
     const op = select(`${prefix} condition ${index + 1} operator`, operatorChoices, condition.operator, value => {
       if (isList(value) !== isList(condition.operator)) {
@@ -122,8 +126,7 @@ export function conditionsEditor(conditions, { draft, catalog, onChange, refresh
     row.append(labeled("Comparison", op));
     if (!singleCondition) row.append(action("close", `Remove ${prefix} condition ${index + 1}`, () => { conditions.splice(index, 1); refresh(); }));
     if (!["is_null", "not_null"].includes(condition.operator)) {
-      const source = draft.nodes.find(n => n.id === condition.table);
-      const dataType = catalog.tables.find(t => t.name === source?.table)?.columns.find(c => c.name === condition.column)?.dataType || "";
+      const dataType = sourceType || "";
       const canCompareColumn = columnComparisonOperators.has(condition.operator);
       const canUseToday = allowToday && /^(date|timestamp)/.test(dataType) && canCompareColumn;
       // Tagged selector values keep user-authored parameter IDs distinct from operand modes.
