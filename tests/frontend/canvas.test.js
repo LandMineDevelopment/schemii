@@ -504,11 +504,12 @@ test("relationship mode exposes graphical source and eligible target columns", (
     primaryKey: null,
     uniqueConstraints: [],
   };
+  let scans = 0;
   const targetTable = {
     name: "customers",
     columns: [{ name: "id" }, { name: "email" }],
-    primaryKey: { columns: ["id"] },
-    uniqueConstraints: [],
+    primaryKey: null,
+    get uniqueConstraints() { scans++; return [{ columns: ["id"] }]; },
   };
   const sourceRow = new PointerTarget();
   const targetRow = new PointerTarget();
@@ -532,6 +533,7 @@ test("relationship mode exposes graphical source and eligible target columns", (
   canvas.setRelationshipMode({ enabled: false });
   assert.equal(canvas.canvas.classList.contains("relationship-mode"), false);
   assert.equal(targetRow.attributes.has("role"), false);
+  assert.equal(scans, 1, "relationship targets share one unique key index per table");
 });
 
 test("key mode preserves ordered same-table graphical column selection", () => {

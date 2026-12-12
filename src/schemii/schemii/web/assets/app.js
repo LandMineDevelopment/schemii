@@ -1,39 +1,22 @@
+import { createTableBrowser } from "./workspace-browser.js";
+import { createConnectionManager } from "./workspace-connections.js";
+import { createDesignImpactController } from "./workspace-impact.js";
+import { createDesignAuthoring } from "./design-authoring.js";
 import { setAssistantDesignSavedHandler } from "./ai-assistant.js";
 import { createInspectorDataController } from "./inspector-data.js";
 import { createTableEditor } from "./table-editor.js";
 import { api } from "./api.js";
-import { ApiError, requestJson } from "#common/http.js";
+import { ApiError } from "#common/http.js";
 import { CatalogCanvas } from "./canvas.js";
 import {
-  alignRelationshipColumnTypes,
-  createDesignRelationship,
   createDesignTable,
-  deleteDesignObject,
-  deleteDesignRoutine,
-  deleteDesignTrigger,
-  deleteDesignType,
-  deleteDesignView,
-  deleteDesignCheck,
-  deleteDesignIndex,
-  deleteDesignKey,
   designLayoutContent,
   designPositions,
   designToCatalog,
-  relationshipDraftFromColumns,
-  relationshipDraftFromExisting,
-  expressionColumnIds,
-  saveDesignCheck,
-  saveDesignIndex,
-  saveDesignKey,
   saveDesignRoutine,
   saveDesignTrigger,
   saveDesignType,
   saveDesignView,
-  suggestDesignCheckName,
-  suggestDesignIndexName,
-  suggestDesignKeyName,
-  toggleDesignIndexColumn,
-  updateDesignRelationship,
 } from "./design.js";
 import {
   allViews,
@@ -60,9 +43,8 @@ import {
 } from "/assets/common/change-transition.js";
 import { createTransientCueManager } from "/assets/common/transient-cue.js";
 import { createSearchableSelect } from "/assets/common/searchable-select.js";
-import { installSortableList, reorderedValues } from "/assets/common/sortable.js";
 import { assertUnavailableControls, bindUnavailableControls } from "./unavailable.js";
-import { closeDetailsMenus, createDialogFocusController, createIconButton, createIconElement, createStatePanel, DockPane, downloadContent, initializeUi } from "./ui.js";
+import { closeDetailsMenus, createDialogFocusController, createIconButton, createStatePanel, DockPane, downloadContent, initializeUi } from "./ui.js";
 import {
   extractLinkedSqlDraft,
   createWorkspaceNavigationHistory,
@@ -99,13 +81,13 @@ import {
 } from "./request-coordinator.js";
 import { createMigrationReviewController } from "./migration-review.js";
 import { createSqlConsole } from "./sql-console.js";
-import { syncWorkspaceToolbar } from "./workspace-toolbar.js";
+import { adaptWorkspaceActions, syncWorkspaceToolbar } from "./workspace-toolbar.js";
 import { createDesignEditorControllers } from "./design-editors.js";
 import { bindCanvasFitControl } from "./loading-controls.js";
 
 const byId = id => document.getElementById(id);
 const dialogFocus = createDialogFocusController(document);
-const DEFAULT_CANVAS_VIEW = Object.freeze({ x: 75, y: 70, zoom: 1 });
+const DEFAULT_CANVAS_VIEW = Object.freeze({ x: -54, y: -56, zoom: 1 });
 const linkedSqlDraft = extractLinkedSqlDraft(window.location.href);
 if (linkedSqlDraft.href) window.history.replaceState(null, "", linkedSqlDraft.href);
 
@@ -436,6 +418,7 @@ elements.workspaceNamespace = workspaceNamespaceSelect.input;
 
 installProductNavigation(document.getElementById("product-navigation"), { activeProduct: "schemii" });
 initializeUi();
+const restoreToolbar = adaptWorkspaceActions(document.querySelector(".top-actions"), byId("workspace-file-actions"));
 
 let inspectorPreferenceReady = false;
 const inspectorPane = new DockPane({
@@ -462,11 +445,6 @@ const state = {
   readiness: null,
   runtimeError: null,
   connections: [],
-  connectionsLoading: true,
-  connectionsLoaded: false,
-  connectionsError: null,
-  connectionActionError: null,
-  connectionTests: new Map(),
   workspaces: [],
   workspacesLoading: true,
   workspacesLoaded: false,
@@ -478,28 +456,6 @@ const state = {
   designHistory: null,
   designSubmitting: false,
   historySubmitting: false,
-  designRelationshipAutoName: null,
-  designRelationshipEditorId: null,
-  relationshipAuthoring: false,
-  relationshipSource: null,
-  relationshipAuthoringEditId: null,
-  relationshipAuthoringDefaults: null,
-  designRelationshipAnchor: null,
-  keyAuthoring: false,
-  keySelection: null,
-  designKeyEditorId: null,
-  designKeyTableId: null,
-  designKeyColumnIds: [],
-  designKeyAutoName: null,
-  designCheckEditorId: null,
-  designCheckTableId: null,
-  designCheckAutoName: null,
-  indexAuthoring: false,
-  indexSelection: null,
-  designIndexEditorId: null,
-  designIndexTableId: null,
-  designIndexColumnIds: [],
-  designIndexAutoName: null,
   catalog: null,
   databaseCatalog: null,
   columnOrderModes: new Map(),
@@ -525,15 +481,6 @@ const state = {
   typeFilter: "all",
   activeLayer: "tables",
   viewFilter: "all",
-  connectionEditorId: null,
-  connectionEditorSnapshot: null,
-  connectionEditorGeneration: 0,
-  connectionSubmitting: false,
-  connectionDeletionTarget: null,
-  connectionDeletionImpact: null,
-  connectionDeletionError: null,
-  connectionDeletionGeneration: 0,
-  connectionDeletionLoading: false,
   workspaceSubmitting: false,
   workspaceDialogGeneration: 0,
   workspaceNamespaceGeneration: 0,
@@ -550,10 +497,6 @@ const state = {
   confirmCallback: null,
   confirmCancelCallback: null,
   confirmBusy: false,
-  dependencyImpactRootId: null,
-  dependencyImpactLoading: false,
-  dependencyHistoryGroupId: null,
-  pendingDesignDeletion: null,
   toastTimer: null,
   canvasResizeFrame: null,
   preferenceTimer: null,
@@ -587,7 +530,7 @@ const designEditors = createDesignEditorControllers({
     updateDesignControls,
     updateHeader,
     syncWorkspaceNavigation,
-    requestDesignObjectDeletion,
+    requestDesignObjectDeletion: (...args) => impact.requestDesignObjectDeletion(...args),
     conflictPanel,
     renderTypesBrowser: () => renderTypesBrowser(),
     renderFunctionsBrowser: () => renderFunctionsBrowser(),
@@ -629,7 +572,6 @@ setAssistantDesignSavedHandler(async workspaceId => {
   }
 });
 const runtimeRequests = createLatestRequestController();
-const connectionRequests = createLatestRequestController();
 const workspaceListRequests = createLatestRequestController();
 const changeCues = createTransientCueManager({ root: document });
 const changeTransitions = createChangeTransitionManager({ root: document });
@@ -884,14 +826,17 @@ const canvas = new CatalogCanvas({
   lines: elements.relationshipLines,
   zoomOutput: elements.zoomOutput,
   getViewportInsets: () => {
-    const paneVisible = inspectorPane.containerState() === "expanded" || inspectorPane.containerState() === "minimized";
+    const paneVisible = inspectorPane.containerState() === "expanded";
     const mobile = window.matchMedia("(max-width: 680px)").matches;
-    return { right: paneVisible && !mobile ? elements.inspector.getBoundingClientRect().width + 20 : 20 };
+    return {
+      right: paneVisible && !mobile ? elements.inspector.offsetWidth : 0,
+      bottom: paneVisible && mobile ? elements.inspector.offsetHeight : 0,
+    };
   },
   onSelect: selectTable,
-  onRelationshipColumnSelect: handleRelationshipColumnSelection,
-  onKeyColumnSelect: handleKeyColumnSelection,
-  onIndexColumnSelect: handleIndexColumnSelection,
+  onRelationshipColumnSelect: (table, column) => authoring.handleRelationshipColumnSelection(table, column),
+  onKeyColumnSelect: (table, column) => authoring.handleKeyColumnSelection(table, column),
+  onIndexColumnSelect: (table, column) => authoring.handleIndexColumnSelection(table, column),
   onPositionsChanged: positionsChanged,
   onRelationshipVisibilityChanged: (shown, available) => {
     elements.relationshipOutput.hidden = shown === available;
@@ -968,6 +913,10 @@ function workspaceCanvasPositions(metadata = {}) {
 }
 
 function notifyWorkspaceTransition(transition, metadata = {}) {
+  if (transition.changed.catalog || transition.changed.activeWorkspace) {
+    tableBrowser.setCatalog(state.catalog, state.activeWorkspace?.id);
+  }
+  if (transition.changed.selectedTableId) tableBrowser.setSelection(state.selectedTableId);
   if (transition.changed.selectedViewId) state.selectedViewOutputOrdinal = null;
   const catalogSurfaceChanged = transition.changed.catalog || transition.changed.designLayout;
   if (metadata.canvas !== false && (catalogSurfaceChanged || metadata.canvasPositions)) {
@@ -1065,17 +1014,17 @@ function updateDesignControls() {
   ));
   elements.createTableButton.disabled = !designWorkspace || busy;
   elements.createRelationshipButton.disabled = !designWorkspace || busy || !hasTargetKey;
-  elements.createRelationshipButton.classList.toggle("active", state.relationshipAuthoring);
-  elements.createRelationshipButton.setAttribute("aria-pressed", state.relationshipAuthoring ? "true" : "false");
-  elements.createRelationshipButton.title = state.relationshipAuthoring ? "Cancel relationship selection" : "Create relationship";
+  elements.createRelationshipButton.classList.toggle("active", authoring.relationshipAuthoring);
+  elements.createRelationshipButton.setAttribute("aria-pressed", authoring.relationshipAuthoring ? "true" : "false");
+  elements.createRelationshipButton.title = authoring.relationshipAuthoring ? "Cancel relationship selection" : "Create relationship";
   elements.createKeyButton.disabled = !designWorkspace || busy || !state.design?.content.tables.length;
-  elements.createKeyButton.classList.toggle("active", state.keyAuthoring);
-  elements.createKeyButton.setAttribute("aria-pressed", state.keyAuthoring ? "true" : "false");
-  elements.createKeyButton.title = state.keyAuthoring ? "Cancel key selection" : "Create primary or unique key";
+  elements.createKeyButton.classList.toggle("active", authoring.keyAuthoring);
+  elements.createKeyButton.setAttribute("aria-pressed", authoring.keyAuthoring ? "true" : "false");
+  elements.createKeyButton.title = authoring.keyAuthoring ? "Cancel key selection" : "Create primary or unique key";
   elements.createIndexButton.disabled = !designWorkspace || busy || !state.design?.content.tables.length;
-  elements.createIndexButton.classList.toggle("active", state.indexAuthoring);
-  elements.createIndexButton.setAttribute("aria-pressed", state.indexAuthoring ? "true" : "false");
-  elements.createIndexButton.title = state.indexAuthoring ? "Cancel index selection" : "Create index";
+  elements.createIndexButton.classList.toggle("active", authoring.indexAuthoring);
+  elements.createIndexButton.setAttribute("aria-pressed", authoring.indexAuthoring ? "true" : "false");
+  elements.createIndexButton.title = authoring.indexAuthoring ? "Cancel index selection" : "Create index";
   elements.deleteTableButton.disabled = !selected || busy;
   elements.createViewButton.disabled = !designWorkspace || busy;
   elements.browseViewsTool.disabled = !designWorkspace || state.catalogLoading;
@@ -1295,7 +1244,7 @@ function updateHeader() {
 function stateCard(mark, title, copy, actionLabel, onAction, loading = false) {
   let action = null;
   if (actionLabel && onAction) {
-    action = element("button", { className: "ui-button compact", type: "button", text: actionLabel });
+    action = element("button", { className: "ui-button primary", type: "button", text: actionLabel });
     action.addEventListener("click", onAction);
   }
   return createStatePanel({
@@ -1312,7 +1261,7 @@ function stateCard(mark, title, copy, actionLabel, onAction, loading = false) {
 function renderCatalogState() {
   replace(elements.catalogState);
   if (!state.startupComplete) {
-    elements.catalogState.append(stateCard("…", "Loading active server state", "Waiting for the session, readiness, connections, and workspaces APIs.", null, null, true));
+    elements.catalogState.append(stateCard("…", "Loading active server state", "Checking your connection and loading workspaces.", null, null, true));
     return;
   }
   if (state.runtimeError) {
@@ -1349,7 +1298,7 @@ function renderCatalogState() {
   }
   if (state.catalog && !state.catalog.tables.length) {
     if (isDesignWorkspace()) {
-      elements.catalogState.append(stateCard("+", "Start with a table", "This design is empty. Add a table and its initial columns; Schemii will save the desired schema independently of PostgreSQL.", "Create table", () => openDesignTableEditor()));
+      elements.catalogState.append(stateCard("+", "Start with a table", "Define your first columns. Changes stay in this design until you apply a migration.", "Create table", () => openDesignTableEditor()));
     } else {
       elements.catalogState.append(stateCard("0", "No live tables", `PostgreSQL reported no tables in ${state.catalog.namespace}.`, "Refresh catalog", refreshCatalog));
     }
@@ -1404,10 +1353,8 @@ async function bootstrap() {
   setLayerState(requestedNavigation.layer);
   state.startupComplete = false;
   updateFitAvailability();
-  state.connectionsLoading = true;
   state.workspacesLoading = true;
   renderCatalogState();
-  renderConnections();
   renderWorkspaces();
   try {
     await Promise.all([loadRuntime(), loadConnections(), loadWorkspaces()]);
@@ -1426,264 +1373,6 @@ async function bootstrap() {
   }
 }
 
-async function loadConnections() {
-  const request = connectionRequests.begin();
-  state.connectionsLoading = true;
-  state.connectionsError = null;
-  renderConnections();
-  try {
-    const previousConnections = new Map(state.connections.map(connection => [connection.id, connection]));
-    const connections = await api.listConnections({ signal: request.signal });
-    if (!request.isCurrent()) return;
-    const activeConnectionId = state.activeWorkspace?.connectionId;
-    const previousActiveConnection = activeConnectionId ? previousConnections.get(activeConnectionId) : null;
-    const activeConnection = activeConnectionId ? connections.find(connection => connection.id === activeConnectionId) : null;
-    state.connections = connections;
-    for (const connection of connections) {
-      if (previousConnections.get(connection.id)?.revision !== connection.revision) state.connectionTests.delete(connection.id);
-    }
-    for (const connectionId of previousConnections.keys()) {
-      if (!connections.some(connection => connection.id === connectionId)) state.connectionTests.delete(connectionId);
-    }
-    if (previousActiveConnection && previousActiveConnection.revision !== activeConnection?.revision) {
-      invalidateActiveCatalog({
-        preservePendingLayout: true,
-        expectedConnectionRevision: previousActiveConnection.revision,
-      });
-      await loadActiveWorkspace();
-    }
-    if (!request.isCurrent()) return;
-    state.connectionsLoaded = true;
-  } catch (error) {
-    if (!request.isCurrent()) return;
-    state.connectionsError = error;
-    state.connectionsLoaded = false;
-  } finally {
-    const current = request.isCurrent();
-    request.finish();
-    if (current) {
-      state.connectionsLoading = false;
-      renderConnections();
-      renderWorkspaceConnectionOptions();
-      renderSqlTarget();
-    }
-  }
-}
-
-function openConnections() {
-  closeDetailsMenus();
-  renderConnections();
-  openDialog(elements.connectionsDialog);
-}
-
-function renderConnections() {
-  replace(elements.connectionsList);
-  if (state.connectionsLoading) {
-    elements.connectionsCount.textContent = "Loading connections";
-    elements.connectionsList.append(stateCard("…", "Loading connections", "Waiting for the active connections API.", null, null, true));
-    return;
-  }
-  if (state.connectionsError) {
-    elements.connectionsCount.textContent = "Connections unavailable";
-    elements.connectionsList.append(errorPanel(state.connectionsError, { retryLabel: "Retry", onRetry: loadConnections }));
-    return;
-  }
-  elements.connectionsCount.textContent = `${state.connections.length} ${state.connections.length === 1 ? "connection" : "connections"}`;
-  if (state.connectionActionError) elements.connectionsList.append(errorPanel(state.connectionActionError, { retryLabel: "Reload connections", onRetry: loadConnections }));
-  if (!state.connections.length) {
-    const action = element("button", { className: "ui-button compact", type: "button", text: "Create connection" });
-    action.addEventListener("click", () => openConnectionEditor());
-    elements.connectionsList.append(emptyPanel("PG", "No connections", "The active server returned an empty connection list.", action));
-    return;
-  }
-  for (const connection of state.connections) {
-    const managed = Boolean(connection.ownerId && state.session?.userId && connection.ownerId !== state.session.userId);
-    const card = element("article", { className: "manager-card" });
-    const copy = element("div");
-    copy.append(
-      element("strong", { text: connection.name }),
-      element("p", { text: `${connection.username}@${connection.host}:${connection.port}/${connection.database}` }),
-      element("small", { text: `${connection.sslMode} · ${managed ? "shared by your organization" : `credential ${connection.credentialStored ? "stored" : "not stored"}`} · revision ${connection.revision}` }),
-    );
-    const testState = state.connectionTests.get(connection.id);
-    if (testState?.loading) copy.append(element("p", { className: "connection-test", text: "Testing this PostgreSQL connection…" }));
-    else if (testState?.result) copy.append(element("p", { className: "connection-test", text: `Connected to ${testState.result.database} · PostgreSQL ${testState.result.serverVersion}` }));
-    else if (testState?.error) copy.append(errorPanel(testState.error));
-    const actions = element("div", { className: "manager-actions ui-action-group end wrap" });
-    const test = createIconButton({
-      icon: "check",
-      label: `Test ${connection.name}`,
-      tooltip: "Test connection",
-      className: "compact",
-    });
-    test.addEventListener("click", () => testConnection(connection));
-    const edit = createIconButton({
-      icon: "edit",
-      label: `Edit ${connection.name}`,
-      tooltip: "Edit connection",
-      className: "compact",
-    });
-    edit.addEventListener("click", () => openConnectionEditor(connection));
-    const remove = createIconButton({
-      icon: "delete",
-      label: `Delete ${connection.name}`,
-      tooltip: "Delete connection",
-      className: "compact danger",
-    });
-    remove.addEventListener("click", () => confirmDeleteConnection(connection));
-    actions.append(test);
-    if (!managed) actions.append(edit, remove);
-    card.append(copy, actions);
-    elements.connectionsList.append(card);
-  }
-}
-
-function fillConnectionForm(connection = null) {
-  state.connectionEditorId = connection?.id || null;
-  state.connectionEditorSnapshot = connection ? { ...connection } : null;
-  elements.connectionEditorTitle.textContent = connection ? "Edit connection" : "New connection";
-  elements.connectionEditorCopy.textContent = connection
-    ? "Password is never returned. Leave it empty to retain the currently stored credential."
-    : "Save a reusable PostgreSQL target on this server.";
-  elements.connectionName.value = connection?.name || "";
-  elements.connectionHost.value = connection?.host || "";
-  elements.connectionPort.value = connection?.port ?? 5432;
-  elements.connectionDatabase.value = connection?.database || "";
-  elements.connectionUsername.value = connection?.username || "";
-  elements.connectionPassword.value = "";
-  elements.connectionSslMode.value = connection?.sslMode || "verify-full";
-  elements.connectionTimeout.value = connection?.connectTimeout ?? 10;
-  elements.removeCredentialRow.hidden = !connection?.credentialStored;
-  elements.removeCredential.checked = false;
-  elements.reloadEditorConnection.hidden = true;
-  replace(elements.connectionFormStatus);
-}
-
-function openConnectionEditor(connection = null) {
-  state.connectionEditorGeneration += 1;
-  fillConnectionForm(connection);
-  openDialog(elements.connectionEditorDialog);
-  elements.connectionName.focus();
-}
-
-function connectionFormValues() {
-  return {
-    name: elements.connectionName.value,
-    host: elements.connectionHost.value,
-    port: Number(elements.connectionPort.value),
-    database: elements.connectionDatabase.value,
-    username: elements.connectionUsername.value,
-    sslMode: elements.connectionSslMode.value,
-    connectTimeout: Number(elements.connectionTimeout.value),
-  };
-}
-
-async function submitConnection(event) {
-  event.preventDefault();
-  if (state.connectionSubmitting) return;
-  state.connectionSubmitting = true;
-  elements.saveConnectionButton.disabled = true;
-  const editorSnapshot = state.connectionEditorSnapshot ? { ...state.connectionEditorSnapshot } : null;
-  const editing = Boolean(editorSnapshot);
-  const editorGeneration = state.connectionEditorGeneration;
-  const values = connectionFormValues();
-  const password = elements.connectionPassword.value;
-  const removeCredential = elements.removeCredential.checked;
-  elements.connectionPassword.value = "";
-  elements.removeCredential.checked = false;
-  replace(elements.connectionFormStatus, element("span", { text: "Saving connection with the active API…" }));
-  elements.reloadEditorConnection.hidden = true;
-  try {
-    let saved;
-    let authorityChanged = false;
-    if (!editorSnapshot) {
-      const body = { ...values };
-      if (password) body.password = password;
-      saved = await api.createConnection(body);
-      state.connections.push(saved);
-    } else {
-      const body = { expectedRevision: editorSnapshot.revision };
-      for (const [field, value] of Object.entries(values)) {
-        if (value !== editorSnapshot[field]) body[field] = value;
-      }
-      if (password) body.password = password;
-      else if (removeCredential) body.password = null;
-      if (Object.keys(body).length === 1) {
-        replace(elements.connectionFormStatus, element("span", { text: "No connection fields changed." }));
-        return;
-      }
-      authorityChanged = Object.keys(body).some(field => !["expectedRevision", "name"].includes(field));
-      if (authorityChanged && state.activeWorkspace?.connectionId === editorSnapshot.id && !await flushLayoutBeforeTransition()) {
-        replace(elements.connectionFormStatus, element("span", { text: "The current layout could not be saved. Resolve that error before changing this workspace connection." }));
-        return;
-      }
-      if (editorGeneration !== state.connectionEditorGeneration) return;
-      saved = await api.updateConnection(editorSnapshot.id, body);
-      state.connections = state.connections.map(connection => connection.id === saved.id ? saved : connection);
-    }
-    state.connectionTests.delete(saved.id);
-    state.connectionsLoaded = true;
-    state.connectionActionError = null;
-    renderConnections();
-    renderWorkspaceConnectionOptions();
-    renderSqlTarget();
-    if (editorGeneration === state.connectionEditorGeneration && elements.connectionEditorDialog.open) elements.connectionEditorDialog.close();
-    if (authorityChanged && state.activeWorkspace?.connectionId === saved.id) {
-      invalidateActiveCatalog();
-      await loadActiveWorkspace();
-    }
-    showToast(editing ? "Connection updated by the active server." : "Connection created by the active server.");
-  } catch (error) {
-    if (editorGeneration === state.connectionEditorGeneration) {
-      replace(elements.connectionFormStatus, errorPanel(error));
-      if (error instanceof ApiError && error.status === 409) elements.reloadEditorConnection.hidden = false;
-    } else errorToast(error);
-  } finally {
-    state.connectionSubmitting = false;
-    elements.saveConnectionButton.disabled = false;
-    if (editorGeneration === state.connectionEditorGeneration) elements.connectionPassword.value = "";
-  }
-}
-
-async function reloadEditorConnection() {
-  if (!state.connectionEditorId) return;
-  const connectionId = state.connectionEditorId;
-  const editorGeneration = state.connectionEditorGeneration;
-  replace(elements.connectionFormStatus, element("span", { text: "Reloading connection metadata…" }));
-  try {
-    const previous = connectionById(connectionId);
-    const connection = await api.getConnection(connectionId);
-    state.connections = state.connections.map(item => item.id === connection.id ? connection : item);
-    if (previous?.revision !== connection.revision) state.connectionTests.delete(connection.id);
-    if (editorGeneration === state.connectionEditorGeneration && state.connectionEditorId === connectionId) fillConnectionForm(connection);
-    renderConnections();
-    if (previous && previous.revision !== connection.revision && state.activeWorkspace?.connectionId === connection.id) {
-      invalidateActiveCatalog({
-        preservePendingLayout: true,
-        expectedConnectionRevision: previous.revision,
-      });
-      await loadActiveWorkspace();
-    }
-  } catch (error) {
-    if (editorGeneration === state.connectionEditorGeneration && state.connectionEditorId === connectionId) {
-      replace(elements.connectionFormStatus, errorPanel(error));
-    } else errorToast(error);
-  }
-}
-
-async function testConnection(connection) {
-  const testedRevision = connection.revision;
-  state.connectionTests.set(connection.id, { loading: true });
-  renderConnections();
-  try {
-    const result = await api.testConnection(connection.id);
-    if (connectionById(connection.id)?.revision === testedRevision) state.connectionTests.set(connection.id, { result });
-  } catch (error) {
-    if (connectionById(connection.id)?.revision === testedRevision) state.connectionTests.set(connection.id, { error });
-  }
-  renderConnections();
-}
-
 function askConfirmation({ title, message, label, callback, onCancel = null, cancelLabel = "Cancel", tone = "danger" }) {
   state.confirmCancelCallback?.();
   state.confirmCancelCallback = onCancel;
@@ -1700,67 +1389,13 @@ function askConfirmation({ title, message, label, callback, onCancel = null, can
   openDialog(elements.confirmDialog);
 }
 
-function setSqlPane(pane, { focusEditor = true } = {}) {
-  const activePane = pane === "results" ? "results" : "editor";
-  elements.sqlPanes.dataset.activePane = activePane;
-  elements.showSqlEditor.setAttribute("aria-expanded", String(activePane === "editor"));
-  elements.showSqlResults.setAttribute("aria-expanded", String(activePane === "results"));
-  for (const child of elements.sqlResults.parentElement.children) {
-    if (!child.contains(elements.showSqlResults)) child.inert = activePane !== "results";
-  }
-  if (focusEditor && activePane === "editor") {
-    requestAnimationFrame(() => elements.sqlDraft.focus({ preventScroll: true }));
-  }
-}
-
-function deletionLabel(node) {
-  const labels = {
-    type: "type",
-    table: "table",
-    column: "column",
-    key: "key",
-    check: "check",
-    index: "index",
-    relationship: "relationship",
-    routine: "routine",
-    view: "view",
-    trigger: "trigger",
-  };
-  return labels[node.kind] || "object";
-}
-
-function deletionConfirmation(node, callback) {
-  askConfirmation({
-    title: `Delete ${deletionLabel(node)}`,
-    message: `Remove “${node.name}” from the desired design? ${node.consequence} PostgreSQL is not changed until this design is applied as a migration.`,
-    label: `Delete ${deletionLabel(node)}`,
-    callback,
-  });
-}
-
-function impactError(impact) {
-  const count = impact.dependents.length;
-  return new Error(
-    `“${impact.target.name}” is still used by ${count} designed object${count === 1 ? "" : "s"}. Delete or update the affected objects shown below first.`,
-  );
-}
-
 function navigateToImpactNode(node) {
   elements.dependencyImpactDialog.close();
   if (["table", "column", "key", "check", "index", "relationship", "trigger"].includes(node.kind) && node.tableName) {
     setLayer("tables", { historyMode: "push" });
-    selectTable(node.tableName);
-    if (node.kind === "key") {
-      const key = designKeyById(node.tableId, node.objectId);
-      if (key) openDesignKeyEditor({ tableId: node.tableId, keyId: node.objectId, columnIds: key.columnIds });
-    }
-    if (node.kind === "check") openDesignCheckEditor({ tableId: node.tableId, checkId: node.objectId });
-    if (node.kind === "index") openDesignIndexEditor({ tableId: node.tableId, indexId: node.objectId });
+    canvas.select(node.tableName, { notify: true });
     if (node.kind === "trigger") openDesignTriggerEditor(node.objectId, node.tableName);
-    if (node.kind === "relationship") {
-      const relationship = designRelationshipById(node.objectId);
-      if (relationship) openDesignRelationshipEditor(relationshipDraftFromExisting(state.design.content, relationship), { relationshipId: relationship.id });
-    }
+    else authoring.editConstraint(node);
     return;
   }
   if (node.kind === "view") {
@@ -1775,387 +1410,16 @@ function navigateToImpactNode(node) {
   if (node.kind === "type") openDesignTypeEditor(node.objectId);
 }
 
-function renderDependencyTreeBranch(node) {
-  const childrenNodes = node.children || [];
-  const branch = element("div", {
-    className: `dependency-impact-branch${node.deleteDisabled ? " is-delete-disabled" : ""}`,
-    dataset: { impactObjectId: node.id },
-  });
-  const children = element("div", { className: "dependency-impact-children" });
-  children.hidden = true;
-  const toggle = element("button", {
-    className: "dependency-impact-toggle",
-    attrs: {
-      type: "button",
-      "aria-expanded": "false",
-      "aria-label": childrenNodes.length ? `Show resources under ${node.name}` : `${node.name} has no nested resources`,
-    },
-  }, [element("span", { text: childrenNodes.length ? "›" : "·" })]);
-  toggle.disabled = !childrenNodes.length;
-  toggle.addEventListener("click", () => {
-    const expanded = toggle.getAttribute("aria-expanded") !== "true";
-    toggle.setAttribute("aria-expanded", String(expanded));
-    children.hidden = !expanded;
-  });
-  const select = element("button", { className: "dependency-impact-select", attrs: { type: "button" } }, [
-    element("span", {}, [
-      element("small", { text: node.kind }),
-      element("strong", { text: node.name, attrs: { title: node.name } }),
-    ]),
-    element("code", { text: node.context || node.consequence, attrs: { title: node.consequence } }),
-  ]);
-  if (typeof node.onSelect === "function") select.addEventListener("click", node.onSelect);
-  else select.disabled = true;
-  const remove = createIconButton({
-    icon: "delete",
-    label: node.deleteLabel || `Delete ${node.kind} ${node.name}`,
-    tooltip: node.deleteTooltip || `Delete ${node.name}`,
-    className: "compact danger dependency-impact-delete",
-  });
-  remove.disabled = Boolean(
-    node.deleteDisabled
-    || (!childrenNodes.length && typeof node.onDelete !== "function"),
-  );
-  remove.addEventListener("click", () => {
-    if (childrenNodes.length) {
-      toggle.setAttribute("aria-expanded", "true");
-      children.hidden = false;
-      branch.classList.remove("is-blocked");
-      void branch.offsetWidth;
-      branch.classList.add("is-blocked");
-      node.onBlockedDelete?.();
-      return;
-    }
-    node.onDelete?.();
-  });
-  const row = element("div", { className: "dependency-impact-row" }, [toggle, select, remove]);
-  for (const child of childrenNodes) children.append(renderDependencyTreeBranch(child));
-  branch.append(row, children);
-  return branch;
-}
-
-function designDependencyTreeNode(node) {
-  return {
-    id: node.objectId,
-    kind: node.kind,
-    name: node.name,
-    context: node.context,
-    consequence: node.consequence,
-    children: node.children.map(designDependencyTreeNode),
-    onSelect: () => navigateToImpactNode(node),
-    onDelete: () => requestDesignObjectDeletion(node.objectId, { dependencyLeaf: node }),
-    onBlockedDelete: () => replace(
-      elements.dependencyImpactStatus,
-      errorPanel(new Error(`Resolve the nested dependencies under “${node.name}” first.`)),
-    ),
-  };
-}
-
-function renderDependencyImpact(impact) {
-  elements.dependencyImpactTitle.textContent = `Resolve dependencies for ${impact.target.name}`;
-  elements.dependencyImpactCopy.textContent = impactError(impact).message;
-  replace(elements.dependencyImpactStatus);
-  replace(
-    elements.dependencyImpactTree,
-    ...impact.dependents.map(node => renderDependencyTreeBranch(designDependencyTreeNode(node))),
-  );
-}
-
-function newDesignHistoryGroupId() {
-  if (typeof crypto.randomUUID === "function") {
-    return `dgrp_${crypto.randomUUID().replaceAll("-", "")}`;
+function setSqlPane(pane, { focusEditor = true } = {}) {
+  const activePane = pane === "results" ? "results" : "editor";
+  elements.sqlPanes.dataset.activePane = activePane;
+  elements.showSqlEditor.setAttribute("aria-expanded", String(activePane === "editor"));
+  elements.showSqlResults.setAttribute("aria-expanded", String(activePane === "results"));
+  for (const child of elements.sqlResults.parentElement.children) {
+    if (!child.contains(elements.showSqlResults)) child.inert = activePane !== "results";
   }
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  return `dgrp_${[...bytes].map(value => value.toString(16).padStart(2, "0")).join("")}`;
-}
-
-async function loadDependencyImpact(objectId, { open = true } = {}) {
-  if (!state.activeWorkspace || !state.design || state.dependencyImpactLoading) return null;
-  state.dependencyImpactLoading = true;
-  try {
-    const impact = await api.getDesignDeletionImpact(state.activeWorkspace.id, objectId);
-    if (impact.designRevision !== state.design.revision) {
-      await loadActiveDesign({ clearConflictOnSuccess: true });
-      throw new Error("The design changed while deletion dependencies were being checked. Review the refreshed design and try again.");
-    }
-    if (impact.blocked) {
-      state.dependencyImpactRootId = objectId;
-      state.dependencyHistoryGroupId ||= newDesignHistoryGroupId();
-      renderDependencyImpact(impact);
-      if (open) openDialog(elements.dependencyImpactDialog);
-    }
-    return impact;
-  } finally {
-    state.dependencyImpactLoading = false;
-  }
-}
-
-async function persistDesignObjectDeletion(node, { historyGroupId = null } = {}) {
-  if (!await flushLayoutBeforeTransition()) return;
-  const result = deleteDesignObject(state.design.content, node.objectId);
-  state.designSubmitting = true;
-  updateDesignControls();
-  try {
-    const selectedTableId = result.kind === "table" && state.selectedTableId === result.object.id
-      ? null
-      : state.selectedTableId;
-    const selectedViewId = result.kind === "view" && state.selectedViewId === result.object.id
-      ? null
-      : state.selectedViewId;
-    const design = await replaceActiveDesign(result.content, {
-      selectedTableId,
-      selectedViewId,
-      historyGroupId,
-      revealChanges: true,
-    });
-    if (!design) return;
-    tableEditor.syncDeletedObject(result);
-    showToast(`Deleted ${node.name} from design revision ${design.revision}.`);
-    if (state.dependencyImpactRootId && elements.dependencyImpactDialog.open) {
-      const rootId = state.dependencyImpactRootId;
-      const refreshed = await loadDependencyImpact(rootId, { open: false });
-      if (refreshed && !refreshed.blocked) {
-        const pending = state.pendingDesignDeletion;
-        elements.dependencyImpactDialog.close();
-        state.dependencyImpactRootId = null;
-        state.pendingDesignDeletion = null;
-        requestDesignObjectDeletion(rootId, pending?.objectId === rootId ? pending.options : {});
-      }
-    }
-  } catch (error) {
-    if (elements.dependencyImpactDialog.open) replace(elements.dependencyImpactStatus, conflictPanel(error));
-    else errorToast(error);
-  } finally {
-    state.designSubmitting = false;
-    updateHeader();
-  }
-}
-
-async function requestDesignObjectDeletion(objectId, {
-  onConfirmed = null,
-  statusTarget = null,
-  dependencyLeaf = null,
-  historyGroupId = state.dependencyHistoryGroupId,
-} = {}) {
-  if (!objectId || state.designSubmitting) return;
-  try {
-    const impact = await loadDependencyImpact(objectId, { open: !dependencyLeaf });
-    if (!impact) return;
-    if (impact.blocked) {
-      if (!dependencyLeaf) {
-        state.pendingDesignDeletion = {
-          objectId,
-          options: {
-            onConfirmed,
-            statusTarget,
-            historyGroupId: historyGroupId || state.dependencyHistoryGroupId,
-          },
-        };
-      }
-      if (statusTarget) replace(statusTarget, errorPanel(impactError(impact)));
-      if (dependencyLeaf) renderDependencyImpact(impact);
-      return;
-    }
-    const node = impact.target;
-    deletionConfirmation(node, async () => {
-      if (onConfirmed) await onConfirmed(node);
-      else await persistDesignObjectDeletion(node, {
-        historyGroupId: historyGroupId || state.dependencyHistoryGroupId,
-      });
-    });
-  } catch (error) {
-    if (statusTarget) replace(statusTarget, errorPanel(error));
-    else if (elements.dependencyImpactDialog.open) replace(elements.dependencyImpactStatus, conflictPanel(error));
-    else errorToast(error);
-  }
-}
-
-function renderConnectionDeletionImpact() {
-  const connection = state.connectionDeletionTarget;
-  const impact = state.connectionDeletionImpact;
-  replace(elements.connectionImpactStatus);
-  replace(elements.connectionImpactList);
-  elements.connectionImpactTitle.textContent = connection
-    ? `Delete ${connection.name}`
-    : "Review connection deletion";
-  elements.connectionImpactCopy.textContent = connection
-    ? `Deleting this profile removes its encrypted credential and Schemii connection metadata. It never changes the PostgreSQL database.${impact?.dependencies.length ? " Select a workspace to open it, or use its trash action to delete it directly." : ""}`
-    : "Review the resources retaining this connection.";
-  elements.refreshConnectionImpact.disabled = state.connectionDeletionLoading || !connection;
-  elements.deleteReviewedConnection.disabled = (
-    state.connectionDeletionLoading
-    || !impact
-    || !impact.canDelete
-    || Boolean(state.connectionDeletionError)
-  );
-
-  if (state.connectionDeletionLoading) {
-    elements.connectionImpactList.append(stateCard("…", "Checking dependencies", "The server is reading the current connection and workspace lifecycle state.", null, null, true));
-    return;
-  }
-  if (state.connectionDeletionError) {
-    elements.connectionImpactStatus.append(errorPanel(state.connectionDeletionError, {
-      retryLabel: "Retry review",
-      onRetry: () => loadConnectionDeletionImpact(connection, { open: false }),
-    }));
-    return;
-  }
-  if (!impact) return;
-  if (!impact.dependencies.length) {
-    const ready = element("section", { className: "connection-impact-ready" });
-    ready.append(
-      element("strong", { text: "No saved resources use this connection" }),
-      element("p", { text: "The profile can be deleted. PostgreSQL schemas and data remain untouched." }),
-    );
-    elements.connectionImpactList.append(ready);
-    return;
-  }
-
-  for (const dependency of impact.dependencies) {
-    const blocker = dependency.blockingReason || "This workspace is temporarily locked by migration activity.";
-    elements.connectionImpactList.append(renderDependencyTreeBranch({
-      id: dependency.resourceId,
-      kind: dependency.kind,
-      name: dependency.name,
-      context: dependency.deletionBlocked
-        ? blocker
-        : dependency.target
-          ? `PostgreSQL target · ${dependency.target}`
-          : `${dependency.kind} · revision ${dependency.resourceRevision}`,
-      consequence: dependency.deletionBlocked
-        ? blocker
-        : "Delete this saved resource before deleting the connection. PostgreSQL data will not change.",
-      children: [],
-      deleteDisabled: !["workspace", "semantic_model"].includes(dependency.kind) || dependency.deletionBlocked,
-      deleteLabel: dependency.deletionBlocked
-        ? `Cannot delete workspace ${dependency.name} while migration activity is unresolved`
-        : `Delete ${dependency.kind === "semantic_model" ? "model" : "workspace"} ${dependency.name}`,
-      deleteTooltip: dependency.deletionBlocked ? blocker : `Delete ${dependency.name}`,
-      onSelect: () => openConnectionDependency(dependency),
-      onDelete: () => confirmDeleteConnectionDependency(dependency),
-    }));
-  }
-}
-
-async function loadConnectionDeletionImpact(connection = state.connectionDeletionTarget, { open = true } = {}) {
-  if (!connection) return null;
-  const generation = ++state.connectionDeletionGeneration;
-  state.connectionDeletionTarget = connection;
-  state.connectionDeletionImpact = null;
-  state.connectionDeletionError = null;
-  state.connectionDeletionLoading = true;
-  renderConnectionDeletionImpact();
-  if (open && !elements.connectionImpactDialog.open) openDialog(elements.connectionImpactDialog);
-  try {
-    const impact = await api.getConnectionDeletionImpact(connection.id);
-    if (generation !== state.connectionDeletionGeneration) return null;
-    state.connectionDeletionImpact = impact;
-    const current = connectionById(connection.id);
-    if (current && current.revision !== impact.connectionRevision) await loadConnections();
-    return impact;
-  } catch (error) {
-    if (generation !== state.connectionDeletionGeneration) return null;
-    state.connectionDeletionError = error;
-    return null;
-  } finally {
-    if (generation === state.connectionDeletionGeneration) {
-      state.connectionDeletionLoading = false;
-      renderConnectionDeletionImpact();
-    }
-  }
-}
-
-function confirmDeleteConnection(connection) {
-  void loadConnectionDeletionImpact(connection);
-}
-
-async function openConnectionDependency(dependency) {
-  if (dependency.kind === "semantic_model") {
-    window.location.assign(`/schemoo?model=${encodeURIComponent(dependency.resourceId)}`);
-    return;
-  }
-  if (dependency.kind !== "workspace") return;
-  replace(elements.connectionImpactStatus, element("span", { text: "Opening the selected workspace…" }));
-  try {
-    const workspace = await api.getWorkspace(dependency.resourceId);
-    const existing = state.workspaces.findIndex(item => item.id === workspace.id);
-    if (existing >= 0) state.workspaces.splice(existing, 1, workspace);
-    else state.workspaces.push(workspace);
-    if (await openWorkspace(workspace)) {
-      elements.connectionImpactDialog.close();
-      if (elements.connectionsDialog.open) elements.connectionsDialog.close();
-    }
-  } catch (error) {
-    replace(elements.connectionImpactStatus, errorPanel(error));
-  }
-}
-
-function confirmDeleteConnectionDependency(dependency) {
-  if (dependency.kind === "semantic_model" && !dependency.deletionBlocked) {
-    askConfirmation({
-      title: "Delete semantic model",
-      message: `Delete “${dependency.name}” and its saved model rules, layout, and Explore settings? PostgreSQL schemas and data will not change.`,
-      label: "Delete model",
-      callback: async () => {
-        try {
-          await requestJson(`/api/v1/schemoo/models/${encodeURIComponent(dependency.resourceId)}?expected_revision=${dependency.resourceRevision}`, { method: "DELETE" });
-          await loadConnectionDeletionImpact(state.connectionDeletionTarget, { open: false });
-        } catch (error) {
-          replace(elements.connectionImpactStatus, errorPanel(error));
-        }
-      },
-    });
-    return;
-  }
-  if (dependency.kind !== "workspace" || dependency.deletionBlocked) return;
-  const existing = state.workspaces.find(item => item.id === dependency.resourceId);
-  const workspace = {
-    ...(existing || {}),
-    id: dependency.resourceId,
-    revision: dependency.resourceRevision,
-    name: dependency.name,
-  };
-  askConfirmation({
-    title: "Delete saved workspace",
-    message: `Delete “${dependency.name}” and its saved design, history, baseline, and layout from Schemii? PostgreSQL schemas and data will not be changed.`,
-    label: "Delete workspace",
-    callback: async () => {
-      try {
-        await deleteWorkspaceRecord(workspace);
-        await loadConnectionDeletionImpact(state.connectionDeletionTarget, { open: false });
-      } catch (error) {
-        replace(elements.connectionImpactStatus, errorPanel(error));
-      }
-    },
-  });
-}
-
-async function deleteReviewedConnection() {
-  const connection = state.connectionDeletionTarget;
-  const reviewed = state.connectionDeletionImpact;
-  if (!connection || !reviewed?.canDelete || state.connectionDeletionLoading) return;
-  state.connectionDeletionLoading = true;
-  renderConnectionDeletionImpact();
-  try {
-    const current = await api.getConnectionDeletionImpact(connection.id);
-    if (!current.canDelete || current.fingerprint !== reviewed.fingerprint) {
-      state.connectionDeletionImpact = current;
-      showToast("Connection dependencies changed. Review the current state before deleting.");
-      return;
-    }
-    await api.deleteConnection(connection.id, current.connectionRevision);
-    state.connections = state.connections.filter(item => item.id !== connection.id);
-    state.connectionTests.delete(connection.id);
-    state.connectionActionError = null;
-    renderConnections();
-    renderWorkspaceConnectionOptions();
-    elements.connectionImpactDialog.close();
-    showToast("Connection profile deleted. PostgreSQL was not changed.");
-  } catch (error) {
-    state.connectionDeletionError = error;
-  } finally {
-    state.connectionDeletionLoading = false;
-    renderConnectionDeletionImpact();
+  if (focusEditor && activePane === "editor") {
+    requestAnimationFrame(() => elements.sqlDraft.focus({ preventScroll: true }));
   }
 }
 
@@ -2204,6 +1468,10 @@ async function updateWorkspaceDatabase() {
   const generation = ++state.workspaceNamespaceGeneration;
   const connection = connectionById(elements.workspaceConnection.value);
   const targeted = elements.workspaceMode.value === "postgres";
+  const profileName = byId("workspace-profile-name");
+  profileName.textContent = connection && targeted ? connection.name : "";
+  profileName.hidden = !profileName.textContent;
+  elements.workspaceConnection.title = profileName.textContent;
   elements.workspaceDatabase.textContent = connection ? connection.database : "Select a connection";
   workspaceNamespaceSelect.setOptions([]);
   workspaceNamespaceSelect.setValue("");
@@ -2455,7 +1723,7 @@ function clearActiveWorkspace({ historyMode = "replace" } = {}) {
   state.layoutConflict = false;
   state.layoutConflictKind = null;
   if (state.preservedLayout?.workspaceId === workspaceId) state.preservedLayout = null;
-  cancelColumnAuthoring();
+  authoring.cancelColumnAuthoring();
   commitWorkspaceState({
     activeWorkspace: null,
     design: null,
@@ -2499,7 +1767,7 @@ function invalidateActiveCatalog({ preservePendingLayout = false, expectedConnec
   state.catalogLoading = false;
   state.layoutConflict = false;
   state.layoutConflictKind = null;
-  cancelColumnAuthoring();
+  authoring.cancelColumnAuthoring();
   commitWorkspaceState({
     design: null,
     designLayout: null,
@@ -2524,7 +1792,7 @@ async function openWorkspace(workspace, { historyMode = "push", navigationReques
     state.catalogError = null;
     state.layoutConflict = false;
     state.layoutConflictKind = null;
-    cancelColumnAuthoring();
+    authoring.cancelColumnAuthoring();
     commitWorkspaceState({
       activeWorkspace: workspace,
       design: null,
@@ -2795,21 +2063,21 @@ function renderActiveInspector(table) {
     title: elements.inspectorTitle,
     table,
     catalog: state.catalog,
-    onAddKey: desired && table ? () => startKeyAuthoring({ tableId: table.designId }) : null,
-    onEditKey: desired ? editDesignKey : null,
-    onDeleteKey: desired ? confirmDeleteDesignKey : null,
-    onAddCheck: desired && table ? () => openDesignCheckEditor({ tableId: table.designId }) : null,
-    onEditCheck: desired ? editDesignCheck : null,
-    onDeleteCheck: desired ? confirmDeleteDesignCheck : null,
-    onAddIndex: desired && table ? () => startIndexAuthoring({ tableId: table.designId }) : null,
-    onEditIndex: desired ? editDesignIndex : null,
-    onDeleteIndex: desired ? confirmDeleteDesignIndex : null,
+    onAddKey: desired && table ? () => authoring.startKeyAuthoring({ tableId: table.designId }) : null,
+    onEditKey: desired ? authoring.editDesignKey : null,
+    onDeleteKey: desired ? authoring.confirmDeleteDesignKey : null,
+    onAddCheck: desired && table ? () => authoring.openDesignCheckEditor({ tableId: table.designId }) : null,
+    onEditCheck: desired ? authoring.editDesignCheck : null,
+    onDeleteCheck: desired ? authoring.confirmDeleteDesignCheck : null,
+    onAddIndex: desired && table ? () => authoring.startIndexAuthoring({ tableId: table.designId }) : null,
+    onEditIndex: desired ? authoring.editDesignIndex : null,
+    onDeleteIndex: desired ? authoring.confirmDeleteDesignIndex : null,
     onAddTrigger: desired && table ? () => openDesignTriggerEditor(null, table.name) : null,
     onEditTrigger: desired ? trigger => openDesignTriggerEditor(trigger.designId) : null,
     onDeleteTrigger: desired ? confirmDeleteDesignTrigger : null,
-    onAddRelationship: desired && table ? () => startRelationshipAuthoring() : null,
-    onEditRelationship: desired ? editDesignRelationship : null,
-    onDeleteRelationship: desired ? confirmDeleteDesignRelationship : null,
+    onAddRelationship: desired && table ? () => authoring.startRelationshipAuthoring() : null,
+    onEditRelationship: desired ? authoring.editDesignRelationship : null,
+    onDeleteRelationship: desired ? authoring.confirmDeleteDesignRelationship : null,
     showTableDetails: !desired,
     columnOrderMode: table
       ? state.columnOrderModes.get(table.name) || "database"
@@ -2843,6 +2111,10 @@ function selectTable(value, { historyMode = "push" } = {}) {
     if (selected) canvas.select(selected.id, { focus: true });
     inspectorPane.reveal();
     elements.inspectorTableName.focus();
+    return;
+  }
+  if (table && tableId === state.selectedTableId && inspectorPane.available) {
+    inspectorPane.reveal();
     return;
   }
   if (tableId !== state.selectedTableId) inspectorData.close();
@@ -3373,7 +2645,7 @@ function renderSqlTarget() {
 
 function openDesignTableEditor(tableId = null) {
   if (!isDesignWorkspace() || !state.design || state.catalogLoading) return;
-  cancelColumnAuthoring();
+  authoring.cancelColumnAuthoring();
   const table = tableId ? state.design.content.tables.find(item => item.id === tableId) : null;
   if (tableId && !table) {
     showToast("The selected table is no longer in this design.", { error: true });
@@ -3461,9 +2733,11 @@ function applyDesignHistoryMutation(mutation, { cue = true, render = true } = {}
       canvasMode: "positions",
       canvasPositions: designPositions(mutation.design, mutation.layout),
     });
+    // The optimistic preview keeps its mounted controls. Confirm only its metadata.
+    tableEditor.syncRevision();
     return;
   }
-  cancelColumnAuthoring();
+  authoring.cancelColumnAuthoring();
   commitWorkspaceState({
     design: mutation.design,
     designLayout: mutation.layout,
@@ -3497,7 +2771,7 @@ async function applyDesignHistoryPreview(delta, { isCurrent = () => true, mutati
   // its detail before replacing the mounted surface, just as a cache hit would.
   if (focusedView) await syncViewAnalysisSelection();
   if (!isCurrent()) return { presentation: null };
-  cancelColumnAuthoring();
+  authoring.cancelColumnAuthoring();
   renderCatalogSurfaces();
   renderCatalogState();
   const presentation = designChangePresentation(targets);
@@ -3691,1020 +2965,11 @@ async function submitDesignTable(event) {
 
 function confirmDeleteDesignTable() {
   const table = selectedDesignTable();
-  if (table) requestDesignObjectDeletion(table.id, { statusTarget: elements.inspectorTableStatus });
-}
-
-function designTableById(tableId) {
-  return state.design?.content.tables.find(table => table.id === tableId) || null;
-}
-
-function designKeyById(tableId, keyId) {
-  return designTableById(tableId)?.keys.find(key => key.id === keyId) || null;
-}
-
-function designCheckById(tableId, checkId) {
-  return designTableById(tableId)?.checks.find(check => check.id === checkId) || null;
-}
-
-function designIndexById(tableId, indexId) {
-  return designTableById(tableId)?.indexes.find(index => index.id === indexId) || null;
-}
-
-function designRelationshipById(relationshipId) {
-  return state.design?.content.relationships.find(relationship => relationship.id === relationshipId) || null;
-}
-
-function updateKeyAuthoringPresentation() {
-  const selection = state.keySelection;
-  const table = designTableById(selection?.tableId);
-  const columnNames = new Map((table?.columns || []).map(column => [column.id, column.name]));
-  const selectedNames = (selection?.columnIds || []).map(columnId => columnNames.get(columnId)).filter(Boolean);
-  elements.relationshipAuthoringStep.textContent = String(Math.max(1, selectedNames.length));
-  elements.relationshipAuthoringInstruction.textContent = table
-    ? selectedNames.length
-      ? `${table.name}: ${selectedNames.join(" → ")}`
-      : `Select key columns on ${table.name}`
-    : "Select the first key column";
-  elements.reviewKeyAuthoring.hidden = !selectedNames.length;
-  elements.reviewKeyAuthoring.textContent = `Review key (${selectedNames.length})`;
-  canvas.setKeyMode({
-    enabled: state.keyAuthoring,
-    tableName: table?.name || null,
-    columnNames: selectedNames,
-  });
-}
-
-function setKeyAuthoring(enabled, { tableId = null, keyId = null, columnIds = null } = {}) {
-  const active = Boolean(enabled && isDesignWorkspace() && state.design && !state.catalogLoading && !state.designSubmitting);
-  if (active && state.relationshipAuthoring) setRelationshipAuthoring(false);
-  if (active && state.indexAuthoring) setIndexAuthoring(false);
-  state.keyAuthoring = active;
-  if (active) {
-    const table = tableId ? designTableById(tableId) : null;
-    const key = table && keyId ? designKeyById(table.id, keyId) : null;
-    state.keySelection = {
-      tableId: table?.id || null,
-      keyId: key?.id || null,
-      columnIds: [...(columnIds || key?.columnIds || [])],
-    };
-  } else {
-    state.keySelection = null;
-  }
-  elements.relationshipAuthoringBanner.hidden = !active;
-  if (active) updateKeyAuthoringPresentation();
-  else {
-    elements.reviewKeyAuthoring.hidden = true;
-    canvas.setKeyMode({ enabled: false });
-  }
-  updateDesignControls();
-}
-
-function cancelColumnAuthoring() {
-  setRelationshipAuthoring(false);
-  setKeyAuthoring(false);
-  setIndexAuthoring(false);
-}
-
-function startKeyAuthoring({ tableId = null, keyId = null } = {}) {
-  if (state.keyAuthoring) return;
-  if (!state.design?.content.tables.length) {
-    showToast("Add a table before creating a key.");
-    return;
-  }
-  if (keyId && !designKeyById(tableId, keyId)) {
-    showToast("The selected key is no longer in this design.", { error: true });
-    return;
-  }
-  setKeyAuthoring(true, { tableId, keyId });
-}
-
-function toggleKeyAuthoring() {
-  if (state.keyAuthoring) setKeyAuthoring(false);
-  else startKeyAuthoring();
-}
-
-function handleKeyColumnSelection(table, column) {
-  if (!state.keyAuthoring || !table.designId || !column.designId) return;
-  const selection = state.keySelection || { tableId: null, keyId: null, columnIds: [] };
-  if (selection.tableId && selection.tableId !== table.designId) {
-    showToast("All key columns must come from the same table.");
-    return;
-  }
-  const columnIds = [...selection.columnIds];
-  const existingIndex = columnIds.indexOf(column.designId);
-  if (existingIndex >= 0) columnIds.splice(existingIndex, 1);
-  else columnIds.push(column.designId);
-  state.keySelection = {
-    tableId: selection.tableId || table.designId,
-    keyId: selection.keyId,
-    columnIds,
-  };
-  updateKeyAuthoringPresentation();
-}
-
-function reviewKeyAuthoring() {
-  if (!state.keyAuthoring || !state.keySelection?.columnIds.length) return;
-  const draft = {
-    tableId: state.keySelection.tableId,
-    keyId: state.keySelection.keyId,
-    columnIds: [...state.keySelection.columnIds],
-  };
-  setKeyAuthoring(false);
-  openDesignKeyEditor(draft);
-}
-
-function updateIndexAuthoringPresentation() {
-  const selection = state.indexSelection;
-  const table = designTableById(selection?.tableId);
-  const suggestedTable = designTableById(selection?.suggestedTableId);
-  const columnNames = new Map((table?.columns || []).map(column => [column.id, column.name]));
-  const selectedNames = (selection?.columnIds || []).map(columnId => columnNames.get(columnId)).filter(Boolean);
-  elements.relationshipAuthoringStep.textContent = String(Math.max(1, selectedNames.length));
-  elements.relationshipAuthoringInstruction.textContent = table
-    ? selectedNames.length
-      ? `${table.name}: ${selectedNames.join(" → ")}`
-      : `Select ordered columns on ${table.name}, or configure an expression index`
-    : suggestedTable
-      ? `Select the first index column from any table, or configure an expression index on ${suggestedTable.name}`
-      : "Select the first index column from any table";
-  elements.reviewKeyAuthoring.hidden = !table && !suggestedTable;
-  elements.reviewKeyAuthoring.textContent = selectedNames.length
-    ? `Configure index (${selectedNames.length})`
-    : suggestedTable && !table
-      ? `Expression index on ${suggestedTable.name}`
-      : "Configure expression index";
-  canvas.setIndexMode({
-    enabled: state.indexAuthoring,
-    tableName: table?.name || null,
-    columnNames: selectedNames,
-  });
-}
-
-function setIndexAuthoring(enabled, {
-  tableId = null,
-  suggestedTableId = null,
-  indexId = null,
-  columnIds = null,
-} = {}) {
-  const active = Boolean(enabled && isDesignWorkspace() && state.design && !state.catalogLoading && !state.designSubmitting);
-  if (active && state.relationshipAuthoring) setRelationshipAuthoring(false);
-  if (active && state.keyAuthoring) setKeyAuthoring(false);
-  state.indexAuthoring = active;
-  if (active) {
-    const table = designTableById(tableId);
-    const index = table && indexId ? designIndexById(table.id, indexId) : null;
-    state.indexSelection = {
-      tableId: table?.id || null,
-      suggestedTableId: index?.id ? null : designTableById(suggestedTableId)?.id || null,
-      indexId: index?.id || null,
-      columnIds: [...(columnIds || index?.columnIds || [])],
-    };
-  } else {
-    state.indexSelection = null;
-  }
-  elements.relationshipAuthoringBanner.hidden = !active;
-  if (active) updateIndexAuthoringPresentation();
-  else {
-    elements.reviewKeyAuthoring.hidden = true;
-    canvas.setIndexMode({ enabled: false });
-  }
-  updateDesignControls();
-}
-
-function startIndexAuthoring({ tableId = null, indexId = null } = {}) {
-  if (state.indexAuthoring) return;
-  if (!state.design?.content.tables.length) {
-    showToast("Add a table before creating an index.");
-    return;
-  }
-  const table = tableId ? designTableById(tableId) : null;
-  if (indexId && (!table || !designIndexById(table.id, indexId))) {
-    showToast("The selected index is no longer in this design.", { error: true });
-    return;
-  }
-  setIndexAuthoring(true, {
-    tableId: indexId ? table.id : null,
-    suggestedTableId: indexId ? null : table?.id || selectedDesignTable()?.id || null,
-    indexId,
-  });
-}
-
-function toggleIndexAuthoring() {
-  if (state.indexAuthoring) setIndexAuthoring(false);
-  else startIndexAuthoring();
-}
-
-function handleIndexColumnSelection(table, column) {
-  if (!state.indexAuthoring || !table.designId || !column.designId) return;
-  const nextSelection = toggleDesignIndexColumn(
-    state.indexSelection,
-    table.designId,
-    column.designId,
-  );
-  if (!nextSelection) {
-    showToast("Remove the selected columns before choosing a different table.");
-    return;
-  }
-  state.indexSelection = nextSelection;
-  updateIndexAuthoringPresentation();
-}
-
-function reviewIndexAuthoring() {
-  if (!state.indexAuthoring || !(state.indexSelection?.tableId || state.indexSelection?.suggestedTableId)) return;
-  const draft = {
-    tableId: state.indexSelection.tableId || state.indexSelection.suggestedTableId,
-    indexId: state.indexSelection.indexId,
-    columnIds: [...state.indexSelection.columnIds],
-  };
-  setIndexAuthoring(false);
-  openDesignIndexEditor(draft);
-}
-
-function reviewColumnAuthoring() {
-  if (state.indexAuthoring) reviewIndexAuthoring();
-  else reviewKeyAuthoring();
-}
-
-function updateGeneratedKeyName() {
-  const current = elements.designKeyName.value;
-  const generated = suggestDesignKeyName(state.design.content, {
-    tableId: state.designKeyTableId,
-    keyId: state.designKeyEditorId,
-    kind: elements.designKeyKind.value,
-    columnIds: state.designKeyColumnIds,
-  });
-  if (!current || current === state.designKeyAutoName) elements.designKeyName.value = generated;
-  state.designKeyAutoName = generated;
-}
-
-function moveDesignKeyColumn(index, offset) {
-  const target = index + offset;
-  if (target < 0 || target >= state.designKeyColumnIds.length) return;
-  reorderDesignKeyColumns(index, target);
-}
-
-function reorderDesignKeyColumns(fromIndex, toIndex) {
-  state.designKeyColumnIds = reorderedValues(state.designKeyColumnIds, fromIndex, toIndex);
-  renderDesignKeyColumns();
-  updateGeneratedKeyName();
-}
-
-function renderOrderedDesignColumns(container, table, columnIds, onMove, emptyCopy = null) {
-  const columns = new Map((table?.columns || []).map(column => [column.id, column]));
-  replace(container);
-  if (!columnIds.length && emptyCopy) {
-    container.append(element("p", { className: "none-reported", text: emptyCopy }));
-    return;
-  }
-  columnIds.forEach((columnId, index) => {
-    const column = columns.get(columnId);
-    if (!column) return;
-    const sortHandle = createIconButton({
-      icon: "drag",
-      label: `Reorder ${column.name}`,
-      tooltip: `Drag to reorder ${column.name}`,
-      className: "compact design-sort-handle",
-    });
-    sortHandle.dataset.sortHandle = "";
-    const up = createIconButton({
-      icon: "earlier",
-      label: `Move ${column.name} earlier`,
-      className: "compact",
-    });
-    const down = createIconButton({
-      icon: "later",
-      label: `Move ${column.name} later`,
-      className: "compact",
-    });
-    up.disabled = index === 0;
-    down.disabled = index === columnIds.length - 1;
-    up.addEventListener("click", () => onMove(index, -1));
-    down.addEventListener("click", () => onMove(index, 1));
-    container.append(element("div", { className: "design-key-column", dataset: { sortKey: column.id } }, [
-      sortHandle,
-      element("span", { className: "design-key-column-order", text: String(index + 1).padStart(2, "0") }),
-      element("span", { className: "design-key-column-copy" }, [element("strong", { text: column.name }), element("code", { text: column.dataType })]),
-      element("span", { className: "design-key-column-actions" }, [up, down]),
-    ]));
-  });
-  if (container === elements.designKeyColumns) designKeyColumnSorter.refresh();
-  else if (container === elements.designIndexColumns) designIndexColumnSorter.refresh();
-}
-
-function renderDesignKeyColumns() {
-  renderOrderedDesignColumns(
-    elements.designKeyColumns,
-    designTableById(state.designKeyTableId),
-    state.designKeyColumnIds,
-    moveDesignKeyColumn,
-  );
-}
-
-function openDesignKeyEditor({ tableId, keyId = null, columnIds }) {
-  if (!isDesignWorkspace() || !state.design || state.catalogLoading) return;
-  const table = designTableById(tableId);
-  const key = keyId ? designKeyById(tableId, keyId) : null;
-  if (!table || (keyId && !key)) {
-    showToast("The selected key is no longer in this design.", { error: true });
-    return;
-  }
-  elements.designKeyForm.reset();
-  replace(elements.designKeyStatus);
-  state.designKeyEditorId = key?.id || null;
-  state.designKeyTableId = table.id;
-  state.designKeyColumnIds = [...columnIds];
-  state.designKeyAutoName = null;
-  elements.designKeyTitle.textContent = key ? `Edit ${key.name}` : "Confirm key";
-  elements.saveDesignKeyButton.textContent = key ? "Save key" : "Create key";
-  elements.designKeyTable.textContent = table.name;
-  const primaryOption = elements.designKeyKind.querySelector('option[value="primary"]');
-  primaryOption.disabled = table.keys.some(item => item.kind === "primary" && item.id !== key?.id);
-  elements.designKeyKind.value = key?.kind || (primaryOption.disabled ? "unique" : "primary");
-  elements.designKeyName.value = key?.name || "";
-  renderDesignKeyColumns();
-  updateGeneratedKeyName();
-  openDialog(elements.designKeyDialog);
-  elements.designKeyName.focus();
-}
-
-async function submitDesignKey(event) {
-  event.preventDefault();
-  if (state.designSubmitting || !isDesignWorkspace() || !state.design) return;
-  let result;
-  try {
-    result = saveDesignKey(state.design.content, {
-      tableId: state.designKeyTableId,
-      keyId: state.designKeyEditorId,
-      name: elements.designKeyName.value,
-      kind: elements.designKeyKind.value,
-      columnIds: state.designKeyColumnIds,
-    });
-  } catch (error) {
-    replace(elements.designKeyStatus, errorPanel(error));
-    return;
-  }
-  if (!await flushLayoutBeforeTransition()) return;
-  state.designSubmitting = true;
-  elements.saveDesignKeyButton.disabled = true;
-  updateDesignControls();
-  replace(elements.designKeyStatus, element("span", { text: "Validating and saving the key…" }));
-  try {
-    const table = designTableById(state.designKeyTableId);
-    const editing = Boolean(state.designKeyEditorId);
-    const design = await replaceActiveDesign(result.content, { selectedTableId: table.id });
-    if (!design) return;
-    elements.designKeyDialog.close();
-    canvas.select(table.id, { notify: true });
-    showToast(`${editing ? "Updated" : "Created"} ${result.key.name} in design revision ${design.revision}.`);
-  } catch (error) {
-    replace(elements.designKeyStatus, conflictPanel(error));
-  } finally {
-    state.designSubmitting = false;
-    elements.saveDesignKeyButton.disabled = false;
-    updateHeader();
-  }
-}
-
-function editDesignKey(constraint) {
-  const table = selectedDesignTable();
-  if (!table || !constraint?.designId) return;
-  startKeyAuthoring({ tableId: table.id, keyId: constraint.designId });
-}
-
-function confirmDeleteDesignKey(constraint) {
-  if (constraint?.designId) requestDesignObjectDeletion(constraint.designId, { statusTarget: elements.designKeyStatus });
-}
-
-function renderDesignCheckDependencies() {
-  const table = designTableById(state.designCheckTableId);
-  replace(elements.designCheckDependencies);
-  if (!table) return;
-  const columnIds = new Set(expressionColumnIds(elements.designCheckExpression.value, table.columns));
-  const dependencies = table.columns.filter(column => columnIds.has(column.id));
-  if (!dependencies.length) {
-    elements.designCheckDependencies.append(element("span", {
-      className: "design-dependency-empty",
-      text: "No table columns recognized yet.",
-    }));
-    return;
-  }
-  for (const column of dependencies) {
-    elements.designCheckDependencies.append(element("span", {
-      className: "design-dependency-chip",
-      text: `${column.name} · ${column.dataType}`,
-    }));
-  }
-}
-
-function updateGeneratedCheckName() {
-  if (!state.design || !state.designCheckTableId) return;
-  const current = elements.designCheckName.value;
-  const generated = suggestDesignCheckName(state.design.content, {
-    tableId: state.designCheckTableId,
-    checkId: state.designCheckEditorId,
-    expression: elements.designCheckExpression.value,
-  });
-  if (!current || current === state.designCheckAutoName) elements.designCheckName.value = generated;
-  state.designCheckAutoName = generated;
-}
-
-function updateDesignCheckDraft() {
-  renderDesignCheckDependencies();
-  updateGeneratedCheckName();
-}
-
-function openDesignCheckEditor({ tableId, checkId = null }) {
-  if (!isDesignWorkspace() || !state.design || state.catalogLoading) return;
-  const table = designTableById(tableId);
-  const check = checkId ? designCheckById(tableId, checkId) : null;
-  if (!table || (checkId && !check)) {
-    showToast("The selected check is no longer in this design.", { error: true });
-    return;
-  }
-  elements.designCheckForm.reset();
-  replace(elements.designCheckStatus);
-  state.designCheckEditorId = check?.id || null;
-  state.designCheckTableId = table.id;
-  state.designCheckAutoName = null;
-  elements.designCheckTitle.textContent = check ? `Edit ${check.name}` : "Create check";
-  elements.saveDesignCheckButton.textContent = check ? "Save check" : "Create check";
-  elements.designCheckTable.textContent = table.name;
-  elements.designCheckExpression.value = check?.expression || "";
-  elements.designCheckName.value = check?.name || "";
-  updateDesignCheckDraft();
-  if (check) state.designCheckAutoName = null;
-  openDialog(elements.designCheckDialog);
-  (check ? elements.designCheckExpression : elements.designCheckName).focus();
-}
-
-async function submitDesignCheck(event) {
-  event.preventDefault();
-  if (state.designSubmitting || !isDesignWorkspace() || !state.design) return;
-  let result;
-  try {
-    result = saveDesignCheck(state.design.content, {
-      tableId: state.designCheckTableId,
-      checkId: state.designCheckEditorId,
-      name: elements.designCheckName.value,
-      expression: elements.designCheckExpression.value,
-    });
-  } catch (error) {
-    replace(elements.designCheckStatus, errorPanel(error));
-    return;
-  }
-  if (!await flushLayoutBeforeTransition()) return;
-  state.designSubmitting = true;
-  elements.saveDesignCheckButton.disabled = true;
-  updateDesignControls();
-  replace(elements.designCheckStatus, element("span", { text: "Validating and saving the check…" }));
-  try {
-    const table = designTableById(state.designCheckTableId);
-    const editing = Boolean(state.designCheckEditorId);
-    const design = await replaceActiveDesign(result.content, { selectedTableId: table.id });
-    if (!design) return;
-    elements.designCheckDialog.close();
-    canvas.select(table.id, { notify: true });
-    showToast(`${editing ? "Updated" : "Created"} ${result.check.name} in design revision ${design.revision}.`);
-  } catch (error) {
-    replace(elements.designCheckStatus, conflictPanel(error));
-  } finally {
-    state.designSubmitting = false;
-    elements.saveDesignCheckButton.disabled = false;
-    updateHeader();
-  }
-}
-
-function editDesignCheck(constraint) {
-  const table = selectedDesignTable();
-  if (!table || !constraint?.designId) return;
-  openDesignCheckEditor({ tableId: table.id, checkId: constraint.designId });
-}
-
-function confirmDeleteDesignCheck(constraint) {
-  if (constraint?.designId) requestDesignObjectDeletion(constraint.designId, { statusTarget: elements.designCheckStatus });
-}
-
-function updateGeneratedIndexName() {
-  if (!state.design || !state.designIndexTableId) return;
-  const current = elements.designIndexName.value;
-  const generated = suggestDesignIndexName(state.design.content, {
-    tableId: state.designIndexTableId,
-    indexId: state.designIndexEditorId,
-    columnIds: state.designIndexColumnIds,
-    expression: elements.designIndexExpression.value,
-  });
-  if (!current || current === state.designIndexAutoName) elements.designIndexName.value = generated;
-  state.designIndexAutoName = generated;
-}
-
-function renderDesignIndexDependency(container, label, expression) {
-  const table = designTableById(state.designIndexTableId);
-  replace(container);
-  if (!table || !expression.trim()) {
-    container.append(element("span", { text: `${label}: none` }));
-    return;
-  }
-  const columnIds = new Set(expressionColumnIds(expression, table.columns));
-  const dependencies = table.columns.filter(column => columnIds.has(column.id));
-  container.append(element("strong", { text: `${label}:` }));
-  if (!dependencies.length) {
-    container.append(element("span", { text: "No table columns recognized" }));
-    return;
-  }
-  for (const column of dependencies) {
-    container.append(element("span", { className: "design-dependency-chip", text: column.name }));
-  }
-}
-
-function updateDesignIndexDraft() {
-  renderDesignIndexDependency(
-    elements.designIndexExpressionDependencies,
-    "Expression uses",
-    elements.designIndexExpression.value,
-  );
-  renderDesignIndexDependency(
-    elements.designIndexPredicateDependencies,
-    "Predicate uses",
-    elements.designIndexPredicate.value,
-  );
-  updateGeneratedIndexName();
-}
-
-function moveDesignIndexColumn(index, offset) {
-  const target = index + offset;
-  if (target < 0 || target >= state.designIndexColumnIds.length) return;
-  reorderDesignIndexColumns(index, target);
-}
-
-function reorderDesignIndexColumns(fromIndex, toIndex) {
-  state.designIndexColumnIds = reorderedValues(state.designIndexColumnIds, fromIndex, toIndex);
-  renderDesignIndexColumns();
-  updateGeneratedIndexName();
-}
-
-function renderDesignIndexColumns() {
-  renderOrderedDesignColumns(
-    elements.designIndexColumns,
-    designTableById(state.designIndexTableId),
-    state.designIndexColumnIds,
-    moveDesignIndexColumn,
-    "No plain columns selected. Enter an expression below to create an expression-only index.",
-  );
-}
-
-function openDesignIndexEditor({ tableId, indexId = null, columnIds = [] }) {
-  if (!isDesignWorkspace() || !state.design || state.catalogLoading) return;
-  const table = designTableById(tableId);
-  const index = indexId ? designIndexById(tableId, indexId) : null;
-  if (!table || (indexId && !index)) {
-    showToast("The selected index is no longer in this design.", { error: true });
-    return;
-  }
-  elements.designIndexForm.reset();
-  replace(elements.designIndexStatus);
-  state.designIndexEditorId = index?.id || null;
-  state.designIndexTableId = table.id;
-  state.designIndexColumnIds = [...columnIds];
-  state.designIndexAutoName = null;
-  elements.designIndexTitle.textContent = index ? `Edit ${index.name}` : "Create index";
-  elements.saveDesignIndexButton.textContent = index ? "Save index" : "Create index";
-  elements.designIndexTable.textContent = table.name;
-  elements.designIndexName.value = index?.name || "";
-  elements.designIndexMethod.value = index?.method || "btree";
-  elements.designIndexUnique.checked = index?.unique || false;
-  elements.designIndexExpression.value = index?.expression || "";
-  elements.designIndexPredicate.value = index?.predicate || "";
-  renderDesignIndexColumns();
-  updateDesignIndexDraft();
-  if (index) state.designIndexAutoName = null;
-  openDialog(elements.designIndexDialog);
-  (index ? elements.designIndexExpression : elements.designIndexName).focus();
-}
-
-async function submitDesignIndex(event) {
-  event.preventDefault();
-  if (state.designSubmitting || !isDesignWorkspace() || !state.design) return;
-  let result;
-  try {
-    result = saveDesignIndex(state.design.content, {
-      tableId: state.designIndexTableId,
-      indexId: state.designIndexEditorId,
-      name: elements.designIndexName.value,
-      method: elements.designIndexMethod.value,
-      columnIds: state.designIndexColumnIds,
-      expression: elements.designIndexExpression.value,
-      predicate: elements.designIndexPredicate.value,
-      unique: elements.designIndexUnique.checked,
-    });
-  } catch (error) {
-    replace(elements.designIndexStatus, errorPanel(error));
-    return;
-  }
-  if (!await flushLayoutBeforeTransition()) return;
-  state.designSubmitting = true;
-  elements.saveDesignIndexButton.disabled = true;
-  updateDesignControls();
-  replace(elements.designIndexStatus, element("span", { text: "Validating and saving the index…" }));
-  try {
-    const table = designTableById(state.designIndexTableId);
-    const editing = Boolean(state.designIndexEditorId);
-    const design = await replaceActiveDesign(result.content, { selectedTableId: table.id });
-    if (!design) return;
-    elements.designIndexDialog.close();
-    canvas.select(table.id, { notify: true });
-    showToast(`${editing ? "Updated" : "Created"} ${result.index.name} in design revision ${design.revision}.`);
-  } catch (error) {
-    replace(elements.designIndexStatus, conflictPanel(error));
-  } finally {
-    state.designSubmitting = false;
-    elements.saveDesignIndexButton.disabled = false;
-    updateHeader();
-  }
-}
-
-function editDesignIndex(index) {
-  const table = selectedDesignTable();
-  if (!table || !index?.designId) return;
-  startIndexAuthoring({ tableId: table.id, indexId: index.designId });
-}
-
-function confirmDeleteDesignIndex(index) {
-  if (index?.designId) requestDesignObjectDeletion(index.designId, { statusTarget: elements.designIndexStatus });
-}
-
-function keyLabel(table, key) {
-  const columns = new Map(table.columns.map(column => [column.id, column.name]));
-  const kind = key.kind === "primary" ? "Primary key" : `Unique · ${key.name}`;
-  return `${kind} (${key.columnIds.map(columnId => columns.get(columnId)).join(", ")})`;
-}
-
-function replaceSelectOptions(select, values, selectedValue = null) {
-  replace(select);
-  for (const value of values) {
-    const option = element("option", { text: value.label, attrs: { value: value.value } });
-    if (value.value === selectedValue) option.selected = true;
-    select.append(option);
-  }
-}
-
-function relationshipNameForTables(source, target) {
-  if (!source || !target) return "";
-  const stem = `${source.name}_${target.name}_fkey`;
-  let value = "";
-  for (const character of stem) {
-    if (new TextEncoder().encode(value + character).length > 63) break;
-    value += character;
-  }
-  return value;
-}
-
-function generatedRelationshipName() {
-  return relationshipNameForTables(
-    designTableById(elements.designRelationshipSource.value),
-    designTableById(elements.designRelationshipTarget.value),
-  );
-}
-
-function updateGeneratedRelationshipName() {
-  const current = elements.designRelationshipName.value;
-  const generated = generatedRelationshipName();
-  if (!current || current === state.designRelationshipAutoName) elements.designRelationshipName.value = generated;
-  state.designRelationshipAutoName = generated;
-}
-
-function targetKey() {
-  const target = designTableById(elements.designRelationshipTarget.value);
-  return target?.keys.find(key => key.id === elements.designRelationshipKey.value) || null;
-}
-
-function renderRelationshipMappings(preferredSourceColumnIds = null) {
-  const source = designTableById(elements.designRelationshipSource.value);
-  const target = designTableById(elements.designRelationshipTarget.value);
-  const key = targetKey();
-  const previous = preferredSourceColumnIds || [...elements.designRelationshipMappings.querySelectorAll("[data-relationship-source-column]")]
-    .map(select => select.value);
-  replace(elements.designRelationshipMappings);
-  if (!source || !target || !key) return;
-  const targetColumns = new Map(target.columns.map(column => [column.id, column]));
-  const used = new Set();
-  key.columnIds.forEach((targetColumnId, index) => {
-    const targetColumn = targetColumns.get(targetColumnId);
-    const preferred = previous[index]
-      || source.columns.find(column => column.name === targetColumn.name && !used.has(column.id))?.id
-      || source.columns.find(column => !used.has(column.id))?.id
-      || source.columns[0]?.id;
-    if (preferred) used.add(preferred);
-    const select = element("select", {
-      attrs: { required: "", "aria-label": `Source column for ${targetColumn.name}` },
-      dataset: { relationshipSourceColumn: "" },
-    });
-    replaceSelectOptions(select, source.columns.map(column => ({ value: column.id, label: `${column.name} · ${column.dataType}` })), preferred);
-    const anchored = state.designRelationshipAnchor?.targetColumnId === targetColumnId;
-    select.disabled = anchored;
-    const targetValue = element("span", { className: "relationship-mapping-target" }, [
-      element("small", { text: anchored ? "Selected target" : "Target" }),
-      element("code", { text: `${targetColumn.name} · ${targetColumn.dataType}`, title: `${targetColumn.name} · ${targetColumn.dataType}` }),
-    ]);
-    elements.designRelationshipMappings.append(element("div", { className: "relationship-mapping-row" }, [
-      select,
-      element("span", { text: "→", attrs: { "aria-hidden": "true" } }),
-      targetValue,
-    ]));
-  });
-  renderRelationshipTypeAlignment();
-}
-
-function currentRelationshipMapping() {
-  const key = targetKey();
-  if (!key) return null;
-  return {
-    sourceTableId: elements.designRelationshipSource.value,
-    sourceColumnIds: [...elements.designRelationshipMappings.querySelectorAll("[data-relationship-source-column]")].map(select => select.value),
-    targetTableId: elements.designRelationshipTarget.value,
-    targetColumnIds: [...key.columnIds],
-  };
-}
-
-function renderRelationshipTypeAlignment() {
-  const mapping = currentRelationshipMapping();
-  replace(elements.designRelationshipTypeAlignment);
-  elements.designRelationshipTypeAlignment.hidden = true;
-  if (!mapping) return;
-  let changes;
-  try {
-    ({ changes } = alignRelationshipColumnTypes(state.design.content, mapping));
-  } catch {
-    return;
-  }
-  if (!changes.length) return;
-  elements.designRelationshipTypeAlignment.hidden = false;
-  elements.designRelationshipTypeAlignment.append(
-    element("strong", { text: "Automatic type match" }),
-    element("span", {
-      text: `${changes.length} foreign-key column type${changes.length === 1 ? "" : "s"} will change to match the referenced key.`,
-    }),
-    element("ul", {}, changes.map(change => element("li", {}, [
-      element("code", { text: `${change.sourceTableName}.${change.sourceColumnName}` }),
-      `: ${change.from} → ${change.to}`,
-    ]))),
-  );
-}
-
-function updateRelationshipTargetKeys(draft) {
-  const target = designTableById(elements.designRelationshipTarget.value);
-  const eligibleKeyIds = new Set(draft.eligibleTargetKeyIds);
-  const keys = target?.keys.filter(key => eligibleKeyIds.has(key.id)) || [];
-  replaceSelectOptions(elements.designRelationshipKey, keys.map(key => ({ value: key.id, label: keyLabel(target, key) })), draft.targetKeyId);
-  renderRelationshipMappings(draft.sourceColumnIds);
-  updateGeneratedRelationshipName();
-}
-
-function openDesignRelationshipEditor(draft, { relationshipId = null, defaults = null } = {}) {
-  if (!isDesignWorkspace() || !state.design || state.catalogLoading) return;
-  const existing = relationshipId ? designRelationshipById(relationshipId) : null;
-  if (relationshipId && !existing) {
-    showToast("The selected relationship is no longer in this design.", { error: true });
-    return;
-  }
-  const source = designTableById(draft.sourceTableId);
-  const target = designTableById(draft.targetTableId);
-  if (!source || !target) {
-    showToast("The selected relationship references a table that is no longer in this design.", { error: true });
-    return;
-  }
-  elements.designRelationshipForm.reset();
-  replace(elements.designRelationshipStatus);
-  state.designRelationshipEditorId = existing?.id || null;
-  state.designRelationshipAnchor = draft;
-  elements.designRelationshipTitle.textContent = existing ? `Edit ${existing.name}` : "Confirm relationship";
-  elements.designRelationshipCopy.textContent = existing
-    ? "Adjust the mapping and referential actions, or reselect both endpoints directly on the canvas."
-    : "Review the columns selected on the canvas, then name the constraint and choose its referential actions.";
-  elements.saveDesignRelationshipButton.textContent = existing ? "Save relationship" : "Create relationship";
-  elements.reselectDesignRelationship.hidden = !existing;
-  replaceSelectOptions(elements.designRelationshipSource, [{ value: source.id, label: source.name }], source.id);
-  replaceSelectOptions(elements.designRelationshipTarget, [{ value: target.id, label: target.name }], target.id);
-  elements.designRelationshipSource.disabled = true;
-  elements.designRelationshipTarget.disabled = true;
-  const initialName = defaults?.name ?? existing?.name ?? "";
-  const existingGeneratedName = existing
-    ? relationshipNameForTables(designTableById(existing.sourceTableId), designTableById(existing.targetTableId))
-    : null;
-  const tracksGeneratedName = defaults?.tracksGeneratedName
-    ?? Boolean(existing && existing.name === existingGeneratedName);
-  elements.designRelationshipName.value = initialName;
-  state.designRelationshipAutoName = tracksGeneratedName ? initialName : null;
-  updateRelationshipTargetKeys(draft);
-  elements.designRelationshipOnUpdate.value = defaults?.onUpdate ?? existing?.onUpdate ?? "NO ACTION";
-  elements.designRelationshipOnDelete.value = defaults?.onDelete ?? existing?.onDelete ?? "NO ACTION";
-  elements.designRelationshipDeferrable.checked = defaults?.deferrable ?? existing?.deferrable ?? false;
-  elements.designRelationshipDeferred.checked = defaults?.initiallyDeferred ?? existing?.initiallyDeferred ?? false;
-  elements.designRelationshipDeferred.disabled = !elements.designRelationshipDeferrable.checked;
-  openDialog(elements.designRelationshipDialog);
-  elements.designRelationshipName.focus();
-}
-
-function editDesignRelationship(relationship) {
-  if (!relationship?.designId || state.designSubmitting) return;
-  let draft;
-  try {
-    draft = relationshipDraftFromExisting(state.design.content, relationship.designId);
-  } catch (error) {
-    showToast(error.message, { error: true });
-    return;
-  }
-  openDesignRelationshipEditor(draft, { relationshipId: relationship.designId });
-}
-
-function setRelationshipAuthoring(enabled, { relationshipId = null, defaults = null } = {}) {
-  const active = Boolean(enabled && isDesignWorkspace() && state.design && !state.catalogLoading && !state.designSubmitting);
-  if (active && state.keyAuthoring) setKeyAuthoring(false);
-  if (active && state.indexAuthoring) setIndexAuthoring(false);
-  state.relationshipAuthoring = active;
-  state.relationshipSource = null;
-  state.relationshipAuthoringEditId = active ? relationshipId : null;
-  state.relationshipAuthoringDefaults = active ? defaults : null;
-  elements.relationshipAuthoringBanner.hidden = !active;
-  elements.relationshipAuthoringStep.textContent = "1";
-  elements.relationshipAuthoringInstruction.textContent = relationshipId
-    ? "Select the new foreign key column"
-    : "Select the foreign key column";
-  elements.reviewKeyAuthoring.hidden = true;
-  canvas.setRelationshipMode({ enabled: active });
-  updateDesignControls();
-}
-
-function startRelationshipAuthoring({ relationshipId = null, defaults = null } = {}) {
-  if (state.relationshipAuthoring) return false;
-  if (relationshipId && !designRelationshipById(relationshipId)) {
-    showToast("The selected relationship is no longer in this design.", { error: true });
-    return false;
-  }
-  const hasTargetKey = state.design?.content.tables.some(table => table.keys.some(key => key.kind === "primary" || key.kind === "unique"));
-  if (!hasTargetKey) {
-    showToast("Add a primary or unique key to a target table first.");
-    return false;
-  }
-  setRelationshipAuthoring(true, { relationshipId, defaults });
-  return true;
-}
-
-function toggleRelationshipAuthoring() {
-  if (state.relationshipAuthoring) setRelationshipAuthoring(false);
-  else startRelationshipAuthoring();
-}
-
-function handleRelationshipColumnSelection(table, column) {
-  if (!state.relationshipAuthoring || !table.designId || !column.designId) return;
-  if (!state.relationshipSource) {
-    state.relationshipSource = {
-      tableId: table.designId,
-      columnId: column.designId,
-      tableName: table.name,
-      columnName: column.name,
-    };
-    elements.relationshipAuthoringStep.textContent = "2";
-    elements.relationshipAuthoringInstruction.textContent = `Now select the referenced key column for ${table.name}.${column.name}`;
-    canvas.setRelationshipMode({ enabled: true, source: { tableName: table.name, columnName: column.name } });
-    return;
-  }
-  let draft;
-  try {
-    draft = relationshipDraftFromColumns(state.design.content, {
-      sourceTableId: state.relationshipSource.tableId,
-      sourceColumnId: state.relationshipSource.columnId,
-      targetTableId: table.designId,
-      targetColumnId: column.designId,
-    });
-  } catch (error) {
-    showToast(error.message, { error: true });
-    return;
-  }
-  const relationshipId = state.relationshipAuthoringEditId;
-  const defaults = state.relationshipAuthoringDefaults;
-  setRelationshipAuthoring(false);
-  openDesignRelationshipEditor(draft, { relationshipId, defaults });
-}
-
-function remapRelationshipForSelectedKey() {
-  const anchor = state.designRelationshipAnchor;
-  if (!anchor) return;
-  try {
-    let draft;
-    if (anchor.targetColumnId) {
-      draft = relationshipDraftFromColumns(state.design.content, {
-        ...anchor,
-        targetKeyId: elements.designRelationshipKey.value,
-      });
-    } else {
-      const source = designTableById(anchor.sourceTableId);
-      const target = designTableById(anchor.targetTableId);
-      const key = target?.keys.find(item => item.id === elements.designRelationshipKey.value && ["primary", "unique"].includes(item.kind));
-      if (!source || !target || !key) throw new Error("The selected target key is no longer in this design.");
-      if (source.columns.length < key.columnIds.length) {
-        throw new Error(`The source table needs at least ${key.columnIds.length} columns to reference this composite key.`);
-      }
-      draft = {
-        ...anchor,
-        targetKeyId: key.id,
-        targetColumnIds: [...key.columnIds],
-      };
-    }
-    state.designRelationshipAnchor = draft;
-    renderRelationshipMappings(draft.sourceColumnIds);
-    state.designRelationshipAnchor.sourceColumnIds = [...elements.designRelationshipMappings.querySelectorAll("[data-relationship-source-column]")]
-      .map(select => select.value);
-  } catch (error) {
-    elements.designRelationshipKey.value = anchor.targetKeyId;
-    replace(elements.designRelationshipStatus, errorPanel(error));
-  }
-}
-
-function reselectDesignRelationship() {
-  const relationshipId = state.designRelationshipEditorId;
-  if (!relationshipId || !designRelationshipById(relationshipId)) {
-    showToast("The selected relationship is no longer in this design.", { error: true });
-    return;
-  }
-  const defaults = {
-    name: elements.designRelationshipName.value,
-    onUpdate: elements.designRelationshipOnUpdate.value,
-    onDelete: elements.designRelationshipOnDelete.value,
-    deferrable: elements.designRelationshipDeferrable.checked,
-    initiallyDeferred: elements.designRelationshipDeferred.checked,
-    tracksGeneratedName: Boolean(
-      state.designRelationshipAutoName
-      && elements.designRelationshipName.value === state.designRelationshipAutoName
-    ),
-  };
-  elements.designRelationshipDialog.close();
-  startRelationshipAuthoring({ relationshipId, defaults });
-}
-
-function designRelationshipValues() {
-  return {
-    name: elements.designRelationshipName.value,
-    sourceTableId: elements.designRelationshipSource.value,
-    sourceColumnIds: [...elements.designRelationshipMappings.querySelectorAll("[data-relationship-source-column]")].map(select => select.value),
-    targetTableId: elements.designRelationshipTarget.value,
-    targetKeyId: elements.designRelationshipKey.value,
-    onUpdate: elements.designRelationshipOnUpdate.value,
-    onDelete: elements.designRelationshipOnDelete.value,
-    deferrable: elements.designRelationshipDeferrable.checked,
-    initiallyDeferred: elements.designRelationshipDeferred.checked,
-  };
-}
-
-async function submitDesignRelationship(event) {
-  event.preventDefault();
-  if (state.designSubmitting || !isDesignWorkspace() || !state.design) return;
-  let relationship;
-  let aligned;
-  const relationshipId = state.designRelationshipEditorId;
-  const editing = Boolean(relationshipId);
-  try {
-    relationship = editing
-      ? updateDesignRelationship(state.design.content, relationshipId, designRelationshipValues())
-      : createDesignRelationship(state.design.content, designRelationshipValues());
-    aligned = alignRelationshipColumnTypes(state.design.content, relationship);
-  } catch (error) {
-    replace(elements.designRelationshipStatus, errorPanel(error));
-    return;
-  }
-  if (!await flushLayoutBeforeTransition()) return;
-  const content = aligned.content;
-  if (editing) {
-    content.relationships = content.relationships.map(item => item.id === relationshipId ? relationship : item);
-  } else {
-    content.relationships.push(relationship);
-  }
-  state.designSubmitting = true;
-  elements.saveDesignRelationshipButton.disabled = true;
-  updateDesignControls();
-  replace(elements.designRelationshipStatus, element("span", { text: "Validating and saving the relationship…" }));
-  try {
-    const design = await replaceActiveDesign(content);
-    if (!design) return;
-    elements.designRelationshipDialog.close();
-    const typeCopy = aligned.changes.length
-      ? ` Matched ${aligned.changes.length} foreign-key column type${aligned.changes.length === 1 ? "" : "s"}.`
-      : "";
-    showToast(`${editing ? "Updated" : "Created"} ${relationship.name} in design revision ${design.revision}.${typeCopy}`);
-  } catch (error) {
-    replace(elements.designRelationshipStatus, conflictPanel(error));
-  } finally {
-    state.designSubmitting = false;
-    elements.saveDesignRelationshipButton.disabled = false;
-    updateHeader();
-  }
-}
-
-function confirmDeleteDesignRelationship(relationship) {
-  if (relationship?.designId) requestDesignObjectDeletion(relationship.designId, { statusTarget: elements.designRelationshipStatus });
+  if (table) impact.requestDesignObjectDeletion(table.id, { statusTarget: elements.inspectorTableStatus });
 }
 
 function setLayerState(layer) {
-  if (layer !== "tables" && (state.relationshipAuthoring || state.keyAuthoring || state.indexAuthoring)) cancelColumnAuthoring();
+  if (layer !== "tables" && authoring.active) authoring.cancelColumnAuthoring();
   if (layer !== "tables") inspectorData.close();
   state.activeLayer = layer;
   syncWorkspaceToolbar(elements.toolRail, layer);
@@ -4802,7 +3067,7 @@ function bindEvents() {
     });
   }, true);
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && (state.relationshipAuthoring || state.keyAuthoring || state.indexAuthoring)) cancelColumnAuthoring();
+    if (event.key === "Escape" && authoring.active) authoring.cancelColumnAuthoring();
     const target = event.target;
     const nativeEditor = target instanceof HTMLElement && (
       target.matches("input, textarea, select") || target.isContentEditable
@@ -4821,22 +3086,6 @@ function bindEvents() {
       executeDesignHistoryMove(direction);
     }
   });
-  elements.dependencyImpactDialog.addEventListener("close", () => {
-    state.dependencyImpactRootId = null;
-    state.pendingDesignDeletion = null;
-    state.dependencyHistoryGroupId = null;
-  });
-  elements.connectionImpactDialog.addEventListener("close", () => {
-    state.connectionDeletionGeneration += 1;
-    state.connectionDeletionTarget = null;
-    state.connectionDeletionImpact = null;
-    state.connectionDeletionError = null;
-    state.connectionDeletionLoading = false;
-  });
-  elements.refreshConnectionImpact.addEventListener("click", () => {
-    void loadConnectionDeletionImpact(state.connectionDeletionTarget, { open: false });
-  });
-  elements.deleteReviewedConnection.addEventListener("click", deleteReviewedConnection);
   document.querySelectorAll("[data-confirm-cancel]").forEach(button => button.addEventListener("click", () => {
     state.confirmCallback = null;
     const onCancel = state.confirmCancelCallback;
@@ -4869,19 +3118,12 @@ function bindEvents() {
     openWorkspaces();
     elements.workspaceName.focus();
   });
-  elements.connectionsButton.addEventListener("click", openConnections);
-  elements.postgresButton.addEventListener("click", openConnections);
   elements.workspacesButton.addEventListener("click", openWorkspaces);
   elements.refreshCatalogButton.addEventListener("click", refreshCatalog);
   elements.saveLayoutButton.addEventListener("click", saveLayoutImmediately);
   elements.downloadCatalogButton.addEventListener("click", downloadCatalog);
   elements.exportDesignSqlButton.addEventListener("click", exportDesignSql);
   elements.createTableButton.addEventListener("click", () => openDesignTableEditor());
-  elements.createRelationshipButton.addEventListener("click", toggleRelationshipAuthoring);
-  elements.createKeyButton.addEventListener("click", toggleKeyAuthoring);
-  elements.createIndexButton.addEventListener("click", toggleIndexAuthoring);
-  elements.cancelRelationshipAuthoring.addEventListener("click", cancelColumnAuthoring);
-  elements.reviewKeyAuthoring.addEventListener("click", reviewColumnAuthoring);
   elements.deleteTableButton.addEventListener("click", confirmDeleteDesignTable);
   elements.undoDesignButton.addEventListener("click", () => executeDesignHistoryMove("undo"));
   elements.redoDesignButton.addEventListener("click", () => executeDesignHistoryMove("redo"));
@@ -4896,22 +3138,6 @@ function bindEvents() {
   elements.applyConnectionLayoutButton.addEventListener("click", applyLayoutToCurrentConnection);
   elements.reloadConflictButton.addEventListener("click", reloadConflict);
   document.querySelectorAll("[data-layer]").forEach(button => button.addEventListener("click", () => setLayer(button.dataset.layer)));
-
-  elements.reloadConnectionsButton.addEventListener("click", loadConnections);
-  elements.addConnectionButton.addEventListener("click", () => openConnectionEditor());
-  elements.connectionForm.addEventListener("submit", submitConnection);
-  elements.reloadEditorConnection.addEventListener("click", reloadEditorConnection);
-  elements.connectionEditorDialog.addEventListener("close", () => {
-    state.connectionEditorGeneration += 1;
-    elements.connectionPassword.value = "";
-    elements.removeCredential.checked = false;
-  });
-  elements.connectionPassword.addEventListener("input", () => {
-    if (elements.connectionPassword.value) elements.removeCredential.checked = false;
-  });
-  elements.removeCredential.addEventListener("change", () => {
-    if (elements.removeCredential.checked) elements.connectionPassword.value = "";
-  });
 
   elements.reloadWorkspacesButton.addEventListener("click", loadWorkspaces);
   elements.workspaceConnection.addEventListener("change", () => void updateWorkspaceDatabase());
@@ -4941,43 +3167,6 @@ function bindEvents() {
   elements.designViewPopulate.addEventListener("change", renderDesignViewPreview);
   elements.designViewDialog.addEventListener("close", () => {
     designEditors.closeDesignViewEditor();
-  });
-  elements.designKeyForm.addEventListener("submit", submitDesignKey);
-  elements.designKeyKind.addEventListener("change", updateGeneratedKeyName);
-  elements.designKeyDialog.addEventListener("close", () => {
-    state.designKeyEditorId = null;
-    state.designKeyTableId = null;
-    state.designKeyColumnIds = [];
-    state.designKeyAutoName = null;
-  });
-  elements.designCheckForm.addEventListener("submit", submitDesignCheck);
-  elements.designCheckExpression.addEventListener("input", updateDesignCheckDraft);
-  elements.designCheckDialog.addEventListener("close", () => {
-    state.designCheckEditorId = null;
-    state.designCheckTableId = null;
-    state.designCheckAutoName = null;
-  });
-  elements.designIndexForm.addEventListener("submit", submitDesignIndex);
-  elements.designIndexExpression.addEventListener("input", updateDesignIndexDraft);
-  elements.designIndexPredicate.addEventListener("input", updateDesignIndexDraft);
-  elements.designIndexDialog.addEventListener("close", () => {
-    state.designIndexEditorId = null;
-    state.designIndexTableId = null;
-    state.designIndexColumnIds = [];
-    state.designIndexAutoName = null;
-  });
-  elements.designRelationshipForm.addEventListener("submit", submitDesignRelationship);
-  elements.reselectDesignRelationship.addEventListener("click", reselectDesignRelationship);
-  elements.designRelationshipKey.addEventListener("change", remapRelationshipForSelectedKey);
-  elements.designRelationshipMappings.addEventListener("change", renderRelationshipTypeAlignment);
-  elements.designRelationshipDialog.addEventListener("close", () => {
-    state.designRelationshipAnchor = null;
-    state.designRelationshipAutoName = null;
-    state.designRelationshipEditorId = null;
-  });
-  elements.designRelationshipDeferrable.addEventListener("change", () => {
-    elements.designRelationshipDeferred.disabled = !elements.designRelationshipDeferrable.checked;
-    if (elements.designRelationshipDeferred.disabled) elements.designRelationshipDeferred.checked = false;
   });
 
   elements.functionsButton.addEventListener("click", () => {
@@ -5138,22 +3327,51 @@ const tableEditor = createTableEditor({
     showToast(`Updated ${table.name} in design revision ${design.revision}.`);
   },
   conflictPanel,
-  requestDesignObjectDeletion,
+  requestDesignObjectDeletion: (...args) => impact.requestDesignObjectDeletion(...args),
   changeTransitions,
   notify: showToast,
   showExpressionHelp: () => openDialog(elements.generatedExpressionHelpDialog),
   analyzeColumnType: (...args) => api.analyzeColumnType(...args),
 });
 
-const designKeyColumnSorter = installSortableList(elements.designKeyColumns, {
-  itemSelector: ".design-key-column",
-  itemLabel: item => item.querySelector("strong")?.textContent || "key column",
-  onReorder: reorderDesignKeyColumns,
+const tableBrowser = createTableBrowser({
+  root: byId("table-browser"),
+  panel: byId("tables-workspace"),
+  toggle: byId("toggle-table-browser"),
+  summary: byId("diagram-summary"),
+  onLocate(id) {
+    if (state.catalogLoading) return;
+    canvas.select(id, { notify: true });
+    if (state.selectedTableId !== id) return;
+    canvas.locateTable(id);
+    scheduleCanvasViewPersistence();
+  },
 });
-const designIndexColumnSorter = installSortableList(elements.designIndexColumns, {
-  itemSelector: ".design-key-column",
-  itemLabel: item => item.querySelector("strong")?.textContent || "index column",
-  onReorder: reorderDesignIndexColumns,
+
+const connections = createConnectionManager({
+  api, state, elements, connectionById, stateCard, openDialog, askConfirmation,
+  showToast, errorToast, flushLayoutBeforeTransition, invalidateActiveCatalog,
+  loadActiveWorkspace, openWorkspace, deleteWorkspaceRecord,
+  renderWorkspaceConnectionOptions, renderSqlTarget,
+});
+const { loadConnections, renderConnections, openConnections } = connections;
+const impact = createDesignImpactController({
+  api, state, elements, tableEditor, navigateToImpactNode, openDialog, askConfirmation,
+  loadActiveDesign, flushLayoutBeforeTransition, replaceActiveDesign,
+  updateDesignControls, updateHeader, showToast, errorToast, conflictPanel,
+});
+const authoring = createDesignAuthoring({
+  state, elements, canvas, isDesignWorkspace, selectedDesignTable, openDialog,
+  showToast, conflictPanel, flushLayoutBeforeTransition, replaceActiveDesign,
+  requestDesignObjectDeletion: impact.requestDesignObjectDeletion, updateDesignControls, updateHeader,
+});
+window.addEventListener("pagehide", event => {
+  if (event.persisted) return;
+  tableBrowser.destroy();
+  restoreToolbar();
+  connections.destroy();
+  impact.destroy();
+  authoring.destroy();
 });
 
 bindEvents();

@@ -15,3 +15,19 @@ export function syncWorkspaceToolbar(root, layer) {
   }
   return layer;
 }
+
+// Keep one control per command, including its enabled state and shortcut bindings.
+export function adaptWorkspaceActions(actions, fileMenu) {
+  const compact = window.matchMedia("(max-width: 970px)");
+  const secondary = actions.querySelectorAll(
+    "#new-workspace-button, #refresh-catalog-button, #save-layout-button, [data-unavailable='sql-upload']",
+  );
+  const anchor = fileMenu.closest("details");
+  function layout() {
+    if (compact.matches) fileMenu.prepend(...secondary);
+    else anchor.before(...secondary);
+  }
+  layout();
+  compact.addEventListener("change", layout);
+  return () => compact.removeEventListener("change", layout);
+}
