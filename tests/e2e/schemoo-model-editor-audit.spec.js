@@ -232,8 +232,9 @@ test("keyboard focus pans to distant links and sources without editing the layou
   await expect(page.locator("#save-model")).toBeDisabled();
 });
 
-test("full-width inspectors skip the covered graph and restore keyboard focus", async ({ page }) => {
-  await page.setViewportSize({ width: 412, height: 839 });
+test("overlay inspectors skip the graph and transfer focus across the split layout breakpoint", async ({ page }) => {
+  const resize = width => page.setViewportSize({ width, height: 839 });
+  await resize(430);
   await openFixture(page);
   const area = page.locator("#canvas-area");
   const model = page.locator("#show-model");
@@ -249,6 +250,16 @@ test("full-width inspectors skip the covered graph and restore keyboard focus", 
     await expect(page.locator("#delete-model")).toBeFocused();
     await page.keyboard.press("Tab");
     await expect(page.locator(first)).toBeFocused();
+
+    await resize(851);
+    await expect(area).toHaveJSProperty("inert", false);
+    await page.locator("#delete-model").press("Tab");
+    await expect(page.locator("#add-table")).toBeFocused();
+    await resize(850);
+    await expect(area).toHaveJSProperty("inert", true);
+    await expect(page.locator(first)).toBeFocused();
+    await resize(430);
+
     await page.locator(close).press("Enter");
     await expect(opener).toBeFocused();
     await expect(area).toHaveJSProperty("inert", false);

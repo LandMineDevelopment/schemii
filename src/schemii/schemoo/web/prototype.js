@@ -41,8 +41,8 @@ let catalog, draft, canvas, plan, diagnostics = {}, selected, storageKey, timer,
 let model, saving = false, dirty = false, conflicted = false, catalogTicket = 0;
 let initialLayout;
 let inspectorTab = "model", selectedFilterId = null;
-// The compact sidebar is min(100%, 425px). A partial sidebar leaves the canvas usable.
-const fullWidthInspector = matchMedia("(max-width: 425px)");
+// Match the overlay layout in prototype.css, including partially covered canvases.
+const inspectorOverlay = matchMedia("(max-width: 850px)");
 let sourceAdditions = {tables:[],columns:[],relationships:[],initialized:false};
 const context = () => ({ model, draft, name: $("model-name").value.trim(), ready: Boolean(plan && model && !saving) });
 const loadDomainOptions = options => domainOptions(context(), options);
@@ -63,7 +63,7 @@ const query = createQueryPreview({
 const outline = createModelOutline({
   onInspect: inspectSelection,
   onLocate(id) {
-    if (matchMedia("(max-width:850px)").matches) $("inspector").hidden = true;
+    if (inspectorOverlay.matches) $("inspector").hidden = true;
     syncInspectorTools();
     canvas.center(id);
     canvas.select({ node: id });
@@ -135,7 +135,7 @@ function syncDraft({ layoutOnly = false } = {}) {
 function syncCanvasAccess() {
   const area = $("canvas-area");
   const tableOpen = !$("table-inspector").hidden;
-  const covered = fullWidthInspector.matches && (tableOpen || !$("inspector").hidden);
+  const covered = inspectorOverlay.matches && (tableOpen || !$("inspector").hidden);
   if (covered && area.contains(document.activeElement)) {
     $(tableOpen ? "close-table-inspector" : `${inspectorTab}-tab`).focus();
   }
@@ -167,7 +167,7 @@ function panel(tab) {
   if (tab !== "filters") highlightFilter(null);
   if (tab === "explore" && $("plan-status").classList.contains("invalid")) $("explore-pane").scrollTop = 0;
   query.maximize(false);
-  if (fullWidthInspector.matches) $(`${tab}-tab`).focus();
+  if (inspectorOverlay.matches) $(`${tab}-tab`).focus();
 }
 
 function inspectSelection(next = selected) {
@@ -182,7 +182,7 @@ function inspectSelection(next = selected) {
   renderObjectFilters();
   renderObjectSourceIssues();
   $("table-pane").scrollTop = 0;
-  if (opening && fullWidthInspector.matches) $("close-table-inspector").focus();
+  if (opening && inspectorOverlay.matches) $("close-table-inspector").focus();
 }
 
 function filterOptions(force = false) { return { draft, catalog, onChange: changed, activeScopes: diagnostics.activeScopes, force, onLoadDomain: loadDomainOptions, onSelect: highlightFilter }; }
@@ -646,8 +646,8 @@ function replaceDraft(factory) { if (!catalog || busy || saving) return; if (!co
 $("reset").onclick=()=>replaceDraft(importedDraft); $("example").onclick=()=>replaceDraft(staffingDraft);
 // Set the initial mobile layout before loading, so a user's toolbar choice
 // made during catalog loading is not overwritten when the request completes.
-if (matchMedia("(max-width:850px)").matches) $("inspector").hidden=true;
-fullWidthInspector.addEventListener("change", syncCanvasAccess);
+if (inspectorOverlay.matches) $("inspector").hidden=true;
+inspectorOverlay.addEventListener("change", syncCanvasAccess);
 syncInspectorTools();
 async function loadModel(id) {
   if (busy || saving || previewLibrary.isPending()) throw new Error("Wait for the current operation to finish.");
