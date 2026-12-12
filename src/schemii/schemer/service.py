@@ -9,6 +9,8 @@ import secrets
 import threading
 import time
 
+import anyio
+
 from schemii.common.api.errors import ApiProblem
 from schemii.schemoo.service import document, load_model, model_catalog, plan_query
 from .admission import join, run_cleanup, run_native
@@ -111,6 +113,27 @@ async def _stop_materializing(console, owner, receipt, work):
 
 async def execute_prepared(services, owner, model, plan, row_limit, request, *, started=None):
     """Execute trusted, server-compiled SQL and release its result before returning."""
+    # FastAPI has consumed the JSON body. Only materialized reports own this
+    # receiver. Streaming responses manage their own disconnect listeners.
+    async def listen():
+        while (await request.receive())["type"] != "http.disconnect":
+            continue
+        disconnected.cancel()
+
+    with anyio.CancelScope() as disconnected:
+        listener = asyncio.create_task(listen())
+        try:
+            return await _execute(services, owner, model, plan, row_limit, started)
+        finally:
+            listener.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait({listener})
+            if not listener.cancelled():
+                listener.result()
+    raise ApiProblem(499, "report_cancelled", "The report request was cancelled.")
+
+
+async def _execute(services, owner, model, plan, row_limit, started):
     started = time.monotonic() if started is None else started
     console = services.console
     receipt = await reserve_read(console, owner, model, [plan["sql"]])
@@ -122,9 +145,7 @@ async def execute_prepared(services, owner, model, plan, row_limit, request, *, 
         while not work.done():
             if access is not None:
                 await run_native(access.check)
-            if await request.is_disconnected():
-                raise ApiProblem(499, "report_cancelled", "The report request was cancelled.")
-            await asyncio.wait({work}, timeout=0.1)
+            await asyncio.wait({work}, timeout=0.1 if access is not None else None)
     except BaseException:
         stopped.set()
         await join(asyncio.create_task(_stop_materializing(console, owner, receipt, work)))

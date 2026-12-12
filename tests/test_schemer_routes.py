@@ -159,8 +159,12 @@ def test_disconnect_and_task_cancellation_wait_for_cleanup(monkeypatch, cancel_t
     model = SimpleNamespace(connection_id="connection", database="warehouse", namespace="public")
     monkeypatch.setattr(service, "report_plan", lambda *args, **kwargs: (model, {"sql": "SELECT name LIMIT 3"}))
     class Request:
-        async def is_disconnected(self):
-            return started.is_set() and not cancel_task
+        async def receive(self):
+            while not started.is_set():
+                await asyncio.sleep(0.001)
+            if cancel_task:
+                await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
     async def scenario():
         work = asyncio.create_task(service.query_report(SimpleNamespace(console=console), "owner",
             SimpleNamespace(explore=SimpleNamespace(limit=3)), Request()))
@@ -191,7 +195,7 @@ def test_cancel_during_reservation_releases_admitted_lease(monkeypatch):
     monkeypatch.setattr(service, "report_plan", lambda *args, **kwargs: (model, {"sql": "SELECT name LIMIT 3"}))
     async def scenario():
         work = asyncio.create_task(service.query_report(SimpleNamespace(console=console), "owner",
-            SimpleNamespace(explore=SimpleNamespace(limit=3)), None))
+            SimpleNamespace(explore=SimpleNamespace(limit=3)), SimpleNamespace(receive=asyncio.Event().wait)))
         while not entered.is_set():
             await asyncio.sleep(0.001)
         work.cancel()
@@ -290,3 +294,102 @@ def test_role_managed_author_can_create_update_plan_and_reopen_dashboard():
             json={"expectedRevision": dashboard["revision"]},
         )
         assert denied_run.status_code == 404
+
+
+@pytest.mark.parametrize("path, trigger, status", [
+    ("query", "disconnect", 499),
+    ("dashboards/d/parameter-values", "disconnect", 499),
+    ("query", "shutdown_during_auth", 503),
+    ("query/stream", "shutdown_after_headers", 200),
+    ("query/export", "shutdown_after_headers", 200),
+])
+def test_mounted_report_disconnect_and_shutdown(setup, monkeypatch, path, trigger, status):
+    """Exercise the real receive wrappers, including auth and response forwarding."""
+    import json
+    from schemii.common.metadata.models import LOCAL_PROTOTYPE_USER_ID
+    from schemii.schemer import routes
+    from schemii.schemoo import service
+
+    client, body, console, _ = setup
+    app = client.app
+    gate = app.state.report_admission
+    entered, release = threading.Event(), threading.Event()
+    before_headers = trigger == "shutdown_during_auth"
+
+    def block(*args, **kwargs):
+        entered.set()
+        assert release.wait(2)
+
+    def resolve(token):
+        assert token == "test"
+        if before_headers:
+            block()
+        return {"id": LOCAL_PROTOTYPE_USER_ID}
+
+    app.state.auth = SimpleNamespace(enabled=True, resolve=resolve, audit=lambda *args: None,
+        capabilities=lambda actor: ["schemer:access", "schemer:author"])
+    console.run = block
+
+    def cancel(*args):
+        console.cancelled = True
+        release.set()
+
+    console.cancel = cancel
+    if path.endswith("parameter-values"):
+        dashboard = SimpleNamespace(model_id=body["modelId"])
+        model = SimpleNamespace(connection_id="c", database="d", namespace="n",
+            definition=SimpleNamespace(scopes=[SimpleNamespace(id="s", requirement="required")]))
+        monkeypatch.setattr(routes, "prepare_dashboard",
+                            lambda *args: (dashboard, app.state.services, {"edit": True}))
+        monkeypatch.setattr(service, "load_model", lambda *args: model)
+        monkeypatch.setattr(service, "model_catalog", lambda *args, **kwargs: {})
+        monkeypatch.setattr(service, "domain_query", lambda *args: {"sql": "SELECT 1"})
+        body = dict(expectedRevision=1, scopeId="s", alternativeId="a", parameterId="p",
+                    consoleId="con_" + "a" * 32)
+
+    async def scenario():
+        incoming = asyncio.Queue()
+        incoming.put_nowait({"type": "http.request", "body": json.dumps(body).encode()})
+        sent = []
+        started = asyncio.Event()
+
+        async def send(message):
+            sent.append(message)
+            if message["type"] == "http.response.start":
+                started.set()
+
+        scope = dict(type="http", method="POST", scheme="https", path="/api/v1/schemer/" + path,
+                     query_string=b"", headers=[(b"host", b"localhost"), (b"origin", b"https://localhost"),
+                         (b"cookie", b"schemii_session=test"), (b"content-type", b"application/json")])
+        request = asyncio.create_task(app(scope, incoming.get, send))
+        try:
+            while not entered.is_set() and not request.done():
+                await asyncio.sleep(0.001)
+            assert entered.is_set(), sent
+            if trigger == "disconnect":
+                incoming.put_nowait({"type": "http.disconnect"})
+            else:
+                if not before_headers:
+                    await started.wait()
+                closing = asyncio.create_task(gate.close())
+                await asyncio.sleep(0)
+                if before_headers:
+                    assert not closing.done()
+                    release.set()
+                await closing
+            await request
+        finally:
+            release.set()
+        starts = [m for m in sent if m["type"] == "http.response.start"]
+        assert [m["status"] for m in starts] == [status]
+        if before_headers:
+            assert dict(starts[0]["headers"])[b"retry-after"] == b"1"
+            error = json.loads(b"".join(m.get("body", b"") for m in sent))["error"]
+            assert error["retryable"] and error["code"] == "report_capacity_exceeded"
+            assert not hasattr(console, "target")
+        else:
+            assert console.cancelled and console.closed == ["result"]
+        assert gate.interactive.value == 4 and gate.exports.value == 2
+        assert gate.workers.borrowed_tokens == gate.cleanup.borrowed_tokens == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 1))

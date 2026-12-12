@@ -107,8 +107,10 @@ class ReportAdmissionMiddleware:
         with anyio.CancelScope() as owner:
             source = _Source(admission, lane, owner)
             token = _source.set(source)
+            started = False
 
             async def send_response(message):
+                nonlocal started
                 # JSON is fully materialized. NDJSON and CSV still own source
                 # work after sending headers and release it in their producer.
                 if message["type"] == "http.response.start":
@@ -118,12 +120,19 @@ class ReportAdmissionMiddleware:
                     if content_type.startswith("application/json"):
                         source.release()
                 await send(message)
+                if message["type"] == "http.response.start":
+                    started = True
 
             try:
                 await self.app(scope, receive, send_response)
             finally:
                 _source.reset(token)
                 source.release()
+
+        # Shutdown can cancel authentication or planning before call_next has
+        # seen headers. Reply outside the cancelled scope, never restart a stream.
+        if owner.cancel_called and not started:
+            await report_capacity_response(Request(scope))(scope, receive, send)
 
 
 async def join(task):
