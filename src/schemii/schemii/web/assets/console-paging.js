@@ -56,9 +56,9 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
       if (activeTab() === tab) onError(error);
     } finally {
       tab.loadingMore = false;
-      if (isCurrent(tab)) {
+      if (isCurrent(tab) && activeTab() === tab) {
         view.updateProgress(tab);
-        displayTabInfo(activeTab());
+        displayTabInfo(tab);
       }
     }
   }
@@ -66,9 +66,11 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
   const loader = installAutoPageLoader({ container: results, canLoad: hasNext, loadNext: () => more(activeTab()) });
   // Expanding a collapsed result can expose the end without a scroll event.
   if (globalThis.ResizeObserver) new ResizeObserver(loader.check).observe(results);
-  return { first, check: loader.check, retry(tab, next) {
+  async function retry(tab, next) {
     if (!available() || tab !== activeTab()) return;
-    if (next) void more(tab);
-    else void first(tab);
-  } };
+    if (!next) return first(tab);
+    await more(tab);
+    if (isCurrent(tab) && tab === activeTab() && hasNext()) loader.check();
+  }
+  return { first, check: loader.check, retry };
 }

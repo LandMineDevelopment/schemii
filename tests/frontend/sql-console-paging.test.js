@@ -42,7 +42,7 @@ const page = (value, nextCursor = null) => ({
   columns: [{ name: "id", dataType: "integer" }], rows: [[value]], nextCursor,
 });
 
-function fixture(t, ids = ["one"]) {
+function fixture(t, ids = ["one"], { withQueries = false } = {}) {
   const frames = [], polls = [], requests = [], submissions = [], errors = [], panes = [];
   const document = {
     createElement: tag => new TestNode(tag, document),
@@ -58,9 +58,13 @@ function fixture(t, ids = ["one"]) {
   t.mock.method(globalThis, "setTimeout", callback => { polls.push(callback); });
   const results = Object.assign(document.createElement("div"), { clientHeight: 200, scrollHeight: 1000, scrollTop: 0 });
   const resultTabs = document.createElement("div"), runButton = document.createElement("button");
+  const queryTabs = withQueries ? document.createElement("div") : null;
   const draft = Object.assign(document.createElement("textarea"), { value: "SELECT 1", selectionStart: 0, selectionEnd: 0 });
+  draft.setSelectionRange = (start, end) => { draft.selectionStart = start; draft.selectionEnd = end; };
   const workspace = { id: "ws", connectionId: "connection", database: "db", namespace: "public" };
   const api = {
+    listConsoleSavedQueries: async () => [],
+    listConsoleHistory: async () => [],
     getConsoleSettings: async () => ({ revision: 1 }),
     createConsoleExecution: async (_, body) => {
       submissions.push(body.statements);
@@ -76,7 +80,7 @@ function fixture(t, ids = ["one"]) {
     closeConsoleResult: async () => {},
   };
   const console = createSqlConsole({
-    api, results, resultTabs, runButton, draft,
+    api, results, resultTabs, runButton, draft, queryTabs, initialDraft: draft.value,
     cancelButton: document.createElement("button"), editorStatus: document.createElement("p"),
     getWorkspace: () => workspace, onError: error => errors.push(error), onPaneRequest: pane => panes.push(pane),
   });
@@ -86,7 +90,7 @@ function fixture(t, ids = ["one"]) {
     await settle();
   };
   return {
-    api, results, resultTabs, requests, submissions, errors, panes, draft, runButton, console, frame,
+    api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame,
     activity: () => results.diagnostics.querySelector("summary").textContent,
     pin: () => resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Pin Result 1").click(),
     run: async () => { await console.run(); await polls.shift()(); },
@@ -291,6 +295,51 @@ test("a short first page advances without a scroll gesture", async t => {
   f.requests[0].resolve(page("last"));
   await settle();
   assert.deepEqual(f.rows(), ["one", "last"]);
+});
+
+test("returning to a rejected query restores its failure alongside its pinned result", async t => {
+  const f = fixture(t, ["one"], { withQueries: true });
+  await f.run();
+  f.pin();
+  f.api.createConsoleExecution = async () => { throw new Error("Rejected"); };
+  await f.console.run();
+  f.console.addQuery();
+  f.queryTabs.querySelectorAll("[role]")[0].click();
+  assert.match(f.results.textContent, /Query could not start/);
+  assert.match(f.activity(), /^failed/);
+  f.tab(0);
+  assert.deepEqual(f.rows(), ["one"]);
+  assert.match(f.activity(), /^succeeded/);
+  f.tab(1);
+  assert.match(f.activity(), /^failed/);
+});
+
+test("retrying a short page resumes auto-paging without another scroll", async t => {
+  const f = fixture(t);
+  f.results.scrollHeight = f.results.clientHeight;
+  await f.run();
+  await f.frame();
+  f.requests[0].reject(new Error("Offline"));
+  await settle();
+  f.button("Retry page").click();
+  f.requests[1].resolve(page("two", "next"));
+  await settle();
+  await f.frame();
+  assert.deepEqual(f.requests.map(request => request.cursor), ["one-cursor", "one-cursor", "next"]);
+  f.requests[2].resolve(page("three"));
+  await settle();
+  assert.deepEqual(f.rows(), ["one", "two", "three"]);
+});
+
+test("closing a loading result restores the surviving tab's activity after completion", async t => {
+  const f = fixture(t, ["one", "other"]);
+  await f.run();
+  await f.scroll();
+  f.resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Close Result 1").click();
+  f.requests[0].resolve(page("late"));
+  await settle();
+  assert.deepEqual(f.rows(), ["other"]);
+  assert.match(f.activity(), /^succeeded/);
 });
 
 test("back-to-back result arrow keys follow the focused tab in the same frame", async t => {

@@ -355,6 +355,13 @@ export function createSqlConsole({
         stopMonitoring();
         operationExecutionId = null;
         updateControls();
+        // The request can outlive its tab. Restore the visible receipt even
+        // when the page itself must be discarded.
+        const visible = selectedTab(activeQuery());
+        if (visible !== tab) {
+          displayTabInfo(visible);
+          if (visible?.page?.nextCursor) paging.check();
+        }
       }
     }
   }
@@ -594,7 +601,6 @@ export function createSqlConsole({
       const query = activeQuery();
       if (tab.plan) resultStrip(query.resultTabs, query.activeResultTabId);
       if (selectedTab(query) === tab) displayResult(tab);
-      else displayTabInfo(selectedTab(query));
     },
   });
 
@@ -795,23 +801,29 @@ export function createSqlConsole({
       "Stop cancels the active statement and keeps your draft."));
   }
 
-  function renderFailure() {
+  function showFailureTab({ meta, title, message, mark = "QUERY ERROR", cancelled = false }) {
     const query = activeQuery();
-    const cancelled = execution.status === "cancelled";
-    const uncertain = execution.status === "uncertain" || execution.status === "partial_committed";
-    const statement = Number.isInteger(execution.errorStatementIndex) ? `Statement ${execution.errorStatementIndex + 1}. ` : "";
     const tab = {
       id: browserIdentifier("rtab"),
       label: tabName(query.resultTabs, cancelled ? "Cancelled" : "Error", null, true),
-      meta: cancelled ? "Cancelled" : uncertain ? "Review outcome" : "Query failed",
-      kind: "error", info: runInfo, cancelled,
-      mark: cancelled ? "CANCELLED" : uncertain ? "CHECK TRANSACTION" : "QUERY ERROR",
-      title: cancelled ? "Execution cancelled" : uncertain ? "Verify the outcome before retrying" : "PostgreSQL rejected the query",
-      message: `${statement}${execution.errorMessage || "The query did not produce a retained result."}`,
+      kind: "error", info: runInfo, cancelled, meta, mark, title, message,
     };
     query.resultTabs.push(tab);
     query.activeResultTabId = tab.id;
     renderResults();
+  }
+
+  function renderFailure({ status, errorStatementIndex, errorMessage }) {
+    const cancelled = status === "cancelled";
+    const uncertain = status === "uncertain" || status === "partial_committed";
+    const statement = Number.isInteger(errorStatementIndex) ? `Statement ${errorStatementIndex + 1}. ` : "";
+    showFailureTab({
+      cancelled,
+      meta: cancelled ? "Cancelled" : uncertain ? "Review outcome" : "Query failed",
+      mark: cancelled ? "CANCELLED" : uncertain ? "CHECK TRANSACTION" : "QUERY ERROR",
+      title: cancelled ? "Execution cancelled" : uncertain ? "Verify the outcome before retrying" : "PostgreSQL rejected the query",
+      message: `${statement}${errorMessage || "The query did not produce a retained result."}`,
+    });
   }
 
   function displayResult(tab) {
@@ -986,7 +998,7 @@ export function createSqlConsole({
       }
       if (receipt.status !== "succeeded") {
         finishElapsed(receipt.status === "cancelled" ? "Cancelled after" : "Failed after");
-        renderFailure();
+        renderFailure(receipt);
       }
       void refreshLibrary(current.id, runGeneration);
     } catch (error) {
@@ -1102,10 +1114,8 @@ export function createSqlConsole({
       busy = false;
       execution = null;
       finishElapsed("Could not start after");
-      setResultsSummary("Could not start");
       finishActivity("failed", error.message);
-      if (query) resultStrip(query.resultTabs, null);
-      view.show(statePanel("QUERY ERROR", "Query could not start", error.message, { error: true }));
+      showFailureTab({ meta: "Could not start", title: "Query could not start", message: error.message });
       updateControls();
       onError(error);
     }
