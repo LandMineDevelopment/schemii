@@ -71,3 +71,28 @@ test("loader failure is visible rather than becoming an empty list",async()=>{
   input.dispatchEvent(new Event("click")); await settle();
   assert.equal(documentRef.body.children[0].children[0].textContent,"Read permission denied"); select.destroy();
 });
+
+test("hiding and reopening aborts the old task and ignores its late result", async () => {
+  let resolve, aborted = 0, reads = 0;
+  const first = new Promise(done => { resolve = done; });
+  first.abort = () => { aborted++; };
+  const { documentRef, select, input } = setup({
+    value: 2, loadOptions: () => ++reads === 1 ? first : [{ value: 1 }, { value: 2 }],
+  });
+  input.dispatchEvent(new Event("click"));
+  documentRef.hidden = true;
+  documentRef.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(aborted, 1);
+  documentRef.hidden = false;
+  input.dispatchEvent(new Event("click"));
+  resolve([{ value: "late" }]);
+  await settle();
+  const list = documentRef.body.children[0];
+  assert.equal(list.children.length, 2);
+  assert.equal(input.attributes["aria-activedescendant"], list.children[1].id);
+  list.querySelectorAll = () => assert.fail("arrow navigation scanned the list");
+  input.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowUp" }));
+  assert.equal(input.attributes["aria-activedescendant"], list.children[0].id);
+  assert.equal(list.children[1].attributes["aria-selected"], "true");
+  select.destroy();
+});

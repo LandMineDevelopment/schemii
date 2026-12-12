@@ -546,6 +546,7 @@ export function initializeUi(root = document) {
     return content ? { content, target: candidate } : null;
   };
   const onPointerOver = event => {
+    if (event.pointerType === "touch") return;
     const resolved = resolveTarget(event.target);
     if (resolved && resolved.target !== tooltip.activeTarget) tooltip.show(resolved.target, resolved.content);
   };
@@ -557,6 +558,7 @@ export function initializeUi(root = document) {
     if (tooltip.activeTarget && !tooltip.activeTarget.contains(event.relatedTarget)) tooltip.hide();
   };
   const onFocusIn = event => {
+    if (event.target.matches?.(":focus:not(:focus-visible)")) return;
     const resolved = resolveTarget(event.target);
     if (resolved) tooltip.show(resolved.target, resolved.content);
   };

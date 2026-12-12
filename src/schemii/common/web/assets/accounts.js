@@ -2,7 +2,7 @@ import { loginUrl } from './login-return.js';
 import { ApiError, requestJson } from './http.js';
 import { element as el } from './dom.js';
 import { button, field, formWithSubmit, passwordField } from './accounts-controls.js';
-import { landingPath, signInDestination, sessionChanged } from './accounts-session.js';
+import { currentAccount, signInDestination, sessionChanged } from './accounts-session.js';
 
 const main = document.getElementById('accounts-main');
 const AUTH = '/api/v1/auth';
@@ -58,19 +58,21 @@ function login({ setup_required: setup }) {
 async function initialize() {
   main.replaceChildren(el('p', { text: 'Loading your account…', attrs: { role: 'status' } }));
   try {
-    const status = await requestJson(`${AUTH}/status`);
-    if (!status.authenticated) return signingIn ? login(status) : location.replace(loginUrl());
-    const account = await requestJson(`${AUTH}/me`);
+    if (signingIn) {
+      const status = await requestJson(`${AUTH}/status`);
+      if (!status.authenticated) return login(status);
+    }
+    const account = await currentAccount();
     if (signingIn) return location.replace(signInDestination(account));
-    document.querySelector('.accounts-header .ui-brand').href = landingPath(account);
     const { showAccount } = await import('./accounts-settings.js');
     showAccount(account, main);
     if (location.pathname !== '/admin') return;
     if (!account.is_admin) throw new Error('Administrator access is required.');
     main.firstChild.textContent = 'Loading administration…';
     const { loadAdministration } = await import('./admin-workspace.js');
-    await loadAdministration(main);
+    await loadAdministration(main, account, updated => showAccount(updated, main));
   } catch (e) {
+    if (e.status === 401 && !signingIn) return location.replace(loginUrl());
     main.replaceChildren(el('h1', { text: 'Account unavailable' }),
       el('p', { text: e.message, attrs: { role: 'alert' } }), button('Try again', initialize, false, 'refresh'));
   }

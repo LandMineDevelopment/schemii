@@ -207,3 +207,20 @@ test("PostgreSQL type modifier limits reject invalid ranges", () => {
   assert.throws(() => composePostgresTypeModifier(numeric, { precision: "1001" }), /between 1 and 1000/);
   assert.throws(() => composePostgresTypeModifier(varchar, { length: "0" }), /between 1/);
 });
+
+test("arrow navigation moves focus without rewriting the list or changing the committed option", () => {
+  const documentRef = selectDocument();
+  const control = createSearchableSelect({ documentRef, options: ["one", "two", "three"], value: "two" });
+  control.input.focus();
+  const list = documentRef.body.children[0];
+  const options = list.querySelectorAll();
+  list.querySelectorAll = () => assert.fail("arrow navigation scanned the list");
+  control.input.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowDown" }));
+  assert.equal(control.input.attributes["aria-activedescendant"], options[2].id);
+  assert.equal(options[1].attributes["aria-selected"], "true");
+  assert.equal(control.getValue(), "two");
+  control.input.dispatchEvent(Object.assign(new Event("keydown"), { key: "Enter" }));
+  assert.equal(control.getValue(), "three");
+  assert.equal(control.input.attributes["aria-activedescendant"], undefined);
+  control.destroy();
+});

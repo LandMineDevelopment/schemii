@@ -2,6 +2,7 @@ import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button as btn, field, label } from './accounts-controls.js';
 import { paragraph, section } from './admin-components.js';
+import { readPolicies, rolesByUser } from './admin-data.js';
 import { directAccess, roleAiScopes } from './admin-access.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
@@ -13,21 +14,24 @@ const POOL = 'user_schemii_connection_pool';
 export function databaseWorkspace({
   users,
   roles,
-  providers,
   body,
   page,
   editor,
   go,
   removed,
   roleSummary,
-  subjectPolicies,
   appNames,
+  signal,
 }) {
-  function databasePage(connection) {
+  async function databasePage(connection) {
+    const userNames = new Map(users.map(user => [user.id, user.display_name || user.username]));
+    const memberships = rolesByUser(roles);
     const owner = connection.ownerId || connection.owner_id || POOL;
     const grantsDb = (grant) => grant.connection_id === connection.id && grant.owner_id === owner;
     const scopedRoles = roles.filter((role) => role.connections.some(grantsDb));
     const directUsers = users.filter((user) => directAccess(user).connections.some(grantsDb));
+    const { providers, subjectPolicies } = scopedRoles.length || directUsers.length ? await readPolicies(signal) : {};
+    if (signal.aborted) return;
     page(
       connection.name,
       `${connection.database} · ${connection.username}@${connection.host}:${connection.port}`,
@@ -82,7 +86,7 @@ export function databaseWorkspace({
         const allowedScopes =
           kind === 'role'
             ? roleAiScopes(subject)
-            : [...roleAiScopes(access), ...roles.filter((r) => r.user_ids.includes(subject.id)).flatMap(roleAiScopes)];
+            : [...roleAiScopes(access), ...(memberships.get(subject.id) || []).flatMap(roleAiScopes)];
         const policyLines = policies.map((p) => {
           const provider = providers.find((item) => item.path === p.path);
           const active =
@@ -108,12 +112,7 @@ export function databaseWorkspace({
                       subject.connections.length > 1 ? ` · ${subject.connections.length} databases` : ''
                     } · ${
                       subject.user_ids
-                        .map(
-                          (id) =>
-                            users.find((user) => user.id === id)?.display_name ||
-                            users.find((user) => user.id === id)?.username ||
-                            'Unavailable user',
-                        )
+                        .map(id => userNames.get(id) || 'Unavailable user')
                         .join(', ') || 'No members'
                     }`
                   : 'Direct user access',

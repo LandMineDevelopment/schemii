@@ -1,15 +1,12 @@
 import { element as el } from './dom.js';
-import { requestJson } from './http.js';
+import { currentAccount } from './accounts-session.js';
+import { loginUrl } from './login-return.js';
+import { POOL, readSection, readPolicies, rolesByUser } from './admin-data.js';
 import { confirmAction } from './confirmation.js';
 import { button, icon } from './accounts-controls.js';
 import { directoryRow, editButton, editorTabs, paragraph, record, searchList, section } from './admin-components.js';
 import { directAccess } from './admin-access.js';
-import { databaseWorkspace } from './admin-databases.js';
-import { editSubject } from './admin-subjects.js';
-import { sharedCodexAdministration, zenAdministration } from './admin-providers.js';
 
-const API = '/api/v1/admin';
-const POOL = 'user_schemii_connection_pool';
 const APPS = { 'schemii:access': 'Schemii', 'schemoo:access': 'Schemoo', 'schemer:access': 'Schemer viewer', 'schemer:author': 'Schemer author' };
 const SECTIONS = [
   ['users', 'Users', 'account'], ['roles', 'Roles', 'administration'], ['databases', 'Databases', 'database'],
@@ -32,45 +29,16 @@ function stylesheet() {
   });
 }
 
-export async function loadAdministration(main) {
+export async function loadAdministration(main, account, updateNavigation) {
   document.title = 'Administration · Schemii';
-  let dispose = () => {};
-  // A peer can replace this session as well as revoke it. Clear before navigation.
-  window.addEventListener('schemii:sessionchange', () => {
-    dispose();
-    document.body.replaceChildren(el('p', { text: 'Session changed.', attrs: { role: 'status' } }));
-  }, { once: true });
-  async function reload(message = '') {
-    dispose();
-    main.className = 'admin-workspace';
-    main.replaceChildren(el('p', { text: 'Loading administration…', attrs: { role: 'status' } }));
-    const load = path => requestJson(`${API}/${path}`);
-    const optional = path => load(path).catch(error => ({ error }));
-    try {
-      const [users, roles, resources, managedResult, zen, codex] = await Promise.all([
-        load('accounts'), load('roles'), load('resources'), optional('schemii-connections'),
-        optional('ai/zen'), optional('ai/shared-codex'), stylesheet(),
-      ]);
-      dispose = workspace({ main, users, roles, resources, managedResult, zen, codex, reload, message });
-    } catch (error) {
-      main.replaceChildren(section('Administration unavailable', error.message, [
-        button('Try again', () => reload(message), false, 'refresh'),
-      ]));
-      if (message) main.prepend(el('p', { text: message, attrs: { role: 'status' } }));
-    }
-  }
-  await reload();
-}
-
-function workspace({ main, users, roles, resources, managedResult, zen, codex, reload, message }) {
-  const connections = managedResult.connections || [];
-  const providers = [{ path: 'shared-codex', name: 'Shared Codex', state: codex }, { path: 'zen', name: 'OpenCode Zen', state: zen }];
+  await stylesheet();
+  main.className = 'admin-workspace';
+  let controller, disposed = false;
+  let message = '', navigationStale = false;
   const body = el('div', { className: 'admin-content' });
   const navigation = el('nav', { className: 'admin-nav', attrs: { 'aria-label': 'Administration sections' } });
   for (const [id, name, glyph] of SECTIONS) {
     const item = el('a', { attrs: { href: `#${id}`, 'data-section': id, 'aria-label': name } }, [icon(glyph), name]);
-    const total = { users: users.length, roles: roles.length, databases: managedResult.connections?.length }[id];
-    if (total != null) item.append(el('span', { text: total }));
     navigation.append(item);
   }
   const sidebar = el('div', { className: 'admin-sidebar' }, [
@@ -80,7 +48,7 @@ function workspace({ main, users, roles, resources, managedResult, zen, codex, r
   let dirty = false, currentRoute = '', saving = false;
 
   function discard(action) {
-    if (saving) return;
+    if (saving || disposed) return;
     if (!dirty) return action();
     void confirmAction({
       title: 'Discard unsaved changes?', message: 'Leave this editor and discard pending changes?',
@@ -100,6 +68,7 @@ function workspace({ main, users, roles, resources, managedResult, zen, codex, r
   };
   const hashChanged = () => {
     const target = location.hash.slice(1) || 'users';
+    if (target === currentRoute) return;
     if (dirty || saving) {
       history.replaceState(null, '', `#${currentRoute}`);
       go(target);
@@ -121,10 +90,12 @@ function workspace({ main, users, roles, resources, managedResult, zen, codex, r
     heading.focus({ preventScroll: true });
   }
 
-  async function finish(route, result) {
-    dirty = false;
+  async function finish(route, result, refreshAccount = false) {
+    if (disposed) return;
+    dirty = saving = false;
     history.replaceState(null, '', `#${route}`);
-    await reload(result);
+    navigationStale ||= refreshAccount;
+    await render(route, result);
   }
 
   function editor(title, description, returnTo, saveLabel, onSave) {
@@ -155,9 +126,10 @@ function workspace({ main, users, roles, resources, managedResult, zen, codex, r
       status.textContent = 'Saving changes…';
       error.textContent = '';
       try {
-        await onSave();
-        await finish(returnTo, { users: 'User saved.', roles: 'Role saved.', databases: 'Database profile saved.' }[returnTo]);
+        const refreshAccount = await onSave();
+        await finish(returnTo, { users: 'User saved.', roles: 'Role saved.', databases: 'Database profile saved.' }[returnTo], refreshAccount);
       } catch (e) {
+        if (disposed) return;
         dirty = true;
         error.textContent = e.message;
         status.textContent = 'Save incomplete — review and retry';
@@ -171,26 +143,12 @@ function workspace({ main, users, roles, resources, managedResult, zen, codex, r
     return { content, markDirty, tabs: (...args) => editorTabs(form, content, ...args) };
   }
 
-  const dbName = grant => {
-    const id = grant.connection_id || grant.connectionId, owner = grant.owner_id || grant.connectionOwnerId;
-    const profile = resources.connections.find(c => c.id === id && c.owner_id === owner)
-      || providers.flatMap(p => p.state.connections || []).find(c => (c.connectionId || c.id) === id && (c.connectionOwnerId || c.owner_id) === owner);
-    if (profile) return `${profile.name || profile.database}${owner !== POOL ? ' · inactive personal profile' : ''}`;
-    return `Unavailable ${owner === POOL ? 'managed' : 'private'} profile · …${(id || '').slice(-6)}`;
-  };
-  const roleSummary = role => `${appNames(role) || 'No apps'} · ${role.connections.map(dbName).join(', ') || 'No database'}`;
-  const subjectPolicies = (kind, id) => providers.flatMap(provider =>
-    (provider.state[kind === 'role' ? 'roleGrants' : 'grants'] || [])
-      .filter(grant => grant[kind === 'role' ? 'roleId' : 'userId'] === id)
-      .map(grant => ({ ...grant, path: provider.path })));
-  const context = { users, roles, providers, resources, body, page, editor, go, removed: finish, dbName, roleSummary, subjectPolicies, appNames };
-  const { databasePage, editConnection } = databaseWorkspace(context);
-
-  function usersPage() {
+  function usersPage(users, roles) {
+    const byUser = rolesByUser(roles);
     const active = users.filter(user => !user.disabled).length;
     page('Users', `${count(active, 'active user')} · ${users.length - active} disabled`, button('Add user', () => go('users/new'), true, 'add'));
     const rows = [...users].sort((a, b) => Number(a.disabled) - Number(b.disabled)).map(user => {
-      const memberships = roles.filter(role => role.user_ids.includes(user.id));
+      const memberships = byUser.get(user.id) || [];
       const profiles = directAccess(user).connections.length;
       return directoryRow({
         name: user.display_name || user.username, subtitle: user.username,
@@ -203,29 +161,98 @@ function workspace({ main, users, roles, resources, managedResult, zen, codex, r
     body.append(searchList('users', rows, 'No users match your search.', { filters: ['Active', 'Administrator', 'Disabled'] }));
   }
 
-  function render(route) {
+  async function render(route, result = '') {
+    if (disposed) return;
+    controller?.abort();
+    controller = new AbortController();
+    const { signal } = controller;
     const [tab, id, mode] = route.split('/');
     currentRoute = route;
     dirty = false;
+    message = result;
     for (const anchor of navigation.children) {
       if (anchor.dataset.section === tab) anchor.setAttribute('aria-current', 'page');
       else anchor.removeAttribute('aria-current');
     }
-    const unavailable = () => page('Record unavailable', 'Choose another record or reload the list.', button('Reload', () => reload()));
+    const name = SECTIONS.find(([key]) => key === tab)?.[1] || 'section';
+    body.replaceChildren(el('p', { text: `Loading ${name}…`, attrs: { role: 'status' } }));
+    try {
+      const [data, module, updated] = await Promise.all([
+        readSection(tab, id, mode, signal),
+        tab === 'ai' ? import('./admin-providers.js')
+          : id && tab === 'databases' ? import('./admin-databases.js')
+          : id && (tab === 'users' || tab === 'roles') ? import('./admin-subjects.js') : null,
+        navigationStale && currentAccount(),
+      ]);
+      if (signal.aborted) return;
+      if (updated) {
+        if (!updated.is_admin || updated.user.id !== account.user.id) return leaveAdministration();
+        updateNavigation(updated);
+        navigationStale = false;
+      }
+      const { users, roles, managed } = data;
+      const totals = { users: users?.length, roles: roles?.length, databases: managed?.connections.length };
+      for (const anchor of navigation.children) {
+        const total = totals[anchor.dataset.section];
+        if (total == null) continue;
+        anchor.querySelector('span')?.remove();
+        anchor.append(el('span', { text: total }));
+      }
+      await show(tab, id, mode, data, module, signal);
+    } catch (error) {
+      if (signal.aborted) return;
+      controller.abort();
+      if (error.status === 401 || error.status === 403) return leaveAdministration(error.status);
+      page(`${name} unavailable`, error.message, button('Try again', () => render(route, result), false, 'refresh'));
+    }
+  }
+
+  async function show(tab, id, mode, data, module, signal) {
+    const { users = [], roles = [], managed, resources, profile } = data;
+    const connections = managed?.connections || [];
+    const profiles = new Map();
+    const key = (owner, id) => JSON.stringify([owner, id]);
+    for (const c of resources?.connections || connections) profiles.set(key(c.owner_id || c.ownerId || POOL, c.id), c);
+    // Older grants can refer to personal profiles outside the managed inventory.
+    const missingPrivate = grant => grant.owner_id !== POOL && !profiles.has(key(grant.owner_id, grant.connection_id));
+    const subject = tab === 'users' && id ? users.find(user => encodeURIComponent(user.id) === id) : null;
+    let policies;
+    if ((tab === 'roles' || subject || (tab === 'users' && id === 'new')) &&
+        (roles.some(role => role.connections.some(missingPrivate)) || directAccess(subject).connections.some(missingPrivate))) {
+      policies = await readPolicies(signal);
+      if (signal.aborted) return;
+      for (const { state } of policies.providers) {
+        for (const c of state.connections || []) profiles.set(key(c.connectionOwnerId, c.connectionId), c);
+      }
+    }
+    const dbName = grant => {
+      const { connection_id: id, owner_id: owner } = grant;
+      const profile = profiles.get(key(owner, id));
+      if (profile) return `${profile.name || profile.database}${owner !== POOL ? ' · inactive personal profile' : ''}`;
+      return `Unavailable ${owner === POOL ? 'managed' : 'private'} profile · …${(id || '').slice(-6)}`;
+    };
+    const roleSummary = role => `${appNames(role) || 'No apps'} · ${role.connections.map(dbName).join(', ') || 'No database'}`;
+    const context = { users, roles, resources, body, page, editor, go, dbName, roleSummary, appNames, policies,
+      signal, actor: account.user.id, removed: (...args) => !signal.aborted && finish(...args) };
+    const unavailable = () => page('Record unavailable', 'Choose another record or reload the list.', button('Reload', () => render(currentRoute)));
     if (id && (tab === 'users' || tab === 'roles')) {
       const records = tab === 'users' ? users : roles;
       const subject = id === 'new' ? null : records.find(item => encodeURIComponent(item.id) === id);
       if (subject === undefined) return unavailable();
-      const selected = connections.find(c => encodeURIComponent(c.id) === mode);
-      return editSubject(context, tab === 'users' ? 'user' : 'role', subject, selected, mode === 'members' ? mode : null);
+      const selected = resources.connections.find(c => c.ownership === 'schemii' && encodeURIComponent(c.id) === mode);
+      if (mode && mode !== 'members' && !selected) return unavailable();
+      return module.editSubject(context, tab === 'users' ? 'user' : 'role', subject, selected, mode === 'members' ? mode : null);
     }
     if (tab === 'databases' && id) {
+      const { editConnection, databasePage } = module.databaseWorkspace(context);
       if (id === 'new') return editConnection();
-      const connection = connections.find(c => encodeURIComponent(c.id) === id);
+      const connection = profile || connections.find(c => encodeURIComponent(c.id) === id);
       if (!connection) return unavailable();
-      return mode === 'edit' ? editConnection(connection) : databasePage(connection);
+      if (mode === 'edit') return editConnection(connection);
+      await databasePage(connection);
+      return;
     }
-    if (tab === 'users') return usersPage();
+    if (tab === 'users') return usersPage(users, roles);
     if (tab === 'roles') {
       page('Roles', 'Members inherit every app, database, dashboard and AI policy in a role.', button('Create role', () => go('roles/new'), true, 'add'));
       body.append(searchList('roles', roles.map(role => directoryRow({
@@ -235,16 +262,21 @@ function workspace({ main, users, roles, resources, managedResult, zen, codex, r
       })), 'No roles yet. Create a role to share permissions with a team.'));
     } else if (tab === 'databases') {
       page('Databases', 'Manage access to installation-owned PostgreSQL profiles.', button('Add database profile', () => go('databases/new'), true, 'add'));
-      if (managedResult.error) body.append(section('Database profiles unavailable', managedResult.error.message, [button('Retry', () => reload())]));
-      else body.append(searchList('databases', connections.map(c => directoryRow({
+      const roleCounts = new Map();
+      for (const role of roles) {
+        for (const grant of role.connections) {
+          if (grant.owner_id === POOL) roleCounts.set(grant.connection_id, (roleCounts.get(grant.connection_id) || 0) + 1);
+        }
+      }
+      body.append(searchList('databases', connections.map(c => directoryRow({
         name: c.name, subtitle: `${c.database} · ${c.username}@${c.host}`, glyph: 'database',
-        detail: count(roles.filter(r => r.connections.some(g => g.connection_id === c.id && g.owner_id === POOL)).length, 'role'),
+        detail: count(roleCounts.get(c.id) || 0, 'role'),
         status: c.credentialStored ? 'Credential stored' : 'Credential missing', warning: !c.credentialStored,
         action: button('Manage access', () => go(`databases/${encodeURIComponent(c.id)}`)),
       })), 'No database profiles yet. Add an existing PostgreSQL login to share it with users.'));
     } else if (tab === 'ai') {
       page('AI Connections', 'Connect a provider here, then grant access through a user or role. App and database permissions still apply.');
-      body.append(el('div', { className: 'admin-providers' }, [sharedCodexAdministration(codex, reload), zenAdministration(zen, reload)]));
+      body.append(module.providerPanels(signal));
     } else if (tab === 'diagnostics') {
       page('Diagnostics', 'Inspect how this installation handles requests and database operations.');
       for (const [name, description, url] of [['Live system map','Follow request journeys through the application.','/system-map'],['API lens','Inspect routes and request contracts.','/api-map'],['Database lens','Trace application calls into database operations.','/db-map']]) {
@@ -253,13 +285,21 @@ function workspace({ main, users, roles, resources, managedResult, zen, codex, r
     } else page('Page unavailable', 'Choose an administration section to continue.');
   }
 
-  render(location.hash.slice(1) || 'users');
-  window.addEventListener('beforeunload', leaveWarning);
-  window.addEventListener('hashchange', hashChanged);
-  document.addEventListener('click', navigate);
-  return () => {
+  function dispose() {
+    disposed = true;
+    controller?.abort();
     window.removeEventListener('beforeunload', leaveWarning);
     window.removeEventListener('hashchange', hashChanged);
     document.removeEventListener('click', navigate);
-  };
+    document.body.replaceChildren(el('p', { text: 'Session changed.', attrs: { role: 'status' } }));
+  }
+  function leaveAdministration(status) {
+    dispose();
+    location.replace(status === 401 ? loginUrl() : '/account');
+  }
+  window.addEventListener('schemii:sessionchange', dispose, { once: true });
+  window.addEventListener('beforeunload', leaveWarning);
+  window.addEventListener('hashchange', hashChanged);
+  document.addEventListener('click', navigate);
+  await render(location.hash.slice(1) || 'users');
 }

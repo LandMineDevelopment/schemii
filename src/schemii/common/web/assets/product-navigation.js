@@ -57,12 +57,14 @@ async function populate(surface, activeProduct, providedAccount) {
   try {
     account = providedAccount ?? await currentAccount();
   } catch (error) {
+    if (!surface.isConnected) return;
     if (error.status === 401) return location.replace(loginUrl());
     const reload = element("button", { type: "button" }, [createIconElement("refresh"), "Reload page"]);
     reload.onclick = () => location.reload();
     surface.replaceChildren(element("p", { text: "Couldn’t load your applications.", attrs: { role: "alert" } }), reload);
     return;
   }
+  if (!surface.isConnected) return;
   if (activeProduct && !canAccessProduct(account, activeProduct)) return location.replace(landingPath(account));
 
   const products = PRODUCTS.filter(product => canAccessProduct(account, product.id));
@@ -93,6 +95,8 @@ export function installProductNavigation(host, { activeProduct = null, account =
     attrs: { "aria-label": "Schemii applications" },
   }, [element("p", { text: "Loading applications…", attrs: { role: "status" } })]);
   const menu = element("details", { className: "ui-menu ui-product-navigation" }, [trigger, surface]);
+  const previous = host.querySelector(".ui-product-navigation");
+  if (previous) installDetailsMenu(previous).destroy();
   host.replaceChildren(menu);
   installDetailsMenu(menu);
   void populate(surface, activeProduct, account);

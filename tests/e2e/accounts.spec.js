@@ -8,7 +8,7 @@ async function fixture(page, { legacy = false, failSecondAi = false } = {}) {
   const user = { id: 'user_admin_fixture', username: 'fixture_user', display_name: 'Fixture user', disabled: false, is_admin: false, direct_access: { capabilities: [], connections: [], dashboards: [] } };
   const role = { id: 'role_admin_fixture', name: 'Reporting analysts', capabilities: ['schemii:access'], user_ids: [], connections: [{ connection_id: legacy ? 'pg_legacy' : profile.id, owner_id: legacy ? 'personal_owner' : POOL, allow_authoring: true }], dashboards: [] };
   const shared = { connected: true, catalogCheckedAt: '2026-09-23T00:00:00Z', models: [model], verifiedModels: [model], grants: [], roleGrants: [], connections: [] };
-  const writes = [], accounts = [user];
+  const writes = [], reads = [], accounts = [user];
   let aiAttempts = 0;
   await page.route('**/api/v1/admin/**', async route => {
     const path = new URL(route.request().url()).pathname.replace('/api/v1/admin/', '');
@@ -16,6 +16,7 @@ async function fixture(page, { legacy = false, failSecondAi = false } = {}) {
     const data = ['POST','PATCH','PUT','DELETE'].includes(method) && route.request().postData() ? route.request().postDataJSON() : null;
     const respond = (body, status=200) => route.fulfill({ status, contentType:'application/json', body: JSON.stringify(body) });
     if (method !== 'GET') writes.push({ path, method, data });
+    else reads.push(path);
     if (path === 'resources') return respond({ connections: [profile, ...(legacy ? [{ id: 'pg_legacy', owner_id: 'personal_owner', ownership: 'user', name: 'Old private login' }] : [])], dashboards: [] });
     if (path === 'schemii-connections') return respond({ connections: [profile] });
     if (path === 'accounts' && method === 'GET') return respond(accounts);
@@ -33,7 +34,7 @@ async function fixture(page, { legacy = false, failSecondAi = false } = {}) {
     }
     throw Error(`Unexpected fixture request ${method} ${path}`);
   });
-  return { user, role, shared, writes };
+  return { user, role, shared, writes, reads };
 }
 
 test('admin navigation separates sections and opens diagnostics', async ({ page }) => {
@@ -56,6 +57,8 @@ test('user detail shows source and stages role and direct permissions behind one
   const state = await fixture(page);
   await page.goto('/admin');
   await page.getByRole('button', {name:'Edit fixture_user'}).click();
+  await expect(page.getByRole('tab', { name: 'Access', exact: true })).toBeVisible();
+  expect(state.reads.splice(0).sort()).toEqual(['accounts', 'accounts', 'resources', 'roles', 'roles']);
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByRole('heading', {name:'App access without a database'})).toBeVisible();
   await page.getByRole('checkbox', {name:'Reporting analysts',exact:true}).check();
@@ -65,6 +68,8 @@ test('user detail shows source and stages role and direct permissions behind one
   expect(state.writes).toHaveLength(0);
   await page.getByRole('button', {name:'Save user',exact:true}).click();
   await expect(page).toHaveURL(/#users$/);
+  await expect(page.getByText('User saved.')).toBeVisible();
+  expect(state.reads.sort()).toEqual(['accounts', 'roles']);
   expect(state.writes[0].data.role_ids).toEqual([state.role.id]);
   expect(state.writes[0].data.direct_access.capabilities).toEqual(['schemoo:access']);
   expect(state.writes[0].data.direct_access.connections).toEqual([]);
@@ -118,6 +123,7 @@ test('sign-out clears dirty administration in both tabs before navigation', asyn
   }
   // Keep the shared test session valid for other tests.
   await page.route('**/api/v1/auth/logout', route => route.fulfill({ json: { ok: true } }));
+  await context.route('**/api/v1/auth/me', route => route.fulfill({ status: 401, json: { detail: 'Sign in required' } }));
   await context.route('**/api/v1/auth/status', route => route.fulfill({ json: { enabled: true, authenticated: false } }));
   const menu = page.locator('#account-mobile-navigation summary');
   if (await menu.isVisible()) await menu.click();

@@ -1,9 +1,31 @@
 import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button, field, formWithSubmit, icon, link } from './accounts-controls.js';
+import { PROVIDERS, readAdmin } from './admin-data.js';
 import { confirmAction } from './confirmation.js';
 
 const ADMIN = '/api/v1/admin';
+
+// Each connection can load, fail or refresh without replacing its sibling's draft.
+export function providerPanels(signal) {
+  const panels = el('div', { className: 'admin-providers' });
+  for (const { path, name } of PROVIDERS) {
+    const render = path === 'zen' ? zenAdministration : sharedCodexAdministration;
+    const host = el('div');
+    panels.append(host);
+    async function load(message = '') {
+      if (signal.aborted) return;
+      host.replaceChildren(el('p', { text: `Loading ${name}…`, attrs: { role: 'status' } }));
+      const state = await readAdmin(`ai/${path}`, signal).catch(error => ({ error }));
+      if (signal.aborted) return;
+      const panel = render(state, load);
+      host.replaceChildren(panel);
+      if (message) panel.prepend(el('p', { text: message, className: 'account-message', attrs: { role: 'status' } }));
+    }
+    void load();
+  }
+  return panels;
+}
 
 export function zenAdministration(zen, reload) {
   const panel = el('section', { className: 'account-panel', attrs: { 'aria-labelledby': 'zen-administration-title' } }, [
