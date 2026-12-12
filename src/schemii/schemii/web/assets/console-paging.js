@@ -29,7 +29,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
     } catch (error) {
       if (!isCurrent(tab)) return;
       tab.pageError = error;
-      onError(error);
+      if (activeTab() === tab) onError(error);
     } finally {
       tab.loadingFirst = false;
     }

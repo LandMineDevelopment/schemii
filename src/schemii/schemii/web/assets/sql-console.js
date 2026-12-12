@@ -184,18 +184,24 @@ export function createSqlConsole({
   else results.before(elapsedDisplay);
   results.before(diagnostics);
 
+  function setDiagnosticVisible(panel, visible) {
+    // On narrow screens an open detail takes the entire diagnostics row.
+    if (!visible) panel.open = false;
+    panel.hidden = !visible;
+  }
+
   function displayInfo(info, pageError = null) {
     if (!elapsedTimer.running) {
       elapsedDisplay.hidden = !info?.duration;
       elapsedDisplay.textContent = info?.duration || "";
     }
     const phase = pageError ? (pageError.code === "postgres_console_cancelled" ? "cancelled" : "failed") : info?.phase;
-    activityPanel.hidden = !phase;
+    setDiagnosticVisible(activityPanel, Boolean(phase));
     activityPanel.dataset.phase = phase || "";
     activitySummary.textContent = formatConsoleActivitySummary({ phase, elapsedMs: pageError ? null : info?.serverMs });
     activityBody.textContent = pageError?.message || info?.details || "";
     noticesBody.textContent = info?.notices || "";
-    noticesPanel.hidden = !noticesBody.textContent;
+    setDiagnosticVisible(noticesPanel, Boolean(noticesBody.textContent));
   }
 
   function stopMonitoring() {
@@ -1316,8 +1322,6 @@ export function createSqlConsole({
       operationExecutionId = null;
       comparisonPlan = null;
       exportWatch = null;
-      activityPanel.hidden = true;
-      elapsedDisplay.hidden = true;
       transaction = null;
       busy = false;
       mode = "managed_read";

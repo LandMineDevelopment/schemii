@@ -187,12 +187,49 @@ test("a failed first page retries explicitly, then stops if the result is gone",
   await f.run();
   await f.scroll();
   assert.equal(calls, 1);
+  assert.equal(f.errors.length, 1);
   f.button("Retry result page").click();
   await settle();
   assert.equal(calls, 2);
   assert.match(f.results.textContent, /run the query again/i);
   assert.equal(f.button("Retry result page"), undefined);
   assert.equal(f.submissions.length, 1);
+});
+
+test("an inactive first page keeps its error and retry off the successful result", async t => {
+  const f = fixture(t, ["one", "other"]);
+  f.api.getConsoleResultPage = async (_, execution, id) => {
+    if (id === "other") throw new Error("Second page unavailable");
+    return page(id);
+  };
+  await f.run();
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.rows(), ["one"]);
+  assert.match(f.activity(), /^succeeded/);
+  f.tab(1);
+  assert.match(f.results.textContent, /Second page unavailable/);
+  assert.match(f.activity(), /^failed/);
+  assert.ok(f.button("Retry result page"));
+});
+
+test("hidden diagnostics close when notices clear or activity resets", async t => {
+  const f = fixture(t);
+  const notices = f.results.diagnostics.querySelector(".sql-query-notices");
+  const activity = f.results.diagnostics.querySelector(".sql-query-activity");
+  const receipt = f.api.getConsoleExecution;
+  f.api.getConsoleExecution = async () => ({ ...await receipt(), notices: [{ message: "Notice" }] });
+  await f.run();
+  assert.equal(notices.hidden, false);
+  notices.open = true;
+  f.api.getConsoleExecution = receipt;
+  await f.run();
+  assert.equal(notices.hidden, true);
+  assert.equal(notices.open, false);
+  assert.equal(activity.hidden, false);
+  activity.open = true;
+  f.console.reset();
+  assert.equal(activity.hidden, true);
+  assert.equal(activity.open, false);
 });
 
 test("a late cursor failure stays with its tab while the other result keeps paging", async t => {
