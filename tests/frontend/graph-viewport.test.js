@@ -148,6 +148,33 @@ test("viewport applies and reports its initial camera", () => {
   assert.deepEqual(viewport.getView(), { x: 12, y: 34, zoom: 0.8 });
 });
 
+test("continuous input shares paints, flushes the last camera and leaves unchanged zoom labels alone", () => {
+  const { host, stage, viewport, zoomOutput, frames } = fixture();
+  let labels = 0;
+  Object.defineProperty(zoomOutput, "textContent", { get: () => "100%", set: () => labels++ });
+  host.dispatch("pointerdown");
+  for (let x = 1; x <= 50; x++) host.dispatch("pointermove", { clientX: x });
+  assert.equal(frames.callbacks.size, 1);
+  assert.equal(viewport.getView().x, 70);
+  host.dispatch("pointerup");
+  assert.equal(frames.callbacks.size, 0);
+  assert.equal(stage.style.transform, "translate(70px, 30px) scale(1)");
+  assert.equal(labels, 0);
+  for (let i = 0; i < 3; i++) host.dispatch("wheel", { ctrlKey: true, deltaY: -10 });
+  frames.flush();
+  assert.equal(labels, 1);
+  assert.equal(zoomOutput.value, "130%");
+  host.dispatch("wheel", { deltaY: 10 });
+  host.dispatch("focusin", { target: {} });
+  assert.equal(frames.callbacks.size, 0);
+  assert.ok(stage.style.transform.includes(`, ${viewport.getView().y}px)`));
+  host.dispatch("wheel", { deltaY: 10 });
+  viewport.setView({ x: 0, y: 0, zoom: 1 });
+  assert.equal(frames.callbacks.size, 0);
+  assert.equal(stage.style.transform, "translate(0px, 0px) scale(1)");
+  viewport.destroy();
+});
+
 test("pointer-anchored zoom keeps the same world coordinate under the pointer", () => {
   const { viewport } = fixture();
   const before = viewport.screenToWorld(420, 280);

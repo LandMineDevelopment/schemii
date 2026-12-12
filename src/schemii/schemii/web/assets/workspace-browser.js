@@ -10,7 +10,9 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
   const results = root.querySelector("#table-matches");
   const count = root.querySelector("#table-match-count");
   const buttons = new Map();
+  const empty = element("p", { text: "No matching tables or columns." });
   let entries = [];
+  let firstMatch = null;
   let workspaceId = null;
   let selectedId = null;
   let expanded = !compact.matches;
@@ -38,40 +40,57 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
     const current = buttons.get(id);
     if (!current) return;
     current.setAttribute("aria-current", "true");
-    if (!root.hidden && !panel.hidden && !root.contains(document.activeElement)) current.scrollIntoView({ block: "nearest" });
+    if (!current.hidden && !root.hidden && !panel.hidden && !root.contains(document.activeElement)) current.scrollIntoView({ block: "nearest" });
   }
 
   function filter() {
     const term = search.value.trim().toLowerCase();
-    const list = document.createDocumentFragment();
-    buttons.clear();
-    for (const { table, id, name, columns } of entries) {
+    firstMatch = null;
+    let matches = 0;
+    for (const entry of entries) {
+      const { table, name, columns, button, label } = entry;
       const tableMatch = name.includes(term);
       const column = tableMatch ? -1 : columns.findIndex(value => value.includes(term));
-      if (!tableMatch && column < 0) continue;
-      const button = element("button", {
-        type: "button", dataset: { tableId: id },
-        attrs: { "aria-label": `Locate ${table.name}`, title: table.name },
-      });
-      const label = element("span", { text: table.name });
-      if (column >= 0) label.append(element("small", { text: table.columns[column].name }));
-      button.append(createIconElement("tables"), label, element("small", { text: table.columns.length }));
-      buttons.set(id, button);
-      list.append(button);
+      const hidden = !tableMatch && column < 0;
+      if (button.hidden !== hidden) button.hidden = hidden;
+      if (hidden) continue;
+      firstMatch ||= button;
+      matches += 1;
+      if (entry.column !== column) {
+        entry.column = column;
+        if (column >= 0) {
+          entry.hint ||= element("small");
+          entry.hint.textContent = table.columns[column].name;
+          label.append(entry.hint);
+        } else entry.hint.remove();
+      }
     }
-    if (!buttons.size) list.append(element("p", { text: "No matching tables or columns." }));
-    replace(results, list);
-    count.textContent = term ? `${buttons.size} of ${entries.length}` : String(entries.length);
-    setSelection(selectedId);
+    empty.hidden = matches > 0;
+    count.textContent = term ? `${matches} of ${entries.length}` : String(entries.length);
   }
 
   function setCatalog(catalog, nextWorkspaceId) {
     if (nextWorkspaceId !== workspaceId) search.value = "";
     workspaceId = nextWorkspaceId;
-    entries = (catalog?.tables || []).map(table => ({
-      table, id: catalogTableId(table), name: table.name.toLowerCase(),
-      columns: table.columns.map(column => column.name.toLowerCase()),
-    }));
+    buttons.clear();
+    const list = document.createDocumentFragment();
+    entries = (catalog?.tables || []).map(table => {
+      const id = catalogTableId(table);
+      const button = element("button", {
+        type: "button", dataset: { tableId: id },
+        attrs: { "aria-label": `Locate ${table.name}`, title: table.name },
+      });
+      const label = element("span", { text: table.name });
+      button.append(createIconElement("tables"), label, element("small", { text: table.columns.length }));
+      buttons.set(id, button);
+      list.append(button);
+      return {
+        table, button, label, column: -1, name: table.name.toLowerCase(),
+        columns: table.columns.map(column => column.name.toLowerCase()),
+      };
+    });
+    list.append(empty);
+    replace(results, list);
     const links = catalog?.relationships.length || 0;
     const size = entries.length;
     summary.textContent = size
@@ -80,6 +99,7 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
     toggle.disabled = !size;
     show(expanded);
     filter();
+    setSelection(selectedId);
   }
 
   toggle.addEventListener("click", () => show(root.hidden, { focus: true }), options);
@@ -90,13 +110,13 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
   }, options);
   search.addEventListener("input", filter, options);
   search.addEventListener("keydown", event => {
-    if (event.key === "Enter" && buttons.size) {
+    if (event.key === "Enter" && firstMatch) {
       event.preventDefault();
-      locate(buttons.keys().next().value);
+      locate(firstMatch.dataset.tableId);
     }
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      results.querySelector("button")?.focus();
+      firstMatch?.focus();
     }
   }, options);
   document.addEventListener("keydown", event => {
