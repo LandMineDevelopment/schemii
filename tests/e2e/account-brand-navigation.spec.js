@@ -3,10 +3,12 @@ import { expect, test } from "@playwright/test";
 test("account brand goes directly to the signed-in user's first authorized destination", async ({ page }) => {
   let authenticated = false;
   let account;
+  const adminModules = [];
   const apiPaths = [];
   const visitedPaths = [];
   page.on("request", request => {
     const path = new URL(request.url()).pathname;
+    if (path.startsWith("/assets/common/admin-")) adminModules.push(path);
     if (path.startsWith("/api/v1/")) apiPaths.push(path);
   });
   page.on("framenavigated", frame => {
@@ -28,6 +30,7 @@ test("account brand goes directly to the signed-in user's first authorized desti
   await expect(brand).toHaveAttribute("href", "/account");
   await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible();
   expect(apiPaths).not.toContain("/api/v1/auth/me");
+  expect(adminModules).toEqual([]);
 
   authenticated = true;
   const personas = [
