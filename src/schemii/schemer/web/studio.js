@@ -233,10 +233,12 @@ function renderSlicers() {
   slicerDraft = createSlicerDraft(model, dashboard);
   renderParameterValues($('slicers'), { draft: slicerDraft, catalog, force: true, optionalSelectionLabel: 'Activate', onLoadDomain: loadDomainOptions, onChange: () => {
     slicerEditVersion += 1;
+    const status = $('slicer-status'), pending = 'Filters changed. Apply to update every tile.';
+    if (status.textContent !== pending) status.textContent = pending;
     if (slicersDirty) return;
     slicersDirty = true; stopRuns(); renderTiles();
     if (retryAt) message('');
-    $('slicer-status').textContent = 'Filters changed. Apply to update every tile.'; $('apply-slicers').classList.add('primary');
+    $('apply-slicers').classList.add('primary');
     renderFilterDisclosure();
   } });
   renderAppliedFilters();

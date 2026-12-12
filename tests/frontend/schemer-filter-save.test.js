@@ -227,9 +227,13 @@ function slicerFixture({ edit = true } = {}) {
 test('repeated filter edits keep the controls and reuse the applied summary until Apply', async () => {
   const f = slicerFixture();
   const controls = f.context.controls;
-  f.change('N');
+  f.change('');
+  await f.apply();
+  assert.match(f.ids.get('slicer-status').textContent, /^Choose /);
+  assert.equal(f.writes.length, 0);
   const summary = f.ids.get('filter-summary').children;
   f.change('North');
+  assert.match(f.ids.get('slicer-status').textContent, /Filters changed.*Apply/);
   assert.equal(f.ids.get('filter-summary').children, summary);
   const pending = f.apply();
   f.resolve(); await pending;
