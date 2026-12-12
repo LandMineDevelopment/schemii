@@ -9,7 +9,7 @@ import threading
 import time
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -37,7 +37,9 @@ from schemii.schemii.migrations.models import MigrationPlanCreate
 
 from .models import (
     SchemiiAiPreferencesResult,
+    SchemiiProgress,
     SchemiiQueryResult,
+    SchemiiStreamDelta,
     SchemiiTransientResponse,
 )
 from .repository import AiRepository, AiNotFoundError
@@ -91,6 +93,25 @@ _TABLE_MEMBER_MODELS = {
 }
 
 
+@dataclass
+class _Stream:
+    turn_id: str
+    revision: int
+    # Approval can restart the same turn with entirely different text.
+    stream_id: str = field(default_factory=lambda: secrets.token_hex(12))
+    data: bytearray = field(default_factory=bytearray)
+    truncated: bool = False
+
+    def delta(self, stream_id: str | None, offset: int) -> SchemiiStreamDelta:
+        if (stream_id != self.stream_id or offset > len(self.data)
+                or (offset < len(self.data) and self.data[offset] & 0xC0 == 0x80)):
+            offset = 0
+        return SchemiiStreamDelta(
+            turn_id=self.turn_id, stream_id=self.stream_id, start=offset,
+            offset=len(self.data), text=self.data[offset:].decode(),
+        )
+
+
 class AiService:
     def __init__(
         self,
@@ -112,7 +133,8 @@ class AiService:
         self.connection_access = connection_access
         self.raw_console = None
         self.policy = services.admin_config.ai
-        self._streams: dict[tuple[str, str], dict[str, str]] = {}
+        self._streams: dict[tuple[str, str], _Stream] = {}
+        self._stream_bytes = 0
         self._transient_lock = threading.RLock()
         self._transient_responses: OrderedDict[
             tuple[str, str, str], tuple[SchemiiTransientResponse, int]
@@ -128,7 +150,40 @@ class AiService:
     def stream(self, owner: str, chat_id: str) -> dict[str, str | None]:
         chat = self.repository.get_chat(owner, chat_id)
         with self._transient_lock:
-            return dict(self._streams.get((owner, chat_id), {})) if chat.status == "working" else {}
+            current = self._streams.get((owner, chat_id))
+            if current and chat.status == "working" and current.revision == chat.revision:
+                return {"turnId": current.turn_id, "text": current.data.decode()}
+            return {}
+
+    def _discard_stream(self, key: tuple[str, str], stream: _Stream) -> None:
+        with self._transient_lock:
+            if self._streams.get(key) is stream:
+                del self._streams[key]
+                self._stream_bytes -= len(stream.data)
+                stream.data.clear()
+
+    def progress(self, owner: str, chat_id: str, after: int, revision: int | None,
+                 snapshot: bool, stream_id: str | None, offset: int) -> SchemiiProgress:
+        # Read status first. A terminal observation guarantees that its durable
+        # message and (if applicable) transient answer have already been published.
+        page = self.repository.progress(owner, chat_id, after, revision)
+        full = snapshot or page.status != "working" or page.chat is not None
+        if full or any(event.payload.get("stage") in {"query", "analysis", "action"}
+                       for event in page.events):
+            page.proposals = self.repository.list_proposals(owner, chat_id)
+            page.operations = self.repository.list_operations(owner, chat_id)
+        if full:
+            page.messages = self.repository.list_messages(owner, chat_id, self.policy.message_history_limit)
+            answered = {item.turn_id for item in page.messages if item.role == "assistant"}
+            page.responses = [item for item in self._chat_responses(owner, chat_id)
+                              if item.turn_id in answered]
+        if page.status == "working" and page.turn_status == "running":
+            with self._transient_lock:
+                current = self._streams.get((owner, chat_id))
+                if (current and current.turn_id == page.turn_id
+                        and current.revision == (page.chat.revision if page.chat else revision)):
+                    page.stream = current.delta(stream_id, offset)
+        return page
 
     def recover_interrupted(self) -> None:
         """Resolve durable work that could not survive a process restart."""
@@ -139,7 +194,7 @@ class AiService:
         for owner, chat_id, session_id in sessions:
             try:
                 self.runtime.cancel(owner, session_id)
-                self.repository.clear_chat_runtime(owner, chat_id)
+                self.repository.clear_chat_runtime(owner, chat_id, session_id)
             except PiError:
                 continue
             except Exception:
@@ -147,11 +202,15 @@ class AiService:
 
     def cancel_turn(self, owner: str, chat_id: str, turn_id: str) -> Any:
         turn, session_id = self.repository.cancel_turn(owner, chat_id, turn_id)
+        with self._transient_lock:
+            current = self._streams.get((owner, chat_id))
+            if current and current.turn_id == turn_id:
+                self._discard_stream((owner, chat_id), current)
         self._query_cancellation.cancel(owner, chat_id, turn_id)
         if session_id and self.runtime is not None:
             try:
                 self.runtime.cancel(owner, turn_id)
-                self.repository.clear_chat_runtime(owner, chat_id)
+                self.repository.clear_chat_runtime(owner, chat_id, session_id)
             except PiError:
                 pass
         try:
@@ -171,6 +230,10 @@ class AiService:
         return turn
 
     def _stop_chat_work(self, owner, chat_id, session_id=None):
+        with self._transient_lock:
+            current = self._streams.get((owner, chat_id))
+            if current and current.turn_id == session_id:
+                self._discard_stream((owner, chat_id), current)
         self._query_cancellation.cancel(owner, chat_id)
         if session_id and self.runtime is not None:
             self.runtime.cancel(owner, session_id)
@@ -198,6 +261,9 @@ class AiService:
         self, owner: str, chat_id: str
     ) -> list[SchemiiTransientResponse]:
         self.repository.get_chat(owner, chat_id)
+        return self._chat_responses(owner, chat_id)
+
+    def _chat_responses(self, owner: str, chat_id: str) -> list[SchemiiTransientResponse]:
         with self._transient_lock:
             self._prune_transient_locked()
             return [
@@ -420,6 +486,8 @@ class AiService:
         if self.repository.claim_turn(owner, chat_id, turn_id) is None:
             return
         session_id = None
+        stream = None
+        key = (owner, chat_id)
         rerun = False
         def record_stage(stage: str, state: str, label: str) -> None:
             self.repository.add_event(
@@ -510,18 +578,24 @@ class AiService:
             self.repository.set_chat_runtime(
                 owner, chat_id, external_session_id=session_id
             )
+            stream = _Stream(turn_id, chat.revision)
             with self._transient_lock:
-                self._streams[(owner, chat_id)] = {"turnId": turn_id, "text": ""}
+                if key in self._streams:
+                    self._discard_stream(key, self._streams[key])
+                self._streams[key] = stream
 
             def on_text(delta):
+                encoded = delta.encode("utf-8")
                 with self._transient_lock:
-                    current = self._streams.get((owner, chat_id))
-                    if current is not None:
-                        value = current["text"] + delta
-                        other_bytes = sum(len(item["text"].encode("utf-8")) for key, item in self._streams.items() if key != (owner, chat_id))
-                        if (len(value.encode("utf-8")) <= self.policy.response_bytes
-                                and other_bytes + len(value.encode("utf-8")) <= self.policy.transient_response_memory_bytes):
-                            current["text"] = value
+                    if self._streams.get(key) is not stream or stream.truncated:
+                        return
+                    if (len(stream.data) + len(encoded) > self.policy.response_bytes
+                            or self._stream_bytes + len(encoded) > self.policy.transient_response_memory_bytes):
+                        # A later smaller delta must not splice over a missing prefix.
+                        stream.truncated = True
+                        return
+                    stream.data.extend(encoded)
+                    self._stream_bytes += len(encoded)
 
             def is_authorized():
                 current = self.repository.get_chat(owner, chat_id)
@@ -602,11 +676,11 @@ class AiService:
             except Exception:
                 pass
         finally:
-            with self._transient_lock:
-                self._streams.pop((owner, chat_id), None)
+            if stream is not None:
+                self._discard_stream(key, stream)
             if session_id is not None and self.runtime is not None:
                 try:
-                    self.repository.clear_chat_runtime(owner, chat_id)
+                    self.repository.clear_chat_runtime(owner, chat_id, session_id)
                 except Exception:
                     pass
 

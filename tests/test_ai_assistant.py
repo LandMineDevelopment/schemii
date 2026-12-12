@@ -400,6 +400,62 @@ def test_query_result_context_is_bounded_by_rows_and_encoded_bytes() -> None:
     assert service._bounded_rows([["x" * (16 * 1024)]]) == []
 
 
+def test_progress_reads_only_new_utf8_bytes_and_publishes_one_terminal_snapshot():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from schemii.common.api.errors import install_api_error_handlers
+    from schemii.common.metadata.models import get_current_principal
+    from schemii.schemii.ai.routes import router
+
+    repo = InMemoryAiRepository()
+    chat = repo.create_chat("alice", "ws_" + "1" * 32, "Progress", "provider", "model", AiCapabilities())
+    for _ in range(210):
+        repo.add_event("alice", chat.id, "status", {"turnId": "older", "stage": "context"})
+    turn, _ = repo.create_turn("alice", chat.id, "Question", None, 4, 2, 100)
+    path = f"/ai/chats/{chat.id}/activity"
+    principal = SimpleNamespace(user_id="alice")
+    pages = []
+
+    class Runtime(AvailableRuntime):
+        def run(self, *args, on_text, **kwargs):
+            on_text("📊")
+            first = client.get(path + "?view=snapshot&revision=1").json()
+            pages.append(first)
+            cursor = f"?view=progress&revision=1&after={first['nextSequence']}&streamId={first['stream']['streamId']}"
+            on_text("é" * 510)
+            on_text("x")
+            for offset in (4, 1024, 1):
+                pages.append(client.get(path + cursor + f"&offset={offset}").json())
+            return PiReply("Final answer", ())
+
+    service = AiService(repo, Runtime(), SimpleNamespace(
+        admin_config=AdminConfig(ai=AiPolicy(response_bytes=1024)),
+        designs=SimpleNamespace(get=lambda *_: SimpleNamespace(model_dump=lambda **kw: {})),
+        workspaces=SimpleNamespace(get=lambda *_: SimpleNamespace(revision=1, connection_id=None)),
+    ))
+    app = FastAPI()
+    app.include_router(router)
+    install_api_error_handlers(app)
+    app.state.ai_service = service
+    app.dependency_overrides[get_current_principal] = lambda: principal
+    with TestClient(app) as client:
+        service.run_turn("alice", chat.id, turn.id)
+        first, delta, unchanged, reset = pages
+        assert first["turnId"] == turn.id and first["stream"]["text"] == "📊"
+        assert {event["payload"]["turnId"] for event in first["events"]} == {turn.id}
+        assert "messages" not in delta and "chat" not in delta and not delta["events"]
+        assert delta["stream"]["text"] == "é" * 510 and delta["stream"]["offset"] == 1024
+        assert not unchanged["stream"]["text"]
+        assert reset["stream"]["start"] == 0 and reset["stream"]["text"] == "📊" + "é" * 510
+        final = client.get(path + "?view=progress&revision=2").json()
+        assert final["status"] == "idle" and final["chat"]["revision"] == 1
+        assert "stream" not in final and final["messages"][-1]["text"] == "Final answer"
+        assert not service._streams and service._stream_bytes == 0
+        assert set(client.get(path).json()) == {"events", "nextSequence"}
+        principal.user_id = "bob"
+        assert client.get(path + "?view=snapshot").status_code == 404
+
+
 def test_turn_activity_reports_real_orchestration_stages() -> None:
     owner = "owner"
     workspace_id = "ws_" + "c" * 32
@@ -768,6 +824,9 @@ def test_row_backed_assistant_answer_is_transient_and_never_saved_as_message() -
     transient = service.transient_responses(owner, chat.id)
     assert transient[0].turn_id == turn.id
     assert sentinel in transient[0].text
+    page = service.progress(owner, chat.id, 0, chat.revision, False, None, 0)
+    assert page.responses == transient and sentinel not in page.messages[-1].text
+    assert all(sentinel not in event.model_dump_json() for event in page.events)
 
 
 def test_add_table_tool_preserves_primary_and_unique_key_semantics() -> None:

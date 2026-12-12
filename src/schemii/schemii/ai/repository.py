@@ -19,6 +19,7 @@ from .models import (
     SchemiiAiSettings,
     SchemiiChat,
     SchemiiMessage,
+    SchemiiProgress,
     SchemiiProposal,
     SchemiiReadRun,
     SchemiiTurn,
@@ -72,7 +73,8 @@ class AiRepository(Protocol):
     def update_chat_policy(self, owner_id: str, chat_id: str, expected_revision: int, capabilities: AiCapabilities) -> SchemiiChat: ...
     def delete_chat(self, owner_id: str, chat_id: str) -> SchemiiChat: ...
     def set_chat_runtime(self, owner_id: str, chat_id: str, *, status: str | None = None, external_session_id: str | None = None) -> SchemiiChat: ...
-    def clear_chat_runtime(self, owner_id: str, chat_id: str) -> None: ...
+    def clear_chat_runtime(self, owner_id: str, chat_id: str, session_id: str) -> None: ...
+    def progress(self, owner_id: str, chat_id: str, after: int, revision: int | None) -> SchemiiProgress: ...
     def external_session_id(self, owner_id: str, chat_id: str) -> str | None: ...
     def list_messages(self, owner_id: str, chat_id: str, limit: int) -> list[SchemiiMessage]: ...
     def create_turn(self, owner_id: str, chat_id: str, text: str, result_context_operation_id: str | None, maximum_total: int, maximum_per_owner: int, history_limit: int) -> tuple[SchemiiTurn, SchemiiMessage]: ...
@@ -107,6 +109,17 @@ class AiRepository(Protocol):
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _progress(status, changed_chat, turn_id, turn_status, error_message, events, after):
+    # The UI tracks the latest turn. Older activity is still available via
+    # the paginated activity API, but must never replace the current Stop target.
+    return SchemiiProgress(
+        status=status, chat=changed_chat, turn_id=turn_id, turn_status=turn_status,
+        error_message=error_message if turn_status == "failed" else None,
+        next_sequence=events[-1].sequence if events else after,
+        events=[event for event in events if turn_id and event.payload.get("turnId") == turn_id],
+    )
 
 
 class InMemoryAiRepository:
@@ -267,10 +280,11 @@ class InMemoryAiRepository:
             updated = current.model_copy(update={"status": status or current.status, "updated_at": _now()})
             return self._replace_chat(owner_id, chat_id, updated, external_session_id)
 
-    def clear_chat_runtime(self, owner_id, chat_id):
+    def clear_chat_runtime(self, owner_id, chat_id, session_id):
         with self._lock:
             current = self.get_chat(owner_id, chat_id)
-            self._chats[chat_id] = (owner_id, current, None)
+            if self._chats[chat_id][2] == session_id:
+                self._chats[chat_id] = (owner_id, current, None)
 
     def list_messages(self, owner_id, chat_id, limit):
         self.get_chat(owner_id, chat_id)
@@ -417,6 +431,17 @@ class InMemoryAiRepository:
     def activity(self, owner_id, chat_id, after, limit=200):
         self.get_chat(owner_id, chat_id)
         with self._lock: return [event.model_copy(deep=True) for event in self._events[chat_id] if event.sequence > after][:limit]
+
+    def progress(self, owner_id, chat_id, after, revision):
+        with self._lock:
+            chat = self.get_chat(owner_id, chat_id)
+            turn = next((turn for owner, turn in reversed(self._turns.values())
+                         if owner == owner_id and turn.chat_id == chat_id), None)
+            events = [event.model_copy(deep=True) for event in self._events[chat_id][-200:]
+                      if event.sequence > after]
+            return _progress(chat.status, chat if chat.revision != revision else None,
+                             turn.id if turn else None, turn.status if turn else None,
+                             turn.error_message if turn else None, events, after)
 
     def create_proposal(self, owner_id, chat_id, turn_id, capability, action_type, summary, action, digest, workspace_revision, design_revision, destructive, expires_at, chat_revision=None):
         self.get_turn(owner_id, chat_id, turn_id); now = _now(); proposal = SchemiiProposal(id=f"prop_{secrets.token_hex(16)}", chat_id=chat_id, turn_id=turn_id, revision=1, capability=capability, action_type=action_type, summary=summary, details=copy.deepcopy(action), digest=digest, destructive=destructive, expected_workspace_revision=workspace_revision, expected_design_revision=design_revision, status="pending", created_at=now, expires_at=expires_at)
@@ -751,11 +776,11 @@ class PostgresAiRepository:
             if row is None: raise AiNotFoundError("Chat was not found")
             return self._chat(row)
 
-    def clear_chat_runtime(self, owner_id, chat_id):
+    def clear_chat_runtime(self, owner_id, chat_id, session_id):
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute(
-                "UPDATE schemii.ai_chats SET external_session_id=NULL WHERE owner_id=%s AND id=%s AND status<>'deleted'",
-                (owner_id, chat_id),
+                "UPDATE schemii.ai_chats SET external_session_id=NULL WHERE owner_id=%s AND id=%s AND status<>'deleted' AND external_session_id=%s",
+                (owner_id, chat_id, session_id),
             )
 
     def list_messages(self, owner_id, chat_id, limit):
@@ -951,6 +976,36 @@ class PostgresAiRepository:
     def activity(self, owner_id, chat_id, after, limit=200):
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute("SELECT event.id,event.kind,event.payload,event.created_at FROM schemii.ai_activity_events event JOIN schemii.ai_chats chat ON chat.id=event.chat_id WHERE event.owner_id=%s AND event.chat_id=%s AND event.id>%s AND chat.status<>'deleted' ORDER BY event.id LIMIT %s",(owner_id,chat_id,after,limit)); return [SchemiiActivityEvent(sequence=row["id"],kind=row["kind"],payload=row["payload"],created_at=row["created_at"]) for row in cursor.fetchall()]
+
+    def progress(self, owner_id, chat_id, after, revision):
+        # One statement keeps the event cursor and turn identity on the same
+        # snapshot. Unchanged polls skip loading the full permission catalog.
+        with self._transaction() as connection, connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT chat.status, CASE WHEN chat.revision IS DISTINCT FROM %s
+                        THEN to_jsonb(chat) END AS changed_chat,
+                       latest.id AS turn_id, latest.status AS turn_status, latest.error_message,
+                       (SELECT json_agg(recent ORDER BY recent.sequence) FROM (
+                            SELECT id AS sequence, kind, payload, created_at
+                            FROM schemii.ai_activity_events
+                            WHERE owner_id=chat.owner_id AND chat_id=chat.id AND id>%s
+                            ORDER BY id DESC LIMIT 200
+                       ) recent) AS events
+                FROM schemii.ai_chats chat
+                LEFT JOIN LATERAL (
+                    SELECT id, status, error_message FROM schemii.ai_turns
+                    WHERE chat_id=chat.id AND owner_id=chat.owner_id
+                    ORDER BY created_at DESC LIMIT 1
+                ) latest ON true
+                WHERE chat.owner_id=%s AND chat.id=%s AND chat.status<>'deleted'
+            """, (revision, after, owner_id, chat_id))
+            row = cursor.fetchone()
+            if row is None:
+                raise AiNotFoundError("Chat was not found")
+            chat = self._chat(row["changed_chat"]) if row["changed_chat"] else None
+            events = [SchemiiActivityEvent.model_validate(item) for item in row["events"] or []]
+            return _progress(row["status"], chat, row["turn_id"], row["turn_status"],
+                             row["error_message"], events, after)
 
     def create_proposal(self, owner_id, chat_id, turn_id, capability, action_type, summary, action, digest, workspace_revision, design_revision, destructive, expires_at, chat_revision=None):
         proposal_id=f"prop_{secrets.token_hex(16)}"

@@ -259,6 +259,29 @@ class SchemiiAiOperationListResponse(ApiModel):
     operations: list[SchemiiAiOperation]
 
 
+class SchemiiStreamDelta(ApiModel):
+    """Offsets are UTF-8 bytes within one run, including across tool rounds."""
+
+    turn_id: str
+    stream_id: str
+    start: int
+    offset: int
+    text: str
+
+
+class SchemiiProgress(SchemiiActivityPage):
+    status: str
+    turn_id: str | None
+    turn_status: str | None
+    error_message: str | None = None
+    chat: SchemiiChat | None = None
+    stream: SchemiiStreamDelta | None = None
+    messages: list[SchemiiMessage] | None = None
+    responses: list[SchemiiTransientResponse] | None = None
+    proposals: list[SchemiiProposal] | None = None
+    operations: list[SchemiiAiOperation] | None = None
+
+
 class SchemiiAiOperationReconcile(ApiModel):
     expected_operation_revision: Annotated[int, Field(strict=True, ge=1)]
 

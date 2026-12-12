@@ -1,4 +1,6 @@
 """Owner-scoped assistant conversations, proposals, and transient query results."""
+from typing import Literal
+
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from schemii.common.api.errors import ApiProblem
 from schemii.common.ai.limits import limit_notice, record_ai_limit
@@ -6,6 +8,7 @@ from schemii.common.metadata.models import Principal, get_current_principal
 from .models import (
     SchemiiBatchApproval,
     SchemiiActivityPage,
+    SchemiiProgress,
     SchemiiAiOperation,
     SchemiiAiOperationListResponse,
     SchemiiAiPreferencesResult,
@@ -92,8 +95,17 @@ def transient_responses(chat_id: str, request: Request, principal: Principal = D
 @router.post("/ai/chats/{chat_id}/turns/{turn_id}/cancel", response_model=SchemiiTurn)
 def cancel_turn(chat_id: str, turn_id: str, request: Request, principal: Principal = Depends(get_current_principal)):
     return _call(_service(request).cancel_turn, principal.user_id, chat_id, turn_id)
-@router.get("/ai/chats/{chat_id}/activity", response_model=SchemiiActivityPage)
-def activity(chat_id: str, request: Request, after: int = Query(0, ge=0), principal: Principal = Depends(get_current_principal)):
+@router.get("/ai/chats/{chat_id}/activity", response_model=SchemiiProgress | SchemiiActivityPage, response_model_exclude_none=True)
+def activity(
+    chat_id: str, request: Request, after: int = Query(0, ge=0),
+    view: Literal["events", "progress", "snapshot"] = "events",
+    revision: int | None = Query(None, ge=1),
+    stream_id: str | None = Query(None, alias="streamId", max_length=64),
+    offset: int = Query(0, ge=0), principal: Principal = Depends(get_current_principal),
+):
+    if view != "events":
+        return _call(_service(request).progress, principal.user_id, chat_id, after,
+                     revision, view == "snapshot", stream_id, offset)
     events = _call(_service(request).repository.activity, principal.user_id, chat_id, after); return SchemiiActivityPage(events=events, next_sequence=events[-1].sequence if events else after)
 @router.get("/ai/chats/{chat_id}/policy", response_model=SchemiiChatPolicy)
 def policy(chat_id: str, request: Request, principal: Principal = Depends(get_current_principal)):
