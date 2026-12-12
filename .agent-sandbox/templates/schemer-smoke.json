@@ -1,0 +1,10 @@
+{
+  "paths": [
+    "package.json",
+    "tests/frontend/schemer-result-cache.test.js",
+    "src/schemii/schemer/web/result-cache.js",
+    "src/schemii/schemer/web/chart-preview.js",
+    "src/schemii/common/web/assets/ui.css",
+    "src/schemii/schemii/web/assets/favicon.svg"
+  ]
+}

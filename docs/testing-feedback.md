@@ -99,6 +99,58 @@ case leaves incomplete evidence. Valid failures, skips and successful retries
 remain available for diagnosis. A recovered retry retains the first failure
 and cannot establish first-attempt success.
 
+### Optional offline smoke check in T3
+
+Use Agent Sandbox for quick Schemer cache feedback and a visual check of the
+shared CSS. The [six-file recipe](../.agent-sandbox/templates/schemer-smoke.json)
+includes the test's dynamic chart preview import. It needs no install, network
+access, build or server. Use your absolute worktree path and replace `<id>` in
+each tool call with the `run` returned by `sandbox_create`.
+
+```js
+sandbox_templates({workspace: "/absolute/worktree"})
+sandbox_create({workspace: "/absolute/worktree", template: "schemer-smoke"})
+sandbox_shell({run: "<id>", command: "find /work -type f"})
+sandbox_shell({run: "<id>", command: "node --version"})
+sandbox_shell({run: "<id>", command: "time node --test tests/frontend/schemer-result-cache.test.js"})
+```
+
+Check the file list against the recipe before writing the fixture. Require
+`exitCode: 0` after **each** shell call, even when MCP succeeds. Record tool
+availability, Node version and test elapsed time separately from sandbox startup.
+The app serves `/assets/favicon.svg` over HTTPS. In the fixture, set the
+background image directly so the relative URL resolves from `smoke.html`
+instead of the stylesheet that uses `--brand-mark`.
+
+```js
+sandbox_shell({run: "<id>", command: `cat > /work/smoke.html <<'HTML'
+<!doctype html>
+<link rel="stylesheet" href="src/schemii/common/web/assets/ui.css">
+<style>.ui-brand-mark { background-image: url("src/schemii/schemii/web/assets/favicon.svg"); }</style>
+<header class="ui-topbar ui-brand" style="padding:16px">
+  <span class="ui-brand-mark"></span><strong>Schemer</strong>
+  <details class="ui-menu" style="margin-left:auto">
+    <summary class="ui-button">Results</summary>
+    <div class="ui-menu__surface"><button>View chart</button></div>
+  </details>
+</header>
+HTML`})
+sandbox_browser({run: "<id>", actions: [
+  {type: "resize", width: 480, height: 200},
+  {type: "goto", url: "file:///work/smoke.html"},
+  {type: "press", key: "Tab"}, {type: "wait", selector: "summary:focus-visible"},
+  {type: "press", key: "Enter"}, {type: "wait", selector: "details[open] button:visible"}
+]})
+```
+
+Inspect the PNG for the logo, focus ring on **Results** and visible **View chart**
+item. If a wait fails, capture immediately with `sandbox_browser({run: "<id>"})`.
+Keep failed attempts and PNGs private, using a fresh filename each time. Call
+`sandbox_destroy({run: "<id>"})` in `finally` and confirm that ID is gone with
+`sandbox_status({})`. This checks native disclosure behavior and styling only.
+Mounted application checks still require an isolated HTTPS instance via
+`./start.sh` and a private browser. CI selection and acceptance stay unchanged.
+
 ## Selected local acceptance
 
 The planner applies the complete committed/staged/unstaged change and selects the
