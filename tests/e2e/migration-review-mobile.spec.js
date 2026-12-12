@@ -22,9 +22,16 @@ test("mobile migration review exposes complete readable SQL and keeps actions in
     expect(route.request().method()).toBe("GET");
     return route.fulfill({ json: { executions: [] } });
   });
-  await page.route(`**/api/v1/schemii/workspaces/${workspace.id}/migration-plans`, route => {
+  await page.route(`**/api/v1/schemii/workspaces/${workspace.id}/migration-plans`, async route => {
     expect(route.request().method()).toBe("POST");
     planRequests += 1;
+    if (planRequests === 2) {
+      // The pending request must keep the disclosure mounted and inert.
+      await expect(page.locator("#migration-status")).toContainText("Refreshing review");
+      await expect(page.locator(".migration-step[open] pre")).toHaveText(sql);
+      await expect(page.locator("#migration-review-body")).toHaveJSProperty("inert", true);
+      return route.fulfill({ status: 409, json: { message: "Design changed" } });
+    }
     return route.fulfill({ json: {
       id: "plan_mobile_review_fixture",
       status: "reviewable",
@@ -107,4 +114,13 @@ test("mobile migration review exposes complete readable SQL and keeps actions in
   await expect(showSql).toBeVisible();
   await expect(hideSql).toBeHidden();
   await expect(step.locator("pre")).toBeHidden();
+  await summary.click();
+  await dialog.getByRole("button", { name: "Refresh review" }).click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await expect(step).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Apply migration" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Try again" }).click();
+  await expect(step.locator("pre code")).toHaveText(sql);
+  await expect(page.locator("#migration-review-body")).toHaveJSProperty("inert", false);
+  expect(planRequests).toBe(3);
 });

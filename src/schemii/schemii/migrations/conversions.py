@@ -128,8 +128,11 @@ def compile_conversion(namespace, before_table, after_table, old, new, choice: C
     source_type = type_sql(old.data_type)
     target_type = type_sql(new.data_type)
     default = f"{quote(new.name)}::{target_type}"
-    expression = expression_sql(choice.expression if choice.strategy == "custom" else default, new.name)
-    live_expression = expression_sql(choice.expression if choice.strategy == "custom" else default, new.name, renamed=old.name)
+    source = choice.expression if choice.strategy == "custom" else default
+    expression = expression_sql(source, new.name)
+    live_expression = expression if old.name == new.name else expression_sql(
+        source, new.name, renamed=old.name
+    )
     live_table = f"{quote(namespace)}.{quote(before_table.name)}"
     target_table = f"{quote(namespace)}.{quote(after_table.name)}"
 
@@ -174,6 +177,8 @@ def conversion_candidates(live, desired) -> list[tuple]:
         columns = {column.id: column for column in before.columns}
         for new in after.columns:
             old = columns.get(new.id)
-            if old and classify_type_change(old.data_type, new.data_type).disposition == "blocked":
+            if old is None or old.data_type == new.data_type:
+                continue
+            if classify_type_change(old.data_type, new.data_type).disposition == "blocked":
                 candidates.append((before, after, old, new))
     return candidates

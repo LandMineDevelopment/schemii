@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import Any, Iterator
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,6 +17,7 @@ from schemii.common.connections.store import InMemoryConnectionRepository
 from schemii.common.metadata.factory import MetadataRepositories
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres.errors import (
+    PostgresCatalogValidationError,
     PostgresCommitUncertainError,
     PostgresMigrationPreconditionError,
     PostgresMigrationStaleError,
@@ -23,6 +25,7 @@ from schemii.common.postgres.errors import (
 from schemii.common.postgres.gateway import (
     PostgresMigrationResult,
     PostgresTransactionRecovery,
+    PsycopgPostgresGateway,
 )
 from schemii.common.postgres.models import (
     PostgresColumn,
@@ -673,6 +676,90 @@ def test_required_empty_table_is_rechecked_and_reported_before_ddl() -> None:
         "tables": ["events"]
     }
     assert gateway.execution_calls == 1
+
+
+def test_review_probes_validate_and_assign_each_table_in_one_batch() -> None:
+    from tests.test_postgres_gateway import FakeConnectFactory, _rebuild_safety, resolved_connection
+
+    safety = [
+        dict(_rebuild_safety(column_comments=True), table_name="z"),
+        dict(_rebuild_safety(), table_name="a"),
+    ]
+    factory = FakeConnectFactory({
+        "schemii_table_emptiness": [{"empty_0": False, "empty_1": True}],
+        "schemii_column_rebuild_safety": safety,
+    })
+    gateway = PsycopgPostgresGateway(connect_factory=factory)
+    target = resolved_connection()
+    assert gateway.table_emptiness(target, "public", ["z", "a", "a"]) == {"a": False, "z": True}
+    assert gateway.table_column_rebuild_blockers(target, "public", ["z", "a"]) == {
+        "a": (), "z": ("Column comments would be lost.",),
+    }
+    for connection in factory.connections:
+        assert connection.closed
+        assert sum("/* schemii_" in sql for sql, _ in connection.executed) == 1
+    safety[1]["table_name"] = "z"
+    with pytest.raises(PostgresCatalogValidationError):
+        gateway.table_column_rebuild_blockers(target, "public", ["a", "z"])
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_review_reuses_conversion_connection_but_rechecks_authority_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch, changed: bool,
+) -> None:
+    catalog = _single_table_catalog()
+    table = catalog.tables[0]
+    other = table.columns[0].model_copy(update={"name": "other", "ordinal": 2})
+    table = table.model_copy(update={"columns": (*table.columns, other)})
+    catalog = catalog.model_copy(update={"tables": (table,)})
+    live = import_postgres_catalog(catalog).content
+    desired = live.model_copy(deep=True)
+    for column in desired.tables[0].columns:
+        column.data_type = "integer"
+    designs = _DesignRepository(design_fingerprint(desired), content=desired)
+    repository = InMemoryMigrationRepository(designs)
+    _seed_baseline(repository, catalog=catalog, content=live)
+    revisions = iter([1, 1, 2 if changed else 1])
+
+    @contextmanager
+    def use(*_args: Any) -> Iterator[Any]:
+        yield SimpleNamespace(revision=next(revisions), database="analytics")
+
+    access = _Connections()
+    monkeypatch.setattr(access, "use", use)
+    gateway = PsycopgPostgresGateway()
+    monkeypatch.setattr(gateway, "introspect", lambda *_: catalog)
+    connect = MagicMock()
+    monkeypatch.setattr(gateway, "_connect", connect)
+    database = connect.return_value
+    cursor = database.cursor.return_value.__enter__.return_value
+    cursor.execute.side_effect = [ValueError("private row"), None]
+    cursor.fetchone.return_value = {"invalid": False}
+    service = MigrationService(
+        repository=repository, connection_access=access, postgres=gateway,
+        workspaces=_WorkspaceRepository(), designs=designs, clock=lambda: NOW,
+    )
+    request = MigrationPlanCreate.model_validate({
+        "expectedWorkspaceRevision": 1, "expectedDesignRevision": 1,
+        "columnTypeConversions": [
+            {"columnId": column.id, "strategy": "strict"}
+            for column in reversed(desired.tables[0].columns)
+        ],
+    })
+    if changed:
+        with pytest.raises(MigrationServiceError) as caught:
+            service.create_plan(OWNER_ID, WORKSPACE_ID, request)
+        assert caught.value.code == "connection_changed"
+    else:
+        plan = service.create_plan(OWNER_ID, WORKSPACE_ID, request)
+        first, second = plan.column_type_conversions
+        assert first.column_name == "id" and first.validation_error
+        assert second.column_name == "other" and second.validation_error is None
+        assert not plan.apply_capable and "private row" not in plan.model_dump_json()
+    connect.assert_called_once()
+    assert cursor.execute.call_count == database.rollback.call_count == (1 if changed else 2)
+    database.commit.assert_not_called()
+    database.close.assert_called_once()
 
 
 def test_execution_transition_is_revision_cas_and_rejects_illegal_edges() -> None:

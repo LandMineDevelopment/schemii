@@ -8,7 +8,7 @@ import json
 import re
 import secrets
 from dataclasses import dataclass
-from typing import AbstractSet, Any, Iterable, Literal, Mapping
+from typing import AbstractSet, Any, Iterable, Literal, Mapping, Sequence
 
 from pglast import parse_sql
 from pglast.enums import FunctionParameterMode
@@ -310,11 +310,7 @@ class _Merger:
             baseline_items = _item_map(baseline)
             desired_items = _item_map(desired)
             live_items = _item_map(live)
-            order: list[str] = []
-            for source in (desired, baseline, live):
-                if source is _MISSING:
-                    continue
-                order.extend(item["id"] for item in source if item["id"] not in order)
+            order = dict.fromkeys((*desired_items, *baseline_items, *live_items))
             result = []
             for identifier in order:
                 merged = self.merge(
@@ -611,6 +607,8 @@ class _MigrationPlan:
     live_tables: dict[str, DesignTable]
     desired_tables: dict[str, DesignTable]
     desired_columns: dict[str, DesignColumn]
+    type_changes: dict[str, TypeChangeDecision]
+    dependent_views: dict[str, set[str]]
     safe_type_change_ids: set[str]
     conversions: Mapping[str, CompiledConversion]
     pending: list[_PendingStep]
@@ -759,30 +757,29 @@ def _column_type_changes(
         before_columns = _by_id(live_tables[table_id].columns)
         after_columns = _by_id(desired_tables[table_id].columns)
         for column_id in set(before_columns) & set(after_columns):
-            decision = classify_type_change(
-                before_columns[column_id].data_type,
-                after_columns[column_id].data_type,
-            )
+            old_type = before_columns[column_id].data_type
+            new_type = after_columns[column_id].data_type
+            if old_type == new_type:
+                continue
+            decision = classify_type_change(old_type, new_type)
             if decision.disposition != "equivalent":
                 changes[column_id] = decision
     return changes
 
 
-def _dependent_view_names(
+def _dependent_views_by_table(
     namespace: str,
-    table_name: str,
     live: SchemiiDesignContent,
     desired: SchemiiDesignContent,
-) -> list[str]:
-    names: set[str] = set()
-    for view in [*live.views, *desired.views]:
-        references = referenced_relations(
-            view.definition,
-            current_namespace=namespace,
-        )
-        if (namespace, table_name) in references:
-            names.add(view.name)
-    return sorted(names)
+) -> dict[str, set[str]]:
+    """Index both versions of a view without reparsing it for each column."""
+    dependencies: dict[str, set[str]] = {}
+    views = dict.fromkeys((view.name, view.definition) for view in (*live.views, *desired.views))
+    for name, definition in views:
+        for schema, table in referenced_relations(definition, current_namespace=namespace):
+            if schema == namespace:
+                dependencies.setdefault(table, set()).add(name)
+    return dependencies
 
 
 def tables_requiring_empty_for_required_columns(
@@ -823,6 +820,7 @@ def column_order_differences(
     live_triggers = _by_id(live.triggers)
     desired_triggers = _by_id(desired.triggers)
     differences: list[ColumnOrderDifference] = []
+    views_by_table = None
     for table_id in sorted(set(live_tables) & set(desired_tables)):
         before = live_tables[table_id]
         after = desired_tables[table_id]
@@ -862,7 +860,9 @@ def column_order_differences(
             if involved and old_trigger != new_trigger:
                 reasons.append("Apply trigger edits on this table before rebuilding its physical order.")
                 break
-        dependent_views = _dependent_view_names(namespace, before.name, live, desired)
+        if views_by_table is None:
+            views_by_table = _dependent_views_by_table(namespace, live, desired)
+        dependent_views = sorted(views_by_table.get(before.name, ()))
         if dependent_views:
             reasons.append(
                 "Rebuild or remove dependent views first: " + ", ".join(dependent_views)
@@ -938,18 +938,17 @@ def _literal(value: str) -> str:
 
 
 def _append_column_order_rebuild(
-    pending: list[_PendingStep],
-    namespace: str,
-    live: SchemiiDesignContent,
-    desired: SchemiiDesignContent,
+    plan: _MigrationPlan,
     table_id: str,
     *,
     contains_data: bool,
 ) -> None:
     """Rebuild one unchanged table's columns in place inside the migration transaction."""
 
-    live_tables, _ = _table_maps(live)
-    desired_tables, desired_columns = _table_maps(desired)
+    pending, namespace = plan.pending, plan.namespace
+    live, desired = plan.live, plan.desired
+    live_tables, desired_tables = plan.live_tables, plan.desired_tables
+    desired_columns = plan.desired_columns
     before = live_tables[table_id]
     after = desired_tables[table_id]
     table_path = f"tables.{after.name}.column_order"
@@ -1124,13 +1123,15 @@ def _plan_physical_column_rebuilds(
     plan: _MigrationPlan,
     rebuild_table_ids: AbstractSet[str],
     populated_rebuild_table_ids: AbstractSet[str],
+    differences: Sequence[ColumnOrderDifference] | None,
 ) -> None:
     """Plan selected physical-order rebuilds before ordinary object deltas."""
 
-    order_differences = {
-        item.table_id: item
-        for item in column_order_differences(plan.namespace, plan.live, plan.desired)
-    }
+    if not rebuild_table_ids:
+        return
+    if differences is None:
+        differences = column_order_differences(plan.namespace, plan.live, plan.desired)
+    order_differences = {item.table_id: item for item in differences}
     for table_id in sorted(rebuild_table_ids):
         difference = order_differences.get(table_id)
         if difference is None:
@@ -1148,10 +1149,7 @@ def _plan_physical_column_rebuilds(
             ))
             continue
         _append_column_order_rebuild(
-            plan.pending,
-            plan.namespace,
-            plan.live,
-            plan.desired,
+            plan,
             table_id,
             contains_data=table_id in populated_rebuild_table_ids,
         )
@@ -1248,22 +1246,18 @@ def _plan_table_column_changes(
                 f"ALTER TABLE {_qualified(plan.namespace, active_name)} RENAME COLUMN {_quote(old.name)} TO {_quote(new.name)};",
             ))
             current_column_name = new.name
-        type_change = classify_type_change(old.data_type, new.data_type)
+        type_change = plan.type_changes.get(column_id)
         conversion = plan.conversions.get(column_id)
-        if type_change.disposition == "safe" or conversion is not None:
+        if (type_change and type_change.disposition == "safe") or conversion is not None:
             dependent_generated = sorted(
                 column.name
                 for column in after.columns
                 if column_id in column.generated_source_column_ids
             )
-            dependent_views = sorted(set(_dependent_view_names(
-                plan.namespace,
-                after.name,
-                plan.live,
-                plan.desired,
-            )) | set(_dependent_view_names(
-                plan.namespace, before.name, plan.live, plan.desired
-            )))
+            dependent_views = sorted(
+                plan.dependent_views.get(before.name, set())
+                | plan.dependent_views.get(after.name, set())
+            )
             if dependent_generated or dependent_views:
                 dependencies = [
                     *(f"generated column {after.name}.{name}" for name in dependent_generated),
@@ -1305,7 +1299,7 @@ def _plan_table_column_changes(
                     destructive=bool(conversion and conversion.review.strategy == "custom"),
                     data_movement=True,
                 ))
-        elif type_change.disposition == "blocked":
+        elif type_change and type_change.disposition == "blocked":
             plan.blocking.append(MigrationWarning(
                 code="column_type_conversion_required",
                 message=(
@@ -1643,6 +1637,7 @@ def compile_migration_steps(
     rebuild_table_ids: AbstractSet[str] = frozenset(),
     populated_rebuild_table_ids: AbstractSet[str] = frozenset(),
     column_type_conversions: Mapping[str, CompiledConversion] | None = None,
+    order_differences: Sequence[ColumnOrderDifference] | None = None,
 ) -> tuple[list[MigrationStep], list[MigrationWarning]]:
     """Compile a conservative exact delta from reviewed live to merged desired.
 
@@ -1652,10 +1647,15 @@ def compile_migration_steps(
     they share those same phase numbers with ordinary changes.
     """
 
-    live_tables, _ = _table_maps(live)
+    live_tables = _by_id(live.tables)
     desired_tables, desired_columns = _table_maps(desired)
     type_changes = _column_type_changes(live_tables, desired_tables)
     conversions = column_type_conversions or {}
+    safe_type_change_ids = {
+        column_id
+        for column_id, decision in type_changes.items()
+        if decision.disposition == "safe" or column_id in conversions
+    }
     plan = _MigrationPlan(
         namespace=namespace,
         live=live,
@@ -1664,16 +1664,17 @@ def compile_migration_steps(
         live_tables=live_tables,
         desired_tables=desired_tables,
         desired_columns=desired_columns,
-        safe_type_change_ids={
-            column_id
-            for column_id, decision in type_changes.items()
-            if decision.disposition == "safe" or column_id in conversions
-        },
+        type_changes=type_changes,
+        dependent_views=_dependent_views_by_table(namespace, live, desired)
+        if safe_type_change_ids or conversions else {},
+        safe_type_change_ids=safe_type_change_ids,
         conversions=conversions,
         pending=[],
         blocking=[],
     )
-    _plan_physical_column_rebuilds(plan, rebuild_table_ids, populated_rebuild_table_ids)
+    _plan_physical_column_rebuilds(
+        plan, rebuild_table_ids, populated_rebuild_table_ids, order_differences
+    )
     _plan_relationship_changes(plan)
     _plan_table_changes(plan)
     _plan_type_changes(plan)

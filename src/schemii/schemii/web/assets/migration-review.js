@@ -73,20 +73,22 @@ export function retainedConversionChoices(conversions, choices) {
 }
 
 export function hasUnreviewedConversions(choices, drafts) {
-  return [...drafts].some(([id, expression]) => {
+  for (const [id, expression] of drafts) {
     const choice = choices.get(id);
-    return choice?.strategy !== "custom" || expression.trim() !== choice.expression;
-  });
+    if (choice?.strategy !== "custom" || expression.trim() !== choice.expression) return true;
+  }
+  return false;
 }
 
 function renderColumnTypeConversions(plan, state, refresh, updateActions) {
   if (!plan.columnTypeConversions?.length) return null;
+  const infoButton = createIconButton({ icon: "info", label: "About column type conversion", className: "compact" });
+  infoButton.setAttribute("aria-expanded", "false");
   const cards = plan.columnTypeConversions.map(conversion => {
     const busy = state.loading || state.submitting;
     const card = element("article", { className: "migration-conversion" });
     const help = element("div", { className: "migration-conversion-help", hidden: true, text: "Strict conversion checks that every existing value can be converted and converted back without changing its value. If any value fails, PostgreSQL rolls back the migration. A custom USING expression defines your intended transformation and may change values. Checks run again while the table is locked before applying. Large tables can take longer to scan and rewrite." });
-    const info = createIconButton({ icon: "info", label: "About column type conversion", className: "compact" });
-    info.setAttribute("aria-expanded", "false");
+    const info = infoButton.cloneNode(true);
     info.addEventListener("click", () => {
       help.hidden = !help.hidden;
       info.setAttribute("aria-expanded", String(!help.hidden));
@@ -197,29 +199,34 @@ function renderSteps(plan) {
       element("p", { className: "migration-section-copy", text: copy }),
     ]);
   }
-  const steps = plan.steps.map(step => {
-    const risk = migrationStepRisk(step);
-    const details = element("details", { className: `migration-step ${risk}` });
-    const summary = element("summary");
-    const identity = element("span", { className: "migration-step-identity" });
-    identity.append(
-      element("b", { text: String(step.index).padStart(2, "0") }),
-      element("span", {}, [
-        element("strong", { text: sentence(step.operation) }),
-        element("code", { text: step.objectPath }),
+  // Clone the repeated structure. All plan text, including the complete
+  // ordered SQL, is installed as text before the review becomes actionable.
+  const template = element("details", {}, [
+    element("summary", {}, [
+      element("span", { className: "migration-step-identity" }, [
+        element("b"), element("span", {}, [element("strong"), element("code")]),
       ]),
-    );
-    const risks = element("span", { className: "migration-step-risks" });
+      element("span", { className: "migration-step-risks" }),
+      element("span", { className: "migration-step-disclosure" }, [
+        element("span", { className: "migration-step-show", text: "Show SQL" }),
+        element("span", { className: "migration-step-hide", text: "Hide SQL" }),
+      ]),
+    ]),
+    element("pre", {}, [element("code")]),
+  ]);
+  const steps = plan.steps.map(step => {
+    const details = template.cloneNode(true);
+    details.className = `migration-step ${migrationStepRisk(step)}`;
+    const identity = details.querySelector(".migration-step-identity");
+    identity.querySelector("b").textContent = String(step.index).padStart(2, "0");
+    identity.querySelector("strong").textContent = sentence(step.operation);
+    identity.querySelector("code").textContent = step.objectPath;
+    details.querySelector("pre code").textContent = step.sql;
+    const risks = details.querySelector(".migration-step-risks");
     if (step.destructive) risks.append(badge("Data loss", "danger"));
     if (step.dataMovement) risks.append(badge("Data movement", "warning"));
     if (step.requiresLock) risks.append(badge("Lock", "warning"));
     if (!risks.childElementCount) risks.append(badge(step.objectKind));
-    const disclosure = element("span", { className: "migration-step-disclosure" }, [
-      element("span", { className: "migration-step-show", text: "Show SQL" }),
-      element("span", { className: "migration-step-hide", text: "Hide SQL" }),
-    ]);
-    summary.append(identity, risks, disclosure);
-    details.append(summary, element("pre", {}, [element("code", { text: step.sql })]));
     return details;
   });
   return reviewSection("Ordered PostgreSQL changes", String(steps.length), steps);
@@ -519,7 +526,14 @@ export function createMigrationReviewController({
   function updateActions() {
     const plan = state.plan;
     const busy = state.loading || state.submitting || migrationExecutionNeedsPolling(state.execution);
-    elements.refresh.disabled = busy || migrationExecutionNeedsReconciliation(state.execution);
+    const locked = busy || migrationExecutionNeedsReconciliation(state.execution);
+    elements.refresh.disabled = locked;
+    elements.body.inert = Boolean(plan && state.loading) || !state.rebuildHelp.hidden;
+    if (plan) {
+      for (const section of elements.body.children) {
+        if (section !== executionSection) section.inert = locked;
+      }
+    }
     elements.resolve.hidden = !plan?.conflicts?.length;
     elements.resolve.disabled = busy || !migrationConflictsResolved(plan, state.resolutions);
     if (migrationExecutionNeedsReconciliation(state.execution)) {
@@ -598,33 +612,45 @@ export function createMigrationReviewController({
     return rows.length ? reviewSection("Required confirmations", null, rows, "confirmations") : null;
   }
 
+  let renderedPlan = null;
+  let executionSection = null;
+
   function render() {
-    replace(elements.body);
+    const plan = state.plan;
     setStatus(state.error ? errorPanel(state.error, { retryLabel: "Try again", onRetry: retry }) : null);
-    if (state.loading && !state.plan && !state.execution) {
-      elements.body.append(element("div", { className: "migration-loading" }, [
-        element("span", { text: "…" }),
-        element("strong", { text: "Comparing design, baseline, and live PostgreSQL" }),
-        element("p", { text: "The server is deriving an immutable migration review." }),
-      ]));
-      updateActions();
-      return;
-    }
-    if (state.execution) elements.body.append(renderExecution(state.execution));
-    if (state.plan) {
-      const plan = state.plan;
-      elements.body.append(renderOverview(plan));
-      const blockers = renderMessages("Blocking differences", plan.blockingDifferences, "blocking");
-      const warnings = renderMessages("Review notes", plan.warnings);
-      const external = renderExternalChanges(plan);
-      const conflicts = renderConflicts(plan, state, updateActions);
-      const columnOrder = renderColumnOrderRebuilds(plan, state, refresh);
-      const conversions = renderColumnTypeConversions(plan, state, refresh, updateActions);
-      const confirmations = renderConfirmations(plan);
-      for (const section of [conversions, blockers, external, conflicts, columnOrder, renderSteps(plan), warnings, confirmations]) {
-        if (section) elements.body.append(section);
+    // Polling and pending refreshes change status, not the immutable review.
+    // Keep its disclosures and scroll position until a new plan arrives.
+    if (!plan || renderedPlan !== plan) {
+      const content = document.createDocumentFragment();
+      if (state.loading && !plan && !state.execution) {
+        content.append(element("div", { className: "migration-loading" }, [
+          element("span", { text: "…" }),
+          element("strong", { text: "Comparing design, baseline, and live PostgreSQL" }),
+          element("p", { text: "The server is deriving an immutable migration review." }),
+        ]));
       }
+      if (plan) {
+        content.append(renderOverview(plan));
+        for (const section of [
+          renderColumnTypeConversions(plan, state, refresh, updateActions),
+          renderMessages("Blocking differences", plan.blockingDifferences, "blocking"),
+          renderExternalChanges(plan),
+          renderConflicts(plan, state, updateActions),
+          renderColumnOrderRebuilds(plan, state, refresh),
+          renderSteps(plan),
+          renderMessages("Review notes", plan.warnings),
+          renderConfirmations(plan),
+        ]) {
+          if (section) content.append(section);
+        }
+      }
+      replace(elements.body, content);
+      renderedPlan = plan;
     }
+    executionSection?.remove();
+    executionSection = state.execution ? renderExecution(state.execution) : null;
+    if (executionSection) elements.body.prepend(executionSection);
+    if (state.loading && plan) setStatus(element("span", { text: "Refreshing review…" }));
     updateActions();
   }
 
@@ -695,11 +721,12 @@ export function createMigrationReviewController({
     invalidate();
     const version = state.version;
     const workspaceId = value.workspace.id;
+    const alreadyLoading = state.loading && !state.plan && !state.execution;
     state.loading = true;
     state.error = null;
     state.execution = execution;
     state.resolutions.clear();
-    render();
+    if (!alreadyLoading) render();
     try {
       const plan = await api.createMigrationPlan(workspaceId, {
         expectedWorkspaceRevision: value.workspace.revision,
@@ -723,6 +750,8 @@ export function createMigrationReviewController({
       state.confirmExternalChanges = false;
     } catch (error) {
       if (!current(version, workspaceId) || error?.code === "request_cancelled") return;
+      // A failed replacement must never re-enable the superseded review.
+      state.plan = null;
       state.error = error;
     } finally {
       if (current(version, workspaceId)) {
@@ -777,7 +806,6 @@ export function createMigrationReviewController({
       render();
       return true;
     }
-    state.loading = false;
     await refresh();
     return true;
   }
@@ -886,10 +914,11 @@ export function createMigrationReviewController({
     state.error = null;
     render();
     try {
-      state.execution = await api.reconcileMigrationExecution(execution.id, {
+      const reconciled = await api.reconcileMigrationExecution(execution.id, {
         expectedExecutionRevision: execution.revision,
       }, { signal: beginRequest() });
       if (!current(version, workspaceId)) return;
+      state.execution = reconciled;
       state.submitting = false;
       render();
       if (migrationExecutionNeedsPolling(state.execution)) schedulePoll(version, workspaceId, state.execution.id);
@@ -914,6 +943,8 @@ export function createMigrationReviewController({
     close: () => {
       closeRebuildHelp({ restoreFocus: false });
       invalidate();
+      state.plan = renderedPlan = executionSection = null;
+      replace(elements.body);
     },
     refresh,
     render,
