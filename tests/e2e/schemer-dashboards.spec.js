@@ -451,7 +451,7 @@ test('row reports arrive without scrolling and reuse all cached rows when expand
   await expect(grid.locator('tr[data-result-index]').last()).toContainText('Organization 500');
   await tile.getByRole('heading', { name: 'Positions by org' }).click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
-  await expect(expanded.locator('.viewer-status').first()).toContainText('500 rows');
+  await expect(expanded.locator('.viewer-status').first()).toContainText('500 groups');
   expect(requests).toHaveLength(1);
   await expect(expanded.getByRole('button', { name: 'Next', exact: true })).toHaveCount(0);
   expect(errors).toEqual([]);
@@ -492,11 +492,11 @@ test('incoming rows show a bottom loading indicator and keep arriving without sc
   await expect(tile.locator('.stream-progress.is-loading')).toBeVisible();
   await tile.getByRole('heading').click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
-  await expect(expanded.locator('.viewer-status').first()).toContainText('20 rows');
+  await expect(expanded.locator('.viewer-status').first()).toContainText('20 groups');
   await expect(expanded.locator('.stream-progress.is-loading')).toBeVisible();
   expect(requests).toHaveLength(1);
   await page.evaluate(() => window.finishReportStream());
-  await expect(expanded.locator('.viewer-status').first()).toContainText('500 rows');
+  await expect(expanded.locator('.viewer-status').first()).toContainText('500 groups');
   expect(await expanded.locator('tr[data-result-index]').count()).toBeLessThanOrEqual(100);
   await expect(expanded.locator('.stream-progress.is-loading')).toHaveCount(0);
   await expanded.getByRole('button', { name: 'Close expanded tile' }).click();

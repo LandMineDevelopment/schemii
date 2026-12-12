@@ -36,7 +36,7 @@ function gridInteractions(host, result) {
   });
   viewport.addEventListener('keydown', event => { if (event.key === 'Enter' && event.target.matches('td:not(.drill-mark)')) { event.preventDefault(); event.target.click(); } });
 }
-export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill, retryAt, onRefresh, canExport = true, canDrill = true, canViewSql = true }) {
+export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill, retryAt, onRefresh, verifyExport, canExport = true, canDrill = true, canViewSql = true }) {
   const dialog = element('dialog', { className: 'expanded-dialog', attrs: { 'aria-label': tile.title } });
   const chartPane = element('section', { className: 'expanded-chart-pane' });
   const chartBody = element('div', { className: 'expanded-chart-body' });
@@ -51,25 +51,37 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   const detailStatus = element('span', { className: 'viewer-status', attrs: { role: 'status' } });
   const chartActions = element('div', { className: 'actions' });
   const detailActions = element('div', { className: 'actions' });
-  let currentSelection, retryTimer;
+  let currentSelection, exportRequest;
   let detailCache, unsubscribeDrill, mainScheduled = false, detailScheduled = false;
   const scheduleMain = () => { if (!mainScheduled) { mainScheduled = true; requestAnimationFrame(() => { mainScheduled = false; renderMain(); }); } };
   const scheduleDetails = () => { if (!detailScheduled) { detailScheduled = true; requestAnimationFrame(() => { detailScheduled = false; renderDetails(); }); } };
   function pane(which) { dialog.classList.toggle('show-details', which === 'details'); chartTitle.setAttribute('aria-expanded', which === 'chart'); detailTitle.setAttribute('aria-expanded', which === 'details'); }
-  function returnToChart() {
-    if (detailCache?.loading) {
-      unsubscribeDrill?.(); hideDrill(detailCache); detailCache = null;
-      detailBody.replaceChildren(); detailFooter.replaceChildren(); detailPane.hidden = true;
-    }
+  function closeDetails() {
+    exportRequest?.abort();
+    unsubscribeDrill?.(); unsubscribeDrill = null;
+    hideDrill(detailCache);
+    detailCache = currentSelection = null;
+    detailBody.replaceChildren(); detailFooter.replaceChildren(); chips.replaceChildren();
+    detailStatus.textContent = '';
+    detailPane.hidden = true;
+  }
+  function returnToChart(close = false) {
+    if (close || detailCache?.loading || detailCache?.disposed) closeDetails();
     pane('chart');
     (chartBody.querySelector('[aria-pressed=true]') || chartTitle).focus();
   }
-  chartTitle.onclick = returnToChart;
+  function onVisibilityChange() {
+    if (document.hidden) {
+      exportRequest?.abort();
+      if (detailCache?.loading || detailCache?.disposed) returnToChart(true);
+    }
+  }
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  chartTitle.onclick = () => returnToChart();
   detailTitle.onclick = () => pane('details');
   function showDetails(selected, refresh = false) {
     if (Date.now() < retryAt()) return;
-    clearTimeout(retryTimer);
-    unsubscribeDrill?.(); hideDrill(detailCache);
+    closeDetails();
     currentSelection = selected;
     detailCache = createDrillCache(selected, refresh);
     unsubscribeDrill = detailCache.subscribe(scheduleDetails);
@@ -80,13 +92,25 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   }
   function footer(host, stream) {
     host.replaceChildren(); if (!stream) return;
-    const data = stream.snapshot();
-    const state = data.loading ? 'Receiving rows…' : data.error ? (data.rows.length ? 'Partial result' : 'Query failed')
-      : data.limitReached ? 'Preview limit reached' : 'End of result';
-    host.append(element('span', { className: 'hint', text: state }));
-    if (canExport && data.rows.length) host.append(icon('download', 'Export cached rows as CSV',
-      () => downloadContent(csvContent(data), 'schemer-cached-rows.csv', 'text/csv;charset=utf-8')));
+    host.hidden = !canExport;
     if (!canExport) return;
+    const data = stream.snapshot();
+    const status = element('span', { className: 'hint', attrs: { role: 'status' } });
+    host.append(status);
+    if (verifyExport && data.rows.length) {
+      const csv = icon('download', 'Export cached rows as CSV', async () => {
+        exportRequest?.abort();
+        const controller = exportRequest = new AbortController();
+        csv.disabled = true;
+        try {
+          if (await verifyExport(stream, controller.signal) && dialog.open && !stream.disposed) {
+            downloadContent(csvContent(data), 'schemer-cached-rows.csv', 'text/csv;charset=utf-8');
+          }
+        } catch (error) { status.textContent = error.message; }
+        finally { csv.disabled = false; }
+      });
+      host.append(csv);
+    }
     const download = element('button', { type: 'button', className: 'ui-button', text: 'Download full results', attrs: { title: 'Runs the full query against a fresh snapshot. Results may differ from this preview.' } });
     download.onclick = () => stream.download?.(); download.disabled = !stream.download; host.append(download);
     host.append(element('small', { className: 'export-snapshot-note', text: 'Full download uses a fresh snapshot.' }));
@@ -111,8 +135,8 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     }
     if (data.error) {
       const retry = element('button', { type: 'button', className: 'ui-button', text: 'Retry detail rows' });
-      const delay = retryAt() - Date.now();
-      if (delay > 0) { retry.disabled = true; retryTimer = setTimeout(() => { retry.disabled = false; }, delay); }
+      retry.classList.add('report-retry');
+      retry.disabled = Date.now() < retryAt();
       retry.onclick = () => showDetails(currentSelection, true);
       detailBody.append(retry);
     }
@@ -125,11 +149,14 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   if (canViewSql) chartActions.append(icon('sql', 'Show tile SQL', () => { if (cache.plan) openSql(cache.plan, `${tile.title} · SQL`); }));
   chartActions.append( icon('refresh', 'Refresh tile', () => { dialog.close(); onRefresh(); }), icon('close', 'Close expanded tile', () => dialog.close()));
   if (canViewSql) detailActions.append(icon('sql', 'Show detail SQL', () => { if (detailCache?.plan) openSql(detailCache.plan, 'Detail rows · SQL'); }));
-  detailActions.append( icon('close', 'Close detail rows', () => { detailPane.hidden = true; returnToChart(); }));
+  detailActions.append( icon('close', 'Close detail rows', () => returnToChart(true)));
   chartPane.append(element('header', { className: 'expanded-pane-header' }, [element('div', {}, [chartTitle, chartStatus]), chartActions]), chartBody, chartFooter);
   detailPane.append(element('header', { className: 'expanded-pane-header' }, [element('div', {}, [detailTitle, chips, detailStatus]), detailActions]), detailBody, detailFooter);
   dialog.append(chartPane, detailPane);
   const unsubscribe = cache.subscribe(scheduleMain);
-  dialog.onclose = () => { clearTimeout(retryTimer); unsubscribe(); unsubscribeDrill?.(); hideDrill(detailCache); dialog.remove(); };
+  dialog.onclose = () => {
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    unsubscribe(); closeDetails(); dialog.remove();
+  };
   document.body.append(dialog); pane('chart'); dialog.showModal(); renderMain(); void cache.loadMore();
 }

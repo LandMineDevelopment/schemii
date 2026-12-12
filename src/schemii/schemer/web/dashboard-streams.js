@@ -16,8 +16,8 @@ function exportRows(view, id, selection) {
 // One in-memory view. Never index results by URL alone or persist them across
 // a new context, selection, session or permission boundary.
 export class DashboardStreams {
-  constructor({ changed, running, denied, busy }) {
-    Object.assign(this, { changed, running, denied, busy });
+  constructor({ changed, running, denied, busy, verify }) {
+    Object.assign(this, { changed, running, denied, busy, verify });
     this.main = new Map();
     this.drills = new Map();
     this.active = new Set();
@@ -33,6 +33,7 @@ export class DashboardStreams {
     if (!keep) this.main.clear();
     for (const [key, cache] of this.drills) {
       if (keep && cache.complete) continue;
+      if (keep) void cache.close();
       cache.dispose();
       this.drills.delete(key);
     }
@@ -52,16 +53,25 @@ export class DashboardStreams {
       this.stop();
       return;
     }
-    void this.group?.close();
-    this.group = null;
+    // Retire subscribers before aborting the shared transport. Completed
+    // siblings own their results even while other queries are still running.
     const tiles = new Map(next.tiles.map(tile => [tile.id, tile]));
     for (const tile of previous.tiles) {
       const cache = this.main.get(tile.id);
       if (!cache) continue;
-      if (!cache.complete || cache.error || cache.limitReached || !tiles.has(tile.id) || !sameQuery(tile, tiles.get(tile.id))) {
+      if (!tiles.has(tile.id) || !sameQuery(tile, tiles.get(tile.id))) {
         this.remove(tile.id);
+      } else if (cache.loading) {
+        cache.clearRows();
+        void cache.close(); // publish a stopped state and an explicit retry
+      } else if (!cache.complete || cache.error || cache.limitReached) {
+        this.remove(tile.id);
+      } else {
+        void cache.close();
       }
     }
+    void this.group?.close();
+    this.group = null;
     for (const cache of this.drills.values()) cache.dispose();
     this.drills.clear();
     this.view = view;
@@ -69,7 +79,7 @@ export class DashboardStreams {
   remove(id) {
     const cache = this.main.get(id);
     this.main.delete(id);
-    this.group?.listeners.delete(id);
+    if (this.group?.listeners.delete(id) && !this.group.listeners.size) void this.group.close();
     cache?.dispose();
     this.active.delete(cache);
     for (const [key, drill] of this.drills) {
@@ -110,11 +120,15 @@ export class DashboardStreams {
     const view = this.view, id = tile.id;
     const cache = new ResultCache({
       pageSize: tile.limit, budget: this.budget,
-      start: (emit, signal) => group ? group.tile(id, emit)
-        : readResultStream(`${tileUrl(view, id)}/executions/stream`, { ...view.body, selection }, frame => {
+      start: async (emit, signal) => {
+        if (group) return group.tile(id, emit);
+        if (selection && !view.permissions.edit) await this.verify(view, signal);
+        signal.throwIfAborted();
+        return readResultStream(`${tileUrl(view, id)}/executions/stream`, { ...view.body, selection }, frame => {
           if (frame.type === 'start') emit({ ...frame, plan: frame.tiles.find(item => item.tileId === id)?.plan });
           else emit(frame);
-        }, signal),
+        }, signal);
+      },
       onChange: () => {
         if (lostAccess(cache.failure)) { this.denied(cache.failure); return; }
         if (cache.failure?.busy) this.busy(cache.failure, group ? null : id, selection);

@@ -3,12 +3,13 @@
 export function lostAccess(error) {
   return [401, 403, 404, 410].includes(error?.status) || [
     'report_access_revoked', 'report_access_ambiguous', 'report_source_forbidden',
+    'report_source_mismatch', 'report_action_forbidden', 'report_filter_forbidden',
     'report_parameter_forbidden', 'report_connection_changed', 'model_source_changed',
     'session_expired', 'authentication_required', 'permission_denied',
   ].includes(error?.code);
 }
 
-function retryDelay(value) {
+export function retryDelay(value) {
   if (/^\d+$/.test(value)) return Number(value) * 1000;
   const date = Date.parse(value);
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 1000;
@@ -98,7 +99,8 @@ export class ResultCache {
       await this.start(frame => this.accept(frame), this.controller.signal);
       if (!this.closed && !this.complete && !this.error && !this.limitReached) throw new Error('The result stream did not complete.');
     } catch (error) {
-      if (!this.closed && (!this.limitReached || lostAccess(error))) {
+      const canceledAfterCompletion = this.complete && error.name === 'AbortError';
+      if (!this.closed && !canceledAfterCompletion && (!this.limitReached || lostAccess(error))) {
         this.fail(error);
         this.notify();
       }
@@ -135,7 +137,9 @@ export class DashboardResultGroup {
   constructor({ start }) { this.start = start; this.listeners = new Map(); this.controller = new AbortController(); }
   tile(tileId, callback) {
     this.listeners.set(tileId, callback);
-    this.pending ||= Promise.resolve().then(() => this.start(frame => this.accept(frame), this.controller.signal));
+    this.pending ||= Promise.resolve().then(() => {
+      if (!this.controller.signal.aborted) return this.start(frame => this.accept(frame), this.controller.signal);
+    });
     return this.pending;
   }
   accept(frame) {

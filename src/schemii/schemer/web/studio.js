@@ -1,7 +1,7 @@
 import { summaryOf, refreshedSelections, staleModelMessage, viewerRequestSelections } from './dashboard-refresh.js';
 import { DashboardStreams } from './dashboard-streams.js';
 import { createTileGrid } from './tile-grid.js';
-import { lostAccess } from './result-cache.js';
+import { lostAccess, retryDelay } from './result-cache.js';
 import { element } from '#common/dom.js';
 import { requestJson } from '#common/http.js';
 import { currentAccount, canAccessProduct, canAuthor } from '#common/accounts-session.js';
@@ -35,7 +35,7 @@ function renderAccess() {
     $('empty-dashboard').querySelector('p').textContent = 'Your administrator can assign reports through your roles. Shared dashboards will appear here when access is granted.';
   }
 }
-let contextRequest, planRequest, deferredOpen, deferredRun, retryTimer, retryAt = 0;
+let libraryRequest, contextRequest, planRequest, deferredOpen, deferredRun, retryTimer, retryAt = 0;
 const session = new AbortController();
 const labels = new Map();
 const message = text => { $('notice').textContent = text; };
@@ -43,7 +43,7 @@ const streams = new DashboardStreams({
   changed: id => grid.schedule(id),
   running: running => { $('stop-dashboard').hidden = !running; },
   denied: error => revoke(error),
-  busy: reportBusy,
+  busy: reportBusy, verify: verifyScope,
 });
 const grid = createTileGrid($('tile-grid'), streams, {
   edit: editTile, add: () => editTile(newTile()), move: moveTile, duplicate: duplicateTile,
@@ -71,10 +71,9 @@ const assistant = createProductAssistant({
   onSubjectChanged: async id => {
     if (id !== dashboard?.id) return;
     const origin = dashboard;
-    const result = await requestJson(API + '?summary=true', { signal: session.signal });
+    const result = await readLibrary();
+    if (!result) return 'The dashboard library could not be refreshed.';
     if (dashboard !== origin || session.signal.aborted) return;
-    library = result.dashboards;
-    renderLibrary();
     if (slicersDirty || saving) return 'The saved dashboard changed. Your current filter choices are preserved. Apply or discard them before reloading.';
     if (library.some(item => item.id === id)) {
       await openDashboard(id);
@@ -95,38 +94,61 @@ function stopRuns({ keepCache = false } = {}) {
   streams.stop(keepCache);
 }
 
-function retryMessage(text, retry, delay = 0) {
-  message(text);
-  const button = element('button', { type: 'button', className: 'ui-button compact', text: 'Retry' });
-  button.onclick = () => { button.disabled = true; retry(); };
-  if (delay) {
-    button.disabled = true;
-    clearTimeout(retryTimer);
-    retryTimer = setTimeout(() => { button.disabled = false; }, delay);
-  }
-  $('notice').append(button);
+// A single admission deadline covers all report reads. Expiry only enables
+// controls. The user decides whether to issue another request.
+function syncCapacity() {
+  const remaining = retryAt - Date.now();
+  for (const button of document.querySelectorAll('.dashboard-link, .report-retry')) button.disabled = remaining > 0;
+  for (const id of ['refresh-dashboard', 'apply-slicers', 'update-dashboard-model']) $(id).disabled = saving || remaining > 0;
+  clearTimeout(retryTimer);
+  if (remaining > 0) retryTimer = setTimeout(syncCapacity, Math.min(remaining, 2147483647));
+  else retryAt = 0;
 }
-
+function holdCapacity(error) {
+  if (error.held) return;
+  error.held = true;
+  const delay = error.retryAfterMs ?? retryDelay(error.retryAfter);
+  retryAt = Math.max(retryAt, Date.now() + delay + Math.floor(100 + Math.random() * 400));
+  syncCapacity();
+}
+async function reportRead(url, options) {
+  if (Date.now() < retryAt) throw Object.assign(new Error('Reports are busy. Try again shortly.'), { busy: true, held: true });
+  try { return await requestJson(url, options); }
+  catch (error) {
+    if (!options.signal?.aborted && error.status === 503 && error.code === 'report_capacity_exceeded') {
+      error.busy = true;
+      holdCapacity(error);
+    }
+    throw error;
+  }
+}
+function retryMessage(text, retry, host = $('notice')) {
+  host.textContent = text;
+  const button = element('button', { type: 'button', className: 'ui-button compact report-retry', text: 'Retry' });
+  button.disabled = Date.now() < retryAt;
+  button.onclick = () => {
+    if (button.parentNode !== host || document.hidden || Date.now() < retryAt) return;
+    retry();
+  };
+  host.append(button);
+}
 function reportBusy(error, id, selection) {
-  // Only explicit pre-admission failures get a capacity cooldown. No automatic
-  // replay, including after the tab returns to the foreground.
-  if (Date.now() < retryAt) return;
-  const delay = error.retryAfterMs + Math.floor(100 + Math.random() * 400);
-  retryAt = Date.now() + delay;
-  if (selection) return; // Retry is local to the open detail pane.
+  holdCapacity(error);
+  if (selection) return;
   const origin = dashboard;
   retryMessage('Reports are busy. Your filters are unchanged.', () => {
-    if (dashboard !== origin || document.hidden) return;
+    if (dashboard !== origin || saving || slicersDirty) return;
     message('');
     if (!id) void runAll();
     else void runTile(origin.tiles.find(tile => tile.id === id));
-  }, delay);
+  });
 }
 
 function checkLeave() { return !slicersDirty || window.confirm('Discard unapplied slicer changes?'); }
 function setSaving(value) {
   saving = value;
   for (const id of ['create-dashboard', 'welcome-create', 'rename-dashboard', 'duplicate-dashboard', 'delete-dashboard', 'manage-dashboard-filters', 'add-tile', 'apply-slicers', 'refresh-dashboard', 'update-dashboard-model']) $(id).disabled = value;
+  if (retryAt) syncCapacity();
 }
 async function persistDashboard(original, source, patch) {
   const optionalFilters = patch.optionalFilters || original.optionalFilters || [];
@@ -154,6 +176,7 @@ function renderLibrary() {
     const button = element('button', { type: 'button', className: 'dashboard-link', attrs: { 'aria-current': item.id === dashboard?.id ? 'page' : undefined } }, [createIconElement('schemer'), element('span', {}, [
       element('strong', { text: item.name }), element('small', { text: `${item.tileCount} tile${item.tileCount === 1 ? '' : 's'}` }),
     ])]);
+    button.disabled = Date.now() < retryAt;
     button.onclick = () => { if (!saving && checkLeave()) void openDashboard(item.id); }; return button;
   }));
   if (!library.length) $('dashboard-list').append(element('p', { className: 'hint', text: author ? 'Your saved dashboards appear here.' : 'No reports have been shared with you yet.' }));
@@ -213,7 +236,7 @@ async function domainOptions(context, signal) {
   const origin = model, report = dashboard;
   const authoring = !!context.draft, domain = context.domain || context.input?.domain;
   const binding = authoring ? { definition: origin.definition, domain } : { scopeId: context.scope.id, alternativeId: context.alternative.id, parameterId: context.input.id };
-  const response = await requestJson(permissions.edit && modelAuthor ? `/api/v1/schemoo/models/${origin.id}/${authoring ? 'domain-values' : 'parameter-values'}` : `${API}/${dashboard.id}/parameter-values`, { method: 'POST', signal, body: { expectedRevision: origin.revision, ...binding, search: context.search, consoleId: `con_${crypto.randomUUID().replaceAll('-', '')}` } });
+  const response = await reportRead(permissions.edit && modelAuthor ? `/api/v1/schemoo/models/${origin.id}/${authoring ? 'domain-values' : 'parameter-values'}` : `${API}/${dashboard.id}/parameter-values`, { method: 'POST', signal, body: { expectedRevision: origin.revision, ...binding, search: context.search, consoleId: `con_${crypto.randomUUID().replaceAll('-', '')}` } });
   const result = Array.isArray(response.rows) ? response : await readExecution(response, { signal });
   if (signal.aborted || dashboard !== report || model !== origin) return [];
   const hasLabel = domain?.hasLabel ?? (domain?.labelColumn && domain.labelColumn !== domain.column);
@@ -243,19 +266,30 @@ function readyToRun() {
 }
 function runTile(tile) {
   if (!tile || !readyToRun()) return;
+  // A viewer grant can change without a new dashboard revision. Replace
+  // all sibling caches together from a fresh authorized snapshot.
+  if (!permissions.edit) return refreshDashboard();
   return streams.run(currentView(), tile);
 }
-function runAll() {
+function runAll(authorized = false) {
+  if (dashboard && Date.now() < retryAt) {
+    reportBusy({ held: true });
+    return;
+  }
   if (!readyToRun() || !dashboard.tiles.length) return;
   if (document.hidden) { deferredRun = dashboard; return; }
   deferredRun = null;
+  if (!permissions.edit && !authorized) return refreshDashboard();
   return streams.all(currentView());
 }
 function expand(tile) {
   if (!readyToRun()) return;
-  if (!streams.main.has(tile.id)) void runTile(tile);
+  if (!streams.main.has(tile.id)) {
+    void runTile(tile);
+    if (!streams.main.has(tile.id)) return;
+  }
   openExpanded({ tile, modelId: permissions.edit ? dashboard.modelId : null, canExport: permissions.export,
-    canDrill: permissions.drill, canViewSql: permissions.edit, cache: streams.main.get(tile.id),
+    verifyExport: permissions.edit ? verifyExport : null, canDrill: permissions.drill, canViewSql: permissions.edit, cache: streams.main.get(tile.id),
     createDrillCache: (selection, refresh) => streams.drill(tile, selection, refresh),
     hideDrill: cache => streams.hideDrill(cache), retryAt: () => retryAt, onRefresh: () => void runTile(tile) });
 }
@@ -267,7 +301,7 @@ async function showTileSql(tile) {
   planRequest?.abort();
   const controller = planRequest = new AbortController(), origin = dashboard;
   try {
-    const generated = await requestJson(`${API}/${origin.id}/tiles/${encodeURIComponent(tile.id)}/plan`,
+    const generated = await reportRead(`${API}/${origin.id}/tiles/${encodeURIComponent(tile.id)}/plan`,
       { method: 'POST', body: { expectedRevision: origin.revision }, signal: controller.signal });
     if (!controller.signal.aborted && origin === dashboard) openSql(generated, `${tile.title} · generated SQL`);
   } catch (error) {
@@ -278,6 +312,32 @@ async function showTileSql(tile) {
 }
 
 const contextUrl = id => `${API}/${encodeURIComponent(id)}/context?includeDashboard=true`;
+function sourceChanged() {
+  return Object.assign(new Error('Report access or its data source changed. Reload to continue.'), { code: 'report_source_mismatch' });
+}
+async function verifyScope(view, signal) {
+  const context = await reportRead(contextUrl(view.dashboard.id), { signal });
+  signal.throwIfAborted();
+  const next = context.dashboard;
+  if (view !== streams.view || view.dashboard !== dashboard) throw new DOMException('Report replaced', 'AbortError');
+  if (!next || next.id !== dashboard.id || next.ownerId !== dashboard.ownerId || next.revision !== dashboard.revision
+    || next.modelId !== dashboard.modelId || next.modelRevision !== dashboard.modelRevision
+    || context.model?.id !== model.id || context.model.revision !== model.revision
+    || context.model.connectionId !== model.connectionId || context.catalog?.fingerprint !== catalog?.fingerprint
+    || JSON.stringify(context.model.definition.scopes) !== JSON.stringify(model.definition.scopes)
+    || ['edit', 'export', 'drill'].some(key => context.permissions?.[key] !== permissions[key])) throw sourceChanged();
+}
+async function verifyExport(cache, signal) {
+  if (cache.disposed || !permissions.edit || !permissions.export || !streams.view) return false;
+  try {
+    await verifyScope(streams.view, signal);
+    return !cache.disposed && !signal.aborted;
+  } catch (error) {
+    if (cache.disposed || signal.aborted) return false;
+    if (lostAccess(error)) { revoke(error); return false; }
+    throw error;
+  }
+}
 function refreshDashboard() {
   if (dashboard && !saving && checkLeave() && Date.now() >= retryAt) return openDashboard(dashboard.id, true);
 }
@@ -286,7 +346,7 @@ async function updateDashboardModel() {
   if (!origin || saving) return;
   setSaving(true); message('Validating this dashboard against the current model…');
   try {
-    const context = await requestJson(contextUrl(origin.id), { signal: session.signal });
+    const context = await reportRead(contextUrl(origin.id), { signal: session.signal });
     if (dashboard !== origin) return;
     if (!context.permissions.edit) { revoke({ status: 403 }); return; }
     if (context.dashboard.revision !== origin.revision) throw new Error('This dashboard changed. Refresh before updating.');
@@ -339,7 +399,6 @@ function clearView() {
   contextRequest?.abort(); contextRequest = null;
   deferredOpen = null;
   stopRuns(); grid.clear(); labels.clear();
-  clearTimeout(retryTimer); retryAt = 0;
   for (const dialog of document.querySelectorAll('dialog[open]')) {
     disposeSelects(dialog); dialog.close();
   }
@@ -361,6 +420,10 @@ function clearView() {
 }
 function revoke(error, id = dashboard?.id) {
   const expired = error.status === 401 || ['session_expired', 'authentication_required'].includes(error.code);
+  if (expired) {
+    libraryRequest?.abort();
+    $('library-notice').replaceChildren();
+  }
   clearView();
   library = expired ? [] : library.filter(item => item.id !== id);
   if (expired) { author = modelAuthor = false; modelList = []; session.abort(); }
@@ -369,13 +432,19 @@ function revoke(error, id = dashboard?.id) {
   if (expired) {
     message('Your session expired. Sign in again to view reports.');
     $('notice').append(element('a', { className: 'ui-button', text: 'Sign in', attrs: { href: '/login' } }));
+  } else if (id && ['report_source_mismatch', 'report_connection_changed', 'model_source_changed'].includes(error.code)) {
+    retryMessage('Report access or its data source changed. Reload to continue.', () => openDashboard(id));
   } else if (error.code === 'report_access_ambiguous') message(error.message);
   else message(error.status === 404 ? 'Dashboard not found. It may have been removed.'
     : 'This dashboard is no longer available to your account. Ask your administrator to check your access.');
 }
 
 async function openDashboard(id, refresh = false) {
-  if (session.signal.aborted) return;
+  if (session.signal.aborted || contextRequest?.dashboardId === id && !contextRequest.signal.aborted) return;
+  if (Date.now() < retryAt) {
+    retryMessage('Reports are busy. Try again shortly.', () => openDashboard(id, refresh));
+    return;
+  }
   if (document.hidden && !refresh) { deferredOpen = id; return; }
   const origin = dashboard, previousModel = model, wasViewer = !permissions.edit;
   if (refresh) {
@@ -390,16 +459,18 @@ async function openDashboard(id, refresh = false) {
   controller.dashboardId = id;
   message(refresh ? 'Refreshing dashboard…' : 'Loading dashboard…');
   try {
-    const context = await requestJson(contextUrl(id), { signal: controller.signal });
+    const context = await reportRead(contextUrl(id), { signal: controller.signal });
     if (controller.signal.aborted || contextRequest !== controller || (refresh && dashboard !== origin)) return;
     const next = context.dashboard;
-    if (next.id !== id || next.modelId !== context.model.id) throw new Error('The report context did not match this dashboard.');
+    if (next?.id !== id || !context.model || next.modelId !== context.model.id || !context.permissions
+      || (refresh && next.ownerId !== origin.ownerId)) throw sourceChanged();
     stopRuns(); labels.clear();
     permissions = { ...context.permissions, edit: author && context.permissions.edit };
     dashboard = refresh && wasViewer && !permissions.edit
       ? { ...next, selections: refreshedSelections(origin, previousModel, next, context.model) } : next;
     model = context.model; catalog = context.catalog; slicersDirty = false;
-    library = library.map(item => item.id === id ? summaryOf(next) : item);
+    if (library.some(item => item.id === id)) library = library.map(item => item.id === id ? summaryOf(next) : item);
+    else library.push(summaryOf(next));
     $('ai-assistant-button').disabled = false;
     void assistant.subjectChanged();
     $('empty-dashboard').hidden = true; $('dashboard-content').hidden = false;
@@ -407,11 +478,16 @@ async function openDashboard(id, refresh = false) {
     renderLibrary(); renderHeading(); renderModelUpdate(); renderSlicers(); renderTiles();
     message('');
     if (modelNeedsUpdate()) message(staleModelMessage(permissions.edit));
-    else void runAll();
+    else void runAll(true);
   } catch (error) {
     if (controller.signal.aborted || contextRequest !== controller) return;
     if (lostAccess(error)) { revoke(error, id); return; }
-    retryMessage(refresh ? error.message : `The source model could not be loaded. ${error.message}`, () => openDashboard(id, refresh));
+    const text = error.busy ? 'Reports are busy. Your filters are unchanged.'
+      : refresh ? error.message : `The source model could not be loaded. ${error.message}`;
+    retryMessage(text, () => {
+      if (refresh) { if (dashboard === origin) void refreshDashboard(); }
+      else if (!dashboard) void openDashboard(id);
+    });
   } finally {
     if (contextRequest === controller) {
       contextRequest = null;
@@ -444,8 +520,11 @@ async function dashboardDialog(mode = 'create') {
     pending = true; submit.disabled = true; error.textContent = '';
     try {
       let saved;
-      if (mode === 'rename') saved = await update({ name: name.value.trim() });
-      else {
+      if (mode === 'rename') {
+        saved = await update({ name: name.value.trim() });
+        if (dashboard !== saved) return;
+        renderTiles();
+      } else {
         const source = mode === 'duplicate' ? model : await requestJson(`/api/v1/schemoo/models/${modelId}`);
         saved = await requestJson(API, { method: 'POST', body: { name: name.value.trim(), modelId, modelRevision: source.revision,
           optionalFilters: mode === 'duplicate' ? dashboard.optionalFilters || [] : [],
@@ -520,7 +599,7 @@ $('toggle-dashboard-filters').onclick = () => {
 $('update-dashboard-model').onclick = () => { void updateDashboardModel(); };
 $('stop-dashboard').onclick = () => { stopRuns({ keepCache: true }); };
 $('apply-slicers').onclick = async () => {
-  if (saving || !dashboard || !model || !slicerDraft) return;
+  if (saving || Date.now() < retryAt || !dashboard || !model || !slicerDraft) return;
   const missing = missingSlicers(); if (missing.length) { $('slicer-status').textContent = `Choose ${missing.join(', ')}.`; return; }
   const draft = slicerDraft, source = model, version = slicerEditVersion;
   let current = dashboard;
@@ -557,18 +636,21 @@ $('delete-dashboard').onclick = async () => {
   } });
 };
 function endSession() {
-  session.abort();
+  session.abort(); libraryRequest?.abort(); clearTimeout(retryTimer); retryAt = 0;
+  $('library-notice').replaceChildren();
   clearView(); library = []; modelList = []; author = modelAuthor = false;
   $('dashboard-list').replaceChildren(); message(''); renderAccess();
 }
 window.addEventListener('schemii:sessionchange', endSession);
 window.addEventListener('schemii:logout', endSession);
 window.addEventListener('pagehide', endSession);
-window.addEventListener('visibilitychange', () => {
+document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
-    if (contextRequest && !dashboard) {
+    if (contextRequest) {
       contextRequest.abort();
-      deferredOpen = contextRequest.dashboardId;
+      if (dashboard) {
+        retryMessage('Refresh canceled while this tab was hidden.', refreshDashboard);
+      } else deferredOpen = contextRequest.dashboardId;
     }
     if (streams.active.size || streams.drills.size) stopRuns({ keepCache: true });
     planRequest?.abort();
@@ -581,6 +663,27 @@ window.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('beforeunload', event => { if (slicersDirty) { event.preventDefault(); event.returnValue = ''; } });
 initializeUi(); installProductNavigation($('product-navigation'), { activeProduct: 'schemer' });
+async function readLibrary(selectFirst = false) {
+  libraryRequest?.abort();
+  const controller = libraryRequest = new AbortController();
+  const host = $('library-notice');
+  host.replaceChildren();
+  try {
+    const result = await reportRead(API + '?summary=true', { signal: controller.signal });
+    if (controller.signal.aborted || session.signal.aborted) return;
+    library = result.dashboards;
+    renderLibrary();
+    if (selectFirst && !dashboard && !contextRequest && !deferredOpen) {
+      if (library.length) void openDashboard(library[0].id);
+      else $('empty-dashboard').hidden = false;
+    }
+    return result;
+  } catch (error) {
+    if (controller.signal.aborted || session.signal.aborted) return;
+    if (error.status === 401) { revoke(error); return; }
+    retryMessage(error.busy ? 'Dashboard library is busy.' : 'Could not load dashboards.', () => readLibrary(selectFirst), host);
+  }
+}
 async function initialize() {
   try {
     const account = await currentAccount();
@@ -589,12 +692,7 @@ async function initialize() {
     const selected = new URLSearchParams(location.search).get('dashboard');
     // A deep link is authoritative. Its paired read need not wait for the list.
     if (selected) void openDashboard(selected);
-    const { dashboards } = await requestJson(API + '?summary=true', { signal: session.signal });
-    if (session.signal.aborted) return;
-    library = dashboards;
-    renderLibrary();
-    if (!selected && library.length) await openDashboard(library[0].id);
-    else if (!selected) $('empty-dashboard').hidden = false;
+    await readLibrary(!selected);
   } catch (error) {
     if (session.signal.aborted) return;
     if (lostAccess(error)) revoke(error);

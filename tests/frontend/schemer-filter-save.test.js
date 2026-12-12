@@ -31,6 +31,7 @@ function fixture({ useSlicers = false } = {}) {
     nodes.push(node); return node;
   }
   const document = {
+    addEventListener() {},
     getElementById(id) { if (!ids.has(id)) ids.set(id, element('div')); return ids.get(id); },
     querySelector() { return element('div'); },
     body: element('body'),
