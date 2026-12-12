@@ -73,8 +73,9 @@ class AiRepository(Protocol):
     def update_chat_policy(self, owner_id: str, chat_id: str, expected_revision: int, capabilities: AiCapabilities) -> SchemiiChat: ...
     def delete_chat(self, owner_id: str, chat_id: str) -> SchemiiChat: ...
     def set_chat_runtime(self, owner_id: str, chat_id: str, *, status: str | None = None, external_session_id: str | None = None) -> SchemiiChat: ...
+    def register_turn_runtime(self, owner_id: str, chat_id: str, turn_id: str, revision: int) -> bool: ...
     def clear_chat_runtime(self, owner_id: str, chat_id: str, session_id: str) -> None: ...
-    def progress(self, owner_id: str, chat_id: str, after: int, revision: int | None) -> SchemiiProgress: ...
+    def progress(self, owner_id: str, chat_id: str, after: int, revision: int | None, snapshot: bool, history_limit: int) -> SchemiiProgress: ...
     def external_session_id(self, owner_id: str, chat_id: str) -> str | None: ...
     def list_messages(self, owner_id: str, chat_id: str, limit: int) -> list[SchemiiMessage]: ...
     def create_turn(self, owner_id: str, chat_id: str, text: str, result_context_operation_id: str | None, maximum_total: int, maximum_per_owner: int, history_limit: int) -> tuple[SchemiiTurn, SchemiiMessage]: ...
@@ -120,6 +121,17 @@ def _progress(status, changed_chat, turn_id, turn_status, error_message, events,
         next_sequence=events[-1].sequence if events else after,
         events=[event for event in events if turn_id and event.payload.get("turnId") == turn_id],
     )
+
+
+def _include_timeline(page, snapshot, messages, proposals, operations):
+    full = snapshot or page.status != "working" or page.chat is not None
+    if full or any(event.payload.get("stage") in {"query", "analysis", "action"}
+                   for event in page.events):
+        page.proposals = proposals()
+        page.operations = operations()
+    if full:
+        page.messages = messages()
+    return page
 
 
 class InMemoryAiRepository:
@@ -280,10 +292,19 @@ class InMemoryAiRepository:
             updated = current.model_copy(update={"status": status or current.status, "updated_at": _now()})
             return self._replace_chat(owner_id, chat_id, updated, external_session_id)
 
+    def register_turn_runtime(self, owner_id, chat_id, turn_id, revision):
+        with self._lock:
+            chat = self.get_chat(owner_id, chat_id)
+            if (chat.status != "working" or chat.revision != revision
+                    or self.get_turn(owner_id, chat_id, turn_id).status != "running"):
+                return False
+            self._replace_chat(owner_id, chat_id, chat.model_copy(update={"updated_at": _now()}), turn_id)
+            return True
+
     def clear_chat_runtime(self, owner_id, chat_id, session_id):
         with self._lock:
             current = self.get_chat(owner_id, chat_id)
-            if self._chats[chat_id][2] == session_id:
+            if current.status != "working" and self._chats[chat_id][2] == session_id:
                 self._chats[chat_id] = (owner_id, current, None)
 
     def list_messages(self, owner_id, chat_id, limit):
@@ -432,16 +453,21 @@ class InMemoryAiRepository:
         self.get_chat(owner_id, chat_id)
         with self._lock: return [event.model_copy(deep=True) for event in self._events[chat_id] if event.sequence > after][:limit]
 
-    def progress(self, owner_id, chat_id, after, revision):
+    def progress(self, owner_id, chat_id, after, revision, snapshot, history_limit):
         with self._lock:
             chat = self.get_chat(owner_id, chat_id)
             turn = next((turn for owner, turn in reversed(self._turns.values())
                          if owner == owner_id and turn.chat_id == chat_id), None)
             events = [event.model_copy(deep=True) for event in self._events[chat_id][-200:]
                       if event.sequence > after]
-            return _progress(chat.status, chat if chat.revision != revision else None,
+            page = _progress(chat.status, chat if chat.revision != revision else None,
                              turn.id if turn else None, turn.status if turn else None,
                              turn.error_message if turn else None, events, after)
+            return _include_timeline(
+                page, snapshot, lambda: self.list_messages(owner_id, chat_id, history_limit),
+                lambda: self.list_proposals(owner_id, chat_id),
+                lambda: self.list_operations(owner_id, chat_id),
+            )
 
     def create_proposal(self, owner_id, chat_id, turn_id, capability, action_type, summary, action, digest, workspace_revision, design_revision, destructive, expires_at, chat_revision=None):
         self.get_turn(owner_id, chat_id, turn_id); now = _now(); proposal = SchemiiProposal(id=f"prop_{secrets.token_hex(16)}", chat_id=chat_id, turn_id=turn_id, revision=1, capability=capability, action_type=action_type, summary=summary, details=copy.deepcopy(action), digest=digest, destructive=destructive, expected_workspace_revision=workspace_revision, expected_design_revision=design_revision, status="pending", created_at=now, expires_at=expires_at)
@@ -776,17 +802,44 @@ class PostgresAiRepository:
             if row is None: raise AiNotFoundError("Chat was not found")
             return self._chat(row)
 
+    def register_turn_runtime(self, owner_id, chat_id, turn_id, revision):
+        # Take the same chat lock as cancellation and replacement. Check the
+        # turn in the next statement so a lock wait cannot leave a stale view.
+        with self._transaction() as connection, connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT id FROM schemii.ai_chats WHERE owner_id=%s AND id=%s
+                AND status='working' AND revision=%s FOR UPDATE
+            """, (owner_id, chat_id, revision))
+            if cursor.fetchone() is None:
+                return False
+            cursor.execute("""
+                UPDATE schemii.ai_chats SET external_session_id=%s, updated_at=clock_timestamp()
+                WHERE owner_id=%s AND id=%s AND EXISTS (
+                    SELECT 1 FROM schemii.ai_turns WHERE owner_id=%s AND chat_id=%s
+                    AND id=%s AND status='running'
+                ) RETURNING id
+            """, (turn_id, owner_id, chat_id, owner_id, chat_id, turn_id))
+            return cursor.fetchone() is not None
+
     def clear_chat_runtime(self, owner_id, chat_id, session_id):
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute(
-                "UPDATE schemii.ai_chats SET external_session_id=NULL WHERE owner_id=%s AND id=%s AND status<>'deleted' AND external_session_id=%s",
+                "UPDATE schemii.ai_chats SET external_session_id=NULL WHERE owner_id=%s AND id=%s AND status NOT IN ('working','deleted') AND external_session_id=%s",
                 (owner_id, chat_id, session_id),
             )
 
     def list_messages(self, owner_id, chat_id, limit):
         self.get_chat(owner_id,chat_id)
         with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute("SELECT id,chat_id,turn_id,sequence,role,text,created_at FROM (SELECT * FROM schemii.ai_messages WHERE chat_id=%s ORDER BY sequence DESC LIMIT %s) recent ORDER BY sequence",(chat_id,limit)); return [self._message(row) for row in cursor.fetchall()]
+            return self._list_messages(cursor, chat_id, limit)
+
+    def _list_messages(self, cursor, chat_id, limit):
+        cursor.execute("""
+            SELECT id,chat_id,turn_id,sequence,role,text,created_at FROM (
+                SELECT * FROM schemii.ai_messages WHERE chat_id=%s ORDER BY sequence DESC LIMIT %s
+            ) recent ORDER BY sequence
+        """, (chat_id, limit))
+        return [self._message(row) for row in cursor.fetchall()]
 
     def create_turn(self, owner_id, chat_id, text, result_context_operation_id, maximum_total, maximum_per_owner, history_limit):
         turn_id=f"turn_{secrets.token_hex(16)}"; message_id=f"msg_{secrets.token_hex(16)}"; now=_now()
@@ -977,10 +1030,11 @@ class PostgresAiRepository:
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute("SELECT event.id,event.kind,event.payload,event.created_at FROM schemii.ai_activity_events event JOIN schemii.ai_chats chat ON chat.id=event.chat_id WHERE event.owner_id=%s AND event.chat_id=%s AND event.id>%s AND chat.status<>'deleted' ORDER BY event.id LIMIT %s",(owner_id,chat_id,after,limit)); return [SchemiiActivityEvent(sequence=row["id"],kind=row["kind"],payload=row["payload"],created_at=row["created_at"]) for row in cursor.fetchall()]
 
-    def progress(self, owner_id, chat_id, after, revision):
-        # One statement keeps the event cursor and turn identity on the same
-        # snapshot. Unchanged polls skip loading the full permission catalog.
+    def progress(self, owner_id, chat_id, after, revision, snapshot, history_limit):
+        # The status, actions and messages belong to one snapshot even if
+        # another tab submits a prompt between reads. No locks across requests.
         with self._transaction() as connection, connection.cursor() as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             cursor.execute("""
                 SELECT chat.status, CASE WHEN chat.revision IS DISTINCT FROM %s
                         THEN to_jsonb(chat) END AS changed_chat,
@@ -1004,8 +1058,13 @@ class PostgresAiRepository:
                 raise AiNotFoundError("Chat was not found")
             chat = self._chat(row["changed_chat"]) if row["changed_chat"] else None
             events = [SchemiiActivityEvent.model_validate(item) for item in row["events"] or []]
-            return _progress(row["status"], chat, row["turn_id"], row["turn_status"],
+            page = _progress(row["status"], chat, row["turn_id"], row["turn_status"],
                              row["error_message"], events, after)
+            return _include_timeline(
+                page, snapshot, lambda: self._list_messages(cursor, chat_id, history_limit),
+                lambda: self._list_proposals(cursor, owner_id, chat_id),
+                lambda: self._list_operations(cursor, owner_id, chat_id),
+            )
 
     def create_proposal(self, owner_id, chat_id, turn_id, capability, action_type, summary, action, digest, workspace_revision, design_revision, destructive, expires_at, chat_revision=None):
         proposal_id=f"prop_{secrets.token_hex(16)}"
@@ -1027,11 +1086,14 @@ class PostgresAiRepository:
 
     def list_proposals(self, owner_id, chat_id):
         with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE schemii.ai_proposals SET revision=revision+1,status='expired' WHERE owner_id=%s AND chat_id=%s AND status='pending' AND expires_at<=clock_timestamp()",
-                (owner_id, chat_id),
-            )
-            cursor.execute("SELECT * FROM schemii.ai_proposals WHERE owner_id=%s AND chat_id=%s ORDER BY created_at",(owner_id,chat_id)); return [self._proposal(row) for row in cursor.fetchall()]
+            return self._list_proposals(cursor, owner_id, chat_id)
+
+    def _list_proposals(self, cursor, owner_id, chat_id):
+        cursor.execute(
+            "UPDATE schemii.ai_proposals SET revision=revision+1,status='expired' WHERE owner_id=%s AND chat_id=%s AND status='pending' AND expires_at<=clock_timestamp()",
+            (owner_id, chat_id),
+        )
+        cursor.execute("SELECT * FROM schemii.ai_proposals WHERE owner_id=%s AND chat_id=%s ORDER BY created_at",(owner_id,chat_id)); return [self._proposal(row) for row in cursor.fetchall()]
 
     def get_proposal(self, owner_id, chat_id, proposal_id):
         with self._transaction() as connection, connection.cursor() as cursor:
@@ -1131,11 +1193,14 @@ class PostgresAiRepository:
 
     def list_operations(self, owner_id, chat_id):
         with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT recent.* FROM (SELECT operation.* FROM schemii.ai_operations operation JOIN schemii.ai_chats chat ON chat.id=operation.chat_id WHERE operation.owner_id=%s AND operation.chat_id=%s AND chat.status<>'deleted' ORDER BY operation.created_at DESC LIMIT 100) recent ORDER BY recent.created_at",
-                (owner_id, chat_id),
-            )
-            return [self._operation(row) for row in cursor.fetchall()]
+            return self._list_operations(cursor, owner_id, chat_id)
+
+    def _list_operations(self, cursor, owner_id, chat_id):
+        cursor.execute(
+            "SELECT recent.* FROM (SELECT operation.* FROM schemii.ai_operations operation JOIN schemii.ai_chats chat ON chat.id=operation.chat_id WHERE operation.owner_id=%s AND operation.chat_id=%s AND chat.status<>'deleted' ORDER BY operation.created_at DESC LIMIT 100) recent ORDER BY recent.created_at",
+            (owner_id, chat_id),
+        )
+        return [self._operation(row) for row in cursor.fetchall()]
 
     def operation_action(self, owner_id, chat_id, operation_id):
         with self._transaction() as connection, connection.cursor() as cursor:

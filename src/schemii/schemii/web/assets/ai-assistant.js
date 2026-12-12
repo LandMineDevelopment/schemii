@@ -1105,12 +1105,15 @@ function beginHistoryRename(row, item) {
   form.addEventListener("submit", async event => {
     event.preventDefault(); const title = input.value.trim(); if (!title || title === item.title) { renderHistory(); return; }
     save.disabled = true;
+    let updated;
     try {
-      const updated = await requestJson(`/api/v1/schemii/ai/chats/${item.id}`, { method: "PATCH", body: { expectedRevision: item.revision, title } });
-      chats = chats.map(value => value.id === item.id ? updated : value);
-      if (chat?.id === item.id) { chat = updated; await refresh(); }
-      renderHistory();
-    } catch (error) { save.disabled = false; input.setCustomValidity(error.message); input.reportValidity(); }
+      updated = await requestJson(`/api/v1/schemii/ai/chats/${item.id}`, { method: "PATCH", body: { expectedRevision: item.revision, title } });
+    } catch (error) {
+      save.disabled = false; input.setCustomValidity(error.message); input.reportValidity(); return;
+    }
+    chats = chats.map(value => value.id === item.id ? updated : value);
+    renderHistory();
+    if (chat?.id === item.id) { chat = updated; await checkProgress(true); }
   });
 }
 

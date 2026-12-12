@@ -133,7 +133,7 @@ class AiService:
         self.connection_access = connection_access
         self.raw_console = None
         self.policy = services.admin_config.ai
-        self._streams: dict[tuple[str, str], _Stream] = {}
+        self._streams: dict[tuple[str, str, str], _Stream] = {}
         self._stream_bytes = 0
         self._transient_lock = threading.RLock()
         self._transient_responses: OrderedDict[
@@ -149,39 +149,35 @@ class AiService:
 
     def stream(self, owner: str, chat_id: str) -> dict[str, str | None]:
         chat = self.repository.get_chat(owner, chat_id)
+        turn_id = self.repository.external_session_id(owner, chat_id)
+        if chat.status != "working" or not turn_id:
+            return {}
         with self._transient_lock:
-            current = self._streams.get((owner, chat_id))
-            if current and chat.status == "working" and current.revision == chat.revision:
+            current = self._streams.get((owner, chat_id, turn_id))
+            if current and current.revision == chat.revision:
                 return {"turnId": current.turn_id, "text": current.data.decode()}
             return {}
 
-    def _discard_stream(self, key: tuple[str, str], stream: _Stream) -> None:
+    def _discard_stream(self, key: tuple[str, str, str], expected: _Stream | None = None) -> None:
         with self._transient_lock:
-            if self._streams.get(key) is stream:
+            stream = self._streams.get(key)
+            if stream and (expected is None or stream is expected):
                 del self._streams[key]
                 self._stream_bytes -= len(stream.data)
                 stream.data.clear()
 
     def progress(self, owner: str, chat_id: str, after: int, revision: int | None,
                  snapshot: bool, stream_id: str | None, offset: int) -> SchemiiProgress:
-        # Read status first. A terminal observation guarantees that its durable
-        # message and (if applicable) transient answer have already been published.
-        page = self.repository.progress(owner, chat_id, after, revision)
-        full = snapshot or page.status != "working" or page.chat is not None
-        if full or any(event.payload.get("stage") in {"query", "analysis", "action"}
-                       for event in page.events):
-            page.proposals = self.repository.list_proposals(owner, chat_id)
-            page.operations = self.repository.list_operations(owner, chat_id)
-        if full:
-            page.messages = self.repository.list_messages(owner, chat_id, self.policy.message_history_limit)
+        page = self.repository.progress(owner, chat_id, after, revision, snapshot,
+                                        self.policy.message_history_limit)
+        if page.messages is not None:
             answered = {item.turn_id for item in page.messages if item.role == "assistant"}
             page.responses = [item for item in self._chat_responses(owner, chat_id)
                               if item.turn_id in answered]
-        if page.status == "working" and page.turn_status == "running":
+        if page.status == "working" and page.turn_status == "running" and page.turn_id:
             with self._transient_lock:
-                current = self._streams.get((owner, chat_id))
-                if (current and current.turn_id == page.turn_id
-                        and current.revision == (page.chat.revision if page.chat else revision)):
+                current = self._streams.get((owner, chat_id, page.turn_id))
+                if current and current.revision == (page.chat.revision if page.chat else revision):
                     page.stream = current.delta(stream_id, offset)
         return page
 
@@ -202,10 +198,7 @@ class AiService:
 
     def cancel_turn(self, owner: str, chat_id: str, turn_id: str) -> Any:
         turn, session_id = self.repository.cancel_turn(owner, chat_id, turn_id)
-        with self._transient_lock:
-            current = self._streams.get((owner, chat_id))
-            if current and current.turn_id == turn_id:
-                self._discard_stream((owner, chat_id), current)
+        self._discard_stream((owner, chat_id, turn_id))
         self._query_cancellation.cancel(owner, chat_id, turn_id)
         if session_id and self.runtime is not None:
             try:
@@ -230,10 +223,8 @@ class AiService:
         return turn
 
     def _stop_chat_work(self, owner, chat_id, session_id=None):
-        with self._transient_lock:
-            current = self._streams.get((owner, chat_id))
-            if current and current.turn_id == session_id:
-                self._discard_stream((owner, chat_id), current)
+        if session_id:
+            self._discard_stream((owner, chat_id, session_id))
         self._query_cancellation.cancel(owner, chat_id)
         if session_id and self.runtime is not None:
             self.runtime.cancel(owner, session_id)
@@ -487,7 +478,7 @@ class AiService:
             return
         session_id = None
         stream = None
-        key = (owner, chat_id)
+        key = (owner, chat_id, turn_id)
         rerun = False
         def record_stage(stage: str, state: str, label: str) -> None:
             self.repository.add_event(
@@ -574,14 +565,12 @@ class AiService:
             self._require_available_model(owner, chat.provider_id, chat.model_id)
             self._require_instance_access(owner, chat.provider_id, chat.model_id,
                                           chat.reasoning_effort, chat.workspace_id)
+            if not self.repository.register_turn_runtime(owner, chat_id, turn_id, chat.revision):
+                raise AiServiceError(409, "ai_chat_changed", "The conversation changed before the assistant started.")
             session_id = turn_id
-            self.repository.set_chat_runtime(
-                owner, chat_id, external_session_id=session_id
-            )
             stream = _Stream(turn_id, chat.revision)
             with self._transient_lock:
-                if key in self._streams:
-                    self._discard_stream(key, self._streams[key])
+                self._discard_stream(key)
                 self._streams[key] = stream
 
             def on_text(delta):
