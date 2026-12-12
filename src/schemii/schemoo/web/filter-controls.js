@@ -358,10 +358,15 @@ export function renderParameterValues(host, options) {
       block.append(labeled("Choose one", choose, "alternatives"));
     }
     if (alternative && !alternative.inputs.length) {
-      block.append(note(alternative.conditions.length ? "Fixed model rule · no input required" : "No restriction · no input required"));
-      for (const condition of alternative.conditions) {
-        if (condition.fixed) continue; // Shared controls omit the author's predicate.
-        block.append(note(describeFilterCondition(condition, alternative, draft)));
+      if (alternative.conditions[0]?.fixed) {
+        // Shared controls identify the rule by its public labels, without the predicate.
+        const label = [scope.label, alternative.label].filter(Boolean).join(": ");
+        block.append(note(`${label || "Fixed model rule"} · no input required`));
+      } else {
+        block.append(note(alternative.conditions.length ? "Fixed model rule · no input required" : "No restriction · no input required"));
+        for (const condition of alternative.conditions) {
+          block.append(note(describeFilterCondition(condition, alternative, draft)));
+        }
       }
     }
     for (const parameter of alternative?.inputs || []) {
