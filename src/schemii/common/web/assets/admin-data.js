@@ -10,6 +10,18 @@ export function readAdmin(path, signal) {
   return requestJson(`/api/v1/admin/${path}`, { signal });
 }
 
+// Both provider endpoints include the same profile inventory. A missing
+// legacy label must not block an account edit or imply an empty AI policy.
+export async function readLegacyProfiles(signal) {
+  try {
+    const state = await readAdmin('ai/zen', signal);
+    return state.connections || [];
+  } catch (error) {
+    if (signal.aborted || error.status === 401 || error.status === 403) throw error;
+    return [];
+  }
+}
+
 export async function readPolicies(signal) {
   const providers = await Promise.all(PROVIDERS.map(async provider => ({
     ...provider, state: await readAdmin(`ai/${provider.path}`, signal),

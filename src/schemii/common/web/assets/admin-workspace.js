@@ -1,7 +1,7 @@
 import { element as el } from './dom.js';
 import { currentAccount } from './accounts-session.js';
 import { loginUrl } from './login-return.js';
-import { POOL, readSection, readPolicies, rolesByUser } from './admin-data.js';
+import { POOL, readSection, readLegacyProfiles, rolesByUser } from './admin-data.js';
 import { confirmAction } from './confirmation.js';
 import { button, icon } from './accounts-controls.js';
 import { directoryRow, editButton, editorTabs, paragraph, record, searchList, section } from './admin-components.js';
@@ -225,14 +225,11 @@ export async function loadAdministration(main, account, updateNavigation) {
     const records = tab === 'users' ? users : roles;
     const subject = id && id !== 'new' ? records.find(item => encodeURIComponent(item.id) === id) : null;
     const visibleRoles = tab === 'roles' && id ? (subject ? [subject] : []) : roles;
-    let policies;
     if ((tab === 'roles' || (tab === 'users' && id)) &&
         (visibleRoles.some(role => role.connections.some(missingPrivate)) || directAccess(subject).connections.some(missingPrivate))) {
-      policies = await readPolicies(signal);
+      const legacy = await readLegacyProfiles(signal);
       if (signal.aborted) return;
-      for (const { state } of policies.providers) {
-        for (const c of state.connections || []) profiles.set(key(c.connectionOwnerId, c.connectionId), c);
-      }
+      for (const c of legacy) profiles.set(key(c.connectionOwnerId, c.connectionId), c);
     }
     const dbName = grant => {
       const { connection_id: id, owner_id: owner } = grant;
@@ -241,7 +238,7 @@ export async function loadAdministration(main, account, updateNavigation) {
       return `Unavailable ${owner === POOL ? 'managed' : 'private'} profile · …${(id || '').slice(-6)}`;
     };
     const roleSummary = role => `${appNames(role) || 'No apps'} · ${role.connections.map(dbName).join(', ') || 'No database'}`;
-    const context = { users, roles, resources, body, page, editor, go, dbName, roleSummary, appNames, policies,
+    const context = { users, roles, resources, body, page, editor, go, dbName, roleSummary, appNames,
       signal, actor: account.user.id, refreshAccess, removed: (...args) => !signal.aborted && finish(...args) };
     const unavailable = () => page('Record unavailable', 'Choose another record or reload the list.', button('Reload', () => render(currentRoute)));
     if (id && (tab === 'users' || tab === 'roles')) {

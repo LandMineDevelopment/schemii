@@ -360,6 +360,30 @@ test('a late provider test cannot supersede a replacement connection', async ({ 
   expect(state.reads.filter(path => path === 'ai/shared-codex')).toHaveLength(2);
 });
 
+test('a pending credential replacement excludes tests and removal until the catalog reloads', async ({ page }) => {
+  const state = await fixture(page);
+  state.shared.sourceConnected = true;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route('**/ai/shared-codex/credential', async route => {
+    await gate;
+    state.shared.verifiedModels = [{ ...model, name: 'Replacement catalog' }];
+    await route.fulfill({ json: {} });
+  });
+  await page.goto('/admin#ai');
+  const replace = page.getByRole('button', { name: 'Replace shared Codex connection' });
+  try {
+    await replace.click();
+    await expect(page.getByRole('button', { name: 'Test shared Codex connection' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Remove shared Codex connection' })).toBeDisabled();
+  } finally {
+    release();
+  }
+  await expect(page.getByText('Verified for this account: Replacement catalog.')).toBeVisible();
+  await expect(replace).toBeEnabled();
+  expect(state.reads.filter(path => path === 'ai/shared-codex')).toHaveLength(2);
+});
+
 test('partial AI save reports completed work and retries only remaining policy', async ({page}) => {
   const state = await fixture(page,{failSecondAi:true});
   state.role.user_ids.push(state.user.id);

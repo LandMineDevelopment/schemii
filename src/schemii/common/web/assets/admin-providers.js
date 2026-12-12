@@ -20,13 +20,26 @@ export function providerPanels(signal) {
       const current = () => !signal.aborted && ticket === generation;
       return { current, reload: message => current() && load(message) };
     }
+    // A write supersedes any earlier test. No test or second write may
+    // invalidate its refresh while the server is changing the credential.
+    async function write(method, body, message) {
+      const { current, reload } = begin();
+      const controls = host.querySelectorAll('button, input');
+      for (const control of controls) control.disabled = true;
+      try {
+        await requestJson(`${ADMIN}/ai/${path}/credential`, { method, body });
+        await reload(message);
+      } finally {
+        if (current()) for (const control of controls) control.disabled = false;
+      }
+    }
     async function load(message = '') {
       if (signal.aborted) return;
       const { current } = begin();
       host.replaceChildren(el('p', { text: `Loading ${name}…`, attrs: { role: 'status' } }));
       const state = await readAdmin(`ai/${path}`, signal).catch(error => ({ error }));
       if (!current()) return;
-      const panel = render(state, begin);
+      const panel = render(state, begin, write);
       host.replaceChildren(panel);
       if (message) panel.prepend(el('p', { text: message, className: 'account-message', attrs: { role: 'status' } }));
     }
@@ -35,7 +48,7 @@ export function providerPanels(signal) {
   return panels;
 }
 
-function zenAdministration(zen, begin) {
+function zenAdministration(zen, begin, write) {
   const panel = el('section', { className: 'account-panel', attrs: { 'aria-labelledby': 'zen-administration-title' } }, [
     el('h2', { text: 'OpenCode Zen for this installation', attrs: { id: 'zen-administration-title' } }),
     el('p', { text: 'Share an encrypted installation key. People with a Zen policy can use it without seeing the key.' }),
@@ -65,9 +78,7 @@ function zenAdministration(zen, begin) {
       try {
         const apiKey = key.input.value.trim();
         if (!apiKey) throw new Error('Enter a Zen API key.');
-        const { reload } = begin();
-        await requestJson(`${ADMIN}/ai/zen/credential`, { method: 'PUT', body: { apiKey } });
-        await reload('Zen key saved.');
+        await write('PUT', { apiKey }, 'Zen key saved.');
       } finally {
         key.input.value = '';
       }
@@ -93,11 +104,7 @@ function zenAdministration(zen, begin) {
           message: 'Zen will stop working for everyone on this installation.',
           details: 'Existing grants remain saved. Add a new key to restore access to granted users.',
           confirmLabel: 'Remove key',
-          onConfirm: async () => {
-            const { reload } = begin();
-            await requestJson(`${ADMIN}/ai/zen/credential`, { method: 'DELETE' });
-            await reload('Zen key removed.');
-          },
+          onConfirm: () => write('DELETE', undefined, 'Zen key removed.'),
         }),
       ),
     );
@@ -109,7 +116,7 @@ function zenAdministration(zen, begin) {
 
   return panel;
 }
-function sharedCodexAdministration(shared, begin) {
+function sharedCodexAdministration(shared, begin, write) {
   const panel = el(
     'section',
     { className: 'account-panel', attrs: { 'aria-labelledby': 'shared-codex-administration-title' } },
@@ -162,6 +169,7 @@ function sharedCodexAdministration(shared, begin) {
     panel.append(
       button('Test shared Codex connection', async (event) => {
         const trigger = event.currentTarget;
+        if (trigger.disabled) return;
         trigger.disabled = true;
         const { current, reload } = begin();
         testStatus.textContent = 'Checking available Codex models…';
@@ -178,7 +186,7 @@ function sharedCodexAdministration(shared, begin) {
         } catch (error) {
           if (current()) testStatus.textContent = `Connection test failed: ${error.message}`;
         } finally {
-          trigger.disabled = false;
+          if (current()) trigger.disabled = false;
         }
       }),
       testStatus,
@@ -188,17 +196,11 @@ function sharedCodexAdministration(shared, begin) {
     credentialActions.append(
       button(
         shared.connected ? 'Replace shared Codex connection' : 'Share my Codex sign-in',
-        async (event) => {
-          const trigger = event.currentTarget;
-          trigger.disabled = true;
-          const { current, reload } = begin();
+        async () => {
           testStatus.textContent = '';
           try {
-            await requestJson(`${ADMIN}/ai/shared-codex/credential`, { method: 'PUT', body: {} });
-            await reload('Shared Codex connection saved.');
+            await write('PUT', {}, 'Shared Codex connection saved.');
           } catch (error) {
-            trigger.disabled = false;
-            if (!current()) return;
             panel.append(
               el('p', {
                 className: 'account-error',
@@ -228,10 +230,9 @@ function sharedCodexAdministration(shared, begin) {
           message: 'Shared Codex will stop working for everyone on this installation.',
           details: 'Existing grants remain saved. Share a new Codex sign-in to restore access to granted people.',
           confirmLabel: 'Remove connection',
-          onConfirm: async () => {
-            const { reload } = begin();
-            await requestJson(`${ADMIN}/ai/shared-codex/credential`, { method: 'DELETE' });
-            await reload('Shared Codex connection removed.');
+          onConfirm: () => {
+            testStatus.textContent = '';
+            return write('DELETE', undefined, 'Shared Codex connection removed.');
           },
         }),
       ),

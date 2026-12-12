@@ -49,7 +49,7 @@ function groupedAccess(access) {
 }
 
 export function editSubject(
-  { users, roles, resources, editor, go, removed, dbName, roleSummary, appNames, signal, actor, refreshAccess, policies },
+  { users, roles, resources, editor, go, removed, dbName, roleSummary, appNames, signal, actor, refreshAccess },
   kind,
   subject,
   selectedConnection,
@@ -290,7 +290,7 @@ export function editSubject(
     aiPanel.replaceChildren(el('p', { text: 'Loading AI access…', attrs: { role: 'status' } }));
     try {
       const [{ stagedAi }, { providers, subjectPolicies }] = await Promise.all([
-        import('./admin-policy-editor.js'), policies || readPolicies(signal),
+        import('./admin-policy-editor.js'), readPolicies(signal),
       ]);
       if (signal.aborted) return;
       ai = stagedAi({

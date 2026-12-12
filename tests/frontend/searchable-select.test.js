@@ -246,3 +246,24 @@ test("catalog replacement preserves a pending search and restores the latest sel
   assert.equal(control.input.value, "two");
   control.destroy();
 });
+
+test("a late or reordered catalog keeps typed input and keyboard focus by value", () => {
+  const documentRef = selectDocument();
+  const control = createSearchableSelect({ documentRef, options: [] });
+  const { input } = control;
+  input.focus();
+  input.value = "ma";
+  input.dispatchEvent(new Event("input"));
+  control.setOptions(["marketing", "materials", "design"]);
+  assert.equal(input.value, "ma");
+  const list = documentRef.body.children[0];
+  assert.equal(list.querySelectorAll().length, 2);
+  input.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowDown" }));
+  control.setOptions(["management", "marketing", "materials"]);
+  control.setValue("marketing");
+  assert.equal(input.value, "ma");
+  assert.equal(input.attributes["aria-activedescendant"], list.querySelectorAll()[2].id);
+  input.dispatchEvent(Object.assign(new Event("keydown"), { key: "Enter" }));
+  assert.equal(control.getValue(), "materials");
+  control.destroy();
+});
