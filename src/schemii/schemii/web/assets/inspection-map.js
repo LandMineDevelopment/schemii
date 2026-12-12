@@ -14,18 +14,28 @@ export function unique(values) {
   return [...new Set(values.filter(Boolean))];
 }
 
+const tokenKinds = new Set([
+  "plain", "comment", "string", "number", "operator", "keyword",
+  "definition", "decorator", "builtin",
+]);
+
+function sourceTokens(tokens, source) {
+  // Check that the tokens cover exactly the original source without copying
+  // every pair and joining a second copy of every excerpt in the snapshot.
+  let offset = 0;
+  for (const token of tokens) {
+    if (!Array.isArray(token) || token.length !== 2 || !tokenKinds.has(token[0]) ||
+        typeof token[1] !== "string" || !source.startsWith(token[1], offset)) return null;
+    offset += token[1].length;
+  }
+  return offset === source.length ? tokens : null;
+}
+
 export function normalizeInspectedObject(value) {
   const source = asRecord(value?.source);
   const location = asRecord(value?.location);
   const rawShape = asRecord(value?.dataShape);
   const sourceText = typeof source.text === "string" ? source.text : "";
-  const allowedTokenKinds = new Set([
-    "plain", "comment", "string", "number", "operator", "keyword",
-    "definition", "decorator", "builtin",
-  ]);
-  const tokens = (Array.isArray(source.tokens) ? source.tokens : [])
-    .filter(item => Array.isArray(item) && item.length === 2 && allowedTokenKinds.has(item[0]) && typeof item[1] === "string")
-    .map(([kind, valueText]) => [kind, valueText]);
   return {
     id: text(value?.id),
     name: text(value?.name, "Python object"),
@@ -58,9 +68,7 @@ export function normalizeInspectedObject(value) {
       available: source.available === true,
       sha256: text(source.sha256),
       text: sourceText,
-      tokens: tokens.map(([, valueText]) => valueText).join("") === sourceText
-        ? tokens
-        : sourceText ? [["plain", sourceText]] : [],
+      tokens: sourceTokens(array(source.tokens), sourceText) ?? (sourceText ? [["plain", sourceText]] : []),
       truncated: source.truncated === true,
     },
   };

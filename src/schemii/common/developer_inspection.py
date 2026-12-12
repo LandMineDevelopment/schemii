@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from pydantic import TypeAdapter
 
 from schemii.common import system_inspection
 from schemii.common.api import inspection as route_inspection
+from schemii.common.frontend import accepts_gzip, matches_etag
 from schemii.common.postgres import inspection as database_inspection
+from schemii.common.source_inspection import SourceAnalysis
 
 
 DEVELOPER_INSPECTION_PATH = "/_developer/inspection"
@@ -30,10 +34,11 @@ def _digest(value: Any) -> str:
 def build_developer_inspection_snapshot(application: FastAPI) -> dict[str, Any]:
     """Build all related documents against the same registered application graph."""
 
+    analysis = SourceAnalysis(system_inspection.MAX_OBJECTS)
     documents = {
-        "routes": route_inspection.build_developer_route_document(application),
-        "database": database_inspection.build_developer_database_document(application),
-        "system": system_inspection.build_developer_system_document(application),
+        "routes": route_inspection.build_developer_route_document(application, analysis=analysis),
+        "database": database_inspection.build_developer_database_document(application, analysis=analysis),
+        "system": system_inspection.build_developer_system_document(application, analysis=analysis),
         "openapi": application.openapi(),
     }
     document_digests = {
@@ -52,20 +57,31 @@ def install_developer_inspection(application: FastAPI) -> None:
     """Install one canonical snapshot and compatibility views of its documents."""
 
     snapshot = build_developer_inspection_snapshot(application)
-    documents = snapshot["documents"]
+    serializer = TypeAdapter(dict[str, Any])
 
-    @application.get(DEVELOPER_INSPECTION_PATH, include_in_schema=False)
-    def developer_inspection() -> dict[str, Any]:
-        return snapshot
+    def install(path: str, name: str, document: dict[str, Any], digest: str) -> None:
+        # Only immutable, startup-derived data. Retain bytes instead of the much
+        # larger Python graphs. Never share a Response or any request headers.
+        body = serializer.dump_json(document)
+        compressed = gzip.compress(body, compresslevel=3, mtime=0)
+        # A weak validator describes the same JSON across content encodings.
+        etag = f'W/"{digest}"'
 
-    @application.get(route_inspection.DEVELOPER_ROUTES_PATH, include_in_schema=False)
-    def developer_routes() -> dict[str, Any]:
-        return documents["routes"]
+        @application.get(path, name=name, include_in_schema=False)
+        async def read_document(request: Request) -> Response:
+            # AuthenticationMiddleware authorizes every request before dispatch.
+            headers = {"Cache-Control": "no-store", "ETag": etag, "Vary": "Accept-Encoding"}
+            if matches_etag(request.headers, etag):
+                return Response(status_code=304, headers=headers)
+            if accepts_gzip(request.headers.get("accept-encoding", "")):
+                headers["Content-Encoding"] = "gzip"
+                return Response(compressed, media_type="application/json", headers=headers)
+            return Response(body, media_type="application/json", headers=headers)
 
-    @application.get(database_inspection.DEVELOPER_DATABASE_PATH, include_in_schema=False)
-    def developer_database() -> dict[str, Any]:
-        return documents["database"]
-
-    @application.get(system_inspection.DEVELOPER_SYSTEM_PATH, include_in_schema=False)
-    def developer_system() -> dict[str, Any]:
-        return documents["system"]
+    install(DEVELOPER_INSPECTION_PATH, "developer_inspection", snapshot, snapshot["snapshotId"])
+    for key, path in (
+        ("routes", route_inspection.DEVELOPER_ROUTES_PATH),
+        ("database", database_inspection.DEVELOPER_DATABASE_PATH),
+        ("system", system_inspection.DEVELOPER_SYSTEM_PATH),
+    ):
+        install(path, f"developer_{key}", snapshot["documents"][key], snapshot["documentDigests"][key])

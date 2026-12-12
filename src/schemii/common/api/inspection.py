@@ -17,6 +17,7 @@ from schemii.common.source_inspection import (
     DEFAULT_OBJECT_LIMIT,
     DEFAULT_SOURCE_LIMIT,
     DEFAULT_TOTAL_SOURCE_LIMIT,
+    SourceAnalysis,
     SourceInspectionLimits,
     SourceRegistry,
     attribute_parts,
@@ -180,7 +181,9 @@ def _dependencies(dependant: Any, register: Any) -> tuple[list[dict[str, Any]], 
     return dependencies, truncated
 
 
-def build_developer_route_document(application: FastAPI) -> dict[str, Any]:
+def build_developer_route_document(
+    application: FastAPI, *, analysis: SourceAnalysis | None = None,
+) -> dict[str, Any]:
     """Describe registered first-party routes without inspecting runtime object state."""
 
     registry = SourceRegistry(
@@ -190,7 +193,8 @@ def build_developer_route_document(application: FastAPI) -> dict[str, Any]:
             total_source_limit=_MAX_TOTAL_SOURCE_CHARACTERS,
             docstring_limit=_MAX_DOCSTRING_CHARACTERS,
             highlight_segment_limit=_MAX_HIGHLIGHT_SEGMENTS,
-        )
+        ),
+        analysis=analysis,
     )
     register = registry.register
 

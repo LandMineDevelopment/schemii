@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+from functools import lru_cache
 import hashlib
 import io
 import inspect
@@ -425,6 +426,15 @@ def _read_source(subject: object) -> _SourceDetails:
     return _SourceDetails(text, start_line, start_line + len(lines) - 1, definition_line, tree)
 
 
+class SourceAnalysis:
+    """Share immutable work across documents in one build, never between apps."""
+
+    def __init__(self, maxsize: int) -> None:
+        self.routine = lru_cache(maxsize=maxsize)(_read_source)
+        # Each view applies its own source budget before looking up tokens.
+        self.segments = lru_cache(maxsize=maxsize)(python_source_segments)
+
+
 def source_metadata(
     subject: object,
     *,
@@ -445,6 +455,7 @@ def _source_metadata(
     kind: str | None,
     source_budget: int,
     limits: SourceInspectionLimits,
+    analysis: SourceAnalysis | None = None,
 ) -> dict[str, Any]:
     unwrapped = inspect.unwrap(subject)
     full_source = source.text
@@ -462,6 +473,7 @@ def _source_metadata(
         source.tree,
         limit=limits.docstring_limit,
     )
+    segments = analysis.segments if analysis else python_source_segments
     digest = hashlib.sha256((full_source or "").encode("utf-8")).hexdigest()
     return {
         "id": python_object_id(unwrapped),
@@ -482,7 +494,7 @@ def _source_metadata(
             "available": full_source is not None,
             "sha256": digest,
             "text": source_excerpt,
-            "tokens": python_source_segments(
+            "tokens": segments(
                 source_excerpt,
                 limit=limits.highlight_segment_limit,
             ),
@@ -494,13 +506,12 @@ def _source_metadata(
 class SourceRegistry:
     """Deduplicate inspected objects while enforcing one shared source budget."""
 
-    def __init__(self, limits: SourceInspectionLimits | None = None) -> None:
+    def __init__(
+        self, limits: SourceInspectionLimits | None = None, *, analysis: SourceAnalysis | None = None,
+    ) -> None:
         self.limits = limits or SourceInspectionLimits()
         self._objects: dict[str, dict[str, Any]] = {}
-        # Retain only routines, whose syntax is reused for call analysis. Class
-        # trees can be large and are consumed once for metadata, then released.
-        # This cache ends with the document; metadata keeps its own budgets.
-        self._sources: dict[object, _SourceDetails] = {}
+        self._analysis = analysis or SourceAnalysis(self.limits.object_limit)
         self.source_characters = 0
         self.objects_truncated = False
 
@@ -513,11 +524,10 @@ class SourceRegistry:
 
     def _source_details(self, subject: object) -> _SourceDetails:
         subject = inspect.unwrap(subject)
+        # Class trees can be large and are released after metadata extraction.
         if not inspect.isroutine(subject):
             return _read_source(subject)
-        if subject not in self._sources:
-            self._sources[subject] = _read_source(subject)
-        return self._sources[subject]
+        return self._analysis.routine(subject)
 
     def source_tree(self, subject: object) -> ast.Module | None:
         """Return this build's syntax tree for read-only source analysis."""
@@ -537,6 +547,7 @@ class SourceRegistry:
                 kind=kind,
                 source_budget=self.limits.total_source_limit - self.source_characters,
                 limits=self.limits,
+                analysis=self._analysis,
             )
             self._objects[subject_id] = metadata
             self.source_characters += len(metadata["source"]["text"] or "")

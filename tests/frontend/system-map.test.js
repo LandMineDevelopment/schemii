@@ -638,3 +638,18 @@ test("map paths select a lens and keep explicit selection and depth", () => {
     lens: "e2e", entryId: "get:/widgets", stage: "response", depth: "all", showOutcomes: true, rootObjectId: null,
   });
 });
+
+test("a rebuilt catalog drops old search evidence and falls back to exact plain source for bad tokens", () => {
+  const changed = structuredClone(systemDocument);
+  const endpoint = changed.objects.find(object => object.id === handler.id);
+  endpoint.docstring = "Fresh evidence";
+  endpoint.source.tokens = [["keyword", endpoint.source.text.slice(0, -1)]];
+  for (const [document, count] of [[systemDocument, 0], [changed, 1]]) {
+    const model = buildSystemMapModel(document, routeDocument, databaseDocument, openapiDocument);
+    const entries = entriesForLens(model, "api");
+    assert.equal(buildEntryCatalog(entries, { query: "FRESH EVIDENCE" }).visibleCount, count);
+    assert.equal(buildEntryCatalog(entries, { query: "no such result" }).visibleCount, 0);
+    assert.equal(buildEntryCatalog(entries, { query: "fresh evidence" }).visibleCount, count);
+    if (count) assert.deepEqual(entries[0].route.endpoint.source.tokens, [["plain", endpoint.source.text]]);
+  }
+});

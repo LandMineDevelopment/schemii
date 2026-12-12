@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import re
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -20,12 +20,22 @@ from starlette.types import Scope
 COMMON_IMPORT_MAP = '{"imports":{"#common/":"/assets/common/"}}'
 
 
-def _accepts_gzip(value: str) -> bool:
+def accepts_gzip(value: str) -> bool:
     for item in value.split(","):
         match = re.fullmatch(r"gzip(?:\s*;\s*q=([01](?:\.[0-9]{0,3})?))?", item.strip(), re.I)
         if match:
             return 0 < float(match[1] or "1") <= 1
     return False
+
+
+def matches_etag(request: Headers, etag: str) -> bool:
+    """GET and HEAD use weak comparison, including across repeated header fields."""
+    target = etag.removeprefix("W/")
+    return any(
+        tag.strip() == "*" or tag.strip().removeprefix("W/") == target
+        for field in request.getlist("if-none-match")
+        for tag in field.split(",")
+    )
 
 
 def _compress(path: str, revision: str) -> bytes:
@@ -47,13 +57,11 @@ class PackagedAssets(StaticFiles):
         scope: Scope,
         status_code: int = 200,
     ) -> Response:
-        if stat_result.st_size < 512 or not str(full_path).endswith((".js", ".css", ".svg")):
+        if stat_result.st_size < 512 or not str(full_path).endswith((".js", ".css", ".svg", ".html")):
             return super().file_response(full_path, stat_result, scope, status_code)
 
         request = Headers(scope=scope)
-        response = FileResponse(full_path, status_code=status_code, stat_result=stat_result)
-        response.headers["vary"] = "Accept-Encoding"
-        encoded = "range" not in request and _accepts_gzip(request.get("accept-encoding", ""))
+        encoded = "range" not in request and accepts_gzip(request.get("accept-encoding", ""))
         # Different bytes need different validators. A same-size replacement
         # preserving mtime must also invalidate the compressed representation.
         revision = (
@@ -61,8 +69,15 @@ class PackagedAssets(StaticFiles):
             f"{stat_result.st_ctime_ns:x}-{stat_result.st_size:x}"
         )
         variant = "-gzip" if encoded else ""
-        response.headers["etag"] = f'"{revision}{variant}"'
-        if self.is_not_modified(response.headers, request):
+        headers = {"vary": "Accept-Encoding", "etag": f'"{revision}{variant}"'}
+        # A warm module graph needs only its fresh stat and variant, not a
+        # FileResponse (media type, dates, range setup) per matching validator.
+        if matches_etag(request, headers["etag"]):
+            return NotModifiedResponse(Headers(headers))
+        response = FileResponse(
+            full_path, status_code=status_code, stat_result=stat_result, headers=headers,
+        )
+        if "if-none-match" not in request and self.is_not_modified(response.headers, request):
             return NotModifiedResponse(response.headers)
         if encoded:
             response.headers["content-encoding"] = "gzip"
@@ -88,10 +103,13 @@ def install_common_frontend(application: FastAPI) -> None:
     assets = Path(__file__).resolve().parent / "web" / "assets"
     if not assets.is_dir():
         raise RuntimeError("Packaged common frontend assets are unavailable")
-    application.mount("/assets/common", PackagedAssets(assets), name="common-assets")
+    packaged = PackagedAssets(assets)
+    application.mount("/assets/common", packaged, name="common-assets")
 
-    async def account_page() -> FileResponse:
-        return FileResponse(assets / "accounts.html", headers={"Cache-Control": "no-store"})
+    async def account_page(request: Request) -> Response:
+        response = await packaged.get_response("accounts.html", request.scope)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     for route in ("/login", "/account", "/admin"):
         application.add_api_route(route, account_page, methods=["GET", "HEAD"], include_in_schema=False)

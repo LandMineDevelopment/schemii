@@ -184,18 +184,23 @@ def test_snapshot_identity_changes_when_endpoint_source_changes(monkeypatch) -> 
     )
     original = route_inspection.inspect.getsourcelines
 
+    reads = []
+
     def source_for(value):
-        return lambda subject: (
-            ([f"def _minimal_endpoint():\n    return {{'value': {value}}}\n"], 1)
-            if subject is endpoint
-            else original(subject)
-        )
+        def read(subject):
+            if subject is not endpoint:
+                return original(subject)
+            reads.append(value)
+            return [f"def _minimal_endpoint():\n    return {{'value': {value}}}\n"], 1
+
+        return read
 
     monkeypatch.setattr(route_inspection.inspect, "getsourcelines", source_for(1))
     first = build_developer_inspection_snapshot(application)
     monkeypatch.setattr(route_inspection.inspect, "getsourcelines", source_for(2))
     second = build_developer_inspection_snapshot(application)
 
+    assert reads == [1, 2]
     assert first["documents"]["openapi"] == second["documents"]["openapi"]
     assert first["snapshotId"] != second["snapshotId"]
     for name in ("routes", "system"):
@@ -254,3 +259,37 @@ def test_baseline_documents_are_deeply_immutable_and_copies_are_independent(
         inspection_baseline.run.responses["/_developer/routes"][0].payload[
             "schemaVersion"
         ] = 999
+
+
+def test_snapshot_revalidation_is_authorized_even_for_a_known_validator(inspection_http_documents):
+    from types import SimpleNamespace
+
+    from schemii.common.auth.service import PROVISION_CAPABILITY
+    from schemii.common.auth.sessions import SessionIdentity
+
+    application = create_app(developer_inspection=True)
+    identity = SessionIdentity({"id": "inspector"}, [PROVISION_CAPABILITY])
+    application.state.auth = SimpleNamespace(enabled=True, authorize_session=lambda token: identity)
+    path = "/_developer/inspection"
+    with TestClient(application, base_url="https://localhost") as client:
+        first = client.get(path, headers={"Accept-Encoding": "gzip"})
+        assert first.json() == inspection_http_documents
+        assert first.headers["content-encoding"] == "gzip"
+        tag = first.headers["etag"]
+        assert tag == f'W/"{inspection_http_documents["snapshotId"]}"'
+        headers = {"If-None-Match": f'"old", {tag[2:]}', "Accept-Encoding": "identity"}
+        unchanged = client.get(path, headers=headers)
+        assert unchanged.status_code == 304 and not unchanged.content
+        assert unchanged.headers["etag"] == tag
+        assert unchanged.headers["vary"] == "Accept-Encoding"
+        assert unchanged.headers["cache-control"] == "no-store"
+        assert unchanged.headers["x-request-id"] != first.headers["x-request-id"]
+        changed = client.get(path, headers={"If-None-Match": '"old"', "Accept-Encoding": "identity"})
+        assert changed.status_code == 200 and changed.content == first.content
+        assert "content-encoding" not in changed.headers
+
+        identity.capabilities.clear()
+        assert client.get(path, headers=headers).status_code == 403
+        assert client.get("/api-map", headers={"If-None-Match": "*"}).status_code == 403
+        identity = None
+        assert client.get(path, headers=headers).status_code == 401

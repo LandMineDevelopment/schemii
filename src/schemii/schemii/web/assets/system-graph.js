@@ -357,7 +357,7 @@ export function entriesForLens(model, lens) {
   if (lens === "internals") {
     return model.components.map(component => {
       const group = sourceEntryGroup(component.implementation, component.implementation.kind);
-      return {
+      const entry = {
         id: component.id,
         type: "component",
         title: component.implementation.name,
@@ -368,12 +368,14 @@ export function entriesForLens(model, lens) {
         groupLabel: group.label,
         groupDescription: group.description,
       };
+      entry.searchText = entrySearchText(entry);
+      return entry;
     });
   }
   return model.routes.map(route => {
     const group = routeOwnership(route);
     const owner = group.id.replace("owner:", "");
-    return {
+    const entry = {
       id: route.id,
       type: "route",
       title: route.contract?.summary || humanizeIdentifier(route.endpoint.name),
@@ -388,6 +390,8 @@ export function entriesForLens(model, lens) {
       groupDescription: group.description,
       featureLabel: routeFeature(route, owner),
     };
+    entry.searchText = entrySearchText(entry);
+    return entry;
   });
 }
 
@@ -462,7 +466,7 @@ export function buildEntryCatalog(entries, {
     ...group,
     entries: group.entries.filter(entry => (
       (groupId === "all" || group.id === groupId)
-      && (!normalizedQuery || entrySearchText(entry).includes(normalizedQuery))
+      && (!normalizedQuery || entry.searchText.includes(normalizedQuery))
     )),
   })).filter(group => group.entries.length);
   return {

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
+from functools import lru_cache
 import hashlib
 import importlib
 import inspect
@@ -13,6 +15,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from schemii.common.source_inspection import (
+    SourceAnalysis,
     SourceInspectionLimits,
     SourceRegistry,
     attribute_parts,
@@ -122,14 +125,21 @@ def _resolve_callable(
     return None, "unresolved"
 
 
-def _imported_symbol_module(subject: object, symbol: str) -> ModuleType | None:
+def _module_tree(module: ModuleType) -> ast.Module | None:
+    try:
+        return ast.parse(inspect.getsource(module))
+    except (OSError, SyntaxError, TypeError):
+        return None
+
+
+def _imported_symbol_module(
+    subject: object, symbol: str, module_tree: Callable[[ModuleType], ast.Module | None],
+) -> ModuleType | None:
     module = inspect.getmodule(inspect.unwrap(subject))
     if module is None:
         return None
-    try:
-        source = inspect.getsource(module)
-        tree = ast.parse(source)
-    except (OSError, SyntaxError, TypeError):
+    tree = module_tree(module)
+    if tree is None:
         return module if symbol in vars(module) else None
     for node in tree.body:
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -149,19 +159,13 @@ def _imported_symbol_module(subject: object, symbol: str) -> ModuleType | None:
     return None
 
 
-def _assignment_location(module: ModuleType | None, name: str) -> dict[str, Any]:
+def _assignment_location(
+    module: ModuleType | None, name: str, module_tree: Callable[[ModuleType], ast.Module | None],
+) -> dict[str, Any]:
     if module is None:
         return {"path": "", "definitionLine": None, "endLine": None}
-    try:
-        source = inspect.getsource(module)
-        tree = ast.parse(source)
-    except (OSError, SyntaxError, TypeError):
-        return {
-            "path": f"{module.__name__.replace('.', '/')}.py",
-            "definitionLine": None,
-            "endLine": None,
-        }
-    for node in tree.body:
+    tree = module_tree(module)
+    for node in tree.body if tree else ():
         targets: list[ast.AST] = []
         if isinstance(node, ast.Assign):
             targets = list(node.targets)
@@ -322,19 +326,20 @@ def _sql_result_columns(sql: str) -> list[str]:
     return columns
 
 
-def _query_record(name: str, sql: str, *, subject: object) -> dict[str, Any]:
-    module = _imported_symbol_module(subject, name)
+def _query_record(
+    query_id: str, name: str, sql: str, location: dict[str, Any],
+) -> dict[str, Any]:
     marker_match = _SQL_MARKER.search(sql)
     marker = marker_match.group(1) if marker_match else ""
     return {
-        "id": f"sql:{module.__name__ if module else 'unknown'}:{name}",
+        "id": query_id,
         "name": name,
         "marker": marker,
         "statement": _sql_statement(sql),
         "placeholderCount": len(re.findall(r"(?<!%)%s", sql)),
         "resultColumns": _sql_result_columns(sql),
         "catalogObjects": list(dict.fromkeys(_SQL_CATALOG_SOURCE.findall(sql))),
-        "location": _assignment_location(module, name),
+        "location": location,
         "sha256": hashlib.sha256(sql.encode("utf-8")).hexdigest(),
         "sql": sql[:_MAX_QUERY_CHARACTERS],
         "truncated": len(sql) > _MAX_QUERY_CHARACTERS,
@@ -343,19 +348,24 @@ def _query_record(name: str, sql: str, *, subject: object) -> dict[str, Any]:
 
 class _QueryRegistry:
     def __init__(self) -> None:
+        # The same gateway and SQL modules supply many references. Keep the
+        # parsed source local to this build, never across application snapshots.
+        self._tree = lru_cache(maxsize=_MAX_QUERIES)(_module_tree)
         self.records: dict[str, dict[str, Any]] = {}
         self.characters = 0
         self.truncated = False
 
     def register(self, name: str, sql: str, *, subject: object) -> str | None:
-        candidate = _query_record(name, sql, subject=subject)
-        query_id = candidate["id"]
+        module = _imported_symbol_module(subject, name, self._tree)
+        query_id = f"sql:{module.__name__ if module else 'unknown'}:{name}"
         if query_id in self.records:
             return query_id
         remaining = _MAX_TOTAL_QUERY_CHARACTERS - self.characters
         if len(self.records) >= _MAX_QUERIES or remaining <= 0:
             self.truncated = True
             return None
+        location = _assignment_location(module, name, self._tree)
+        candidate = _query_record(query_id, name, sql, location)
         if len(candidate["sql"]) > remaining:
             candidate["sql"] = candidate["sql"][:remaining]
             candidate["truncated"] = True
@@ -466,7 +476,9 @@ def _called_kind(subject: object) -> str | None:
     return None
 
 
-def build_developer_database_document(application: FastAPI) -> dict[str, Any]:
+def build_developer_database_document(
+    application: FastAPI, *, analysis: SourceAnalysis | None = None,
+) -> dict[str, Any]:
     """Describe the installed PostgreSQL contract and implementation from source."""
 
     service_name, gateway = _gateway_service(application.state.services)
@@ -476,7 +488,8 @@ def build_developer_database_document(application: FastAPI) -> dict[str, Any]:
             object_limit=240,
             source_limit=128_000,
             total_source_limit=2_048_000,
-        )
+        ),
+        analysis=analysis,
     )
     query_registry = _QueryRegistry()
     contract_id = registry.register(PostgresGateway, kind="gateway-contract")
