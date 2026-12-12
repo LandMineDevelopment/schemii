@@ -1,15 +1,15 @@
-import { appendDataGridPage, installAutoPageLoader } from "#common/data-grid.js";
+import { installAutoPageLoader } from "#common/data-grid.js";
 import { parseQueryPlan } from "#common/query-plan.js";
 
 /** A cursor advances once. Keep the page and recovery error with the originating tab. */
 export function createConsolePaging({ api, results, view, activeTab, available, isCurrent, request, onError, display, displayTabInfo }) {
   function hasNext() {
     const tab = activeTab();
-    return Boolean(results.clientHeight > 0 && tab?.page?.nextCursor && !tab.pagingError && !tab.loadingMore && available());
+    return Boolean(tab?.page?.nextCursor && !tab.pagingError && !tab.loadingMore && available() && results.clientHeight > 0);
   }
 
   async function first(tab) {
-    if (tab.loadingFirst) return;
+    if (tab.loadingFirst || (tab.page && !tab.pageError) || !isCurrent(tab)) return;
     tab.loadingFirst = true;
     if (tab.pageError) {
       tab.pageError = null;
@@ -45,11 +45,13 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
     try {
       const next = await request(tab, () => api.getConsoleResultPage(tab.workspaceId, tab.executionId, tab.summary.id, { cursor: page.nextCursor }));
       if (!isCurrent(tab)) return;
-      const visible = activeTab() === tab;
-      const viewport = visible ? results.querySelector(".sql-result-viewport") : null;
-      const merged = appendDataGridPage(viewport, page, next);
-      tab.page = merged.page;
-      if (visible && !merged.appended) display(tab);
+      // Console pages belong to exactly one result. Unlike shared relation
+      // previews we can grow this buffer without copying all prior rows.
+      const wasEmpty = !page.rows.length;
+      view.appendRows(tab, next.rows);
+      for (const row of next.rows) page.rows.push(row);
+      tab.page = { ...next, columns: next.columns?.length ? next.columns : page.columns, rows: page.rows };
+      if (wasEmpty && page.rows.length && activeTab() === tab) display(tab);
     } catch (error) {
       if (!isCurrent(tab)) return;
       tab.pagingError = error;

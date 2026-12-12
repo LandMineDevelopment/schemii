@@ -1,3 +1,4 @@
+import { scheduleExecutionPoll } from "#common/query-execution.js";
 import { downloadArtifact } from "#common/query-plan.js";
 import { browserIdentifier, createQuery, createTabStrip, restoreQueries, selectedTab, tabName } from "./console-tabs.js";
 import { createResultView, statePanel } from "./console-results.js";
@@ -8,13 +9,12 @@ import { createElapsedTimer, formatElapsed } from "#common/elapsed-time.js";
 import { ApiError } from "#common/http.js";
 import { element, replace } from "#common/dom.js";
 import { formatDataCell } from "#common/data-grid.js";
-import { sqlForRun, sqlStatementRanges } from "./sql-statements.js";
+import { createStatementIndex, sqlForRun } from "./sql-statements.js";
 import { createIconButton } from "./ui.js";
-import { openConsoleCopy } from "./console-copy.js";
+import { canStartCopy, openConsoleCopy, sessionSettled } from "./console-copy.js";
 import { openConsoleTransactions } from "./console-transactions.js";
 
 const TERMINAL_EXECUTION_STATUSES = new Set(["succeeded", "failed", "cancelled", "uncertain", "partial_committed"]);
-const POLL_INTERVAL_MS = 350;
 
 export function formatConsoleCell(value) {
   return formatDataCell(value);
@@ -79,22 +79,10 @@ function transactionOpen(transaction) {
 
 function sessionOpen(session) { return Boolean(session && session.status !== "closed"); }
 
+function sessionUncertain(session) { return sessionOpen(session) && !sessionSettled(session); }
+
 function executionActive(execution) {
   return Boolean(execution && !TERMINAL_EXECUTION_STATUSES.has(execution.status));
-}
-
-function selectedSource(draft, all = false) {
-  return sqlForRun(draft.value, draft.selectionStart, draft.selectionEnd, { all });
-}
-
-function targetDescription(draft) {
-  if (!draft.value.trim()) return "Empty draft";
-  if (draft.selectionStart !== draft.selectionEnd) {
-    return selectedSource(draft) ? "Selection ready" : "Selection is empty";
-  }
-  const count = sqlStatementRanges(draft.value).length;
-  if (!count) return "No statement found";
-  return `${count} statement${count === 1 ? "" : "s"}`;
 }
 
 export function createSqlConsole({
@@ -140,6 +128,8 @@ export function createSqlConsole({
     writeModeToggleButton && transactionStatus && commitButton && rollbackButton,
   );
   const updateGuide = createEditorGuide(modeRoot, draft, results, onPaneRequest);
+  const index = createStatementIndex();
+  const selectedSource = (all = false) => sqlForRun(draft.value, draft.selectionStart, draft.selectionEnd, { all, index });
   const libraryFilter = queryDrawer?.querySelector("#sql-library-filter");
   libraryFilter?.addEventListener("input", renderQueryDrawer);
   let consoleIdentifier = newConsoleId();
@@ -156,7 +146,7 @@ export function createSqlConsole({
   let libraryBusy = false;
   let starterHydrationPending = false;
   let generation = 0;
-  let pollTimer = null;
+  let cancelPoll = null;
   let busy = false;
   let operationExecutionId = null;
   let cancelling = false;
@@ -268,15 +258,27 @@ export function createSqlConsole({
   beginButton.onclick = () => void executeControl("BEGIN");
   copyButton.onclick = async () => {
     if (busy || operationActive() || mode !== "explicit") return;
-    const current = workspace();
+    if (sessionUncertain(transaction)) return reconcileSession();
+    const current = workspace(), copyGeneration = generation;
+    const sql = selectedSource();
     busy = true; updateControls();
     try {
-      const policy = await loadSettings(generation);
-      const session = await ensureTransaction(current, policy, generation);
-      await openConsoleCopy({ workspaceId: current.id, sessionId: session.id, sql: selectedSource(draft), commitMode: selectedCommitMode(),
-        onError, onStatus: async () => { await refreshTransaction(current, generation); updateControls(); } });
-    } catch (error) { onError(error); }
-    finally { busy = false; updateControls(); }
+      const policy = await loadSettings(copyGeneration);
+      if (!policy || copyGeneration !== generation) return;
+      const session = await ensureTransaction(current, policy, copyGeneration);
+      if (!session || copyGeneration !== generation) return;
+      if (!canStartCopy(session)) {
+        showToast("Check the write session and resolve any aborted transaction before using COPY.");
+        return;
+      }
+      await openConsoleCopy({ workspaceId: current.id, sessionId: session.id, sql, commitMode: selectedCommitMode(),
+        onError, onStatus(state) {
+          if (copyGeneration !== generation || transaction?.id !== state.id) return;
+          transaction = { ...transaction, ...state };
+          updateModeControls();
+        } });
+    } catch (error) { if (copyGeneration === generation) onError(error); }
+    finally { if (copyGeneration === generation) { busy = false; updateControls(); } }
   };
   if (api.explainConsoleQuery) {
     const editorActions = draft.closest(".sql-editor-panel")?.querySelector(".sql-pane-actions");
@@ -305,6 +307,7 @@ export function createSqlConsole({
     if (!api.getConsoleActivity || !ownsActivity(watch)) return;
     const { executionId, exportWatch } = watch;
     try {
+      if (document.hidden) return;
       const activity = execution?.sessionId && execution.id === executionId
         ? await api.getRawActivity(workspaceId, execution.sessionId)
         : await api.getConsoleActivity(executionId);
@@ -369,7 +372,9 @@ export function createSqlConsole({
     activitySummary.textContent = formatConsoleActivitySummary({ phase });
     activityPanel.dataset.phase = phase;
     activityBody.textContent = "";
-    void monitor(activityMonitor);
+    const watch = activityMonitor;
+    if (exportWatch) void monitor(watch);
+    else if (api.getConsoleActivity) watch.timer = setTimeout(() => monitor(watch), 300);
   }
 
   async function duringOperation(tab, callback) {
@@ -420,7 +425,18 @@ export function createSqlConsole({
     return `Query ${number}`;
   }
 
+  // Input updates the in-memory tab immediately. Bound the write delay even
+  // during continuous typing and flush before leaving this workspace/page.
+  let draftTimer = null;
+  function flushDraft() {
+    if (draftTimer !== null) persistQueries();
+  }
+  globalThis.addEventListener?.("pagehide", flushDraft);
+  document.addEventListener?.("visibilitychange", () => { if (document.hidden) flushDraft(); });
+
   function persistQueries() {
+    if (draftTimer !== null) clearTimeout(draftTimer);
+    draftTimer = null;
     if (!workspaceId || !queryTabs) return;
     const serializable = queries.map(({ id, name, sql }) => ({ id, name, sql }));
     storeValue(consoleStorageKey(workspaceId, "queries"), JSON.stringify({ activeQueryId, queries: serializable }));
@@ -465,7 +481,7 @@ export function createSqlConsole({
     updateControls();
   }
 
-  function persistDraft() {
+  function captureDraft() {
     if (!workspaceId) return;
     const query = activeQuery();
     if (query) {
@@ -474,13 +490,18 @@ export function createSqlConsole({
       query.scrollTop = draft.scrollTop;
       query.scrollLeft = draft.scrollLeft;
     }
+  }
+
+  function persistDraft() {
+    if (!workspaceId) return;
+    captureDraft();
     if (queryTabs) persistQueries();
     else storeValue(consoleStorageKey(workspaceId, "draft"), draft.value || null);
   }
 
   function stopPolling() {
-    globalThis.clearTimeout(pollTimer);
-    pollTimer = null;
+    cancelPoll?.();
+    cancelPoll = null;
     stopMonitoring();
     elapsedTimer.stop();
     runInfo = null;
@@ -514,14 +535,15 @@ export function createSqlConsole({
     }
 
     const open = transactionOpen(transaction);
+    const uncertain = sessionUncertain(transaction);
     commitButton.hidden = !isWrite;
     rollbackButton.hidden = !isWrite;
     beginButton.hidden = !isWrite;
     commitButton.disabled = busy || active || !open || transaction?.transactionStatus === "inerror";
     rollbackButton.disabled = busy || active || !open;
-    beginButton.disabled = busy || active || open;
-    autoCommit.disabled = busy || active || open;
-    commitTiming.disabled = busy || active || open || !autoCommit.checked;
+    beginButton.disabled = busy || active || open || uncertain;
+    autoCommit.disabled = busy || active || open || uncertain;
+    commitTiming.disabled = busy || active || open || uncertain || !autoCommit.checked;
     if (!isWrite) transactionStatus.textContent = "Read-only · database changes are not permitted";
     else if (transaction?.status === "running" && transaction.transactionStartedAt) {
       transactionStatus.textContent = "Transaction open · statement running";
@@ -529,8 +551,8 @@ export function createSqlConsole({
       transactionStatus.textContent = "Transaction aborted · use ROLLBACK or ROLLBACK TO SAVEPOINT";
     } else if (transaction?.transactionStatus === "intrans") {
       transactionStatus.textContent = "Transaction open · changes uncommitted";
-    } else if (transaction?.transactionStatus === "unknown") {
-      transactionStatus.textContent = "Connection state unknown · verify PostgreSQL before retrying writes";
+    } else if (uncertain) {
+      transactionStatus.textContent = "Session status unconfirmed · use Run to check before continuing";
     } else transactionStatus.textContent = autoCommit.checked
       ? `No transaction open · auto-commit ${commitTiming.value === "whole_run" ? "after the whole run" : "after each statement"}`
       : "No transaction open · next Run starts a transaction";
@@ -540,38 +562,47 @@ export function createSqlConsole({
     transactionStatus.title = `${transactionStatus.textContent}${transaction?.idleTimeoutSeconds ? ` · Idle sessions close after ${transaction.idleTimeoutSeconds / 60} minutes; uncommitted changes roll back.` : ""}`;
   }
 
-  function updateControls() {
+  let editorSource, hadSelection;
+  function updateEditor(event) {
     updateGuide();
+    const source = draft.value;
+    const selection = draft.selectionStart !== draft.selectionEnd;
+    // Native input, select and selectionchange may describe the same edit.
+    // A collapsed caret changes the guide but never the Run affordance.
+    if (event && source === editorSource && !selection && !hadSelection) return;
+    editorSource = source;
+    hadSelection = selection;
     const current = workspace();
     const active = operationActive();
-    const runnable = Boolean(selectedSource(draft));
+    const hasText = Boolean(source.trim());
+    const count = selection ? 0 : index(source, draft.selectionStart).length;
+    const runnable = selection ? Boolean(selectedSource()) : count > 0;
     const runDisabled = busy || active || !available(current) || !runnable;
-    const runLabel = draft.selectionStart !== draft.selectionEnd ? "Run selection" : "Run current statement";
+    const runLabel = selection ? "Run selection" : "Run current statement";
     runButton.hidden = active;
     runButton.disabled = runDisabled;
     runButton.setAttribute("aria-label", runLabel);
     runButton.dataset.uiTooltip = runLabel;
     if (runAllButton) {
       runAllButton.hidden = active;
-      runAllButton.disabled = busy || active || !available(current) || !draft.value.trim();
+      runAllButton.disabled = busy || active || !available(current) || !hasText;
     }
-    cancelButton.hidden = !active;
-    cancelButton.disabled = cancelling;
     explainButton.disabled = runDisabled;
     analyzeButton.disabled = explainButton.disabled;
     copyButton.disabled = !available() || active || busy || mode !== "explicit" || !runnable;
-    transactionsButton.disabled = !available();
-    draft.readOnly = active || busy;
-    if (queryTabs) queryTabs.inert = active || busy;
-    if (queryDrawerToggle) queryDrawerToggle.disabled = active || busy || !available(current);
     if (modeRoot) {
       modeRoot.querySelector("#new-sql-draft-button").disabled = busy || active || !draft.value;
       document.getElementById("new-query-tool").disabled = busy || active;
     }
     for (const button of saveQueryButtons) {
-      if (button) button.disabled = active || !draft.value.trim();
+      if (button) button.disabled = active || !hasText;
     }
-    if (editorSummary) editorSummary.textContent = targetDescription(draft);
+    if (editorSummary) {
+      const summary = !hasText ? "Empty draft"
+        : selection ? (runnable ? "Selection ready" : "Selection is empty")
+        : !count ? "No statement found" : `${count} statement${count === 1 ? "" : "s"}`;
+      if (editorSummary.textContent !== summary) editorSummary.textContent = summary;
+    }
 
     if (active) {
       editorStatus.textContent = `${operationExecutionId ? "Fetching / exporting" : execution.status === "reserved" ? "Queued" : "Running"} · ${mode === "explicit" ? (transactionOpen(transaction) ? "transaction" : "write session") : "read-only"}`;
@@ -585,6 +616,18 @@ export function createSqlConsole({
       editorStatus.textContent = draft.selectionStart !== draft.selectionEnd
         ? "Run uses the selected text" : "Run uses the statement at the cursor";
     }
+  }
+
+  function updateControls() {
+    updateEditor();
+    const current = workspace();
+    const active = operationActive();
+    cancelButton.hidden = !active;
+    cancelButton.disabled = cancelling;
+    transactionsButton.disabled = !available();
+    draft.readOnly = active || busy;
+    if (queryTabs) queryTabs.inert = active || busy;
+    if (queryDrawerToggle) queryDrawerToggle.disabled = active || busy || !available(current);
     updateModeControls();
   }
 
@@ -652,7 +695,7 @@ export function createSqlConsole({
 
   function switchQuery(queryId) {
     if (queryId === activeQueryId || busy || operationActive()) return;
-    persistDraft();
+    captureDraft();
     activateQuery(queries.find(item => item.id === queryId));
   }
 
@@ -664,7 +707,7 @@ export function createSqlConsole({
 
   function addQuery() {
     if (busy || operationActive()) return;
-    persistDraft();
+    captureDraft();
     const query = createQuery(nextQueryName());
     queries.push(query);
     openQueryInEditor(query);
@@ -792,7 +835,7 @@ export function createSqlConsole({
 
   function openStoredQuery(item) {
     if (!activeQuery() || busy || operationActive()) return;
-    persistDraft();
+    captureDraft();
     const existing = queries.find(query => query.sql === item.sql);
     const query = existing || createQuery(tabName(queries, item.name), item.sql);
     if (!existing) queries.push(query);
@@ -946,7 +989,7 @@ export function createSqlConsole({
     });
   }
 
-  async function loadFirstPages(runGeneration) {
+  async function openResults(runGeneration) {
     const query = activeQuery();
     const newTabs = execution.results.map((source, index) => {
       const summary = { ...source, id: source.id || `${execution.id}_${index}`, statementIndex: source.statementIndex ?? index };
@@ -964,18 +1007,18 @@ export function createSqlConsole({
     query.resultTabs.push(...newTabs);
     query.activeResultTabId = newTabs[0]?.id || query.activeResultTabId;
     renderResults();
+    // PostgreSQL can first evaluate a managed SELECT at FETCH. Visit every
+    // live cursor in order, even when a different tab is visible. The view
+    // builds a grid only for the selected tab.
     for (const tab of newTabs) {
-      if (runGeneration !== generation) return;
-      if (!query.resultTabs.includes(tab)) continue;
       await paging.first(tab);
       if (runGeneration !== generation) return;
       if (elapsedTimer.running && execution.status === "succeeded" && tab.page && !tab.pageError) {
         finishElapsed("Time to first results");
       }
     }
-    if (runGeneration === generation && execution.status === "succeeded") {
-      const failure = newTabs.find(tab => tab.pageError)?.pageError;
-      if (elapsedTimer.running) finishElapsed(failure ? "Stopped after" : "Finished in");
+    if (elapsedTimer.running && execution.status === "succeeded") {
+      finishElapsed(newTabs.some(tab => tab.pageError) ? "Stopped after" : "Finished in");
     }
   }
 
@@ -997,7 +1040,39 @@ export function createSqlConsole({
     );
   }
 
-  async function poll(runGeneration) {
+  // A failed status read after a transfer must not authorize another write
+  // or discard a transaction. Reconcile first and let the user review it.
+  async function reconcileSession(onUnknown = null) {
+    const expected = generation;
+    busy = true;
+    updateControls();
+    let failure;
+    try {
+      await refreshTransaction(workspace(), expected);
+    } catch (error) {
+      failure = error;
+    }
+    if (expected !== generation) return;
+    busy = false;
+    updateControls();
+    const unknown = transaction?.status === "open" && transaction.transactionStatus === "unknown";
+    if (onUnknown && (failure || unknown)) return onUnknown(transaction);
+    if (failure) return onError(failure);
+    showToast(sessionUncertain(transaction)
+      ? "Session status is still unconfirmed. Check again before continuing."
+      : "Session refreshed. Review the transaction before continuing.");
+  }
+
+  function schedulePoll(runGeneration, attempt) {
+    const cancel = scheduleExecutionPoll(attempt, () => {
+      if (cancelPoll !== cancel) return;
+      cancelPoll = null;
+      return poll(runGeneration, attempt + 1);
+    });
+    cancelPoll = cancel;
+  }
+
+  async function poll(runGeneration, attempt = 0) {
     const current = workspace();
     if (!current || runGeneration !== generation || !execution) return;
     try {
@@ -1007,17 +1082,23 @@ export function createSqlConsole({
       if (runGeneration !== generation) return;
       if (mode === "explicit") await refreshTransaction(current, runGeneration);
       if (runGeneration !== generation) return;
+      const changed = execution.status !== receipt.status;
+      const reconnected = runInfo.phase === "unavailable";
+      if (reconnected) {
+        runInfo.phase = receipt.status;
+        showToast("Reconnected to execution.");
+      }
       execution = receipt;
       if (executionActive(receipt)) {
-        renderExecutionState();
-        pollTimer = globalThis.setTimeout(() => poll(runGeneration), POLL_INTERVAL_MS);
+        if (changed || reconnected) renderExecutionState();
+        schedulePoll(runGeneration, attempt);
         return;
       }
 
       // Only the poll consumes a terminal receipt. A Stop response is an
       // acknowledgement, and a late activity sample may still say reserved.
       busy = true;
-      void refreshOpenTransactions();
+      if (receipt.sessionId) void refreshOpenTransactions();
       const count = receipt.completedStatements ?? receipt.completedStatementIndexes?.length;
       const outcome = [
         count == null ? null : `${count} statement${count === 1 ? "" : "s"} completed`,
@@ -1028,14 +1109,14 @@ export function createSqlConsole({
       runInfo.notices = (receipt.notices || []).map(notice => typeof notice === "string" ? notice : notice.message || JSON.stringify(notice)).join("\n");
       finishActivity(receipt.status, outcome);
       if (receipt.status === "succeeded" || (receipt.sessionId && receipt.results?.length)) {
-        await loadFirstPages(runGeneration);
+        await openResults(runGeneration);
         if (runGeneration !== generation) return;
       }
       if (receipt.status !== "succeeded") {
         finishElapsed(receipt.status === "cancelled" ? "Cancelled after" : "Failed after");
         renderFailure(receipt);
       }
-      void refreshLibrary(current.id, runGeneration);
+      if (queryDrawer && !queryDrawer.hidden) void refreshLibrary(current.id, runGeneration);
     } catch (error) {
       if (runGeneration !== generation) return;
       setResultsSummary("Status unavailable");
@@ -1094,8 +1175,9 @@ export function createSqlConsole({
 
   async function run(all = false, explain = null, controlSql = null) {
     const current = workspace();
-    const source = controlSql ?? selectedSource(draft, all);
+    const source = controlSql ?? selectedSource(all);
     if (!available(current) || busy || operationActive() || !source) return;
+    if (sessionUncertain(transaction)) return reconcileSession();
     toggleQueryDrawer(false);
     if (typeof onRunStart === "function") onRunStart();
     stopPolling();
@@ -1142,7 +1224,7 @@ export function createSqlConsole({
       startMonitoring(execution.id);
       renderExecutionState();
       updateControls();
-      pollTimer = globalThis.setTimeout(() => poll(runGeneration), POLL_INTERVAL_MS);
+      schedulePoll(runGeneration, 0);
     } catch (error) {
       if (runGeneration !== generation) return;
       if (error instanceof ApiError && error.code === "console_settings_changed") settings = null;
@@ -1166,7 +1248,14 @@ export function createSqlConsole({
     try {
       if (execution?.sessionId && execution.id === id) await api.cancelRawSession(current.id, execution.sessionId);
       else await api.cancelConsoleExecution(current.id, id);
-      if (requestGeneration === generation && operationActive()) showToast("Console cancellation requested.");
+      if (requestGeneration === generation && operationActive()) {
+        showToast("Console cancellation requested.");
+        if (cancelPoll && execution?.id === id) {
+          cancelPoll();
+          cancelPoll = null;
+          void poll(requestGeneration);
+        }
+      }
     } catch (error) {
       if (requestGeneration === generation) onError(error);
     } finally {
@@ -1206,6 +1295,7 @@ export function createSqlConsole({
 
   async function releaseResultTabs(previousWorkspaceId, tabs) {
     if (!previousWorkspaceId || !tabs?.length) return;
+    for (const tab of tabs) view.forget(tab);
     await Promise.allSettled(tabs.filter(tab => tab.kind === "result" && !tab.rawSessionId).map(tab => (
       api.closeConsoleResult(previousWorkspaceId, tab.executionId, tab.summary.id)
     )));
@@ -1231,10 +1321,11 @@ export function createSqlConsole({
     if (!previousWorkspaceId || !previousExecution) return;
     if (previousExecution.sessionId) return;
     try {
-      if (!TERMINAL_EXECUTION_STATUSES.has(previousExecution.status)) {
-        await api.cancelConsoleExecution(previousWorkspaceId, previousExecution.id);
-      }
-      await Promise.all((previousExecution.results || []).map(summary => (
+      // A reservation can finish during cancellation and return new handles.
+      const receipt = executionActive(previousExecution)
+        ? await api.cancelConsoleExecution(previousWorkspaceId, previousExecution.id)
+        : previousExecution;
+      await Promise.all((receipt?.results ?? previousExecution.results ?? []).map(summary => (
         api.closeConsoleResult(previousWorkspaceId, previousExecution.id, summary.id)
       )));
     } catch (error) {
@@ -1284,27 +1375,44 @@ export function createSqlConsole({
     if (!supportsWrite || !available() || operationActive() || busy) return;
     const next = nextMode === "explicit" ? "explicit" : "managed_read";
     if (next === mode) return;
-    const leave = async () => {
+    if (next === "explicit") { mode = next; updateControls(); return; }
+    const expected = generation, session = transaction;
+    const leave = async reviewed => {
+      if (expected !== generation || reviewed !== transaction || busy || operationActive()) return;
       busy = true; updateControls();
       try {
-        if (sessionOpen(transaction)) await api.closeRawSession(workspaceId, transaction.id);
+        if (sessionOpen(reviewed)) await api.closeRawSession(workspaceId, reviewed.id);
+        if (expected !== generation) return;
         transaction = null;
         storeValue(consoleStorageKey(workspaceId, "raw-session-id"), null);
         mode = next;
-      } catch (error) { onError(error); }
-      finally { busy = false; updateControls(); }
+      } catch (error) { if (expected === generation) onError(error); }
+      finally { if (expected === generation) { busy = false; updateControls(); } }
     };
-    if (next === "managed_read" && transactionOpen(transaction)) {
-      if (typeof confirm === "function") confirm({ title: "Leave write session", message: "Closing this session rolls back its uncommitted transaction. Previously committed changes remain.", label: "Roll back and switch", tone: "danger", callback: leave });
+    if (sessionUncertain(session)) {
+      // A connection change can prevent status reads while the owner can
+      // still close the old session. Never infer that it is idle.
+      if (typeof confirm !== "function") return reconcileSession();
+      return reconcileSession(reviewed => {
+        if (reviewed?.id !== session.id) return;
+        confirm({
+          title: "Disconnect write session?",
+          message: "Session status could not be verified. Disconnecting rolls back any uncommitted changes. Previously committed changes remain.",
+          label: "Roll back and disconnect", tone: "danger", callback: () => leave(reviewed),
+        });
+      });
+    }
+    if (transactionOpen(session)) {
+      if (typeof confirm === "function") confirm({ title: "Leave write session", message: "Closing this session rolls back its uncommitted transaction. Previously committed changes remain.", label: "Roll back and switch", tone: "danger", callback: () => leave(session) });
       return;
     }
-    if (next === "managed_read") void leave();
-    else { mode = next; updateControls(); }
+    void leave(session);
   }
 
   function syncWorkspace(current) {
     const nextId = current?.id || null;
     if (nextId !== workspaceId) {
+      flushDraft();
       toggleQueryDrawer(false);
       const previousWorkspaceId = workspaceId;
       const previousExecution = execution;
@@ -1353,7 +1461,7 @@ export function createSqlConsole({
       transaction = null;
       busy = false;
       mode = "managed_read";
-      void releaseExecution(previousWorkspaceId, previousExecution);
+      if (executionActive(previousExecution)) void releaseExecution(previousWorkspaceId, previousExecution);
       void Promise.all(previousQueries.map(query => releaseResultTabs(previousWorkspaceId, query.resultTabs)));
       void rollbackAbandonedTransaction(previousWorkspaceId, previousTransaction);
       renderIdle();
@@ -1436,7 +1544,7 @@ export function createSqlConsole({
     activeQueryId = queries[0].id;
     draft.value = value;
     persistDraft();
-    void releaseExecution(workspaceId, previousExecution);
+    if (executionActive(previousExecution)) void releaseExecution(workspaceId, previousExecution);
     void rollbackAbandonedTransaction(workspaceId, previousTransaction);
     renderIdle();
     renderQueryTabs();
@@ -1474,12 +1582,15 @@ export function createSqlConsole({
   saveForm?.addEventListener("submit", event => void saveCurrentQuery(event));
   results.tabIndex = 0;
   for (const eventName of ["select", "selectionchange"]) {
-    draft.addEventListener(eventName, updateControls);
+    draft.addEventListener(eventName, updateEditor);
   }
-  draft.addEventListener("input", () => {
-    updateControls();
-    persistDraft();
+  draft.addEventListener("input", event => {
+    updateEditor(event);
     if (!workspaceId) hasPendingUnscopedDraft = true;
+    else if (queryTabs) {
+      activeQuery().sql = draft.value;
+      draftTimer ??= setTimeout(flushDraft, 250);
+    } else persistDraft();
   });
   draft.addEventListener("keydown", event => {
     if (event.isComposing || event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
@@ -1497,6 +1608,6 @@ export function createSqlConsole({
     run: () => run(false),
     runAll: () => run(true),
     cancel,
-    hasOpenTransaction: () => transactionOpen(transaction),
+    hasOpenTransaction: () => transactionOpen(transaction) || sessionUncertain(transaction),
   });
 }

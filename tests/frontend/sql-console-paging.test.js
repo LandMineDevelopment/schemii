@@ -13,13 +13,20 @@ class TestNode extends EventTarget {
     this.children = [];
     this.attributes = {};
     this.dataset = {};
-    this.classList = { add() {} };
+    this.style = {};
+    this.classList = { add() {}, toggle() {} };
     this.text = "";
     if (tag === "template") this.content = { firstElementChild: new TestNode("svg", ownerDocument) };
   }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   removeAttribute(name) { delete this.attributes[name]; }
-  before(node) { if (node.className === "sql-diagnostics") this.diagnostics = node; }
+  before(node) {
+    if (node.className === "sql-diagnostics") this.diagnostics = node;
+    if (node.className === "query-plan-actions") this.actions = node;
+  }
+  showModal() {}
+  close() { this.dispatchEvent(new Event("close")); }
+  remove() {}
   focus() { this.ownerDocument.activeElement = this; }
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
   append(...nodes) {
@@ -42,20 +49,29 @@ const page = (value, nextCursor = null) => ({
   columns: [{ name: "id", dataType: "integer" }], rows: [[value]], nextCursor,
 });
 
-function fixture(t, ids = ["one"], { withQueries = false } = {}) {
+function fixture(t, ids = ["one"], { withQueries = false, withWrite = false } = {}) {
   const frames = [], polls = [], requests = [], submissions = [], errors = [], panes = [];
-  const document = {
+  const document = Object.assign(new EventTarget(), {
     createElement: tag => new TestNode(tag, document),
     createDocumentFragment: () => document.createElement("fragment"),
     createTextNode: text => Object.assign(document.createElement("text"), { textContent: text }),
-  };
+  });
   const globals = { Node: TestNode, document, requestAnimationFrame: callback => frames.push(callback) };
+  if (withWrite) globals.addEventListener = () => {};
   for (const [name, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name);
     globalThis[name] = value;
     t.after(() => { if (original) Object.defineProperty(globalThis, name, original); else delete globalThis[name]; });
   }
-  t.mock.method(globalThis, "setTimeout", callback => { polls.push(callback); });
+  t.mock.method(globalThis, "setTimeout", (callback, delay) => {
+    const timer = { callback, delay };
+    polls.push(timer);
+    polls.sort((a, b) => a.delay - b.delay);
+    return timer;
+  });
+  t.mock.method(globalThis, "clearTimeout", timer => {
+    if (polls.includes(timer)) polls.splice(polls.indexOf(timer), 1);
+  });
   const results = Object.assign(document.createElement("div"), { clientHeight: 200, scrollHeight: 1000, scrollTop: 0 });
   const resultTabs = document.createElement("div"), runButton = document.createElement("button");
   const queryTabs = withQueries ? document.createElement("div") : null;
@@ -80,19 +96,31 @@ function fixture(t, ids = ["one"], { withQueries = false } = {}) {
     closeConsoleResult: async () => {},
     consoleResultExportUrl: () => "/export.csv",
   };
+  const confirmations = [], toasts = [];
+  const write = {};
+  if (withWrite) {
+    document.body = document.createElement("body");
+    draft.closest = () => null;
+    api.explainConsoleQuery = () => {};
+    write.writeModeToggleButton = document.createElement("button");
+    write.transactionStatus = document.createElement("span");
+    write.commitButton = document.createElement("button");
+    write.rollbackButton = document.createElement("button");
+    write.confirm = action => confirmations.push(action);
+  }
   const console = createSqlConsole({
-    api, results, resultTabs, runButton, draft, queryTabs, initialDraft: draft.value,
+    ...write, api, results, resultTabs, runButton, draft, queryTabs, initialDraft: draft.value,
     cancelButton: document.createElement("button"), editorStatus: document.createElement("p"),
-    getWorkspace: () => workspace, onError: error => errors.push(error), onPaneRequest: pane => panes.push(pane),
+    getWorkspace: () => workspace, showToast: message => toasts.push(message), onError: error => errors.push(error), onPaneRequest: pane => panes.push(pane),
   });
   console.syncWorkspace(workspace);
   const frame = async () => {
     for (const callback of frames.splice(0)) void callback();
     await settle();
   };
-  const poll = () => polls.shift()();
+  const poll = () => polls.shift().callback();
   return {
-    api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame, poll,
+    write, confirmations, toasts, api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame, poll, polls,
     activity: () => results.diagnostics.querySelector("summary").textContent,
     exportCsv: () => results.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Export complete result as CSV").click(),
     pin: () => resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Pin Result 1").click(),
@@ -288,7 +316,10 @@ test("a late reserved activity sample cannot replace a terminal receipt", async 
   const f = fixture(t);
   let respond;
   f.api.getConsoleActivity = () => new Promise(resolve => { respond = resolve; });
-  await f.run();
+  await f.console.run();
+  const status = f.polls.shift();
+  void f.poll(); // A slow receipt lets the activity request start.
+  await status.callback();
   respond({ phase: "reserved" });
   await settle();
   assert.match(f.activity(), /^succeeded/);
@@ -314,10 +345,11 @@ test("a pending CSV poll cannot replace another query's rejection", async t => {
   f.api.getConsoleActivity = activity;
   f.exportCsv();
   await settle();
+  const queued = f.polls[0].callback;
   f.queryTabs.querySelectorAll("[role]")[0].click();
   assert.match(f.activity(), /^failed/);
   now = 750;
-  await f.poll(); // Exercise even a callback already queued when the query changed.
+  await queued(); // Exercise even a callback already queued when the query changed.
   assert.match(f.activity(), /^failed/);
   assert.match(f.results.diagnostics.textContent, /Rejected/);
   assert.equal(activity.mock.callCount(), 1);
@@ -342,6 +374,7 @@ test("a CSV monitoring timeout restores the selected result and releases Stop", 
   assert.match(f.activity(), /^exporting/);
   now = 15001;
   await f.poll();
+  await settle();
   assert.equal(f.runButton.hidden, false);
   assert.match(f.activity(), /^failed/);
   assert.match(f.results.diagnostics.textContent, /Other result unavailable/);
@@ -441,4 +474,235 @@ test("back-to-back result arrow keys follow the focused tab in the same frame", 
     assert.equal(document.activeElement, target);
   }
   assert.deepEqual(f.rows(), ["one"]);
+});
+
+test("Run all fetches in order across tab changes, reuses grids and releases every result once", async t => {
+  const f = fixture(t, ["one", "two", "three", "four"]);
+  const first = [], closed = [];
+  let finishSecond;
+  const get = f.api.getConsoleResultPage;
+  f.api.getConsoleResultPage = (...args) => {
+    if (!args[3]) first.push(args[2]);
+    if (args[2] === "two") return new Promise(resolve => { finishSecond = resolve; });
+    return get(...args);
+  };
+  f.api.closeConsoleResult = async (_, execution, id) => closed.push(id);
+  const run = f.run();
+  await settle();
+  const grid = f.results.querySelector("tbody");
+  f.tab(2);
+  assert.deepEqual(first, ["one", "two"]);
+  finishSecond(page("two"));
+  await run;
+  assert.deepEqual(first, ["one", "two", "three", "four"]);
+  f.tab(0);
+  await f.scroll();
+  f.tab(2);
+  f.requests[0].resolve(page("last"));
+  await settle();
+  assert.deepEqual(f.rows(), ["three"]);
+  f.tab(0);
+  assert.equal(f.results.querySelector("tbody"), grid);
+  assert.deepEqual(f.rows(), ["one", "last"]);
+  f.console.reset();
+  assert.deepEqual(closed, ["one", "two", "three", "four"]);
+});
+
+test("a burst of edits flushes the latest draft on hide and before leaving the workspace", t => {
+  const f = fixture(t, ["one"], { withQueries: true });
+  const saved = [];
+  const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
+    setItem: (key, value) => saved.push([key, JSON.parse(value).queries[0].sql]),
+  } });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else delete globalThis.sessionStorage;
+  });
+  for (const sql of ["SELECT", "SELECT 2"]) {
+    f.draft.value = sql;
+    f.draft.dispatchEvent(new Event("input"));
+  }
+  assert.equal(f.polls.length, 1);
+  document.hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  f.draft.value = "SELECT 3";
+  f.draft.dispatchEvent(new Event("input"));
+  f.console.syncWorkspace(null);
+  assert.deepEqual(saved, [["schemii.sql.queries.ws", "SELECT 2"], ["schemii.sql.queries.ws", "SELECT 3"]]);
+  assert.equal(f.polls.length, 0);
+});
+
+test("hidden status checks resume once, back off and release the pending wait on Stop", async t => {
+  const f = fixture(t);
+  const running = { id: "execution", status: "running" };
+  let checks = 0, stopped = false;
+  f.api.getConsoleExecution = async () => {
+    checks++;
+    return stopped ? { ...running, status: "cancelled" } : running;
+  };
+  f.api.cancelConsoleExecution = async () => { stopped = true; return running; };
+  await f.console.run();
+  const initial = f.polls[0].delay;
+  document.hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(f.polls.length, 1);
+  assert.ok(f.polls[0].delay > initial);
+  document.hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(f.polls.length, 1);
+  assert.equal(f.polls[0].delay, 0);
+  await f.poll();
+  assert.ok(f.polls[0].delay > initial);
+  const stale = f.polls[0].callback;
+  await f.console.cancel();
+  await stale();
+  await settle();
+  assert.equal(checks, 2);
+  assert.equal(f.polls.length, 0);
+  assert.match(f.activity(), /^cancelled/);
+  assert.deepEqual(f.errors, []);
+});
+
+test("reconnecting to the same running status removes the failure without resubmitting", async t => {
+  const f = fixture(t);
+  const complete = f.api.getConsoleExecution;
+  f.api.getConsoleExecution = async () => { throw new Error("offline"); };
+  await f.run();
+  const reconnect = f.button("Reconnect to execution");
+  f.api.getConsoleExecution = async () => ({ id: "execution", status: "running" });
+  reconnect.click();
+  await settle();
+  assert.match(f.results.textContent, /PostgreSQL is executing/);
+  assert.match(f.toasts.at(-1), /Reconnected/);
+  assert.equal(f.button("Reconnect to execution"), undefined);
+  f.api.getConsoleExecution = complete;
+  await f.poll();
+  assert.deepEqual(f.rows(), ["one"]);
+  assert.equal(f.submissions.length, 1);
+});
+
+async function copyFixture(t, fetch) {
+  const f = fixture(t, [], { withWrite: true });
+  const session = { id: "session", status: "open", transactionStatus: "idle" };
+  f.api.createRawSession = async () => session;
+  f.api.closeRawSession = t.mock.fn(async () => {});
+  t.mock.method(globalThis, "fetch", fetch);
+  f.write.writeModeToggleButton.click();
+  f.console.setDraft("COPY foo FROM STDIN");
+  const copy = f.draft.actions.querySelectorAll("button").find(b => b.attributes["aria-label"] === "COPY file");
+  const closed = copy.onclick();
+  await settle();
+  const dialog = document.body.querySelector("dialog");
+  dialog.querySelector("input").files = [new Blob(["1"])];
+  return { f, session, copy, closed, dialog };
+}
+
+for (const outcome of ["intrans", undefined]) {
+  test(`COPY protects ${outcome ?? "unconfirmed"} changes after a failed final session read`, async t => {
+    const { f, session, closed, dialog } = await copyFixture(t, async (_, { method }) => {
+      if (method === "POST") return Response.json({ id: "ticket" });
+      if (method === "PUT") return Response.json({ id: "ticket", status: "succeeded", transactionStatus: outcome });
+      throw new Error("Session read failed");
+    });
+    f.api.getRawSession = t.mock.fn(async () => ({ ...session, transactionStatus: "intrans" }));
+    f.api.runRawSql = t.mock.fn(async () => {});
+    await dialog.querySelector("button").onclick();
+    assert.match(dialog.textContent, /Could not refresh session/);
+    dialog.close();
+    await closed;
+    assert.equal(f.console.hasOpenTransaction(), true);
+
+    if (!outcome) {
+      await f.console.run();
+      assert.equal(f.api.runRawSql.mock.callCount(), 0);
+      assert.equal(f.api.getRawSession.mock.callCount(), 1);
+    }
+    assert.match(f.write.transactionStatus.textContent, /changes uncommitted/);
+    f.write.writeModeToggleButton.click();
+    assert.equal(f.api.closeRawSession.mock.callCount(), 0);
+    assert.equal(f.confirmations[0].title, "Leave write session");
+    await f.confirmations[0].callback();
+    assert.deepEqual(f.api.closeRawSession.mock.calls[0].arguments, ["ws", "session"]);
+  });
+}
+
+test("an unreachable COPY session can be disconnected only after confirming rollback", async t => {
+  const { f, closed, dialog } = await copyFixture(t, async (_, { method }) => {
+    if (method === "POST") return Response.json({ id: "ticket" });
+    throw new Error("Connection lost");
+  });
+  await dialog.querySelector("button").onclick();
+  dialog.close();
+  await closed;
+  f.api.getRawSession = t.mock.fn(async () => {
+    throw new ApiError("Connection changed", { status: 409, code: "console_connection_changed" });
+  });
+  f.write.writeModeToggleButton.click();
+  await settle();
+  assert.equal(f.api.getRawSession.mock.callCount(), 1);
+  assert.equal(f.console.hasOpenTransaction(), true);
+  assert.equal(f.api.closeRawSession.mock.callCount(), 0);
+  assert.equal(f.confirmations.length, 1);
+  assert.match(f.confirmations[0].label, /roll back and disconnect/i);
+  await f.confirmations[0].callback();
+  assert.deepEqual(f.api.closeRawSession.mock.calls.map(call => call.arguments), [["ws", "session"]]);
+  assert.equal(f.console.hasOpenTransaction(), false);
+  assert.match(f.write.transactionStatus.textContent, /Read-only/);
+});
+
+test("COPY disconnect confirms only the latest open session with an unknown outcome", async t => {
+  const { f, session, closed, dialog } = await copyFixture(t, async (_, { method }) => {
+    if (method === "POST") return Response.json({ id: "ticket" });
+    if (method === "PUT") throw new Error("Connection lost");
+    return Response.json({ ...session, transactionStatus: "unknown" });
+  });
+  await dialog.querySelector("button").onclick();
+  dialog.close();
+  await closed;
+  const check = async (status, transactionStatus) => {
+    f.api.getRawSession = async () => ({ ...session, status, transactionStatus });
+    f.write.writeModeToggleButton.click();
+    await settle();
+  };
+  await check("open", "unknown");
+  assert.equal(f.confirmations.length, 1);
+  await check("running", "active");
+  assert.equal(f.confirmations.length, 1);
+  await f.confirmations[0].callback();
+  assert.equal(f.api.closeRawSession.mock.callCount(), 0);
+  await check("open", "unknown");
+  assert.equal(f.confirmations.length, 2);
+  assert.equal(f.api.closeRawSession.mock.callCount(), 0);
+  await f.confirmations[1].callback();
+  assert.deepEqual(f.api.closeRawSession.mock.calls.map(call => call.arguments), [["ws", "session"]]);
+  assert.match(f.write.transactionStatus.textContent, /Read-only/);
+});
+
+test("Stop keeps COPY disabled until the raw session has settled", async t => {
+  const calls = [];
+  const { f, session, copy, closed, dialog } = await copyFixture(t, async (url, { method, signal }) => {
+    calls.push(url.endsWith("/cancel") ? "cancel" : method);
+    if (method === "POST") return Response.json({ id: "ticket" });
+    if (method === "PUT") return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+    return Response.json({ ...session, status: "running", transactionStatus: "active" });
+  });
+  const [upload, download, stop, close] = dialog.querySelectorAll("button");
+  const transfer = upload.onclick();
+  await settle();
+  await stop.onclick();
+  await transfer;
+  assert.equal(upload.disabled, true);
+  assert.equal(download.disabled, true);
+  assert.equal(close.disabled, false);
+  assert.match(dialog.textContent, /check the transaction before another transfer/);
+  await download.onclick();
+  assert.deepEqual(calls, ["POST", "PUT", "cancel", "GET"]);
+  close.onclick();
+  await closed;
+  assert.equal(f.console.hasOpenTransaction(), true);
+  f.api.getRawSession = t.mock.fn(async () => session);
+  await copy.onclick();
+  assert.equal(f.api.getRawSession.mock.callCount(), 1);
+  assert.equal(f.console.hasOpenTransaction(), false);
 });

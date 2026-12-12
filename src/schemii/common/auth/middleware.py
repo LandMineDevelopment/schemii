@@ -13,6 +13,7 @@ from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.metadata.models import Principal
 from schemii.schemer.admission import run_native
 from .service import COOKIE, PRODUCT_CAPABILITIES, SCHEMER_AUTHOR, PROVISION_CAPABILITY
+from .sessions import SessionIdentity
 
 # The tailnet preview routes only to the canonical desktop port.
 CANONICAL_PORT = "8001"
@@ -71,6 +72,15 @@ def permits_api(path, method, capabilities):
     return False
 
 
+def _session_identity(service, token):
+    authorize = getattr(service, "authorize_session", None)
+    if authorize is not None:
+        return authorize(token)
+    # Alternate identity adapters expose the two individual checks.
+    user = service.resolve(token)
+    return SessionIdentity(user, service.capabilities(user["id"])) if user else None
+
+
 class AuthenticationMiddleware:
     """Authorize before dispatch and pass through body frames without re-streaming."""
 
@@ -113,15 +123,12 @@ class AuthenticationMiddleware:
         if path in PUBLIC:
             return None
         try:
-            user=await run_native(service.resolve,request.cookies.get(COOKIE))
+            identity = await run_native(_session_identity, service, request.cookies.get(COOKIE))
         except MetadataStorageUnavailableError as error:
             return metadata_storage_error_response(request, error)
-        if not user: return JSONResponse({'detail':'Sign in required'},status_code=401)
-        request.state.principal=Principal(user_id=user['id'],authentication_source='session')
-        try:
-            capabilities=await run_native(service.capabilities,user['id'])
-        except MetadataStorageUnavailableError as error:
-            return metadata_storage_error_response(request, error)
-        allowed=permits_api(path,request.method,capabilities)
+        if not identity: return JSONResponse({'detail':'Sign in required'},status_code=401)
+        request.state.principal = Principal(user_id=identity.user["id"], authentication_source="session")
+        request.state.session_identity = identity
+        allowed=permits_api(path,request.method,identity.capabilities)
         if not allowed: return JSONResponse({'detail':'Your role does not permit this action'},status_code=403)
         return None
