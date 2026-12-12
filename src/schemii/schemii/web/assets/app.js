@@ -81,7 +81,7 @@ import {
 } from "./request-coordinator.js";
 import { createMigrationReviewController } from "./migration-review.js";
 import { createSqlConsole } from "./sql-console.js";
-import { adaptWorkspaceActions, syncWorkspaceToolbar } from "./workspace-toolbar.js";
+import { adaptWorkspaceActions, bindToolScrolling, syncWorkspaceToolbar } from "./workspace-toolbar.js";
 import { createDesignEditorControllers } from "./design-editors.js";
 import { bindCanvasFitControl } from "./loading-controls.js";
 
@@ -418,7 +418,8 @@ elements.workspaceNamespace = workspaceNamespaceSelect.input;
 
 installProductNavigation(document.getElementById("product-navigation"), { activeProduct: "schemii" });
 initializeUi();
-const restoreToolbar = adaptWorkspaceActions(document.querySelector(".top-actions"), byId("workspace-file-actions"));
+const unbindScrolling = bindToolScrolling(elements.toolRail, byId("previous-tools"), byId("next-tools"));
+const unbindActions = adaptWorkspaceActions(document.querySelector(".top-actions"), byId("workspace-file-actions"));
 
 let inspectorPreferenceReady = false;
 const inspectorPane = new DockPane({
@@ -1016,15 +1017,15 @@ function updateDesignControls() {
   elements.createRelationshipButton.disabled = !designWorkspace || busy || !hasTargetKey;
   elements.createRelationshipButton.classList.toggle("active", authoring.relationshipAuthoring);
   elements.createRelationshipButton.setAttribute("aria-pressed", authoring.relationshipAuthoring ? "true" : "false");
-  elements.createRelationshipButton.title = authoring.relationshipAuthoring ? "Cancel relationship selection" : "Create relationship";
+  elements.createRelationshipButton.dataset.uiTooltip = authoring.relationshipAuthoring ? "Cancel relationship selection" : "Create relationship";
   elements.createKeyButton.disabled = !designWorkspace || busy || !state.design?.content.tables.length;
   elements.createKeyButton.classList.toggle("active", authoring.keyAuthoring);
   elements.createKeyButton.setAttribute("aria-pressed", authoring.keyAuthoring ? "true" : "false");
-  elements.createKeyButton.title = authoring.keyAuthoring ? "Cancel key selection" : "Create primary or unique key";
+  elements.createKeyButton.dataset.uiTooltip = authoring.keyAuthoring ? "Cancel key selection" : "Create primary or unique key";
   elements.createIndexButton.disabled = !designWorkspace || busy || !state.design?.content.tables.length;
   elements.createIndexButton.classList.toggle("active", authoring.indexAuthoring);
   elements.createIndexButton.setAttribute("aria-pressed", authoring.indexAuthoring ? "true" : "false");
-  elements.createIndexButton.title = authoring.indexAuthoring ? "Cancel index selection" : "Create index";
+  elements.createIndexButton.dataset.uiTooltip = authoring.indexAuthoring ? "Cancel index selection" : "Create index";
   elements.deleteTableButton.disabled = !selected || busy;
   elements.createViewButton.disabled = !designWorkspace || busy;
   elements.browseViewsTool.disabled = !designWorkspace || state.catalogLoading;
@@ -1043,18 +1044,18 @@ function updateDesignControls() {
   elements.undoDesignButton.disabled = !designWorkspace || busy || !state.designHistory?.canUndo;
   elements.redoDesignButton.disabled = !designWorkspace || busy || !state.designHistory?.canRedo;
   elements.resetDesignButton.disabled = !designWorkspace || busy || !state.designHistory?.canResetToBaseline;
-  elements.undoDesignButton.title = state.designHistory?.undo
+  elements.undoDesignButton.dataset.uiTooltip = state.designHistory?.undo
     ? `Undo: ${state.designHistory.undo.title}${state.designHistory.undo.crossesBaseline ? " · crosses the PostgreSQL baseline" : ""}`
     : "Nothing to undo";
-  elements.redoDesignButton.title = state.designHistory?.redo
+  elements.redoDesignButton.dataset.uiTooltip = state.designHistory?.redo
     ? `Redo: ${state.designHistory.redo.title}${state.designHistory.redo.crossesBaseline ? " · crosses the PostgreSQL baseline" : ""}`
     : "Nothing to redo";
-  elements.resetDesignButton.title = state.designHistory?.canResetToBaseline
+  elements.resetDesignButton.dataset.uiTooltip = state.designHistory?.canResetToBaseline
     ? `Reset desired design to ${state.designHistory.baseline.label}`
     : state.designHistory?.resetBlockedReason || "Design already matches its baseline";
-  elements.undoDesignButton.setAttribute("aria-label", elements.undoDesignButton.title);
-  elements.redoDesignButton.setAttribute("aria-label", elements.redoDesignButton.title);
-  elements.resetDesignButton.setAttribute("aria-label", elements.resetDesignButton.title);
+  elements.undoDesignButton.setAttribute("aria-label", elements.undoDesignButton.dataset.uiTooltip);
+  elements.redoDesignButton.setAttribute("aria-label", elements.redoDesignButton.dataset.uiTooltip);
+  elements.resetDesignButton.setAttribute("aria-label", elements.resetDesignButton.dataset.uiTooltip);
 }
 
 function workspaceStorage() {
@@ -1116,7 +1117,9 @@ function persistInspectorState(paneState) {
 
 function restoreCanvasView(workspaceId) {
   const preferences = readWorkspacePreferences(workspaceStorage(), workspaceId);
-  canvas.view = preferences.camera || DEFAULT_CANVAS_VIEW;
+  canvas.view = preferences.camera || (window.matchMedia("(max-width: 680px)").matches
+    ? { x: Math.min(-54, (window.innerWidth - canvas.measuredCardWidth) / 2 - 100), y: -78, zoom: 1 }
+    : DEFAULT_CANVAS_VIEW);
   return preferences;
 }
 
@@ -1193,6 +1196,7 @@ function updateHeader() {
   updateFitAvailability();
   const designWorkspace = isDesignWorkspace();
   elements.workspaceTitle.textContent = state.activeWorkspace ? workspaceLabel(state.activeWorkspace) : "No workspace open";
+  byId("workspace-identity").dataset.uiTooltip = elements.workspaceTitle.textContent;
   elements.runtimeDot.className = "status-dot";
   if (state.runtimeError) {
     elements.runtimeDot.classList.add("error");
@@ -1215,8 +1219,8 @@ function updateHeader() {
     || state.designSubmitting
     || state.historySubmitting
     || workspaceOperations.isMutating();
-  elements.refreshCatalogButton.title = designWorkspace ? "Refresh saved design" : "Refresh live catalog";
-  elements.refreshCatalogButton.setAttribute("aria-label", elements.refreshCatalogButton.title);
+  elements.refreshCatalogButton.dataset.uiTooltip = designWorkspace ? "Refresh saved design" : "Refresh live catalog";
+  elements.refreshCatalogButton.setAttribute("aria-label", elements.refreshCatalogButton.dataset.uiTooltip);
   elements.refreshViewsButton.disabled = state.catalogLoading;
   elements.createViewButton.disabled = !designWorkspace || state.catalogLoading || state.designSubmitting || state.layoutConflict;
   elements.reloadConflictButton.disabled = state.catalogLoading;
@@ -1230,7 +1234,7 @@ function updateHeader() {
     || state.designSubmitting
     || state.historySubmitting
     || tableEditor.hasDraft;
-  elements.reviewMigrationButton.title = migrationReview.available()
+  elements.reviewMigrationButton.dataset.uiTooltip = migrationReview.available()
     ? "Compare this saved design with its live PostgreSQL target"
     : "Migration review requires a database-backed design workspace";
   elements.inspectorEyebrow.textContent = designWorkspace ? "Edit designed table" : "Read-only table inspector";
@@ -1298,7 +1302,7 @@ function renderCatalogState() {
   }
   if (state.catalog && !state.catalog.tables.length) {
     if (isDesignWorkspace()) {
-      elements.catalogState.append(stateCard("+", "Start with a table", "Define your first columns. Changes stay in this design until you apply a migration.", "Create table", () => openDesignTableEditor()));
+      elements.catalogState.append(stateCard("+", "Start with a table", "Add the first columns to your design. Saving here leaves PostgreSQL unchanged.", "Create table", () => openDesignTableEditor()));
     } else {
       elements.catalogState.append(stateCard("0", "No live tables", `PostgreSQL reported no tables in ${state.catalog.namespace}.`, "Refresh catalog", refreshCatalog));
     }
@@ -1469,9 +1473,7 @@ async function updateWorkspaceDatabase() {
   const connection = connectionById(elements.workspaceConnection.value);
   const targeted = elements.workspaceMode.value === "postgres";
   const profileName = byId("workspace-profile-name");
-  profileName.textContent = connection && targeted ? connection.name : "";
-  profileName.hidden = !profileName.textContent;
-  elements.workspaceConnection.title = profileName.textContent;
+  profileName.textContent = connection?.name || "Select a PostgreSQL connection";
   elements.workspaceDatabase.textContent = connection ? connection.database : "Select a connection";
   workspaceNamespaceSelect.setOptions([]);
   workspaceNamespaceSelect.setValue("");
@@ -3128,6 +3130,18 @@ function bindEvents() {
   elements.undoDesignButton.addEventListener("click", () => executeDesignHistoryMove("undo"));
   elements.redoDesignButton.addEventListener("click", () => executeDesignHistoryMove("redo"));
   elements.resetDesignButton.addEventListener("click", requestDesignBaselineReset);
+  elements.tablesLayer.addEventListener("focusin", event => {
+    if (event.target.matches(":focus-visible") && canvas.revealElement(event.target)) scheduleCanvasViewPersistence();
+  });
+  elements.tablesLayer.addEventListener("click", event => {
+    const card = event.target.closest(".table-card.selected");
+    if (card && canvas.revealElement(card)) scheduleCanvasViewPersistence();
+  });
+  elements.tablesLayer.addEventListener("keydown", event => {
+    if (event.defaultPrevented && event.target.matches(".table-card") && canvas.revealElement(event.target)) {
+      scheduleCanvasViewPersistence();
+    }
+  });
   elements.zoomInButton.addEventListener("click", () => canvas.zoomBy(0.1));
   elements.zoomOutButton.addEventListener("click", () => canvas.zoomBy(-0.1));
   elements.zoomInButton.addEventListener("click", scheduleCanvasViewPersistence);
@@ -3368,7 +3382,8 @@ const authoring = createDesignAuthoring({
 window.addEventListener("pagehide", event => {
   if (event.persisted) return;
   tableBrowser.destroy();
-  restoreToolbar();
+  unbindActions();
+  unbindScrolling();
   connections.destroy();
   impact.destroy();
   authoring.destroy();

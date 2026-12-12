@@ -203,7 +203,7 @@
   .design-routine-source textarea { min-height: 290px; }
   .design-routine-preview { min-height: 220px; }
   .relationship-mapping-row { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
-  .span-2 { grid-column: span 1; }
+  .span-2, .span-3, .span-all { grid-column: 1; }
 }
 /* Keep essential schema authoring text at the shared form scale. */
 .workspace-form label,

@@ -38,7 +38,7 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
     const current = buttons.get(id);
     if (!current) return;
     current.setAttribute("aria-current", "true");
-    if (!root.hidden) current.scrollIntoView({ block: "nearest" });
+    if (!root.hidden && !panel.hidden && !root.contains(document.activeElement)) current.scrollIntoView({ block: "nearest" });
   }
 
   function filter() {
@@ -46,8 +46,9 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
     const list = document.createDocumentFragment();
     buttons.clear();
     for (const { table, id, name, columns } of entries) {
-      const column = name.includes(term) ? -1 : columns.findIndex(value => value.includes(term));
-      if (column < 0 && !name.includes(term)) continue;
+      const tableMatch = name.includes(term);
+      const column = tableMatch ? -1 : columns.findIndex(value => value.includes(term));
+      if (!tableMatch && column < 0) continue;
       const button = element("button", {
         type: "button", dataset: { tableId: id },
         attrs: { "aria-label": `Locate ${table.name}`, title: table.name },
@@ -99,6 +100,7 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
     }
   }, options);
   document.addEventListener("keydown", event => {
+    if (event.key !== "/" && event.key !== "Escape") return;
     if (panel.hidden || !entries.length || event.defaultPrevented || document.querySelector("dialog[open]")) return;
     if (event.key === "Escape" && root.contains(event.target)) {
       event.preventDefault();

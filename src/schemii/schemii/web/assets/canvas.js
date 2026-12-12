@@ -87,6 +87,14 @@ function keySymbol({ composite = false } = {}) {
   return svg;
 }
 
+function foreignSymbol() {
+  const svg = svgElement("svg", { viewBox: "0 0 20 20", "aria-hidden": "true" });
+  svg.append(svgElement("circle", { cx: 5, cy: 6, r: 2.5 }),
+    svgElement("circle", { cx: 15, cy: 14, r: 2.5 }),
+    svgElement("path", { d: "M7.5 6H10q2 0 2 2v4q0 2 1 2" }));
+  return svg;
+}
+
 function uniqueSymbol({ composite = false } = {}) {
   const svg = svgElement("svg", { viewBox: "0 0 12 12", "aria-hidden": "true" });
   svg.append(svgElement("path", composite
@@ -101,9 +109,9 @@ function badgeSymbol(descriptor) {
     attrs: { "aria-hidden": "true" },
     dataset: { uiTooltip: descriptor.label, uiTooltipTouch: "" },
   });
-  badge.append(descriptor.kind.includes("unique")
-    ? uniqueSymbol({ composite: descriptor.kind === "composite-unique" })
-    : keySymbol({ composite: descriptor.kind === "composite-foreign" }));
+  if (descriptor.kind.includes("unique")) badge.append(uniqueSymbol({ composite: descriptor.kind === "composite-unique" }));
+  else if (descriptor.kind === "foreign") badge.append(foreignSymbol());
+  else badge.append(keySymbol({ composite: descriptor.kind === "composite-foreign" }));
   if (descriptor.count > 1) badge.append(element("span", { className: "column-symbol-count", text: descriptor.count }));
   return badge;
 }
@@ -341,7 +349,7 @@ export class CatalogCanvas {
         glyph,
         element("strong", {
           text: table.name,
-          dataset: { changeObjectId: table.designId || "", changeField: "name", uiTooltip: table.name },
+          dataset: { changeObjectId: table.designId || "", changeField: "name", uiTooltipOverflow: table.name },
         }),
         element("small", { text: `${table.columns.length} ${table.columns.length === 1 ? "column" : "columns"}` }),
       );
@@ -366,7 +374,7 @@ export class CatalogCanvas {
           badges,
           element("span", {
             text: column.name,
-            dataset: { changeObjectId: column.designId || "", changeField: "name", uiTooltip: column.name, uiTooltipTouch: "" },
+            dataset: { changeObjectId: column.designId || "", changeField: "name", uiTooltipOverflow: column.name, uiTooltipTouch: "" },
           }),
           element("code", {
             text: displayType(column.dataType),
@@ -410,7 +418,7 @@ export class CatalogCanvas {
     }
     this.measureCardWidth();
     this.drawRelationships();
-    this.applyColumnAuthoringMode();
+    if (this.relationshipMode.enabled || this.keyMode.enabled || this.indexMode.enabled) this.applyColumnAuthoringMode();
   }
 
   setRelationshipMode({ enabled, source = null }) {
@@ -607,6 +615,24 @@ export class CatalogCanvas {
     this.onRelationshipVisibilityChanged(this.diagramRelationships.length, eligible.length);
   }
 
+  // Keyboard navigation must pan the stage, never the clipped host. Only read
+  // geometry on focus or activation, outside the incremental drag frame.
+  revealElement(element) {
+    if (this.drag || !element) return false;
+    const { right = 0, bottom = 0 } = this.getViewportInsets();
+    const viewport = this.canvas.getBoundingClientRect();
+    const bounds = element.getBoundingClientRect();
+    const offset = (start, end, low, high) => {
+      if (start < low || end - start > high - low) return low - start;
+      return Math.min(0, high - end);
+    };
+    const dx = offset(bounds.left, bounds.right, viewport.left + 12, viewport.right - right - 12);
+    const dy = offset(bounds.top, bounds.bottom, viewport.top + 12, viewport.bottom - bottom - 12);
+    if (!dx && !dy) return false;
+    this.view = { ...this.view, x: this.view.x + dx, y: this.view.y + dy };
+    return true;
+  }
+
   locateTable(id) {
     const position = this.positions.get(id);
     const table = this.tableById.get(id);
@@ -758,7 +784,7 @@ export class CatalogCanvas {
       const c1 = stacked ? outside : x1 + bend * direction;
       const c2 = stacked ? outside : x2 - bend * direction;
       const loop = stacked && y1 === y2 ? 32 : 0;
-      const data = `M ${x1} ${y1} C ${c1} ${y1-loop}, ${c2} ${y2+loop}, ${x2} ${y2}`;
+      const data = `M ${x1} ${y1} C ${c1} ${y1 - loop}, ${c2} ${y2 + loop}, ${x2} ${y2}`;
       let entry = this.relationshipElements.get(key);
       if (!entry) {
         const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
@@ -815,7 +841,6 @@ export class CatalogCanvas {
     this.interactive = interactive;
     this.canvas.classList.toggle("is-loading", !interactive);
     for (const card of this.cards.values()) card.setAttribute("aria-disabled", interactive ? "false" : "true");
-    this.applyColumnAuthoringMode();
   }
 
   startPan(event) {
@@ -858,11 +883,11 @@ export class CatalogCanvas {
     const minY = Math.min(...entries.map(item => item.y));
     const maxX = Math.max(...entries.map(item => item.x + item.width));
     const maxY = Math.max(...entries.map(item => item.y + item.height));
-    const mobile = window.matchMedia("(max-width: 680px)").matches;
+    const insets = this.getViewportInsets();
     const left = 24;
     const top = 24;
-    const right = mobile ? 18 : Math.max(20, Number(this.getViewportInsets().right) || 20);
-    const bottom = 24 + (this.getViewportInsets().bottom || 0);
+    const right = Math.max(24, Number(insets.right) || 0);
+    const bottom = 24 + (insets.bottom || 0);
     return this.viewport.fitBounds({ minX, minY, maxX, maxY }, {
       left,
       top,
