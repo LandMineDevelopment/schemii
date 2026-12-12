@@ -84,16 +84,16 @@ test("column bindings show only exact column predicates and survive save without
   const errors = []; page.on("pageerror", error => errors.push(error.message));
   await page.goto(`/schemoo?model=${modelId}`);
   await inspect(page, "certs");
-  const canvasColumn = (id, label) => page.locator(`[data-node-id="${id}"] .sc-column`).filter({ has: page.getByRole("checkbox", { name: `Expose ${label}`, exact: true }) });
-  await expect(canvasColumn("certs", "Certifications.effective_date").locator(".sc-column-filter")).toHaveAttribute("title", "Model filters: Certification date");
-  const markerIcon = canvasColumn("certs", "Certifications.effective_date").locator(".sc-column-filter svg");
+  const canvasColumn = column => page.locator(`[data-node-id="certs"] .sc-column[data-column-name="${column}"]`);
+  await expect(canvasColumn("effective_date").locator(".sc-column-filter")).toHaveAttribute("title", "Model filters: Certification date");
+  const markerIcon = canvasColumn("effective_date").locator(".sc-column-filter svg");
   await expect(markerIcon).toHaveCSS("fill", "none");
   await expect(markerIcon).not.toHaveCSS("stroke", "none");
   await expect(markerIcon).toHaveCSS("stroke", "rgb(131, 186, 255)");
   const nameStarts = await page.locator('[data-node-id="certs"] .sc-column-name').evaluateAll(names => names.map(name => name.getBoundingClientRect().left));
   expect(Math.max(...nameStarts) - Math.min(...nameStarts)).toBeLessThan(1);
   await expect(page.locator('[data-node-id="history"] .sc-column-filter')).toHaveCount(0);
-  await expect(canvasColumn("certs", "Certifications.expiration_date").locator(".sc-column-filter")).toHaveCount(0);
+  await expect(canvasColumn("expiration_date").locator(".sc-column-filter")).toHaveCount(0);
   const table = page.locator("#table-inspector");
   const before = await (await request.get(`/api/v1/schemoo/models/${modelId}`)).json();
   const plus = table.getByRole("button", { name: "Add filter to Certifications.expiration_date", exact: true });
@@ -114,7 +114,7 @@ test("column bindings show only exact column predicates and survive save without
   expect((await editor.boundingBox()).height).toBeLessThan(550);
   await page.screenshot({ path: `artifacts/schemoo-column-binding-editor-${testInfo.project.name}.png`, animations: "disabled" });
   await table.getByRole("button", { name: "Apply binding", exact: true }).click();
-  await expect(canvasColumn("certs", "Certifications.expiration_date").locator(".sc-column-filter")).toHaveAttribute("title", "Model filters: Certification date");
+  await expect(canvasColumn("expiration_date").locator(".sc-column-filter")).toHaveAttribute("title", "Model filters: Certification date");
   const expanded = table.getByRole("button", { name: "Show filters for Certifications.expiration_date", exact: true });
   await expect(expanded).toHaveAttribute("aria-expanded", "true");
   await expect(table.locator(".column-filter-predicate.matches-column:visible")).toHaveText("≥ [As of]");
@@ -158,7 +158,7 @@ test("column bindings show only exact column predicates and survive save without
   page.once("dialog", dialog => dialog.accept());
   await table.getByRole("button", { name: "Delete column binding", exact: true }).click();
   await expect(table.locator(".column-filter-editor")).toHaveCount(0);
-  await expect(canvasColumn("certs", "Certifications.expiration_date").locator(".sc-column-filter")).toHaveCount(0);
+  await expect(canvasColumn("expiration_date").locator(".sc-column-filter")).toHaveCount(0);
   await page.getByRole("button", { name: "Save model", exact: true }).click();
   await expect(page.locator("#draft-status")).toContainText("Saved");
   const deleted = await (await request.get(`/api/v1/schemoo/models/${modelId}`)).json();

@@ -232,6 +232,31 @@ test("keyboard focus pans to distant links and sources without editing the layou
   await expect(page.locator("#save-model")).toBeDisabled();
 });
 
+test("full-width inspectors skip the covered graph and restore keyboard focus", async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 839 });
+  await openFixture(page);
+  const area = page.locator("#canvas-area");
+  const model = page.locator("#show-model");
+  const header = page.locator(".sc-root .sc-node-header");
+  for (const [opener, first, close] of [
+    [model, "#model-tab", "#close-inspector"],
+    [header, "#close-table-inspector", "#close-table-inspector"],
+  ]) {
+    await opener.press("Enter");
+    await expect(area).toHaveJSProperty("inert", true);
+    await expect(page.locator(first)).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(page.locator("#delete-model")).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(page.locator(first)).toBeFocused();
+    await page.locator(close).press("Enter");
+    await expect(opener).toBeFocused();
+    await expect(area).toHaveJSProperty("inert", false);
+    await page.locator("#delete-model").press("Tab");
+    await expect(page.locator("#add-table")).toBeFocused();
+  }
+});
+
 test("a failed save revalidates the pending preview edit without another change", async ({ page }) => {
   await openFixture(page);
   await expect(page.locator("#run")).toBeEnabled();

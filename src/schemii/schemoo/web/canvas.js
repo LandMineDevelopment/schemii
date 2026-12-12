@@ -386,7 +386,12 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       }
       updatePreview();
     },
-    focusNode(id) { cardViews.get(id)?.card.querySelector(".sc-node-header")?.focus({ preventScroll: true }); },
+    focusSelection() {
+      const target = selection?.edge
+        ? edges.querySelector(`[data-edge-id="${CSS.escape(selection.edge)}"]`)
+        : cardViews.get(selection?.node)?.card.querySelector(".sc-node-header");
+      (target || host).focus({ preventScroll: true });
+    },
     center(id) {
       const node = getDraft().nodes.find(node => node.id === id);
       if (node) viewport.setView({ zoom: 1, x: (host.clientWidth - WIDTH) / 2 - node.x, y: (host.clientHeight - height(node)) / 2 - node.y });
