@@ -196,7 +196,7 @@ export function createDesignImpactController({
           local.dependencyImpactRootId = null;
           local.pendingDesignDeletion = null;
           // A resolved root still needs its own confirmation, in the same history group.
-        resolvedRoot = { rootId, options: pending?.objectId === rootId ? pending.options : {} };
+          resolvedRoot = { rootId, options: pending?.objectId === rootId ? pending.options : {} };
         }
       }
     } catch (error) {
