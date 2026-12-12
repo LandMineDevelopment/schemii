@@ -89,11 +89,12 @@ function fixture(t, ids = ["one"], { withQueries = false } = {}) {
     for (const callback of frames.splice(0)) void callback();
     await settle();
   };
+  const poll = () => polls.shift()();
   return {
-    api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame,
+    api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame, poll,
     activity: () => results.diagnostics.querySelector("summary").textContent,
     pin: () => resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Pin Result 1").click(),
-    run: async () => { await console.run(); await polls.shift()(); },
+    run: async () => { await console.run(); await poll(); },
     scroll: async () => {
       results.scrollTop = results.scrollHeight - results.clientHeight;
       results.dispatchEvent(new Event("scroll"));
@@ -293,6 +294,31 @@ test("a late reserved activity sample cannot replace a terminal receipt", async 
   const grid = f.results.querySelector("tbody");
   f.pin();
   assert.equal(f.results.querySelector("tbody"), grid);
+});
+
+test("a CSV monitoring timeout restores the selected result and releases Stop", async t => {
+  const f = fixture(t, ["one", "other"]);
+  f.api.getConsoleResultPage = async (_, execution, id) => {
+    if (id === "other") throw new Error("Other result unavailable");
+    return page(id);
+  };
+  await f.run();
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  f.api.consoleResultExportUrl = () => "/export.csv";
+  f.api.getConsoleActivity = async () => ({ phase: "exporting", cancellable: true });
+  f.results.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Export complete result as CSV").click();
+  await settle();
+  assert.equal(f.runButton.hidden, true);
+  f.tab(1);
+  f.api.getConsoleActivity = async () => { throw new Error("Monitor offline"); };
+  await f.poll();
+  assert.match(f.activity(), /^exporting/);
+  now = 15001;
+  await f.poll();
+  assert.equal(f.runButton.hidden, false);
+  assert.match(f.activity(), /^failed/);
+  assert.match(f.results.diagnostics.textContent, /Other result unavailable/);
 });
 
 test("Stop and the terminal poll create a single cancellation result", async t => {
