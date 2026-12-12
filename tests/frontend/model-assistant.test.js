@@ -42,6 +42,8 @@ class TestNode extends EventTarget {
   closest() { return null; }
   contains(node) { return this === node || this.querySelectorAll("*").includes(node); }
   focus() { this.ownerDocument.activeElement = this; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   setCustomValidity() {}
   scrollIntoView() {}
   getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, width: 200 }; }
@@ -79,7 +81,9 @@ async function fixture(t, { existing = true, create, message, chatRead } = {}) {
   await assistant.open();
   const input = document.body.querySelector("textarea"), form = document.body.querySelector("form"), notice = document.body.querySelector(".model-ai-notice");
   const edit = text => { input.value = text; input.dispatchEvent(new Event("input")); };
-  return { assistant, requests, input, notice, edit, document,
+  const button = label => document.body.querySelectorAll("button").find(node =>
+    node.getAttribute("aria-label") === label || node.textContent === label);
+  return { assistant, requests, input, notice, edit, document, button,
     submit(text) { edit(text); return form.onsubmit({ preventDefault() {} }); },
     async switchTo(id) { subject = id; await assistant.subjectChanged(); },
   };
@@ -294,8 +298,58 @@ test("hidden polls are cancelled and a fresh denial on resume clears the transcr
   globalThis.fetch = async () => new Response("{}", { status: 403 });
   hide(false);
   await new Promise(resolve => setTimeout(resolve, 0));
-  assert.equal(f.document.body.querySelector(".model-ai-operation"), null);
+  assert.ok(!f.document.body.querySelector(".model-ai-operation"));
   pending.resolve(new Response(JSON.stringify({ ...conversation("A"), status: "working" })));
   await settle();
   assert.equal(f.document.body.querySelector(".model-ai-status").textContent, "Unavailable");
+});
+
+test("a provider outage cannot mask a later denial of the selected chat", async t => {
+  const f = await fixture(t, { chatRead: () => ({ ...conversation("A"), activity: [{ operation: "private" }] }) });
+  const fetch = globalThis.fetch, denied = deferred();
+  globalThis.fetch = (path, options) => path.endsWith("/chat-A") ? denied.promise
+    : path.includes("/ai/status") ? Promise.resolve(new Response("{}", { status: 503 })) : fetch(path, options);
+  const reopening = f.assistant.open();
+  await settle();
+  denied.resolve(new Response("{}", { status: 403 }));
+  await reopening; await settle();
+  assert.ok(!f.document.body.querySelector(".model-ai-operation"));
+});
+
+test("revocation while editing invalidates Save without writing account defaults", async t => {
+  const f = await fixture(t, { chatRead: () => ({ ...conversation("A"), status: "working", turnId: "t" }) });
+  f.button("Assistant settings").onclick();
+  const save = f.button("Save settings");
+  await until(() => !save.disabled);
+  const fetch = globalThis.fetch;
+  globalThis.fetch = (path, options) => path.endsWith("/chat-A")
+    ? Promise.resolve(new Response("{}", { status: 403 })) : fetch(path, options);
+  f.document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  save.onclick(); await settle();
+  assert.equal(f.requests.some(request => request.method === "PUT"), false);
+  assert.equal(save.disabled, true);
+});
+
+test("settings finish with a single provider read when the working turn fails", async t => {
+  let reads = 0;
+  const f = await fixture(t, { chatRead: () => ({ ...conversation("A"), revision: ++reads, status: reads === 1 ? "working" : "failed", turnId: "t" }) });
+  f.button("Assistant settings").onclick();
+  await settle();
+  assert.equal(f.button("Save settings").disabled, false);
+  assert.equal(f.requests.filter(request => request.path.endsWith("/ai/status")).length, 2);
+});
+
+test("history can recover from an expired chat and send to its replacement", async t => {
+  const f = await fixture(t, { chatRead: id => conversation("A", id) });
+  const fetch = globalThis.fetch;
+  globalThis.fetch = (path, options) => path.endsWith("/chat-A")
+    ? Promise.resolve(new Response("{}", { status: 404 }))
+    : path.includes("/chats?") ? Promise.resolve(Response.json({ chats: [{ id: "chat-new", title: "Replacement" }] })) : fetch(path, options);
+  await f.assistant.open();
+  f.button("Conversation history").onclick();
+  await until(() => f.button("Replacement"));
+  await f.button("Replacement").onclick();
+  await f.submit("Hello");
+  assert.ok(f.requests.some(request => request.path.endsWith("/chats/chat-new/messages")));
 });

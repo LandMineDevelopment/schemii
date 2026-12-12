@@ -131,7 +131,7 @@ export function createProductAssistant({
       modelState = { runtime, choice, effort, value: modelSelect.value, reasoning: reasoningSelect.value };
     }
   }
-  let permissionEditor = null;
+  let permissionEditor = null, editorRequest = 0, resourcesReady = false;
   function modelProblem() { return modelIssue(runtime, available, selected()); }
   function updateSend() {
     send.disabled = busy || loadFailed || active(chat) || !hasContext() || !sourceReady() || Boolean(modelProblem()) || !input.value.trim();
@@ -147,10 +147,10 @@ export function createProductAssistant({
     cancel.hidden = !running; cancel.disabled = busy;
     if (modelSelect.disabled !== (busy || loadFailed)) modelSelect.disabled = busy || loadFailed;
     settingsButton.disabled = permissions.disabled = busy;
-    reasoningSelect.disabled = busy || running || reasoningSelect.options.length <= 1;
-    settingsReasoning.disabled = busy || running || settingsReasoning.options.length <= 1;
+    reasoningSelect.disabled = busy || loadFailed || running || reasoningSelect.options.length <= 1;
+    settingsReasoning.disabled = busy || loadFailed || running || settingsReasoning.options.length <= 1;
     fresh.disabled = busy || running || !hasContext() || (!chat && !sourceReady()) || loadFailed || Boolean(modelProblem()); history.disabled = busy || !hasContext();
-    saveSettings.disabled = busy || !permissionEditor;
+    saveSettings.disabled = busy || loadFailed || !permissionEditor;
     if (settingsDialog.open) permissionEditor?.setBusy(busy);
     if (chat?.pending) messages.querySelectorAll(".model-ai-approval button").forEach(control => { control.disabled = busy; });
     const permitted = new Set(chat?.availableActions || getAvailableActions?.(settings?.actions || []) || (settings?.actions || []).map(action => action.id));
@@ -275,7 +275,7 @@ export function createProductAssistant({
     renderStream();
     if (follow) scroll.scrollTop = scroll.scrollHeight;
   }
-  async function accept(next) {
+  async function accept(next, { checkingProviders = false } = {}) {
     const adopted = allowEmptySubject && !contextId && next?.[subjectKey] && next.id === chat?.id;
     if (!next || (next[subjectKey] !== contextId && !adopted)) return;
     if (next.id === chat?.id && next.revision < chat.revision) return;
@@ -315,7 +315,7 @@ export function createProductAssistant({
       if (message) tell(message);
     }
     schedule();
-    if (newlyFailed) await guard(refreshProviders);
+    if (newlyFailed && !checkingProviders) await guard(refreshProviders);
   }
   function stopPolling() {
     clearTimeout(pollTimer);
@@ -329,7 +329,7 @@ export function createProductAssistant({
     pollTimer = setTimeout(async () => {
       if (ticket !== generation || pollRequest) return;
       const request = pollRequest = new AbortController();
-      try { await refresh(request.signal); }
+      try { await refresh({ signal: request.signal }); }
       catch {
         if (request.signal.aborted || ticket !== generation || chat?.status !== "working") return;
         setAssistantStatus(status, "Disconnected");
@@ -341,18 +341,33 @@ export function createProductAssistant({
     if (document.hidden) stopPolling();
     else if (opened && chat?.status === "working") schedule(0);
   });
+  function invalidateEditor(message) {
+    editorRequest++;
+    permissionEditor = null;
+    permissionList.replaceChildren();
+    providers.replaceChildren();
+    saveSettings.disabled = true;
+    settingsStatus.textContent = message;
+  }
   function clearDenied(error) {
-    if (![401, 403, 404].includes(error.status)) return;
+    if (![401, 403, 404, 410].includes(error.status) &&
+        !["report_access_ambiguous", "report_connection_changed", "report_source_mismatch", "model_source_changed"].includes(error.code)) return;
     stopPolling();
+    invalidateEditor(error.message);
+    if (historyDialog.open && error.status !== 404) {
+      historyRequest++;
+      historyBody.replaceChildren(el("p", error.message, "model-ai-failure"));
+    }
+    providerRequest++;
     chat = null; loadFailed = true;
     render();
   }
-  async function refresh(signal) {
+  async function refresh({ signal, checkingProviders = false } = {}) {
     if (!chat) return;
     const id = chat.id, ticket = generation;
     try {
       const next = await requestJson(`${api}/chats/${encodeURIComponent(id)}`, { signal });
-      if (!signal?.aborted && generation === ticket && chat?.id === id) await accept(next);
+      if (!signal?.aborted && generation === ticket && chat?.id === id) await accept(next, { checkingProviders });
     } catch (error) {
       if (signal?.aborted || generation !== ticket || chat?.id !== id) return;
       clearDenied(error);
@@ -372,6 +387,7 @@ export function createProductAssistant({
     const id = subject(); if (!hasContext()) { tell(`Open or create a saved ${subjectLabel} to start a conversation.`); return; }
     const ticket = ++generation; contextId = id;
     stopPolling();
+    resourcesReady = false;
     if (chat?.[subjectKey] !== id) chat = null;
     async function readChat() {
       let chatId = chat?.id;
@@ -382,14 +398,25 @@ export function createProductAssistant({
       }
       if (chatId) return requestJson(`${api}/chats/${encodeURIComponent(chatId)}`);
     }
-    const [nextSettings, nextRuntime, next] = await Promise.all([
+    // A provider outage must never mask a later chat denial. Clear sensitive
+    // content immediately, and retain successful setup reads for history recovery.
+    const [prefs, status, snapshot, sources] = await Promise.allSettled([
       requestJson(`${api}/settings`), requestJson(aiStatusPath(productLabel.toLowerCase(), id)),
-      readChat(), loadSources(ticket, id),
+      readChat().catch(error => {
+        if (ownsContext(ticket, id)) clearDenied(error);
+        throw error;
+      }), loadSources(ticket, id),
     ]);
     if (!ownsContext(ticket, id)) return;
-    settings = nextSettings; runtime = nextRuntime;
-    if (next) await accept(next);
+    settings = prefs.value; runtime = status.value;
+    const failure = [prefs, status, sources].find(result => result.status === "rejected");
+    resourcesReady = !failure;
+    if (snapshot.status === "rejected") throw snapshot.reason;
+    const denied = [prefs, status, sources].find(result => [401, 403].includes(result.reason?.status));
+    if (denied) { clearDenied(denied.reason); throw denied.reason; }
+    if (snapshot.value) await accept(snapshot.value, { checkingProviders: true });
     else populateModels();
+    if (failure) throw failure.reason;
   }
   async function open() {
     opened = true; panel.classList.add("open"); panel.inert = false; panel.setAttribute("aria-hidden", "false"); trigger.setAttribute("aria-expanded", "true");
@@ -408,7 +435,6 @@ export function createProductAssistant({
     catch (error) {
       if (ownsContext(ticket, id)) {
         loadFailed = true;
-        clearDenied(error);
         if (chat) tell(error.message, true);
       }
     }
@@ -424,7 +450,7 @@ export function createProductAssistant({
     try {
       const next = await requestJson(`${api}/chats/${encodeURIComponent(id)}/${action}`, { method: "POST", body: { ...body, expectedRevision: chat.revision } });
       if (ticket === generation && chat?.id === id) await accept(next);
-    } catch (error) { if (ticket === generation && chat?.id === id) { tell(error.message, true); await guard(refresh); } }
+    } catch (error) { if (ticket === generation && chat?.id === id) { clearDenied(error); tell(error.message, true); await guard(refresh); } }
     finally { if (ticket === generation) { busy = false; controls(); } }
   }
   input.addEventListener("input", () => { draftRevision++; updateSend(); });
@@ -449,6 +475,7 @@ export function createProductAssistant({
     } catch (error) {
       if (!ownsSubmission()) return;
       if (draft === draftRevision && !input.value) input.value = submittedDraft;
+      clearDenied(error);
       tell(error.message, true); await guard(refresh);
     } finally {
       if (submission?.ticket === ticket) submission = null;
@@ -456,7 +483,9 @@ export function createProductAssistant({
     }
   };
   async function savePreferences(values, message, dialog = false) {
-    const ticket = generation, id = subject();
+    if (busy || loadFailed) return;
+    const ticket = generation, id = subject(), chatId = chat?.id;
+    const current = () => ownsContext(ticket, id) && chat?.id === chatId && !loadFailed;
     busy = true; controls();
     if (dialog) settingsStatus.textContent = "Saving…";
     try {
@@ -464,17 +493,18 @@ export function createProductAssistant({
         const next = await requestJson(`${api}/chats/${encodeURIComponent(chat.id)}/preferences`, {
           method: "PUT", body: { ...values, expectedRevision: chat.revision },
         });
-        if (!ownsContext(ticket, id)) return;
+        if (!current()) return;
         await accept(next);
-        if (!ownsContext(ticket, id)) return;
+        if (!current()) return;
       }
       const saved = await requestJson(`${api}/settings`, { method: "PUT", body: values });
-      if (!ownsContext(ticket, id)) return;
+      if (!current()) return;
       settings = saved;
       if (dialog) settingsDialog.close();
       tell(message);
     } catch (error) {
-      if (!ownsContext(ticket, id)) return;
+      if (!current()) return;
+      clearDenied(error);
       if (dialog) settingsStatus.textContent = error.message;
       else tell(error.message, true);
     } finally {
@@ -502,28 +532,31 @@ export function createProductAssistant({
   };
 
   async function showSettings() {
-    settingsDialog.showModal(); settingsStatus.textContent = "Loading settings…";
-    permissionEditor = null; permissionList.replaceChildren(); providers.replaceChildren();
-    saveSettings.disabled = true;
-    const request = ++providerRequest, id = subject();
+    settingsDialog.showModal();
+    invalidateEditor("Loading settings…");
+    const request = editorRequest, id = subject();
+    const current = () => settingsDialog.open && request === editorRequest && id === subject();
     try {
       if (!settings || !runtime || loadFailed) await loadCurrentContext();
       else {
-        const ticket = generation;
+        const ticket = generation, provider = ++providerRequest;
         const [next] = await Promise.all([
-          requestJson(aiStatusPath(productLabel.toLowerCase(), id)), refresh(),
+          requestJson(aiStatusPath(productLabel.toLowerCase(), id)), refresh({ checkingProviders: true }),
         ]);
-        if (!ownsContext(ticket, id) || request !== providerRequest) return;
-        runtime = next;
+        if (!ownsContext(ticket, id) || !current()) return;
+        if (provider === providerRequest) runtime = next;
       }
-      if (!settingsDialog.open || request !== providerRequest || id !== subject()) return;
+      if (!current()) return;
       if (loadFailed) { settingsStatus.textContent = "Could not load settings. Refresh the assistant and try again."; return; }
       populateModels();
       populateScopedReasoningOptions(settingsReasoning, runtime, selected(), chat?.reasoningEffort || settings?.reasoningEffort || "default", active(chat));
       renderProviders(); renderPermissions();
       settingsStatus.textContent = active(chat) ? "Saving permissions stops the current turn and clears its pending batch. Send a follow-up to continue with the new permissions." : "";
     } catch (error) {
-      if (request === providerRequest && id === subject()) settingsStatus.textContent = error.message;
+      if (current()) {
+        if ([401, 403].includes(error.status)) clearDenied(error);
+        settingsStatus.textContent = error.message;
+      }
     }
   }
   function renderPermissions() {
@@ -535,7 +568,7 @@ export function createProductAssistant({
     controls();
   }
   function persistSettings() {
-    if (busy || !permissionEditor) return;
+    if (busy || loadFailed || !permissionEditor) return;
     const modes = { ...(chat?.modes || settings?.modes || {}), ...Object.fromEntries([...permissionList.querySelectorAll("select[data-action]")].map(control => [control.dataset.action, control.value])) };
     const choice = selected();
     return savePreferences({
@@ -618,11 +651,16 @@ export function createProductAssistant({
           try {
             const next = await requestJson(`${api}/chats/${encodeURIComponent(item.id)}`);
             if (!current() || !ownsContext(ticket, id)) return;
+            if (next.id !== item.id || next[subjectKey] !== id) return;
+            if (resourcesReady) { loadFailed = false; tell(); }
             await accept(next);
             if (!current() || !ownsContext(ticket, id) || chat?.id !== item.id) return;
             historyDialog.close(); input.value = ""; input.focus(); controls();
           } catch (error) {
-            if (current() && ownsContext(ticket, id)) historyBody.append(el("p", error.message, "model-ai-failure"));
+            if (current() && ownsContext(ticket, id)) {
+              if (chat?.id === item.id || error.status !== 404) clearDenied(error);
+              if (current()) historyBody.append(el("p", error.message, "model-ai-failure"));
+            }
           } finally {
             if (ownsContext(ticket, id)) schedule();
           }
@@ -630,12 +668,23 @@ export function createProductAssistant({
         const remove = button(`Delete ${item.title || "conversation"}`, async () => {
           if (!confirm(`Delete “${item.title || "this conversation"}” and its saved messages? This cannot be undone.`)) return;
           remove.disabled = true;
-          try { await requestJson(`${api}/chats/${encodeURIComponent(item.id)}`, { method: "DELETE" }); if (chat?.id === item.id) { generation++; chat = null; stopPolling(); populateModels(); render(); } if (current()) await showHistory(); } catch (error) { historyBody.append(el("p", error.message, "model-ai-failure")); remove.disabled = false; }
+          try {
+            await requestJson(`${api}/chats/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+            if (chat?.id === item.id) { generation++; chat = null; stopPolling(); populateModels(); render(); }
+            if (current()) await showHistory();
+          } catch (error) {
+            if (!current()) return;
+            if (chat?.id === item.id || error.status !== 404) clearDenied(error);
+            if (current()) historyBody.append(el("p", error.message, "model-ai-failure"));
+            remove.disabled = false;
+          }
         }, "delete");
         historyBody.append(element("article", {}, [element("div", {}, [openChat, el("small", `${item.aiModelId || ""}${item.id === chat?.id ? " · Current" : ""}${item.updatedAt ? ` · ${new Date(item.updatedAt).toLocaleString()}` : ""}`)]), remove]));
       }
       if (!historyBody.children.length) historyBody.append(el("p", `No saved conversations for this ${subjectLabel} yet.`));
-    } catch (error) { if (current()) historyBody.replaceChildren(el("p", error.message, "model-ai-failure")); }
+    } catch (error) {
+      if (current()) { clearDenied(error); historyBody.replaceChildren(el("p", error.message, "model-ai-failure")); }
+    }
   }
   window.addEventListener("beforeunload", () => { stopPolling(); clearTimeout(loginTimer); });
   return {
