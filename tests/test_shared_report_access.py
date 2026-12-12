@@ -375,6 +375,36 @@ def report_api(shared):
         yield shared
 
 
+def test_library_batches_exact_grants_after_owned_reports_without_opening_sources(report_api, monkeypatch):
+    report = report_api
+    repo = report.services.dashboards
+    body = DashboardCreate(name="Empty", model_id=report.model.id, model_revision=1)
+    owned = repo.create("viewer", body)
+    second = repo.create("admin", body)
+    deleted = repo.create("admin", body)
+    repo.delete("admin", deleted.id, 1)
+    grants = [dict(report.grant, dashboard_id=deleted.id), dict(report.grant, owner_id="other"),
+              dict(report.grant, dashboard_id=second.id), report.grant, dict(report.grant, role_id="other"),
+              dict(report.grant, owner_id="viewer", dashboard_id=owned.id)]
+    report.auth.dashboard_grants = lambda actor: grants
+    monkeypatch.setattr(repo, "get", lambda *args: pytest.fail("per-grant document read"))
+    url = "/api/v1/schemer/dashboards"
+    entries = report.client.get(url + "?summary=true").json()["dashboards"]
+    assert entries == [{"id": d.id, "name": d.name, "tileCount": len(d.tiles)}
+                       for d in (owned, second, report.dashboard)]
+    library = report.client.get(url).json()["dashboards"]
+    assert library[0] == document(owned)
+    assert library[1:] == [
+        {"id": second.id, "name": "Empty", "revision": 1, "tiles": []},
+        {"id": report.dashboard.id, "name": "Sales", "revision": 1,
+         "tiles": [{"id": "sales", "title": "Sales", "kind": "detail"}]},
+    ]
+    report.auth.capabilities = lambda actor: ["schemer:access"]
+    grants.clear()
+    assert report.client.get(url + "?summary=true").json() == {"dashboards": []}
+    assert not report.uses
+
+
 def test_shared_context_serializes_only_dashboard_controls_and_preserves_owner_document(report_api):
     report = report_api
     library = report.client.get("/api/v1/schemer/dashboards")
@@ -395,14 +425,41 @@ def test_shared_context_serializes_only_dashboard_controls_and_preserves_owner_d
                     "defaultValue": ["East"], "domain": {"hasLabel": True}}],
         "conditions": [{"operator": "in", "parameterId": "region"}]}]
     assert fixed["alternatives"][0]["conditions"] == [{"fixed": True}]
+    paired = report.url + "/context?includeDashboard=true"
+    report.uses.clear()
+    assert report.client.get(paired).json() == {**context, "dashboard": dashboard.json()}
+    assert report.uses == [(SCHEMII_CONNECTION_OWNER_ID, report.grant["connection_id"])]
     report.readable.remove(("sales", "name"))
     assert report.client.get(report.url + "/context").json()["model"]["definition"]["scopes"] == [fixed]
+    restricted = report.client.get(paired).json()
+    assert restricted["model"]["definition"]["scopes"] == [fixed]
+    assert restricted["dashboard"]["selections"] == {}
 
     report.actor = "admin"
     owner = report.client.get(report.url + "/context").json()
     assert owner["permissions"]["edit"] and owner["model"] == document(report.model)
+    owner_dashboard = report.client.get(report.url)
+    assert report.client.get(paired).json() == {**owner, "dashboard": owner_dashboard.json()}
     assert report.services.models.get("admin", report.model.id) == report.model
-    assert "private_predicate" in report.client.get(report.url).text
+    assert "private_predicate" in owner_dashboard.text
+
+
+def test_paired_direct_link_checks_current_grants_and_unpublished_model(report_api):
+    report = report_api
+    url = report.url + "/context?includeDashboard=true"
+    report.services.models.update("admin", report.model.id, ModelUpdate(
+        name="Sales", expected_revision=1, definition=report.model.definition))
+    stale = report.client.get(url).json()
+    assert stale["model"]["revision"] == 2 and stale["dashboard"]["modelRevision"] == 1
+    assert stale["model"]["definition"]["scopes"] == [] and stale["dashboard"]["selections"] == {}
+    grants = [report.grant, dict(report.grant, role_id="west", connection_id=report.model.connection_id)]
+    report.auth.dashboard_grants = lambda actor: grants
+    assert report.client.get(url).json()["error"]["code"] == "report_access_ambiguous"
+    grants.clear()
+    assert report.client.get(url).status_code == 404
+    grants.append(report.grant)
+    report.services.dashboards.delete("admin", report.dashboard.id, 1)
+    assert report.client.get(url).status_code == 404
 
 
 def test_dashboard_and_assistant_apply_current_grants_to_fields_and_saved_choices(report_api):

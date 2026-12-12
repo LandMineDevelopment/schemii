@@ -1,6 +1,8 @@
 """Model-driven report planning and bounded execution."""
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from typing import Annotated
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemoo.routes import api_errors
 from .models import ReportQuery
@@ -31,7 +33,8 @@ from pydantic import Field
 from schemii.schemoo.models import Contract, ScopeSelection
 from schemii.common.api.errors import ApiProblem
 from .dashboard_routes import dashboard_errors, report_planning
-from .viewer import check_viewer_parameter, parameter_lookup_errors, viewer_control, viewer_planning, viewer_scopes
+from .viewer import (check_viewer_parameter, parameter_lookup_errors, project_viewer_dashboard,
+                     viewer_control, viewer_planning, viewer_scopes)
 from .streaming import viewer_plan
 from .tile_queries import DashboardPlanning, tile_plan
 from .access import prepare_dashboard, owned_report_services
@@ -182,7 +185,9 @@ async def export_report(body: ReportQuery, request: Request,
 
 @router.get("/dashboards/{dashboard_id}/context")
 def dashboard_context(dashboard_id: str, request: Request,
-                      principal: Principal = Depends(get_current_principal)):
+                      principal: Principal = Depends(get_current_principal),
+                      include_dashboard: Annotated[bool, Query(alias="includeDashboard")] = False):
+    """Optionally include the selected dashboard using this context's authorization and catalog."""
     from schemii.schemoo.service import load_model, model_catalog, document
     with dashboard_errors():
         dashboard, services, permissions = prepare_dashboard(request, principal.user_id, dashboard_id)
@@ -194,9 +199,15 @@ def dashboard_context(dashboard_id: str, request: Request,
             source = document(model)
         else:
             source = model.model_dump(include={"id", "name", "database", "namespace", "revision"})
-            scopes = viewer_scopes(model, dashboard, catalog)
+            if include_dashboard:
+                dashboard, scopes = project_viewer_dashboard(model, dashboard, catalog)
+            else:
+                scopes = viewer_scopes(model, dashboard, catalog)
             source["definition"] = {"scopes": [viewer_control(model, scope) for scope in scopes]}
-        return {"model": source, "catalog": catalog, "permissions": permissions}
+        context = {"model": source, "catalog": catalog, "permissions": permissions}
+        if include_dashboard:
+            context["dashboard"] = dashboard
+        return context
 
 
 from schemii.schemoo.routes import ParameterValuesRequest
