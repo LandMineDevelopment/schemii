@@ -158,6 +158,18 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   chartPane.append(element('header', { className: 'expanded-pane-header' }, [element('div', {}, [chartTitle, chartStatus]), chartActions]), chartBody, chartFooter);
   detailPane.append(element('header', { className: 'expanded-pane-header' }, [element('div', {}, [detailTitle, chips, detailStatus]), detailActions]), detailBody, detailFooter);
   dialog.append(chartPane, detailPane);
+  dialog.onkeydown = event => {
+    if (event.key !== 'Tab' || event.defaultPrevented) return;
+    // Without an export footer the active mark or cell may be the final
+    // focusable element. Wrap both directions within the current panes.
+    const stops = [...dialog.querySelectorAll('button:enabled, select:enabled, [tabindex="0"]')]
+      .filter(node => node.getClientRects().length);
+    const first = stops[0], last = stops.at(-1);
+    if (event.target === (event.shiftKey ? first : last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    }
+  };
   const unsubscribe = cache.subscribe(scheduleMain);
   dialog.onclose = () => {
     document.removeEventListener('visibilitychange', onVisibilityChange);
