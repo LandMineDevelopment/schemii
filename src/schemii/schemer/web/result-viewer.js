@@ -3,6 +3,9 @@ import { element } from '#common/dom.js';
 import { createIconButton, downloadContent } from '#common/ui.js';
 import { renderVisualization } from './visualizations.js';
 import { csvContent } from './report-state.js';
+function startedAt(value) {
+  return value ? ' · Started ' + new Date(value).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' }) : '';
+}
 function icon(name, label, callback) { const button = createIconButton({ icon: name, label, className: 'ui-button' }); button.onclick = callback; return button; }
 export function openSql(plan, title = 'Executed SQL') {
   const dialog = element('dialog', { className: 'ui-dialog sql-dialog', attrs: { 'aria-label': title } });
@@ -120,7 +123,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     const position = scrollPosition(chartBody), result = cache.snapshot();
     renderVisualization(chartBody, tile, result, { modelId, onDrill: !canDrill || tile.kind === 'detail' ? null : showDetails });
     gridInteractions(chartBody, result); appendStreamStatus(chartBody, result); restoreScroll(chartBody, position);
-    chartStatus.textContent = `${resultCount(tile, result)}${cache.snapshotAt ? ` · Started ${new Date(cache.snapshotAt).toLocaleString()}` : ''}`;
+    chartStatus.textContent = resultCount(tile, result) + startedAt(cache.snapshotAt);
     footer(chartFooter, cache);
   }
   function renderDetails() {
@@ -142,7 +145,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     }
     const warning = data.plan?.warnings?.some(w => w.includes('repeat') || w.includes('DISTINCT'));
     detailStatus.textContent = resultCount({ kind: 'detail' }, data)
-      + (data.snapshotAt ? ` · Started ${new Date(data.snapshotAt).toLocaleString()}` : '')
+      + startedAt(data.snapshotAt)
       + (warning ? ' · Related or repeated rows may differ from the measure count' : '');
     footer(detailFooter, detailCache);
   }

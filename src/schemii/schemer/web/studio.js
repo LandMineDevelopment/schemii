@@ -323,7 +323,10 @@ async function verifyScope(view, signal) {
   if (!next || next.id !== dashboard.id || next.ownerId !== dashboard.ownerId || next.revision !== dashboard.revision
     || next.modelId !== dashboard.modelId || next.modelRevision !== dashboard.modelRevision
     || context.model?.id !== model.id || context.model.revision !== model.revision
-    || context.model.connectionId !== model.connectionId || context.catalog?.fingerprint !== catalog?.fingerprint
+    || context.model.connectionId !== model.connectionId || !context.catalog
+    || ['connectionId', 'connectionRevision', 'database', 'namespace', 'fingerprint'].some(key => context.catalog[key] !== catalog[key])
+    // Live column privileges can change without changing the schema fingerprint.
+    || JSON.stringify(context.catalog.tables) !== JSON.stringify(catalog.tables)
     || JSON.stringify(context.model.definition.scopes) !== JSON.stringify(model.definition.scopes)
     || ['edit', 'export', 'drill'].some(key => context.permissions?.[key] !== permissions[key])) throw sourceChanged();
 }
@@ -420,6 +423,8 @@ function clearView() {
 }
 function revoke(error, id = dashboard?.id) {
   const expired = error.status === 401 || ['session_expired', 'authentication_required'].includes(error.code);
+  // A list read started before a denial cannot reintroduce the old name.
+  if (libraryRequest) libraryRequest.revokedId = id;
   if (expired) {
     libraryRequest?.abort();
     $('library-notice').replaceChildren();
@@ -440,7 +445,7 @@ function revoke(error, id = dashboard?.id) {
 }
 
 async function openDashboard(id, refresh = false) {
-  if (session.signal.aborted || contextRequest?.dashboardId === id && !contextRequest.signal.aborted) return;
+  if (session.signal.aborted || (contextRequest?.dashboardId === id && !contextRequest.signal.aborted)) return;
   if (Date.now() < retryAt) {
     retryMessage('Reports are busy. Try again shortly.', () => openDashboard(id, refresh));
     return;
@@ -482,7 +487,7 @@ async function openDashboard(id, refresh = false) {
   } catch (error) {
     if (controller.signal.aborted || contextRequest !== controller) return;
     if (lostAccess(error)) { revoke(error, id); return; }
-    const text = error.busy ? 'Reports are busy. Your filters are unchanged.'
+    const text = error.busy ? 'Reports are busy. Try again shortly.'
       : refresh ? error.message : `The source model could not be loaded. ${error.message}`;
     retryMessage(text, () => {
       if (refresh) { if (dashboard === origin) void refreshDashboard(); }
@@ -671,7 +676,7 @@ async function readLibrary(selectFirst = false) {
   try {
     const result = await reportRead(API + '?summary=true', { signal: controller.signal });
     if (controller.signal.aborted || session.signal.aborted) return;
-    library = result.dashboards;
+    library = result.dashboards.filter(item => item.id !== controller.revokedId);
     renderLibrary();
     if (selectFirst && !dashboard && !contextRequest && !deferredOpen) {
       if (library.length) void openDashboard(library[0].id);
