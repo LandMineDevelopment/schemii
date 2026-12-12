@@ -49,7 +49,7 @@ function groupedAccess(access) {
 }
 
 export function editSubject(
-  { users, roles, resources, editor, go, removed, dbName, roleSummary, appNames, signal, actor, policies },
+  { users, roles, resources, editor, go, removed, dbName, roleSummary, appNames, signal, actor, refreshAccess, policies },
   kind,
   subject,
   selectedConnection,
@@ -120,6 +120,7 @@ export function editSubject(
     : direct;
   const access = accessEditor(accessValue, resources, { selectedConnection });
   const originalMembers = new Set(subject?.user_ids);
+  let includedActor = originalMembers.has(actor);
   const memberships = (isRole ? users : roles).map((item) => ({
     item,
     ...check(
@@ -198,6 +199,16 @@ export function editSubject(
       savedId = result.id || savedId;
       password.input.value = '';
       password.input.required = false;
+      const affectsActor = isRole ? includedActor || payload.user_ids.includes(actor) : savedId === actor;
+      if (isRole) includedActor = payload.user_ids.includes(actor);
+      if (affectsActor && !signal.aborted) {
+        try {
+          await refreshAccess();
+        } catch (error) {
+          if (error.status === 401) throw error;
+          throw new Error(`Permissions saved. Could not refresh your account. Review pending AI changes before retrying: ${error.message}`);
+        }
+      }
       try {
         if (!signal.aborted) await ai?.save(savedId);
       } catch (error) {
@@ -205,7 +216,6 @@ export function editSubject(
           `The ${kind} and its app/database permissions were saved. Some AI changes remain unsaved: ${error.message}. Retry Save to finish, or cancel to leave the saved changes in place.`,
         );
       }
-      return isRole ? originalMembers.has(actor) || payload.user_ids.includes(actor) : savedId === actor;
     },
   );
 
@@ -318,7 +328,7 @@ export function editSubject(
               method: 'DELETE',
             });
             await removed(returnTo, isRole ? 'Role deleted.' : 'Account removed.',
-              isRole ? originalMembers.has(actor) : subject.id === actor);
+              isRole ? includedActor : subject.id === actor);
           },
         }),
       false,

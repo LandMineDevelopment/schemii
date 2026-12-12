@@ -332,12 +332,49 @@ test('Save refuses to silently discard an open unstaged policy editor', async ({
   expect(state.writes).toHaveLength(0);
 });
 
+test('a late provider test cannot supersede a replacement connection', async ({ page }) => {
+  const state = await fixture(page);
+  state.shared.sourceConnected = true;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route('**/ai/shared-codex/test', async route => {
+    await gate;
+    await route.fulfill({ json: { connected: true, models: [] } });
+  });
+  await page.route('**/ai/shared-codex/credential', route => route.fulfill({ json: {} }));
+  await page.goto('/admin#ai');
+  const started = page.waitForRequest('**/ai/shared-codex/test');
+  await page.getByRole('button', { name: 'Test shared Codex connection' }).click();
+  await started;
+  const saved = page.getByText('Shared Codex connection saved.');
+  const finished = page.waitForResponse('**/ai/shared-codex/test');
+  try {
+    await page.getByRole('button', { name: 'Replace shared Codex connection' }).click();
+    await expect(saved).toBeVisible();
+  } finally {
+    release();
+  }
+  await (await finished).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(saved).toBeVisible();
+  expect(state.reads.filter(path => path === 'ai/shared-codex')).toHaveLength(2);
+});
+
 test('partial AI save reports completed work and retries only remaining policy', async ({page}) => {
   const state = await fixture(page,{failSecondAi:true});
+  state.role.user_ids.push(state.user.id);
+  await page.route('**/auth/me', route => route.fulfill({
+    json: { user: state.user, is_admin: true, capabilities: state.role.capabilities },
+  }));
   await page.goto('/admin#roles/role_admin_fixture');
+  await page.getByLabel('Schemoo — semantic models').check();
+  const destination = page.locator('#account-navigation a[href="/schemoo"]');
+  await expect(destination).toHaveCount(0);
   await stagePolicy(page,'minimal'); await stagePolicy(page,'high');
   await page.getByRole('button',{name:'Save role',exact:true}).click();
   await expect(page.getByRole('alert')).toContainText('permissions were saved');
+  await expect(destination).toHaveCount(1);
+  await expect(page.locator('#account-mobile-navigation a[href="/schemoo"]')).toHaveCount(1);
   await expect(page.getByText(/Pending addition/)).toHaveCount(1);
   expect(state.shared.roleGrants.map(g=>g.reasoningEffort)).toEqual(['minimal']);
   await page.getByRole('button',{name:'Save role',exact:true}).click();

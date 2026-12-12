@@ -90,6 +90,17 @@ export async function loadAdministration(main, account, updateNavigation) {
     heading.focus({ preventScroll: true });
   }
 
+  async function refreshAccess() {
+    // The permission write is durable even if a later policy write fails.
+    navigationStale = true;
+    const { signal } = controller;
+    const updated = await currentAccount();
+    if (signal.aborted) return;
+    if (!updated.is_admin || updated.user.id !== account.user.id) return leaveAdministration();
+    updateNavigation(updated);
+    navigationStale = false;
+  }
+
   async function finish(route, result, refreshAccount = false) {
     if (disposed) return;
     dirty = saving = false;
@@ -126,8 +137,8 @@ export async function loadAdministration(main, account, updateNavigation) {
       status.textContent = 'Saving changes…';
       error.textContent = '';
       try {
-        const refreshAccount = await onSave();
-        await finish(returnTo, { users: 'User saved.', roles: 'Role saved.', databases: 'Database profile saved.' }[returnTo], refreshAccount);
+        await onSave();
+        await finish(returnTo, { users: 'User saved.', roles: 'Role saved.', databases: 'Database profile saved.' }[returnTo]);
       } catch (e) {
         if (disposed) return;
         if (e.status === 401) return leaveAdministration(401);
@@ -178,19 +189,14 @@ export async function loadAdministration(main, account, updateNavigation) {
     const name = SECTIONS.find(([key]) => key === tab)?.[1] || 'section';
     body.replaceChildren(el('p', { text: `Loading ${name}…`, attrs: { role: 'status' } }));
     try {
-      const [data, module, updated] = await Promise.all([
+      const [data, module] = await Promise.all([
         readSection(tab, id, mode, signal),
         tab === 'ai' ? import('./admin-providers.js')
           : id && tab === 'databases' ? import('./admin-databases.js')
           : id && (tab === 'users' || tab === 'roles') ? import('./admin-subjects.js') : null,
-        navigationStale && currentAccount(),
+        navigationStale && refreshAccess(),
       ]);
       if (signal.aborted) return;
-      if (updated) {
-        if (!updated.is_admin || updated.user.id !== account.user.id) return leaveAdministration();
-        updateNavigation(updated);
-        navigationStale = false;
-      }
       const { users, roles, managed } = data;
       const totals = { users: users?.length, roles: roles?.length, databases: managed?.connections.length };
       for (const anchor of navigation.children) {
@@ -236,7 +242,7 @@ export async function loadAdministration(main, account, updateNavigation) {
     };
     const roleSummary = role => `${appNames(role) || 'No apps'} · ${role.connections.map(dbName).join(', ') || 'No database'}`;
     const context = { users, roles, resources, body, page, editor, go, dbName, roleSummary, appNames, policies,
-      signal, actor: account.user.id, removed: (...args) => !signal.aborted && finish(...args) };
+      signal, actor: account.user.id, refreshAccess, removed: (...args) => !signal.aborted && finish(...args) };
     const unavailable = () => page('Record unavailable', 'Choose another record or reload the list.', button('Reload', () => render(currentRoute)));
     if (id && (tab === 'users' || tab === 'roles')) {
       if (subject === undefined) return unavailable();

@@ -224,3 +224,25 @@ test("arrow navigation moves focus without rewriting the list or changing the co
   assert.equal(control.input.attributes["aria-activedescendant"], undefined);
   control.destroy();
 });
+
+test("catalog replacement preserves a pending search and restores the latest selection on Escape", async () => {
+  const documentRef = selectDocument();
+  let resolve;
+  const refresh = new Promise(done => { resolve = done; });
+  const control = createSearchableSelect({
+    documentRef, options: ["one"], value: "one", onOpen: () => refresh,
+  });
+  control.input.focus();
+  control.input.value = "th";
+  control.input.dispatchEvent(new Event("input"));
+  control.setOptions(["two", "three"]);
+  control.setValue("two");
+  resolve();
+  await new Promise(done => setImmediate(done));
+  assert.equal(control.input.value, "th");
+  const options = documentRef.body.children[0].querySelectorAll();
+  assert.deepEqual(options.map(node => node.children[0].children[0].textContent), ["three"]);
+  control.input.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+  assert.equal(control.input.value, "two");
+  control.destroy();
+});

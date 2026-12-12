@@ -89,6 +89,7 @@ export function createSearchableSelect({
   let open = false;
   let destroyed = false;
   let dispatchingCommit = false;
+  let searching = false;
   let refreshPromise = null;
   let refreshError = "";
   const displayValue = () => displayLabel
@@ -273,6 +274,7 @@ export function createSearchableSelect({
   };
 
   function close({ restore = false } = {}) {
+    searching = false;
     if (restore) {
       input.value = displayValue();
       input.setCustomValidity("");
@@ -323,7 +325,7 @@ export function createSearchableSelect({
       refreshError = error?.message || "Could not check available models.";
     }).finally(() => {
       refreshPromise = null;
-      if (open && !destroyed) show({ showAll: input.value === displayValue() });
+      if (open && !destroyed) show({ showAll: !searching });
     });
     render(input.value, { showAll: true });
     position();
@@ -337,6 +339,7 @@ export function createSearchableSelect({
   input.addEventListener("click", () => { if (!open) show({ showAll: true }); });
   input.addEventListener("input", event => {
     event.stopPropagation();
+    searching = true;
     setValidity();
     show();
   });
@@ -424,17 +427,17 @@ export function createSearchableSelect({
       available = normalizeSearchableSelectOptions(nextOptions);
       const exact = matchingSearchableSelectOption(available, committed);
       committed = exact?.value ?? "";
-      input.value = displayValue();
+      if (!open || !searching) input.value = displayValue();
       setValidity();
       if (!available.length && !onOpen) close();
-      else if (open && !refreshPromise) show({ showAll: true });
+      else if (open && !refreshPromise) show({ showAll: !searching });
     },
     setValue(nextValue) {
       const exact = matchingSearchableSelectOption(available, nextValue);
       committed = exact?.value ?? "";
-      input.value = displayValue();
+      if (!open || !searching) input.value = displayValue();
       setValidity();
-      if (open && !refreshPromise) show({ showAll: true });
+      if (open && !refreshPromise) show({ showAll: !searching });
     },
     setLabel(nextLabel) {
       const accessibleLabel = String(nextLabel || label);
