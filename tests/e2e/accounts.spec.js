@@ -104,21 +104,30 @@ test('dashboard search tracks only assigned connections and cannot save a role',
   expect(state.writes).toHaveLength(0);
 });
 
-test('successful sign-out clears dirty administration without a departure prompt', async ({ page }) => {
-  const state = await fixture(page);
-  await page.goto('/admin#roles/role_admin_fixture');
-  await page.getByLabel('Role name').fill('Pending name');
+test('sign-out clears dirty administration in both tabs before navigation', async ({ page, context }) => {
+  const peer = await context.newPage();
+  const prompts = [], states = [];
+  for (const tab of [page, peer]) {
+    states.push(await fixture(tab));
+    await tab.goto('/admin#roles/role_admin_fixture');
+    await tab.getByLabel('Role name').fill('Pending name');
+    tab.on('dialog', dialog => { prompts.push(dialog.type()); return dialog.dismiss(); });
+    await tab.evaluate(() => window.addEventListener('beforeunload', () => {
+      sessionStorage.setItem('cleared', String(!document.querySelector('.admin-workspace, .accounts-header')));
+    }, { once: true }));
+  }
   // Keep the shared test session valid for other tests.
   await page.route('**/api/v1/auth/logout', route => route.fulfill({ json: { ok: true } }));
-  await page.route('**/api/v1/auth/status', route => route.fulfill({ json: { enabled: true, authenticated: false } }));
-  const prompts = [];
-  page.on('dialog', dialog => { prompts.push(dialog.type()); return dialog.dismiss(); });
+  await context.route('**/api/v1/auth/status', route => route.fulfill({ json: { enabled: true, authenticated: false } }));
   const menu = page.locator('#account-mobile-navigation summary');
   if (await menu.isVisible()) await menu.click();
   await page.getByRole('button', { name: 'Sign out' }).click();
-  await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
+  for (const tab of [page, peer]) {
+    await expect(tab.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
+    expect(await tab.evaluate(() => sessionStorage.getItem('cleared'))).toBe('true');
+  }
   expect(prompts).toEqual([]);
-  expect(state.writes).toHaveLength(0);
+  for (const state of states) expect(state.writes).toHaveLength(0);
 });
 
 test('cancel and section navigation protect pending edits', async ({page}) => {

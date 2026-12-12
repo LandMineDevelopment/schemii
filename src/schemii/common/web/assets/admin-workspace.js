@@ -35,10 +35,10 @@ function stylesheet() {
 export async function loadAdministration(main) {
   document.title = 'Administration · Schemii';
   let dispose = () => {};
-  // Both sign-out controls emit this after the session is revoked, before navigating.
-  window.addEventListener('schemii:logout', () => {
+  // A peer can replace this session as well as revoke it. Clear before navigation.
+  window.addEventListener('schemii:sessionchange', () => {
     dispose();
-    document.body.replaceChildren(el('p', { text: 'Signed out.', attrs: { role: 'status' } }));
+    document.body.replaceChildren(el('p', { text: 'Session changed.', attrs: { role: 'status' } }));
   }, { once: true });
   async function reload(message = '') {
     dispose();

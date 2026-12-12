@@ -2,12 +2,20 @@ import { safeReturnPath } from './login-return.js';
 import { requestJson } from './http.js';
 let pending;
 const channel = typeof window !== 'undefined' && typeof BroadcastChannel === 'function' ? new BroadcastChannel('schemii-session') : null;
+function clearSession() {
+  sessionStorage.clear();
+  window.dispatchEvent(new Event('schemii:sessionchange'));
+}
 if (typeof window !== 'undefined') {
-  if (channel) channel.onmessage = () => { sessionStorage.clear(); location.reload(); };
+  if (channel) channel.onmessage = ({ data }) => {
+    if (data !== 'changed') return;
+    clearSession();
+    location.reload();
+  };
   window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 }
 export function sessionChanged() {
-  sessionStorage.clear();
+  clearSession();
   channel?.postMessage('changed');
 }
 export function currentAccount() {
