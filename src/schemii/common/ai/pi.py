@@ -9,8 +9,11 @@ import time
 from urllib.request import Request, urlopen
 
 from schemii.common.admin_config import AiPolicy
+from schemii.common.ai.authorization import (
+    read_instance_grants,
+    role_has_instance_scope as role_has_instance_scope,
+)
 from schemii.common.ai.context import compact_tool_context
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.metadata.limit_events import LimitEventNotice
 
 
@@ -52,22 +55,6 @@ class PiReply:
     tool_calls: tuple[tuple[str, dict], ...]
     assistant_message: dict | None = None
     tool_call_ids: tuple[str, ...] = ()
-
-
-def role_has_instance_scope(role, product, connection_owner_id, connection_id):
-    """A role's AI permission must share its app and managed profile authority."""
-    if f"{product}:access" not in role.get("capabilities", ()):
-        return False
-    if connection_id is None:
-        return product == "schemii" and connection_owner_id is None
-    if connection_owner_id != SCHEMII_CONNECTION_OWNER_ID:
-        return False
-    if any(grant["owner_id"] == connection_owner_id and grant["connection_id"] == connection_id
-           and grant["allow_authoring"] for grant in role.get("connections", ())):
-        return product != "schemer" or "schemer:author" in role.get("capabilities", ())
-    return product == "schemer" and any(
-        grant["connection_owner_id"] == connection_owner_id and grant["connection_id"] == connection_id
-        for grant in role.get("dashboards", ()))
 
 
 class PiRuntime:
@@ -195,33 +182,38 @@ class PiRuntime:
     def credential_id(provider_id):
         return {"openai-codex": "codex-prototype", "openai": "openai"}.get(provider_id)
 
-    def _effective_instance_grants(self, owner, provider_id, scope=None):
-        """Resolve direct and assigned role grants in the application authority."""
+    @staticmethod
+    def _instance_scope(zen_scope):
+        scope = zen_scope() if callable(zen_scope) else None
+        if not isinstance(scope, tuple) or len(scope) != 3:
+            raise PiError("instance_access_denied", status=403)
+        return scope
+
+    def _status_grants(self, owner, zen_scope, selected):
         if self.instance_store is None:
-            return []
-        if self.auth and self.auth.enabled and not self.auth.user(owner):
-            return []
-        capabilities = set(self.auth.capabilities(owner)) if self.auth and self.auth.enabled else None
-        direct = self.instance_store.list_grants(provider_id)
-        roles = {}
-        if self.auth and self.auth.enabled:
-            with self.auth.store.transaction() as state:
-                roles = {role_id: role for role_id, role in state["roles"].items()
-                         if owner in role["user_ids"]}
-        result = []
-        for grant in direct:
-            grant_scope = (grant["product"], grant["connectionOwnerId"], grant["connectionId"])
-            if (grant["userId"] == owner and (scope is None or grant_scope == scope)
-                    and (capabilities is None or f"{grant['product']}:access" in capabilities)):
-                result.append({**grant, "source": "user"})
-        for grant in self.instance_store.list_role_grants(provider_id):
-            grant_scope = (grant["product"], grant["connectionOwnerId"], grant["connectionId"])
-            role = roles.get(grant["roleId"])
-            if role and (scope is None or grant_scope == scope) and role_has_instance_scope(role, *grant_scope):
-                result.append({**grant, "source": "role"})
-        return result
+            return {}
+        providers = {actual: public for actual, public in (
+            ("opencode", "opencode"), ("openai-codex", self.SHARED_CODEX_ID)
+        ) if selected is None or selected == public}
+        if not providers:
+            return {}
+        if zen_scope is None:
+            grants = read_instance_grants(self.instance_store, self.auth, owner, providers)
+        else:
+            # Avoid loading a saved resource when neither instance provider is set up.
+            if not any(self.instance_store.status(p)["connected"] for p in providers):
+                return {}
+            try:
+                scope = self._instance_scope(zen_scope)
+                grants = read_instance_grants(self.instance_store, self.auth, owner, providers, scope)
+            except Exception:
+                return {}  # An inaccessible resource is never selectable.
+        return {providers[key]: value for key, value in grants.items()}
 
     def status(self, owner, *, refresh=False, zen_scope=None):
+        return self._status(owner, refresh=refresh, zen_scope=zen_scope)
+
+    def _status(self, owner, *, refresh=False, zen_scope=None, selected=None):
         try:
             supported = self._supported_models()
             credentials = self.store.list(owner)
@@ -238,26 +230,8 @@ class PiRuntime:
                                            for row, result in zip(records, results)}
                 credentials = self.store.list(owner)
             connected = {row["provider_id"] for row in credentials if row.get("connected")}
-            instance_grants = {}
-            if self.instance_store:
-                for actual_provider, public_provider in (("opencode", "opencode"),
-                                                         ("openai-codex", self.SHARED_CODEX_ID)):
-                    if not self.instance_store.status(actual_provider)["connected"]:
-                        continue
-                    if zen_scope is None:
-                        grants = self._effective_instance_grants(owner, actual_provider)
-                        if grants:
-                            connected.add(public_provider)
-                            instance_grants[public_provider] = grants
-                    else:
-                        try:
-                            scope = self.require_instance_access(owner, zen_scope, actual_provider)
-                        except Exception:
-                            pass  # An inaccessible resource is never selectable.
-                        else:
-                            connected.add(public_provider)
-                            instance_grants[public_provider] = self._effective_instance_grants(
-                                owner, actual_provider, scope)
+            instance_grants = self._status_grants(owner, zen_scope, selected)
+            connected.update(instance_grants)
             generations = {row["provider_id"]: row["generation"] for row in credentials if row.get("connected")}
             denied = self._denied_models(owner, credentials)
             zen = self.catalog.snapshot() if self.catalog else {"models": [], "error": None, "checkedAt": None}
@@ -331,36 +305,38 @@ class PiRuntime:
         """Validate the current owner/provider selection before admitting work."""
         if not self.policy.enabled:
             raise PiError("unavailable", status=503)
-        status = self.status(owner)
-        provider = next((p for p in status["providers"] if p["id"] == provider_id), None)
-        if not provider or not provider["available"] or model_id not in {
-            m["id"] for m in provider["models"] if m["status"] == "active"
-        }:
+        provider = self._provider(owner, provider_id)
+        model = next((m for m in provider.get("models", []) if m["id"] == model_id
+                      and m["status"] == "active"), None)
+        if not provider.get("available") or model is None:
             raise PiError("model_unavailable", status=409)
+        return model
+
+    def _provider(self, owner, provider_id):
+        status = self._status(owner, selected=provider_id)
+        return next((p for p in status["providers"] if p["id"] == provider_id), {})
+
+    def _require_instance_grants(self, owner, zen_scope, provider_id):
+        if self.instance_store is None:
+            raise PiError("instance_access_denied", status=403)
+        scope = self._instance_scope(zen_scope)
+        grants = read_instance_grants(self.instance_store, self.auth, owner, [provider_id], scope)
+        if not grants:
+            raise PiError("instance_access_denied", status=403)
+        return scope, grants[provider_id]
 
     def require_instance_access(self, owner, zen_scope, provider_id="opencode"):
-        if self.instance_store is None or not callable(zen_scope):
-            raise PiError("instance_access_denied", status=403)
-        scope = zen_scope()
-        if not isinstance(scope, tuple) or len(scope) != 3:
-            raise PiError("instance_access_denied", status=403)
-        product, connection_owner_id, connection_id = scope
-        if self.auth and self.auth.enabled and (
-            not self.auth.user(owner) or f"{product}:access" not in self.auth.capabilities(owner)
-        ):
-            raise PiError("instance_access_denied", status=403)
-        if (not self.instance_store.status(provider_id)["connected"]
-                or not self._effective_instance_grants(owner, provider_id, scope)):
-            raise PiError("instance_access_denied", status=403)
+        scope, _ = self._require_instance_grants(owner, zen_scope, provider_id)
         return scope
 
     def require_instance_policy(self, owner, provider_id, model_id, reasoning_effort, scope):
         if provider_id != self.SHARED_CODEX_ID:
             return None
-        actual_scope = self.require_instance_access(owner, scope, "openai-codex")
-        grants = self._effective_instance_grants(owner, "openai-codex", actual_scope)
-        if not grants:
-            raise PiError("instance_access_denied", status=403)
+        _, grants = self._require_instance_grants(owner, scope, "openai-codex")
+        return self._select_policy(grants, model_id, reasoning_effort)
+
+    @staticmethod
+    def _select_policy(grants, model_id, reasoning_effort):
         grant = next((item for item in grants if item["modelId"] == model_id
                       and item["reasoningEffort"] == reasoning_effort), None)
         if grant is None:
@@ -370,9 +346,13 @@ class PiRuntime:
     def require_reasoning_effort(self, owner, provider_id, model_id, reasoning_effort="default"):
         if reasoning_effort == "default":
             return
-        provider = next((item for item in self.status(owner)["providers"] if item["id"] == provider_id), {})
+        provider = self._provider(owner, provider_id)
         model = next((item for item in provider.get("models", []) if item["id"] == model_id), {})
-        if reasoning_effort not in model.get("reasoningLevels", ["default"]):
+        self._check_reasoning(model, reasoning_effort)
+
+    @staticmethod
+    def _check_reasoning(model, reasoning_effort):
+        if reasoning_effort != "default" and reasoning_effort not in model.get("reasoningLevels", ()):
             raise PiError("reasoning_unsupported", status=422)
 
     def test_instance_codex(self):
@@ -492,24 +472,26 @@ class PiRuntime:
 
     def _run(self, owner, turn_id, provider_id, model_id, system, prompt, tools,
              on_text, is_authorized, messages, reasoning_effort="default", zen_scope=None):
-        self.require_available_model(owner, provider_id, model_id)
-        grant_policy = (self.require_instance_policy(owner, provider_id, model_id,
-                        reasoning_effort, zen_scope) if provider_id == self.SHARED_CODEX_ID else None)
-        self.require_reasoning_effort(owner, provider_id, model_id, reasoning_effort)
+        model = self.require_available_model(owner, provider_id, model_id)
+        instance_scope = grant_policy = None
+        if provider_id == self.SHARED_CODEX_ID:
+            actual_provider = "openai-codex"
+            instance_scope, grants = self._require_instance_grants(owner, zen_scope, actual_provider)
+            grant_policy = self._select_policy(grants, model_id, reasoning_effort)
+        self._check_reasoning(model, reasoning_effort)
+        if provider_id == "opencode":
+            actual_provider = "opencode"
+            instance_scope, grants = self._require_instance_grants(owner, zen_scope, actual_provider)
+            grant_policy = grants[0]
         credential_id = self.credential_id(provider_id)
         record = self.store.get(owner, credential_id) if credential_id else None
-        instance_scope = None
-        if provider_id in {"opencode", self.SHARED_CODEX_ID}:
-            actual_provider = "openai-codex" if provider_id == self.SHARED_CODEX_ID else "opencode"
-            instance_scope = self.require_instance_access(owner, zen_scope, actual_provider)
-            product, connection_owner_id, connection_id = instance_scope
+        if instance_scope is not None:
             record = self.instance_store.credential(actual_provider)
             if record is None:
                 raise PiError("instance_access_denied", status=403)
             if provider_id == self.SHARED_CODEX_ID:
                 credential_id = "instance-codex"
             else:
-                grant_policy = self._effective_instance_grants(owner, actual_provider, instance_scope)[0]
                 record = {"generation": record["generation"],
                           "credential": {"type": "api_key", "key": record["credential"]}}
                 credential_id = "instance-opencode"
@@ -545,12 +527,12 @@ class PiRuntime:
         def authority():
             if record:
                 if instance_scope is not None:
-                    if zen_scope() != instance_scope or (self.auth and self.auth.enabled and (
-                        not self.auth.user(owner) or f"{instance_scope[0]}:access" not in self.auth.capabilities(owner)
-                    )) or self.instance_store.generation(actual_provider) != record["generation"]:
+                    if zen_scope() != instance_scope:
                         raise PiError("permission_changed", status=409)
-                    if grant_policy not in self._effective_instance_grants(
-                            owner, actual_provider, instance_scope):
+                    current_grants = read_instance_grants(
+                        self.instance_store, self.auth, owner, [actual_provider], instance_scope,
+                        generation=record["generation"])
+                    if grant_policy not in current_grants.get(actual_provider, ()):
                         raise PiError("permission_changed", status=409)
                 else:
                     current = self.store.get(owner, credential_id)
