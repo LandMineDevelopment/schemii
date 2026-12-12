@@ -11,29 +11,27 @@ import { splitDraft } from "./model-state.js";
 const API = "/api/v1/schemoo";
 
 let libraryRequest;
-let refreshActions = [];
+const refreshActions = new Set();
 export function refreshModelLibraryActions() {
   if (!document.getElementById("model-library")?.open) return;
   for (const refresh of refreshActions) refresh();
 }
-export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete = () => true, onAssistant = null, openError = "" } = {}) {
+export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete = () => true, onAssistant = null } = {}) {
   libraryRequest?.abort();
   libraryRequest = new AbortController();
   const { signal } = libraryRequest;
-  const refreshLibrary = error => openModelLibrary(onOpen, { onDeleted, canDelete, onAssistant, openError: error });
-  refreshActions = [];
+  refreshActions.clear();
   const dialog = document.getElementById("model-library"), content = document.getElementById("library-content");
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
     libraryRequest.abort();
-    refreshActions = [];
+    refreshActions.clear();
     disposeSelects(content);
   }, { signal });
   const loading = element("p", { text: "Loading your models and connections…", attrs: { role: "status" } });
-  const alert = element("p", { className: "warning", text: openError, attrs: { role: "alert" } });
+  const alert = element("p", { className: "warning", attrs: { role: "alert" } });
   disposeSelects(content);
   content.replaceChildren(alert, loading);
-  if (openError) dialog.scrollTop = 0;
   if (!dialog.open) dialog.showModal();
   try {
     const [{ models }, { connections }] = await Promise.all([requestJson(`${API}/models`, { signal }), requestJson("/api/v1/connections?product=schemoo", { signal })]);
@@ -50,92 +48,110 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
         const opened = await onOpen(model.id, { source: model, created: created ? model : null, signal });
         if (signal.aborted || !dialog.open || ticket !== selection) return;
         if (opened !== false) dialog.close();
-        else if (created) await refreshLibrary();
         else status.textContent = "";
       } catch (error) {
         if (signal.aborted || !dialog.open || ticket !== selection) return;
-        // The write committed. Show the saved record even if its fresh
-        // catalog is unavailable, and never repeat the create on recovery.
-        if (created) await refreshLibrary(`“${model.name}” was saved but could not be opened. ${error.message}`);
-        else {
-          status.textContent = "";
-          alert.textContent = error.message;
-          dialog.scrollTop = 0;
-        }
+        status.textContent = "";
+        alert.textContent = created ? `“${model.name}” was saved but could not be opened. ${error.message}` : error.message;
+        dialog.scrollTop = 0;
       }
     };
+    const saved = element("div");
+    content.append(saved);
+    const list = element("div", { className: "model-list" });
+    const refresh = createIconButton({ icon: "refresh", label: "Refresh models" });
+    refresh.title = "Refresh models";
+    refresh.onclick = () => openModelLibrary(onOpen, { onDeleted, canDelete, onAssistant });
+    const heading = element("div", { className: "model-list-heading" }, [element("h3", { text: "Your saved models" }), refresh]);
+
+    // A committed write belongs to the library even if another selection
+    // wins the open. Retain only its summary for later, fresh opens.
+    function showSaved(model, ticket) {
+      if (signal.aborted || !dialog.open) return;
+      const { definition, layout, explore, ...summary } = model;
+      if (!models.length) {
+        list.replaceChildren();
+        saved.replaceChildren(heading, list);
+      }
+      models.unshift(summary);
+      list.prepend(modelRow(summary));
+      if (ticket !== selection) return;
+      list.scrollTop = 0;
+      return choose(model, true);
+    }
+
+    function modelRow(model) {
+      const button = element("button", { type: "button", className: "model-option" }, [element("strong", { text: model.name }), element("small", { text: `${model.database}.${model.namespace} · revision ${model.revision}` })]);
+      const remove = createIconButton({ icon: "delete", label: `Delete model ${model.name}`, className: "model-option-delete" });
+      remove.title = `Delete model ${model.name}`;
+      const duplicate = createIconButton({ icon: "copy", label: `Duplicate model ${model.name}`, className: "model-option-copy" });
+      const refreshRow = () => {
+        remove.disabled = duplicate.disabled = !canDelete(model);
+      };
+      refreshRow();
+      refreshActions.add(refreshRow);
+      const row = element("div", { className: "model-list-row" }, [button, duplicate, remove]);
+      let copying = false;
+      duplicate.onclick = async () => {
+        if (copying || !canDelete(model)) return;
+        // Keep the invoking button focusable so closing the naming dialog
+        // restores keyboard focus. The modal and guard prevent re-entry.
+        const ticket = selection;
+        copying = true;
+        let copied = null;
+        try {
+          const names = new Set(models.map(item => item.name.toLocaleLowerCase()));
+          let initial = `${model.name.slice(0, 123)} copy`;
+          for (let n = 2; names.has(initial.toLocaleLowerCase()); n++) {
+            const suffix = ` copy ${n}`; initial = model.name.slice(0, 128 - suffix.length) + suffix;
+          }
+          await namedAction({ title: "Duplicate model", initial, inputLabel: "New model name", submitLabel: "Create copy", busyLabel: "Copying…", allowRetry: false,
+            description: "Creates an independent copy of the saved model, aliases, filters, calculations, layout, working preview, and saved previews. Save pending edits first. The copy uses the same PostgreSQL connection; database data, credentials, results, and chat history are not copied.",
+            onSave: async name => {
+              if (!canDelete(model)) throw new Error("Wait for the current operation to finish, then reopen this dialog.");
+              try {
+                copied = await requestJson(`${API}/models/${encodeURIComponent(model.id)}/duplicate`, { method: "POST", body: {
+                  name, expectedRevision: model.revision, expectedLayoutRevision: model.layoutRevision, expectedExploreRevision: model.exploreRevision,
+                }, timeoutMs: 30000 });
+              } catch (error) {
+                error.message += " Close this dialog and refresh the model list before trying again, to check whether a copy was created or the source changed.";
+                throw error;
+              }
+            },
+          });
+          if (copied) await showSaved(copied, ticket);
+        } catch (error) {
+          if (!signal.aborted && ticket === selection) status.textContent = error.message;
+        } finally { copying = false; duplicate.disabled = !canDelete(model); }
+      };
+      let deleting = false;
+      button.onclick = () => choose(model);
+      remove.onclick = async () => {
+        if (!canDelete(model) || remove.disabled || deleting) return;
+        deleting = true;
+        try {
+          if (!await confirmModelDeletion(model)) return;
+          refreshActions.delete(refreshRow);
+          models.splice(models.indexOf(model), 1);
+          row.remove(); status.textContent = `Deleted “${model.name}”. PostgreSQL data was not changed.`;
+          if (!list.children.length) list.append(element("p", { className: "hint", text: "No saved models remain. Create a model below to get started." }));
+          await onDeleted(model);
+          if (dialog.open) (list.querySelector("button") || refresh).focus();
+        } catch (error) { status.textContent = error.message; }
+        finally { deleting = false; remove.disabled = !canDelete(model); }
+      };
+      return row;
+    }
+
     if (!models.length && onAssistant) {
       const assistant = element("button", { type: "button", className: "ui-button primary", text: "Create with model assistant" });
       assistant.onclick = () => { dialog.close(); onAssistant(); };
-      content.append(element("p", { className: "hint", text: "Describe the model you want and let the assistant create it." }), assistant);
+      saved.append(element("p", { className: "hint", text: "Describe the model you want and let the assistant create it." }), assistant);
     }
     if (models.length) {
-      const list = element("div", { className: "model-list" });
-      for (const model of models) {
-        const button = element("button", { type: "button", className: "model-option" }, [element("strong", { text: model.name }), element("small", { text: `${model.database}.${model.namespace} · revision ${model.revision}` })]);
-        const remove = createIconButton({ icon: "delete", label: `Delete model ${model.name}`, className: "model-option-delete" });
-        remove.title = `Delete model ${model.name}`;
-        remove.disabled = !canDelete(model);
-        const duplicate = createIconButton({ icon: "copy", label: `Duplicate model ${model.name}`, className: "model-option-copy" });
-        duplicate.disabled = !canDelete(model);
-        refreshActions.push(() => {
-          remove.disabled = !canDelete(model);
-          duplicate.disabled = !canDelete(model);
-        });
-        const row = element("div", { className: "model-list-row" }, [button, duplicate, remove]);
-        let copying = false;
-        duplicate.onclick = async () => {
-          if (copying || !canDelete(model)) return;
-          // Keep the invoking button focusable so closing the naming dialog
-          // restores keyboard focus. The modal and guard prevent re-entry.
-          copying = true;
-          let copied = null;
-          try {
-            const names = new Set(models.map(item => item.name.toLocaleLowerCase()));
-            let initial = `${model.name.slice(0, 123)} copy`;
-            for (let n = 2; names.has(initial.toLocaleLowerCase()); n++) {
-              const suffix = ` copy ${n}`; initial = model.name.slice(0, 128 - suffix.length) + suffix;
-            }
-            await namedAction({ title: "Duplicate model", initial, inputLabel: "New model name", submitLabel: "Create copy", busyLabel: "Copying…", allowRetry: false,
-              description: "Creates an independent copy of the saved model, aliases, filters, calculations, layout, working preview, and saved previews. Save pending edits first. The copy uses the same PostgreSQL connection; database data, credentials, results, and chat history are not copied.",
-              onSave: async name => {
-                if (!canDelete(model)) throw new Error("Wait for the current operation to finish, then reopen this dialog.");
-                try {
-                  copied = await requestJson(`${API}/models/${encodeURIComponent(model.id)}/duplicate`, { method: "POST", body: {
-                    name, expectedRevision: model.revision, expectedLayoutRevision: model.layoutRevision, expectedExploreRevision: model.exploreRevision,
-                  }, timeoutMs: 30000 });
-                } catch (error) {
-                  error.message += " Close this dialog and refresh the model list before trying again, to check whether a copy was created or the source changed.";
-                  throw error;
-                }
-              },
-            });
-            if (copied) await choose(copied, true);
-          } catch (error) {
-            if (!signal.aborted) status.textContent = error.message;
-          } finally { copying = false; duplicate.disabled = !canDelete(model); }
-        };
-        let deleting = false;
-        button.onclick = () => choose(model);
-        remove.onclick = async () => {
-          if (!canDelete(model) || remove.disabled || deleting) return;
-          deleting = true;
-          try {
-            if (!await confirmModelDeletion(model)) return;
-            row.remove(); status.textContent = `Deleted “${model.name}”. PostgreSQL data was not changed.`;
-            if (!list.children.length) list.append(element("p", { className: "hint", text: "No saved models remain. Create a model below to get started." }));
-            await onDeleted(model);
-            if (dialog.open) (list.querySelector("button") || refresh).focus();
-          } catch (error) { status.textContent = error.message; }
-          finally { deleting = false; remove.disabled = !canDelete(model); }
-        };
-        list.append(row);
-      }
-      const refresh = createIconButton({ icon: "refresh", label: "Refresh models" });
-      refresh.title = "Refresh models";
-      refresh.onclick = () => refreshLibrary();
-      content.append(element("div", { className: "model-list-heading" }, [element("h3", { text: "Your saved models" }), refresh]), list);
-    } else content.append(element("p", { className: "hint", text: "No saved models yet. Create one from an existing PostgreSQL connection. This does not change the database." }));
+      for (const model of models) list.append(modelRow(model));
+      saved.append(heading, list);
+    } else saved.append(element("p", { className: "hint", text: "No saved models yet. Create one from an existing PostgreSQL connection. This does not change the database." }));
     if (!connections.length) { content.append(element("p", { text: "Add a PostgreSQL connection in Schemii first." }), element("a", { text: "Open Schemii", attrs: { href: "/" } }), status); return; }
     const form = element("form", { className: "model-create-form" });
     const name = element("input", { attrs: { "aria-label": "Model name", maxlength: "128", required: "", placeholder: "Organization model" } });
@@ -170,7 +186,8 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
         if (!catalog.tables.length) throw new Error("This schema has no visible tables to model.");
         const parts = splitDraft(importedDraft(catalog));
         const model = await requestJson(`${API}/models`, { method: "POST", body: { name: name.value.trim(), connectionId, namespace, ...parts, catalogFingerprint: catalog.fingerprint }, timeoutMs: 30000 });
-        if (ticket === selection) await choose(model, true);
+        name.value = "";
+        await showSaved(model, ticket);
       } catch (error) { if (ticket === selection) status.textContent = error.message; }
       finally { form.inert = false; }
     };
@@ -178,6 +195,6 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
   } catch (error) {
     if (signal.aborted || !dialog.open) return;
     loading.remove();
-    alert.textContent = [openError, error.message].filter(Boolean).join(" ");
+    alert.textContent = error.message;
   }
 }

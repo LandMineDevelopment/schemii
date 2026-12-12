@@ -125,6 +125,39 @@ test("a committed copy remains visible when its catalog fails to open", async ({
   await expect(page).toHaveURL(new RegExp(copied.id));
 });
 
+test("a superseded copy stays listed when opening the original also fails", async ({ page, request }) => {
+  const source = await (await request.get(`/api/v1/schemoo/models/${modelId}`)).json();
+  let release, catalogs = 0, lists = 0, writes = 0;
+  const paused = new Promise(resolve => { release = resolve; });
+  page.on("request", req => {
+    if (req.url().endsWith("/schemoo/models")) lists++;
+    if (req.url().endsWith(`/${modelId}/duplicate`)) writes++;
+  });
+  await page.route("**/api/v1/schemoo/catalog?*", async route => {
+    const first = ++catalogs === 1;
+    if (first) await paused;
+    await route.fulfill({ status: 503, json: { error: { message: first ? "Copy failed" : "Original catalog unavailable" } } });
+  });
+  const library = page.locator("#model-library");
+  try {
+    await page.goto("/schemoo");
+    await page.getByRole("button", { name: `Duplicate model ${source.name}`, exact: true }).click();
+    const response = page.waitForResponse(r => r.url().endsWith(`/${modelId}/duplicate`));
+    await page.getByRole("button", { name: "Create copy", exact: true }).click();
+    const copied = await (await response).json();
+    copiedModelId = copied.id;
+    await expect.poll(() => catalogs).toBe(1);
+    await library.getByText(source.name, { exact: true }).click();
+    await expect(library.getByRole("alert")).toHaveText("Original catalog unavailable");
+    await expect(library.getByText(copied.name, { exact: true })).toBeVisible();
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+  await expect(library.getByRole("alert")).toHaveText("Original catalog unavailable");
+  expect({ catalogs, lists, writes }).toEqual({ catalogs: 2, lists: 1, writes: 1 });
+});
+
 async function saveAs(page, name) {
   await page.getByRole("button", { name: "Save preview as", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Save preview as", exact: true });
