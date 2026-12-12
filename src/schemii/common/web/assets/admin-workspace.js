@@ -135,7 +135,7 @@ function workspace({ main, users, roles, resources, managedResult, zen, codex, r
       el('div', {}, [status, error]), el('div', { className: 'account-actions' }, [cancel, save]),
     ]);
     function markDirty(event) {
-      if (event?.target.type === 'search' || event?.target.closest('.admin-ai-composer')) return;
+      if (event?.target.matches('[type=search], .admin-ai-composer *')) return;
       dirty = true;
       status.className = 'admin-warning';
       status.textContent = 'Unsaved changes';
@@ -190,6 +190,7 @@ function workspace({ main, users, roles, resources, managedResult, zen, codex, r
       return directoryRow({
         name: user.display_name || user.username, subtitle: user.username,
         status: user.disabled ? 'Disabled' : user.is_admin ? 'Administrator' : 'Active', warning: user.disabled,
+        filters: [user.disabled ? 'Disabled' : 'Active', ...(user.is_admin ? ['Administrator'] : [])],
         detail: [memberships.map(role => role.name).join(', ') || 'No roles', profiles && count(profiles, 'direct profile')].filter(Boolean).join(' · '),
         action: editButton(user.username, () => go(`users/${encodeURIComponent(user.id)}`)),
       });

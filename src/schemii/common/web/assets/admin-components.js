@@ -42,7 +42,7 @@ export function searchList(name, rows, empty, filters = []) {
     const query = normalizedSearch(search.input.value);
     let visible = 0;
     rows.forEach((row, i) => {
-      row.hidden = !terms[i].includes(query) || !!filter.value && row.dataset.filter !== filter.value;
+      row.hidden = !terms[i].includes(query) || (filter.value && !row.dataset.filter.split(' ').includes(filter.value));
       if (!row.hidden) visible++;
     });
     count.textContent = `${visible} of ${rows.length}`;
@@ -54,7 +54,7 @@ export function searchList(name, rows, empty, filters = []) {
   return el('div', { className: 'admin-results' }, [controls, list, noResults]);
 }
 
-export function directoryRow({ name, subtitle, glyph, status, detail, action, warning }) {
+export function directoryRow({ name, subtitle, glyph, status, detail, action, warning, filters = [] }) {
   const marker = glyph ? icon(glyph) : el('span', {
     className: 'admin-avatar', attrs: { 'aria-hidden': 'true' },
     text: name.trim().split(/\s+/).slice(0, 2).map(word => Array.from(word)[0]).join('').toUpperCase(),
@@ -62,7 +62,7 @@ export function directoryRow({ name, subtitle, glyph, status, detail, action, wa
   const identity = el('div', { className: 'admin-identity' }, [
     marker, el('div', {}, [el('strong', { text: name }), el('small', { text: subtitle })]),
   ]);
-  return el('div', { className: 'admin-directory-row', dataset: { filter: status } }, [
+  return el('div', { className: 'admin-directory-row', dataset: { filter: filters.join(' ') } }, [
     identity, el('span', { className: warning ? 'admin-warning' : 'admin-state', text: status }),
     el('span', { className: 'admin-detail', text: detail }), action,
   ]);

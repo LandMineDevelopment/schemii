@@ -56,6 +56,8 @@ export function stagedAi({ kind, subject, getScopes, changed, providers, resourc
       );
       scopeSelect.value = selectedScope;
     }
+    scopeSelect.disabled = !scopes.length;
+    if (!scopeSelect.length) scopeSelect.append(el('option', { text: 'No matching permissions', attrs: { value: '' } }));
     const provider = providers.find((p) => p.path === providerSelect.value);
     const isCodex = provider.path === 'shared-codex';
     models = provider.state.catalogCheckedAt ? provider.state.verifiedModels || [] : [];
@@ -73,9 +75,11 @@ export function stagedAi({ kind, subject, getScopes, changed, providers, resourc
       );
       modelSelect.value = selectedModel;
     } else if (models.some((model) => model.id === 'gpt-6-luna')) modelSelect.value = 'gpt-6-luna';
+    modelSelect.disabled = !models.length;
+    if (!modelSelect.length) modelSelect.append(el('option', { text: 'No verified models', attrs: { value: '' } }));
     updateReasoning(pendingSelection?.reasoningEffort);
     pendingSelection = null;
-    modelField.hidden = reasoningField.hidden = !isCodex;
+    modelField.hidden = reasoningField.hidden = !isCodex || (!provider.state.connected && !editingPolicy);
     help.textContent = !scopes.length
       ? 'Grant matching app and database permissions first. Only Schemii supports AI without a database.'
       : !provider.state.connected
@@ -214,13 +218,13 @@ export function stagedAi({ kind, subject, getScopes, changed, providers, resourc
   };
   scopeSelect.onchange = reasoningSelect.onchange = syncStage;
   addArea.append(
+    help,
     el('div', { className: 'admin-field-grid' }, [
       label('AI connection', providerSelect),
       label('App and database scope', scopeSelect),
       modelField,
       reasoningField,
     ]),
-    help,
     el('div', { className: 'account-actions' }, [
       verifyModels,
       add,

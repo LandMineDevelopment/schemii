@@ -34,7 +34,7 @@
 .admin-record-list { display: grid; min-width: 0; }
 .admin-search { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
 .admin-search .account-field { width: min(100%, 380px); }
-.admin-search input { font-size: 14px; min-height: 40px; }
+.admin-search input { font-size: 14px; }
 .admin-search input::placeholder { color: var(--faint); }
 .admin-search > span { flex: none; margin-left: auto; font: 12px var(--font-mono); color: var(--muted); }
 .admin-filter { width: auto; max-width: 42%; }
@@ -126,6 +126,7 @@
 .account-inline-status { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--canvas); }
 .account-inline-status:empty { display: none; }
 .admin-ai-composer { padding: 18px; display: grid; gap: 14px; border-radius: var(--radius); background: var(--canvas); border: 1px solid var(--line-strong); }
+.admin-card:has(> .admin-ai-composer:not([hidden])) > button { display: none; }
 .admin-ai-composer :is(select, input) { background: var(--panel); }
 .admin-ai-composer [role=status] { color: var(--muted); }
 

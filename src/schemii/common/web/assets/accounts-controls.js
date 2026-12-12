@@ -35,6 +35,11 @@ export function field(
   return { input, node: label(name, control) };
 }
 
+export const passwordField = (name, current = false) => field(name, {
+  type: 'password', autocomplete: current ? 'current-password' : 'new-password',
+  minLength: current ? undefined : 12, maxLength: 256, glyph: 'key',
+});
+
 export function check(name, checked = false) {
   const input = el('input', { type: 'checkbox' });
   input.checked = !!checked;
