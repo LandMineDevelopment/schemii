@@ -371,13 +371,20 @@ test("shared menu lifecycle closes siblings and restores focus from hidden conte
     if (name === "open" && first.contains(documentRef.activeElement)) documentRef.activeElement = documentRef;
   };
   const controller = installDetailsMenu(first);
+  assert.equal(installDetailsMenu(first), controller);
   for (const callback of first.listeners.get("toggle")) callback({ target: first });
   assert.equal(second.getAttribute("open"), null);
-  documentRef.activeElement = action;
+  first.querySelectorAll = () => [action];
+  action.getClientRects = () => [{}];
+  documentRef.dispatch("keydown", { key: "ArrowDown", target: summary, preventDefault() {} });
+  assert.equal(documentRef.activeElement, action);
+  first.dispatch("click", { target: action, defaultPrevented: true });
+  assert.equal(first.getAttribute("open"), "");
   for (const callback of first.listeners.get("click")) callback({ target: action });
   await Promise.resolve();
   assert.equal(summary.focused, true);
   controller.destroy();
+  assert.equal(documentRef.listeners.get("keydown").size, 0);
 });
 
 test("dock panes expose expanded and minimized state without discarding content", () => {

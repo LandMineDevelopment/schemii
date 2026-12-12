@@ -21,3 +21,27 @@ test("application menu stays visible near either viewport edge and after resizin
   await surface.getByRole("link", { name: "Schemii Schema design", exact: true }).click();
   await expect(page).toHaveURL(/\/$/);
 });
+
+test("Schemer launcher waits for permissions and supports keyboard switching", async ({ page }) => {
+  let release;
+  const ready = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/v1/auth/me", async route => {
+    await ready;
+    await route.fulfill({ json: { user: { username: "reader" }, capabilities: ["schemer:access"] } });
+  });
+  await page.goto("/schemer");
+  const trigger = page.locator(".ui-product-navigation > summary");
+  const surface = page.getByRole("navigation", { name: "Schemii applications" });
+  await trigger.press("Enter");
+  await expect(surface.getByRole("status")).toBeVisible();
+  await expect(surface.getByRole("link")).toHaveCount(0);
+  release();
+  await expect(surface.getByRole("link")).toHaveText([/Schemer/, /reader/]);
+  await trigger.press("ArrowDown");
+  await expect(surface.locator('[aria-current="page"]')).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(surface.getByRole("button", { name: "Sign out" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(surface).toBeHidden();
+  await expect(trigger).toBeFocused();
+});
