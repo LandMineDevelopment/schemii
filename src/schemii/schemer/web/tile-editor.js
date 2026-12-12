@@ -34,10 +34,14 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
     const time = current.timeAnalysis;
     if (time && !current.dimensions.some(field => field.table === time.table && field.column === time.column)) current.timeAnalysis = null;
   }
+  // The model and catalog are fixed for this editor, even when changing a
+  // tile field or tab re-renders the controls.
+  const choicesByMode = new Map();
   function fieldList(title, key, measure = false) {
     const host = element('section', { className: 'field-section' });
     host.append(element('h3', { text: title }));
-    const choices = fieldChoices(model, catalog, '', measure);
+    if (!choicesByMode.has(measure)) choicesByMode.set(measure, fieldChoices(model, catalog, '', measure));
+    const choices = choicesByMode.get(measure);
     const selectHost = element('div');
     const select = modelSelect(`Add ${title.toLowerCase()}`, choices.map((field, index) => [String(index), field.label]), '', value => {
       const field = choices[Number(value)]; if (!field || current[key].length >= 64) return;

@@ -224,6 +224,23 @@ function slicerFixture({ edit = true } = {}) {
   };
 }
 
+test('repeated filter edits keep the controls and reuse the applied summary until Apply', async () => {
+  const f = slicerFixture();
+  const controls = f.context.controls;
+  f.change('N');
+  const summary = f.ids.get('filter-summary').children;
+  f.change('North');
+  assert.equal(f.ids.get('filter-summary').children, summary);
+  const pending = f.apply();
+  f.resolve(); await pending;
+  assert.equal(f.context.controls, controls);
+  assert.deepEqual(f.summary(), ['Applied', 'Filter: North']);
+  vm.runInContext("refreshDashboard = () => renders.push('refresh')", f.context);
+  await f.apply();
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.renders.at(-1), 'refresh');
+});
+
 test('Apply saves a snapshot and leaves newer filter edits in place for the next revision', async () => {
   const f = slicerFixture();
   f.change('North');

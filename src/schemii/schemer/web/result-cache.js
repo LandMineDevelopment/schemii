@@ -48,7 +48,13 @@ export async function readResultStream(url, body, onFrame, signal, fetcher = fet
 /** Shared across main results and drills; accounts conservatively for parsed JS values. */
 export class CacheBudget {
   constructor({ bytes = 64 * 1024 * 1024, rows = 50000 } = {}) { this.limit = bytes; this.rowLimit = rows; this.bytes = 0; this.rows = 0; }
-  take(row) { const bytes = JSON.stringify(row).length * 2 + row.length * 32 + 64; if (this.bytes + bytes > this.limit || this.rows >= this.rowLimit) return 0; this.bytes += bytes; this.rows++; return bytes; }
+  take(row, remaining = this.limit) {
+    if (this.rows >= this.rowLimit || remaining <= 0) return 0;
+    const bytes = JSON.stringify(row).length * 2 + row.length * 32 + 64;
+    if (bytes > remaining || this.bytes + bytes > this.limit) return 0;
+    this.bytes += bytes; this.rows++;
+    return bytes;
+  }
   release(bytes, rows) { this.bytes = Math.max(0, this.bytes - bytes); this.rows = Math.max(0, this.rows - rows); }
 }
 
@@ -64,9 +70,9 @@ export class ResultCache {
     if (this.closed) return;
     if (frame.type === 'start') { this.started = true; this.plan = frame.plan || {}; this.snapshotAt = frame.snapshotAt; }
     if (frame.type === 'rows' && !this.limitReached) {
-      this.columns = frame.columns.map((column, index) => ({ ...column, name: this.plan?.outputLabels?.[index] || column.name }));
+      if (!this.columns.length) this.columns = frame.columns.map((column, index) => ({ ...column, name: this.plan?.outputLabels?.[index] || column.name }));
       for (const row of frame.rows) {
-        const bytes = this.rows.length < 10000 && this.bytes < 24 * 1024 * 1024 ? this.budget.take(row) : 0;
+        const bytes = this.rows.length < 10000 ? this.budget.take(row, 24 * 1024 * 1024 - this.bytes) : 0;
         if (!bytes) { this.limitReached = true; this.reason = 'browser_budget'; this.loading = false; this.hasMore = false; this.controller.abort(); break; }
         this.bytes += bytes; this.rows.push(row);
       }

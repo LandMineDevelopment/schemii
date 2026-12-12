@@ -2,8 +2,9 @@ import { element } from '#common/dom.js';
 import { createIconButton, createIconElement } from '#common/ui.js';
 import { TILE_TYPES } from './dashboard-state.js';
 import { renderVisualization } from './visualizations.js';
-import { appendStreamStatus, restoreScroll, resultCount, scrollPosition } from './scroll-results.js';
+import { updateStreamStatus, resultCount } from './scroll-results.js';
 
+const startTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
 const kinds = new Map(TILE_TYPES);
 const icons = { bar: 'schemer', line: 'analyze', detail: 'rows', aggregate: 'tables', kpi: 'run', donut: 'views' };
 
@@ -65,12 +66,15 @@ function renderBody(entry, cache, actions, placeholder) {
   const data = cache?.snapshot();
   if (entry.cache === cache && entry.rowCount === data?.rows.length && entry.loading === data?.loading
     && entry.error === data?.error && entry.limited === data?.limitReached && entry.kind === tile.kind
-    && entry.placeholder === placeholder) return;
-  const position = entry.cache === cache ? scrollPosition(body) : { top: 0, left: 0 };
+    && entry.complete === data?.complete && entry.placeholder === placeholder && entry.snapshotAt === data?.snapshotAt) return;
+  if (entry.snapshotAt !== data?.snapshotAt) {
+    entry.snapshotAt = data?.snapshotAt;
+    status.title = data?.snapshotAt ? `Started ${new Date(data.snapshotAt).toLocaleString()}` : '';
+    entry.started = data?.snapshotAt ? startTime.format(new Date(data.snapshotAt)) : '';
+  }
   Object.assign(entry, { cache, rowCount: data?.rows.length, loading: data?.loading, error: data?.error,
-    limited: data?.limitReached, kind: tile.kind, placeholder });
+    limited: data?.limitReached, complete: data?.complete, kind: tile.kind, placeholder });
   card.dataset.state = data?.error || data?.limitReached ? 'attention' : data?.loading ? 'loading' : data ? 'ready' : 'idle';
-  status.title = data?.snapshotAt ? `Started ${new Date(data.snapshotAt).toLocaleString()}` : '';
   if (!data) {
     body.replaceChildren(element('p', { className: 'empty-state', text: placeholder }));
     status.textContent = 'Not run';
@@ -91,10 +95,9 @@ function renderBody(entry, cache, actions, placeholder) {
     return;
   }
   renderVisualization(body, tile, data, { compact: true, modelId: entry.modelId });
-  if (data.loading || data.limitReached || data.error) appendStreamStatus(body, data);
-  restoreScroll(body, position);
+  updateStreamStatus(body, data, true);
   const state = data.error ? 'interrupted' : data.limitReached ? 'preview limit' : data.loading ? 'loading…' : 'complete';
-  const started = data.snapshotAt ? new Date(data.snapshotAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  const started = entry.started;
   status.textContent = !data.rows.length && data.loading ? 'Running…'
     : `${resultCount(tile, data)} · ${state}${started ? ' · ' + started : ''}`;
 }
@@ -143,6 +146,7 @@ export function createTileGrid(host, streams, actions) {
         entry.header = tileHeader(entry, actions);
         card.prepend(entry.header);
         card.dataset.kind = tile.kind;
+        entry.body.querySelector('.line-chart, .donut-chart')?.setAttribute('aria-label', tile.title);
         card.setAttribute('aria-label', `${tile.title}. Expand tile`);
       }
       if (editable) {

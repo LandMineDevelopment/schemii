@@ -65,36 +65,76 @@ function chartNavigation(viewport) {
   };
 }
 
-export function renderVisualization(host, tile, result, { onDrill, compact = false, modelId, canExport, canExportCached } = {}) {
-  const fullResult = result;
+// One render per mounted view. Removing the content also releases its
+// snapshot and callbacks. Rows only append within a single ResultCache.
+const rendered = new WeakMap();
+export function renderVisualization(host, tile, fullResult, settings = {}) {
+  const { onDrill, compact = false, modelId } = settings;
+  if (!fullResult.rows.length) {
+    const text = fullResult.loading ? 'Waiting for the first rows…' : fullResult.error ? fullResult.error
+      : fullResult.limitReached ? 'No rows fit in this preview.' : 'No matching rows for these slicers and filters.';
+    host.replaceChildren(element('p', { className: 'empty-state', text }));
+    return;
+  }
   const options = [['values', 'Period values'], ...(tile.timeAnalysis && tile.timeAnalysis.comparison !== 'none' ? [['change', 'Absolute change'], ['percent', 'Percentage change']] : []), ...(tile.timeAnalysis?.runningTotal ? [['running', 'Running totals']] : [])];
   const metric = options.some(([value]) => value === host.dataset.timeMetric) ? host.dataset.timeMetric : 'values';
-  host.dataset.timeMetric = metric;
+  if (host.dataset.timeMetric !== metric) host.dataset.timeMetric = metric;
   const selectedSeries = timeSeries(tile, metric);
   const series = tile.kind === 'donut' ? selectedSeries.slice(0, 1) : selectedSeries;
-  result = chartPreview({ ...tile, measures: series }, result);
+  const result = chartPreview({ ...tile, measures: series }, fullResult);
+  const previous = rendered.get(host.firstElementChild);
+  const group = host.dataset.barGroupIndex;
+  const grid = tile.kind === 'detail' || tile.kind === 'aggregate';
+  const sameRows = previous?.result.rows === fullResult.rows;
+  const reuse = sameRows && previous.tile === tile && previous.modelId === modelId
+    && previous.compact === compact && previous.onDrill === onDrill && previous.metric === metric
+    && previous.group === group && (grid || previous.shown === result.rows.length);
+  const view = reuse ? previous : { tile, modelId, onDrill, compact, metric, group, shown: result.rows.length };
+  view.result = fullResult;
+  view.settings = settings;
+  if (reuse) {
+    if (grid) host.querySelector('.data-grid-viewport').updateResult(result);
+  } else {
+    const top = sameRows ? host.scrollTop : 0, left = sameRows ? host.scrollLeft : 0;
+    host.replaceChildren();
+    const repetition = repetitionNotice(result.plan, { modelId });
+    if (repetition) host.append(repetition);
+    drawPlot(host, tile, result, view, options, series);
+    if (top) host.scrollTop = top;
+    if (left) host.scrollLeft = left;
+  }
+  if (!grid && tile.kind !== 'kpi') updateNotices(host, tile, result, settings);
+  rendered.set(host.firstElementChild, view);
+  return !reuse;
+}
+
+function updateNotices(host, tile, result, { canExport, canExportCached }) {
+  const partial = result.loading || result.limitReached || result.error || result.visualTruncated;
+  const donut = host.querySelector('.donut-total');
+  if (donut) donut.textContent = partial ? 'Preview' : donut.dataset.total;
+  let notice = host.querySelector('.chart-partial-notice');
+  if (!partial) { notice?.remove(); return; }
+  if (!notice) {
+    notice = element('p', { className: 'chart-partial-notice' });
+    const warning = host.querySelector('.aggregation-warning');
+    if (warning) warning.after(notice);
+    else host.prepend(notice);
+  }
+  const guidance = canExportCached ? ' Export cached rows as CSV to see all cached groups.'
+    : canExport ? ' Download full results to see a fresh snapshot.' : '';
+  const limit = result.visualTruncated ? `Chart shows the first ${result.rows.length} of ${result.cachedRows} cached groups.${guidance} ` : '';
+  const text = limit + (tile.kind === 'donut' ? 'Partial result · percentages reflect displayed groups only.' : 'Partial result · showing received groups.');
+  if (notice.textContent !== text) notice.textContent = text;
+}
+
+function drawPlot(host, tile, result, view, options, series) {
+  const { compact, onDrill, metric } = view;
   const redraw = focusLabel => {
     const status = host.querySelector(':scope > .stream-progress');
-    renderVisualization(host, tile, fullResult, { onDrill, compact, modelId, canExport, canExportCached });
+    renderVisualization(host, tile, view.result, view.settings);
     if (status) host.append(status);
     if (focusLabel) [...host.querySelectorAll('select')].find(node => node.getAttribute('aria-label') === focusLabel)?.focus();
   };
-  host.replaceChildren();
-  if (!result.rows.length) {
-    const text = result.loading ? 'Waiting for the first rows…' : result.error ? result.error
-      : result.limitReached ? 'No rows fit in this preview.' : 'No matching rows for these slicers and filters.';
-    host.append(element('p', { className: 'empty-state', text }));
-    return;
-  }
-  const repetition = repetitionNotice(result?.plan, { modelId });
-  if (repetition) host.append(repetition);
-  if (result.visualTruncated) {
-    const guidance = canExportCached ? ' Export cached rows as CSV to see all cached groups.'
-      : canExport ? ' Download full results to see a fresh snapshot.' : '';
-    host.append(element('p', { className: 'chart-partial-notice',
-      text: `Chart shows the first ${result.rows.length} of ${result.cachedRows} cached groups.${guidance}` }));
-  }
-  if (!['detail', 'aggregate', 'kpi'].includes(tile.kind) && (result?.loading || result?.limitReached || result?.error || result?.visualTruncated)) host.append(element('p', { className: 'chart-partial-notice', text: tile.kind === 'donut' ? 'Partial result · percentages reflect displayed groups only.' : 'Partial result · showing received groups.' }));
   const drill = (row, index) => onDrill && index !== null ? () => onDrill(markSelection(tile, row, index)) : null;
   if (tile.kind === 'detail' || tile.kind === 'aggregate') {
     const grid = createResultGrid(result, (tr, rowIndex) => {
@@ -124,7 +164,7 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
   }
   const legend = element('div', { className: 'chart-legend' });
   const lines = tile.kind === 'line' ? lineSeries(tile, result, series) : null;
-  (lines?.series || series).forEach(({ column, label: name }, index) => {
+  if (lines) lines.series.forEach(({ column, label: name }, index) => {
     const item = element('span', { text: name || result.columns[column]?.name || `Measure ${index + 1}` });
     item.style.setProperty('--series-color', barColor(index)); legend.append(item);
   });
@@ -143,7 +183,6 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
       toolbar.append(element('label', { className: 'bar-group-control' }, ['Group by', select]));
     }
     if (series.length === 1) toolbar.append(element('span', { className: 'bar-measure-caption', text: barMeasureName(tile, series[0].column) }));
-    legend.replaceChildren();
     legend.classList.add('bar-series-legend');
     legend.setAttribute('aria-label', 'Bar series');
     grouped.series.forEach(item => {
@@ -166,12 +205,13 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
         bar.style.left = `${(Math.min(0, n) - min) / span * 100}%`; bar.style.width = `${Math.abs(n) / span * 100}%`; if (!numeric(row[column])) bar.hidden = true; bar.style.background = item.color;
         const axis = element('span', { className: 'zero-axis' }); axis.style.left = `${-min / span * 100}%`;
         const track = element('div', { className: 'bar-track' }, [axis, bar]);
-        const text = `${dimensionLabel(tile, row)}: ${format(row[column])}`;
-        const rowNode = element('div', { className: 'bar-value-row', title: `${text} · ${barMeasureName(tile, column)}`, dataset: { seriesKey: item.key } });
+        const value = format(row[column]);
+        const text = `${dimensionLabel(tile, row)}: ${value}`;
+        const rowNode = element('div', { className: 'bar-value-row', title: `${text} · ${item.name}`, dataset: { seriesKey: item.key } });
         if (multidimensional || series.length > 1) rowNode.append(element('span', { className: 'bar-series-label', text: item.label, title: item.label }));
-        rowNode.append(track, element('span', { className: 'bar-number', text: format(row[column]) }));
+        rowNode.append(track, element('span', { className: 'bar-number', text: value }));
         rowNode.style.setProperty('--series-color', item.color);
-        chartMark(rowNode, `${text}${series.length > 1 ? ` · ${barMeasureName(tile, column)}` : ''}. View records`, drill(row, measureIndex)); group.append(rowNode);
+        chartMark(rowNode, `${text}${series.length > 1 ? ` · ${item.name}` : ''}. View records`, drill(row, measureIndex)); group.append(rowNode);
       }
       chart.append(group);
     }
@@ -241,7 +281,7 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
       const entry = element('div', { className: 'donut-entry', text: `${dimensionLabel(tile, row)} · ${format(row[column])} · ${(fraction * 100).toFixed(1)}%` });
       entry.style.setProperty('--series-color', barColor(index)); chartMark(entry, entry.textContent, drill(row, measureIndex)); entries.append(entry);
     });
-    const text = svg('text', { x: 150, y: 156, 'text-anchor': 'middle', class: 'donut-total' }); text.textContent = result.limitReached || result.loading || result.error || result.visualTruncated ? 'Preview' : format(total); chart.append(text);
+    const text = svg('text', { x: 150, y: 156, 'text-anchor': 'middle', class: 'donut-total' }); text.dataset.total = format(total); chart.append(text);
     host.append(element('div', { className: 'donut-layout' }, [chart, entries]));
   }
 }
