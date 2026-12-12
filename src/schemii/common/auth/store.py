@@ -9,11 +9,19 @@ import time
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 
 
+def _lock_identity(cursor):
+    # Account edits, setup, session issuance and revocation must serialize together.
+    cursor.execute("SELECT pg_advisory_xact_lock(%s)", (0x53434841555448,))
+
+
 class AuthStore:
     def __init__(self, connection_factory=None):
         self.factory = connection_factory
         self.lock = RLock()
         self.state = {"users": {}, "sessions": {}, "roles": {}, "attempts": {}, "audit": []}
+        self.user_ids_by_name = {}
+        self._role_ids_by_user = None
+        self._expiry_after = {"auth_sessions": "", "auth_login_attempts": ""}
 
     @contextmanager
     def transaction(self, write=False):
@@ -22,13 +30,22 @@ class AuthStore:
                 state = deepcopy(self.state)
                 yield state
                 if write:
+                    # Secondary keys on the memory store, published under the same
+                    # lock as the records. Never store a resolved session or rights.
+                    users = {u["username"]: key for key, u in state["users"].items()}
+                    memberships = {}
+                    for key, role in state["roles"].items():
+                        for member in role["user_ids"]:
+                            memberships.setdefault(member, []).append(key)
+                    self.user_ids_by_name = users
+                    self._role_ids_by_user = memberships
                     self.state = state
             return
         with self.factory() as connection:
             with connection.cursor() as cursor:
                 # Serialize identity mutations (including bootstrap and last-admin checks).
                 if write:
-                    cursor.execute("SELECT pg_advisory_xact_lock(%s)", (0x53434841555448,))
+                    _lock_identity(cursor)
                 else:
                     cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 cursor.execute("SELECT a.*, u.display_name FROM metadata.auth_accounts a JOIN metadata.users u ON u.id=a.user_id")
@@ -99,6 +116,55 @@ class AuthStore:
                 for audit in state['audit']:
                     cursor.execute('INSERT INTO metadata.auth_audit(actor_id,action,target_id) VALUES(%s,%s,%s)',audit)
 
+    @contextmanager
+    def session_writer(self):
+        """Open a short identity write without materializing the account inventory."""
+        with self.factory() as connection, connection.cursor() as cursor:
+            _lock_identity(cursor)
+            yield cursor
+
+    def prune_expired(self, cursor):
+        """Advance a bounded sweep under the writer lock. Neither expiry column is indexed.
+
+        The two primary-key bookmarks only affect reclamation. Expiry is always
+        checked on use, including after a restart or a rolled-back sweep.
+        """
+        for table, key in (("auth_sessions", "token_hash"), ("auth_login_attempts", "username")):
+            cursor.execute(f"""
+                WITH batch AS MATERIALIZED (
+                    SELECT {key}, expires_at FROM metadata.{table}
+                    WHERE {key} > %s ORDER BY {key} LIMIT 16
+                ), expired AS (
+                    DELETE FROM metadata.{table}
+                    WHERE {key} = ANY(ARRAY(
+                        SELECT {key} FROM batch WHERE expires_at <= extract(epoch FROM now())
+                    ))
+                )
+                SELECT CASE WHEN count(*) = 16 THEN max({key}) ELSE '' END AS bookmark
+                FROM batch
+            """, (self._expiry_after[table],))
+            self._expiry_after[table] = cursor.fetchone()["bookmark"]
+
+    def _memory_roles_for(self, actor):
+        """Read under the writer lock. The index and role records commit together."""
+        roles = self.state["roles"]
+        if self._role_ids_by_user is None:
+            # Directly seeded initial state has no index until its first write.
+            for key, role in roles.items():
+                if actor in role["user_ids"]:
+                    yield key, role
+            return
+        for key in self._role_ids_by_user.get(actor, ()):
+            yield key, roles[key]
+
+    def memory_capabilities(self, actor):
+        with self.lock:
+            user = self.state["users"].get(actor)
+            if not user or user["disabled"]:
+                return []
+            return sorted({capability for _, role in self._memory_roles_for(actor)
+                           for capability in role["capabilities"]})
+
     def memory_actor_roles(self, actor):
         """Read only the active actor's rights, without copying other members or sessions."""
         with self.lock:
@@ -107,7 +173,7 @@ class AuthStore:
                 return {}
             return {
                 role_id: {key: deepcopy(role[key]) for key in ("capabilities", "connections", "dashboards")}
-                for role_id, role in self.state["roles"].items() if actor in role["user_ids"]
+                for role_id, role in self._memory_roles_for(actor)
             }
 
     def memory_report_grants(self, actor, token, dashboard_id):
@@ -122,9 +188,7 @@ class AuthStore:
                 if not session or session["user_id"] != actor or session["expires_at"] <= time.time():
                     return None
             grants = []
-            for role in self.state["roles"].values():
-                if actor not in role["user_ids"]:
-                    continue
+            for _, role in self._memory_roles_for(actor):
                 for grant in role["dashboards"]:
                     if (grant["dashboard_id"] != dashboard_id
                             or grant["connection_owner_id"] != SCHEMII_CONNECTION_OWNER_ID):

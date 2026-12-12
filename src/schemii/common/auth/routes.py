@@ -85,8 +85,7 @@ class AccountUpdate(Input):
 def auth(request): return request.app.state.auth
 
 
-def me_document(service,user):
-    capabilities=service.capabilities(user['id'])
+def me_document(user, capabilities):
     return {'user':user,'is_admin':PROVISION_CAPABILITY in capabilities,'capabilities':capabilities}
 
 
@@ -102,8 +101,13 @@ def admin(request: Request, principal=Depends(get_current_principal)):
 
 @router.get('/auth/status')
 def status(request: Request):
-    service=auth(request)
-    return {'enabled':service.enabled,'setup_required':service.enabled and service.setup_required(),'authenticated':bool(service.resolve(request.cookies.get(COOKIE))) if service.enabled else True}
+    return auth(request).status(request.cookies.get(COOKIE))
+
+
+def sign_in(service, data, response):
+    token, identity = service.login_session(data.username, data.password)
+    set_cookie(response, token)
+    return me_document(identity.user, identity.capabilities)
 
 
 @router.post('/auth/setup')
@@ -111,17 +115,13 @@ def setup(data: Setup,request: Request,response: Response):
     service=auth(request)
     if not service.enabled: raise HTTPException(403,'Authentication is disabled')
     service.create_user(data,setup_token=data.setup_token)
-    token,user=service.login(data.username,data.password)
-    set_cookie(response,token)
-    return me_document(service,user)
+    return sign_in(service, data, response)
 
 
 @router.post('/auth/login')
 def login(data: Login,request: Request,response: Response):
     if not auth(request).enabled: raise HTTPException(403,'Authentication is disabled')
-    token,user=auth(request).login(data.username,data.password)
-    set_cookie(response,token)
-    return me_document(auth(request),user)
+    return sign_in(auth(request), data, response)
 
 
 @router.post('/auth/logout')
@@ -133,11 +133,16 @@ def logout(request: Request,response: Response):
 
 @router.get('/auth/me')
 def me(request: Request,principal=Depends(get_current_principal)):
-    user=auth(request).user(principal.user_id)
-    if not user and not auth(request).enabled:
+    service = auth(request)
+    if service.enabled:
+        identity = getattr(request.state, "session_identity", None)
+        if not identity or identity.user["id"] != principal.user_id:
+            raise HTTPException(401, "Sign in required")
+        return me_document(identity.user, identity.capabilities)
+    user = service.user(principal.user_id)
+    if not user:
         user=dict(id=principal.user_id,username='local',display_name='Local user',is_admin=True,disabled=False)
-    if not user: raise HTTPException(401,'Sign in required')
-    return me_document(auth(request),user)
+    return me_document(user, service.capabilities(principal.user_id))
 
 
 @router.post('/auth/change-password')

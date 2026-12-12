@@ -1,4 +1,6 @@
 """Security regression checks for account sessions and role boundaries."""
+import time
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
@@ -113,6 +115,55 @@ def test_login_attempts_are_bounded(client):
     assert limited.status_code==429
     assert limited.json()['error']['code']=='sign_in_rate_limited'
     assert limited.json()['error']['message']=='Too many sign-in attempts. Try again in 15 minutes.'
+
+
+def test_login_and_me_read_only_current_memory_identity(client, app, monkeypatch):
+    expected = bootstrap(client).json()
+    service = app.state.auth
+    clock = time.time()
+    monkeypatch.setattr("schemii.common.auth.sessions.time", lambda: clock)
+    monkeypatch.setattr(service.store, "transaction", lambda **kw: pytest.fail("full account inventory"))
+    assert client.post("/api/v1/auth/login", json={
+        "username": "ADMIN", "password": "long-password-123",
+    }).json() == expected
+    assert client.get("/api/v1/auth/me").json() == expected
+    assert client.get("/api/v1/auth/status").json()["authenticated"]
+    clock += 12 * 60 * 60
+    assert not client.get("/api/v1/auth/status").json()["authenticated"]
+    assert client.get("/api/v1/auth/me").status_code == 401
+
+
+def test_memory_authority_uses_committed_memberships_without_scanning_members(app):
+    store = app.state.auth.store
+    comparisons = 0
+
+    class Members(list):
+        def __contains__(self, actor):
+            nonlocal comparisons
+            for member in self:
+                comparisons += 1
+                if actor == member:
+                    return True
+            return False
+
+    store.state["users"]["reader"] = dict(username="reader", disabled=False)
+    store.state["roles"]["shared"] = dict(
+        user_ids=Members([str(i) for i in range(999)] + ["reader"]),
+        capabilities=["schemer:access"], connections=[], dashboards=[],
+    )
+    assert store.memory_capabilities("reader") == ["schemer:access"]
+    assert comparisons == 1000  # Seeded directly, no index yet.
+    with store.transaction(write=True) as state:
+        state["roles"]["shared"]["name"] = "Shared"
+    comparisons = 0
+    assert store.memory_capabilities("reader") == ["schemer:access"]
+    assert comparisons == 0
+    assert "shared" in store.memory_actor_roles("reader")
+    assert store.memory_report_grants("reader", None, "missing") == []
+    assert comparisons == 0
+    with store.transaction(write=True) as state:
+        state["roles"]["shared"]["user_ids"].pop()
+    assert store.memory_capabilities("reader") == []
 
 
 def test_role_changes_take_effect_without_new_session(client,app):

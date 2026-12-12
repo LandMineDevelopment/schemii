@@ -1,0 +1,227 @@
+"""Current session authority and narrowly scoped sign-in transactions."""
+
+from dataclasses import dataclass
+import hashlib
+from itertools import islice
+from time import time
+
+from schemii.common.api.errors import ApiProblem
+
+SESSION_SECONDS = 12 * 60 * 60
+_ACCOUNT = "a.user_id AS id, a.username, a.is_admin, a.disabled, u.display_name"
+_CAPABILITIES = """
+    ARRAY(
+        SELECT DISTINCT jsonb_array_elements_text(r.capabilities)
+        FROM metadata.auth_user_roles ur
+        JOIN metadata.auth_roles r ON r.id = ur.role_id
+        WHERE ur.user_id = a.user_id
+    ) AS capabilities
+"""
+_SESSION = """
+    FROM metadata.auth_sessions s
+    JOIN metadata.auth_accounts a ON a.user_id = s.user_id
+    JOIN metadata.users u ON u.id = a.user_id
+    WHERE s.token_hash = %s AND s.expires_at > extract(epoch FROM now()) AND NOT a.disabled
+"""
+
+
+def public_user(user):
+    return {
+        key: user[key]
+        for key in ("id", "username", "display_name", "is_admin", "disabled")
+    }
+
+
+@dataclass(frozen=True)
+class SessionIdentity:
+    user: dict
+    capabilities: list[str]
+
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _memory_user(store, token_hash):
+    session = store.state["sessions"].get(token_hash)
+    if not session or session["expires_at"] <= time():
+        return None
+    user = store.state["users"].get(session["user_id"])
+    return user if user and not user["disabled"] else None
+
+
+def _memory_identity(store, user):
+    return SessionIdentity(public_user(user), store.memory_capabilities(user["id"]))
+
+
+def _identity(row):
+    return SessionIdentity(public_user(row), sorted(row["capabilities"]))
+
+
+def resolve_session(store, token, *, with_capabilities):
+    if not token:
+        return None
+    token_hash = _token_hash(token)
+    if store.factory:
+        fields = f"{_ACCOUNT}, {_CAPABILITIES}" if with_capabilities else _ACCOUNT
+        rows = store.query(f"SELECT {fields} {_SESSION}", (token_hash,))
+        if not rows:
+            return None
+        return _identity(rows[0]) if with_capabilities else public_user(rows[0])
+    with store.lock:
+        user = _memory_user(store, token_hash)
+        if not user:
+            return None
+        return _memory_identity(store, user) if with_capabilities else public_user(user)
+
+
+def session_status(store, token):
+    token_hash = _token_hash(token)
+    if store.factory:
+        return store.query(
+            f"""
+            SELECT NOT EXISTS (SELECT 1 FROM metadata.auth_accounts) AS setup_required,
+                   EXISTS (SELECT 1 {_SESSION}) AS authenticated
+        """,
+            (token_hash,),
+        )[0]
+    with store.lock:
+        return dict(
+            setup_required=not store.state["users"],
+            authenticated=bool(_memory_user(store, token_hash)),
+        )
+
+
+def _next_attempt(previous, now):
+    if not previous or previous["expires_at"] <= now:
+        return dict(attempts=1, expires_at=now + 900)
+    if previous["attempts"] >= 10:
+        raise ApiProblem(
+            429,
+            "sign_in_rate_limited",
+            "Too many sign-in attempts. Try again in 15 minutes.",
+        )
+    return dict(attempts=previous["attempts"] + 1, expires_at=previous["expires_at"])
+
+
+def _prune_memory(records, now):
+    # Fixed lifetimes put the oldest expiry first in insertion order.
+    for oldest in list(islice(records, 16)):
+        if records[oldest]["expires_at"] > now:
+            break
+        del records[oldest]
+
+
+def begin_login(store, username):
+    """Commit the attempt and its audit even when password verification fails."""
+    if store.factory:
+        with store.session_writer() as cursor:
+            cursor.execute(
+                """
+                SELECT attempts, expires_at FROM metadata.auth_login_attempts WHERE username = %s
+            """,
+                (username,),
+            )
+            attempt = _next_attempt(cursor.fetchone(), time())
+            cursor.execute(
+                """
+                INSERT INTO metadata.auth_login_attempts (username, attempts, expires_at)
+                VALUES (%s, %s, %s) ON CONFLICT (username) DO UPDATE
+                SET attempts = excluded.attempts, expires_at = excluded.expires_at
+            """,
+                (username, attempt["attempts"], attempt["expires_at"]),
+            )
+            cursor.execute(
+                "INSERT INTO metadata.auth_audit(action) VALUES ('session.attempt')"
+            )
+            store.prune_expired(cursor)
+            cursor.execute(
+                """
+                SELECT user_id AS id, password_hash FROM metadata.auth_accounts WHERE username = %s
+            """,
+                (username,),
+            )
+            return cursor.fetchone()
+    with store.lock:
+        state = store.state
+        now = time()
+        _prune_memory(state["attempts"], now)
+        _prune_memory(state["sessions"], now)
+        attempts = state["attempts"]
+        previous = attempts.get(username)
+        if previous and previous["expires_at"] <= now:
+            del attempts[username]
+        attempts[username] = _next_attempt(previous, now)
+        state["audit"].append((None, "session.attempt", None))
+        user = state["users"].get(store.user_ids_by_name.get(username))
+        return (
+            dict(id=user["id"], password_hash=user["password_hash"]) if user else None
+        )
+
+
+def finish_login(store, username, candidate, token):
+    """Revalidate the exact account and password under the account writer lock."""
+    token_hash = _token_hash(token)
+    user_id = candidate["id"]
+    if store.factory:
+        with store.session_writer() as cursor:
+            cursor.execute(
+                f"""
+                SELECT {_ACCOUNT}, {_CAPABILITIES}, a.password_hash
+                FROM metadata.auth_accounts a JOIN metadata.users u ON u.id = a.user_id
+                WHERE a.user_id = %s AND a.username = %s AND NOT a.disabled
+                FOR UPDATE OF a
+            """,
+                (user_id, username),
+            )
+            row = cursor.fetchone()
+            if not row or row["password_hash"] != candidate["password_hash"]:
+                return None
+            cursor.execute(
+                "DELETE FROM metadata.auth_login_attempts WHERE username = %s",
+                (username,),
+            )
+            cursor.execute(
+                """
+                INSERT INTO metadata.auth_sessions (token_hash, user_id, expires_at)
+                VALUES (%s, %s, %s)
+            """,
+                (token_hash, user_id, time() + SESSION_SECONDS),
+            )
+            cursor.execute(
+                """
+                INSERT INTO metadata.auth_audit(actor_id, action, target_id) VALUES (%s, 'session.login', %s)
+            """,
+                (user_id, user_id),
+            )
+            return _identity(row)
+    with store.lock:
+        state = store.state
+        user = state["users"].get(user_id)
+        if (
+            not user
+            or user["disabled"]
+            or user["username"] != username
+            or user["password_hash"] != candidate["password_hash"]
+        ):
+            return None
+        identity = _memory_identity(store, user)
+        state["attempts"].pop(username, None)
+        state["sessions"][token_hash] = dict(
+            user_id=user_id, expires_at=time() + SESSION_SECONDS
+        )
+        state["audit"].append((user_id, "session.login", user_id))
+        return identity
+
+
+def logout(store, token):
+    token_hash = _token_hash(token or "")
+    if store.factory:
+        with store.session_writer() as cursor:
+            cursor.execute(
+                "DELETE FROM metadata.auth_sessions WHERE token_hash = %s",
+                (token_hash,),
+            )
+    else:
+        with store.lock:
+            store.state["sessions"].pop(token_hash, None)

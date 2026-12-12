@@ -13,17 +13,25 @@ def test_sessions_roles_and_disable_are_visible_across_auth_instances(postgres_m
     role_id='role_'+uuid4().hex
     user=first.create_user(AccountCreate(username=username,display_name='Integration account',password='integration-password-123'))
     try:
+        admitted = factory.admission_snapshot().admitted
         token,_=first.login(username,'integration-password-123')
+        assert factory.admission_snapshot().admitted == admitted + 2
         assert second.resolve(token)['id']==user['id']
         assert second.capabilities(user['id'])==[]
+        admitted = factory.admission_snapshot().admitted
+        assert second.authorize_session(token).capabilities == []
+        assert factory.admission_snapshot().admitted == admitted + 1
         with first.store.transaction(write=True) as state:
             state['roles'][role_id]=dict(id=role_id,name=role_id,capabilities=['schemoo:access'],user_ids=[user['id']],connections=[],dashboards=[])
         assert second.capabilities(user['id'])==['schemoo:access']
+        assert second.authorize_session(token).capabilities == ['schemoo:access']
         with second.store.transaction(write=True) as state:
             state['roles'][role_id]['capabilities']=[]
         assert first.capabilities(user['id'])==[]
+        assert first.authorize_session(token).capabilities == []
         first.update_user(user['id'],AccountUpdate(disabled=True),user['id'])
         assert second.resolve(token) is None
+        assert second.authorize_session(token) is None
         assert second.user(user['id']) is None
         with factory() as connection:
             row=connection.execute('SELECT password_hash FROM metadata.auth_accounts WHERE user_id=%s',(user['id'],)).fetchone()
@@ -36,6 +44,43 @@ def test_sessions_roles_and_disable_are_visible_across_auth_instances(postgres_m
             connection.execute('DELETE FROM metadata.auth_login_attempts WHERE username=%s',(username,))
             connection.execute('DELETE FROM metadata.auth_audit WHERE actor_id=%s OR target_id=%s',(user['id'],user['id']))
             connection.execute('DELETE FROM metadata.users WHERE id=%s',(user['id'],))
+
+
+def test_password_reset_during_login_cannot_issue_a_session(postgres_metadata, monkeypatch):
+    import pytest
+    from schemii.common.api.errors import ApiProblem
+    from schemii.common.auth import service
+
+    factory = postgres_metadata.connection_factory
+    auth = AuthService(factory, enabled=True, setup_token="unused")
+    username = "it_" + uuid4().hex
+    account = AccountCreate(username=username, display_name="Test", password=uuid4().hex)
+    user_id = auth.create_user(account)["id"]
+    verify = service.password_matches
+
+    def reset_during_verification(password, stored):
+        assert factory.admission_snapshot().active == 0
+        auth.update_user(user_id, AccountUpdate(password=uuid4().hex), user_id)
+        return verify(password, stored)
+
+    try:
+        monkeypatch.setattr(service, "password_matches", reset_during_verification)
+        with pytest.raises(ApiProblem) as rejected:
+            auth.login(username, account.password)
+        assert rejected.value.code == "invalid_credentials"
+        with factory() as connection:
+            assert not connection.execute(
+                "SELECT 1 FROM metadata.auth_sessions WHERE user_id=%s", (user_id,)
+            ).fetchone()
+            assert connection.execute(
+                "SELECT attempts FROM metadata.auth_login_attempts WHERE username=%s", (username,)
+            ).fetchone()["attempts"] == 1
+    finally:
+        with factory() as connection:
+            connection.execute("DELETE FROM metadata.auth_login_attempts WHERE username=%s", (username,))
+            connection.execute("DELETE FROM metadata.auth_audit WHERE actor_id=%s", (user_id,))
+            connection.execute("DELETE FROM metadata.auth_accounts WHERE user_id=%s", (user_id,))
+            connection.execute("DELETE FROM metadata.users WHERE id=%s", (user_id,))
 
 
 def test_role_membership_and_account_removal_persist_without_deleting_owned_identity(postgres_metadata):
