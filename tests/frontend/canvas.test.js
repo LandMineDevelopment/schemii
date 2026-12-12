@@ -314,6 +314,19 @@ test("many pointer events produce one frame and mutate only incident relationshi
   assert.equal(connectedEntry.line.writes.length, 1);
 });
 
+test("revealing a card in the same frame as wheel movement uses the latest transform", () => {
+  const { canvas, card, frames } = fixture();
+  canvas.canvas.getBoundingClientRect = () => ({ top: 0, left: 0, right: 800, bottom: 600 });
+  card.getBoundingClientRect = () => {
+    const top = Number(canvas.stage.style.transform.match(/, (-?[\d.]+)px/)[1]);
+    return { top, bottom: top + 100, left: 75, right: 377 };
+  };
+  canvas.canvas.dispatch("wheel", { deltaX: 0, deltaY: 200 });
+  canvas.revealElement(card);
+  frames.flush();
+  assert.equal(card.getBoundingClientRect().top, 12);
+});
+
 test("unchanged geometry does no graph work and cancelling a rendered drag restores its edges", () => {
   const { canvas, handle, card, frames, savedPositionCount } = fixture();
   const routes = [];

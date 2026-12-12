@@ -110,6 +110,22 @@ test("bulk labeling is linear and edits track only the affected rows until order
   f.close();
 });
 
+test("correcting an invalid draft replaces the stale validation error before the next save", async () => {
+  const f = fixture();
+  const { inspectorTableForm: form, inspectorTableStatus: status } = f.elements;
+  const input = f.rows()[0].querySelector("[data-design-column-name]");
+  input.value = "c1";
+  await form.emit("input", input);
+  await form.emit("submit");
+  assert.match(status.children[0].textContent, /must be unique/);
+  input.value = "corrected";
+  await form.emit("input", input);
+  assert.match(status.children[0].textContent, /Unsaved changes/);
+  await form.emit("submit");
+  assert.equal(f.saves[0].columns[0].name, "corrected");
+  f.close();
+});
+
 test("rendering eleven unchanged UUID columns leaves no warning, dirty state or analysis fanout", async () => {
   const f = fixture({ analyze: () => assert.fail("unnecessary request") });
   await f.tick();

@@ -41,6 +41,7 @@ export function createTableEditor({
   let primaryIds = new Set();
   const savedByRow = new Map();
   const changedRows = new Set();
+  const unsavedStatus = element("span", { text: "Unsaved changes · save to edit related objects." });
   let designColumnDraftSequence = 0;
   const typeAnalysisSessions = new Map();
 
@@ -463,19 +464,21 @@ export function createTableEditor({
     }
     const next = !savedTable || elements.inspectorTableName.value !== savedTable.name
       || savedByRow.size !== savedTable.columns.length || changedRows.size > 0;
-    if (dirty !== next) {
+    const changed = dirty !== next;
+    if (changed) {
       dirty = next;
       updateInspectorTableActions();
       onDraftChange();
-      syncRevision();
     }
+    // A failed save can replace the status while the draft stays dirty.
+    if (changed || (dirty && elements.inspectorTableStatus.children[0] !== unsavedStatus)) syncRevision();
   }
 
   function syncRevision() {
     if (!editingId) return;
-    replace(elements.inspectorTableStatus, element("span", { text: dirty
-      ? "Unsaved changes · save to edit related objects."
-      : `Saved in design revision ${getContext().design?.revision ?? "current"}.` }));
+    replace(elements.inspectorTableStatus, dirty ? unsavedStatus : element("span", {
+      text: `Saved in design revision ${getContext().design?.revision ?? "current"}.`,
+    }));
   }
 
   function populateInspectorTableEditor(table) {

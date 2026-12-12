@@ -44,7 +44,9 @@ export class GraphViewport {
     this.touches = new Map();
     this.pinch = null;
     this.suppressTouchClick = false;
-    this.touchListeners = {
+    this.captureListeners = {
+      // Both graph consumers measure focused descendants in bubbling handlers.
+      focusin: () => this.flushView(),
       pointerdown: event => this.trackTouch(event),
       pointermove: event => this.moveTouch(event),
       pointerup: event => this.endTouch(event),
@@ -55,7 +57,7 @@ export class GraphViewport {
         }
       },
     };
-    for (const [type, listener] of Object.entries(this.touchListeners)) {
+    for (const [type, listener] of Object.entries(this.captureListeners)) {
       this.host.addEventListener(type, listener, { capture: true, passive: false });
     }
     this.listeners = {
@@ -145,6 +147,10 @@ export class GraphViewport {
       this.viewFrame = null;
       this.applyView();
     });
+  }
+
+  flushView() {
+    if (this.viewFrame !== null) this.applyView();
   }
 
   applyView() {
@@ -408,7 +414,7 @@ export class GraphViewport {
   }
 
   cancelInteractions() {
-    if (this.viewFrame !== null) this.applyView();
+    this.flushView();
     this.pinch = null;
     for (const id of this.touches.keys()) {
       if (this.host.hasPointerCapture?.(id)) this.host.releasePointerCapture(id);
@@ -424,7 +430,7 @@ export class GraphViewport {
 
   destroy() {
     this.cancelInteractions();
-    for (const [type, listener] of Object.entries(this.touchListeners)) {
+    for (const [type, listener] of Object.entries(this.captureListeners)) {
       this.host.removeEventListener(type, listener, true);
     }
     for (const [type, listener] of Object.entries(this.listeners)) {

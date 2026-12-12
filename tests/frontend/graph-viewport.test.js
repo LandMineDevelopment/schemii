@@ -165,6 +165,10 @@ test("continuous input shares paints, flushes the last camera and leaves unchang
   assert.equal(labels, 1);
   assert.equal(zoomOutput.value, "130%");
   host.dispatch("wheel", { deltaY: 10 });
+  host.dispatch("focusin", { target: {} });
+  assert.equal(frames.callbacks.size, 0);
+  assert.ok(stage.style.transform.includes(`, ${viewport.getView().y}px)`));
+  host.dispatch("wheel", { deltaY: 10 });
   viewport.setView({ x: 0, y: 0, zoom: 1 });
   assert.equal(frames.callbacks.size, 0);
   assert.equal(stage.style.transform, "translate(0px, 0px) scale(1)");

@@ -633,6 +633,7 @@ export class CatalogCanvas {
   // geometry on focus or activation, outside the incremental drag frame.
   revealElement(element) {
     if (this.drag || !element) return false;
+    this.viewport.flushView();
     const { right = 0, bottom = 0 } = this.getViewportInsets();
     const viewport = this.canvas.getBoundingClientRect();
     const bounds = element.getBoundingClientRect();
