@@ -33,6 +33,15 @@ from .store import (
     ConnectionStorageUnavailableError,
 )
 
+_PROFILE_SELECT = """
+    SELECT connection.*,
+           (credential.connection_id IS NOT NULL) AS credential_stored
+    FROM metadata.postgres_connections AS connection
+    LEFT JOIN metadata.postgres_connection_credentials AS credential
+      ON credential.owner_id = connection.owner_id
+     AND credential.connection_id = connection.id
+"""
+
 
 class PostgresConnectionRepository:
     """Store profiles and authenticated-encrypted passwords in metadata PostgreSQL."""
@@ -62,17 +71,26 @@ class PostgresConnectionRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    """
-                    SELECT connection.*,
-                           (credential.connection_id IS NOT NULL) AS credential_stored
-                    FROM metadata.postgres_connections AS connection
-                    LEFT JOIN metadata.postgres_connection_credentials AS credential
-                      ON credential.owner_id = connection.owner_id
-                     AND credential.connection_id = connection.id
+                    _PROFILE_SELECT + """
                     WHERE connection.owner_id = %s
                     ORDER BY lower(connection.name), connection.id
                     """,
                     (owner_id,),
+                )
+                return [self._profile(row) for row in cursor.fetchall()]
+
+    def list_for_picker(
+        self, actor_id: str, managed_ids: set[str],
+    ) -> builtins.list[PostgresConnectionProfile]:
+        """Fetch the actor's own profiles and only the granted pool metadata."""
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    _PROFILE_SELECT + """
+                    WHERE connection.owner_id = %s
+                       OR (connection.owner_id = %s AND connection.id = ANY(%s))
+                    """,
+                    (actor_id, SCHEMII_CONNECTION_OWNER_ID, list(managed_ids)),
                 )
                 return [self._profile(row) for row in cursor.fetchall()]
 
@@ -91,13 +109,7 @@ class PostgresConnectionRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    """
-                    SELECT connection.*,
-                           (credential.connection_id IS NOT NULL) AS credential_stored
-                    FROM metadata.postgres_connections AS connection
-                    LEFT JOIN metadata.postgres_connection_credentials AS credential
-                      ON credential.owner_id = connection.owner_id
-                     AND credential.connection_id = connection.id
+                    _PROFILE_SELECT + """
                     WHERE connection.owner_id = ANY(%s)
                     ORDER BY connection.owner_id, lower(connection.name), connection.id
                     """,
@@ -353,13 +365,7 @@ class PostgresConnectionRepository:
         connection_id: str,
     ) -> dict[str, Any] | None:
         cursor.execute(
-            """
-            SELECT connection.*,
-                   (credential.connection_id IS NOT NULL) AS credential_stored
-            FROM metadata.postgres_connections AS connection
-            LEFT JOIN metadata.postgres_connection_credentials AS credential
-              ON credential.owner_id = connection.owner_id
-             AND credential.connection_id = connection.id
+            _PROFILE_SELECT + """
             WHERE connection.owner_id = %s AND connection.id = %s
             """,
             (owner_id, connection_id),

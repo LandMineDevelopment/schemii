@@ -15,6 +15,44 @@ def _user(identifier):
                 password_hash="unused", is_admin=False, disabled=False)
 
 
+def test_picker_keeps_private_precedence_and_requires_one_authoring_role(monkeypatch):
+    auth = AuthService(enabled=True, setup_token="unused")
+    connections = ConnectionService(InMemoryConnectionRepository(), ())
+    connections.set_authority(auth)
+    picker = connections.for_product("schemer")
+    request = PostgresConnectionCreate(
+        name="Private", host="localhost", database="reports", username="reader", password="unused")
+    personal = connections.create("reader", request)
+    with monkeypatch.context() as patch:
+        patch.setattr("schemii.common.connections.store.secrets.token_hex", lambda _: personal.id[3:])
+        shadowed = connections.create_schemii_owned(request)
+    shared = connections.create_schemii_owned(request.model_copy(update={"name": "alpha"}))
+    viewer_only = connections.create_schemii_owned(request)
+
+    def grant(profile, allow=True):
+        return dict(owner_id=profile.owner_id, connection_id=profile.id, allow_authoring=allow)
+
+    with auth.store.transaction(write=True) as state:
+        state["users"]["reader"] = _user("reader")
+        state["roles"]["viewer"] = dict(
+            id="viewer", user_ids=["reader"], capabilities=["schemer:access"],
+            connections=[grant(viewer_only), grant(shared)])
+        for role in ("author", "duplicate"):
+            state["roles"][role] = dict(
+                id=role, user_ids=["reader"], capabilities=["schemer:access", "schemer:author"],
+                connections=[grant(shared), grant(shadowed), grant(viewer_only, allow=False)])
+
+    assert picker.list("reader") == [shared, personal]
+    with auth.store.transaction(write=True) as state:
+        for role in ("author", "duplicate"):
+            state["roles"][role]["connections"].clear()
+    assert picker.list("reader") == [personal]
+    with auth.store.transaction(write=True) as state:
+        state["users"]["reader"]["disabled"] = True
+    with pytest.raises(ConnectionNotFoundError):
+        picker.list("reader")
+
+
 @pytest.mark.parametrize("change", ["none", "grant", "product", "disabled", "revision"])
 def test_queued_use_rechecks_access_to_the_original_profile(monkeypatch, change):
     from concurrent.futures import ThreadPoolExecutor

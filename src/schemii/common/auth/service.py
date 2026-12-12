@@ -127,26 +127,49 @@ class AuthService:
         Private profiles belong to the caller and are resolved by ConnectionService.
         Different matching database identities are ambiguous and must fail closed.
         """
-        capability = f'{product}:access'
-        if capability not in PRODUCT_CAPABILITIES: raise ValueError('Unknown product')
         if self.store.factory:
+            query, parameters = self._authoring_grant_query(user_id, product)
             rows = self.store.query(
-                'SELECT g.role_id,g.owner_id,g.connection_id FROM metadata.auth_role_connections g '
-                'JOIN metadata.auth_roles r ON r.id=g.role_id '
-                'JOIN metadata.auth_user_roles ur ON ur.role_id=r.id '
-                'JOIN metadata.auth_accounts a ON a.user_id=ur.user_id '
-                'WHERE ur.user_id=%s AND NOT a.disabled AND g.connection_id=%s AND g.owner_id=%s '
-                'AND g.allow_authoring AND r.capabilities ? %s '
-                + ('AND r.capabilities ? %s' if product == 'schemer' else ''),
-                (user_id, connection_id, SCHEMII_CONNECTION_OWNER_ID, capability, SCHEMER_AUTHOR) if product == 'schemer'
-                else (user_id, connection_id, SCHEMII_CONNECTION_OWNER_ID, capability),
+                'SELECT g.role_id,g.owner_id,g.connection_id' + query + ' AND g.connection_id=%s',
+                (*parameters, connection_id),
             )
         else:
-            with self.store.transaction() as state:
-                return _AuthReadSnapshot(self.enabled, state).connection_access(user_id, connection_id, product)
+            rows = [
+                dict(role_id=role_id, owner_id=grant['owner_id'], connection_id=connection_id)
+                for role_id, grant in self.read_snapshot().authoring_grants(user_id, product)
+                if grant['connection_id'] == connection_id
+            ]
         owners = {row['owner_id'] for row in rows}
         if len(owners) > 1: raise HTTPException(409, 'Conflicting database identities are assigned by roles')
         return sorted(rows, key=lambda row: row['role_id'])[0] if rows else None
+
+    def authorized_connection_ids(self, user_id, product):
+        """Managed picker IDs only. Execution always rechecks the individual grant."""
+        if not self.store.factory:
+            return self.read_snapshot().authorized_connection_ids(user_id, product)
+        query, parameters = self._authoring_grant_query(user_id, product)
+        rows = self.store.query('SELECT DISTINCT g.connection_id' + query, parameters)
+        return {row['connection_id'] for row in rows}
+
+    @staticmethod
+    def _authoring_grant_query(user_id, product):
+        """Require the grant and every product right on the same role."""
+        capability = f'{product}:access'
+        if capability not in PRODUCT_CAPABILITIES:
+            raise ValueError('Unknown product')
+        parameters = [user_id, SCHEMII_CONNECTION_OWNER_ID, capability]
+        query = """
+            FROM metadata.auth_role_connections g
+            JOIN metadata.auth_roles r ON r.id=g.role_id
+            JOIN metadata.auth_user_roles ur ON ur.role_id=r.id
+            JOIN metadata.auth_accounts a ON a.user_id=ur.user_id
+            WHERE ur.user_id=%s AND NOT a.disabled AND g.owner_id=%s
+              AND g.allow_authoring AND r.capabilities ? %s
+        """
+        if product == 'schemer':
+            query += ' AND r.capabilities ? %s'
+            parameters.append(SCHEMER_AUTHOR)
+        return query, tuple(parameters)
 
     def _grants(self, user_id, key):
         if self.store.factory:
@@ -316,21 +339,23 @@ class _AuthReadSnapshot:
         return sorted({capability for role in self._user_roles.get(user_id, ())
                        for capability in role['capabilities']})
 
-    def connection_access(self, user_id, connection_id, product):
+    def authorized_connection_ids(self, user_id, product):
+        return {grant['connection_id'] for _, grant in self.authoring_grants(user_id, product)}
+
+    def authoring_grants(self, user_id, product):
         capability = f'{product}:access'
         if capability not in PRODUCT_CAPABILITIES:
             raise ValueError('Unknown product')
         if not self.user(user_id):
-            return None
-        rows = [dict(role_id=role['id'], owner_id=grant['owner_id'], connection_id=grant['connection_id'])
-                for role in self._user_roles.get(user_id, ()) if capability in role['capabilities']
-                and (product != 'schemer' or SCHEMER_AUTHOR in role['capabilities'])
-                for grant in role['connections'] if grant['connection_id'] == connection_id
-                and grant['owner_id'] == SCHEMII_CONNECTION_OWNER_ID and grant['allow_authoring']]
-        owners = {row['owner_id'] for row in rows}
-        if len(owners) > 1:
-            raise HTTPException(409, 'Conflicting database identities are assigned by roles')
-        return sorted(rows, key=lambda row: row['role_id'])[0] if rows else None
+            return
+        for role in self._user_roles.get(user_id, ()):
+            if capability not in role['capabilities']:
+                continue
+            if product == 'schemer' and SCHEMER_AUTHOR not in role['capabilities']:
+                continue
+            for grant in role['connections']:
+                if grant['owner_id'] == SCHEMII_CONNECTION_OWNER_ID and grant['allow_authoring']:
+                    yield role['id'], grant
 
     def _grants(self, user_id, key):
         if not self.user(user_id):
