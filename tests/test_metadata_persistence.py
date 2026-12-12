@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 
 import pytest
 from cryptography.exceptions import InvalidTag
@@ -242,6 +243,7 @@ def test_composed_metadata_history_preserves_deployed_names_and_checksums() -> N
         44,
         45,
         46,
+        47,
     ]
     assert {migration.name: migration.checksum for migration in migrations} == {
         "0001_connections.sql": "c00ad440b1237618dab9515c9113bcde5ef63721d642f0764e6eb9ae1bdadc65",
@@ -289,6 +291,7 @@ def test_composed_metadata_history_preserves_deployed_names_and_checksums() -> N
         "0044_ai_shared_codex.sql": "ee350801467bb5fbf250010d5291da6ca1b814e2b0d72b2ca1edb06ee87e8b4a",
         "0045_ai_instance_role_grants.sql": "75040d3a40204826854676e4805a73d556cd637a9888476dcbe71f51bbbdcaa0",
         "0046_console_report_origin.sql": "195a4c2a5af4b5eb1fc0a5c45070964a787368b72e8a9098e4c5439afda5c5c5",
+        "0047_workspace_import_safety.sql": "0f164c4990be15053bfd6b55509a4403a963a0e8e25222470bd5ff07b0a98349",
         "0034_ai_console_app_actions.sql": "507abfedba95dbfcede1f994af7823a7b596edd9a2973cbfd4927c50cbd0eff0",
     }
     assert migrations[1].name == "0002_schemii_workspaces.sql"
@@ -333,27 +336,45 @@ def test_composed_metadata_history_preserves_deployed_names_and_checksums() -> N
     assert "CREATE TABLE schemii.console_executions" in migrations[10].sql
     assert "CREATE TABLE schemii.console_saved_queries" in migrations[14].sql
     assert "ADD COLUMN starter" in migrations[15].sql
-    migrator = MetadataMigrator(lambda: None, migrations)
-    assert migrator._validate_applied(
-        [
-            {
-                "version": 1,
-                "name": migrations[0].name,
-                "checksum": migrations[0].checksum,
-            }
-        ]
-    ) == {1}
 
-    with pytest.raises(MetadataMigrationError, match="does not match"):
-        migrator._validate_applied(
-            [
-                {
-                    "version": 1,
-                    "name": migrations[0].name,
-                    "checksum": "0" * 64,
-                }
-            ]
-        )
+
+def test_metadata_migration_accepts_only_matching_deployed_prefixes() -> None:
+    migrations = packaged_migrations((
+        COMMON_MIGRATION_PACKAGE, SCHEMII_MIGRATION_PACKAGE,
+        SCHEMOO_MIGRATION_PACKAGE, SCHEMER_MIGRATION_PACKAGE,
+    ))
+    migrator = MetadataMigrator(lambda: None, migrations)
+    rows = [
+        {"version": item.version, "name": item.name, "checksum": item.checksum}
+        for item in migrations
+    ]
+    safety_first = dict(rows[46], version=46, name="0046_workspace_import_safety.sql")
+    report_last = dict(rows[45], version=47, name="0047_console_report_origin.sql")
+    alternate = [*rows[:45], safety_first, report_last, *rows[47:]]
+    assert migrator._pending_migrations(alternate[:46]) == (
+        replace(migrations[45], version=47, name=report_last["name"]),
+        *migrations[47:],
+    )
+    assert migrator._pending_migrations(alternate) == ()
+    # A reused migrator must still select the normal order for another database.
+    assert migrator._pending_migrations([]) == migrations
+    assert migrator._pending_migrations(rows[:45]) == migrations[45:]
+    assert migrator._pending_migrations(rows[:46]) == migrations[46:]
+    assert migrator._pending_migrations(rows) == ()
+
+    for invalid in (
+        [dict(rows[0], checksum="0" * 64), *alternate[1:]],
+        [*rows[:45], dict(rows[45], checksum=safety_first["checksum"])],
+        [*rows[:45], dict(safety_first, checksum=rows[45]["checksum"])],
+        [*rows[:45], dict(safety_first, name="0046_unknown.sql")],
+        [*rows[:46], report_last],
+        [*alternate[:46], rows[46]],
+        [*alternate[:46], dict(report_last, checksum="0" * 64)],
+        [*rows[:45], rows[46]],
+        [*alternate, dict(report_last, version=len(rows) + 1)],
+    ):
+        with pytest.raises(MetadataMigrationError):
+            migrator._pending_migrations(invalid)
 
 
 def test_migration_composition_rejects_duplicate_and_gapped_versions() -> None:

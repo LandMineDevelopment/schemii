@@ -61,6 +61,13 @@ class PostgresNamespace(_PostgresModel):
     system: bool
 
 
+class PostgresObjectIdentity(_PostgresModel):
+    kind: Literal["relation", "type", "routine", "schema"]
+    namespace: PostgresIdentifier
+    name: PostgresIdentifier
+    signature: CatalogText = ""
+
+
 class PostgresColumn(_PostgresModel):
     name: PostgresIdentifier
     ordinal: Annotated[int, Field(ge=1, le=1600)]
