@@ -33,9 +33,10 @@ export function createProductAssistant({
 }) {
   let chat = null, settings = null, runtime = null, available = [], pollTimer, loginTimer, login = null;
   let busy = false, opened = false, contextId = null, generation = 0, loadFailed = false, draftRevision = 0;
-  let submission = null, draftTarget = null, streamNode = null;
+  let pendingWrite = null, draftTarget = null, streamNode = null;
   let elapsedTimer = null, activityCard = null, activityRun = null, activityChatId = null;
   let modelState = null, operationViews = new Map(), pollRequest = null, providerRequest = 0;
+  let snapshotOrder = 0, appliedOrder = 0;
   const revisions = new Map(), observedMutations = new Map();
   const panel = element("aside", { className: "model-ai", attrs: { id: "model-ai", "aria-label": title, "aria-hidden": "true", inert: "" } });
   const status = element("span", { className: "model-ai-status", text: "Ready", attrs: { role: "status" } });
@@ -60,22 +61,21 @@ export function createProductAssistant({
   const fresh = button("New conversation", () => void guard(async () => {
     if (busy) return;
     if (needsSource()) {
-      generation++; clearTimeout(pollTimer); chat = null; input.value = "";
+      clearSelection(); input.value = "";
       sourceSelect.value = sourceSelect.options.length === 2 ? sourceSelect.options[1].value : "";
       tell("Choose a source connection, then send a message to start a new conversation.");
       render(); sourceSelect.focus();
       return;
     }
-    const ticket = ++generation, id = subject(), draft = draftRevision;
-    busy = true; controls();
+    const ticket = beginChange({ write: true }), id = subject(), draft = draftRevision;
     try {
       if (await newChat(ticket, id)) {
         if (draft === draftRevision) input.value = "";
         draftTarget = null;
         input.focus();
       }
-    } catch (error) { if (ownsContext(ticket, id)) tell(error.message, true); }
-    finally { if (ownsContext(ticket, id)) { busy = false; controls(); } }
+    } catch (error) { if (ownsContext(ticket, id)) { clearDenied(error); tell(error.message, true); } }
+    finally { finishChange(ticket); }
   }), "new-chat");
   const retry = button("Refresh", () => void loadCurrentContext());
   const form = element("form", { className: "model-ai-composer" }, [input, element("div", {}, [el("small", "Enter to send · Shift + Enter for a new line"), cancel, send])]);
@@ -283,14 +283,39 @@ export function createProductAssistant({
     renderStream();
     if (follow) scroll.scrollTop = scroll.scrollHeight;
   }
-  async function accept(next, { checkingProviders = false } = {}) {
+  // Navigation and writes supersede reads of the previous state. Within a
+  // generation, settings and polling can independently request fresh data.
+  function clearSelection() {
+    generation++;
+    stopPolling();
+    chat = null; busy = false; pendingWrite = null;
+  }
+  function beginChange({ write = false } = {}) {
+    const ticket = ++generation;
+    stopPolling();
+    pendingWrite = write ? { ticket, id: subject() } : null;
+    busy = true; controls();
+    return ticket;
+  }
+  function finishChange(ticket, update = controls) {
+    if (ticket !== generation) return;
+    pendingWrite = null; busy = false; update();
+    schedule();
+  }
+  async function requestSnapshot(path, options) {
+    const ticket = generation, order = ++snapshotOrder;
+    return { ticket, order, data: await requestJson(path, options) };
+  }
+  async function accept({ data: next, ticket, order }, { checkingProviders = false } = {}) {
     const adopted = allowEmptySubject && !contextId && next?.[subjectKey] && next.id === chat?.id;
-    if (!next || (next[subjectKey] !== contextId && !adopted)) return;
-    if (next.id === chat?.id && next.revision < chat.revision) return;
+    if (ticket !== generation || !next || (next[subjectKey] !== contextId && !adopted)) return;
+    // Expiry, permissions and progress can change without a persisted revision.
+    // Break ties by request order. Denials are handled separately on receipt.
+    if (next.id === chat?.id && (next.revision < chat.revision ||
+        (next.revision === chat.revision && order < appliedOrder))) return;
+    appliedOrder = order;
     if (adopted) contextId = next[subjectKey];
-    // The store increments revision on each persisted change. Progress and
-    // streaming text live separately. A transient message can expire between
-    // polls, so verify its displayed content before retaining the transcript.
+    // Check temporary message text before reusing the transcript.
     if (!adopted && chat?.id === next.id && chat.status === "working" && next.status === "working"
         && chat.revision === next.revision && chat.turnId === next.turnId && chat.progress?.turnId === next.progress?.turnId
         && chat.messages.length === next.messages.length
@@ -301,7 +326,7 @@ export function createProductAssistant({
       if (modelState?.runtime !== runtime || permissionsChanged) { populateModels(); controls(); }
       updateActivity(); renderStream();
       if (follow) scroll.scrollTop = scroll.scrollHeight;
-      schedule(); return;
+      return;
     }
     const newlyFailed = next.status === "failed" && (chat?.id !== next.id || chat?.status !== "failed");
     const previous = revisions.get(next.id);
@@ -319,30 +344,40 @@ export function createProductAssistant({
     render();
     if (adopted || (previous !== undefined && next[revisionKey] !== undefined && previous !== next[revisionKey]) || newlySaved.length) {
       const message = await onSubjectChanged?.(contextId, next[revisionKey], newlySaved);
-      if (chat !== next) return;
+      if (ticket !== generation || chat !== next) return;
       if (message) tell(message);
     }
-    schedule();
     if (newlyFailed && !checkingProviders) await guard(refreshProviders);
   }
   function stopPolling() {
-    clearTimeout(pollTimer);
+    clearTimeout(pollTimer); pollTimer = null;
     pollRequest?.abort(); pollRequest = null;
     clearInterval(elapsedTimer); elapsedTimer = null;
   }
+  function canPoll() { return opened && !document.hidden && !busy && chat?.status === "working"; }
   function schedule(delay = 900) {
+    if (!canPoll()) {
+      clearTimeout(pollTimer); pollTimer = null;
+      return;
+    }
+    // The in-flight poll owns its follow-up, even if its result is superseded.
+    if (pollRequest || (pollTimer != null && delay > 0)) return;
     clearTimeout(pollTimer);
-    const ticket = generation;
-    if (!opened || document.hidden || chat?.status !== "working") return;
     pollTimer = setTimeout(async () => {
-      if (ticket !== generation || pollRequest) return;
+      pollTimer = null;
+      if (!canPoll() || pollRequest) return;
+      const previous = appliedOrder;
       const request = pollRequest = new AbortController();
       try { await refresh({ signal: request.signal }); }
       catch {
-        if (request.signal.aborted || ticket !== generation || chat?.status !== "working") return;
-        setAssistantStatus(status, "Disconnected");
-        tell("Lost connection. Refresh to check the current turn.", true);
+        if (pollRequest !== request || chat?.status !== "working") return;
+        if (previous === appliedOrder) {
+          setAssistantStatus(status, "Disconnected");
+          tell("Lost connection. Refresh to check the current turn.", true);
+          return;
+        }
       } finally { if (pollRequest === request) pollRequest = null; }
+      if (!request.signal.aborted) schedule();
     }, delay);
   }
   document.addEventListener("visibilitychange", () => {
@@ -383,23 +418,25 @@ export function createProductAssistant({
     if (!chat) return;
     const id = chat.id, ticket = generation;
     const current = () => !signal?.aborted && generation === ticket && chat?.id === id && (!editor || editor());
-    const next = await readResource(requestJson(`${api}/chats/${encodeURIComponent(id)}`, { signal }), current);
-    if (current()) await accept(next, { checkingProviders: Boolean(editor) });
+    const snapshot = await readResource(requestSnapshot(`${api}/chats/${encodeURIComponent(id)}`, { signal }), current);
+    if (!current()) return;
+    await accept(snapshot, { checkingProviders: Boolean(editor) });
+    if (editor && current()) schedule();
   }
   async function newChat(ticket, id) {
     const choice = selected(); if (!choice || !hasContext()) throw new Error(`Choose a saved ${subjectLabel} and connect an AI provider first.`);
-    const next = await requestJson(`${api}/chats`, { method: "POST", body: { [subjectKey]: id, ...(needsSource() ? { sourceConnectionId: sourceSelect.value } : {}), providerId: choice.providerId, aiModelId: choice.id, modes: chat?.modes || settings?.modes || {}, reasoningEffort: reasoningForSelection(runtime, choice, chat?.reasoningEffort || settings?.reasoningEffort) } });
+    const snapshot = await requestSnapshot(`${api}/chats`, { method: "POST", body: { [subjectKey]: id, ...(needsSource() ? { sourceConnectionId: sourceSelect.value } : {}), providerId: choice.providerId, aiModelId: choice.id, modes: chat?.modes || settings?.modes || {}, reasoningEffort: reasoningForSelection(runtime, choice, chat?.reasoningEffort || settings?.reasoningEffort) } });
     if (!ownsContext(ticket, id)) return null;
-    await accept(next);
+    await accept(snapshot);
+    const next = snapshot.data;
     if (!ownsContext(ticket, id) || chat?.id !== next.id) return null;
     tell("Started a new conversation. Previous conversations remain in history.");
     return next;
   }
-  async function load(owner) {
-    const id = subject(); if (!hasContext()) { tell(`Open or create a saved ${subjectLabel} to start a conversation.`); return; }
-    const ticket = ++generation; contextId = id;
+  async function load(ticket, id, owner) {
+    if (!hasContext()) { tell(`Open or create a saved ${subjectLabel} to start a conversation.`); return; }
+    contextId = id;
     const current = () => ownsContext(ticket, id) && owner();
-    stopPolling();
     resourcesReady = false;
     if (chat?.[subjectKey] !== id) chat = null;
     async function readChat() {
@@ -411,7 +448,7 @@ export function createProductAssistant({
         if (!current()) return;
         chatId = list.chats?.[0]?.id;
       }
-      if (chatId) return requestJson(`${api}/chats/${encodeURIComponent(chatId)}`);
+      if (chatId) return requestSnapshot(`${api}/chats/${encodeURIComponent(chatId)}`);
     }
     // Keep successful setup reads for history recovery after a missing chat.
     const [prefs, status, snapshot, sources] = await Promise.allSettled([
@@ -430,18 +467,18 @@ export function createProductAssistant({
   }
   async function open() {
     opened = true; panel.classList.add("open"); panel.inert = false; panel.setAttribute("aria-hidden", "false"); trigger.setAttribute("aria-expanded", "true");
-    // Reopening the same subject must not invalidate a prompt already being
-    // submitted. A different subject still loads under a new generation.
-    if (submission && ownsContext(submission.ticket, submission.id)) render();
-    else await loadCurrentContext();
+    await loadCurrentContext();
     if (opened) (messages.querySelector(".model-ai-empty .primary") || input).focus();
   }
   async function loadCurrentContext(owner = () => true) {
+    // Reopening or refreshing during a write must not replace its result
+    // with a read of the state that preceded it.
+    if (pendingWrite && ownsContext(pendingWrite.ticket, pendingWrite.id)) { render(); return; }
     const id = subject();
     messages.querySelector(".model-ai-empty")?.remove();
-    busy = true; loadFailed = false; tell(); controls();
-    const pending = load(owner), ticket = generation;
-    try { await pending; }
+    loadFailed = false; tell();
+    const ticket = beginChange();
+    try { await load(ticket, id, owner); }
     catch (error) {
       if (ownsContext(ticket, id) && owner()) {
         loadFailed = true;
@@ -449,11 +486,8 @@ export function createProductAssistant({
       }
     }
     finally {
-      if (ownsContext(ticket, id)) {
-        if (!owner()) loadFailed = true;
-        busy = false;
-        if (chat) controls(); else render();
-      }
+      if (ticket === generation && !owner()) loadFailed = true;
+      finishChange(ticket, chat ? controls : render);
     }
   }
   function close() {
@@ -461,13 +495,13 @@ export function createProductAssistant({
   }
   async function act(action, body) {
     if (!chat || busy) return;
-    busy = true; controls(); tell();
-    const id = chat.id, ticket = generation;
+    const id = chat.id, ticket = beginChange({ write: true });
+    tell();
     try {
-      const next = await requestJson(`${api}/chats/${encodeURIComponent(id)}/${action}`, { method: "POST", body: { ...body, expectedRevision: chat.revision } });
-      if (ticket === generation && chat?.id === id) await accept(next);
+      const snapshot = await requestSnapshot(`${api}/chats/${encodeURIComponent(id)}/${action}`, { method: "POST", body: { ...body, expectedRevision: chat.revision } });
+      if (ticket === generation && chat?.id === id) await accept(snapshot);
     } catch (error) { if (ticket === generation && chat?.id === id) { clearDenied(error); tell(error.message, true); await guard(refresh); } }
-    finally { if (ticket === generation) { busy = false; controls(); } }
+    finally { finishChange(ticket); }
   }
   input.addEventListener("input", () => { draftRevision++; updateSend(); });
   input.addEventListener("keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); } });
@@ -478,17 +512,17 @@ export function createProductAssistant({
     const provider = runtime?.providers?.find(item => item.id === providerId);
     const acknowledgment = providerId === "opencode";
     if (acknowledgment && !confirm(`${provider?.privacy || provider?.privacyNotice || "This provider may use prompts and responses for training."}\n\nSend this message and conversation context to this provider?`)) return;
-    const ticket = ++generation, id = subject(), draft = draftRevision, submittedDraft = input.value;
+    const id = subject(), draft = draftRevision, submittedDraft = input.value;
     const intendedModel = modelSelect.value;
+    input.value = ""; tell();
+    const ticket = beginChange({ write: true });
     const ownsSubmission = () => ownsContext(ticket, id);
     let target = chat;
-    submission = { ticket, id };
-    input.value = ""; busy = true; controls(); tell();
     try {
       if (!target) target = await newChat(ticket, id);
       if (!target || !ownsSubmission() || chat?.id !== target.id) return;
-      const next = await requestJson(`${api}/chats/${encodeURIComponent(target.id)}/messages`, { method: "POST", body: { text, expectedRevision: target.revision, acknowledgeProviderDataPolicy: acknowledgment } });
-      if (ownsSubmission() && chat?.id === target.id) { await accept(next); if (ownsSubmission()) scroll.scrollTop = scroll.scrollHeight; }
+      const snapshot = await requestSnapshot(`${api}/chats/${encodeURIComponent(target.id)}/messages`, { method: "POST", body: { text, expectedRevision: target.revision, acknowledgeProviderDataPolicy: acknowledgment } });
+      if (ownsSubmission() && chat?.id === target.id) { await accept(snapshot); if (ownsSubmission()) scroll.scrollTop = scroll.scrollHeight; }
     } catch (error) {
       if (!ownsSubmission()) return;
       if (draft === draftRevision && !input.value) input.value = submittedDraft;
@@ -496,23 +530,21 @@ export function createProductAssistant({
       clearDenied(error);
       tell(error.message, true); await guard(refresh);
     } finally {
-      if (submission?.ticket === ticket) submission = null;
-      if (ownsSubmission()) { busy = false; controls(); }
+      finishChange(ticket);
     }
   };
   async function savePreferences(values, message, dialog = false) {
     if (busy || loadFailed) return;
-    const ticket = generation, id = subject(), chatId = chat?.id;
+    const ticket = beginChange({ write: true }), id = subject(), chatId = chat?.id;
     const current = () => ownsContext(ticket, id) && chat?.id === chatId && !loadFailed;
-    busy = true; controls();
     if (dialog) settingsStatus.textContent = "Saving…";
     try {
       if (chat) {
-        const next = await requestJson(`${api}/chats/${encodeURIComponent(chat.id)}/preferences`, {
+        const snapshot = await requestSnapshot(`${api}/chats/${encodeURIComponent(chat.id)}/preferences`, {
           method: "PUT", body: { ...values, expectedRevision: chat.revision },
         });
         if (!current()) return;
-        await accept(next);
+        await accept(snapshot);
         if (!current()) return;
       }
       const saved = await requestJson(`${api}/settings`, { method: "PUT", body: values });
@@ -526,11 +558,11 @@ export function createProductAssistant({
       if (dialog) settingsStatus.textContent = error.message;
       else tell(error.message, true);
     } finally {
-      if (ownsContext(ticket, id)) {
-        busy = false; populateModels();
+      finishChange(ticket, () => {
+        populateModels();
         if (messages.querySelector(".model-ai-empty")) render();
         else controls();
-      }
+      });
     }
   }
   modelSelect.onchange = () => {
@@ -665,23 +697,23 @@ export function createProductAssistant({
       historyBody.replaceChildren();
       for (const item of list.chats || []) {
         const openChat = button(item.title || "Untitled conversation", async () => {
-          const ticket = ++generation;
-          stopPolling();
+          const ticket = beginChange();
           try {
-            const next = await requestJson(`${api}/chats/${encodeURIComponent(item.id)}`);
+            const snapshot = await requestSnapshot(`${api}/chats/${encodeURIComponent(item.id)}`);
             if (!current() || !ownsContext(ticket, id)) return;
+            const next = snapshot.data;
             if (next.id !== item.id || next[subjectKey] !== id) return;
             if (resourcesReady) { loadFailed = false; tell(); }
-            await accept(next);
+            await accept(snapshot);
             if (!current() || !ownsContext(ticket, id) || chat?.id !== item.id) return;
-            historyDialog.close(); input.value = ""; input.focus(); controls();
+            historyDialog.close(); input.value = ""; input.focus();
           } catch (error) {
             if (current() && ownsContext(ticket, id)) {
               if (chat?.id === item.id || error.status !== 404) clearDenied(error);
               if (current()) historyBody.append(el("p", error.message, "model-ai-failure"));
             }
           } finally {
-            if (ownsContext(ticket, id)) schedule();
+            finishChange(ticket);
           }
         });
         const remove = button(`Delete ${item.title || "conversation"}`, async () => {
@@ -689,7 +721,7 @@ export function createProductAssistant({
           remove.disabled = true;
           try {
             await requestJson(`${api}/chats/${encodeURIComponent(item.id)}`, { method: "DELETE" });
-            if (chat?.id === item.id) { generation++; chat = null; stopPolling(); populateModels(); render(); }
+            if (chat?.id === item.id) { clearSelection(); populateModels(); render(); }
             if (current()) await showHistory();
           } catch (error) {
             if (!current()) return;
@@ -710,7 +742,7 @@ export function createProductAssistant({
     open,
     async subjectChanged() {
       if (contextId === getSubjectId()) return;
-      generation++; chat = null; input.value = ""; draftTarget = null; tell(); stopPolling(); contextId = getSubjectId();
+      clearSelection(); input.value = ""; draftTarget = null; tell(); contextId = getSubjectId();
       messages.replaceChildren(); operationViews.clear();
       if (settingsDialog.open) settingsDialog.close();
       if (historyDialog.open) historyDialog.close();

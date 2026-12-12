@@ -455,3 +455,107 @@ test("a changed provider on the same chat requires an explicit model choice for 
   await until(() => !f.button("Send").disabled);
   assert.equal(sends, 1);
 });
+
+const working = (text, revision = 1) => ({
+  ...conversation("A"), revision, status: "working", turnId: "turn",
+  messages: [{ id: "m", role: "assistant", text, transient: true }],
+});
+
+for (const [first, revision, reversed] of [
+  ["settings", 1, true], ["poll", 1, true], ["poll", 2, true],
+  ["settings", 2, false], ["poll", 1, false],
+]) {
+  test(`overlapping reads with ${first} first, revision ${revision}, ${reversed ? "reversed" : "ordered"} replies keep fresh rows and one poll`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const tick = async () => { t.mock.timers.tick(900); await settle(); };
+    const older = deferred(), newer = deferred(), last = deferred();
+    let reads = 0;
+    const f = await fixture(t, { chatRead: () => [working("Temporary rows"), older.promise, newer.promise, last.promise][reads++] });
+    if (first === "settings") {
+      const fetch = globalThis.fetch;
+      globalThis.fetch = (path, options) => path.includes("/ai/status") ? Promise.resolve(new Response("{}", { status: 503 })) : fetch(path, options);
+    } else await tick();
+    f.button("Assistant settings").onclick();
+    if (first === "settings") await tick();
+    assert.equal(reads, 3);
+    const expire = () => newer.resolve(working("Rows expired", revision));
+    const delayed = () => older.resolve(working("Temporary rows"));
+    if (reversed) expire(); else delayed();
+    await settle();
+    if (first === "poll" && reversed) {
+      await tick();
+      assert.equal(reads, 3, "the previous poll is still in flight");
+    }
+    if (reversed) delayed(); else expire();
+    await settle();
+    const messages = f.document.body.querySelector(".model-ai-messages");
+    assert.match(messages.textContent, /Rows expired/);
+    assert.doesNotMatch(messages.textContent, /Temporary rows/);
+    await tick();
+    assert.equal(reads, 4, "exactly one follow-up poll");
+    await tick();
+    assert.equal(reads, 4, "no concurrent poll");
+    last.resolve({ ...conversation("A"), revision: 3 });
+    await settle(); await tick();
+    assert.equal(reads, 4, "polling stops on a completed turn");
+  });
+}
+
+test("a live poll denial still clears a newer settings snapshot and stops the loop", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t, { chatRead: () => working("Temporary rows") });
+  const fetch = globalThis.fetch, poll = deferred();
+  let reads = 0;
+  globalThis.fetch = (path, options) => !path.endsWith("/chat-A") ? fetch(path, options)
+    : ++reads === 1 ? poll.promise : Promise.resolve(Response.json(working("Newer rows", 2)));
+  t.mock.timers.tick(900);
+  f.button("Assistant settings").onclick();
+  await settle();
+  const messages = f.document.body.querySelector(".model-ai-messages");
+  assert.match(messages.textContent, /Newer rows/);
+  assert.equal(f.button("Save settings").disabled, false);
+  poll.resolve(new Response("{}", { status: 403 }));
+  await settle();
+  t.mock.timers.tick(1800);
+  assert.equal(reads, 2);
+  assert.doesNotMatch(messages.textContent, /rows/);
+  assert.equal(f.button("Save settings").disabled, true);
+});
+
+test("cancellation supersedes a poll and only resumes the recovered turn once visible", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t, { chatRead: () => working("Temporary rows") });
+  const fetch = globalThis.fetch, poll = deferred(), recovery = deferred();
+  let reads = 0, signal;
+  globalThis.fetch = async (path, options) => {
+    if (path.endsWith("/cancel")) return new Response("{}", { status: 409 });
+    if (!path.endsWith("/chat-A")) return fetch(path, options);
+    if (++reads === 1) { signal = options.signal; return poll.promise; }
+    if (reads === 2) return recovery.promise;
+    return Response.json({ ...conversation("A"), revision: 3 });
+  };
+  const hidden = value => {
+    f.document.hidden = value;
+    f.document.dispatchEvent(new Event("visibilitychange"));
+  };
+  t.mock.timers.tick(900);
+  f.button("Stop").onclick();
+  await until(() => reads === 2);
+  assert.ok(signal.aborted);
+  f.button("Close assistant").onclick();
+  await f.assistant.open();
+  assert.equal(reads, 2, "reopening preserves the pending recovery read");
+  hidden(true);
+  recovery.resolve(Response.json(working("Rows expired", 2)));
+  await settle();
+  poll.resolve(new Response("{}", { status: 403 }));
+  await settle();
+  t.mock.timers.tick(1800);
+  assert.equal(reads, 2);
+  assert.match(f.document.body.querySelector(".model-ai-messages").textContent, /Rows expired/);
+  hidden(false);
+  t.mock.timers.tick(0); await settle();
+  t.mock.timers.tick(1800);
+  assert.equal(reads, 3);
+  assert.equal(f.document.body.querySelector(".model-ai-status").textContent, "Ready");
+});
