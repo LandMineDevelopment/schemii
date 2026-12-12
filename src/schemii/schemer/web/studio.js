@@ -139,7 +139,7 @@ function reportBusy(error, id, selection) {
   retryMessage('Reports are busy. Your filters are unchanged.', () => {
     if (dashboard !== origin || saving || slicersDirty) return;
     message('');
-    if (!id) void runAll();
+    if (!id) void refreshDashboard();
     else void runTile(origin.tiles.find(tile => tile.id === id));
   });
 }
@@ -157,8 +157,24 @@ async function persistDashboard(original, source, patch) {
   const saved = await requestJson(`${API}/${original.id}`, { method: 'PUT', body: dashboardUpdate(original, { ...patch, optionalFilters, selections }) })
     .catch(error => { if (dashboard === original && lostAccess(error)) revoke(error); throw error; });
   if (dashboard !== original) return saved;
-  dashboard = saved;
   planRequest?.abort();
+  // PUT returns the document only. Never carry rows across that revision
+  // without confirming its live connection, column grants and permissions.
+  const view = streams.view;
+  if (view && streams.main.size && saved.tiles.length) {
+    try { await verifyScope(view, session.signal, saved.revision); }
+    catch (error) {
+      if (dashboard !== original) return saved;
+      if (lostAccess(error)) { revoke(error); return saved; }
+      if (view === streams.view) {
+        clearView();
+        retryMessage('Dashboard saved. Reload to verify access before showing results.', () => openDashboard(saved.id));
+        return saved;
+      }
+    }
+    if (dashboard !== original) return saved;
+  }
+  dashboard = saved;
   if (streams.view) streams.saved(original, currentView());
   library = library.map(item => item.id === saved.id ? summaryOf(saved) : item);
   renderLibrary(); renderHeading(); return saved;
@@ -315,18 +331,20 @@ const contextUrl = id => `${API}/${encodeURIComponent(id)}/context?includeDashbo
 function sourceChanged() {
   return Object.assign(new Error('Report access or its data source changed. Reload to continue.'), { code: 'report_source_mismatch' });
 }
-async function verifyScope(view, signal) {
+async function verifyScope(view, signal, revision = view.dashboard.revision) {
   const context = await reportRead(contextUrl(view.dashboard.id), { signal });
   signal.throwIfAborted();
   const next = context.dashboard;
   if (view !== streams.view || view.dashboard !== dashboard) throw new DOMException('Report replaced', 'AbortError');
-  if (!next || next.id !== dashboard.id || next.ownerId !== dashboard.ownerId || next.revision !== dashboard.revision
+  if (!next || next.id !== dashboard.id || next.ownerId !== dashboard.ownerId || next.revision !== revision
     || next.modelId !== dashboard.modelId || next.modelRevision !== dashboard.modelRevision
     || context.model?.id !== model.id || context.model.revision !== model.revision
-    || context.model.connectionId !== model.connectionId || !context.catalog
+    || context.model.connectionId !== model.connectionId || !context.catalog?.connectionId
+    || !Number.isInteger(context.catalog.connectionRevision) || !Array.isArray(context.catalog.tables)
     || ['connectionId', 'connectionRevision', 'database', 'namespace', 'fingerprint'].some(key => context.catalog[key] !== catalog[key])
     // Live column privileges can change without changing the schema fingerprint.
     || JSON.stringify(context.catalog.tables) !== JSON.stringify(catalog.tables)
+    || !Array.isArray(context.model.definition?.scopes)
     || JSON.stringify(context.model.definition.scopes) !== JSON.stringify(model.definition.scopes)
     || ['edit', 'export', 'drill'].some(key => context.permissions?.[key] !== permissions[key])) throw sourceChanged();
 }
@@ -386,16 +404,22 @@ function editTile(tile) {
   } });
 }
 async function moveTile(index, offset) {
-  try { const tiles = [...dashboard.tiles], [tile] = tiles.splice(index, 1); tiles.splice(index + offset, 0, tile); await update({ tiles }); renderTiles(); }
-  catch (error) { message(error.message); }
+  try {
+    const tiles = [...dashboard.tiles], [tile] = tiles.splice(index, 1);
+    tiles.splice(index + offset, 0, tile);
+    if (await update({ tiles }) === dashboard) renderTiles();
+  } catch (error) { if (dashboard) message(error.message); }
 }
 async function duplicateTile(tile) {
-  try { const copied = { ...structuredClone(tile), id: crypto.randomUUID(), title: `${tile.title.slice(0, 120)} copy` }; await update({ tiles: [...dashboard.tiles, copied] }); renderTiles(); void runTile(copied); }
-  catch (error) { message(error.message); }
+  try {
+    const copied = { ...structuredClone(tile), id: crypto.randomUUID(), title: `${tile.title.slice(0, 120)} copy` };
+    if (await update({ tiles: [...dashboard.tiles, copied] }) !== dashboard) return;
+    renderTiles(); void runTile(copied);
+  } catch (error) { if (dashboard) message(error.message); }
 }
 async function deleteTile(tile) {
   await confirmAction({ title: 'Delete tile?', message: `Remove “${tile.title}” from this dashboard?`, details: 'The model and database data are kept.', confirmLabel: 'Delete tile', onConfirm: async () => {
-    await update({ tiles: dashboard.tiles.filter(t => t.id !== tile.id) }); renderTiles();
+    if (await update({ tiles: dashboard.tiles.filter(t => t.id !== tile.id) }) === dashboard) renderTiles();
   } });
 }
 function clearView() {

@@ -106,8 +106,9 @@ export class DashboardStreams {
       this.stop();
       this.view = view;
     }
+    const replacing = this.main.has(tile.id);
     this.remove(tile.id);
-    const cache = this.create(tile, null, group);
+    const cache = this.create(tile, null, group, replacing);
     this.main.set(tile.id, cache);
     this.active.add(cache);
     this.running(true);
@@ -116,13 +117,13 @@ export class DashboardStreams {
       if (this.active.delete(cache)) this.running(this.active.size > 0);
     }
   }
-  create(tile, selection, group = null) {
+  create(tile, selection, group = null, replacing = false) {
     const view = this.view, id = tile.id;
     const cache = new ResultCache({
       pageSize: tile.limit, budget: this.budget,
       start: async (emit, signal) => {
         if (group) return group.tile(id, emit);
-        if (selection && !view.permissions.edit) await this.verify(view, signal);
+        if (selection || replacing) await this.verify(view, signal);
         signal.throwIfAborted();
         return readResultStream(`${tileUrl(view, id)}/executions/stream`, { ...view.body, selection }, frame => {
           if (frame.type === 'start') emit({ ...frame, plan: frame.tiles.find(item => item.tileId === id)?.plan });

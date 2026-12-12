@@ -3,8 +3,12 @@ import { element } from '#common/dom.js';
 import { createIconButton, downloadContent } from '#common/ui.js';
 import { renderVisualization } from './visualizations.js';
 import { csvContent } from './report-state.js';
-function startedAt(value) {
-  return value ? ' · Started ' + new Date(value).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' }) : '';
+function showStatus(host, tile, data, note = '') {
+  const state = data.error ? (data.rows.length ? 'Interrupted · partial result' : 'Query failed')
+    : data.limitReached ? 'Preview limit reached' : data.loading ? 'Loading…' : '';
+  const time = data.snapshotAt && new Date(data.snapshotAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+  host.classList.toggle('attention', !!(data.error || data.limitReached));
+  host.textContent = [resultCount(tile, data), state, time && 'Started ' + time, note].filter(Boolean).join(' · ');
 }
 function icon(name, label, callback) { const button = createIconButton({ icon: name, label, className: 'ui-button' }); button.onclick = callback; return button; }
 export function openSql(plan, title = 'Executed SQL') {
@@ -121,9 +125,9 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   function renderMain() {
     if (!dialog.open) return;
     const position = scrollPosition(chartBody), result = cache.snapshot();
-    renderVisualization(chartBody, tile, result, { modelId, onDrill: !canDrill || tile.kind === 'detail' ? null : showDetails });
+    renderVisualization(chartBody, tile, result, { modelId, canExport, canExportCached: canExport && !!verifyExport, onDrill: !canDrill || tile.kind === 'detail' ? null : showDetails });
     gridInteractions(chartBody, result); appendStreamStatus(chartBody, result); restoreScroll(chartBody, position);
-    chartStatus.textContent = resultCount(tile, result) + startedAt(cache.snapshotAt);
+    showStatus(chartStatus, tile, result);
     footer(chartFooter, cache);
   }
   function renderDetails() {
@@ -144,9 +148,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
       detailBody.append(retry);
     }
     const warning = data.plan?.warnings?.some(w => w.includes('repeat') || w.includes('DISTINCT'));
-    detailStatus.textContent = resultCount({ kind: 'detail' }, data)
-      + startedAt(data.snapshotAt)
-      + (warning ? ' · Related or repeated rows may differ from the measure count' : '');
+    showStatus(detailStatus, { kind: 'detail' }, data, warning ? 'Related or repeated rows may differ from the measure count' : '');
     footer(detailFooter, detailCache);
   }
   if (canViewSql) chartActions.append(icon('sql', 'Show tile SQL', () => { if (cache.plan) openSql(cache.plan, `${tile.title} · SQL`); }));

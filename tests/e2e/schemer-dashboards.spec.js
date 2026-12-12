@@ -8,7 +8,7 @@ function fixtures() {
     definition: { root: 'person', nodes: [{ id: 'person', table: 'personnel', label: 'Personnel' }], edges: [], scopes: [{ id: 'organization', label: 'Organization', kind: 'required', alternatives: [{ id: 'choose', label: 'Choose organization', inputs: [{ id: 'org', label: 'Root organization', type: 'text' }], conditions: [{ table: 'person', column: 'org', operator: 'eq', parameterId: 'org' }] }] }] }, explore: { fields: [], selections: {} } };
   const tile = { id: 'positions', title: 'Positions by org', kind: 'bar', dimensions: [field('org')], measures: [field('id', 'count')], detailFields: [field('id'), field('name')], reportFilters: [], selections: {}, limit: 2 };
   const dashboard = { id: dashboardId, revision: 1, modelId, modelRevision: 1, name: 'Workforce overview', optionalFilters: [], selections: { organization: { alternativeId: 'choose', values: { org: 'HQ' } } }, tiles: [tile] };
-  return { model, dashboard, catalog: { tables: [{ name: 'personnel', columns: [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }, { name: 'org', dataType: 'text' }, { name: 'hired_at', dataType: 'date' }] }], relationships: [] } };
+  return { model, dashboard, catalog: { connectionId: model.connectionId, connectionRevision: 1, tables: [{ name: 'personnel', columns: [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }, { name: 'org', dataType: 'text' }, { name: 'hired_at', dataType: 'date' }] }], relationships: [] } };
 }
 async function mock(page, { emptySlicers = false, chartTypes = false, manyBars = false, aggregationWarning = false, manyRows = false, modelRevision = 1, optionalFilter = false, capped = false, streamError = false, emptyRows = false, multidimensional = false, jsonCells = false } = {}) {
   const fixture = fixtures();
@@ -417,7 +417,12 @@ test('500-bar chart arrives eagerly and expanded views reuse every cached group'
   await tile.getByRole('heading').click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
   await expect(expanded.locator('.viewer-status').first()).toContainText('500 groups');
-  await expanded.locator('.expanded-chart-body').evaluate(node => { node.scrollTop = node.scrollHeight; });
+  const marks = expanded.locator('.drill-mark');
+  await expect(expanded.locator('.drill-mark[tabindex="0"]')).toHaveCount(1);
+  await marks.first().press('End');
+  await expect(marks.last()).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await expect(marks.nth(498)).toBeFocused();
   await expanded.getByRole('button', { name: 'Close expanded tile' }).click();
   await expect(tile.locator('.tile-status')).toContainText('500 groups');
   expect(requests).toHaveLength(1);
@@ -492,7 +497,7 @@ test('incoming rows show a bottom loading indicator and keep arriving without sc
   await expect(tile.locator('.stream-progress.is-loading')).toBeVisible();
   await tile.getByRole('heading').click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
-  await expect(expanded.locator('.viewer-status').first()).toContainText('20 groups');
+  await expect(expanded.locator('.viewer-status').first()).toContainText('20 groups cached · Loading');
   await expect(expanded.locator('.stream-progress.is-loading')).toBeVisible();
   expect(requests).toHaveLength(1);
   await page.evaluate(() => window.finishReportStream());
@@ -513,7 +518,7 @@ test('capped previews explain the limit and offer a full-result file download', 
   await expect(tile.locator('.tile-status')).toContainText('40 groups');
   await tile.getByRole('heading').click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
-  await expect(expanded).toContainText('Preview limit reached');
+  await expect(expanded.locator('.viewer-status').first()).toContainText('Preview limit reached');
   const downloadEvent = new Promise(resolve => {
     page.once('download', resolve);
     page.context().once('page', popup => popup.once('download', resolve));

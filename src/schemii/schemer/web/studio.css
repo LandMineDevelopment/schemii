@@ -240,6 +240,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
 .expanded-pane-header > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 .pane-title { border: 0; padding: 0; color: var(--text); background: transparent; font-size: 16px; font-weight: 600; text-align: left; overflow-wrap: anywhere; }
 .pane-title:is(:hover,[aria-expanded=true]), .filter-chips { color: var(--accent-bright); }
+.viewer-status.attention { color: var(--warning); }
 .viewer-status { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
 .expanded-chart-body { padding: 24px; }
 .expanded-chart-body .line-chart { flex: none; height: min(52vh,450px); max-height: none; }

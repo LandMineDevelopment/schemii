@@ -303,3 +303,24 @@ test('viewer Apply still updates the local dashboard without a write', async () 
   assert.equal(f.dirty(), false);
   assert.equal(f.renders.at(-1), 'run');
 });
+
+test('a matching schema fingerprint cannot authorize a different report connection or column grant', async () => {
+  const f = fixture();
+  const catalog = { connectionId: 'current', connectionRevision: 3, fingerprint: 'unchanged',
+    tables: [{ name: 'orders', columns: [{ name: 'amount' }] }] };
+  f.context.sourceCatalog = catalog;
+  vm.runInContext('catalog = sourceCatalog; streams.view = { dashboard };', f.context);
+  const verify = () => vm.runInContext('verifyScope(streams.view, session.signal)', f.context);
+  for (const edit of [false, true]) {
+    const permissions = { edit, drill: true, export: true };
+    vm.runInContext(`permissions = ${JSON.stringify(permissions)};`, f.context);
+    const paired = { dashboard: f.original, model: f.model, permissions, catalog };
+    f.context.requestJson = async () => paired;
+    await verify();
+    for (const change of [{ connectionId: 'reassigned' }, { connectionRevision: 4 },
+      { tables: [{ name: 'orders', columns: [] }] }, { connectionRevision: undefined }]) {
+      paired.catalog = { ...catalog, ...change };
+      await assert.rejects(verify(), { code: 'report_source_mismatch' });
+    }
+  }
+});
