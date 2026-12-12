@@ -192,3 +192,71 @@ def test_shutdown_joins_late_reservation_and_surfaces_cleanup_failure():
             assert not await gate.acquire(gate.interactive)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_delivery_drains_on_shutdown_and_rejections_expire(monkeypatch, reject):
+    import weakref
+    from schemii.schemer import delivery, streaming
+    from test_schemer_streaming import setup
+
+    async def scenario():
+        gate = ReportAdmission(interactive=1)
+        budget = delivery.DeliveryBudget(0 if reject else 1, 64 * delivery.MIB)
+        monkeypatch.setattr(delivery, "PREVIEWS", budget)
+        console, services, model = setup([[[1]]])
+        checks, statuses, previews = [], [], []
+        services.report_access = NS(check=lambda: checks.append(1))
+        stall = asyncio.Event()
+
+        async def endpoint(scope, receive, send):
+            report = streaming.response(
+                services, "owner", model, [{"tileId": "t", "plan": {"sql": "select 1"}}]
+            )
+            previews.append(weakref.ref(report.preview))
+            if reject:
+                report.lifetime_seconds = 0.05
+            await report(scope, receive, send)
+
+        async def send(message):
+            statuses.append(message["status"])
+            await stall.wait()
+
+        scope = dict(
+            type="http",
+            method="POST",
+            path="/api/v1/schemer/query/stream",
+            app=NS(state=NS(report_admission=gate)),
+        )
+        app = ReportAdmissionMiddleware(endpoint)
+        count = 3 if reject else 1
+        requests = [
+            asyncio.create_task(app(scope, asyncio.Event().wait, send))
+            for _ in range(count)
+        ]
+        try:
+            with anyio.fail_after(1):
+                while len(statuses) < count or not gate.interactive.value:
+                    await asyncio.sleep(0.001)
+                if reject:
+                    assert statuses == [503] * count and not console.closed
+                    assert all(ref() is None for ref in previews)
+                    outcomes = await asyncio.gather(*requests, return_exceptions=True)
+                    assert all(isinstance(error, TimeoutError) for error in outcomes)
+                else:
+                    assert statuses == [200] and console.closed == ["result"]
+                    assert budget.active == 1
+                    await gate.close()
+                    assert budget.active == 0
+                    before = len(checks)
+                    stall.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await requests[0]
+                    assert len(checks) == before
+                assert not gate._active and gate.interactive.value == 1
+                assert budget.active == budget.reserved == 0
+        finally:
+            stall.set()
+            await asyncio.gather(*requests, return_exceptions=True)
+
+    asyncio.run(scenario())
