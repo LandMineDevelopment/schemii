@@ -98,7 +98,7 @@ export function createTabStrip(root, { result = false, select, close, rename }) 
       event.preventDefault();
       const target = tabs[(next + tabs.length) % tabs.length];
       select(target);
-      requestAnimationFrame(() => entries.get(target)?.button.focus());
+      entries.get(target)?.button.focus();
     });
     edit.addEventListener("click", () => beginRename(tab, item));
     remove.addEventListener("click", () => {

@@ -292,3 +292,15 @@ test("a short first page advances without a scroll gesture", async t => {
   await settle();
   assert.deepEqual(f.rows(), ["one", "last"]);
 });
+
+test("back-to-back result arrow keys follow the focused tab in the same frame", async t => {
+  const f = fixture(t, ["one", "other"]);
+  await f.run();
+  const [first, second] = f.resultTabs.querySelectorAll("[role]");
+  first.focus();
+  for (const [key, target] of [["ArrowRight", second], ["ArrowLeft", first]]) {
+    document.activeElement.dispatchEvent(Object.assign(new Event("keydown"), { key }));
+    assert.equal(document.activeElement, target);
+  }
+  assert.deepEqual(f.rows(), ["one"]);
+});
