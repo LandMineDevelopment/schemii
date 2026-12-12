@@ -392,10 +392,12 @@ class MetadataConnectionFactory:
         started = monotonic()
         try:
             connection.execute("DISCARD ALL")
+            # Text intervals depend on the server's IntervalStyle.
             settings = connection.execute(
                 "SELECT current_setting('statement_timeout')::interval AS statement, "
                 "current_setting('lock_timeout')::interval AS lock, "
-                "current_setting('idle_in_transaction_session_timeout')::interval AS idle"
+                "current_setting('idle_in_transaction_session_timeout')::interval AS idle",
+                binary=True,
             ).fetchone()
             if (
                 connection.info.transaction_status != psycopg.pq.TransactionStatus.IDLE

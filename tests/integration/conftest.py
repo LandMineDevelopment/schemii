@@ -64,12 +64,15 @@ def postgres_metadata(tmp_path: Path) -> Iterator[PostgresMetadataHarness]:
     try:
         yield harness
     finally:
-        with harness.connection_factory() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute("DELETE FROM schemoo.models WHERE owner_id = %s", (owner_id,))
-                cursor.execute(
-                    "DELETE FROM schemii.workspaces WHERE owner_id = %s",
-                    (owner_id,),
-                )
-                cursor.execute("DELETE FROM metadata.users WHERE id = %s", (owner_id,))
-            connection.commit()
+        try:
+            with harness.connection_factory() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute("DELETE FROM schemoo.models WHERE owner_id = %s", (owner_id,))
+                    cursor.execute(
+                        "DELETE FROM schemii.workspaces WHERE owner_id = %s",
+                        (owner_id,),
+                    )
+                    cursor.execute("DELETE FROM metadata.users WHERE id = %s", (owner_id,))
+                connection.commit()
+        finally:
+            repositories.close()

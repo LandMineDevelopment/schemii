@@ -1027,6 +1027,32 @@ def test_canceled_async_lock_wait_retains_permit_until_native_timeout(
     assert_backends_closed(postgres_metadata, factory._application_name)
 
 
+@pytest.mark.parametrize(
+    "style", ["postgres", "postgres_verbose", "sql_standard", "iso_8601"]
+)
+def test_auth_reset_verifies_deadlines_in_every_interval_style(
+    postgres_metadata, style
+):
+    factory = runtime_factory(postgres_metadata, statement_timeout_ms=1250)
+    store = AuthStore(factory)
+
+    def connect(*args, options, **kwargs):
+        return psycopg.connect(
+            *args, options=f"{options} -c intervalstyle={style}", **kwargs
+        )
+
+    factory._connect = connect
+    try:
+        store.query("SELECT set_config('statement_timeout', '50ms', false)")
+        assert store.query(
+            "SELECT current_setting('IntervalStyle') AS style, "
+            "current_setting('statement_timeout') AS deadline"
+        ) == [{"style": style, "deadline": "1250ms"}]
+        assert factory.admission_snapshot().reuse_hits == 1
+    finally:
+        factory.close()
+
+
 def test_auth_reads_reset_then_expire_and_yield_capacity(postgres_metadata):
     factory = runtime_factory(postgres_metadata, maximum_connections=1)
     store = AuthStore(factory)
