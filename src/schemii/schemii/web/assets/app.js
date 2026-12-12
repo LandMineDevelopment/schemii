@@ -3069,6 +3069,7 @@ function bindEvents() {
     });
   }, true);
   document.addEventListener("keydown", event => {
+    if (event.defaultPrevented) return;
     if (event.key === "Escape" && authoring.active) authoring.cancelColumnAuthoring();
     const target = event.target;
     const nativeEditor = target instanceof HTMLElement && (

@@ -494,6 +494,33 @@ for (const loadingPhase of ["initial snapshot", "readiness"]) {
   });
 }
 
+test("Explorer handles Escape before a pending key selection", async ({ page, request }) => {
+  const workspace = await createWorkspace(request);
+  try {
+    await seedWorkspace(request, workspace.id);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`/?workspace=${workspace.id}&layer=tables`);
+    const key = page.locator("#create-key-button");
+    await key.click();
+    await page.locator('.table-column[data-column-name="id"]').click();
+    await page.locator("#toggle-table-browser").click();
+    const search = page.locator("#table-search");
+    await search.fill("orders");
+    await search.press("Escape");
+    await expect(search).toHaveValue("");
+    await expect(search).toBeFocused();
+    await expect(key).toHaveAttribute("aria-pressed", "true");
+    await search.press("Escape");
+    await expect(search).toBeHidden();
+    await expect(page.locator("#review-key-authoring")).toHaveText("Review key (1)");
+    await expect(page.locator("#review-key-authoring")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(key).toHaveAttribute("aria-pressed", "false");
+  } finally {
+    await deleteWorkspace(request, workspace.id);
+  }
+});
+
 test("Fit rejects pointer and callback actions while a real saved-design response is held, then fits the ready viewport", async ({ page, request }, testInfo) => {
   let workspaceId = null;
   let routeStarted = false;
@@ -525,17 +552,17 @@ test("Fit rejects pointer and callback actions while a real saved-design respons
     body: await page.screenshot(), contentType: "image/png",
   });
   const expectFittedGeometry = async mobile => {
-    const geometry = await page.evaluate(isMobile => {
-      const rect = selector => {
-        const { left, right, top, bottom } = document.querySelector(selector).getBoundingClientRect();
-        return { left, right, top, bottom };
-      };
-      const canvas = rect("#canvas");
+    await expect(tableCard).toBeVisible();
+    const geometry = await tableCard.evaluate((card, isMobile) => {
+      const bounds = card.getBoundingClientRect();
+      const canvas = document.querySelector("#canvas").getBoundingClientRect();
+      const right = isMobile ? canvas.right : document.querySelector("#inspector").getBoundingClientRect().left;
       return {
-        card: rect('.table-card[data-table-name="qa_pilot_items"]'),
+        card: bounds.toJSON(),
+        scale: bounds.width / card.offsetWidth,
         usable: {
           left: canvas.left + (isMobile ? 18 : 75),
-          right: isMobile ? canvas.right - 18 : Math.min(canvas.right - 20, rect("#inspector").left - 20),
+          right: Math.min(canvas.right, right) - (isMobile ? 18 : 20),
           top: canvas.top + 65,
           bottom: canvas.bottom - (isMobile ? 75 : 35),
         },
@@ -545,7 +572,10 @@ test("Fit rejects pointer and callback actions while a real saved-design respons
     expect(geometry.card.right).toBeLessThanOrEqual(geometry.usable.right + 1);
     expect(geometry.card.top).toBeGreaterThanOrEqual(geometry.usable.top - 1);
     expect(geometry.card.bottom).toBeLessThanOrEqual(geometry.usable.bottom + 1);
-    await expect(page.locator("#zoom-output")).toHaveText("125%");
+    // This single card fits at natural size on both viewports. Check the rendered
+    // scale against the readout without tying Fit to a particular card width.
+    expect(geometry.scale).toBeGreaterThanOrEqual(1);
+    await expect(page.locator("#zoom-output")).toHaveText(`${Math.round(geometry.scale * 100)}%`);
     await expectNoEmptyToast();
     return geometry;
   };

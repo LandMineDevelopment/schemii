@@ -1,3 +1,5 @@
+import { decorateIconControl } from "./ui.js";
+
 const WORKSPACE_LAYERS = new Set(["tables", "views", "sql"]);
 
 function controlLayers(control) {
@@ -23,7 +25,13 @@ export function adaptWorkspaceActions(actions, fileMenu) {
     "#new-workspace-button, #refresh-catalog-button, #save-layout-button, [data-unavailable='sql-upload']",
   );
   const anchor = fileMenu.closest("details");
+  const trigger = anchor.querySelector("summary");
   function layout() {
+    decorateIconControl(trigger, {
+      icon: compact.matches ? "more" : "download",
+      label: compact.matches ? "Workspace actions" : "Download",
+      placement: "bottom",
+    });
     if (compact.matches) fileMenu.prepend(...secondary);
     else anchor.before(...secondary);
   }
