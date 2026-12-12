@@ -1042,21 +1042,25 @@ export function createSqlConsole({
 
   // A failed status read after a transfer must not authorize another write
   // or discard a transaction. Reconcile first and let the user review it.
-  async function reconcileSession(onFailure = onError) {
+  async function reconcileSession(onUnknown = null) {
     const expected = generation;
     busy = true;
     updateControls();
+    let failure;
     try {
       await refreshTransaction(workspace(), expected);
-      if (expected !== generation) return;
-      showToast(sessionUncertain(transaction)
-        ? "Session status is still unconfirmed. Check again before continuing."
-        : "Session refreshed. Review the transaction before continuing.");
     } catch (error) {
-      if (expected === generation) onFailure(error);
-    } finally {
-      if (expected === generation) { busy = false; updateControls(); }
+      failure = error;
     }
+    if (expected !== generation) return;
+    busy = false;
+    updateControls();
+    const unknown = transaction?.status === "open" && transaction.transactionStatus === "unknown";
+    if (onUnknown && (failure || unknown)) return onUnknown(transaction);
+    if (failure) return onError(failure);
+    showToast(sessionUncertain(transaction)
+      ? "Session status is still unconfirmed. Check again before continuing."
+      : "Session refreshed. Review the transaction before continuing.");
   }
 
   function schedulePoll(runGeneration, attempt) {
@@ -1373,11 +1377,11 @@ export function createSqlConsole({
     if (next === mode) return;
     if (next === "explicit") { mode = next; updateControls(); return; }
     const expected = generation, session = transaction;
-    const leave = async () => {
-      if (expected !== generation || session !== transaction || busy || operationActive()) return;
+    const leave = async reviewed => {
+      if (expected !== generation || reviewed !== transaction || busy || operationActive()) return;
       busy = true; updateControls();
       try {
-        if (sessionOpen(session)) await api.closeRawSession(workspaceId, session.id);
+        if (sessionOpen(reviewed)) await api.closeRawSession(workspaceId, reviewed.id);
         if (expected !== generation) return;
         transaction = null;
         storeValue(consoleStorageKey(workspaceId, "raw-session-id"), null);
@@ -1388,20 +1392,21 @@ export function createSqlConsole({
     if (sessionUncertain(session)) {
       // A connection change can prevent status reads while the owner can
       // still close the old session. Never infer that it is idle.
-      return reconcileSession(error => {
-        if (typeof confirm !== "function") return onError(error);
+      if (typeof confirm !== "function") return reconcileSession();
+      return reconcileSession(reviewed => {
+        if (reviewed?.id !== session.id) return;
         confirm({
           title: "Disconnect write session?",
           message: "Session status could not be verified. Disconnecting rolls back any uncommitted changes. Previously committed changes remain.",
-          label: "Roll back and disconnect", tone: "danger", callback: leave,
+          label: "Roll back and disconnect", tone: "danger", callback: () => leave(reviewed),
         });
       });
     }
     if (transactionOpen(session)) {
-      if (typeof confirm === "function") confirm({ title: "Leave write session", message: "Closing this session rolls back its uncommitted transaction. Previously committed changes remain.", label: "Roll back and switch", tone: "danger", callback: leave });
+      if (typeof confirm === "function") confirm({ title: "Leave write session", message: "Closing this session rolls back its uncommitted transaction. Previously committed changes remain.", label: "Roll back and switch", tone: "danger", callback: () => leave(session) });
       return;
     }
-    void leave();
+    void leave(session);
   }
 
   function syncWorkspace(current) {

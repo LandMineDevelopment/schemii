@@ -651,6 +651,34 @@ test("an unreachable COPY session can be disconnected only after confirming roll
   assert.match(f.write.transactionStatus.textContent, /Read-only/);
 });
 
+test("COPY disconnect confirms only the latest open session with an unknown outcome", async t => {
+  const { f, session, closed, dialog } = await copyFixture(t, async (_, { method }) => {
+    if (method === "POST") return Response.json({ id: "ticket" });
+    if (method === "PUT") throw new Error("Connection lost");
+    return Response.json({ ...session, transactionStatus: "unknown" });
+  });
+  await dialog.querySelector("button").onclick();
+  dialog.close();
+  await closed;
+  const check = async (status, transactionStatus) => {
+    f.api.getRawSession = async () => ({ ...session, status, transactionStatus });
+    f.write.writeModeToggleButton.click();
+    await settle();
+  };
+  await check("open", "unknown");
+  assert.equal(f.confirmations.length, 1);
+  await check("running", "active");
+  assert.equal(f.confirmations.length, 1);
+  await f.confirmations[0].callback();
+  assert.equal(f.api.closeRawSession.mock.callCount(), 0);
+  await check("open", "unknown");
+  assert.equal(f.confirmations.length, 2);
+  assert.equal(f.api.closeRawSession.mock.callCount(), 0);
+  await f.confirmations[1].callback();
+  assert.deepEqual(f.api.closeRawSession.mock.calls.map(call => call.arguments), [["ws", "session"]]);
+  assert.match(f.write.transactionStatus.textContent, /Read-only/);
+});
+
 test("Stop keeps COPY disabled until the raw session has settled", async t => {
   const calls = [];
   const { f, session, copy, closed, dialog } = await copyFixture(t, async (url, { method, signal }) => {
