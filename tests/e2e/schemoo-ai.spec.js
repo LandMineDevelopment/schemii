@@ -144,7 +144,7 @@ test("shared model assistant formats messages, sends with Enter, streams, and ca
   await expect(page.locator(".model-ai-status")).toHaveText("Working");
   expect(await page.locator('[data-message-id="msg_1"]').evaluate(node => node === window.originalMessageNode)).toBe(true);
   await expect(page.locator('[data-message-id="msg_1"]')).toHaveCSS("animation-name", "none");
-  await expect(page.locator(".model-ai-stream strong")).toHaveText("saved model");
+  await expect(page.locator(".model-ai-stream .ai-message__content strong")).toHaveText("saved model");
   await expect(page.getByRole("button", { name: "Send", exact: true, includeHidden: true })).toBeHidden();
   await expect(page.locator(".ai-run.working")).toContainText("Writing response");
   expect(await page.locator(".ai-run").evaluate(node => Boolean(node.compareDocumentPosition(document.querySelector(".model-ai-stream")) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
