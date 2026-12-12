@@ -8,7 +8,7 @@ import { nodeColumns } from "./model-columns.js";
 import { columnFilterBindings } from "./model-filter-links.js";
 import { createIconElement } from "/assets/common/ui.js";
 
-const WIDTH = 286, HEADER = 60, ROW = 30, VISIBLE_ROWS = 10, CARD_GAP = 24;
+const WIDTH = 286, HEADER = 60, CARD_GAP = 24;
 const el = (tag, className, text) => {
   const node = document.createElement(tag);
   node.className = className;
@@ -18,6 +18,10 @@ const el = (tag, className, text) => {
 
 /** A model-specific rendering surface backed by the shared product viewport. */
 export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect, onCreateConnection, connectionButton, zoomOutput }) {
+  const touch = matchMedia("(pointer: coarse)").matches;
+  const ROW = touch ? 36 : 30, VISIBLE_ROWS = touch ? 8 : 10;
+  host.style.setProperty("--field-height", `${ROW}px`);
+  host.style.setProperty("--fields-height", `${ROW * VISIBLE_ROWS}px`);
   host.classList.add("sc-canvas");
   host.tabIndex = 0;
   host.setAttribute("aria-label", "Semantic model canvas. Drag background or focus the canvas and use arrow keys to pan; focus a source and use arrow keys to move it; scroll to zoom.");
@@ -145,7 +149,7 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       if (!quick) continue;
       const selected = plain.has(key);
       const disabled = !selected && draft.fields.length >= PREVIEW_OUTPUT_LIMIT;
-      quick.disabled = disabled;
+      if (quick.disabled !== disabled) quick.disabled = disabled;
       const action = selected ? `Remove ${label} from preview` : `Add ${label} to preview`;
       if (quick.title === action) continue;
       quick.title = action;
@@ -230,7 +234,7 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
         event.preventDefault(); const distance = event.shiftKey ? 50 : 10;
         node.x += delta[0] * distance; node.y += delta[1] * distance;
         card.style.left = `${node.x}px`; card.style.top = `${node.y}px`;
-        links.reposition(node.id); onChange?.({ layoutOnly: true });
+        links.reposition(node.id); reveal(header); onChange?.({ layoutOnly: true });
       });
       card.append(header);
       const fields = el("div", "sc-node-fields");
@@ -254,6 +258,7 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
         }
         input.checked = exposed.has(JSON.stringify([node.id, column.name]));
         input.setAttribute("aria-label", `Expose ${node.label || node.table}.${column.name}`);
+        input.title = "Expose this field to reports";
         input.addEventListener("change", () => {
           const current = getDraft();
           setFieldExposure(current, catalog, node.id, column.name, input.checked);
@@ -330,6 +335,31 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       zoom: 1,
     });
   }
+  // Pan the shared viewport instead of letting native focus scroll the
+  // transformed stage. For a long link, reveal its midpoint on the curve.
+  function reveal(target) {
+    const bounds = host.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    const path = target.closest(".sc-edge")?.querySelector(".sc-edge-line");
+    let rect;
+    if (path) {
+      const point = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());
+      rect = { left: point.x, right: point.x, top: point.y, bottom: point.y };
+    } else {
+      const card = target.closest(".sc-node");
+      if (!card) return;
+      const box = card.getBoundingClientRect();
+      rect = box.width + 24 <= bounds.width && box.height + 24 <= bounds.height ? box : target.getBoundingClientRect();
+    }
+    const dx = rect.left < bounds.left + 12 ? bounds.left + 12 - rect.left : Math.min(0, bounds.right - 12 - rect.right);
+    const dy = rect.top < bounds.top + 12 ? bounds.top + 12 - rect.top : Math.min(0, bounds.bottom - 12 - rect.bottom);
+    if (dx || dy) {
+      const view = viewport.getView();
+      viewport.setView({ ...view, x: view.x + dx, y: view.y + dy });
+    }
+  }
+  stage.addEventListener("focusin", event => reveal(event.target));
+
   // Keep the same point in view as the results dock opens or closes.
   let previousHeight = host.clientHeight;
   const resize = new ResizeObserver(() => {

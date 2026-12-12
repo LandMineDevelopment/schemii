@@ -6,9 +6,9 @@ import { namedAction } from "#common/named-action.js";
 import { modelSelect, disposeSelects } from "./select.js";
 import { previewState, reconcilePreview, samePreview } from "./preview-state.js";
 
-function icon(name, label, callback, disabled = false) {
+function icon(name, label, callback) {
   const button = createIconButton({ icon: name, label, className: "ui-button" });
-  button.onclick = callback; button.disabled = disabled; return button;
+  button.onclick = callback; return button;
 }
 
 function nameDialog({ title, initial, onSave }) {
@@ -26,9 +26,15 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     onPendingChange(value);
   }
   const path = () => `/api/v1/schemoo/models/${encodeURIComponent(modelId)}/previews`;
-  const current = () => getContext().draft ? previewState(getContext().draft) : null;
+  const current = () => {
+    const { draft } = getContext();
+    return draft ? previewState(draft) : null;
+  };
   const active = () => records.find(preview => preview.id === activeId);
-  const modified = () => baseline != null && current() != null && !samePreview(current(), baseline);
+  const modified = () => {
+    const preview = current();
+    return baseline != null && preview != null && !samePreview(preview, baseline);
+  };
   const blocked = () => pending || isBlocked() || !loaded;
   function checkSave() {
     if (blocked()) throw new Error("Wait for the current operation to finish.");
@@ -101,20 +107,36 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     } catch (failure) { if (version === ticket) error = failure.message; }
     finally { if (version === ticket) { setPending(false); render(); } }
   }
-  function render() {
-    disposeSelects(host); host.replaceChildren();
-    const controls = element("div", { className: "saved-preview-controls" }, [
-      modelSelect("Saved preview", [["", "Working preview"], ...records.map(p => [p.id, p.name])], activeId, id => void choose(id)),
-      element("div", { className: "actions" }, [
-        icon("save", "Save changes to selected preview", () => void saveSelected(), blocked() || !active() || !modified()),
-        icon("add", "Save preview as", () => void saveAs(), blocked()),
-        icon("delete", "Delete selected preview", () => void removeSelected(), blocked() || !active()),
-        icon("refresh", "Refresh saved preview list", () => void load(modelId, false), pending || isBlocked()),
-      ]),
-    ]);
-    controls.querySelector(".ui-searchable-select").inert = blocked();
-    const status = notice === "Preview saved" && modified() ? "" : notice;
-    host.append(controls, element("p", { className: error ? "warning" : "hint", text: error || (pending ? "Loading or saving previews…" : status || (modified() ? "Modified preview · save or save as a copy" : "")), attrs: { role: error ? "alert" : "status" } }));
+  // Draft edits only change the action states and status, never the options.
+  let controls;
+  function update() {
+    if (!controls) return;
+    const { select, save, add, remove, refresh, message } = controls;
+    const dirty = modified();
+    select.inert = blocked();
+    save.disabled = blocked() || !active() || !dirty;
+    add.disabled = blocked();
+    remove.disabled = blocked() || !active();
+    refresh.disabled = pending || isBlocked();
+    const status = notice === "Preview saved" && dirty ? "" : notice;
+    message.className = error ? "warning" : "hint";
+    message.setAttribute("role", error ? "alert" : "status");
+    message.textContent = error || (pending ? "Loading or saving previews…" : status || (dirty ? "Modified preview · save or save as a copy" : ""));
   }
-  return { load, render, isPending: () => pending };
+
+  function render() {
+    disposeSelects(host);
+    const select = modelSelect("Saved preview", [["", "Working preview"], ...records.map(p => [p.id, p.name])], activeId, id => void choose(id));
+    const save = icon("save", "Save changes to selected preview", () => void saveSelected());
+    const add = icon("add", "Save preview as", () => void saveAs());
+    const remove = icon("delete", "Delete selected preview", () => void removeSelected());
+    const refresh = icon("refresh", "Refresh saved preview list", () => void load(modelId, false));
+    const message = element("p");
+    controls = { select, save, add, remove, refresh, message };
+    host.replaceChildren(element("div", { className: "saved-preview-controls" }, [
+      select, element("div", { className: "actions" }, [save, add, remove, refresh]),
+    ]), message);
+    update();
+  }
+  return { load, update, isPending: () => pending };
 }

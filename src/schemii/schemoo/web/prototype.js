@@ -9,10 +9,10 @@ import { helpButton, helpHeading } from "./help.js";
 import { modelSelect, disposeSelects } from "./select.js";
 import { isAlias, ensureAliasConnections, removeModelNode, aliasImpact, suggestedAliasLabel } from "./alias-model.js";
 import { createModelCanvas } from "./canvas.js";
-import { renderParameterValues, renderReportFilters } from "./filter-controls.js";
+import { renderParameterValues, renderReportFilters, updateParameterActivity } from "./filter-controls.js";
 import { renderModelFilters, openModelFilter, modelFilterIssue } from "./filter-dialog.js";
-import { boundFilterSources, filtersAffectingNode, columnFilterBindings, describeFilterCondition } from "./model-filter-links.js";
-import { createColumnFilterEditor } from "./column-filter-editor.js";
+import { boundFilterSources, filtersAffectingNode } from "./model-filter-links.js";
+import { createColumnInspector } from "./column-inspector.js";
 import { importedDraft, staffingDraft } from "./model-draft.js";
 import { splitDraft, joinModel, changedParts, exposedFields, setFieldExposure, inheritAliasExposure, initializeExposureFromPreview } from "./model-state.js";
 import { PREVIEW_OUTPUT_LIMIT } from "./preview-state.js";
@@ -42,10 +42,12 @@ let model, saving = false, dirty = false, conflicted = false, catalogTicket = 0;
 let initialLayout;
 let inspectorTab = "model", selectedFilterId = null;
 let sourceAdditions = {tables:[],columns:[],relationships:[],initialized:false};
-const expandedFilterColumns = new Set();
-let columnEditor = null;
 const context = () => ({ model, draft, name: $("model-name").value.trim(), ready: Boolean(plan && model && !saving) });
 const loadDomainOptions = options => domainOptions(context(), options);
+const columnInspector = createColumnInspector({
+  onChange: changed, onLoadDomain: loadDomainOptions, onOpenFilters: () => panel("filters"),
+  onOpenBinding: (scope, link) => openContextFilter(scope, null, link),
+});
 const query = createQueryPreview({
   getContext: context, showError, syncTools: syncInspectorTools,
   setBusy(value) {
@@ -69,7 +71,9 @@ const outline = createModelOutline({
 const previewLibrary = createPreviewLibrary({
   host: $("saved-previews"),
   onPendingChange: () => { refreshModelLibraryActions(); syncDraft(); },
-  getContext: () => ({ draft, catalog, definitionDirty: !!model && !!draft && changedParts(model, draft, $("model-name").value.trim()).definition }),
+  getContext: () => ({ draft, catalog, get definitionDirty() {
+    return !!model && !!draft && changedParts(model, draft, $("model-name").value.trim()).definition;
+  } }),
   isBlocked: () => busy || saving || conflicted || !model,
   applyExplore: explore => {
     Object.assign(draft, structuredClone(explore));
@@ -123,7 +127,7 @@ function syncDraft({ layoutOnly = false } = {}) {
   $("save-model").disabled = saveBlocked() || !dirty;
   $("draft-status").textContent = conflicted ? "Save conflict · reload to continue" : saving ? "Saving model…" : dirty ? "Unsaved changes" : `Saved · revision ${model.revision} · read-only preview`;
   $("draft-status").classList.toggle("dirty", dirty || conflicted);
-  if (!layoutOnly) previewLibrary.render();
+  if (!layoutOnly) previewLibrary.update();
 }
 function syncInspectorTools() {
   for (const id of ["model","filters","explore"]) {
@@ -148,6 +152,7 @@ function panel(tab) {
     $(`${id}-tab`).classList.toggle("active", id === tab);
   }
   if (tab !== "filters") highlightFilter(null);
+  if (tab === "explore" && $("plan-status").classList.contains("invalid")) $("explore-pane").scrollTop = 0;
   query.maximize(false);
 }
 
@@ -170,7 +175,7 @@ function refreshFilterNavigation() {
   renderModelFilters($("model-filters"), filterOptions());
   const issues=(draft.scopes || []).filter(scope=>modelFilterIssue(scope,draft,catalog));
   const description=`${draft.scopes.length} model filters${issues.length ? ` · ${issues.length} need attention` : ""}`;
-  $("filters-status").textContent=description;
+  $("filters-status").textContent = issues.length ? description : "";
   $("show-filters").classList.toggle("has-warning",issues.length>0);
   $("show-filters").setAttribute("aria-description",description);
   $("show-filters").dataset.uiTooltip=`Model filters · ${description}. Define reusable rules and parameters.`;
@@ -192,7 +197,8 @@ function renderObjectFilters() {
     link.onclick=()=>openContextFilter(scope,null,link);
     section.append(link,element("small",{className:"hint",text:`${scope.kind==="required"?"Always evaluate":"Source-conditional"} · ${scope.requirement==="optional"?"Optional":"Required"} · ${direct?"bound to this source or its calculation inputs":"applies across the model"}`}));
   }
-  if($("table-columns"))$("table-columns").before(section);else $("table-pane").append(section);
+  if (relevant.length && $("table-columns")) $("table-columns").before(section);
+  else $("selection-inspector").append(section);
 }
 function renderRoot(host, label, value, choose) {
   disposeSelects(host);
@@ -224,7 +230,6 @@ function refreshForms() {
     if (selected) inspectSelection();
     else panel("model");
   }
-  updateGraph();
 }
 function renderFields() {
   $("field-count").textContent = `${draft.fields.length} / ${PREVIEW_OUTPUT_LIMIT}`;
@@ -238,24 +243,29 @@ function updateGraph() {
   canvas.update({ cycleEdges: cycles, usedEdges: used, sourceIssues: currentSourceIssues() });
 }
 
-function editLogicalRelationship(existing, source) {
+function editLogicalRelationship(existing) {
   const nodes = draft.nodes.filter(node => !node.derivation && catalog.tables.some(table => table.name === node.table));
   if (!nodes.length) return;
-  const value = existing ? {...existing} : {id:`logical_${crypto.randomUUID().replaceAll("-", "")}`,kind:"logical",relationshipId:null,source:source || nodes[0].id,target:nodes.find(node => node.id !== source)?.id || nodes[0].id,sourceColumn:"",targetColumn:"",cardinality:"many_to_many",enabled:true};
+  const value = { ...existing };
   const host = $("selection-inspector");
-  selected = existing ? {edge:existing.id} : null;
-  query.maximize(false); $("inspector").hidden=true; $("table-inspector").hidden=false; $("alias-tools").hidden=true;
-  $("table-inspector-title").textContent="Logical relationship"; $("table-inspector-kind").textContent="MODEL CONNECTION";syncInspectorTools();
+  $("table-inspector-title").textContent = "Logical relationship";
   const render = () => {
-    disposeSelects(host); host.replaceChildren(element("h3",{text:existing ? "Edit logical relationship" : "Add logical relationship"}),element("p",{className:"hint",text:"Join two columns by equality. This relationship belongs to the model and does not create a database constraint. Query traversal follows the model’s starting object."}));
+    disposeSelects(host); host.replaceChildren(element("h3",{text:"Edit logical relationship"}),element("p",{className:"hint",text:"Join two columns by equality. This relationship belongs to the model and does not create a database constraint. Query traversal follows the model’s starting object."}));
     for (const side of ["source","target"]) {
       host.append(labeled(side === "source" ? "From object" : "To object", modelSelect(`${side} object`,nodes.map(node=>[node.id,node.label]),value[side],id=>{value[side]=id;value[`${side}Column`]="";render();})));
       host.append(labeled("Column",modelSelect(`${side} column`,[["","Choose column"],...columns(value[side]).map(column=>[column.name,column.name])],value[`${side}Column`],column=>{value[`${side}Column`]=column;})));
     }
     const error=element("p",{className:"warning",attrs:{role:"alert"}});
-    const save=element("button",{type:"button",className:"ui-button primary",text:existing ? "Save relationship" : "Add relationship"});
-    save.onclick=()=>{error.textContent=validateLogicalRelationship(value,draft,catalog);if(error.textContent)return;if(existing)Object.assign(existing,value);else draft.edges.push(value);selected={edge:value.id};refreshForms();changed();};
-    const cancel=element("button",{type:"button",className:"ui-button",text:"Cancel"});cancel.onclick=()=>{refreshForms();if(!existing)panel("model");};
+    const save=element("button",{type:"button",className:"ui-button primary",text:"Save relationship"});
+    save.onclick = () => {
+      error.textContent = validateLogicalRelationship(value, draft, catalog);
+      if (error.textContent) return;
+      Object.assign(existing, value);
+      refreshForms();
+      changed();
+    };
+    const cancel = element("button", { type: "button", className: "ui-button", text: "Cancel" });
+    cancel.onclick = () => inspectSelection();
     host.append(error,element("div",{className:"actions"},[save,cancel]));
   };
   render(); host.scrollIntoView({block:"nearest"});
@@ -298,7 +308,9 @@ function renderSelection() {
       }
       host.append(element("section",{attrs:{id:"table-columns"}}));renderTableColumns();return;
     }
-    host.append(helpHeading(isAlias(node)?"Alias table":"Model table", "aliases"),element("p", { className: "hint", text: `Physical source: ${node.table}` }));
+    host.append(element("div", { className: "section-heading" }, [
+      element("code", { text: node.table }), helpButton("aliases"),
+    ]));
     if (!catalog.tables.some(t => t.name === node.table)) {
       host.append(element("p", { className:"warning", text:"This source table is unavailable. Choose its intended replacement; columns and relationships will be validated, not guessed." }),
         modelSelect("Replacement source table", [["", "Choose replacement source"], ...catalog.tables.map(t => [t.name,t.name])], "", value => {
@@ -315,23 +327,27 @@ function renderSelection() {
     const cancelAlias = element("button", { type: "button", className: "ui-button", text: "Cancel" });
     aliasName.oninput = () => { createAlias.disabled = !aliasName.value.trim(); };
     aliasForm.onsubmit = event => { event.preventDefault(); if (aliasName.value.trim()) addAlias(node.table, aliasName.value.trim(), node); };
-    cancelAlias.onclick = () => { aliasForm.hidden = true; alias.hidden = false; };
+    cancelAlias.onclick = () => { aliasForm.hidden = true; alias.hidden = false; alias.focus(); };
     aliasForm.append(labeled("Alias / role name", aliasName), element("div", { className: "actions" }, [createAlias,cancelAlias]));
     alias.onclick = () => {
       alias.hidden = true; aliasForm.hidden = false; aliasName.focus(); aliasName.select();
     };
-    host.append(labeled("Business label",label),alias,aliasForm,element("p",{className:"hint",text:"Aliases have their own available foreign-key connections. Enable only the paths needed for this role."}));
+    aliasForm.prepend(element("p", { className: "hint", text: "Enable only the connections needed for this role." }));
     const missingSource=!catalog.tables.some(t=>t.name===node.table);
-    if(!node.derivation) host.append(icon("delete",`${missingSource ? "Remove missing object" : "Remove from model"} ${node.label}`,()=>{
+    const remove = icon("delete",`${missingSource ? "Remove missing object" : "Remove from model"} ${node.label}`,()=>{
       const impact=aliasImpact(draft,node.id);
       if(!confirm(`Remove model object “${node.label}”? This removes ${impact.connections} connections and ${impact.fields} selected output fields. ${impact.bindings} filter conditions will need a new source binding. ${impact.isRoot?"Another available object becomes the starting object. ":""}The physical table or view and its data are not deleted.`))return;
       try {removeModelNode(draft,node.id);} catch(error) {showError(error.message);return;}
       selected=null;diagnostics={};refreshForms();changed();
       showError(impact.bindings ? "Object removed. Rebind its affected filter conditions before running the model." : "");
-    }));
+    });
     const calculation=element("button",{type:"button",className:"ui-button",text:"Add calculated source",attrs:{"data-ui-tooltip":"Define row calculations or summarize related records without changing the database."}});
     calculation.onclick=()=>editDerived(node);
-    host.append(calculation,element("section",{attrs:{id:"table-columns"}}), element("div",{attrs:{id:"node-connections"}})); renderTableColumns(); outline.inspectNode(node.id); outline.update(draft, new Set(diagnostics.cycleEdges), new Set(plan?.usedRelationships));
+    host.append(labeled("Business label", label), element("div", { className: "source-actions" }, [alias, calculation, remove]), aliasForm,
+      element("section", { attrs: { id: "table-columns" } }), element("div", { attrs: { id: "node-connections" } }));
+    renderTableColumns();
+    outline.inspectNode(node.id);
+    outline.update(draft, new Set(diagnostics.cycleEdges), new Set(plan?.usedRelationships));
   } else if (selected?.edge) {
     const edge = draft.edges.find(e => e.id === selected.edge); if (!edge) return;
     const r = edgeRelationship(edge, catalog);
@@ -365,76 +381,12 @@ function renderSelection() {
     const checkbox = element("input", { attrs: { type:"checkbox","aria-label":"Relationship enabled" } }); checkbox.checked = edge.enabled;
     checkbox.onchange = () => { edge.enabled = checkbox.checked; changed(); };
     host.append(labeled("Enabled",checkbox));
-  } else host.append(element("p", { className:"hint",text:"Click a table header to label it or create an alias. Click a connection to choose its source and target occurrences." }));
+  }
 }
 function renderTableColumns() {
-  const host = $("table-columns"), node = draft.nodes.find(n => n.id === selected?.node);
-  if (!host || !node) return;
-  if (columnEditor?.nodeId !== node.id) { if (columnEditor) disposeSelects(columnEditor.element); columnEditor = null; }
-  columnEditor?.element.remove();
-  host.replaceChildren(helpHeading("Exposed columns", "fields"), element("p", {className:"hint", text:"Hiding a field removes it from preview outputs. Check any filters that still use it."}));
-  const exposed = new Set(exposedFields(draft, catalog).filter(f => f.table === node.id).map(f => f.column));
-  for (const column of columns(node.id)) {
-    const toggle = element("input", {attrs:{type:"checkbox", "aria-label":`Expose ${node.label}.${column.name}`}});
-    toggle.checked = exposed.has(column.name);
-    toggle.onchange = () => {
-      setFieldExposure(draft, catalog, node.id, column.name, toggle.checked);
-      changed({ exposure: true, inspector: true });
-    };
-    const key = JSON.stringify([node.id, column.name]);
-    const bindings = columnFilterBindings(draft, node.id, column.name);
-    const details = element("div", {className:"column-filter-details", attrs:{id:`column-filters-${crypto.randomUUID()}`}});
-    details.hidden = !expandedFilterColumns.has(key);
-    const expand = icon("expand", `Show filters for ${node.label}.${column.name}`, () => {
-      if (expandedFilterColumns.has(key)) expandedFilterColumns.delete(key); else expandedFilterColumns.add(key);
-      details.hidden = !expandedFilterColumns.has(key);
-      expand.setAttribute("aria-expanded", String(!details.hidden));
-    });
-    expand.classList.add("column-filter-chevron");
-    expand.setAttribute("aria-expanded", String(!details.hidden));
-    expand.setAttribute("aria-controls", details.id);
-    const add = icon("add", `Add filter to ${node.label}.${column.name}`, () => {
-      if (columnEditor) disposeSelects(columnEditor.element);
-      expandedFilterColumns.add(key);
-      columnEditor = {nodeId:node.id, column:column.name, element:createColumnFilterEditor({draft,catalog,nodeId:node.id,column,onLoadDomain:loadDomainOptions,
-        onChange:changed, onClose:()=>{columnEditor=null;renderTableColumns();}, onOpenFilters:()=>panel("filters")})};
-      renderTableColumns();
-      columnEditor.element.scrollIntoView({block:"nearest"});
-    });
-    add.disabled = !!node.derivation;
-    if (node.derivation) add.dataset.uiTooltip = "Bind model filters to the calculation's source columns, not its calculated outputs.";
-    const label = element("label", {className:"table-column-toggle"}, [toggle,element("span", {text:column.label || column.name}),element("small", {text:column.dataType})]);
-    const row = element("section", {className:`table-filter-column${bindings.length ? " has-filters" : ""}`}, [element("div", {className:"table-filter-column__header"}, [expand,label,add]),details]);
-    if (!bindings.length) details.append(element("p", {className:"hint", text:node.derivation ? "Model rules apply to this calculation through its source columns." : "No model filter conditions are bound to this column."}));
-    for (const scope of new Set(bindings.map(binding=>binding.scope))) {
-      for (const binding of bindings.filter(candidate=>candidate.scope===scope)) {
-        const alternative=binding.alternative;
-        const link=element("button", {className:"column-filter-binding__name",text:scope.label,attrs:{type:"button","aria-label":`Open filter ${scope.label}`}});
-        link.onclick=()=>openContextFilter(scope,null,link);
-        const group=element("div",{className:"column-filter-option"},[element("div",{className:"column-filter-binding__header"},[
-          link,
-          ...(scope.alternatives.length>1 ? [element("small",{className:"column-filter-binding__option",text:alternative.label})] : []),
-          element("small",{className:"column-filter-binding__kind",text:scope.kind==="required" ? "Required" : "Conditional"})])]);
-        binding.conditions.forEach((condition,index)=>{
-          const predicate=describeFilterCondition(condition,alternative,draft,{table:node.id,column:column.name});
-          const edit=icon("edit",`Edit binding ${scope.label} for ${node.label}.${column.name}`,()=>{
-            if(columnEditor)disposeSelects(columnEditor.element);
-            expandedFilterColumns.add(key);
-            columnEditor={nodeId:node.id,column:column.name,element:createColumnFilterEditor({draft,catalog,nodeId:node.id,column,
-              binding:{scopeId:scope.id,alternativeId:alternative.id,conditionIndex:binding.conditionIndexes[index]},onLoadDomain:loadDomainOptions,
-              onChange:changed,onClose:()=>{columnEditor=null;renderTableColumns();},onOpenFilters:()=>panel("filters")})};
-            renderTableColumns();columnEditor.element.scrollIntoView({block:"nearest"});
-          });
-          edit.classList.add("column-filter-binding__edit");
-          group.append(element("div",{className:"column-filter-binding__condition"},[
-            element("p",{className:"column-filter-predicate matches-column",text:predicate}),edit]));
-        });
-        details.append(group);
-      }
-    }
-    if (columnEditor?.column===column.name) details.append(columnEditor.element);
-    host.append(row);
-  }
+  const node = draft.nodes.find(n => n.id === selected?.node);
+  const host = $("table-columns");
+  if (host && node) columnInspector.render({ host, node, draft, catalog });
 }
 function addAlias(table, label, source = draft.nodes.find(n => n.table === table)) {
   const copy = { id: `alias_${crypto.randomUUID().replaceAll("-","").slice(0,12)}`, table, label };
@@ -504,13 +456,12 @@ function renderAliasTools() {
     else addTable(table);
   };
   host.append(labeled("Database table or view", source), labeled("Add as alias", alias), nameField, hint, create);
-  if (!catalog.tables.length) hint.textContent = "No tables or views are available in this schema.";
   update();
+  if (!catalog.tables.length) hint.textContent = "No tables or views are available in this schema.";
 }
 function openAddTable() {
   if (!draft) return;
-  selected = null;
-  inspectSelection();
+  inspectSelection(null);
   renderAliasTools();
   $("table-inspector-title").textContent = "Add table";
   $("table-inspector-kind").textContent = "MODEL SOURCE";
@@ -525,17 +476,17 @@ function changed(event = {}) {
   $("plan-status").textContent = "Checking model and required parameters…"; $("sql").textContent = "Checking model…"; $("warnings").replaceChildren();
   if ($("results").querySelector("table")) $("result-status").textContent = "Previous preview · selections changed";
   $("plan-status").className = "checking";
+  $("show-explore").classList.remove("has-warning");
   if (event.structure) {
     renderParameterValues($("parameter-values"), filterOptions(true));
     refreshFilterNavigation();
     renderObjectFilters();
-    renderTableColumns();
     canvas.render();
   }
   if (event.exposure) {
     canvas.syncExposure();
     outline.updateCounts(draft, catalog);
-    if (!event.inspector) renderTableColumns();
+    if (!event.inspector && !$("table-inspector").hidden) renderTableColumns();
     renderReportFilters($("report-filters"), { ...filterOptions(), onChange: () => changed() });
   }
   if (event.outputs || event.exposure) renderFields();
@@ -552,13 +503,17 @@ async function compile(ticket) {
     plan = next; diagnostics = next; $("sql").textContent = next.sql;
     $("plan-status").textContent = `${next.usedRelationships.length} required connections · ${next.grain}`;
     const repetitionMessages = new Set(repetitionDiagnostics(next).map(item => item.message));
-    $("warnings").replaceChildren(...(next.sourceIssues || []).map(sourceIssueNotice),...next.warnings.filter(w=>!repetitionMessages.has(w) && !(next.sourceIssues || []).some(issue=>issue.message===w)).map(w => element("p",{className:"warning",text:w})));
+    const sourceIssues = next.sourceIssues || [];
+    const warnings = next.warnings.filter(text => !repetitionMessages.has(text) && !sourceIssues.some(issue => issue.message === text));
+    $("warnings").replaceChildren(...sourceIssues.map(sourceIssueNotice), ...warnings.map(text => element("p", {
+      className: text.startsWith("Preview is limited to ") ? "hint" : "warning", text,
+    })));
     const repetition = repetitionNotice(next, { draft,
       onCreateSummary: measure => { const initial = summarySeed(draft, measure); if (initial) editDerived(null, null, initial); },
       onEditSummary: summary => editDerived(null, summary),
     });
     if (repetition) $("warnings").prepend(repetition);
-    query.enable(!busy);
+    query.enable(!busy && !saving);
   } catch (error) {
     if (ticket !== version) return;
     plan = null; query.enable(false); $("plan-status").className = "invalid";
@@ -580,9 +535,10 @@ async function compile(ticket) {
   }
   const count = diagnostics.cycleEdges?.length || 0;
   const additions=sourceAdditionText(),sourceIssues=currentSourceIssues();
-  $("graph-status").textContent = sourceIssues.length ? `${sourceIssues.length} source change${sourceIssues.length===1?"":"s"} need${sourceIssues.length===1?"s":""} review` : count ? `${count} connections belong to cycles · resolve before running` : additions || `${draft.nodes.length} objects · cycle-free model`;
+  $("show-explore").classList.toggle("has-warning", !plan);
+  $("graph-status").textContent = sourceIssues.length ? `${sourceIssues.length} source change${sourceIssues.length===1?"":"s"} need${sourceIssues.length===1?"s":""} review` : count ? `${count} connections belong to cycles · resolve before running` : additions || (plan ? `${draft.nodes.length} objects · cycle-free model` : "Check Explore for preview requirements");
   $("graph-status").classList.toggle("has-cycles", count > 0 || sourceIssues.length > 0);
-  renderParameterValues($("parameter-values"), filterOptions());
+  updateParameterActivity($("parameter-values"), filterOptions());
   renderObjectSourceIssues();
   updateGraph();
 }
@@ -665,7 +621,7 @@ $("close-table-inspector").onclick = () => {
 };
 $("fit").onclick=()=>canvas?.fit(); $("zoom-in").onclick=()=>canvas?.zoomBy(1.2); $("zoom-out").onclick=()=>canvas?.zoomBy(1/1.2);
 
-function replaceDraft(factory) { if (!catalog || busy || saving) return; if (!confirm("Replace the editable model? Save afterward to keep it. The warehouse will not be changed.")) return; try {draft=factory(catalog);ensureAliasConnections(draft,catalog);selected=null;diagnostics={};refreshForms();changed();panel("model");requestAnimationFrame(()=>canvas.fit());}catch(error){showError(error.message);} }
+function replaceDraft(factory) { if (!catalog || busy || saving) return; if (!confirm("Replace the editable model? Save afterward to keep it. The warehouse will not be changed.")) return; try {draft=factory(catalog);columnInspector.reset();ensureAliasConnections(draft,catalog);selected=null;diagnostics={};refreshForms();changed();panel("model");requestAnimationFrame(()=>canvas.fit());}catch(error){showError(error.message);} }
 $("reset").onclick=()=>replaceDraft(importedDraft); $("example").onclick=()=>replaceDraft(staffingDraft);
 // Set the initial mobile layout before loading, so a user's toolbar choice
 // made during catalog loading is not overwritten when the request completes.
@@ -676,15 +632,21 @@ async function loadModel(id) {
   if (dirty && !confirm("Discard unsaved model, layout, and Explore changes?")) return false;
   const ticket = ++catalogTicket; clearTimeout(timer); version++; showError();
   $("workbench").inert = true;
+  query.enable(false);
   let nextModel, nextCatalog;
   try {
     ({ model: nextModel, catalog: nextCatalog } = await fetchModel(id));
-  } catch (error) { $("workbench").inert=!model; throw error; }
+  } catch (error) {
+    if (ticket !== catalogTicket) return;
+    $("workbench").inert = !model;
+    if (model) changed();
+    else $("graph-status").textContent = "Open models to choose another model.";
+    throw error;
+  }
   if (ticket !== catalogTicket) return;
   model=nextModel; catalog=nextCatalog; draft=joinModel(model); initialLayout=undefined; selected=null; plan=null; diagnostics={}; conflicted=false;
   sourceAdditions=reconcileSourceCatalog(draft,catalog);
-  if (columnEditor) disposeSelects(columnEditor.element);
-  columnEditor=null; expandedFilterColumns.clear();
+  columnInspector.reset();
   $("model-name").disabled=false; setModelName(model.name);
   $("reload-model").disabled=false; $("delete-model").disabled=false;
   $("target").textContent=`${catalog.database}.${catalog.namespace}`; $("limitations").textContent=catalog.notice;
@@ -722,15 +684,32 @@ async function saveModel() {
   query.enable(false);
   try {
     await persistModel({ ...context(), catalog, initialLayout, onSaved: saved => { model = saved; } });
+    columnInspector.reset();
     draft = joinModel(model);
     sourceAdditions = { tables: [], columns: [], relationships: [], initialized: false };
     refreshForms();
     initialLayout=splitDraft(draft).layout;
     version++; await compile(version);
   } catch(error) {
-    conflicted=error.status===409;
+    conflicted = error.status === 409;
+    if (conflicted) {
+      plan = null;
+      $("plan-status").className = "invalid";
+      $("plan-status").textContent = $("sql").textContent = "Save conflict · reload to continue";
+      updateGraph();
+    } else {
+      // Saving superseded the pending validation. Recheck the retained draft
+      // against the last accepted revision, without retrying any writes.
+      changed();
+    }
     showError(`${error.message} Your edits remain here. If another tab saved newer work, use Reload saved model to inspect it before trying again.`);
-  } finally { saving=false; $("workbench").inert=false; $("model-name").disabled=false; syncDraft(); query.enable(!!plan); }
+  } finally {
+    saving = false;
+    $("workbench").inert = false;
+    $("model-name").disabled = false;
+    syncDraft();
+    query.enable(!!plan);
+  }
 }
 
 $("model-name").oninput=()=>{setModelName($("model-name").value);syncDraft();};
@@ -762,4 +741,4 @@ window.addEventListener("beforeunload",event=>{if(dirty){event.preventDefault();
 try {
   const id=new URL(location.href).searchParams.get("model");
   if(id) await loadModel(id); else await openLibrary();
-}catch(error){showError(error.message);$("target").textContent="Model unavailable";$("workbench").inert=false;}
+}catch(error){showError(error.message);$("target").textContent="Model unavailable";}

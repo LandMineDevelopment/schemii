@@ -212,6 +212,44 @@ test("wide saved models open on a readable starting object; Fit still shows the 
   await expect(page.locator("#save-model")).toBeDisabled();
 });
 
+test("keyboard focus pans to distant links and sources without editing the layout", async ({ page }) => {
+  await openFixture(page, { wideSavedLayout: true });
+  await expect(page.locator("#run")).toBeEnabled();
+  const canvas = page.locator("#canvas-host");
+  await canvas.focus();
+  await page.keyboard.press("Tab");
+  const link = page.locator('[data-edge-id="late_field"]');
+  await expect(link).toBeFocused();
+  expect(await link.evaluate(group => {
+    const path = group.querySelector(".sc-edge-line");
+    const point = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());
+    const box = group.closest("#canvas-host").getBoundingClientRect();
+    return point.x > box.left && point.x < box.right && point.y > box.top && point.y < box.bottom;
+  })).toBe(true);
+  const header = page.locator('[data-node-id="teams"] .sc-node-header');
+  await header.focus();
+  await expect(header).toBeInViewport({ ratio: 1 });
+  await expect(page.locator("#save-model")).toBeDisabled();
+});
+
+test("a failed save revalidates the pending preview edit without another change", async ({ page }) => {
+  await openFixture(page);
+  await expect(page.locator("#run")).toBeEnabled();
+  await page.route(`**/api/v1/schemoo/models/${modelId}/explore`, route => route.fulfill({
+    status: 503, json: { error: { message: "Save unavailable" } },
+  }));
+  // Both clicks happen in one task before the validation debounce can expire.
+  await page.evaluate(() => {
+    document.querySelector('[data-column-name="field_1"] .sc-quick').click();
+    document.querySelector("#save-model").click();
+  });
+  await expect(page.locator("#error")).toContainText("Save unavailable");
+  await expect(page.locator("#run")).toBeEnabled();
+  await expect(page.locator("#plan-status")).toContainText("one row per person");
+  await expect(page.locator("#fields .preview-output")).toHaveCount(2);
+  await expect(page.locator("#save-model")).toBeEnabled();
+});
+
 test("long model names show truncation while keeping the full accessible value", async ({ page }) => {
   const modelName = "QA report-author model qa_reports_orders_dashboard";
   await openFixture(page, { modelName });

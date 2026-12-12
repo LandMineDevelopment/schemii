@@ -95,7 +95,7 @@ export const helpTopics = Object.freeze({
   aliases: {
     title: "Source aliases",
     intro: "An alias is another named role for the same physical table. It does not create or copy a database table.",
-    steps: ["Use Model → Add alias, or select a table card and create an alias. Give it a role name, such as Job certification requirement. Alias cards have an ALIAS badge and a dashed border.", "Select the alias header to see its incoming and outgoing connections. Each alias has its own copies, initially disabled. Toggle the ones this role needs; the original table's switches are independent. Enabling multiple paths can introduce a red cycle.", "Choose that alias explicitly when selecting fields or binding a model parameter. To remove it, select its header and use Delete alias, then confirm."],
+    steps: ["Choose Add table or select a table header and choose Create alias. Give it a role name, such as Job certification requirement. Alias cards have an ALIAS badge and a dashed border.", "Select the alias header to see its incoming and outgoing connections. Each alias has its own copies, initially disabled. Toggle the ones this role needs; the original table's switches are independent. Enabling multiple paths can introduce a red cycle.", "Choose that alias explicitly when selecting fields or binding a model parameter. To remove it, select its header and use Delete alias, then confirm."],
     note: "Deleting an alias removes its model connections and selected fields, not the physical table or data. Affected filters remain but require a new source binding. Creating an alias alone does not redirect existing connections or remove a cycle.",
   },
   cycles: {
@@ -106,7 +106,7 @@ export const helpTopics = Object.freeze({
   },
   fields: {
     title: "Output fields and summaries",
-    intro: "Canvas and table-inspector checkboxes control which columns the model exposes to Schemer. In Preview, Add by table includes all exposed columns from a table or alias in one action, skipping existing plain outputs. You can still add individual fields or measures, then drag them or use the arrows to choose their result order. Preview selections do not change model exposure. Hiding a column removes its preview outputs.",
+    intro: "Canvas and table-inspector checkboxes control which columns the model exposes to Schemer. Use + on a canvas row to add a plain output. The checkmark on the right removes it. Teal rows contribute to the preview. Explore can add an entire table, skipping existing plain outputs. You can still add individual fields or measures, then drag them or use the arrows to choose their result order. Preview selections do not change model exposure. Hiding a column removes its preview outputs.",
     sections: [["Detail fields", "These describe the result rows. When you add summaries, all non-summarized fields become the grouping fields."], ["Summaries", "Count counts non-null values; distinct count counts different non-null values. Sum, average, minimum, and maximum summarize the selected column."], ["Watch one-to-many connections", "Combining several child collections can multiply joined rows and inflate counts or sums. This prototype warns about fan-out but does not automatically make every aggregate safe. Inspect the SQL and result before relying on a total."]],
     note: "A matching-record report filter can test whether related rows exist without returning and multiplying those rows. It does not fix multiplication from other selected detail collections.",
   },

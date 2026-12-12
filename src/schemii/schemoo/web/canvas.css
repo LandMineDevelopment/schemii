@@ -11,7 +11,7 @@
 .sc-stage { position: absolute; inset: 0; transform-origin: 0 0; will-change: transform; }
 .sc-cards { position: absolute; inset: 0; pointer-events: none; }
 
-/* Port geometry in canvas.js uses the header and the first ten field rows. */
+/* Port geometry in canvas.js uses the header and the visible field rows. */
 .sc-node {
   position: absolute;
   width: 286px;
@@ -65,21 +65,22 @@
 .sc-alias { border-style: dashed; }
 .sc-alias-badge { color: var(--blue); }
 .sc-derived { border-color: var(--blue); }
-.sc-node-fields { max-height: 300px; overflow: hidden auto; overscroll-behavior: contain; touch-action: pan-y; }
+.sc-node-fields { max-height: var(--fields-height); overflow: hidden auto; overscroll-behavior: contain; touch-action: pan-y; }
 .sc-node-fields:focus-visible, .sc-node-header:focus-visible, .sc-canvas:focus-visible,
 .sc-column[role="button"]:focus-visible, .sc-quick:focus-visible { outline-offset: -3px; }
-.sc-column { display: flex; align-items: stretch; height: 30px; border-top: 1px solid var(--line); }
+.sc-column { display: flex; align-items: stretch; height: var(--field-height); border-top: 1px solid var(--line); }
 .sc-field { display: grid; flex: 1; min-width: 0; grid-template-columns: 14px 13px minmax(0,1fr) auto; align-items: center; gap: 6px; padding: 0 5px 0 10px; cursor: pointer; }
 .sc-column:hover, .sc-column:focus-within { background: var(--panel-3); }
 .sc-column .sc-field input { width: 14px; height: 14px; margin: 0; }
 .sc-column-name { font: 12px var(--font-mono); }
-.sc-column-type { max-width: 70px; color: var(--muted); font: 10px var(--font-mono); }
+.sc-column-type { max-width: 13ch; color: var(--muted); font: 10px var(--font-mono); }
 .sc-column-badges, .sc-column-filter { display: inline-flex; color: var(--blue); }
 .sc-column-filter { width: 13px; }
 .sc-field:has(input:not(:checked)) { color: var(--faint); }
 .sc-column.sc-output { background: color-mix(in srgb, var(--accent-bg) 60%, var(--panel)); box-shadow: inset 3px 0 var(--accent); }
 .sc-output .sc-column-name { color: var(--accent-bright); }
-.sc-quick { flex: none; width: 29px; padding: 6px; border: 0; background: transparent; color: var(--faint); cursor: pointer; }
+.sc-quick { flex: none; width: var(--field-height); padding: 6px; border: 0; background: transparent; color: var(--faint); cursor: pointer; }
+.sc-quick svg { max-width: 17px; }
 .sc-output .sc-quick, .sc-quick:enabled:hover { color: var(--accent); }
 .sc-quick:enabled:hover { background: var(--accent-bg); }
 .sc-quick:disabled { opacity: .45; cursor: not-allowed; }
@@ -95,6 +96,8 @@
 .sc-edge.sc-used circle { fill: var(--accent); }
 .sc-edge.sc-cycle, .sc-edge.sc-source-changed { color: var(--danger); }
 .sc-edge:is(.sc-selected, :hover, :focus-visible) .sc-edge-line { stroke-width: 4; }
+.sc-edge:focus-visible { outline: none; }
+.sc-edge:focus-visible .sc-edge-line { stroke: var(--accent-bright); stroke-dasharray: 8 3; }
 .sc-edge-label { fill: currentColor; font: 11px var(--font-mono); text-anchor: middle; paint-order: stroke; stroke: var(--canvas); stroke-width: 4px; }
 .sc-derived-edge { color: var(--blue); }
 .sc-derived-edge .sc-edge-line { stroke-dasharray: 3 4; }
