@@ -1,4 +1,6 @@
 """Security regression checks for account sessions and role boundaries."""
+import time
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
@@ -113,6 +115,22 @@ def test_login_attempts_are_bounded(client):
     assert limited.status_code==429
     assert limited.json()['error']['code']=='sign_in_rate_limited'
     assert limited.json()['error']['message']=='Too many sign-in attempts. Try again in 15 minutes.'
+
+
+def test_login_and_me_read_only_current_memory_identity(client, app, monkeypatch):
+    expected = bootstrap(client).json()
+    service = app.state.auth
+    clock = time.time()
+    monkeypatch.setattr("schemii.common.auth.sessions.time", lambda: clock)
+    monkeypatch.setattr(service.store, "transaction", lambda **kw: pytest.fail("full account inventory"))
+    assert client.post("/api/v1/auth/login", json={
+        "username": "ADMIN", "password": "long-password-123",
+    }).json() == expected
+    assert client.get("/api/v1/auth/me").json() == expected
+    assert client.get("/api/v1/auth/status").json()["authenticated"]
+    clock += 12 * 60 * 60
+    assert not client.get("/api/v1/auth/status").json()["authenticated"]
+    assert client.get("/api/v1/auth/me").status_code == 401
 
 
 def test_role_changes_take_effect_without_new_session(client,app):
