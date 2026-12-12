@@ -72,6 +72,8 @@ def report():
               user=lambda actor:{"disabled":False}, audit=lambda *args:None,
               dashboard_grants=lambda actor:[deepcopy(grant)] if actor == "viewer" and state["grant"] else [],
               connection_grants=lambda actor:[deepcopy(db_grant)] if actor == "viewer" and state["grant"] else [])
+    from test_shared_report_access import report_store
+    auth.store = report_store(auth)
     calls=[]
     class Console:
         def reserve_read_target(self, actor, **kwargs):

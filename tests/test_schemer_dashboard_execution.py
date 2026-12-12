@@ -51,6 +51,8 @@ def planning_source(request, monkeypatch):
         connection_access=lambda *args: deepcopy(db_grant) if state["granted"] else None,
         connection_grants=lambda actor: [deepcopy(db_grant)] if state["granted"] else [],
         dashboard_grants=lambda actor: [deepcopy(grant)] if state["granted"] else [], audit=lambda *args: None)
+    from test_shared_report_access import report_store
+    auth.store = report_store(auth)
     services.connections.set_authority(auth)
     counts = Counter()
     original_get = services.models.get
