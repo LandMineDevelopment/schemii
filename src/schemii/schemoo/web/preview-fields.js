@@ -33,35 +33,66 @@ export function renderPreviewFields(host, { draft, catalog, onChange }) {
   let add = additions.get(host);
   if (!add || add.draft !== draft) { add = { draft, field: "", aggregate: "none", table: draft.root }; additions.set(host, add); }
   if (!available.some(f => fieldKey(f) === add.field)) add.field = "";
-  const refresh = () => renderPreviewFields(host, { draft, catalog, onChange });
-  const tables = draft.nodes.map(node => ({ node, ...tablePreviewAdditions(draft, catalog, node.id) })).filter(table => table.total);
-  if (!tables.some(table => table.node.id === add.table)) add.table = "";
-  const table = tables.find(table => table.node.id === add.table);
-  const tableHint = !tables.length ? "No exposed columns to add. Enable columns in the model first."
-    : !table ? "Choose a table or alias to add its exposed columns."
-    : !table.fields.length ? "All exposed columns from this table are already included."
-    : !table.canAdd ? `This table needs ${table.fields.length} outputs, but only ${table.remaining} of ${PREVIEW_OUTPUT_LIMIT} slots remain. Remove outputs or add columns individually; nothing will be partially added.`
-    : `Add ${table.fields.length} column${table.fields.length === 1 ? "" : "s"} in table order. Existing outputs and measures stay unchanged.`;
+  const tableCounts = new Map();
+  for (const field of available) tableCounts.set(field.table, (tableCounts.get(field.table) || 0) + 1);
+  const tables = draft.nodes.filter(node => tableCounts.has(node.id));
+  if (!tableCounts.has(add.table)) add.table = "";
+  const appendTable = action("add", "Add table columns to preview", () => {
+    const table = tablePreviewAdditions(draft, catalog, add.table);
+    if (table.canAdd) { draft.fields.push(...table.fields); onChange(); }
+  });
+  const tableHint = element("p", { className: "hint", attrs: { role: "status" } });
+  function updateTable(value) {
+    add.table = value;
+    const table = tablePreviewAdditions(draft, catalog, value);
+    appendTable.disabled = !table.canAdd;
+    tableHint.textContent = !value ? "Choose a table to add all exposed fields."
+      : !table.fields.length ? "All exposed columns from this table are already included."
+      : !table.canAdd ? `Only ${table.remaining} outputs left. Add individual fields or remove outputs first.`
+      : `Add ${table.fields.length} more column${table.fields.length === 1 ? "" : "s"} in table order.`;
+  }
   const tableChooser = element("div", { className: "preview-add-table" }, [
-    modelSelect("Preview table", tables.map(({ node, total }) => [node.id, `${node.label || node.table} · ${total} exposed column${total === 1 ? "" : "s"}`]), add.table, value => { add.table = value; refresh(); }),
-    action("add", "Add table columns to preview", () => {
-      const additions = tablePreviewAdditions(draft, catalog, add.table);
-      if (additions.canAdd) { draft.fields.push(...additions.fields); onChange(); }
-    }, !table?.canAdd),
+    modelSelect("Preview table", tables.map(node => [node.id, `${node.label || node.table} · ${tableCounts.get(node.id)} exposed`]), add.table, updateTable),
+    appendTable,
   ]);
-  host.append(element("div", { className: "preview-table-section" }, [
-    element("strong", { text: "Add by table" }), tableChooser,
-    element("p", { className: "hint", text: tableHint, attrs: { role: "status" } }),
-  ]));
-  const chosen = available.find(f => fieldKey(f) === add.field);
-  const next = chosen && { table: chosen.table, column: chosen.column, aggregate: add.aggregate };
-  const duplicate = next && draft.fields.some(f => sameOutput(f, next));
+  updateTable(add.table);
+
+  let chosen = available.find(f => fieldKey(f) === add.field);
+  const output = () => chosen && { table: chosen.table, column: chosen.column, aggregate: add.aggregate };
+  const appendField = action("add", "Add preview output", () => {
+    draft.fields.push(output());
+    onChange();
+    host.querySelector(".preview-add input")?.focus();
+  });
+  const hint = element("p", { className: "hint", attrs: { role: "status" } });
+  function updateChoice() {
+    const next = output();
+    const duplicate = next && draft.fields.some(f => sameOutput(f, next));
+    const full = draft.fields.length >= PREVIEW_OUTPUT_LIMIT;
+    appendField.disabled = !next || duplicate || full;
+    hint.textContent = !available.length ? "Expose fields on the canvas to use them here."
+      : full ? "Preview full. Remove an output to add another."
+      : duplicate ? "Already included. Choose a different field or aggregation." : "";
+    hint.hidden = !hint.textContent;
+  }
+  const aggregate = () => modelSelect("Preview aggregation", aggregates(chosen, draft, catalog), add.aggregate, value => {
+    add.aggregate = value;
+    updateChoice();
+  });
   const chooser = element("div", { className: "preview-add" }, [
-    modelSelect("Preview source field", available.map(f => [fieldKey(f), label(f)]), add.field, value => { add.field = value; add.aggregate = "none"; refresh(); }),
-    modelSelect("Preview aggregation", aggregates(chosen, draft, catalog), add.aggregate, value => { add.aggregate = value; refresh(); }),
-    action("add", "Add preview output", () => { if (next && !duplicate && draft.fields.length < PREVIEW_OUTPUT_LIMIT) { draft.fields.push(next); onChange(); } }, !chosen || duplicate || draft.fields.length >= PREVIEW_OUTPUT_LIMIT),
+    modelSelect("Preview source field", available.map(f => [fieldKey(f), label(f)]), add.field, value => {
+      add.field = value;
+      add.aggregate = "none";
+      chosen = available.find(f => fieldKey(f) === value);
+      const previous = chooser.children[1];
+      disposeSelects(previous);
+      previous.replaceWith(aggregate());
+      updateChoice();
+    }),
+    aggregate(), appendField,
   ]);
-  host.append(chooser, element("p", { className: "hint", text: !available.length ? "No exposed fields. Enable columns on the canvas or in the table inspector first." : duplicate ? "That output is already in the preview. Choose another aggregation to compare the same source field." : "Add exposed fields or measures. Plain fields become GROUP BY keys when measures are selected. Preview is limited to 64 outputs." }));
+  updateChoice();
+  host.append(chooser, hint);
   const list = element("div", { className: "preview-outputs", attrs: { "aria-label": "Ordered preview outputs" } });
   draft.fields.forEach((field, index) => {
     const options = aggregates(field, draft, catalog).filter(([aggregate]) => !draft.fields.some((other, i) => i !== index && sameOutput(other, { ...field, aggregate })));
@@ -78,6 +109,7 @@ export function renderPreviewFields(host, { draft, catalog, onChange }) {
         action("close", `Remove preview column ${index + 1}`, () => { draft.fields.splice(index, 1); onChange(); }),
       ]),
     ]);
+    row.classList.toggle("measure", !!field.aggregate && field.aggregate !== "none");
     list.append(row);
   });
   host.append(list);
@@ -90,5 +122,6 @@ export function renderPreviewFields(host, { draft, catalog, onChange }) {
       if (input === "keyboard") host.querySelectorAll("[data-sort-handle]")[to]?.focus();
     },
   }));
-  if (!draft.fields.length) host.append(element("p", { className: "hint", text: "Add a preview output above. Model exposure stays unchanged." }));
+  if (!draft.fields.length && available.length) host.append(element("p", { className: "hint", text: "Select a field or use + on the canvas. Model exposure stays unchanged." }));
+  host.append(element("div", { className: "preview-table-section" }, [tableChooser, tableHint]));
 }

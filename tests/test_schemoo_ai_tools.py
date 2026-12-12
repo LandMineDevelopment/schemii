@@ -275,12 +275,10 @@ def test_execution_runs_reserved_job_and_returns_actual_receipt_without_rows(ser
 
 def test_result_owner_check_precedes_page_or_cancel(services):
     calls = []
-    def owned(owner, execution_id):
+    def owned(owner, execution_id, connections=None):
         calls.append((owner, execution_id))
         raise ConsoleServiceError(404, "console_execution_not_found", "Execution not found")
-    services.console = SimpleNamespace(is_shared_report_execution=lambda key:False, get_owned=owned,
-        page=lambda *args: pytest.fail("must not page another owner's results"),
-        cancel=lambda *args: pytest.fail("must not cancel another owner's execution"))
+    services.console = SimpleNamespace(get_owned=owned, read_owned=owned, cancel_owned=owned)
     for operation, args in [("get_result_page", {"executionId": EXECUTION_ID, "resultId": RESULT_ID}),
                              ("cancel_execution", {"executionId": EXECUTION_ID}),
                              ("export_result", {"executionId": EXECUTION_ID, "resultId": RESULT_ID})]:
@@ -292,10 +290,9 @@ def test_result_owner_check_precedes_page_or_cancel(services):
 
 def test_result_sampling_enforces_rows_bytes_and_discloses_skipped_page_rows(services):
     services.admin_config = SimpleNamespace(ai=SimpleNamespace(result_context_rows=2, result_context_bytes=800))
-    receipt = SimpleNamespace(workspace_id=None)
     page = {"rows": [["first"], ["a" * 2000], ["third"]], "columns": [{"name": "label"}], "nextCursor": "next"}
-    services.console = SimpleNamespace(is_shared_report_execution=lambda key:False, get_owned=lambda owner, execution_id: receipt,
-        page=lambda *args: page)
+    services.console = SimpleNamespace(read_owned=lambda owner, execution_id, connections: SimpleNamespace(
+        page=lambda result_id, cursor, page_size: page))
     result = run(services, "get_result_page", {"executionId": EXECUTION_ID, "resultId": RESULT_ID})
     assert result["rows"] == [["first"]]
     assert result["sampling"]["pageRows"] == 3
