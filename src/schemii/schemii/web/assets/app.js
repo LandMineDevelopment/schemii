@@ -635,6 +635,13 @@ const sqlConsole = createSqlConsole({
   initialDraft: linkedSqlDraft.sql,
 });
 // Console setup adds activity, notices and preferences beside the results.
+const compactSqlPanes = window.matchMedia("(max-height: 680px)");
+compactSqlPanes.addEventListener("change", () => {
+  // A resize must not hide the focused editor or reset its native selection.
+  const editing = elements.sqlDraft.closest(".sql-editor-panel").contains(document.activeElement);
+  const pane = compactSqlPanes.matches && editing ? "editor" : elements.sqlPanes.dataset.activePane;
+  setSqlPane(pane, { focusEditor: false });
+});
 setSqlPane(elements.sqlPanes.dataset.activePane, { focusEditor: false });
 const inspectorData = createInspectorDataController({
   api,
@@ -1417,7 +1424,8 @@ function navigateToImpactNode(node) {
 function setSqlPane(pane, { focusEditor = true } = {}) {
   const activePane = pane === "results" ? "results" : "editor";
   elements.sqlPanes.dataset.activePane = activePane;
-  elements.showSqlEditor.setAttribute("aria-expanded", String(activePane === "editor"));
+  const editorVisible = activePane === "editor" || !compactSqlPanes.matches;
+  elements.showSqlEditor.setAttribute("aria-expanded", String(editorVisible));
   elements.showSqlResults.setAttribute("aria-expanded", String(activePane === "results"));
   for (const child of elements.sqlResults.parentElement.children) {
     if (!child.contains(elements.showSqlResults)) child.inert = activePane !== "results";

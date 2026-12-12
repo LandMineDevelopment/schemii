@@ -103,7 +103,7 @@ export function createTabStrip(root, { result = false, select, close, rename }) 
     edit.addEventListener("click", () => beginRename(tab, item));
     remove.addEventListener("click", () => {
       close(tab);
-      tabs.find(entry => entry.id === selectedId) && root.querySelector('[aria-selected="true"]')?.focus();
+      entries.get(tabs.find(entry => entry.id === selectedId))?.button.focus();
     });
     item.append(button, edit);
     if (result) {

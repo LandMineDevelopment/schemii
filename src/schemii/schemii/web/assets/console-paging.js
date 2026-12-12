@@ -2,10 +2,10 @@ import { appendDataGridPage, installAutoPageLoader } from "#common/data-grid.js"
 import { parseQueryPlan } from "#common/query-plan.js";
 
 /** A cursor advances once. Keep the page and recovery error with the originating tab. */
-export function createConsolePaging({ api, results, view, activeTab, available, isCurrent, request, onError, display }) {
+export function createConsolePaging({ api, results, view, activeTab, available, isCurrent, request, onError, display, displayTabInfo }) {
   function hasNext() {
     const tab = activeTab();
-    return Boolean(tab?.page?.nextCursor && !tab.pagingError && !tab.loadingMore && available());
+    return Boolean(results.clientHeight > 0 && tab?.page?.nextCursor && !tab.pagingError && !tab.loadingMore && available());
   }
 
   async function first(tab) {
@@ -56,12 +56,17 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
       if (activeTab() === tab) onError(error);
     } finally {
       tab.loadingMore = false;
-      if (isCurrent(tab)) view.updateProgress(tab);
+      if (isCurrent(tab)) {
+        view.updateProgress(tab);
+        displayTabInfo(activeTab());
+      }
     }
   }
 
-  installAutoPageLoader({ container: results, canLoad: hasNext, loadNext: () => more(activeTab()) });
-  return { first, retry(tab, next) {
+  const loader = installAutoPageLoader({ container: results, canLoad: hasNext, loadNext: () => more(activeTab()) });
+  // Expanding a collapsed result can expose the end without a scroll event.
+  if (globalThis.ResizeObserver) new ResizeObserver(loader.check).observe(results);
+  return { first, check: loader.check, retry(tab, next) {
     if (!available() || tab !== activeTab()) return;
     if (next) void more(tab);
     else void first(tab);

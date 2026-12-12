@@ -94,7 +94,7 @@ function targetDescription(draft) {
   }
   const count = sqlStatementRanges(draft.value).length;
   if (!count) return "No statement found";
-  return `${count} statement${count === 1 ? "" : "s"} · cursor selects one`;
+  return `${count} statement${count === 1 ? "" : "s"}`;
 }
 
 export function createSqlConsole({
@@ -184,15 +184,16 @@ export function createSqlConsole({
   else results.before(elapsedDisplay);
   results.before(diagnostics);
 
-  function displayInfo(info) {
+  function displayInfo(info, pageError = null) {
     if (!elapsedTimer.running) {
       elapsedDisplay.hidden = !info?.duration;
       elapsedDisplay.textContent = info?.duration || "";
     }
-    activityPanel.hidden = !info?.summary;
-    activityPanel.dataset.phase = info?.phase || "";
-    activitySummary.textContent = info?.summary || "Query activity";
-    activityBody.textContent = info?.details || "";
+    const phase = pageError ? (pageError.code === "postgres_console_cancelled" ? "cancelled" : "failed") : info?.phase;
+    activityPanel.hidden = !phase;
+    activityPanel.dataset.phase = phase || "";
+    activitySummary.textContent = formatConsoleActivitySummary({ phase, elapsedMs: pageError ? null : info?.serverMs });
+    activityBody.textContent = pageError?.message || info?.details || "";
     noticesBody.textContent = info?.notices || "";
     noticesPanel.hidden = !noticesBody.textContent;
   }
@@ -208,12 +209,17 @@ export function createSqlConsole({
     runInfo.duration = elapsedDisplay.textContent;
   }
 
-  function finishActivity(info, status, detail = null) {
+  // The current attempt owns submission, polling and terminal status. Retained
+  // tabs reference that receipt, but fetching a page never mutates it.
+  function finishActivity(phase, details) {
     stopMonitoring();
-    info.phase = status;
-    info.summary = formatConsoleActivitySummary({}, { status, elapsedMs: info.serverMs });
-    info.details = detail || info.outcome;
-    displayInfo(selectedTab(activeQuery())?.info ?? info);
+    runInfo.phase = phase;
+    runInfo.details = details;
+    displayInfo(runInfo);
+  }
+
+  function displayTabInfo(tab) {
+    displayInfo(tab?.info, tab?.pageError ?? tab?.pagingError);
   }
 
   const explainButton = createIconButton({ icon: "explain", label: "Explain", tooltip: "Explain query plan", className: "compact" });
@@ -293,7 +299,7 @@ export function createSqlConsole({
       const currentExecution = execution?.id === executionId && !operationExecutionId ? execution : null;
       activityPanel.dataset.phase = currentExecution?.sessionId ? currentExecution.status : activity.phase;
       if (!exportWatch && !operationActive()) {
-        displayInfo(selectedTab(activeQuery())?.info);
+        displayTabInfo(selectedTab(activeQuery()));
         return;
       }
       activitySummary.textContent = formatConsoleActivitySummary(activity, currentExecution, elapsedTimer.value());
@@ -343,15 +349,12 @@ export function createSqlConsole({
     operationExecutionId = tab.executionId;
     updateControls();
     startMonitoring(tab.executionId);
-    let failure;
     try { return await callback(); }
-    catch (error) { failure = error; throw error; }
     finally {
       if (operationGeneration === generation) {
+        stopMonitoring();
         operationExecutionId = null;
         updateControls();
-        const status = failure?.code === "postgres_console_cancelled" ? "cancelled" : failure ? "failed" : "succeeded";
-        finishActivity(tab.info, status, failure?.message);
       }
     }
   }
@@ -498,7 +501,7 @@ export function createSqlConsole({
       ? `No transaction open · auto-commit ${commitTiming.value === "whole_run" ? "after the whole run" : "after each statement"}`
       : "No transaction open · next Run starts a transaction";
     transactionStatus.dataset.compact = transaction?.transactionStatus === "inerror" ? "Aborted"
-      : transaction?.status === "running" ? "Running" : open ? "Open"
+      : transaction?.status === "running" ? "Running" : open ? "Uncommitted"
       : transaction?.transactionStatus === "unknown" ? "Unknown" : "Idle";
     transactionStatus.title = `${transactionStatus.textContent}${transaction?.idleTimeoutSeconds ? ` · Idle sessions close after ${transaction.idleTimeoutSeconds / 60} minutes; uncommitted changes roll back.` : ""}`;
   }
@@ -583,14 +586,15 @@ export function createSqlConsole({
     },
   });
   const paging = createConsolePaging({
-    api, results, view, onError, request: duringOperation,
+    api, results, view, onError, request: duringOperation, displayTabInfo,
     activeTab: () => selectedTab(activeQuery()),
     available: () => !busy && !operationActive(),
     isCurrent: tab => workspace()?.id === tab.workspaceId && activeQuery()?.resultTabs.includes(tab),
     display(tab) {
       const query = activeQuery();
-      resultStrip(query.resultTabs, query.activeResultTabId);
+      if (tab.plan) resultStrip(query.resultTabs, query.activeResultTabId);
       if (selectedTab(query) === tab) displayResult(tab);
+      else displayTabInfo(selectedTab(query));
     },
   });
 
@@ -811,8 +815,12 @@ export function createSqlConsole({
   }
 
   function displayResult(tab) {
-    setResultsSummary(tab.kind === "error" ? tab.meta : `Statement ${tab.summary.statementIndex + 1} · ${tab.meta}`);
+    const columns = tab.page?.columns?.length;
+    const shape = columns ? ` · ${columns} column${columns === 1 ? "" : "s"}` : "";
+    setResultsSummary(tab.kind === "error" ? tab.meta : `Statement ${tab.summary.statementIndex + 1}${shape}`);
+    if (!operationActive()) displayTabInfo(tab);
     view.render(tab, comparisonPlan);
+    if (tab.page?.nextCursor) paging.check();
   }
 
   function renderResults() {
@@ -820,7 +828,6 @@ export function createSqlConsole({
     const tab = selectedTab(query);
     if (!tab) return renderIdle();
     resultStrip(query.resultTabs, query.activeResultTabId);
-    if (!operationActive()) displayInfo(tab.info);
     displayResult(tab);
   }
 
@@ -896,10 +903,12 @@ export function createSqlConsole({
     const query = activeQuery();
     const newTabs = execution.results.map((source, index) => {
       const summary = { ...source, id: source.id || `${execution.id}_${index}`, statementIndex: source.statementIndex ?? index };
+      const command = summary.command.replace(/^SELECT \d+$/, "SELECT");
       return {
         id: browserIdentifier("rtab"),
         label: tabName(query.resultTabs, `Result ${index + 1}`, null, true),
-        meta: `${summary.command} · ${summary.rowCount == null ? "paged result" : `${summary.rowCount} ${summary.rowCount === 1 ? "row" : "rows"}`}`,
+        meta: summary.rowCount == null || !summary.columns?.length
+          ? command : `${command} · ${summary.rowCount} ${summary.rowCount === 1 ? "row" : "rows"}`,
         kind: "result", pinned: false, workspaceId, info: runInfo,
         executionId: execution.id, rawSessionId: execution.sessionId || null,
         explainRequest, summary, page: null,
@@ -920,7 +929,6 @@ export function createSqlConsole({
     if (runGeneration === generation && execution.status === "succeeded") {
       const failure = newTabs.find(tab => tab.pageError)?.pageError;
       if (elapsedTimer.running) finishElapsed(failure ? "Stopped after" : "Finished in");
-      if (failure) finishActivity(runInfo, failure.code === "postgres_console_cancelled" ? "cancelled" : "failed", failure.message);
     }
   }
 
@@ -962,16 +970,16 @@ export function createSqlConsole({
       // Only the poll consumes a terminal receipt. A Stop response is an
       // acknowledgement, and a late activity sample may still say reserved.
       busy = true;
-      stopMonitoring();
       void refreshOpenTransactions();
       const count = receipt.completedStatements ?? receipt.completedStatementIndexes?.length;
-      runInfo.outcome = [
+      const outcome = [
         count == null ? null : `${count} statement${count === 1 ? "" : "s"} completed`,
         receipt.transactionStatus ? `Transaction: ${receipt.transactionStatus}` : null,
         receipt.errorMessage,
       ].filter(Boolean).join(" · ") || receipt.status;
       runInfo.serverMs = receipt.elapsedMs;
       runInfo.notices = (receipt.notices || []).map(notice => typeof notice === "string" ? notice : notice.message || JSON.stringify(notice)).join("\n");
+      finishActivity(receipt.status, outcome);
       if (receipt.status === "succeeded" || (receipt.sessionId && receipt.results?.length)) {
         await loadFirstPages(runGeneration);
         if (runGeneration !== generation) return;
@@ -980,14 +988,13 @@ export function createSqlConsole({
         finishElapsed(receipt.status === "cancelled" ? "Cancelled after" : "Failed after");
         renderFailure();
       }
-      if (receipt.status !== "succeeded" || !runInfo.phase || runInfo.phase === "unavailable") finishActivity(runInfo, receipt.status);
       void refreshLibrary(current.id, runGeneration);
     } catch (error) {
       if (runGeneration !== generation) return;
       setResultsSummary("Status unavailable");
       const panel = statePanel("ERROR", "Execution status unavailable", error.message, { error: true });
       view.show(panel);
-      finishActivity(runInfo, "unavailable", error.message);
+      finishActivity("unavailable", error.message);
       if (executionActive(execution)) {
         const reconnect = element("button", { type: "button", className: "ui-button", text: "Reconnect to execution" });
         reconnect.addEventListener("click", () => {
@@ -1002,6 +1009,7 @@ export function createSqlConsole({
       if (runGeneration === generation) {
         busy = false;
         updateControls();
+        if (selectedTab(activeQuery())?.page?.nextCursor) paging.check();
       }
     }
   }
@@ -1048,7 +1056,7 @@ export function createSqlConsole({
     const replacedTabs = query?.resultTabs.filter(tab => !tab.pinned) || [];
     if (query) {
       query.resultTabs = query.resultTabs.filter(tab => tab.pinned);
-      query.activeResultTabId = query.resultTabs.at(-1)?.id || null;
+      query.activeResultTabId = null;
     }
     resultStrip([], null);
     const runGeneration = ++generation;
@@ -1095,8 +1103,8 @@ export function createSqlConsole({
       execution = null;
       finishElapsed("Could not start after");
       setResultsSummary("Could not start");
-      finishActivity(runInfo, "failed", error.message);
-      if (query) { query.activeResultTabId = null; resultStrip(query.resultTabs, null); }
+      finishActivity("failed", error.message);
+      if (query) resultStrip(query.resultTabs, null);
       view.show(statePanel("QUERY ERROR", "Query could not start", error.message, { error: true }));
       updateControls();
       onError(error);

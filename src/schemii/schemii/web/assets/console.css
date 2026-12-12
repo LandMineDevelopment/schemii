@@ -32,7 +32,7 @@
   padding-inline: 12px 4px;
   border-left: 3px solid var(--warning);
   border-radius: var(--radius-sm);
-  background: rgb(var(--warning-rgb) / 7%);
+  background: rgba(var(--warning-rgb), .07);
 }
 .sql-transaction-controls { height: 40px; gap: 6px; font-size: 12px; }
 #sql-transaction-status { flex: 1; min-width: 0; overflow: hidden; color: var(--warning); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
@@ -167,6 +167,7 @@
 .sql-code textarea { z-index: 1; width: 100%; height: 100%; resize: none; overflow: auto; border: 0; outline: 0; color: var(--text); background: transparent; caret-color: var(--text); }
 .sql-code textarea::placeholder { color: var(--faint); opacity: 1; }
 .sql-code:focus-within .sql-lines { color: var(--muted); border-left: 3px solid var(--accent); }
+@media (forced-colors: active) { .sql-highlight { display: none; } }
 @media (forced-colors: none) {
   .sql-highlight:not([hidden]) + textarea { color: transparent; }
   .sql-code textarea::selection { color: var(--accent-ink); background: var(--accent-bright); }
@@ -179,7 +180,10 @@
 /* Run details share one compact strip, outside the scrolling result. */
 .sql-query-elapsed { flex: none; margin: 0 12px; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; }
 .sql-diagnostics { display: flex; align-items: start; flex: none; min-width: 0; padding-inline: 10px; gap: 16px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: 12px; }
-.sql-diagnostics:has(+ .inspector-sql-results[hidden]) { display: none; }
+.inspector-rows-content:has(> .inspector-sql-results:not([hidden])) { display: flex; flex-direction: column; }
+.inspector-rows-content > .inspector-sql-results { flex: 1; }
+.inspector-rows-content > .sql-query-elapsed { padding-block: 6px; }
+.inspector-rows-content:has(> .inspector-sql-results[hidden]) :is(.sql-query-elapsed, .sql-diagnostics) { display: none; }
 .sql-diagnostics summary { padding: 8px 0; cursor: pointer; white-space: nowrap; color: var(--muted); }
 .sql-diagnostics summary:hover, .sql-diagnostics details[open] summary,
 .sql-query-activity[data-phase="succeeded"] summary { color: var(--accent); }
@@ -196,7 +200,9 @@
 
 /* One scroll owner keeps the data headings, row numbers and export action in view. */
 .sql-results { min-width: 0; min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; }
+.sql-results, .inspector-sql-results { container-type: inline-size; }
 .sql-results:focus-visible { outline-offset: -2px; }
+.sql-result-card:has(.sql-result-viewport) { width: max-content; }
 .sql-results-state { display: grid; min-height: 100%; place-content: center; justify-items: center; gap: 7px; padding: 16px; text-align: center; }
 .sql-results-state span { color: var(--accent); font: 600 11px var(--font-mono); letter-spacing: .08em; }
 .sql-results-state strong { font-size: 15px; }
@@ -219,7 +225,7 @@
   z-index: 2;
   left: 0;
   bottom: 0;
-  width: 100%;
+  width: 100cqi;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -312,7 +318,7 @@
   .sql-workspace .sql-tab-action { --icon-size: 36px; }
   .sql-workspace [role="tab"] { min-height: 41px; padding-inline: 10px; }
   .sql-workspace [role="tab"] :is(span, small) { max-width: 142px; }
-  .sql-workspace .sql-result-tab [role="tab"] small { max-width: 106px; }
+  .sql-workspace .sql-result-tab [role="tab"] small { max-width: 125px; }
   .sql-code { grid-template-columns: 35px minmax(0, 1fr); }
   .sql-code > * { padding: 8px; font-size: 14px; line-height: 21px; }
   .sql-code .sql-highlight { padding-right: 36px; padding-bottom: 36px; }
@@ -332,12 +338,13 @@
 @media (max-width: 365px) {
   .sql-pane-actions .ui-icon-button, .sql-transaction-controls .ui-icon-button { --icon-size: 33px; }
   .sql-commit-choice select { width: 92px; }
+  .sql-transaction-bar:is([data-state="intrans"], [data-state="inerror"]) [aria-label="Begin"]::after { display: none; }
   #copy-sql-button { margin-left: 1px; }
   #copy-sql-button::before { display: none; }
 }
+.sql-body:has(#show-sql-editor[aria-expanded="false"]) { grid-template-rows: calc(var(--sql-header) + 2px) minmax(0, 1fr); }
+.sql-editor-panel:has(#show-sql-editor[aria-expanded="false"]) > :not(header) { display: none; }
 @media (max-height: 680px) {
-  .sql-body[data-active-pane="results"] { grid-template-rows: calc(var(--sql-header) + 2px) minmax(0, 1fr); }
-  .sql-body[data-active-pane="results"] .sql-editor-panel > :not(header) { display: none; }
   .sql-diagnostics details > :not(summary) { max-height: 90px; }
 }
 @media (max-height: 480px) {

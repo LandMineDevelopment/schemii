@@ -88,6 +88,7 @@ function fixture(t, ids = ["one"]) {
   return {
     api, results, resultTabs, requests, submissions, errors, panes, draft, runButton, console, frame,
     activity: () => results.diagnostics.querySelector("summary").textContent,
+    pin: () => resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Pin Result 1").click(),
     run: async () => { await console.run(); await polls.shift()(); },
     scroll: async () => {
       results.scrollTop = results.scrollHeight - results.clientHeight;
@@ -199,13 +200,16 @@ test("a late cursor failure stays with its tab while the other result keeps pagi
   await settle();
   assert.deepEqual(f.errors, []);
   assert.deepEqual(f.rows(), ["other"]);
+  assert.match(f.activity(), /^succeeded/);
   assert.match(f.progress(), /scroll for more/);
   await f.scroll();
   assert.equal(f.requests[1].cursor, "other-cursor");
   f.requests[1].resolve(page("last"));
   await settle();
   assert.deepEqual(f.rows(), ["other", "last"]);
+  assert.match(f.activity(), /^succeeded/);
   f.tab(0);
+  assert.match(f.activity(), /^failed/);
   await f.scroll();
   assert.equal(f.requests.length, 2);
   assert.match(f.progress(), /run the query again/i);
@@ -246,7 +250,7 @@ test("a late reserved activity sample cannot replace a terminal receipt", async 
   assert.match(f.activity(), /^succeeded/);
 
   const grid = f.results.querySelector("tbody");
-  f.resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Pin Result 1").click();
+  f.pin();
   assert.equal(f.results.querySelector("tbody"), grid);
 });
 
@@ -259,4 +263,32 @@ test("Stop and the terminal poll create a single cancellation result", async t =
   assert.match(f.activity(), /^cancelled/);
   assert.equal(f.resultTabs.children.length, 1);
   assert.match(f.results.textContent, /Execution cancelled/);
+});
+
+test("a pinned success never supplies status for a rejected or disconnected run", async t => {
+  const f = fixture(t);
+  await f.run();
+  f.pin();
+  const submit = f.api.createConsoleExecution;
+  f.api.createConsoleExecution = async () => { throw new Error("Rejected"); };
+  await f.console.run();
+  assert.match(f.results.textContent, /Query could not start/);
+  assert.match(f.activity(), /^failed/);
+  f.api.createConsoleExecution = submit;
+  f.api.getConsoleExecution = async () => { throw new Error("Offline"); };
+  await f.run();
+  assert.ok(f.button("Reconnect to execution"));
+  assert.match(f.activity(), /^unavailable/);
+  f.console.reset();
+});
+
+test("a short first page advances without a scroll gesture", async t => {
+  const f = fixture(t);
+  f.results.scrollHeight = f.results.clientHeight;
+  await f.run();
+  await f.frame();
+  assert.equal(f.requests.length, 1);
+  f.requests[0].resolve(page("last"));
+  await settle();
+  assert.deepEqual(f.rows(), ["one", "last"]);
 });
