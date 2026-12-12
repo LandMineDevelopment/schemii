@@ -538,8 +538,6 @@ function changed(event = {}) {
     syncDraft(event);
     return;
   }
-  if (event.outputs || event.exploreOnly) edits.explore = exploreChanged(model, draft);
-  else checkEdits();
   cancelValidation();
   plan = null; diagnostics = { ...diagnostics, activeScopes: undefined }; query.enable(false);
   $("plan-status").textContent = "Checking model and required parameters…"; $("sql").textContent = "Checking model…"; $("warnings").replaceChildren();
@@ -560,6 +558,8 @@ function changed(event = {}) {
   }
   if (event.outputs || event.exposure) renderFields(event.outputs);
   if (event.outputs || event.root) canvas.updatePreview();
+  if (event.outputs || event.exploreOnly) edits.explore = exploreChanged(model, draft);
+  else checkEdits();
   updateGraph();
   syncDraft();
   const ticket = version;
@@ -740,6 +740,9 @@ async function loadModel(id, { source = model, created, signal } = {}) {
   model=nextModel; catalog=nextCatalog; draft=joinModel(model); initialLayout=undefined; selected=null; plan=null; diagnostics={}; conflicted=false;
   sourceAdditions=reconcileSourceCatalog(draft,catalog);
   columnInspector.reset();
+  disposeSelects($("table-inspector"));
+  $("alias-tools").replaceChildren();
+  $("selection-inspector").replaceChildren();
   $("model-name").disabled=false; setModelName(model.name);
   $("reload-model").disabled=false; $("delete-model").disabled=false;
   $("target").textContent=`${catalog.database}.${catalog.namespace}`; $("limitations").textContent=catalog.notice;

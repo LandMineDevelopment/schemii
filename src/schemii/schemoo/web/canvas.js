@@ -45,6 +45,7 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
 
   function syncConnection() {
     const focused = document.activeElement?.closest(".sc-column");
+    let focusTarget;
     const compatibleTypes = new Map();
     for (const view of fieldViews.values()) {
       const { row, node, column, input, quick, label } = view;
@@ -67,12 +68,16 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
         row.classList.toggle("sc-connection-source", chosen);
         row.classList.toggle("sc-connection-target", !!connectionSource && compatible && !chosen);
         row.classList.toggle("sc-connection-invalid", !compatible);
-        row.setAttribute("aria-disabled", String(!compatible));
-        row.setAttribute("aria-pressed", String(chosen));
-        row.setAttribute("aria-label", `Connect ${label}${compatible ? "" : " · incompatible type"}`);
+        if (row.getAttribute("aria-disabled") !== String(!compatible)) {
+          row.setAttribute("aria-disabled", String(!compatible));
+        }
+        if (row.getAttribute("aria-pressed") !== String(chosen)) row.setAttribute("aria-pressed", String(chosen));
+        const action = `Connect ${label}${compatible ? "" : " · incompatible type"}`;
+        if (row.getAttribute("aria-label") !== action) row.setAttribute("aria-label", action);
       }
-      if (row === focused) (connecting ? row : input).focus({ preventScroll: true });
+      if (row === focused) focusTarget = connecting ? row : input;
     }
+    focusTarget?.focus({ preventScroll: true });
   }
 
   function activateColumn(event) {
@@ -115,6 +120,12 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
   const height = node => HEADER + Math.min(columns(node).length, VISIBLE_ROWS) * ROW + 2;
   const fieldLists = new Map(), portIndexes = new Map(), cardViews = new Map();
   const fieldViews = new Map();
+  // Reuse the parsed SVG for the icons repeated across all field rows.
+  const fieldIcons = new Map();
+  function fieldIcon(name) {
+    if (!fieldIcons.has(name)) fieldIcons.set(name, createIconElement(name));
+    return fieldIcons.get(name).cloneNode(true);
+  }
   const scrollOffsets = new Map();
   const port = (node, column) => {
     const index = portIndexes.get(node.id)?.get(column) ?? -1;
@@ -202,8 +213,9 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       if (!field.aggregate || field.aggregate === "none") plain.add(key);
     }
     for (const [id, { card, root }] of cardViews) {
-      card.classList.toggle("sc-root", id === draft.root);
-      if (root.hidden !== (id !== draft.root)) root.hidden = id !== draft.root;
+      const isRoot = id === draft.root;
+      card.classList.toggle("sc-root", isRoot);
+      if (root.hidden === isRoot) root.hidden = !isRoot;
     }
     const full = draft.fields.length >= PREVIEW_OUTPUT_LIMIT;
     const keys = !previousOutputs || full !== atLimit ? fieldViews.keys() : new Set([...previousOutputs, ...included]);
@@ -221,7 +233,7 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       if (quick.title === action) continue;
       quick.title = action;
       quick.setAttribute("aria-label", action);
-      quick.replaceChildren(createIconElement(selected ? "check" : "add"));
+      quick.replaceChildren(fieldIcon(selected ? "check" : "add"));
     }
   }
 
@@ -254,9 +266,9 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       const marker = el("span", "sc-column-filter");
       marker.title = description;
       marker.setAttribute("aria-label", description);
-      marker.append(createIconElement("filter"));
+      marker.append(fieldIcon("filter"));
       badges.append(marker);
-    } else if (primary) badges.append(createIconElement("key"));
+    } else if (primary) badges.append(fieldIcon("key"));
   }
 
   function syncBindings() {

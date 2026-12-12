@@ -4,7 +4,8 @@ import { changedParts, draftDefinition, draftLayout, draftExplore, sameDocument 
 
 const API = "/api/v1/schemoo";
 const TIMEOUT = 900_000;
-const consoleId = `con_${crypto.randomUUID().replaceAll("-", "")}`;
+const newConsoleId = () => `con_${crypto.randomUUID().replaceAll("-", "")}`;
+const consoleId = newConsoleId();
 const modelPath = id => `${API}/models/${encodeURIComponent(id)}`;
 
 function fetchCatalog({ connectionId, namespace }, signal) {
@@ -91,7 +92,7 @@ async function loadDomain({ model, draft, name }, context, signal) {
   const domain = context.domain || context.input?.domain;
   const target = authoring ? "domain-values" : "parameter-values";
   const binding = authoring ? { definition: draftDefinition(context.draft), domain } : { scopeId: context.scope.id, alternativeId: context.alternative.id, parameterId: context.input.id };
-  const response = await requestJson(`${modelPath(model.id)}/${target}`, { method: "POST", body: { expectedRevision: model.revision, ...binding, search: context.search, consoleId: `con_${crypto.randomUUID().replaceAll("-", "")}` } });
+  const response = await requestJson(`${modelPath(model.id)}/${target}`, { method: "POST", body: { expectedRevision: model.revision, ...binding, search: context.search, consoleId: newConsoleId() } });
   const result = await readExecution(response, { signal });
   if (result.cleanupWarning) throw new Error(result.cleanupWarning);
   const hasLabel = domain?.labelColumn && domain.labelColumn !== domain.column;
