@@ -39,12 +39,30 @@ class AiConflictError(AiRepositoryError):
 
 
 class AiCapacityError(AiRepositoryError):
-    def __init__(self, message: str, *, resource: str = "ai_turn", limit_name: str = "maximum_concurrent_turns", configured_limit: int = 0, observed_value: int | None = None) -> None:
+    def __init__(
+        self, message: str, *, resource: str = "ai_turn", limit_name: str = "maximum_concurrent_turns",
+        configured_limit: int = 0, observed_value: int | None = None, turn_id: str | None = None,
+    ) -> None:
+        self.turn_id = turn_id
         self.resource = resource
         self.limit_name = limit_name
         self.configured_limit = configured_limit
         self.observed_value = observed_value
         super().__init__(message)
+
+
+def _check_resume_capacity(policy: AiPolicy, turn_id: str, total: int, owner_total: int) -> None:
+    if total >= policy.maximum_concurrent_turns:
+        raise AiCapacityError(
+            "Assistant turn capacity is currently full; retry continuing this request",
+            turn_id=turn_id, configured_limit=policy.maximum_concurrent_turns, observed_value=total,
+        )
+    if owner_total >= policy.maximum_concurrent_turns_per_user:
+        raise AiCapacityError(
+            "Your assistant turn capacity is currently full; retry continuing this request",
+            turn_id=turn_id, limit_name="maximum_concurrent_turns_per_user",
+            configured_limit=policy.maximum_concurrent_turns_per_user, observed_value=owner_total,
+        )
 
 
 _ROW_VALUE_KEYS = {"rows", "records", "cells", "rowvalues", "resultrows"}
@@ -362,11 +380,8 @@ class InMemoryAiRepository:
             if any(other.chat_id == chat_id and other.id != turn_id and other.status in {"queued", "running", "waiting_approval"} for _, other in self._turns.values()):
                 return None
             active = [(owner, other) for owner, other in self._turns.values() if other.status in {"queued", "running"}]
-            if len(active) >= self._policy.maximum_concurrent_turns:
-                raise AiCapacityError("Assistant turn capacity is currently full; retry continuing this request", configured_limit=self._policy.maximum_concurrent_turns, observed_value=len(active))
             owner_active = sum(owner == owner_id for owner, _ in active)
-            if owner_active >= self._policy.maximum_concurrent_turns_per_user:
-                raise AiCapacityError("Your assistant turn capacity is currently full; retry continuing this request", limit_name="maximum_concurrent_turns_per_user", configured_limit=self._policy.maximum_concurrent_turns_per_user, observed_value=owner_active)
+            _check_resume_capacity(self._policy, turn_id, len(active), owner_active)
             turn = turn.model_copy(update={"status": "queued"})
             self._turns[turn_id] = (owner_id, turn)
             self.set_chat_runtime(owner_id, chat_id, status="working")
@@ -899,10 +914,7 @@ class PostgresAiRepository:
                 return None
             cursor.execute("SELECT count(*) AS total, count(*) FILTER (WHERE owner_id=%s) AS owner_total FROM schemii.ai_turns WHERE status IN ('queued','running')", (owner_id,))
             counts = cursor.fetchone()
-            if counts["total"] >= self._policy.maximum_concurrent_turns:
-                raise AiCapacityError("Assistant turn capacity is currently full; retry continuing this request", configured_limit=self._policy.maximum_concurrent_turns, observed_value=counts["total"])
-            if counts["owner_total"] >= self._policy.maximum_concurrent_turns_per_user:
-                raise AiCapacityError("Your assistant turn capacity is currently full; retry continuing this request", limit_name="maximum_concurrent_turns_per_user", configured_limit=self._policy.maximum_concurrent_turns_per_user, observed_value=counts["owner_total"])
+            _check_resume_capacity(self._policy, turn_id, counts["total"], counts["owner_total"])
             cursor.execute("UPDATE schemii.ai_turns SET status='queued' WHERE owner_id=%s AND chat_id=%s AND id=%s AND status='waiting_approval' RETURNING *", (owner_id, chat_id, turn_id))
             row = cursor.fetchone()
             if row is None:

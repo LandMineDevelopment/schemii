@@ -40,7 +40,7 @@ def _resume(service, owner, chat_id, tasks):
         turn = service.ready_continuation(owner, chat_id)
     except AiCapacityError as error:
         record_ai_limit(getattr(getattr(service.services, "metadata", None), "limit_events", None), error, service.policy, owner, "schemii_ai")
-        service.repository.add_event(owner, chat_id, "error", {"code": "ai_capacity_reached",
+        service.repository.add_event(owner, chat_id, "error", {"turnId": error.turn_id, "code": "ai_capacity_reached",
             "message": "Actions are resolved, but assistant capacity is full. Use Continue to resume; completed actions will not be repeated."})
         return
     if turn is not None:
@@ -119,10 +119,9 @@ def update_policy(chat_id: str, body: SchemiiChatPolicyUpdate, tasks: Background
 def proposals(chat_id: str, request: Request, principal: Principal = Depends(get_current_principal)): return SchemiiProposalListResponse(proposals=_call(_service(request).repository.list_proposals, principal.user_id, chat_id))
 @router.post("/ai/chats/{chat_id}/proposal-batch/executions")
 def execute_batch(chat_id: str, body: SchemiiBatchApproval, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
-    try:
-        return _call(_service(request).execute_batch, principal.user_id, chat_id, body)
-    finally:
-        _resume(_service(request), principal.user_id, chat_id, tasks)
+    result = _call(_service(request).execute_batch, principal.user_id, chat_id, body)
+    _resume(_service(request), principal.user_id, chat_id, tasks)
+    return result
 @router.delete("/ai/chats/{chat_id}/proposals/{proposal_id}", response_model=SchemiiProposal)
 def dismiss(chat_id: str, proposal_id: str, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
     result = _call(_service(request).repository.dismiss_proposal, principal.user_id, chat_id, proposal_id)
@@ -130,10 +129,9 @@ def dismiss(chat_id: str, proposal_id: str, tasks: BackgroundTasks, request: Req
     return result
 @router.post("/ai/chats/{chat_id}/proposals/{proposal_id}/executions", response_model=SchemiiAiOperation, status_code=201)
 def execute(chat_id: str, proposal_id: str, body: SchemiiProposalExecutionCreate, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
-    try:
-        return _call(_service(request).execute, principal.user_id, chat_id, proposal_id, body)
-    finally:
-        _resume(_service(request), principal.user_id, chat_id, tasks)
+    result = _call(_service(request).execute, principal.user_id, chat_id, proposal_id, body)
+    _resume(_service(request), principal.user_id, chat_id, tasks)
+    return result
 @router.get("/ai/chats/{chat_id}/operations/{operation_id}", response_model=SchemiiAiOperation)
 def operation(chat_id: str, operation_id: str, request: Request, principal: Principal = Depends(get_current_principal)): return _call(_service(request).repository.get_operation, principal.user_id, chat_id, operation_id)
 @router.get("/ai/chats/{chat_id}/operations", response_model=SchemiiAiOperationListResponse)

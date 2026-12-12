@@ -123,8 +123,12 @@ function updateSend() {
     || ["working", "waiting_approval"].includes(chat.status) || !elements.input.value.trim();
 }
 
+function waitingToContinue() {
+  return chat?.status === "waiting_approval" && !timelineProposals.some(proposal => proposal.status === "pending");
+}
+
 function updateStatus() {
-  const active = { working: "Working", waiting_approval: "Awaiting approval" }[chat?.status];
+  const active = waitingToContinue() ? "Paused" : { working: "Working", waiting_approval: "Awaiting approval" }[chat?.status];
   const label = loading ? "Loading" : loadFailed ? "Unavailable" : sending ? "Working"
     : active || modelProblem()?.status || (chat?.status === "failed" ? "Needs attention" : "Ready");
   setAssistantStatus(elements.status, label);
@@ -307,9 +311,9 @@ function renderTimeline(messages, proposals, operations) {
     section.replaceChildren(...placeTurnActivity([...section.children], activitySlot, { turnId: group.key }));
     return section;
   });
-  if (chat?.status === "waiting_approval" && !proposals.some(proposal => proposal.status === "pending")) {
+  if (waitingToContinue()) {
     const recovery = document.createElement("div"); recovery.className = "ai-operation";
-    const copy = document.createElement("p"); copy.textContent = "The action decision is saved. Continue to resume the answer.";
+    const copy = document.createElement("p"); copy.textContent = "No approvals are pending. Continue to resume the answer.";
     const button = document.createElement("button"); button.type = "button"; button.className = "ui-button compact primary"; button.dataset.continueTurn = ""; button.textContent = "Continue answer";
     recovery.append(copy, button);
     if (nodes.length) nodes.at(-1).append(recovery); else nodes.push(recovery);
@@ -365,7 +369,10 @@ function applyActivityEvent(event) {
     activityRun.stages.set(event.payload.stage, { label: event.payload.label || event.payload.stage, state: event.payload.state || "running" });
     if (event.payload.state === "cancelled") activityRun.state = "cancelled";
   }
-  if (event.kind === "error" && event.payload?.tool) {
+  if (event.kind === "error" && event.payload?.code === "ai_capacity_reached") {
+    if (!activityRun) beginActivity(event.payload.turnId);
+    activityRun.stages.set("capacity", { label: event.payload.message, state: "waiting_approval" });
+  } else if (event.kind === "error" && event.payload?.tool) {
     if (!activityRun) beginActivity(event.payload?.turnId);
     activityRun.stages.set("actionError", { label: "An action failed; the assistant is continuing", state: "failed" });
   } else if (event.kind === "error") {
@@ -389,6 +396,7 @@ function renderActivity() {
   if (!activityRun) { elements.activity.replaceChildren(); return; }
   const existing = elements.activity.querySelector(".ai-run");
   const card = renderAiActivity(activityRun, { existing });
+  if (waitingToContinue()) card.querySelector(".ai-run-title").textContent = "Answer paused";
   if (!existing) elements.activity.replaceChildren(card);
   if (!elapsedTimer && activityRun.state === "working" && progressVisible()) {
     elapsedTimer = globalThis.setInterval(() => updateElapsed(card, activityRun), 1000);
@@ -826,12 +834,14 @@ function applyActivityPage(page, initial) {
     if (start >= 0) events = events.slice(start);
   }
   for (const event of events) applyActivityEvent(event);
+  const paused = page.status === "waiting_approval" && waitingToContinue();
+  if (page.status !== "waiting_approval" || paused) activityRun?.stages.delete("approval");
+  if (!paused) activityRun?.stages.delete("capacity");
   if (page.status === "working") {
     const turnId = page.turnId || page.stream?.turnId;
     if (!activityRun) beginActivity(turnId);
     if (!activityRun.turnId && turnId) activityRun.turnId = turnId;
     activityRun.state = "working";
-    activityRun.stages.delete("approval");
     delete activityRun.finishedAt;
     renderActivity(); placeActivity();
   } else if (activityRun) {
@@ -1388,6 +1398,7 @@ elements.body?.addEventListener("click", async event => {
     setAssistantStatus(elements.status, "Resuming");
     try {
       const result = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/continue`, { method: "POST" });
+      if (chat?.id === chatId && result.resumed) setNotice("");
       await refreshAfterDecision(chatId);
       if (chat?.id === chatId && !loadFailed && !result.resumed && chat.status === "waiting_approval") setNotice("The answer has not resumed. Check its current status and try again.");
     } catch (error) { await reconcileDecision(chatId, error); }

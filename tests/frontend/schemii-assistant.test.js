@@ -6,6 +6,29 @@ import { runInNewContext } from "node:vm";
 const source = readFileSync(new URL("../../src/schemii/schemii/web/assets/ai-assistant.js", import.meta.url), "utf8");
 const section = (first, last) => source.slice(source.indexOf(first), source.indexOf(last));
 
+test("capacity guidance lasts only while the turn is waiting to resume", () => {
+  const activityRun = { turnId: "one", stages: new Map() };
+  const context = {
+    activityRun, chat: { status: "waiting_approval" }, timelineProposals: [],
+    renderActivity() {}, placeActivity() {}, finishActivity(state) { activityRun.state = state; },
+  };
+  runInNewContext(section("function waitingToContinue(", "function updateStatus(")
+    + section("function applyActivityEvent(", "function finishActivity(")
+    + section("function applyActivityPage(", "let progressPollFailures"), context);
+  const notice = { kind: "error", payload: { turnId: "one", code: "ai_capacity_reached", message: "Use Continue" } };
+  for (const status of ["working", "idle"]) {
+    context.chat.status = "waiting_approval";
+    activityRun.stages.set("approval", { label: "Waiting for action approval" });
+    context.applyActivityPage({ turnId: "one", status: "waiting_approval", events: [notice] }, false);
+    assert.equal(activityRun.stages.has("approval"), false);
+    assert.equal(activityRun.stages.get("capacity").label, "Use Continue");
+    context.chat.status = status;
+    context.applyActivityPage({ turnId: "one", status, events: [] }, false);
+    assert.equal(activityRun.stages.has("capacity"), false);
+    assert.equal(activityRun.error, undefined);
+  }
+});
+
 test("a saved rename reconnects active progress without repeating the PATCH", async () => {
   let submit, reconnect, writes = 0, reads = 0;
   const chat = { id: "one", revision: 1, title: "Old", status: "working" };
