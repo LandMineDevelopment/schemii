@@ -8,10 +8,11 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from schemii.common.connections.service import ProductConnectionAccess
 from schemii.common.ai.pi import PiRuntime, PiError
@@ -112,6 +113,12 @@ class _Stream:
         )
 
 
+@dataclass
+class _ApprovalActivity:
+    requests: dict[object, tuple[str, ...]] = field(default_factory=dict)
+    readers: dict[object, set[str]] = field(default_factory=dict)
+
+
 class AiService:
     def __init__(
         self,
@@ -136,6 +143,7 @@ class AiService:
         self._streams: dict[tuple[str, str, str], _Stream] = {}
         self._stream_bytes = 0
         self._transient_lock = threading.RLock()
+        self._approvals: dict[tuple[str, str], _ApprovalActivity] = {}
         self._transient_responses: OrderedDict[
             tuple[str, str, str], tuple[SchemiiTransientResponse, int]
         ] = OrderedDict()
@@ -166,11 +174,53 @@ class AiService:
                 self._stream_bytes -= len(stream.data)
                 stream.data.clear()
 
+    @contextmanager
+    def approval_scope(
+        self, owner: str, chat_id: str, proposal_ids: tuple[str, ...] | None = None,
+    ) -> Iterator[set[str]]:
+        """Associate snapshots with every decision that overlaps their read.
+
+        A decision spans preflight, all operations and the continuation handoff.
+        A snapshot that raced its completion must be followed by a fresh read.
+        Never hold the registry lock across database or provider work.
+        """
+        key = (owner, chat_id)
+        token = object()
+        observed: set[str] = set()
+        with self._transient_lock:
+            activity = self._approvals.setdefault(key, _ApprovalActivity())
+            if proposal_ids is None:
+                for ids in activity.requests.values():
+                    observed.update(ids)
+                activity.readers[token] = observed
+            else:
+                activity.requests[token] = proposal_ids
+                for observer in activity.readers.values():
+                    observer.update(proposal_ids)
+        try:
+            yield observed
+        finally:
+            with self._transient_lock:
+                if proposal_ids is None:
+                    del activity.readers[token]
+                else:
+                    del activity.requests[token]
+                if not activity.requests and not activity.readers:
+                    del self._approvals[key]
+
     def progress(self, owner: str, chat_id: str, after: int, revision: int | None,
                  snapshot: bool, stream_id: str | None, offset: int,
                  executing_id: str | None = None) -> SchemiiProgress:
-        page = self.repository.progress(owner, chat_id, after, revision, snapshot,
-                                        self.policy.message_history_limit, executing_id)
+        with self.approval_scope(owner, chat_id) as observed:
+            page = self.repository.progress(owner, chat_id, after, revision, snapshot,
+                                            self.policy.message_history_limit, executing_id)
+        if page.proposals is not None and (
+            observed or page.status == "waiting_approval" or page.turn_status == "cancelled"
+        ):
+            page.approval_in_flight = any(
+                p.turn_id == page.turn_id and (p.status == "executing" or p.id in observed)
+                for p in page.proposals
+            )
         if page.messages is not None:
             answered = {item.turn_id for item in page.messages if item.role == "assistant"}
             page.responses = [item for item in self._chat_responses(owner, chat_id)

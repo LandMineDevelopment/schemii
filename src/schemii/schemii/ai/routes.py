@@ -120,19 +120,25 @@ def update_policy(chat_id: str, body: SchemiiChatPolicyUpdate, tasks: Background
 def proposals(chat_id: str, request: Request, principal: Principal = Depends(get_current_principal)): return SchemiiProposalListResponse(proposals=_call(_service(request).repository.list_proposals, principal.user_id, chat_id))
 @router.post("/ai/chats/{chat_id}/proposal-batch/executions")
 def execute_batch(chat_id: str, body: SchemiiBatchApproval, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
-    result = _call(_service(request).execute_batch, principal.user_id, chat_id, body)
-    _resume(_service(request), principal.user_id, chat_id, tasks)
-    return result
+    service = _service(request)
+    with service.approval_scope(principal.user_id, chat_id, tuple(item.proposal_id for item in body.items)):
+        result = _call(service.execute_batch, principal.user_id, chat_id, body)
+        _resume(service, principal.user_id, chat_id, tasks)
+        return result
 @router.delete("/ai/chats/{chat_id}/proposals/{proposal_id}", response_model=SchemiiProposal)
 def dismiss(chat_id: str, proposal_id: str, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
-    result = _call(_service(request).repository.dismiss_proposal, principal.user_id, chat_id, proposal_id)
-    _resume(_service(request), principal.user_id, chat_id, tasks)
-    return result
+    service = _service(request)
+    with service.approval_scope(principal.user_id, chat_id, (proposal_id,)):
+        result = _call(service.repository.dismiss_proposal, principal.user_id, chat_id, proposal_id)
+        _resume(service, principal.user_id, chat_id, tasks)
+        return result
 @router.post("/ai/chats/{chat_id}/proposals/{proposal_id}/executions", response_model=SchemiiAiOperation, status_code=201)
 def execute(chat_id: str, proposal_id: str, body: SchemiiProposalExecutionCreate, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
-    result = _call(_service(request).execute, principal.user_id, chat_id, proposal_id, body)
-    _resume(_service(request), principal.user_id, chat_id, tasks)
-    return result
+    service = _service(request)
+    with service.approval_scope(principal.user_id, chat_id, (proposal_id,)):
+        result = _call(service.execute, principal.user_id, chat_id, proposal_id, body)
+        _resume(service, principal.user_id, chat_id, tasks)
+        return result
 @router.get("/ai/chats/{chat_id}/operations/{operation_id}", response_model=SchemiiAiOperation)
 def operation(chat_id: str, operation_id: str, request: Request, principal: Principal = Depends(get_current_principal)): return _call(_service(request).repository.get_operation, principal.user_id, chat_id, operation_id)
 @router.get("/ai/chats/{chat_id}/operations", response_model=SchemiiAiOperationListResponse)

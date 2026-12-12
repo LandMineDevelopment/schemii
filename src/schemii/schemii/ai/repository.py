@@ -153,6 +153,7 @@ def _include_timeline(page, snapshot, messages, proposals, operations, still_exe
     # A timed-out approval can keep running. Only reuse the timeline while
     # the same action is executing on the same turn, with no new activity.
     if page.status == "waiting_approval" and page.chat is None and not page.events and still_executing():
+        page.approval_in_flight = True
         return page
     full = snapshot or page.status != "working" or page.chat is not None
     if full or any(event.payload.get("stage") in {"query", "analysis", "action"}

@@ -7,86 +7,147 @@ const source = readFileSync(new URL("../../src/schemii/schemii/web/assets/ai-ass
 const section = (first, last) => source.slice(source.indexOf(first), source.indexOf(last));
 const approvalHelpers = section("function updateSend(", "function updateStatus(");
 
-test("timed-out approvals only read while the current turn has executing actions", async () => {
-  let timer, writes = 0, next, lastRead, denied = false;
-  const page = (statuses, status = "waiting_approval") => ({
-    status, turnId: "one", events: [], nextSequence: 1, messages: [], operations: [],
+function page(statuses, status = "waiting_approval", approvalInFlight = statuses.includes("executing")) {
+  return {
+    status, approvalInFlight, turnId: "one", events: [], nextSequence: 1, messages: [],
     proposals: statuses.map((status, i) => ({ id: String(i), turnId: "one", status, actionType: "data_read" })),
-  });
+    operations: statuses.map((status, i) => ({ proposalId: String(i), status: status === "executing" ? "running" : status }))
+      .filter(operation => operation.status !== "pending"),
+  };
+}
+
+async function timedOutApproval(first, batch = false) {
+  let timer = null, fired, next = first, click, confirm;
+  const writes = [], reads = [];
   const context = {
     chat: { id: "chat", status: "waiting_approval", revision: 1 }, activityRun: { turnId: "one", stages: new Map() },
     timelineProposals: page(["pending"]).proposals, timelineTurnId: "one", timelineOperations: [],
     activitySequence: 0, streamingResponse: null, loadFailed: false, pollTimer: null, elapsedTimer: null,
     document: { hidden: false }, elements: { panel: { classList: { contains: () => true } },
-      messages: { querySelectorAll: () => [] } },
-    AbortController, clearInterval() {}, clearTimeout() { timer = null; },
-    setTimeout(fn) { assert.equal(timer, null); timer = fn; return 1; },
+      messages: { querySelectorAll: () => [] }, body: { addEventListener(_, fn) { click = fn; } },
+      proposalConfirm: { addEventListener(_, fn) { confirm = fn; } } },
+    pendingProposal: null, pendingProposalBatch: { chatId: "chat", items: [{}, {}] },
+    proposalReviewOpenedAt: 0, closeProposalReview() {}, AbortController, clearInterval() {},
+    clearTimeout(id) { clearTimeout(id); timer = null; },
+    setTimeout(fn, delay) {
+      assert.equal(timer, null);
+      fired = new Promise(resolve => {
+        timer = setTimeout(() => { fn(); setImmediate(resolve); }, delay);
+      });
+      return timer;
+    },
     setNotice() {}, setAssistantStatus() {}, updateContextControls() {}, updateStatus() {},
-    resetConversation() { denied = true; }, showRefreshFailure() {},
+    resetConversation() { context.chat = null; }, showRefreshFailure() {},
     refreshChangedDesign() {}, renderStream() {}, nearBottom: () => false, placeActivity() {}, renderActivity() {},
     finishActivity(state) { context.activityRun.state = state; },
-    renderTimeline(_, proposals, operations, turnId) {
-      Object.assign(context, { timelineProposals: proposals, timelineOperations: operations, timelineTurnId: turnId });
+    renderTimeline(messages, proposals, operations, turnId) {
+      Object.assign(context, { timelineMessages: messages, timelineProposals: proposals,
+        timelineOperations: operations, timelineTurnId: turnId });
     },
     async requestJson(path, options) {
-      if (options.method === "POST") { writes++; throw new Error("Timeout"); }
+      if (options.method === "POST") {
+        writes.push(path);
+        if (path.endsWith("/cancel")) return {};
+        throw new Error("Timeout");
+      }
       assert.match(path, /\/activity\?/);
-      lastRead = path;
+      reads.push(path);
       if (next instanceof Error) throw next;
       return next;
     },
   };
   runInNewContext(approvalHelpers + section("function applyActivityPage(", "function showRefreshFailure(")
     + section("async function refreshAfterDecision(", "function showError(")
-    + section("const decisionSelector =", "elements.body?.addEventListener(\"click\", async"), context);
-  const tick = async response => {
-    next = response;
-    assert.equal(typeof timer, "function");
-    timer();
-    await new Promise(resolve => setImmediate(resolve));
-  };
-  next = page(["executing"]);
-  await context.handleProposalAction({ hasAttribute: name => name === "data-apply",
+    + section("elements.proposalConfirm?.addEventListener(", "elements.deleteConfirm?.addEventListener(")
+    + section("const decisionSelector =", "document.addEventListener(\"visibilitychange\""), context);
+  if (batch) await confirm();
+  else await context.handleProposalAction({ hasAttribute: name => name === "data-apply",
     closest: () => ({ dataset: { proposalId: "0" } }) });
-  assert.equal(typeof timer, "function");
-  assert.equal(context.approvalState(), "executing");
-  await tick({ turnId: "one", status: "waiting_approval", events: [], nextSequence: 1 });
-  assert.match(lastRead, /view=snapshot.*executingProposalId=0/);
-  assert.equal(typeof timer, "function");
-  context.document.hidden = true;
-  context.pauseProgress();
-  assert.equal(timer, null);
-  context.document.hidden = false;
-  next = page(["executing", "pending"]);
-  context.resumeProgress();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.doesNotMatch(lastRead, /executingProposalId/);
-  await tick(new Error("Offline"));
-  await tick(page(["succeeded", "executing"]));
-  await tick(page(["succeeded", "pending"]));
-  assert.equal(timer, null);
-  assert.equal(context.approvalState(), "pending");
-  next = page(["succeeded", "executing"]);
-  await context.refresh();
-  await tick(page(["succeeded", "failed"]));
-  assert.equal(context.approvalState(), "resolved");
-  assert.equal(timer, null);
-  next = page(["executing"]);
-  await context.refresh();
-  await tick(page(["succeeded"], "working"));
-  await tick(page(["succeeded"], "idle"));
-  assert.equal(timer, null);
-  next = page(["dismissed"]);
-  next.proposals.push({ turnId: "old", status: "executing" });
-  await context.refresh();
-  assert.equal(context.approvalState(), "resolved");
-  assert.equal(timer, null);
-  next = page(["executing"]);
-  await context.refresh();
-  await tick(Object.assign(new Error("No longer authorized"), { status: 403 }));
-  assert.equal(denied, true);
-  assert.equal(timer, null);
-  assert.equal(writes, 1);
+  return {
+    context, writes, reads,
+    async tick(response) {
+      assert.ok(timer, "the controller must schedule its own next read");
+      next = response;
+      await fired;
+    },
+    async stop(response) {
+      next = response;
+      await click({ target: { closest: selector => selector === "[data-cancel-turn]" ? { dataset: { cancelTurn: "one" } } : null } });
+    },
+    async hideAndResume(response) {
+      assert.ok(timer, "the in-flight batch must keep polling before suspension");
+      context.document.hidden = true;
+      context.pauseProgress();
+      assert.equal(timer, null);
+      next = response;
+      context.document.hidden = false;
+      context.resumeProgress();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.doesNotMatch(reads.at(-1), /executingProposalId/);
+    },
+    settled() {
+      assert.equal(timer, null);
+      assert.deepEqual(writes.map(path => path.split("/").at(-1)),
+        context.activityRun.state === "cancelled" ? ["executions", "cancel"] : ["executions"]);
+    },
+  };
+}
+
+test("timed-out decisions reconcile through the controller's own timers", { concurrency: true }, async t => {
+  await Promise.all([
+    t.test("single action settles before automatic resume", async () => {
+      const run = await timedOutApproval(page(["executing"]));
+      await run.tick({ turnId: "one", status: "waiting_approval", approvalInFlight: true, events: [], nextSequence: 1 });
+      assert.match(run.reads.at(-1), /view=snapshot.*executingProposalId=0/);
+      await run.tick(page(["succeeded"], "waiting_approval", true));
+      assert.equal(run.context.approvalState(), "executing");
+      await run.tick(page(["succeeded"], "working"));
+      assert.match(run.reads.at(-1), /view=snapshot/);
+      await run.tick({ ...page(["succeeded"], "idle"), messages: [{ role: "assistant", text: "Done" }] });
+      assert.equal(run.context.timelineMessages[0].text, "Done");
+      run.settled();
+    }),
+    t.test("batch crosses the gap between operations and a hidden page", async () => {
+      const run = await timedOutApproval(page(["executing", "pending"]), true);
+      await run.tick(page(["succeeded", "pending"], "waiting_approval", true));
+      assert.equal(run.context.approvalState(), "executing");
+      await run.hideAndResume(page(["succeeded", "pending"], "waiting_approval", true));
+      await run.tick(page(["succeeded", "executing"]));
+      await run.tick({ ...page(["succeeded", "succeeded"], "idle"), messages: [{ role: "assistant", text: "Done" }] });
+      assert.equal(run.context.timelineMessages[0].text, "Done");
+      assert.match(run.writes[0], /proposal-batch/);
+      run.settled();
+    }),
+    t.test("Stop waits for the cancelled receipt without restarting the turn", async () => {
+      const run = await timedOutApproval(page(["executing"]));
+      await run.stop({ ...page(["executing"], "idle"), turnStatus: "cancelled" });
+      assert.equal(run.context.activityRun.state, "cancelled");
+      await run.tick({ ...page(["failed"], "idle"), turnStatus: "cancelled" });
+      assert.equal(run.context.timelineOperations[0].status, "failed");
+      assert.equal(run.writes.length, 2);
+      run.settled();
+    }),
+    t.test("partial results restore pending controls only after the request ends", async () => {
+      const run = await timedOutApproval(page(["pending", "pending"], "waiting_approval", true), true);
+      await run.tick(page(["failed", "pending"]));
+      assert.equal(run.context.approvalState(), "pending");
+      run.settled();
+    }),
+    t.test("a transient read backs off and a denied read terminates recovery", async () => {
+      const run = await timedOutApproval(page(["executing"]));
+      await run.tick(new Error("Offline"));
+      await run.tick(Object.assign(new Error("No longer authorized"), { status: 403 }));
+      assert.equal(run.context.chat, null);
+      run.settled();
+    }),
+    t.test("unrelated receipts cannot hold a new turn open", async () => {
+      const done = page(["dismissed"]);
+      done.proposals.push({ turnId: "old", status: "executing" });
+      const run = await timedOutApproval(done);
+      assert.equal(run.context.approvalState(), "resolved");
+      run.settled();
+    }),
+  ]);
 });
 
 test("capacity guidance lasts only while the turn is waiting to resume", () => {

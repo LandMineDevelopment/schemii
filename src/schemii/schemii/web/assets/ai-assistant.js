@@ -125,7 +125,7 @@ function updateSend() {
 }
 
 function activeApproval() {
-  if (chat?.status !== "waiting_approval") return null;
+  if (!chat || chat.status === "working") return null;
   // A batch can have one action running while later actions are still pending.
   // An older, cancelled turn's receipts must never keep this turn polling.
   let pending = null;
@@ -138,11 +138,16 @@ function activeApproval() {
 }
 
 function approvalState() {
-  return chat?.status === "waiting_approval" ? activeApproval()?.status ?? "resolved" : null;
+  if (chat?.status !== "waiting_approval") return null;
+  // A request still owns the decision between batch items and while handing
+  // the turn back to the runner, even if every visible receipt is terminal.
+  return chat.approvalInFlight ? "executing" : activeApproval()?.status ?? "resolved";
 }
 
 function needsProgress() {
-  return chat?.status === "working" || approvalState() === "executing";
+  // Stop ends the turn before an interrupted operation finishes unwinding.
+  // Older servers only report individual proposal states.
+  return chat?.status === "working" || (chat?.approvalInFlight ?? activeApproval()?.status === "executing");
 }
 
 function updateStatus() {
@@ -859,7 +864,7 @@ function applyActivityPage(page, initial) {
   for (const event of events) applyActivityEvent(event);
   const approval = approvalState();
   if (approval !== "pending") activityRun?.stages.delete("approval");
-  if (approval !== "resolved") activityRun?.stages.delete("capacity");
+  if (approval !== "resolved" && !chat?.approvalInFlight) activityRun?.stages.delete("capacity");
   if (page.status === "working" || approval === "executing") {
     const turnId = page.turnId || page.stream?.turnId;
     if (!activityRun) beginActivity(turnId);
@@ -932,7 +937,7 @@ async function readProgress(current, snapshot, signal) {
   // without a new event. An unchanged execution can omit the whole timeline.
   const approval = snapshot ? null : activeApproval();
   const execution = approval?.status === "executing" ? `&executingProposalId=${encodeURIComponent(approval.id)}` : "";
-  const view = snapshot || execution ? "snapshot" : "progress";
+  const view = snapshot || execution || current.approvalInFlight ? "snapshot" : "progress";
   const page = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/activity?after=${activitySequence}&view=${view}&revision=${current.revision}${cursor}${execution}`, { signal });
   if (page.status) return page;
 
@@ -986,7 +991,7 @@ async function refresh({ snapshot = true } = {}) {
       || (page.turnId && activityRun.turnId !== page.turnId) || (!activityRun.turnId && page.stream?.turnId);
     const streamChanged = page.stream?.text || (streamingResponse && streamingResponse.streamId !== page.stream?.streamId);
     const follow = (regroup || activityChanged || streamChanged) && nearBottom(elements.body);
-    chat = page.chat || { ...current, status: page.status };
+    chat = { ...(page.chat || current), status: page.status, approvalInFlight: page.approvalInFlight };
     if (regroup) {
       const transient = new Map((page.responses || []).map(item => [item.turnId, item]));
       const messages = page.messages?.map(message => {

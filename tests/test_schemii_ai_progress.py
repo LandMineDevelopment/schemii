@@ -113,21 +113,60 @@ def waiting_for_approval(count=1, *, expired=False):
     return TestClient(app), owner, repo, chat, turn, proposals, service.run_turn
 
 
+def submit_approval(client, chat, proposals):
+    path = f"/ai/chats/{chat.id}"
+    items = [{"expectedChatRevision": chat.revision, "expectedProposalRevision": p.revision,
+              "proposalDigest": p.digest, "confirmed": True} for p in proposals]
+    if len(items) == 1:
+        return client.post(f"{path}/proposals/{proposals[0].id}/executions", json=items[0])
+    return client.post(f"{path}/proposal-batch/executions", json={
+        "items": [dict(item, proposalId=p.id) for item, p in zip(items, proposals)]})
+
+
+@pytest.mark.parametrize("count", [1, 2], ids=["before-resume", "between-actions"])
+def test_approval_remains_in_flight_until_the_request_hands_off(count, monkeypatch):
+    client, owner, repo, chat, turn, proposals, runner = waiting_for_approval(count)
+    service = client.app.state.ai_service
+    path = f"/ai/chats/{chat.id}/activity?view=snapshot"
+    finished, release = Event(), Event()
+    finish = repo.finish_operation
+
+    def pause_after_commit(*args, **kwargs):
+        result = finish(*args, **kwargs)
+        finished.set()
+        assert release.wait(3)
+        return result
+
+    monkeypatch.setattr("schemii.schemii.ai.reads.execute_batch", lambda *args: {"results": []})
+    monkeypatch.setattr(repo, "finish_operation", pause_after_commit)
+    with client, ThreadPoolExecutor(max_workers=1) as pool:
+        request = pool.submit(submit_approval, client, chat, proposals)
+        try:
+            assert finished.wait(3)
+            page = client.get(path).json()
+            assert page["status"] == "waiting_approval" and page["approvalInFlight"]
+            assert [p["status"] for p in page["proposals"]] == ["succeeded"] + ["pending"] * (count - 1)
+            runner.assert_not_called()
+        finally:
+            release.set()
+        assert request.result(timeout=3).is_success
+        end = client.get(path).json()
+        assert end["status"] == "idle" and not end.get("approvalInFlight")
+        assert len(end["operations"]) == count
+        runner.assert_called_once_with(owner, chat.id, turn.id)
+        assert not service._approvals
+
+
 @pytest.mark.parametrize("count", [1, 2], ids=["single", "batch"])
 def test_expired_approval_keeps_turn_retryable_without_dispatch_or_execution(count):
     client, owner, repo, chat, turn, proposals, runner = waiting_for_approval(count, expired=True)
     path = f"/ai/chats/{chat.id}"
-    items = [{"expectedChatRevision": chat.revision, "expectedProposalRevision": p.revision,
-              "proposalDigest": p.digest, "confirmed": True} for p in proposals]
     with client:
-        if count == 1:
-            result = client.post(f"{path}/proposals/{proposals[0].id}/executions", json=items[0])
-        else:
-            result = client.post(f"{path}/proposal-batch/executions", json={
-                "items": [dict(item, proposalId=p.id) for item, p in zip(items, proposals)]})
+        result = submit_approval(client, chat, proposals)
         assert result.status_code == 409 and "expired" in result.text
         runner.assert_not_called()
         page = client.get(f"{path}/activity?view=snapshot").json()
+        assert not page.get("approvalInFlight")
         assert page["status"] == page["turnStatus"] == "waiting_approval"
         assert [p["status"] for p in page["proposals"]] == ["expired"] * count
         assert [p["revision"] for p in page["proposals"]] == [p.revision + 1 for p in proposals]
@@ -170,6 +209,7 @@ def test_execution_cursor_skips_only_the_same_running_action_and_returns_resumed
         runner.assert_not_called()
         tick = client.get(cursor).json()
         assert tick["status"] == "waiting_approval" and tick["turnId"] == turn.id
+        assert tick["approvalInFlight"]
         assert not {"messages", "proposals", "operations", "responses"}.intersection(tick)
         assert "proposals" in client.get(f"{path}&executingProposalId=prop_{'a' * 32}").json()
         repo.finish_operation(owner, chat.id, operation.id, status="succeeded")
@@ -190,6 +230,7 @@ def test_dismissal_at_capacity_keeps_continue_guidance_in_waiting_turn_snapshot(
         runner.assert_not_called()
         page = client.get(f"{path}/activity?view=snapshot").json()
         assert page["status"] == page["turnStatus"] == "waiting_approval"
+        assert page["approvalInFlight"] is False
         assert page["events"] == client.get(f"{path}/activity").json()["events"]
         notice, = page["events"]
         assert notice["payload"]["code"] == "ai_capacity_reached"
