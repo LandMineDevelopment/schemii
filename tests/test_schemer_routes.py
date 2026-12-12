@@ -302,6 +302,9 @@ def test_role_managed_author_can_create_update_plan_and_reopen_dashboard():
     ("query", "shutdown_during_auth", 503),
     ("query/stream", "shutdown_after_headers", 200),
     ("query/export", "shutdown_after_headers", 200),
+    ("query/export", "disconnect_after_rows", 200),
+    ("query/export", "deadline", 200),
+    ("query/export", "completed", 200),
 ])
 def test_mounted_report_disconnect_and_shutdown(setup, monkeypatch, path, trigger, status):
     """Exercise the real receive wrappers, including auth and response forwarding."""
@@ -328,7 +331,21 @@ def test_mounted_report_disconnect_and_shutdown(setup, monkeypatch, path, trigge
 
     app.state.auth = SimpleNamespace(enabled=True, resolve=resolve, audit=lambda *args: None,
         capabilities=lambda actor: ["schemer:access", "schemer:author"])
-    console.run = block
+    streaming = path in {"query/stream", "query/export"}
+    if streaming:
+        page = console.page
+
+        def read(*args):
+            if args[-1] and trigger != "completed":
+                block()
+            return page(*args)
+
+        console.page = read
+        console.run = lambda *args, **kwargs: None
+        if trigger == "deadline":
+            monkeypatch.setattr("schemii.schemer.streaming.EXPORT_SECONDS", 0.1)
+    else:
+        console.run = block
 
     def cancel(*args):
         console.cancelled = True
@@ -351,42 +368,64 @@ def test_mounted_report_disconnect_and_shutdown(setup, monkeypatch, path, trigge
         incoming = asyncio.Queue()
         incoming.put_nowait({"type": "http.request", "body": json.dumps(body).encode()})
         sent = []
-        started = asyncio.Event()
+        rows_sent = asyncio.Event()
 
         async def send(message):
             sent.append(message)
-            if message["type"] == "http.response.start":
-                started.set()
+            if b"B" in message.get("body", b""):
+                rows_sent.set()
+            if trigger == "completed" and message["type"] == "http.response.body" and not message.get("more_body"):
+                await gate.close()
 
         scope = dict(type="http", method="POST", scheme="https", path="/api/v1/schemer/" + path,
                      query_string=b"", headers=[(b"host", b"localhost"), (b"origin", b"https://localhost"),
                          (b"cookie", b"schemii_session=test"), (b"content-type", b"application/json")])
         request = asyncio.create_task(app(scope, incoming.get, send))
         try:
-            while not entered.is_set() and not request.done():
-                await asyncio.sleep(0.001)
-            assert entered.is_set(), sent
-            if trigger == "disconnect":
+            if trigger != "completed":
+                while not entered.is_set() and not request.done():
+                    await asyncio.sleep(0.001)
+                assert entered.is_set(), sent
+                if streaming:
+                    await rows_sent.wait()
+            if trigger.startswith("disconnect"):
                 incoming.put_nowait({"type": "http.disconnect"})
-            else:
-                if not before_headers:
-                    await started.wait()
+            elif trigger.startswith("shutdown"):
                 closing = asyncio.create_task(gate.close())
                 await asyncio.sleep(0)
                 if before_headers:
                     assert not closing.done()
                     release.set()
                 await closing
-            await request
+            outcome, = await asyncio.gather(request, return_exceptions=True)
         finally:
             release.set()
         starts = [m for m in sent if m["type"] == "http.response.start"]
         assert [m["status"] for m in starts] == [status]
+        frames = [m for m in sent if m["type"] == "http.response.body"]
+        terminal = [m for m in frames if not m.get("more_body")]
+        if streaming and trigger != "completed":
+            assert not terminal, frames
+            if path == "query/export":
+                assert b"".join(m["body"] for m in frames).splitlines() == [b"name", b"A", b"B"]
+            else:
+                assert json.loads(frames[-1]["body"])["type"] == "rows"
+            if trigger == "shutdown_after_headers":
+                assert isinstance(outcome, asyncio.CancelledError)
+            elif trigger == "deadline":
+                assert isinstance(outcome, TimeoutError)
+            else:
+                assert outcome is None
+        else:
+            assert outcome is None and len(terminal) == 1
         if before_headers:
             assert dict(starts[0]["headers"])[b"retry-after"] == b"1"
             error = json.loads(b"".join(m.get("body", b"") for m in sent))["error"]
             assert error["retryable"] and error["code"] == "report_capacity_exceeded"
             assert not hasattr(console, "target")
+        elif trigger == "completed":
+            assert b"".join(m["body"] for m in frames).splitlines() == [b"name", b"A", b"B", b"C", b"D"]
+            assert not console.cancelled and console.closed == ["result"]
         else:
             assert console.cancelled and console.closed == ["result"]
         assert gate.interactive.value == 4 and gate.exports.value == 2

@@ -53,6 +53,12 @@ late native operations, retires late reservations and interrupts running work
 before closing results. Shutdown stops admission and drains sources before the
 console and metadata close.
 
+Shutdown before response headers returns the same retryable 503. Once headers
+are committed, interrupted streams abort the transfer. The authentication and
+request middleware forward ASGI body frames directly, so only the producer can
+signal a complete download. Discard partial CSV files even if the initial HTTP
+status was 200. A completed transfer remains valid.
+
 A producer that buffers results must reserve a separate delivery budget before
 opening cursors and retain it through final send or discard. It must recheck
 authority before sending sensitive buffered data. Source release grants no

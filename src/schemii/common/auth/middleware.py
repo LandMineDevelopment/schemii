@@ -3,7 +3,9 @@ import re
 import os
 from urllib.parse import urlsplit
 
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import MutableHeaders
+from starlette.requests import Request
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.responses import JSONResponse
 
 from schemii.common.api.errors import metadata_storage_error_response
@@ -69,13 +71,34 @@ def permits_api(path, method, capabilities):
     return False
 
 
-class AuthenticationMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self,request,call_next):
-        service=request.app.state.auth
-        if not service.enabled: return await call_next(request)
-        path=request.url.path
-        protected=path.startswith(('/api/','/_developer/')) or path in DEVELOPER_ENDPOINTS
-        if not protected: return await call_next(request)
+class AuthenticationMiddleware:
+    """Authorize before dispatch and pass through body frames without re-streaming."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope["app"].state.auth.enabled:
+            return await self.app(scope, receive, send)
+        request = Request(scope)
+        path = request.url.path
+        if not (path.startswith(("/api/", "/_developer/")) or path in DEVELOPER_ENDPOINTS):
+            return await self.app(scope, receive, send)
+        denied = await self._authorize(request)
+        if denied is not None:
+            return await denied(scope, receive, send)
+
+        async def no_store(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, no_store)
+
+    @staticmethod
+    async def _authorize(request: Request) -> JSONResponse | None:
+        service = request.app.state.auth
+        path = request.url.path
         if request.method not in {'GET','HEAD','OPTIONS'}:
             origin=request.headers.get('origin')
             referer=request.headers.get('referer')
@@ -88,9 +111,7 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
             if origin != expected and origin not in trusted:
                 return JSONResponse({'detail':'Same-origin request required'},status_code=403)
         if path in PUBLIC:
-            response=await call_next(request)
-            response.headers['Cache-Control']='no-store'
-            return response
+            return None
         try:
             user=await run_native(service.resolve,request.cookies.get(COOKIE))
         except MetadataStorageUnavailableError as error:
@@ -103,6 +124,4 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
             return metadata_storage_error_response(request, error)
         allowed=permits_api(path,request.method,capabilities)
         if not allowed: return JSONResponse({'detail':'Your role does not permit this action'},status_code=403)
-        response=await call_next(request)
-        response.headers['Cache-Control']='no-store'
-        return response
+        return None
