@@ -53,7 +53,7 @@ async function fixture(page, { pending = false, shell = false, modelDenied = fal
   await page.goto(shell ? `/schemoo?model=${modelId}` : "/assistant-fixture");
   if (shell) await expect(page.locator(".sc-node")).toHaveCount(1);
   await page.getByRole("button", { name: "Open model assistant", exact: true }).click();
-  await expect(page.locator(".model-ai-status")).toHaveText(pending ? "Review batch" : "Ready");
+  await expect(page.locator(".model-ai-status")).toHaveText(pending ? "Review batch" : emptyModels ? "Setup needed" : "Ready");
   await expect.poll(() => page.locator(".model-ai").evaluate(node => Math.abs(new DOMMatrixReadOnly(getComputedStyle(node).transform).m41))).toBeLessThan(.1);
   return requests;
 }
@@ -147,15 +147,14 @@ test("shared model assistant formats messages, sends with Enter, streams, and ca
   await expect(page.locator(".model-ai-stream strong")).toHaveText("saved model");
   await expect(page.getByRole("button", { name: "Send", exact: true, includeHidden: true })).toBeHidden();
   await expect(page.locator(".ai-run.working")).toContainText("Writing response");
-  await expect(page.locator(".ai-progress-grid i")).toHaveCount(25);
   expect(await page.locator(".ai-run").evaluate(node => Boolean(node.compareDocumentPosition(document.querySelector(".model-ai-stream")) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
-  await expect(page.locator(".ai-progress-grid i").first()).toHaveCSS("animation-name", "ai-dot-wave");
-  await expect(page.locator(".ai-run-title")).toHaveCSS("animation-name", "ai-text-shimmer");
-  await expect(page.locator(".ai-run-step.running .ai-run-step-marker")).toHaveCSS("animation-name", "ai-stage-pulse");
-  await page.locator(".ai-run").evaluate(node => { window.originalActivity = node; window.originalDots = node.querySelector(".ai-progress-grid"); });
+  await expect(page.locator(".ai-run-indicator").first()).toHaveCSS("animation-name", "ai-spin");
+  await expect(page.locator(".ai-run-title")).toHaveCSS("animation-name", "none");
+  await expect(page.locator(".ai-run-step.running")).toContainText("Writing response");
+  await page.locator(".ai-run").evaluate(node => { window.originalActivity = node; window.originalIndicator = node.querySelector(".ai-run-indicator"); });
   await page.locator(".ai-run summary").click();
   await expect.poll(() => requests.filter(item => item.method === "GET" && item.path.endsWith(chatId)).length).toBeGreaterThan(2);
-  expect(await page.locator(".ai-run").evaluate(node => node === window.originalActivity && node.querySelector(".ai-progress-grid") === window.originalDots)).toBe(true);
+  expect(await page.locator(".ai-run").evaluate(node => node === window.originalActivity && node.querySelector(".ai-run-indicator") === window.originalIndicator)).toBe(true);
   await expect(page.locator(".ai-run")).not.toHaveAttribute("open");
   await page.locator(".ai-run summary").click();
   await page.screenshot({ path: `artifacts/schemoo-ai-working-${test.info().project.name}.png` });
@@ -273,9 +272,9 @@ test("shared activity respects reduced motion without hiding work status", async
   await page.getByRole("textbox", { name: "Message to model assistant" }).fill("Inspect the model");
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(page.locator(".ai-run.working")).toContainText("Writing response");
-  await expect(page.locator(".ai-progress-grid i").first()).toHaveCSS("animation-name", "none");
+  await expect(page.locator(".ai-run-indicator").first()).toHaveCSS("animation-name", "none");
   await expect(page.locator(".ai-run-title")).toHaveCSS("animation-name", "none");
-  await expect(page.locator(".ai-run-step.running .ai-run-step-marker")).toHaveCSS("animation-name", "none");
+  await expect(page.locator(".ai-run-step.running")).toContainText("Writing response");
   await page.getByRole("button", { name: "Stop assistant turn", exact: true }).click();
   await expect(page.locator(".ai-run.cancelled")).toBeVisible();
 });

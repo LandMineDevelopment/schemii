@@ -3,11 +3,10 @@ import { designExportReceipt, workspaceReceiptUrl } from "./ai-app-receipts.js";
 import { downloadContent, createIconElement } from "#common/ui.js";
 import { validateCopyHandoff, openCopyHandoff } from "./ai-copy-handoff.js";
 import { requestJson } from "#common/http.js";
-import { renderMarkdown } from "#common/ai-markdown.js";
-import { createMessageNode, formatDate, modelValue, availableModels, populateModelOptions, apiKeyProviderDetails, providerConnectionState, zenConnectionNotice, sharedCodexConnectionNotice, sharedCodexPolicy, aiStatusPath } from "#common/ai-presentation.js";
-import { renderAiActivity } from "#common/ai-activity.js";
+import { assistantEmpty, modelIssue, setAssistantStatus, updateStream, createMessageNode, formatDate, modelValue, availableModels, populateModelOptions, apiKeyProviderDetails, providerConnectionState, zenConnectionNotice, sharedCodexConnectionNotice, sharedCodexPolicy, aiStatusPath } from "#common/ai-presentation.js";
+import { renderAiActivity, updateElapsed } from "#common/ai-activity.js";
 import { enhanceModelPicker } from "#common/ai-model-picker.js";
-import { placeTurnActivity } from "#common/ai-timeline.js";
+import { nearBottom, placeTurnActivity } from "#common/ai-timeline.js";
 import { createIconButton } from "./ui.js";
 import { permissionMode, permissionValues, permissionSummary, renderPermissionBundles, bindContextSelection } from "#common/ai-permissions.js";
 
@@ -49,6 +48,12 @@ const elements = {
   proposalConfirm: document.querySelector("#ai-proposal-confirm"),
 };
 
+elements.status.setAttribute("role", "status");
+elements.permissions.prepend(createIconElement("administration"));
+elements.form.querySelector("label").classList.add("sr-only");
+elements.send.dataset.uiIcon = "later";
+elements.send.replaceChildren(createIconElement("later"));
+
 let chat = null;
 let chats = [];
 let design = null;
@@ -79,9 +84,10 @@ let activitySequence = 0;
 let activityRun = null;
 let resultContextOperationId = null;
 let timelineMessages = [];
-let timelineProposals = [];
-let timelineOperations = [];
-let timelineSignature = "";
+let turns = new Map();
+let loading = false;
+let loadFailed = false;
+let sending = false;
 let pendingDeleteChatId = null;
 let providerLogin = null;
 let loginTimer = null;
@@ -90,7 +96,7 @@ let pendingProposal = null;
 let pendingProposalBatch = null;
 let proposalArmTimer = null;
 let proposalReviewOpenedAt = 0;
-const modelPickers = [elements.model, elements.settingsModel].filter(Boolean).map(select =>
+[elements.model, elements.settingsModel].filter(Boolean).forEach(select =>
   enhanceModelPicker(select, { refresh: () => refreshProviderStatus({ refresh: true }) }));
 
 function workspaceId() {
@@ -103,9 +109,21 @@ function setNotice(message, tone = "info") {
   elements.notice.hidden = !message;
 }
 
-function setStatus(value) {
-  elements.status.textContent = value;
-  elements.status.dataset.status = value.toLowerCase();
+function modelProblem() {
+  return modelIssue(runtime, models, selectedModel());
+}
+
+function updateSend() {
+  elements.send.disabled = loading || loadFailed || sending || !chat || Boolean(modelProblem())
+    || ["working", "waiting_approval"].includes(chat.status) || !elements.input.value.trim();
+}
+
+function updateStatus() {
+  const active = { working: "Working", waiting_approval: "Awaiting approval" }[chat?.status];
+  const label = loading ? "Loading" : loadFailed ? "Unavailable" : sending ? "Working"
+    : active || modelProblem()?.status || (chat?.status === "failed" ? "Needs attention" : "Ready");
+  setAssistantStatus(elements.status, label);
+  updateSend();
 }
 
 function selectedModel(select = elements.model) {
@@ -121,18 +139,23 @@ function updateContextControls() {
   const model = chat?.modelId || settings?.defaultModelId;
   loadModelOptions(elements.model, provider, model);
   elements.permissionsCopy.textContent = permissionSummary(chat?.capabilities || settings?.defaultCapabilities, settings?.permissionActions || []);
-  const working = chat?.status === "working";
+  // A catalog refresh may make the first model available after opening
+  // without a chat. Require a selection before creating that conversation.
+  if (!chat && models.length) elements.model.selectedIndex = -1;
+  const working = chat?.status === "working" || sending || loading;
+  const problem = modelProblem();
   elements.model.disabled = working;
   populateScopedReasoningOptions(elements.reasoning, runtime, selectedModel(), chat?.reasoningEffort || settings?.defaultReasoningEffort || "default", working);
-  elements.newButton.disabled = !models.length || working;
-  elements.settingsButton.disabled = false;
-  elements.permissions.disabled = false;
-  elements.send.disabled = working || chat?.status === "waiting_approval";
+  elements.newButton.disabled = !models.length || working || loadFailed || runtime?.healthy === false || runtime?.enabled === false;
+  elements.settingsButton.disabled = loading || sending;
+  elements.permissions.disabled = loading || sending;
+  elements.historyButton.disabled = loading || sending;
+  updateStatus();
   const capabilities = chat?.capabilities || settings?.defaultCapabilities || {};
   const automatic = (settings?.permissionActions || []).some(({ id }) => permissionMode(capabilities, id) === "automatic");
-  elements.disclosure.textContent = automatic
-    ? "Automatic actions are enabled. Other permitted actions wait for batch approval. Query rows are temporary."
-    : "Actions wait for your approval as a batch. Query rows are temporary.";
+  elements.disclosure.textContent = problem && chat ? problem.description
+    : automatic ? "Automatic actions enabled. Other actions need approval. Query rows are temporary."
+    : "Review action batches before they run. Query rows are temporary.";
   const providerStatus = runtime?.providers?.find(item => item.id === provider);
   const privacyNotice = providerStatus?.privacy || providerStatus?.privacyNotice;
   if (privacyNotice) elements.disclosure.textContent += ` ${privacyNotice}`;
@@ -140,16 +163,24 @@ function updateContextControls() {
 
 
 function emptyTranscript() {
-  const section = document.createElement("section"); section.className = "ai-empty-state";
-  const mark = document.createElement("span"); mark.className = "ai-empty-mark"; mark.textContent = "AI";
-  const title = document.createElement("strong"); title.textContent = "Ask about the current workspace";
-  const copy = document.createElement("p"); copy.textContent = "Explain the design, trace a relationship, review a migration, or prepare a change for review.";
-  section.append(mark, title, copy); return section;
+  return assistantEmpty({
+    title: "Ask about the current workspace",
+    description: "Start with the saved design or prepare a change for review.",
+    prompts: ["Explain this schema", "Trace table relationships", "Review the migration plan"],
+    onPrompt: prompt => { elements.input.value = prompt; updateSend(); elements.input.focus(); },
+    issue: modelProblem(),
+    onSettings: openSettings, onRetry: openAssistant,
+  });
 }
 
-function messageNode(message) {
-  const existing = [...elements.messages.querySelectorAll("[data-message-id]")].find(node => node.dataset.messageId === message.id);
-  return createMessageNode(message, { assistantName: "Schemii AI", onError: message => setNotice(message, "error"), existing });
+function renderStream(stream) {
+  const group = turns.get(stream?.turnId);
+  const follow = nearBottom(elements.body);
+  streamingResponse = updateStream(group, streamingResponse, {
+    text: !group?.answered && stream?.text, turnId: stream?.turnId, assistantName: "Schemii AI",
+    transient: true, onError: message => setNotice(message, "error"),
+  });
+  if (follow) elements.body.scrollTop = elements.body.scrollHeight;
 }
 
 function renderAttachment() {
@@ -169,24 +200,15 @@ function turnKey(item, fallback) {
   return item.turnId || fallback;
 }
 
-function renderTimeline(messages = timelineMessages, proposals = timelineProposals, operations = timelineOperations) {
+function renderTimeline(messages, proposals, operations) {
   timelineMessages = messages;
-  timelineProposals = proposals;
-  timelineOperations = operations;
-  if (streamingResponse?.text && !messages.some(item => item.turnId === streamingResponse.turnId && item.role === "assistant")) {
-    messages = [...messages, { id: `stream:${streamingResponse.turnId}`, turnId: streamingResponse.turnId, role: "assistant", text: streamingResponse.text, sequence: Number.MAX_SAFE_INTEGER, createdAt: streamingResponse.createdAt, transient: true }];
-  }
-  const nextSignature = JSON.stringify([
-    messages.map(item => [item.id, item.sequence, item.role, item.text]),
-    proposals.map(item => [item.id, item.turnId, item.revision, item.status]),
-    operations.map(item => [item.id, item.proposalId, item.revision, item.status]),
-    Boolean(chat?.capabilities?.structuredDataRead),
-    chat?.status,
-  ]);
-  if (nextSignature === timelineSignature) { placeActivity(); return; }
-  const wasNearBottom = elements.body.scrollHeight - elements.body.scrollTop - elements.body.clientHeight < 80;
+  const wasNearBottom = nearBottom(elements.body);
+  const previous = new Map([...elements.messages.querySelectorAll("[data-message-id]")].map(node => [node.dataset.messageId, node]));
+  const messageNode = message => createMessageNode(message, {
+    assistantName: "Schemii AI", onError: text => setNotice(text, "error"), existing: previous.get(message.id),
+  });
   const loadedResults = new Map([...elements.messages.querySelectorAll("[data-operation-id]")].map(card => [card.dataset.operationId, card.querySelector(".ai-operation__result")]));
-  timelineSignature = nextSignature;
+  turns = new Map();
 
   const groups = new Map();
   const ensureGroup = (key, createdAt = "") => {
@@ -212,6 +234,8 @@ function renderTimeline(messages = timelineMessages, proposals = timelineProposa
     const section = document.createElement("section"); section.className = "ai-turn"; section.dataset.turnId = group.key;
     const userMessages = group.messages.filter(item => item.role === "user").sort((a, b) => a.sequence - b.sequence);
     const responseMessages = group.messages.filter(item => item.role !== "user").sort((a, b) => a.sequence - b.sequence);
+    section.answered = responseMessages.some(item => item.role === "assistant");
+    turns.set(group.key, section);
     section.append(...userMessages.map(messageNode));
     const activitySlot = document.createElement("div"); activitySlot.className = "ai-turn__activity";
     const pending = group.proposals.filter(item => item.status === "pending");
@@ -268,21 +292,21 @@ function renderTimeline(messages = timelineMessages, proposals = timelineProposa
     if (retained?.childNodes.length) card.querySelector(".ai-operation__result").replaceWith(retained);
   }
   placeActivity();
-  if (wasNearBottom || messages.length <= 2) requestAnimationFrame(() => { elements.body.scrollTop = elements.body.scrollHeight; });
+  if (wasNearBottom) elements.body.scrollTop = elements.body.scrollHeight;
 }
 
 function placeActivity() {
   if (!elements.activity || !elements.messages) return;
   const turnId = activityRun?.turnId;
-  const groups = [...elements.messages.querySelectorAll(".ai-turn")];
-  const group = groups.find(item => item.dataset.turnId === turnId) || groups.at(-1);
-  const destination = group?.querySelector(".ai-turn__activity");
-  if (destination && elements.activity.parentElement !== destination) destination.append(elements.activity);
+  const group = turns.get(turnId) || elements.messages.lastElementChild;
+  const destination = group?.querySelector(".ai-turn__activity") || elements.body;
+  if (elements.activity.parentElement !== destination) destination.append(elements.activity);
 }
 
 function beginActivity(turnId = null) {
-  activityRun = { turnId, startedAt: Date.now(), state: "working", stages: new Map() }; renderActivity(); placeActivity();
-  globalThis.clearInterval(elapsedTimer); elapsedTimer = globalThis.setInterval(renderActivity, 1000);
+  activityRun = { turnId, startedAt: Date.now(), state: "working", stages: new Map() };
+  elements.activity.replaceChildren();
+  renderActivity(); placeActivity();
 }
 
 function applyActivityEvent(event) {
@@ -301,7 +325,6 @@ function applyActivityEvent(event) {
     activityRun.state = "failed";
     activityRun.error = event.payload?.message || "The assistant could not finish this turn.";
   }
-  placeActivity();
 }
 
 function finishActivity(state = "completed") {
@@ -309,8 +332,8 @@ function finishActivity(state = "completed") {
   activityRun.state = state;
   activityRun.finishedAt = Date.now();
   for (const [key, stage] of activityRun.stages) if (stage.state === "running") activityRun.stages.set(key, { ...stage, state });
-  renderActivity(); globalThis.clearInterval(elapsedTimer); elapsedTimer = null;
-  globalThis.setTimeout(() => { if (activityRun?.state !== "working") { activityRun = null; renderActivity(); } }, 2400);
+  renderActivity();
+  globalThis.clearInterval(elapsedTimer); elapsedTimer = null;
 }
 
 function renderActivity() {
@@ -318,6 +341,20 @@ function renderActivity() {
   const existing = elements.activity.querySelector(".ai-run");
   const card = renderAiActivity(activityRun, { existing });
   if (!existing) elements.activity.replaceChildren(card);
+  if (!elapsedTimer && activityRun.state === "working" && elements.panel.classList.contains("open")) {
+    elapsedTimer = globalThis.setInterval(() => updateElapsed(card, activityRun), 1000);
+  }
+}
+
+function resetConversation() {
+  globalThis.clearTimeout(pollTimer);
+  globalThis.clearInterval(elapsedTimer); elapsedTimer = null;
+  progressPollFailures = 0;
+  activitySequence = 0; activityRun = null; streamingResponse = null;
+  resultContextOperationId = null;
+  turns.clear(); timelineMessages = [];
+  elements.messages.replaceChildren();
+  renderActivity(); renderAttachment();
 }
 
 function escapeHtml(value) {
@@ -646,7 +683,7 @@ function renderProviders() {
   }
   elements.providerList.replaceChildren(...providers.map(provider => {
     const card = document.createElement("details"); card.className = "ai-provider-card";
-    card.open = (providerLogin && provider.id === "openai-codex") || provider.id === (chat?.providerId || settings?.defaultProviderId);
+    card.open = (!models.length && providers.length === 1) || (providerLogin && provider.id === "openai-codex") || provider.id === (chat?.providerId || settings?.defaultProviderId);
     const heading = document.createElement("summary"); heading.className = "ai-provider-heading";
     const name = document.createElement("strong"); name.textContent = provider.name;
     const state = document.createElement("span"); state.className = `ai-provider-state${provider.available ? " connected" : ""}`;
@@ -678,11 +715,11 @@ function renderProviders() {
 async function refreshProviderStatus({ refresh = false } = {}) {
   const settingsSelection = elements.settingsModel.value.split("\u0000");
   runtime = await requestJson(aiStatusPath("schemii", workspaceId(), refresh), { timeoutMs: refresh ? 20_000 : 10_000 }); models = availableModels(runtime);
-  loadModelOptions(elements.model, chat?.providerId || settings?.defaultProviderId, chat?.modelId || settings?.defaultModelId);
   loadModelOptions(elements.settingsModel, settingsSelection[0] || chat?.providerId || settings?.defaultProviderId, settingsSelection[1] || chat?.modelId || settings?.defaultModelId);
   populateScopedReasoningOptions(elements.settingsReasoning, runtime, selectedModel(elements.settingsModel), elements.settingsReasoning.value || chat?.reasoningEffort || settings?.defaultReasoningEffort || "default", chat?.status === "working");
   renderProviders(); updateContextControls();
-  modelPickers.forEach(picker => picker.sync());
+  const empty = elements.messages.querySelector(".ai-empty-state");
+  if (empty) empty.replaceWith(emptyTranscript());
   if (refresh && (runtime.healthy === false || runtime.providers?.some(provider => provider.catalogError))) {
     throw new Error(runtime.message || "Could not check available models. Try again.");
   }
@@ -692,8 +729,8 @@ async function createConversation({ model = defaultModel(), capabilities = defau
   if (!model) throw new Error("No AI model is configured for this deployment.");
   chat = await requestJson(`/api/v1/schemii/workspaces/${workspaceId()}/ai/chats`, { method: "POST", body: { providerId: model.providerId, modelId: model.id, title, capabilities, reasoningEffort: reasoningForSelection(runtime, model, reasoningEffort) } });
   chats = [chat, ...chats.filter(item => item.id !== chat.id)];
-  activitySequence = 0; timelineSignature = ""; resultContextOperationId = null;
-  updateContextControls(); renderAttachment(); renderTimeline([], [], []); return chat;
+  resetConversation();
+  updateContextControls(); renderTimeline([], [], []); return chat;
 }
 
 async function loadAssistant() {
@@ -704,8 +741,13 @@ async function loadAssistant() {
     requestJson(`/api/v1/schemii/ai/chats?workspaceId=${encodeURIComponent(workspace)}`),
   ]);
   models = availableModels(runtime);
-  chats = list.chats; chat = chats[0] || null;
-  if (!chat && models.length) await createConversation(); updateContextControls();
+  chats = list.chats;
+  const next = chats.find(item => item.id === chat?.id) || chats[0] || null;
+  if (next?.id !== chat?.id) resetConversation();
+  chat = next;
+  if (!chat && !modelIssue(runtime, models, defaultModel())) await createConversation();
+  else if (!chat) renderTimeline([], [], []);
+  updateContextControls();
 }
 
 function applyActivityPage(activity, currentChat, { initial = false } = {}) {
@@ -722,17 +764,21 @@ function applyActivityPage(activity, currentChat, { initial = false } = {}) {
   if (activityRun && currentChat.status === "working") {
     activityRun.state = "working";
     delete activityRun.finishedAt;
+    renderActivity(); placeActivity();
   }
 }
 
 let progressPollFailures = 0;
 function scheduleProgressPoll() {
   globalThis.clearTimeout(pollTimer);
+  if (!elements.panel.classList.contains("open")) return;
   const delay = progressPollFailures ? Math.min(10000, 1000 * 2 ** progressPollFailures) : 700;
   pollTimer = globalThis.setTimeout(() => void pollProgress().catch(error => {
-    showError(error);
-    updateContextControls();
     progressPollFailures += 1;
+    if (chat?.status === "working") {
+      setAssistantStatus(elements.status, "Reconnecting");
+      setNotice("Connection interrupted. Checking progress again…", "error");
+    } else showError(error);
     if (chat?.status === "working" && elements.panel.classList.contains("open")) scheduleProgressPoll();
   }), delay);
 }
@@ -746,24 +792,23 @@ async function pollProgress() {
     requestJson(`/api/v1/schemii/ai/chats/${chatId}/stream`),
   ]);
   if (chat?.id !== chatId) return;
+  if (progressPollFailures) setNotice("");
   progressPollFailures = 0;
-  chat = currentChat; applyActivityPage(activity, currentChat); updateContextControls();
+  chat = currentChat; applyActivityPage(activity, currentChat);
   if (chat.status === "working") {
-    streamingResponse = stream?.turnId && stream.text ? { ...stream, createdAt: streamingResponse?.createdAt || new Date().toISOString() } : null;
     if (activity.events.some(event => ["query", "analysis"].includes(event.payload?.stage))) {
       const [proposalList, operationList] = await Promise.all([
         requestJson(`/api/v1/schemii/ai/chats/${chatId}/proposals`),
         requestJson(`/api/v1/schemii/ai/chats/${chatId}/operations`),
       ]);
       if (chat?.id !== chatId) return;
-      timelineProposals = proposalList.proposals; timelineOperations = operationList.operations;
+      renderTimeline(timelineMessages, proposalList.proposals, operationList.operations);
     }
-    renderTimeline();
-    setStatus("Working"); if (!activityRun) beginActivity(); scheduleProgressPoll(); return;
+    if (!activityRun) beginActivity(stream?.turnId);
+    renderStream(stream);
+    updateStatus(); scheduleProgressPoll(); return;
   }
-  if (chat.status === "waiting_approval") { setStatus("Awaiting approval"); finishActivity("waiting_approval"); }
-  else if (chat.status === "failed") { setStatus("Needs attention"); finishActivity("failed"); }
-  else { setStatus("Ready"); if (["working", "waiting_approval"].includes(activityRun?.state)) finishActivity("completed"); else if (activityRun?.state === "cancelled") finishActivity("cancelled"); }
+  updateContextControls();
   await refresh({ includeChat: false });
   if (chat?.id === chatId && chat.status === "failed") await refreshProviderStatus();
 }
@@ -777,16 +822,13 @@ async function refresh({ includeChat = true } = {}) {
   // final message is committed, while working status keeps polling active.
   const currentChat = includeChat ? await requestJson(`/api/v1/schemii/ai/chats/${chatId}`) : chat;
   if (chat?.id !== chatId) return;
-  chat = currentChat; updateContextControls();
-  if (chat.status === "working") scheduleProgressPoll();
+  chat = currentChat;
   const [history, proposalList, operationList, activity, transient] = await Promise.all([
     requestJson(`/api/v1/schemii/ai/chats/${chatId}/messages`), requestJson(`/api/v1/schemii/ai/chats/${chatId}/proposals`),
     requestJson(`/api/v1/schemii/ai/chats/${chatId}/operations`), requestJson(`/api/v1/schemii/ai/chats/${chatId}/activity?after=${activitySequence}`),
     requestJson(`/api/v1/schemii/ai/chats/${chatId}/transient-responses`),
   ]);
   if (chat?.id !== chatId) return;
-  chat = currentChat;
-  updateContextControls();
   await refreshChangedDesign(chatId, operationList.operations);
   if (chat?.id !== chatId) return;
   streamingResponse = null;
@@ -799,31 +841,54 @@ async function refresh({ includeChat = true } = {}) {
   applyActivityPage(activity, currentChat, { initial: initialActivityLoad });
   updateContextControls();
   if (chat.status === "working") {
-    setStatus("Working"); if (!activityRun) beginActivity(); scheduleProgressPoll();
-  } else if (chat.status === "waiting_approval") { setStatus("Awaiting approval"); finishActivity("waiting_approval"); }
-  else if (chat.status === "failed") { setStatus("Needs attention"); finishActivity("failed"); }
-  else { setStatus("Ready"); if (["working", "waiting_approval"].includes(activityRun?.state)) finishActivity("completed"); else if (activityRun?.state === "cancelled") finishActivity("cancelled"); }
+    if (!activityRun) beginActivity();
+    scheduleProgressPoll();
+  } else if (activityRun) {
+    finishActivity(chat.status === "waiting_approval" || chat.status === "failed" ? chat.status
+      : activityRun.state === "cancelled" ? "cancelled" : "completed");
+  }
 }
 
 function showError(error) {
-  setNotice(error.message || "The assistant request failed.", "error"); setStatus("Error");
+  setNotice(error.message || "The assistant request failed.", "error");
+  setAssistantStatus(elements.status, "Error");
 }
 
 async function openAssistant() {
   elements.panel.classList.add("open"); elements.panel.removeAttribute("inert"); elements.panel.setAttribute("aria-hidden", "false"); elements.button.setAttribute("aria-expanded", "true");
-  setStatus("Loading"); setNotice("Loading the current workspace context…");
+  if (loading || sending) return;
+  loading = true; loadFailed = false;
+  updateContextControls(); setNotice("Loading the current workspace context…");
   try {
     await loadAssistant();
-    if (!runtime?.healthy) setNotice(runtime?.message || "The AI runtime is not currently available.", "error");
-    else setNotice("Query results can be analyzed in this conversation. Rows are temporary and are never saved by Schemii.");
-    await refresh({ includeChat: false }); elements.input.focus();
-  } catch (error) { showError(error); }
+    await refresh({ includeChat: false });
+    setNotice("");
+  } catch (error) {
+    loadFailed = true;
+    setNotice("");
+    const failure = assistantEmpty({
+      issue: { title: "Couldn’t load the assistant", description: error.message || "Check the connection and try again.", retry: true },
+      onRetry: openAssistant,
+    });
+    if (elements.messages.querySelector(".ai-turn")) {
+      setNotice("Couldn’t refresh this conversation.", "error");
+      elements.notice.append(failure.querySelector("button"));
+    } else elements.messages.replaceChildren(failure);
+  } finally {
+    loading = false;
+    updateContextControls();
+    if (elements.panel.classList.contains("open")) {
+      const action = elements.panel.querySelector(".ai-assistant__notice button, .ai-empty-state .primary");
+      (action || elements.input).focus({ preventScroll: true });
+    }
+  }
 }
 
 function closeAssistant() {
   if (elements.panel.contains(document.activeElement)) elements.button.focus({ preventScroll: true });
   elements.panel.classList.remove("open"); elements.panel.setAttribute("aria-hidden", "true"); elements.panel.setAttribute("inert", ""); elements.button.setAttribute("aria-expanded", "false");
   globalThis.clearTimeout(pollTimer); pollTimer = null;
+  globalThis.clearInterval(elapsedTimer); elapsedTimer = null;
 }
 
 function openDialog(dialog) { if (!dialog.open) dialog.showModal(); }
@@ -854,7 +919,11 @@ async function openSettings() {
     if (!settings || !runtime) { showError(error); return; }
     providerError = error;
   }
-  fillSettings(); openDialog(elements.settingsDialog);
+  fillSettings();
+  const providers = elements.providerList.closest(".ai-provider-settings");
+  if (models.length) elements.settingsForm.after(providers);
+  else elements.settingsForm.before(providers);
+  openDialog(elements.settingsDialog);
   if (providerError) elements.settingsStatus.textContent = `Provider status could not be refreshed: ${providerError.message}`;
 }
 
@@ -907,8 +976,7 @@ async function openHistory() {
 async function switchConversation(id) {
   if (id === chat?.id) { closeDialog(elements.historyDialog); return; }
   chat = chats.find(item => item.id === id) || await requestJson(`/api/v1/schemii/ai/chats/${id}`);
-  activitySequence = 0; activityRun = null; timelineSignature = ""; resultContextOperationId = null;
-  elements.activity.replaceChildren(); renderAttachment(); updateContextControls(); closeDialog(elements.historyDialog); setNotice(`Opened “${chat.title}”.`); await refresh();
+  resetConversation(); updateContextControls(); closeDialog(elements.historyDialog); setNotice(`Opened “${chat.title}”.`); await refresh();
 }
 
 async function showQueryResult(operationId) {
@@ -937,6 +1005,10 @@ function openConsole(sql) {
 
 elements.button?.addEventListener("click", () => void openAssistant());
 elements.close?.addEventListener("click", closeAssistant);
+elements.panel?.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeAssistant(); }
+});
+elements.input?.addEventListener("input", updateSend);
 elements.settingsButton?.addEventListener("click", () => void openSettings());
 elements.permissions?.addEventListener("click", () => void openSettings());
 elements.historyButton?.addEventListener("click", () => void openHistory());
@@ -982,18 +1054,18 @@ elements.input?.addEventListener("keydown", event => {
 });
 
 elements.form?.addEventListener("submit", async event => {
-  event.preventDefault(); const text = elements.input.value.trim(); if (!text || !chat || ["working", "waiting_approval"].includes(chat.status)) return;
+  event.preventDefault(); const text = elements.input.value.trim(); if (!text || !chat || elements.send.disabled) return;
   const provider = runtime?.providers?.find(item => item.id === chat.providerId);
   const requiresAcknowledgment = chat.providerId === "opencode";
   if (requiresAcknowledgment && !window.confirm(`${provider?.privacy || provider?.privacyNotice || "OpenCode Zen free models may use prompts and responses for training. Do not send sensitive, private, or confidential data."}\n\nSend this message and the conversation context to this provider?`)) return;
-  elements.input.value = ""; elements.send.disabled = true; beginActivity(); setStatus("Working"); setNotice("");
+  sending = true; elements.input.value = ""; updateContextControls(); beginActivity(); setNotice("");
   try {
     design = await requestJson(`/api/v1/schemii/workspaces/${workspaceId()}/design`);
     const turn = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/messages`, { method: "POST", body: { text, expectedChatRevision: chat.revision, expectedDesignRevision: design.revision, resultContextOperationId, ...(requiresAcknowledgment ? { acknowledgeProviderDataPolicy: true } : {}) } });
     if (activityRun) { activityRun.turnId = turn.id; placeActivity(); }
     resultContextOperationId = null; renderAttachment(); await refresh();
   } catch (error) { if (!elements.input.value) elements.input.value = text; finishActivity("failed"); showError(error); }
-  finally { elements.send.disabled = ["working", "waiting_approval"].includes(chat?.status); }
+  finally { sending = false; updateContextControls(); }
 });
 
 elements.settingsForm?.addEventListener("submit", async event => {
@@ -1009,6 +1081,7 @@ elements.settingsForm?.addEventListener("submit", async event => {
   permissionEditor?.setBusy(true);
   elements.settingsStatus.textContent = "Saving…";
   try {
+    if (!chat) await createConversation({ model, capabilities, reasoningEffort: elements.settingsReasoning.value });
     const modelChanged = model.providerId !== chat.providerId || model.id !== chat.modelId;
     const result = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/preferences`, { method: "PUT", body: { expectedSettingsRevision: settings.revision, expectedChatRevision: chat.revision, providerId: model.providerId, modelId: model.id, capabilities, reasoningEffort: reasoningForSelection(runtime, model, elements.settingsReasoning.value) } });
     settings = result.settings; chat = result.chat;
@@ -1048,7 +1121,12 @@ elements.deleteConfirm?.addEventListener("click", async () => {
   elements.deleteConfirm.disabled = true;
   try {
     await requestJson(`/api/v1/schemii/ai/chats/${item.id}`, { method: "DELETE" }); chats = chats.filter(value => value.id !== item.id);
-    if (chat?.id === item.id) { chat = chats[0] || null; if (!chat) await createConversation(); await refresh(); }
+    if (chat?.id === item.id) {
+      resetConversation();
+      chat = chats[0] || null;
+      if (!chat && !modelIssue(runtime, models, defaultModel())) await createConversation();
+      if (chat) await refresh(); else renderTimeline([], [], []);
+    }
     pendingDeleteChatId = null; closeDialog(elements.deleteDialog); renderHistory(); openDialog(elements.historyDialog); updateContextControls();
   } catch (error) { showError(error); }
   finally { elements.deleteConfirm.disabled = false; }

@@ -4,11 +4,10 @@ import { createSearchableSelect } from "./searchable-select.js";
 export function enhanceModelPicker(select, { refresh, label = select.getAttribute("aria-label") || "AI model" }) {
   const picker = createSearchableSelect({
     label, displayLabel: true, placeholder: "Choose a model", required: select.required,
-    noResultsText: "No available models. Connect a provider in Settings.",
+    noResultsText: "No matching models. Clear the search or check provider settings.",
     onOpen: async () => {
       try { await refresh(); }
       catch (error) { throw new Error(`${error.message || "Could not check available models."} Showing the last available model list.`); }
-      finally { sync(); }
     },
   });
   picker.root.classList.add("ai-model-picker");
@@ -21,16 +20,23 @@ export function enhanceModelPicker(select, { refresh, label = select.getAttribut
     select.value = picker.getValue();
     select.dispatchEvent(new Event("change", { bubbles: true }));
   });
+  let previous = null;
   function sync() {
-    picker.setOptions([...select.options].filter(option => option.value).map(option => ({
-      value: option.value, label: option.textContent, group: "Models", disabled: option.disabled,
-    })));
-    picker.setValue(select.value);
-    picker.setDisabled(select.disabled);
+    const options = [...select.options].filter(option => option.value);
+    if (!previous || previous.length !== options.length || options.some((option, index) => option !== previous[index])) {
+      picker.setOptions(options.map(option => ({
+        value: option.value, label: option.textContent,
+        group: option.disabled ? "Unavailable" : option.dataset.provider || "Models", disabled: option.disabled,
+      })));
+      previous = options;
+    }
+    if (picker.getValue() !== select.value) picker.setValue(select.value);
+    picker.input.title = picker.input.value || "Choose a model";
+    if (picker.input.disabled !== select.disabled) picker.setDisabled(select.disabled);
   }
   const observer = new MutationObserver(sync);
   observer.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
   select.addEventListener("change", sync);
   sync();
-  return Object.freeze({ ...picker, sync, destroy() { observer.disconnect(); picker.destroy(); } });
+  return Object.freeze({ ...picker, sync, destroy() { observer.disconnect(); select.removeEventListener("change", sync); picker.destroy(); } });
 }
