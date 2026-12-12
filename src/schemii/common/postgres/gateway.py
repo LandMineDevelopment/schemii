@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 import secrets
@@ -73,6 +74,7 @@ from .queries import (
     METADATA_QUERY,
     NAMESPACES_QUERY,
     NAMESPACE_EXISTS_QUERY,
+    READABLE_COLUMNS_QUERY,
     TABLES_QUERY,
     TRIGGERS_QUERY,
     TYPES_QUERY,
@@ -164,6 +166,12 @@ class PostgresGateway(Protocol):
         connection: ResolvedPostgresConnection,
         namespace: str,
     ) -> PostgresCatalog: ...
+
+    def introspect_readable(
+        self,
+        connection: ResolvedPostgresConnection,
+        namespace: str,
+    ) -> tuple[PostgresCatalog, set[tuple[str, str]]]: ...
 
     def table_emptiness(
         self,
@@ -466,35 +474,42 @@ class PsycopgPostgresGateway:
         finally:
             self._cleanup(database_connection)
 
-    def readable_columns(self, connection, namespace):
-        """Report-facing visibility under the exact query identity."""
-        from .queries import READABLE_COLUMNS_QUERY
-        namespace = self._validated_namespace(namespace)
-        database_connection = None
-        try:
-            database_connection = self._connect(connection)
-            self._begin_read_only(database_connection)
-            metadata = self._one(self._execute_rows(database_connection, METADATA_QUERY))
-            self._require_database(metadata, connection.database)
-            rows = self._execute_rows(database_connection, READABLE_COLUMNS_QUERY,
-                                      (namespace, self._limits.max_columns + 1))
-            if len(rows) > self._limits.max_columns:
-                raise PostgresCatalogLimitError("columns", self._limits.max_columns, len(rows))
-            return {(row["relation_name"], row["column_name"]) for row in rows}
-        finally:
-            self._cleanup(database_connection)
-
     def introspect(
         self,
         connection: ResolvedPostgresConnection,
         namespace: str,
     ) -> PostgresCatalog:
+        with self._catalog_snapshot(connection, namespace) as (_, catalog):
+            return catalog
+
+    def introspect_readable(
+        self,
+        connection: ResolvedPostgresConnection,
+        namespace: str,
+    ) -> tuple[PostgresCatalog, set[tuple[str, str]]]:
+        """Read the catalog and its SELECT grants under the same target identity."""
+        with self._catalog_snapshot(connection, namespace) as (database_connection, catalog):
+            limit = self._limits.max_columns
+            rows = self._execute_rows(
+                database_connection, READABLE_COLUMNS_QUERY, (catalog.namespace, limit + 1)
+            )
+            if len(rows) > limit:
+                raise PostgresCatalogLimitError("columns", limit, len(rows))
+            return catalog, {(row["relation_name"], row["column_name"]) for row in rows}
+
+    @contextmanager
+    def _catalog_snapshot(
+        self,
+        connection: ResolvedPostgresConnection,
+        namespace: str,
+    ) -> Iterator[tuple[Any, PostgresCatalog]]:
         namespace = self._validated_namespace(namespace)
         database_connection: Any | None = None
         try:
             database_connection = self._connect(connection)
             self._begin_read_only(database_connection, repeatable_read=True)
-            return self._introspect_connection(database_connection, connection, namespace)
+            catalog = self._introspect_connection(database_connection, connection, namespace)
+            yield database_connection, catalog
         except PostgresGatewayError:
             raise
         except (KeyError, TypeError, ValueError, ValidationError):

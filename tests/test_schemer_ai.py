@@ -12,9 +12,11 @@ from schemii.common.ai.conversations import Conversations
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.middleware import permits_api
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.postgres import PostgresColumn
 from schemii.schemer import ai_tools
 from schemii.schemer.dashboard_models import DashboardCreate
 from schemii.schemer.dashboard_store import InMemoryDashboardRepository
+from schemii.schemoo.catalog import ModelCatalogs
 from schemii.schemoo.models import ModelCreate
 from schemii.schemoo.store import InMemoryModelRepository
 
@@ -88,11 +90,14 @@ def report():
             calls.append(("close", actor, {}))
         def cancel(self, actor, unused, execution_id):
             calls.append(("cancel", actor, {}))
-    catalog = {"database": "sales", "relationships": [], "tables": [
-        {"name": "sales", "columns": [{"name": "region"}, {"name": "secret"}]}]}
+    live = NS(fingerprint="live", relationships=[], tables=[NS(name="sales", columns=[
+        PostgresColumn(name=name, ordinal=i, data_type="text", nullable=True)
+        for i, name in enumerate(("region", "secret"), 1)])])
+    state["readable"] = {("sales", "region")}
     services = NS(models=models, dashboards=dashboards, connections=Connections(),
-                  console=Console(), model_catalogs=NS(get=lambda *args, **kwargs: deepcopy(catalog)),
-                  postgres=NS(readable_columns=lambda *args: {("sales", "region")}),
+                  console=Console(), model_catalogs=ModelCatalogs(),
+                  postgres=NS(introspect=lambda *args: live,
+                              introspect_readable=lambda *args: (live, set(state["readable"]))),
                   admin_config=NS(ai=AiPolicy(),console=NS(maximum_statements_per_run=20)))
     request = NS(app=NS(state=NS(services=services, auth=auth)),
                  cookies={"schemii_session":"session"})
@@ -133,7 +138,7 @@ def test_viewer_get_dashboard_lists_only_exposed_filter_inputs(report):
             "inputs":[{"id":"region_value", "label":"Choose region", "type":"text"}]}]}]
     assert "modelFields" not in summary
     assert "secret_input" not in str(summary)
-    report.services.postgres.readable_columns = lambda *args: set()
+    report.state["readable"].clear()
     assert ai_tools.execute_action(scope, "viewer", report.dashboard.id,
         {"operation": "get_dashboard", "args": {}})["filterScopes"] == []
 

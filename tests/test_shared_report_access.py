@@ -10,10 +10,12 @@ from fastapi.testclient import TestClient
 from schemii.common.api.errors import ApiProblem, install_api_error_handlers
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.metadata.models import Principal, get_current_principal
+from schemii.common.postgres import PostgresColumn
 from schemii.schemer import ai_tools, dashboard_routes, routes
-from schemii.schemer.access import available_dashboards, prepare_dashboard, ReportCatalogs
+from schemii.schemer.access import available_dashboards, prepare_dashboard
 from schemii.schemer.dashboard_models import DashboardCreate, DashboardUpdate
 from schemii.schemer.dashboard_store import InMemoryDashboardRepository, DashboardNotFoundError
+from schemii.schemoo.catalog import ModelCatalogs
 from schemii.schemoo.models import ModelCreate, ModelUpdate
 from schemii.schemoo.service import document, load_model
 from schemii.schemoo.store import InMemoryModelRepository, ModelNotFoundError
@@ -48,7 +50,7 @@ def shared():
     calls=[]
     console=NS(reserve_read_target=lambda actor, **kwargs: calls.append((actor,kwargs)),
                run=lambda actor, execution_id, **kwargs: calls.append((actor,kwargs)))
-    services=NS(models=models,dashboards=dashboards,connections=Connections(),console=console,model_catalogs=None)
+    services=NS(models=models,dashboards=dashboards,connections=Connections(),console=console,model_catalogs=ModelCatalogs())
     request=NS(app=NS(state=NS(services=services,auth=auth)))
     return NS(request=request,services=services,model=model,dashboard=dashboard,grant=grant,
               db_grant=db_grant,profiles=profiles,auth=auth,uses=uses,calls=calls)
@@ -182,16 +184,36 @@ def test_author_session_is_checked_after_product_use_wait(shared, identity):
 
 
 def test_shared_catalog_hides_forbidden_columns_and_relationships(shared):
-    _, scoped, _=prepare_dashboard(shared.request,'viewer',shared.dashboard.id)
-    catalog={'tables':[{'name':'sales','columns':[{'name':'id'},{'name':'secret'}],
-                       'primaryKey':['id','secret'],'uniqueKeys':[['secret']]}],
-             'relationships':[{'sourceTable':'sales','sourceColumn':'secret','targetTable':'sales','targetColumn':'id'}]}
-    base=NS(get=lambda *a,**kw:deepcopy(catalog))
-    scoped.postgres=NS(readable_columns=lambda *args:{('sales','id')})
-    visible=ReportCatalogs(base,scoped.report_access).get(scoped,'viewer',shared.grant['connection_id'],'public')
-    assert visible['tables'][0]['columns']==[{'name':'id'}]
-    assert visible['relationships']==[]
-    assert visible['tables'][0]['uniqueKeys']==[]
+    columns = [PostgresColumn(name=name, ordinal=i, data_type="integer", nullable=False)
+               for i, name in enumerate(("id", "secret"), 1)]
+    partial = NS(columns=["id", "secret"], validated=True)
+    sales = NS(name="sales", columns=columns, primary_key=partial,
+               unique_constraints=[partial, NS(columns=["id"], validated=True)])
+    links = [NS(name=name, source_namespace="public", target_namespace="public",
+                source_table="sales", target_table="sales", source_columns=[source], target_columns=[target])
+             for name, source, target in (("visible", "id", "id"), ("hidden_source", "secret", "id"),
+                                          ("hidden_target", "id", "secret"))]
+    live = NS(tables=[sales, NS(name="hidden", columns=columns)], relationships=links, fingerprint="live")
+    shared.services.postgres = NS(introspect_readable=lambda *args: (live, {("sales", "id")}))
+    _, scoped, _ = prepare_dashboard(shared.request, "viewer", shared.dashboard.id)
+    connection_id = shared.grant["connection_id"]
+    visible = scoped.model_catalogs.get(scoped, "viewer", connection_id, "public")
+    assert shared.uses == [(SCHEMII_CONNECTION_OWNER_ID, connection_id)]
+    assert visible["tables"] == [{"name": "sales", "columns": [columns[0].model_dump(by_alias=True)],
+                                  "primaryKey": [], "uniqueKeys": [["id"]]}]
+    assert [link["name"] for link in visible["relationships"]] == ["visible"]
+
+
+def test_shared_catalog_rechecks_grant_after_target_read(shared):
+    def read(*args):
+        shared.db_grant["role_id"] = "another-role"
+        return NS(tables=[], relationships=[], fingerprint="live"), set()
+
+    shared.services.postgres = NS(introspect_readable=read)
+    _, scoped, _ = prepare_dashboard(shared.request, "viewer", shared.dashboard.id)
+    with pytest.raises(ApiProblem) as denied:
+        scoped.model_catalogs.get(scoped, "viewer", shared.grant["connection_id"], "public")
+    assert denied.value.code == "report_access_revoked"
 
 
 @pytest.fixture
@@ -201,11 +223,11 @@ def report_api(shared):
     columns = [{"name": "region", "dataType": "text"}, {"name": "name", "dataType": "text"},
                {"name": "amount", "dataType": "integer"}, {"name": "private_column", "dataType": "text"}]
     tables = [{"name": "sales", "columns": columns}]
-    catalog = {"tables": tables, "relationships": [], "database": "sales", "namespace": "public",
-               "fingerprint": "live", "connectionRevision": 1}
+    live = NS(fingerprint="live", relationships=[], tables=[NS(name="sales", columns=[
+        PostgresColumn(**column, ordinal=i, nullable=True) for i, column in enumerate(columns, 1)])])
     shared.readable = {("sales", c["name"]) for c in columns[:-1]}
-    services.postgres = NS(readable_columns=lambda *args: shared.readable)
-    services.model_catalogs = NS(get=lambda *args, **kwargs: deepcopy(catalog))
+    services.postgres = NS(introspect=lambda *args: live,
+                           introspect_readable=lambda *args: (live, set(shared.readable)))
     services.connections.for_product = lambda product: services.connections
     shared.actor = "viewer"
     shared.auth.resolve = lambda token: {"id": shared.actor}
@@ -359,7 +381,8 @@ def test_viewer_plan_restores_hidden_saved_inputs_and_rejects_overrides(report_a
     regions = definition.scopes[0]
     regions.requirement = "optional"
     regions.alternatives[0].inputs.append(ParameterInput(id="legacy", label="private_legacy"))
-    validate_model_definition(report.services.model_catalogs.get(), definition)
+    catalog = report.services.model_catalogs.get(report.services, "admin", report.model.connection_id, "public")
+    validate_model_definition(catalog, definition)
     report.services.models.update("admin", report.model.id, ModelUpdate(
         name="Sales", expected_revision=1, definition=definition))
     saved = report.services.dashboards.update("admin", report.dashboard.id, DashboardUpdate(
