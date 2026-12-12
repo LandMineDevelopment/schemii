@@ -1,7 +1,7 @@
 import { canAccessProduct, currentAccount, landingPath, signOut } from "./accounts-session.js";
 import { element } from "./dom.js";
 import { loginUrl } from "./login-return.js";
-import { createIconElement, installDetailsMenu } from "./ui.js";
+import { createIconElement, installDetailsMenu, withLoadingControl } from "./ui.js";
 
 const PRODUCTS = Object.freeze([
   { id: "schemii", name: "Schemii", description: "Schema design", href: "/" },
@@ -22,9 +22,11 @@ function destination(icon, href, name, description, current) {
 
 function accountActions(account, activeProduct) {
   const user = account.user.display_name || account.user.username;
-  const profile = destination("account", "/account", activeProduct ? user : "Account",
-    activeProduct ? "Account settings" : user, location.pathname === "/account");
-  profile.setAttribute("aria-label", activeProduct ? user : "Account");
+  const name = activeProduct ? user : "Account";
+  const description = activeProduct ? "Account settings" : user;
+  const profile = destination("account", "/account", name, description, location.pathname === "/account");
+  profile.setAttribute("aria-label", name);
+  profile.setAttribute("aria-description", description);
   const group = element("div", { className: "ui-product-navigation__account" }, [profile]);
   if (account.is_admin) {
     group.append(destination("administration", "/admin", "Administration", null, location.pathname === "/admin"));
@@ -36,16 +38,14 @@ function accountActions(account, activeProduct) {
   logout.onclick = async event => {
     // Keep the menu open so a failed sign-out is visible and recoverable.
     event.preventDefault();
-    if (logout.disabled) return;
     error.textContent = "";
-    logout.disabled = true;
     label.textContent = "Signing out…";
     try {
-      await signOut();
+      await withLoadingControl(logout, { loadingLabel: null }, signOut);
     } catch {
       error.textContent = "Couldn’t sign out. Check your connection and try again.";
       label.textContent = "Sign out";
-      logout.disabled = false;
+      if (logout === document.activeElement) error.scrollIntoView({ block: "nearest" });
     }
   };
   group.append(logout, error);

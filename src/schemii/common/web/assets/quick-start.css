@@ -7,6 +7,8 @@
 .quick-start-pages { min-height: 0; overflow-y: auto; }
 .quick-start-page { padding: 20px 24px 22px; }
 .quick-start-scene { position: relative; height: 300px; overflow: hidden; isolation: isolate; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--canvas); }
+.quick-start-scene :is(.qs-s-brand-mark, .qs-r-brand-mark) { border: 0; background: var(--brand-mark) center / contain no-repeat; }
+.quick-start-scene :is(.qs-s-brand-mark, .qs-r-brand-mark) i { display: none; }
 .quick-start-cursor { position: absolute; z-index: 40; left: 15%; top: 30%; width: 0; height: 0; visibility: hidden; opacity: 0; pointer-events: none; filter: drop-shadow(1px 3px 3px #000b); transition: left .55s cubic-bezier(.2,.7,.15,1), top .55s cubic-bezier(.2,.7,.15,1), opacity .18s; }
 .quick-start-cursor.visible { visibility: visible; opacity: 1; }
 .quick-start-cursor svg { display: block; width: 25px; height: 31px; fill: var(--text); stroke: var(--bg); stroke-width: 1.7; transform: rotate(-12deg); transform-origin: 2px 2px; transition: transform .16s; }
