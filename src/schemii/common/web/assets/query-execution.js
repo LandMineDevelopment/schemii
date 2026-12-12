@@ -50,7 +50,11 @@ export async function readExecution(response, { maximumRows = 100, timeoutMs = 9
   };
   signal?.addEventListener("abort", cancel, { once: true });
   const timeout = setTimeout(() => { timedOut = true; cancel(); }, timeoutMs);
-  const notify = () => { if (!finished && !globalThis.document?.hidden) onActivity({ ...activity, elapsedMs: Date.now() - started }); };
+  const notify = () => {
+    if (finished || controller.signal.aborted || globalThis.document?.hidden) return;
+    const phase = execution.status === "succeeded" ? "fetching" : execution.status;
+    onActivity({ phase, ...activity, elapsedMs: Date.now() - started });
+  };
   const monitor = async () => {
     if (monitoring || controller.signal.aborted || globalThis.document?.hidden) return;
     monitoring = true;
@@ -99,7 +103,7 @@ export async function readExecution(response, { maximumRows = 100, timeoutMs = 9
     // A successful receipt can still own a lazy cursor; closing the result
     // releases the connection even when only the first preview page was read.
     // Cancellation can race receipt publication. Release either set once.
-    const retained = [...execution.results || [], ...cancelled?.results || []];
+    const retained = [...(execution.results || []), ...(cancelled?.results || [])];
     for (const id of new Set(retained.map(item => item.id))) {
       try { await requestJson(`${base}/results/${id}`, { method: "DELETE" }); }
       catch { if (output) output.cleanupWarning = "Preview loaded, but releasing its database snapshot could not be confirmed."; }

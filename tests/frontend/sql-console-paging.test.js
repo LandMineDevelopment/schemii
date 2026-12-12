@@ -91,7 +91,7 @@ function fixture(t, ids = ["one"], { withQueries = false } = {}) {
   const console = createSqlConsole({
     api, results, resultTabs, runButton, draft, queryTabs, initialDraft: draft.value,
     cancelButton: document.createElement("button"), editorStatus: document.createElement("p"),
-    getWorkspace: () => workspace, onError: error => errors.push(error), onPaneRequest: pane => panes.push(pane),
+    getWorkspace: () => workspace, showToast() {}, onError: error => errors.push(error), onPaneRequest: pane => panes.push(pane),
   });
   console.syncWorkspace(workspace);
   const frame = async () => {
@@ -207,11 +207,9 @@ test("a failed first page retries explicitly, then stops if the result is gone",
   assert.equal(f.submissions.length, 1);
 });
 
-test("an inactive result fetches only on selection and keeps its error and retry local", async t => {
+test("an inactive first page keeps its error and retry off the successful result", async t => {
   const f = fixture(t, ["one", "other"]);
-  const requested = [];
   f.api.getConsoleResultPage = async (_, execution, id) => {
-    requested.push(id);
     if (id === "other") throw new Error("Second page unavailable");
     return page(id);
   };
@@ -219,10 +217,7 @@ test("an inactive result fetches only on selection and keeps its error and retry
   assert.deepEqual(f.errors, []);
   assert.deepEqual(f.rows(), ["one"]);
   assert.match(f.activity(), /^succeeded/);
-  assert.deepEqual(requested, ["one"]);
   f.tab(1);
-  await settle();
-  assert.deepEqual(requested, ["one", "other"]);
   assert.match(f.results.textContent, /Second page unavailable/);
   assert.match(f.activity(), /^failed/);
   assert.ok(f.button("Retry result page"));
@@ -461,24 +456,30 @@ test("back-to-back result arrow keys follow the focused tab in the same frame", 
   assert.deepEqual(f.rows(), ["one"]);
 });
 
-test("paging follows the selected tab once, reuses its grid and closes even unseen results", async t => {
+test("Run all fetches in order across tab changes, reuses grids and releases every result once", async t => {
   const f = fixture(t, ["one", "two", "three", "four"]);
   const first = [], closed = [];
+  let finishSecond;
   const get = f.api.getConsoleResultPage;
   f.api.getConsoleResultPage = (...args) => {
     if (!args[3]) first.push(args[2]);
+    if (args[2] === "two") return new Promise(resolve => { finishSecond = resolve; });
     return get(...args);
   };
   f.api.closeConsoleResult = async (_, execution, id) => closed.push(id);
-  await f.run();
+  const run = f.run();
+  await settle();
   const grid = f.results.querySelector("tbody");
-  await f.scroll();
-  f.tab(1);
   f.tab(2);
-  assert.deepEqual(first, ["one"]);
+  assert.deepEqual(first, ["one", "two"]);
+  finishSecond(page("two"));
+  await run;
+  assert.deepEqual(first, ["one", "two", "three", "four"]);
+  f.tab(0);
+  await f.scroll();
+  f.tab(2);
   f.requests[0].resolve(page("last"));
   await settle();
-  assert.deepEqual(first, ["one", "three"]);
   assert.deepEqual(f.rows(), ["three"]);
   f.tab(0);
   assert.equal(f.results.querySelector("tbody"), grid);
@@ -510,4 +511,52 @@ test("a burst of edits flushes the latest draft on hide and before leaving the w
   f.console.syncWorkspace(null);
   assert.deepEqual(saved, [["schemii.sql.queries.ws", "SELECT 2"], ["schemii.sql.queries.ws", "SELECT 3"]]);
   assert.equal(f.polls.length, 0);
+});
+
+test("hidden status checks resume once, back off and release the pending wait on Stop", async t => {
+  const f = fixture(t);
+  const running = { id: "execution", status: "running" };
+  let checks = 0, stopped = false;
+  f.api.getConsoleExecution = async () => {
+    checks++;
+    return stopped ? { ...running, status: "cancelled" } : running;
+  };
+  f.api.cancelConsoleExecution = async () => { stopped = true; return running; };
+  await f.console.run();
+  const initial = f.polls[0].delay;
+  document.hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(f.polls.length, 1);
+  assert.ok(f.polls[0].delay > initial);
+  document.hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(f.polls.length, 1);
+  assert.equal(f.polls[0].delay, 0);
+  await f.poll();
+  assert.ok(f.polls[0].delay > initial);
+  const stale = f.polls[0].callback;
+  await f.console.cancel();
+  await stale();
+  await settle();
+  assert.equal(checks, 2);
+  assert.equal(f.polls.length, 0);
+  assert.match(f.activity(), /^cancelled/);
+  assert.deepEqual(f.errors, []);
+});
+
+test("reconnecting to the same running status removes the failure without resubmitting", async t => {
+  const f = fixture(t);
+  const complete = f.api.getConsoleExecution;
+  f.api.getConsoleExecution = async () => { throw new Error("offline"); };
+  await f.run();
+  const reconnect = f.button("Reconnect to execution");
+  f.api.getConsoleExecution = async () => ({ id: "execution", status: "running" });
+  reconnect.click();
+  await settle();
+  assert.match(f.results.textContent, /PostgreSQL is executing/);
+  assert.equal(f.button("Reconnect to execution"), undefined);
+  f.api.getConsoleExecution = complete;
+  await f.poll();
+  assert.deepEqual(f.rows(), ["one"]);
+  assert.equal(f.submissions.length, 1);
 });

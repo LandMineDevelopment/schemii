@@ -286,7 +286,6 @@ export function createSqlConsole({
     operationExecutionId = null;
     updateControls();
     displayTabInfo(selectedTab(activeQuery()));
-    paging.loadSelected();
   }
 
   function ownsActivity(watch) {
@@ -388,7 +387,6 @@ export function createSqlConsole({
         if (visible !== tab) {
           displayTabInfo(visible);
           if (visible?.page?.nextCursor) paging.check();
-          else paging.loadSelected();
         }
       }
     }
@@ -913,7 +911,6 @@ export function createSqlConsole({
     if (!tab) return renderIdle();
     resultStrip(query.resultTabs, query.activeResultTabId);
     displayResult(tab);
-    paging.loadSelected();
   }
 
   async function loadSettings(runGeneration) {
@@ -1002,12 +999,19 @@ export function createSqlConsole({
     query.resultTabs.push(...newTabs);
     query.activeResultTabId = newTabs[0]?.id || query.activeResultTabId;
     renderResults();
-    // Each retained cursor is forward-only. Read just the selected result.
-    // Other tabs request their own first page when selected.
-    const first = newTabs[0];
-    if (first) await paging.first(first);
-    if (runGeneration !== generation || execution.status !== "succeeded") return;
-    finishElapsed(first?.pageError ? "Stopped after" : first?.page ? "Time to first results" : "Finished in");
+    // PostgreSQL can first evaluate a managed SELECT at FETCH. Visit every
+    // live cursor in order, even when a different tab is visible. The view
+    // builds a grid only for the selected tab.
+    for (const tab of newTabs) {
+      await paging.first(tab);
+      if (runGeneration !== generation) return;
+      if (elapsedTimer.running && execution.status === "succeeded" && tab.page && !tab.pageError) {
+        finishElapsed("Time to first results");
+      }
+    }
+    if (elapsedTimer.running && execution.status === "succeeded") {
+      finishElapsed(newTabs.some(tab => tab.pageError) ? "Stopped after" : "Finished in");
+    }
   }
 
   async function refreshTransaction(current, expectedGeneration) {
@@ -1029,10 +1033,12 @@ export function createSqlConsole({
   }
 
   function schedulePoll(runGeneration, attempt) {
-    cancelPoll = scheduleExecutionPoll(attempt, () => {
+    const cancel = scheduleExecutionPoll(attempt, () => {
+      if (cancelPoll !== cancel) return;
       cancelPoll = null;
       return poll(runGeneration, attempt + 1);
     });
+    cancelPoll = cancel;
   }
 
   async function poll(runGeneration, attempt = 0) {
@@ -1048,7 +1054,9 @@ export function createSqlConsole({
       const changed = execution.status !== receipt.status;
       execution = receipt;
       if (executionActive(receipt)) {
-        if (changed) renderExecutionState();
+        // An explicit reconnect (attempt zero) replaces the error panel
+        // even when the last known status still matches the new receipt.
+        if (changed || attempt === 0) renderExecutionState();
         schedulePoll(runGeneration, attempt);
         return;
       }
@@ -1096,7 +1104,6 @@ export function createSqlConsole({
         busy = false;
         updateControls();
         if (selectedTab(activeQuery())?.page?.nextCursor) paging.check();
-        else paging.loadSelected();
       }
     }
   }
@@ -1277,11 +1284,12 @@ export function createSqlConsole({
 
   async function releaseExecution(previousWorkspaceId, previousExecution) {
     if (!previousWorkspaceId || !previousExecution) return;
-    // Terminal results are owned and released by their tabs. An abandoned
-    // reservation can finish during cancellation and return new handles.
-    if (previousExecution.sessionId || !executionActive(previousExecution)) return;
+    if (previousExecution.sessionId) return;
     try {
-      const receipt = await api.cancelConsoleExecution(previousWorkspaceId, previousExecution.id);
+      // A reservation can finish during cancellation and return new handles.
+      const receipt = executionActive(previousExecution)
+        ? await api.cancelConsoleExecution(previousWorkspaceId, previousExecution.id)
+        : previousExecution;
       await Promise.all((receipt?.results ?? previousExecution.results ?? []).map(summary => (
         api.closeConsoleResult(previousWorkspaceId, previousExecution.id, summary.id)
       )));
@@ -1402,7 +1410,7 @@ export function createSqlConsole({
       transaction = null;
       busy = false;
       mode = "managed_read";
-      void releaseExecution(previousWorkspaceId, previousExecution);
+      if (executionActive(previousExecution)) void releaseExecution(previousWorkspaceId, previousExecution);
       void Promise.all(previousQueries.map(query => releaseResultTabs(previousWorkspaceId, query.resultTabs)));
       void rollbackAbandonedTransaction(previousWorkspaceId, previousTransaction);
       renderIdle();
@@ -1485,7 +1493,7 @@ export function createSqlConsole({
     activeQueryId = queries[0].id;
     draft.value = value;
     persistDraft();
-    void releaseExecution(workspaceId, previousExecution);
+    if (executionActive(previousExecution)) void releaseExecution(workspaceId, previousExecution);
     void rollbackAbandonedTransaction(workspaceId, previousTransaction);
     renderIdle();
     renderQueryTabs();

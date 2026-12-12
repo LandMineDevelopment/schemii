@@ -90,9 +90,11 @@ test("terminal commit or rollback is separated from preceding transaction work",
 test("indexed edits resume only at an unchanged parsed boundary and track native offsets", () => {
   const index = createStatementIndex();
   const first = "SELECT $tag$🗂;value$tag$;";
+  const prefix = index(first + " SELECT 1", first.length + 9)[0];
+  assert.equal(index(first + " SELECT 12", first.length + 10)[0], prefix);
   for (const source of [first, first + " SELECT 1", first + " SELECT 1; SELECT 2",
     first + " /* a; /* nested */ b */ SELECT 3", "SELECT 'a; b; c", "SELECT 'a; b'; SELECT 4", " ; "]) {
-    assert.deepEqual(index(source, source.length), sqlStatementRanges(source));
+    assert.deepEqual(index(source, source.length), sqlStatementRanges(source).map(({ start, end }) => ({ start, end })));
     for (let i = 0; i <= source.length; i++) {
       assert.equal(sqlForRun(source, i, i, { index }), sqlForRun(source, i));
     }

@@ -9,7 +9,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
   }
 
   async function first(tab) {
-    if (tab.loadingFirst || tab.page && !tab.pageError) return;
+    if (tab.loadingFirst || (tab.page && !tab.pageError) || !isCurrent(tab)) return;
     tab.loadingFirst = true;
     if (tab.pageError) {
       tab.pageError = null;
@@ -74,9 +74,5 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
     await more(tab);
     if (isCurrent(tab) && tab === activeTab() && hasNext()) loader.check();
   }
-  function loadSelected() {
-    const tab = activeTab();
-    if (tab?.kind === "result" && !tab.page && !tab.pageError && available()) void first(tab);
-  }
-  return { first, check: loader.check, retry, loadSelected };
+  return { first, check: loader.check, retry };
 }

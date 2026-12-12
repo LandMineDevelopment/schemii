@@ -45,11 +45,12 @@ function trimmedRange(source, start, end) {
   let last = end;
   while (first < last && space.test(source[first])) first += 1;
   while (last > first && space.test(source[last - 1])) last -= 1;
-  return first < last ? { start: first, end: last, sql: source.slice(first, last) } : null;
+  return first < last ? { start: first, end: last } : null;
 }
 
 export function sqlStatementRanges(source) {
-  return scan(String(source ?? ""), 0, []);
+  const sql = String(source ?? "");
+  return scan(sql, 0, []).map(({ start, end }) => ({ start, end, sql: sql.slice(start, end) }));
 }
 
 function scan(sql, start, ranges) {
@@ -154,31 +155,36 @@ function precedingIndex(ranges, cursor) {
   return low - 1;
 }
 
-// Keep one draft per editor. Resume only after a previously parsed delimiter
+// Cache offsets only so slices cannot retain earlier versions of a large
+// draft. Resume only after a previously parsed delimiter
 // whose entire prefix is unchanged. An edit can change quoting to EOF.
 export function createStatementIndex() {
-  let previous = "", ranges = [];
+  const ranges = [];
+  let previous = "";
   return (source, cursor) => {
     if (source === previous) return ranges;
     let keep = precedingIndex(ranges, cursor) + 1;
-    if (keep && ranges[keep - 1].end >= cursor) keep--;
-    const end = ranges[keep - 1]?.end;
-    if (!keep || previous[end] !== ";" || !source.startsWith(previous.slice(0, end + 1))) keep = 0;
+    // When appending to an unterminated statement the new caret is past
+    // its old end. Restart at the preceding delimiter in that case too.
+    if (keep && ranges[keep - 1].end >= Math.min(cursor, previous.length)) keep--;
+    const end = keep ? previous.indexOf(";", ranges[keep - 1].end) : -1;
+    if (end < 0 || !source.startsWith(previous.slice(0, end + 1))) keep = 0;
     ranges.length = keep;
     previous = source;
     return scan(source, keep ? end + 1 : 0, ranges);
   };
 }
 
-export function sqlForRun(source, selectionStart, selectionEnd, { all = false, index = sqlStatementRanges } = {}) {
+export function sqlForRun(source, selectionStart, selectionEnd, { all = false, index } = {}) {
   const sql = String(source ?? "");
   if (all) return sql.trim();
   const start = Number.isInteger(selectionStart) ? selectionStart : 0;
   const end = Number.isInteger(selectionEnd) ? selectionEnd : start;
   if (start !== end) return sql.slice(Math.min(start, end), Math.max(start, end)).trim();
 
-  const ranges = index(sql, start);
-  return ranges[Math.max(0, precedingIndex(ranges, start))]?.sql ?? "";
+  const ranges = index ? index(sql, start) : scan(sql, 0, []);
+  const range = ranges[Math.max(0, precedingIndex(ranges, start))];
+  return range ? sql.slice(range.start, range.end) : "";
 }
 
 export function transactionTerminalAction(source) {

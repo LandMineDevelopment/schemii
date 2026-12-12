@@ -46,7 +46,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       element("p", { text: "Runs this SQL in your current database session. SQL options determine the file format. Your transaction stays under your control." }),
       details, element("label", { text: "Input file for COPY FROM STDIN" }, [file]), status, browserLink, elapsed, error,
     ]), element("footer", { className: "ui-dialog__actions" }, [upload, download, stop, close]));
-  let busy = false, controller = null, transferred = 0, poll = null, polling = null;
+  let busy = false, controller = null, stopping = null, transferred = 0, poll = null, polling = null;
   let resolveClosed;
   const closed = new Promise(resolve => { resolveClosed = resolve; });
   const timer = createElapsedTimer({ onTick: value => { elapsed.textContent = `${formatElapsed(value)}${transferred ? ` · ${transferred.toLocaleString()} bytes` : ""}`; } });
@@ -104,7 +104,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       clearInterval(poll); poll = null; timer.stop(); controller = null; browserLink.hidden = true; stop.hidden = true;
       // A progress sample may predate completion. Always finish on a fresh
       // session view before enabling another transfer.
-      await polling;
+      await Promise.allSettled([polling, stopping]);
       await refresh().catch(failure => { error.textContent += ` Could not refresh session status: ${failure.message}`; });
       setBusy(false);
     }
@@ -133,11 +133,15 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
     }
   }
   stop.onclick = async () => {
+    const transfer = controller;
+    if (!transfer || stopping) return;
     stop.disabled = true; status.textContent = "Stopping COPY…";
     try {
-      await requestJson(`${base}/cancel`, { method: "POST" });
-      controller?.abort();
+      stopping = requestJson(`${base}/cancel`, { method: "POST" });
+      await stopping;
+      transfer.abort();
     } catch (failure) { error.textContent = failure.message; stop.disabled = false; onError(failure); }
+    finally { stopping = null; }
   };
   upload.onclick = () => perform("upload"); download.onclick = () => perform("download");
   close.onclick = () => dialog.close();
