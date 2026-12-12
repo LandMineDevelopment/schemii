@@ -341,7 +341,13 @@ test("a failed transcript read after approval resumes inline without approving t
   await page.route("**/api/v1/schemii/ai/chats/*/messages", route => route.fulfill({
     status: 503, json: { error: { message: "Transcript unavailable" } },
   }), { times: 1 });
-  await turn.getByRole("button", { name: "Approve reads" }).click();
+  // Both clicks occur before the first proposal lookup can resolve.
+  const locked = await turn.getByRole("button", { name: "Approve reads" }).evaluate(button => {
+    button.click();
+    button.click();
+    return button.disabled && button.parentElement.querySelector("[data-dismiss]").disabled;
+  });
+  expect(locked).toBe(true);
   const retry = page.locator("#ai-assistant-notice").getByRole("button", { name: "Retry" });
   await expect(retry).toBeVisible();
   await expect(turn.getByRole("button", { name: "Approve reads" })).toHaveCount(0);
@@ -359,11 +365,15 @@ test("a failed transcript read after approval resumes inline without approving t
 test("a failed send respects a replacement draft that was typed and cleared", async ({ page, request }) => {
   const activeWorkspace = await workspace(request);
   await assistantFixture(page, request, activeWorkspace.id);
+  await page.route("**/api/v1/schemii/ai/chats/*/messages", route => route.fulfill({ json: { messages: [
+    { id: "prior", turnId: "previous", role: "assistant", sequence: 1, text: "Earlier successful answer", createdAt: new Date().toISOString() },
+  ] } }), { times: 1 });
   await page.goto(`/?workspace=${activeWorkspace.id}`);
   await page.getByRole("button", { name: "AI schema assistant" }).click();
   await expect(page.locator("#ai-assistant-status")).toHaveText("Ready");
   const input = page.locator("#ai-assistant-input");
   await page.route("**/api/v1/schemii/ai/chats/*/messages", async route => {
+    await expect(page.locator("#ai-assistant-body > #ai-assistant-activity .ai-run")).toBeVisible();
     await input.fill("New draft");
     await input.clear();
     await route.fulfill({ status: 503, json: { error: { message: "Send failed" } } });
@@ -371,6 +381,8 @@ test("a failed send respects a replacement draft that was typed and cleared", as
   await input.fill("Original question");
   await input.press("Enter");
   await expect(page.locator("#ai-assistant-notice")).toContainText("Send failed");
+  await expect(page.locator("#ai-assistant-body .ai-run")).toHaveCount(0);
+  await expect(page.getByText("Earlier successful answer")).toBeVisible();
   await expect(input).toHaveValue("");
 });
 

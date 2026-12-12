@@ -1,6 +1,7 @@
 @import url("/assets/common/ai-permissions.css");
 @import url("/assets/common/ai-chat.css");
 
+.ai-assistant__body > .ai-assistant__activity { margin-top: 15px; }
 .ai-proposal p.ai-warning, .ai-operation p:is(.ai-warning, .ai-freshness), .ai-proposal-review .ai-warning { color: var(--warning); line-height: 1.5; }
 .ai-operation__result:empty { display: none; }
 .ai-query-result { max-height: 230px; }

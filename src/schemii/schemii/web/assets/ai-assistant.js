@@ -306,8 +306,8 @@ function renderTimeline(messages, proposals, operations) {
 
 function placeActivity() {
   if (!elements.activity || !elements.messages) return;
-  const turnId = activityRun?.turnId;
-  const group = turns.get(turnId)?.section || elements.messages.lastElementChild;
+  // Until the accepted turn appears in the transcript, progress belongs below it.
+  const group = turns.get(activityRun?.turnId)?.section;
   const destination = group?.querySelector(".ai-turn__activity") || elements.body;
   if (elements.activity.parentElement !== destination) destination.append(elements.activity);
 }
@@ -356,15 +356,21 @@ function renderActivity() {
   }
 }
 
+function clearActivity() {
+  globalThis.clearInterval(elapsedTimer); elapsedTimer = null;
+  activityRun = null;
+  renderActivity();
+}
+
 function resetConversation() {
   globalThis.clearTimeout(pollTimer);
-  globalThis.clearInterval(elapsedTimer); elapsedTimer = null;
+  clearActivity();
   progressPollFailures = 0;
-  activitySequence = 0; activityRun = null; streamingResponse = null;
+  activitySequence = 0; streamingResponse = null;
   resultContextOperationId = null;
   turns.clear(); timelineMessages = [];
   elements.messages.replaceChildren();
-  renderActivity(); renderAttachment();
+  renderAttachment();
 }
 
 function escapeHtml(value) {
@@ -1131,7 +1137,7 @@ elements.form?.addEventListener("submit", async event => {
       showRefreshFailure("Message sent. Refresh to check the current turn.");
     } else {
       if (revision === draftRevision && !elements.input.value) elements.input.value = draft;
-      finishActivity("failed"); showError(error);
+      clearActivity(); showError(error);
     }
   }
   finally { sending = false; updateContextControls(); }
@@ -1223,17 +1229,47 @@ elements.historyList?.addEventListener("click", async event => {
   } catch (error) { showError(error); }
 });
 
-elements.body?.addEventListener("click", async event => {
-  const batchReview = event.target.closest("[data-review-batch]");
-  if (batchReview) {
-    try {
-      const list = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/proposals`);
-      const proposals = list.proposals.filter(item => item.status === "pending" && item.turnId === batchReview.dataset.reviewBatch);
-      if (proposals.length < 2) { await refresh(); return; }
-      openProposalBatchReview(proposals);
-    } catch (error) { showError(error); }
-    return;
+const decisionSelector = "[data-apply], [data-dismiss], [data-review-batch]";
+
+async function handleProposalAction(button) {
+  if (!chat || loadFailed || button.disabled) return;
+  const chatId = chat.id;
+  // Single and batch decisions share the same chat revision. Lock before looking it up.
+  const controls = elements.messages.querySelectorAll(decisionSelector);
+  for (const control of controls) control.disabled = true;
+  try {
+    const list = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/proposals`);
+    if (chat?.id !== chatId || !button.isConnected) return;
+    const pending = list.proposals.filter(item => item.status === "pending");
+    if (button.hasAttribute("data-review-batch")) {
+      const batch = pending.filter(item => item.turnId === button.dataset.reviewBatch);
+      if (batch.length < 2) await refresh();
+      else openProposalBatchReview(batch);
+      return;
+    }
+    const id = button.closest("[data-proposal-id]").dataset.proposalId;
+    const proposal = pending.find(item => item.id === id);
+    if (!proposal) return;
+    const path = `/api/v1/schemii/ai/chats/${chatId}/proposals/${proposal.id}`;
+    if (button.hasAttribute("data-dismiss")) {
+      await requestJson(path, { method: "DELETE" });
+    } else if (proposal.actionType === "data_read") {
+      await requestJson(`${path}/executions`, { method: "POST", body: { expectedChatRevision: chat.revision, expectedProposalRevision: proposal.revision, proposalDigest: proposal.digest, confirmed: true } });
+    } else {
+      openProposalReview(proposal);
+      return;
+    }
+    await refreshAfterDecision(chatId);
+  } catch (error) {
+    if (chat?.id === chatId && !loadFailed) showError(error);
+  } finally {
+    for (const control of controls) control.disabled = false;
   }
+}
+
+elements.body?.addEventListener("click", async event => {
+  const decision = event.target.closest(decisionSelector);
+  if (decision) return handleProposalAction(decision);
   const continueTurn = event.target.closest("[data-continue-turn]");
   if (continueTurn) {
     continueTurn.disabled = true;
@@ -1244,7 +1280,7 @@ elements.body?.addEventListener("click", async event => {
     } catch (error) { showError(error); continueTurn.disabled = false; }
     return;
   }
-  const proposalCard = event.target.closest("[data-proposal-id]"); const operationCard = event.target.closest("[data-operation-id]");
+  const operationCard = event.target.closest("[data-operation-id]");
   const cancelTurn = event.target.closest("[data-cancel-turn]");
   if (cancelTurn) {
     cancelTurn.disabled = true;
@@ -1255,24 +1291,6 @@ elements.body?.addEventListener("click", async event => {
   if (operationCard && event.target.closest("[data-show-result]")) { await showQueryResult(operationCard.dataset.operationId); return; }
   if (operationCard && event.target.closest("[data-open-console]")) {
     const list = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/proposals`); const proposal = list.proposals.find(item => item.id === operationCard.dataset.proposalId); if (proposal?.details?.sql) openConsole(proposal.details.sql); return;
-  }
-  if (!proposalCard || operationCard) return;
-  const chatId = chat.id;
-  try {
-    const list = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/proposals`);
-    const proposal = list.proposals.find(item => item.id === proposalCard.dataset.proposalId);
-    if (chat?.id !== chatId || proposal?.status !== "pending") return;
-    if (event.target.closest("[data-dismiss]")) { await requestJson(`/api/v1/schemii/ai/chats/${chatId}/proposals/${proposal.id}`, { method: "DELETE" }); await refreshAfterDecision(chatId); return; }
-    if (!event.target.closest("[data-apply]")) return;
-    if (proposal.actionType === "data_read") {
-      event.target.closest("[data-apply]").disabled = true;
-      await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/proposals/${proposal.id}/executions`, { method: "POST", body: { expectedChatRevision: chat.revision, expectedProposalRevision: proposal.revision, proposalDigest: proposal.digest, confirmed: true } });
-      await refreshAfterDecision(chatId); return;
-    }
-    openProposalReview(proposal);
-  } catch (error) {
-    const apply = proposalCard.querySelector("[data-apply]"); if (apply) apply.disabled = false;
-    showError(error);
   }
 });
 
