@@ -217,6 +217,29 @@ def test_schema_discovery_after_empty_public_in_reopened_source_chat(setup, monk
     assert all(not {"result", "action", "page", "executionId"} & item.keys() for item in saved["activity"])
 
 
+def test_approval_after_restart_keeps_only_fresh_schema_names_in_provider_context(setup, monkeypatch):
+    api, model, catalog, _ = setup
+    service = api.app.state.schemoo_ai
+    args = {"connectionId": model["connectionId"]}
+    catalog["tables"][0]["name"] = "unrelated_table_snapshot"
+    monkeypatch.setattr(service.services.postgres, "list_namespaces",
+        lambda connection: [PostgresNamespace(name="Sales EU", system=False)])
+    batch = call({"operation": "catalog", "args": {**args, "namespace": "public"}},
+                 {"operation": "list_namespaces", "args": args})
+    service.runtime = FakeRuntime([batch, PiReply("Found one schema.", ())])
+    chat = create(api, model)
+    url = f"/api/v1/schemoo/ai/chats/{chat['id']}"
+    api.post(url + "/messages", json={"text": "Inspect public and list schemas.", "expectedRevision": chat["revision"]})
+    pending = api.get(url).json()
+    service.continuations.clear()  # Pending approval survives a restart, native tool history does not.
+    assert api.post(url + "/approval", json={"approved": True, "pendingId": pending["pending"]["id"],
+        "expectedRevision": pending["revision"]}).status_code == 202
+    resumed = service.runtime.requests[-1][-1]["content"]
+    assert "Sales EU" in resumed and "unrelated_table_snapshot" not in resumed
+    saved = api.get(url).json()
+    assert saved["status"] == "idle" and "Sales EU" not in str(saved)
+
+
 @pytest.mark.parametrize("bound,operation,mode", [
     (False, "list_namespaces", "ask"), (False, "catalog", "automatic"),
     (True, "list_namespaces", "automatic"), (True, "catalog", "ask"),

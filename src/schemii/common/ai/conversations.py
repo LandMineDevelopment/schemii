@@ -500,15 +500,24 @@ class Conversations:
                     cached=self.continuations.pop((owner,chat_id),None)
                 result,used_rows=self._execute(owner,chat_id,turn_id,approved_actions,approved=True)
                 sensitive |= used_rows
-                summary=json.dumps({"notice":"The user declined the action batch. Do not retry it without a new request." if rejected else
-                    "Server execution receipts for the approved batch. Do not repeat completed actions.","results":result},default=str)
                 if cached:
+                    summary=json.dumps({"notice":"The user declined the action batch. Do not retry it without a new request." if rejected else
+                        "Server execution receipts for the approved batch. Do not repeat completed actions.","results":result},default=str)
                     continuation=cached[1]
                     messages=continuation["messages"]
                     for call in continuation["calls"]:
                         messages.append({"role":"toolResult","toolCallId":call["id"],"toolName":call["name"],"content":[{"type":"text","text":summary if call["index"] == continuation["index"] else "This additional call was not executed. Resubmit it if still necessary."}],"isError":rejected,"timestamp":int(time.time()*1000)})
                 else:
-                    summary = json.dumps(bounded_tool_receipt({"results":result}),default=str)
+                    receipt = bounded_tool_receipt({"results": result})
+                    if self.product == "schemoo" and not rejected:
+                        # Only this approval's fresh, bounded schema metadata belongs
+                        # in the resumed request. Keep other results compacted.
+                        for item in result:
+                            listing = item.get("result")
+                            if item["operation"] == "list_namespaces" and isinstance(listing, dict) and "namespaces" in listing:
+                                receipt.setdefault("list_namespaces", []).append({key: listing[key] for key in (
+                                    "connectionId", "connectionRevision", "namespaces", "truncated")})
+                    summary = json.dumps(receipt, default=str)
                     summary += " These are server receipts for the reviewed batch; do not repeat completed actions. Earlier transient results were discarded. Rerun reads if needed and tell the user data may have changed."
                     if rejected: summary += " The user declined this batch. Do not retry without a new user request."
                     messages.append({"role":"user","content":summary+" Answer the user's original question; fetch result pages if needed.","timestamp":int(time.time()*1000)})
