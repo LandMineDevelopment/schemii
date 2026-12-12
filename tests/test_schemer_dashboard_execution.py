@@ -537,3 +537,107 @@ def test_mounted_stalled_previews_drain_then_recheck_grants(planning_source, mon
         assert gate.workers.borrowed_tokens == gate.cleanup.borrowed_tokens == 0
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("planning_source", ["managed"], indirect=True)
+@pytest.mark.parametrize("change", ["blocked", "revision", "before_delivery", "between_chunks"])
+def test_author_source_stays_bound_through_fetch_and_delivery(planning_source, monkeypatch, change):
+    import asyncio
+    from threading import Event
+
+    from schemii.common.api.errors import ApiProblem
+    from schemii.common.connections.models import PostgresConnectionUpdate, SCHEMII_CONNECTION_OWNER_ID
+    from schemii.schemer.access import prepare_dashboard
+    from schemii.schemer.service import _execute
+    from schemii.schemer.streaming import response
+
+    source = planning_source
+    _, scoped, _ = prepare_dashboard(source.request, "viewer", source.dashboard.id)
+    console, plan = source.console, {"sql": "SELECT 1"}
+    fetching, resume = Event(), Event()
+    page, cancel, close = console.page, console.cancel, console.close_result
+
+    def fetch(*args):
+        result = page(*args)
+        if change in {"blocked", "revision"}:
+            fetching.set()
+            assert resume.wait(2)
+        return result
+
+    def interrupt(*args):
+        cancel(*args)
+        resume.set()
+
+    def finish(*args):
+        close(*args)
+        if change == "before_delivery":
+            source.state["granted"] = False
+
+    monkeypatch.setattr(console, "page", fetch)
+    monkeypatch.setattr(console, "cancel", interrupt)
+    monkeypatch.setattr(console, "close_result", finish)
+
+    async def run():
+        if change == "between_chunks":
+            report = response(scoped, "viewer", source.model, [{"tileId": "people", "plan": plan}], export=True)
+            chunks = []
+            async def send(message):
+                if message.get("body"):
+                    chunks.append(message["body"])
+                    source.state["granted"] = False
+            with pytest.raises(RuntimeError, match="removed"):
+                await report.stream_response(send)
+            assert len(chunks) == 1
+            assert report.budget.active == report.budget.reserved == 0
+            return
+
+        work = asyncio.create_task(_execute(scoped, "viewer", source.model, plan, 10, None))
+        try:
+            if change in {"blocked", "revision"}:
+                assert await asyncio.to_thread(fetching.wait, 2)
+                if change == "blocked":
+                    source.state["granted"] = False  # Only the polling check can unblock the worker.
+                else:
+                    source.services.connections.update(SCHEMII_CONNECTION_OWNER_ID, source.profile.id,
+                        PostgresConnectionUpdate(expected_revision=1, name="Rotated"))
+                    resume.set()
+            with pytest.raises(ApiProblem) as error:
+                await work
+            assert error.value.code == ("report_connection_changed" if change == "revision" else "report_access_revoked")
+        finally:
+            resume.set()
+
+    asyncio.run(run())
+    assert console.pages == ([None, "next"] if change == "before_delivery" else [None])
+    assert console.closed == ["result-0"]
+    if change == "blocked":
+        assert console.cancelled
+
+
+@pytest.mark.parametrize("planning_source", ["managed"], indirect=True)
+@pytest.mark.parametrize("change", ["grant", "revision"])
+def test_managed_author_rechecks_source_after_wait(planning_source, monkeypatch, change):
+    from contextlib import contextmanager
+
+    from schemii.common.api.errors import ApiProblem
+    from schemii.common.connections.models import PostgresConnectionUpdate
+    from schemii.schemer.access import prepare_dashboard
+
+    source = planning_source
+    _, scoped, _ = prepare_dashboard(source.request, "viewer", source.dashboard.id)
+    use = source.services.connections.use
+
+    @contextmanager
+    def delayed(owner, key):
+        if change == "grant":
+            source.state["granted"] = False
+        else:
+            source.services.connections.update(owner, key, PostgresConnectionUpdate(expected_revision=1, name="Rotated"))
+        with use(owner, key) as target:
+            yield target
+
+    monkeypatch.setattr(source.services.connections, "use", delayed)
+    with pytest.raises(ApiProblem) as error:
+        with scoped.connections.use("viewer", source.profile.id):
+            pytest.fail("A stale managed source was opened")
+    assert error.value.code == ("report_access_revoked" if change == "grant" else "report_connection_changed")
