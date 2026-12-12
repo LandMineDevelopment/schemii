@@ -185,7 +185,7 @@ def test_api_route_opens_the_unified_system_map_with_its_api_lens(api: TestClien
     assert "connect-src 'self'" in response.headers["content-security-policy"]
     assert '<script type="module" src="/assets/system-map.js"></script>' in response.text
     assert 'href="/assets/ui.css"' in response.text
-    assert 'href="/assets/api-map.css"' in response.text
+    assert 'href="/assets/api-map.css"' not in response.text
     assert 'href="/assets/system-map.css"' in response.text
     assert 'id="system-shell"' in response.text
     assert 'id="browse-select"' in response.text
@@ -220,7 +220,7 @@ def test_database_route_opens_the_same_unified_system_map(api: TestClient) -> No
     assert "connect-src 'self'" in response.headers["content-security-policy"]
     assert '<script type="module" src="/assets/system-map.js"></script>' in response.text
     assert 'href="/assets/ui.css"' in response.text
-    assert 'href="/assets/api-map.css"' in response.text
+    assert 'href="/assets/api-map.css"' not in response.text
     assert 'href="/assets/system-map.css"' in response.text
     assert 'id="system-shell"' in response.text
     assert 'id="entry-picker-trigger"' in response.text
@@ -475,7 +475,7 @@ def test_shared_frontend_entrypoints_use_the_csp_authorized_import_map(api: Test
 
     documents = [
         files("schemii.schemii").joinpath("web", name)
-        for name in ("index.html", "system-map.html", "api-map.html", "db-map.html")
+        for name in ("index.html", "system-map.html")
     ] + [
         files("schemii.schemoo").joinpath("web", "index.html"),
         files("schemii.common").joinpath("web", "assets", "pi-prototype.html"),
@@ -519,69 +519,24 @@ def test_available_products_share_one_navigation_contract() -> None:
     assert '{ id: "schemer", name: "Schemer", description: "Analytics dashboards", href: "/schemer" }' in navigation
 
 
-def test_api_map_uses_only_the_live_same_origin_openapi_contract() -> None:
-    map_source = (
-        files("schemii.schemii")
-        .joinpath("web", "assets", "api-map.js")
-        .read_text(encoding="utf-8")
-    )
+def test_map_assets_share_one_renderer_and_snapshot(api: TestClient) -> None:
+    for name in ("api-map", "db-map", "inspection-map", "system-graph"):
+        module = api.get(f"/assets/{name}.js")
+        assert module.status_code == 200
+        assert "document.createElement" not in module.text
+        assert "fetch(" not in module.text
+        assert "requestJson(" not in module.text
+    for name in ("detail-map", "source-inspection"):
+        assert api.get(f"/assets/{name}.js").status_code == 200
+    for retired in ("api-graph.js", "db-graph.js", "api-map.css", "db-map.css"):
+        assert api.get(f"/assets/{retired}").status_code == 404
 
-    assert 'fetch("/openapi.json"' in map_source
-    assert 'credentials: "same-origin"' in map_source
-    assert 'cache: "no-store"' in map_source
-    assert "http://" not in map_source
-    assert "https://" not in map_source
-
-
-def test_db_map_uses_only_same_origin_source_inspection() -> None:
-    map_source = (
-        files("schemii.schemii")
-        .joinpath("web", "assets", "db-map.js")
-        .read_text(encoding="utf-8")
-    )
-
-    assert 'fetchInspection("/_developer/database"' in map_source
-    assert 'fetchInspection("/_developer/routes"' in map_source
-    assert 'credentials: "same-origin"' in map_source
-    assert 'cache: "no-store"' in map_source
-    assert "http://" not in map_source
-    assert "https://" not in map_source
-
-
-def test_system_map_joins_only_same_origin_source_documents() -> None:
-    map_source = (
-        files("schemii.schemii")
-        .joinpath("web", "assets", "system-map.js")
-        .read_text(encoding="utf-8")
-    )
-
-    assert 'fetchDocument("/_developer/inspection"' in map_source
-    assert 'fetchDocument("/_developer/system"' not in map_source
-    assert 'fetchDocument("/_developer/routes"' not in map_source
-    assert 'fetchDocument("/_developer/database"' not in map_source
-    assert 'fetchDocument("/openapi.json"' not in map_source
-    assert 'credentials: "same-origin"' in map_source
-    assert 'cache: "no-store"' in map_source
-    assert "http://" not in map_source
-    assert "https://" not in map_source
-
-
-def test_api_map_route_stages_use_the_dense_summary_contract() -> None:
-    assets = files("schemii.schemii").joinpath("web", "assets")
-    map_source = assets.joinpath("api-map.js").read_text(encoding="utf-8")
-    map_styles = assets.joinpath("api-map.css").read_text(encoding="utf-8")
-
-    assert 'className: "stage-summary-heading"' in map_source
-    assert '"data-ui-tooltip-overflow": meta' in map_source
-    assert '"data-ui-tooltip-touch": "true"' in map_source
-    assert 'className: "stage-detail-section stage-body-section"' in map_source
-    assert 'textContent: `${item.mediaType} · contract shape`' in map_source
-    assert '"Transport parameters · none"' in map_source
-    assert ".stage-summary-heading { display: flex" in map_styles
-    assert ".route-stage { position: relative; display: block" in map_styles
-    assert ".stage-request .media-contract, .stage-response .media-contract" in map_styles
-    assert ".stage-link.ui-icon-button.compact" in map_styles
-    assert ".code-toolbar .ui-icon-button.compact" in map_styles
+    source = api.get("/assets/system-map.js").text
+    assert 'import { requestJson } from "#common/http.js"' in source
+    assert re.findall(r'requestJson\("([^"]+)"', source) == ["/_developer/inspection"]
+    assert "installProductNavigation" in source
+    assert "http://" not in source
+    assert "https://" not in source
 
 
 def test_frontends_share_the_visual_component_and_dock_pane_contract() -> None:
@@ -592,7 +547,6 @@ def test_frontends_share_the_visual_component_and_dock_pane_contract() -> None:
     compatibility_source = assets.joinpath("ui.js").read_text(encoding="utf-8")
     compatibility_styles = assets.joinpath("ui.css").read_text(encoding="utf-8")
     app_source = assets.joinpath("app.js").read_text(encoding="utf-8")
-    map_source = assets.joinpath("api-map.js").read_text(encoding="utf-8")
 
     assert "export class DockPane" in ui_source
     assert "export const ICONS" in ui_source
@@ -600,7 +554,6 @@ def test_frontends_share_the_visual_component_and_dock_pane_contract() -> None:
     assert '@import url("/assets/common/ui.css")' in compatibility_styles
     assert 'data-ui-dock-state="minimized"' in ui_styles
     assert "new DockPane" in app_source
-    assert map_source.count("new DockPane") == 1
     assert "getViewportInsets" in assets.joinpath("canvas.js").read_text(encoding="utf-8")
 
 
@@ -649,8 +602,7 @@ def test_frontends_use_explicit_shared_state_and_text_action_contracts() -> None
     web = files("schemii.schemii").joinpath("web")
     assets = web.joinpath("assets")
     index = web.joinpath("index.html").read_text(encoding="utf-8")
-    map_html = web.joinpath("api-map.html").read_text(encoding="utf-8")
-    map_source = assets.joinpath("api-map.js").read_text(encoding="utf-8")
+    map_html = web.joinpath("system-map.html").read_text(encoding="utf-8")
     common_assets = files("schemii.common").joinpath("web", "assets")
     ui_source = common_assets.joinpath("ui.js").read_text(encoding="utf-8")
     ui_styles = common_assets.joinpath("ui.css").read_text(encoding="utf-8")
@@ -661,8 +613,8 @@ def test_frontends_use_explicit_shared_state_and_text_action_contracts() -> None
     assert ".ui-state > span:first-child" not in ui_styles
     assert ".ui-state.loading > .ui-state__mark" in ui_styles
     assert 'class="ui-state__mark"' in index
-    assert map_html.count('class="ui-state__mark"') == 2
-    assert 'className: "swagger-link ui-button compact"' in map_source
+    assert 'class="ui-state__mark"' in map_html
+    assert 'href="/docs">Swagger</a>' in map_html
     assert index.count("ui-button compact") >= 20
 
 

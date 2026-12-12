@@ -1,86 +1,8 @@
-import {
-  createIconButton,
-  decorateIconControl,
-} from "./ui.js";
+import { element } from "#common/dom.js";
+import { createIconButton, decorateIconControl } from "#common/ui.js";
+import { sourceLocation } from "./inspection-map.js";
 
-function element(tag, { className = "", textContent = "", attrs = {} } = {}) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (textContent) node.textContent = textContent;
-  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
-  return node;
-}
-
-function asRecord(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-}
-
-function text(value, fallback = "") {
-  return typeof value === "string" && value.trim() ? value.trim() : fallback;
-}
-
-export function normalizeInspectedObject(value) {
-  const source = asRecord(value?.source);
-  const location = asRecord(value?.location);
-  const rawShape = asRecord(value?.dataShape);
-  const sourceText = typeof source.text === "string" ? source.text : "";
-  const allowedTokenKinds = new Set([
-    "plain", "comment", "string", "number", "operator", "keyword",
-    "definition", "decorator", "builtin",
-  ]);
-  const tokens = (Array.isArray(source.tokens) ? source.tokens : [])
-    .filter(item => Array.isArray(item) && item.length === 2 && allowedTokenKinds.has(item[0]) && typeof item[1] === "string")
-    .map(([kind, valueText]) => [kind, valueText]);
-  return {
-    id: text(value?.id),
-    name: text(value?.name, "Python object"),
-    qualname: text(value?.qualname),
-    module: text(value?.module),
-    kind: text(value?.kind, "object"),
-    dataShape: rawShape.kind === "object" ? {
-      kind: "object",
-      name: text(rawShape.name, text(value?.name, "Value")),
-      fields: (Array.isArray(rawShape.fields) ? rawShape.fields : []).map(rawField => {
-        const field = asRecord(rawField);
-        return {
-          name: text(field.name),
-          attribute: text(field.attribute, text(field.name)),
-          annotation: text(field.annotation, "Any"),
-          required: field.required === true,
-        };
-      }).filter(field => field.name),
-      truncated: rawShape.truncated === true,
-    } : null,
-    docstring: text(value?.docstring),
-    docstringTruncated: value?.docstringTruncated === true,
-    location: {
-      path: text(location.path),
-      sourceStartLine: Number.isInteger(location.sourceStartLine) ? location.sourceStartLine : null,
-      definitionLine: Number.isInteger(location.definitionLine) ? location.definitionLine : null,
-      endLine: Number.isInteger(location.endLine) ? location.endLine : null,
-    },
-    source: {
-      available: source.available === true,
-      sha256: text(source.sha256),
-      text: sourceText,
-      tokens: tokens.map(([, valueText]) => valueText).join("") === sourceText
-        ? tokens
-        : sourceText ? [["plain", sourceText]] : [],
-      truncated: source.truncated === true,
-    },
-  };
-}
-
-export function normalizeInspectionObjects(values) {
-  return new Map(
-    (Array.isArray(values) ? values : [])
-      .map(normalizeInspectedObject)
-      .filter(item => item.id)
-      .map(item => [item.id, item]),
-  );
-}
-
-export function temporaryIconState(button, { icon, label, className }, reset, duration = 1_500) {
+function temporaryIconState(button, { icon, label, className }, reset, duration = 1_500) {
   window.clearTimeout(button.__resetIconTimer);
   button.classList.remove("copied", "copy-failed");
   if (className) button.classList.add(className);
@@ -88,7 +10,7 @@ export function temporaryIconState(button, { icon, label, className }, reset, du
   button.__resetIconTimer = window.setTimeout(reset, duration);
 }
 
-export function copyButton(value, label = "Copy code") {
+function copyButton(value, label = "Copy code") {
   const button = createIconButton({
     icon: "copy",
     label,
@@ -113,7 +35,7 @@ export function copyButton(value, label = "Copy code") {
 function appendTokenSegments(code, segments) {
   for (const [kind, value] of segments) {
     if (kind === "plain") code.append(document.createTextNode(value));
-    else code.append(element("span", { className: `token token-${kind}`, textContent: value }));
+    else code.append(element("span", { className: `token token-${kind}`, text: value }));
   }
 }
 
@@ -165,7 +87,7 @@ function appendJsonTokens(code, sourceText) {
       ? /^\s*:/.test(remainder) ? "json-key" : "string"
       : value === "true" || value === "false" ? "boolean"
         : value === "null" ? "null" : "number";
-    code.append(element("span", { className: `token token-${kind}`, textContent: value }));
+    code.append(element("span", { className: `token token-${kind}`, text: value }));
     cursor = match.index + value.length;
   }
   code.append(document.createTextNode(sourceText.slice(cursor)));
@@ -182,18 +104,18 @@ function appendSqlTokens(code, sourceText) {
       : value.startsWith("'") ? "string"
         : value === "%s" ? "parameter"
           : /^\d/.test(value) ? "number" : "keyword";
-    code.append(element("span", { className: `token token-${kind}`, textContent: value }));
+    code.append(element("span", { className: `token token-${kind}`, text: value }));
     cursor = match.index + value.length;
   }
   code.append(document.createTextNode(sourceText.slice(cursor)));
 }
 
-export function codeBlock({ text: sourceText, tokens, label, language = "python", actions = [] }) {
+export function codeBlock({ text: sourceText, tokens, label, language = "python" }) {
   const wrapper = element("div", { className: `code-block code-${language}` });
   const toolbar = element("div", { className: "code-toolbar" });
   const toolbarActions = element("div", { className: "code-toolbar-actions ui-action-group" });
-  toolbarActions.append(...actions, copyButton(sourceText));
-  toolbar.append(element("span", { textContent: label }), toolbarActions);
+  toolbarActions.append(copyButton(sourceText));
+  toolbar.append(element("span", { text: label }), toolbarActions);
   const pre = element("pre");
   const code = element("code", { attrs: { "data-language": language } });
   if (language === "python") appendTokenSegments(code, tokens?.length ? tokens : [["plain", sourceText]]);
@@ -204,48 +126,23 @@ export function codeBlock({ text: sourceText, tokens, label, language = "python"
   return wrapper;
 }
 
-export function sourceLocation(object) {
-  return `${object.location.path}:${object.location.definitionLine || object.location.sourceStartLine || "?"}`;
-}
-
-export function sourceDefinitionContent(object, { toolbarActions = [] } = {}) {
+export function sourceDefinitionContent(object) {
   const content = element("div", { className: "source-definition" });
   if (object.docstring) {
     content.append(element("p", {
       className: "source-docstring",
-      textContent: `${object.docstring}${object.docstringTruncated ? "\n\nIntent excerpt truncated by the inspection limit." : ""}`,
+      text: `${object.docstring}${object.docstringTruncated ? "\n\nIntent excerpt truncated by the inspection limit." : ""}`,
     }));
   }
   if (!object.source.available) {
-    content.append(element("p", { className: "none-reported", textContent: "Installed source is unavailable for this definition." }));
+    content.append(element("p", { className: "none-reported", text: "Installed source is unavailable for this definition." }));
     return content;
   }
   content.append(codeBlock({
     text: object.source.text,
     tokens: object.source.tokens,
     label: sourceLocation(object),
-    actions: toolbarActions,
   }));
-  if (object.source.truncated) content.append(element("p", { className: "source-truncated", textContent: "Source excerpt truncated by the inspection limit." }));
+  if (object.source.truncated) content.append(element("p", { className: "source-truncated", text: "Source excerpt truncated by the inspection limit." }));
   return content;
-}
-
-export function sourceDefinitionCard(object, { open = false } = {}) {
-  const details = element("details", { className: "source-card" });
-  details.open = open;
-  const summary = element("summary", { attrs: { tabindex: "0" } });
-  const copy = element("span");
-  copy.append(element("strong", { textContent: object.qualname || object.name }), element("small", { textContent: object.kind }));
-  summary.append(copy, element("code", { textContent: sourceLocation(object) }));
-  details.append(summary);
-  const render = () => {
-    if (details.dataset.sourceRendered === "true") return;
-    details.dataset.sourceRendered = "true";
-    details.append(sourceDefinitionContent(object));
-  };
-  if (details.open) render();
-  details.addEventListener("toggle", () => {
-    if (details.open) render();
-  });
-  return details;
 }

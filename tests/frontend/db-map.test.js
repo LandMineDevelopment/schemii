@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildDbGraphModel } from "../../src/schemii/schemii/web/assets/db-graph.js";
+import { inspectionRoutes } from "../../src/schemii/schemii/web/assets/inspection-map.js";
 import { CatalogCanvas } from "../../src/schemii/schemii/web/assets/canvas.js";
 import { buildDbMapModel } from "../../src/schemii/schemii/web/assets/db-map.js";
 
@@ -105,7 +105,7 @@ const routeDocument = {
 };
 
 test("DB map joins runtime gateway operations to API callers and reachable SQL", () => {
-  const model = buildDbMapModel(databaseDocument, routeDocument);
+  const model = buildDbMapModel(databaseDocument, inspectionRoutes(routeDocument));
 
   assert.equal(model.serviceName, "postgres");
   assert.equal(model.contract.name, "ExampleGateway");
@@ -119,22 +119,6 @@ test("DB map joins runtime gateway operations to API callers and reachable SQL",
   assert.deepEqual(operation.queries[0].resultColumns, ["oid", "relname"]);
   assert.deepEqual(operation.callers.map(route => route.id), ["get:/catalog"]);
   assert.match(operation.searchText, /pg_catalog\.pg_class/);
-});
-
-test("DB graph derives callable, SQL, and catalog relationships from the inspection model", () => {
-  const model = buildDbMapModel(databaseDocument, routeDocument);
-  const graph = buildDbGraphModel(model);
-
-  assert.deepEqual(
-    new Set(graph.nodes.map(node => node.kind)),
-    new Set(["operation", "callable", "query", "catalog"]),
-  );
-  assert.deepEqual(
-    new Set(graph.edges.map(edge => edge.kind)),
-    new Set(["call", "query", "catalog"]),
-  );
-  const reachable = graph.operationReachable.get("read");
-  assert.equal(reachable.size, 4);
 });
 
 test("DB map rejects non-versioned inspection data instead of guessing", () => {
