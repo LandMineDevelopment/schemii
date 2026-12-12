@@ -292,7 +292,7 @@ test("pinned result tabs survive later runs while unpinned tabs are replaced", a
   const unpin = page.getByRole("button", { name: "Unpin Result 1" });
   await expect(unpin).toHaveAttribute("data-ui-icon", "pin-filled");
   await page.locator("#sql-results").hover({ position: { x: 2, y: 2 } });
-  await expect(unpin).toHaveCSS("color", "rgb(173, 139, 255)");
+  await expect(unpin).toHaveCSS("color", "rgb(69, 224, 194)");
   await expect(unpin).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
 
   await page.getByRole("button", { name: "Editor" }).click();

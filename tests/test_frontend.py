@@ -567,7 +567,7 @@ def test_product_utility_controls_use_the_common_icon_registry() -> None:
         .read_text(encoding="utf-8")
     )
     compatibility_ui = assets.joinpath("ui.js").read_text(encoding="utf-8")
-    console_source = assets.joinpath("sql-console.js").read_text(encoding="utf-8")
+    console_source = assets.joinpath("console-tabs.js").read_text(encoding="utf-8")
     index = web.joinpath("index.html").read_text(encoding="utf-8")
 
     assert "const ICON_PATHS" in common_ui

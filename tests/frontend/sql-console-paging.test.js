@@ -19,7 +19,7 @@ class TestNode extends EventTarget {
   }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   removeAttribute(name) { delete this.attributes[name]; }
-  before() {}
+  before(node) { if (node.className === "sql-diagnostics") this.diagnostics = node; }
   focus() { this.ownerDocument.activeElement = this; }
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
   append(...nodes) {
@@ -86,7 +86,8 @@ function fixture(t, ids = ["one"]) {
     await settle();
   };
   return {
-    api, results, requests, submissions, errors, panes, draft, runButton, console, frame,
+    api, results, resultTabs, requests, submissions, errors, panes, draft, runButton, console, frame,
+    activity: () => results.diagnostics.querySelector("summary").textContent,
     run: async () => { await console.run(); await polls.shift()(); },
     scroll: async () => {
       results.scrollTop = results.scrollHeight - results.clientHeight;
@@ -233,4 +234,29 @@ test("reset during paging releases the old operation without interrupting the ne
   assert.equal(f.draft.readOnly, false);
   assert.deepEqual(f.errors, []);
   assert.equal(f.draft.value, "SELECT 2");
+});
+
+test("a late reserved activity sample cannot replace a terminal receipt", async t => {
+  const f = fixture(t);
+  let respond;
+  f.api.getConsoleActivity = () => new Promise(resolve => { respond = resolve; });
+  await f.run();
+  respond({ phase: "reserved" });
+  await settle();
+  assert.match(f.activity(), /^succeeded/);
+
+  const grid = f.results.querySelector("tbody");
+  f.resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Pin Result 1").click();
+  assert.equal(f.results.querySelector("tbody"), grid);
+});
+
+test("Stop and the terminal poll create a single cancellation result", async t => {
+  const f = fixture(t);
+  const cancelled = { id: "execution", status: "cancelled" };
+  f.api.cancelConsoleExecution = async () => cancelled;
+  f.api.getConsoleExecution = async () => { await f.console.cancel(); return cancelled; };
+  await f.run();
+  assert.match(f.activity(), /^cancelled/);
+  assert.equal(f.resultTabs.children.length, 1);
+  assert.match(f.results.textContent, /Execution cancelled/);
 });
