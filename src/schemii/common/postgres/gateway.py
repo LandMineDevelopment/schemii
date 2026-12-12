@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 import secrets
@@ -83,6 +83,8 @@ from .queries import (
 
 
 IDLE_TRANSACTION_TIMEOUT_MS = 30_000
+# Bound the width of generated SELECT lists and catalog predicates.
+_REVIEW_TABLE_BATCH_SIZE = 64
 
 
 @dataclass(frozen=True)
@@ -141,6 +143,26 @@ class PostgresTransactionRecovery:
 
     status: Literal["committed", "aborted", "in progress"]
     target_identity: dict[str, Any]
+
+
+class ColumnConversionBatch(AbstractContextManager):
+    """Lazily lease one target for a review, never sharing a transaction."""
+
+    def __init__(self) -> None:
+        self._target: ResolvedPostgresConnection | None = None
+        self._database: Any = None
+
+    def _acquire(self, target: ResolvedPostgresConnection, connect: Callable) -> Any:
+        if self._database is None:
+            self._database = connect(target)
+            self._target = target
+        elif target != self._target:
+            raise PostgresConnectionError()
+        return self._database
+
+    def __exit__(self, *exc: Any) -> None:
+        PsycopgPostgresGateway._safe_close(self._database)
+        self._database = self._target = None
 
 
 @runtime_checkable
@@ -220,6 +242,7 @@ class PostgresGateway(Protocol):
 
     def validate_column_conversion(
         self, connection: ResolvedPostgresConnection, query: str,
+        *, batch: ColumnConversionBatch | None = None,
     ) -> str | None: ...
 
     def execute_migration(
@@ -535,6 +558,7 @@ class PsycopgPostgresGateway:
                 database_connection,
                 namespace,
                 names,
+                batch_size=_REVIEW_TABLE_BATCH_SIZE,
             )
         except PostgresGatewayError:
             raise
@@ -558,7 +582,7 @@ class PsycopgPostgresGateway:
             database_connection = self._connect(connection)
             self._begin_read_only(database_connection, repeatable_read=True)
             return self._table_column_rebuild_blockers_connection(
-                database_connection, namespace, names
+                database_connection, namespace, names, batch_size=_REVIEW_TABLE_BATCH_SIZE
             )
         finally:
             self._cleanup(database_connection)
@@ -568,16 +592,20 @@ class PsycopgPostgresGateway:
         database_connection: Any,
         namespace: str,
         names: Sequence[str],
+        *,
+        batch_size: int = 1,
     ) -> dict[str, tuple[str, ...]]:
         """Use the caller's transaction so execution checks the tables it locked."""
         try:
             result: dict[str, tuple[str, ...]] = {}
-            for table_name in names:
-                row = self._one(self._execute_rows(
+            for start in range(0, len(names), batch_size):
+                batch = names[start:start + batch_size]
+                placeholders = ", ".join(["%s"] * len(batch))
+                rows = self._execute_rows(
                     database_connection,
-                    """
+                    f"""
                     /* schemii_column_rebuild_safety */
-                    SELECT
+                    SELECT c.relname AS table_name,
                         EXISTS (
                             SELECT 1 FROM pg_attribute a
                             WHERE a.attrelid = c.oid AND a.attnum > 0
@@ -675,10 +703,13 @@ class PsycopgPostgresGateway:
                         ) AS identity_sequence_metadata
                     FROM pg_class c
                     JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind = 'r'
+                    WHERE n.nspname = %s AND c.relname IN ({placeholders}) AND c.relkind = 'r'
                     """,
-                    (namespace, table_name),
-                ))
+                    (namespace, *batch),
+                )
+                by_name = {row["table_name"]: row for row in rows}
+                if len(rows) != len(batch) or by_name.keys() != set(batch):
+                    raise PostgresCatalogValidationError()
                 fields = {
                     "column_privileges": "Column-specific privileges would be lost.",
                     "column_comments": "Column comments would be lost.",
@@ -695,14 +726,13 @@ class PsycopgPostgresGateway:
                     "custom_identity_sequence": "A custom identity sequence configuration would be lost.",
                     "identity_sequence_metadata": "Identity-sequence privileges or comments would be lost.",
                 }
-                if not row:
-                    raise PostgresCatalogValidationError()
-                for key in fields:
-                    if type(row.get(key)) is not bool:
+                for table_name in batch:
+                    row = by_name[table_name]
+                    if any(type(row.get(key)) is not bool for key in fields):
                         raise PostgresCatalogValidationError()
-                result[table_name] = tuple(
-                    message for key, message in fields.items() if row[key]
-                )
+                    result[table_name] = tuple(
+                        message for key, message in fields.items() if row[key]
+                    )
             return result
         except (KeyError, TypeError, ValueError):
             raise PostgresCatalogValidationError() from None
@@ -903,14 +933,18 @@ class PsycopgPostgresGateway:
 
     def validate_column_conversion(
         self, connection: ResolvedPostgresConnection, query: str,
+        *, batch: ColumnConversionBatch | None = None,
     ) -> str | None:
         """Evaluate a server-compiled scalar check without returning row data."""
-        database_connection = None
+        database_connection = batch._acquire(connection, self._connect) if batch else None
         try:
-            database_connection = self._connect(connection)
-            self._begin_read_only(database_connection)
-            self._execute_statement(database_connection, "SET LOCAL row_security = off")
-            self._execute_statement(database_connection, "SET LOCAL extra_float_digits = 3")
+            if database_connection is None:
+                database_connection = self._connect(connection)
+                self._begin_read_only(database_connection)
+                self._execute_statement(database_connection, "SET LOCAL row_security = off")
+                self._execute_statement(database_connection, "SET LOCAL extra_float_digits = 3")
+            else:
+                self._begin_read_only(database_connection, conversion=True)
             with database_connection.cursor() as cursor:
                 cursor.execute(query)
                 row = cursor.fetchone()
@@ -926,7 +960,15 @@ class PsycopgPostgresGateway:
         except Exception as error:
             return conversion_validation_message(getattr(error, "sqlstate", None))
         finally:
-            self._cleanup(database_connection)
+            if batch is None:
+                self._cleanup(database_connection)
+            else:
+                # Even a rejected cast must release locks and leave a fresh
+                # transaction for the next check. Never reuse a failed rollback.
+                try:
+                    database_connection.rollback()
+                except Exception:
+                    raise PostgresQueryError() from None
 
     def execute_migration(
         self,
@@ -1199,7 +1241,13 @@ class PsycopgPostgresGateway:
         configured_milliseconds: int,
     ) -> None:
         """Apply an application ceiling without weakening a stricter role setting."""
+        cls._execute_statement(
+            database_connection,
+            "SELECT " + cls._timeout_ceiling_sql(setting, configured_milliseconds),
+        )
 
+    @staticmethod
+    def _timeout_ceiling_sql(setting: str, configured_milliseconds: int) -> str:
         if setting not in {
             "statement_timeout",
             "lock_timeout",
@@ -1207,12 +1255,11 @@ class PsycopgPostgresGateway:
         }:
             raise ValueError("unsupported PostgreSQL timeout setting")
         value = f"{configured_milliseconds}ms"
-        cls._execute_statement(
-            database_connection,
-            f"SELECT set_config('{setting}', CASE "
+        return (
+            f"set_config('{setting}', CASE "
             f"WHEN current_setting('{setting}')::interval = interval '0' "
             f"OR current_setting('{setting}')::interval > interval '{value}' "
-            f"THEN '{value}' ELSE current_setting('{setting}') END, true)",
+            f"THEN '{value}' ELSE current_setting('{setting}') END, true)"
         )
 
     def _begin_read_only(
@@ -1221,23 +1268,28 @@ class PsycopgPostgresGateway:
         *,
         repeatable_read: bool = False,
         idle_timeout_ms: int = IDLE_TRANSACTION_TIMEOUT_MS,
+        conversion: bool = False,
     ) -> None:
         isolation = " ISOLATION LEVEL REPEATABLE READ" if repeatable_read else ""
         self._execute_statement(
             database_connection,
             f"BEGIN TRANSACTION{isolation}, READ ONLY" if isolation else "BEGIN TRANSACTION READ ONLY",
         )
-        self._set_timeout_ceiling(
-            database_connection, "statement_timeout", self._catalog_statement_timeout_ms
+        limits = (
+            ("statement_timeout", self._catalog_statement_timeout_ms),
+            ("lock_timeout", self._lock_timeout_ms),
+            ("idle_in_transaction_session_timeout", idle_timeout_ms),
         )
-        self._set_timeout_ceiling(
-            database_connection, "lock_timeout", self._lock_timeout_ms
-        )
-        self._set_timeout_ceiling(
-            database_connection,
-            "idle_in_transaction_session_timeout",
-            idle_timeout_ms,
-        )
+        if conversion:
+            settings = [self._timeout_ceiling_sql(*limit) for limit in limits]
+            settings.extend((
+                "set_config('row_security', 'off', true)",
+                "set_config('extra_float_digits', '3', true)",
+            ))
+            self._execute_statement(database_connection, "SELECT " + ", ".join(settings))
+        else:
+            for limit in limits:
+                self._set_timeout_ceiling(database_connection, *limit)
 
     def _begin_write(self, database_connection: Any, *, fresh_snapshots: bool = False) -> None:
         isolation = "READ COMMITTED" if fresh_snapshots else "SERIALIZABLE"
@@ -1463,22 +1515,28 @@ class PsycopgPostgresGateway:
         database_connection: Any,
         namespace: str,
         table_names: Sequence[str],
+        *,
+        batch_size: int = 1,
     ) -> dict[str, bool]:
         result: dict[str, bool] = {}
-        for table_name in table_names:
-            row = cls._one(
-                cls._execute_rows(
-                    database_connection,
-                    (
-                        "/* schemii_table_emptiness */ "
-                        f"SELECT NOT EXISTS (SELECT 1 FROM {cls._qualified(namespace, table_name)} "
-                        "LIMIT 1) AS is_empty"
-                    ),
-                )
-            )
-            if type(row.get("is_empty")) is not bool:
-                raise PostgresCatalogValidationError()
-            result[table_name] = row["is_empty"]
+        for start in range(0, len(table_names), batch_size):
+            batch = table_names[start:start + batch_size]
+            probes = []
+            aliases = ["is_empty"] if len(batch) == 1 else [f"empty_{i}" for i in range(len(batch))]
+            for name, alias in zip(batch, aliases):
+                # _execute_rows passes a parameter tuple, so psycopg also
+                # interprets percent signs inside quoted identifiers.
+                table = cls._qualified(namespace, name).replace("%", "%%")
+                probes.append(f"NOT EXISTS (SELECT 1 FROM {table} LIMIT 1) AS {alias}")
+            row = cls._one(cls._execute_rows(
+                database_connection,
+                "/* schemii_table_emptiness */ SELECT " + ", ".join(probes),
+            ))
+            for name, alias in zip(batch, aliases):
+                value = row.get(alias)
+                if type(value) is not bool:
+                    raise PostgresCatalogValidationError()
+                result[name] = value
         return result
 
     def _bounded_rows(

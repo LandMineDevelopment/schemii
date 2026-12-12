@@ -2,20 +2,23 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import Any, Iterator
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
 
-from schemii.common.connections.store import InMemoryConnectionRepository
+from schemii.common.connections.service import ConnectionService
+from schemii.common.connections.store import ConnectionNotFoundError, InMemoryConnectionRepository
 from schemii.common.metadata.factory import MetadataRepositories
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres.errors import (
+    PostgresCatalogValidationError,
     PostgresCommitUncertainError,
     PostgresMigrationPreconditionError,
     PostgresMigrationStaleError,
@@ -23,6 +26,7 @@ from schemii.common.postgres.errors import (
 from schemii.common.postgres.gateway import (
     PostgresMigrationResult,
     PostgresTransactionRecovery,
+    PsycopgPostgresGateway,
 )
 from schemii.common.postgres.models import (
     PostgresColumn,
@@ -673,6 +677,180 @@ def test_required_empty_table_is_rechecked_and_reported_before_ddl() -> None:
         "tables": ["events"]
     }
     assert gateway.execution_calls == 1
+
+
+def test_review_probes_validate_and_assign_each_table_in_one_batch() -> None:
+    from tests.test_postgres_gateway import FakeConnectFactory, _rebuild_safety, resolved_connection
+
+    safety = [
+        dict(_rebuild_safety(column_comments=True), table_name="z"),
+        dict(_rebuild_safety(), table_name="a"),
+    ]
+    factory = FakeConnectFactory({
+        "schemii_table_emptiness": [{"empty_0": False, "empty_1": True}],
+        "schemii_column_rebuild_safety": safety,
+    })
+    gateway = PsycopgPostgresGateway(connect_factory=factory)
+    target = resolved_connection()
+    assert gateway.table_emptiness(target, "public", ["z", "a", "a"]) == {"a": False, "z": True}
+    assert gateway.table_column_rebuild_blockers(target, "public", ["z", "a"]) == {
+        "a": (), "z": ("Column comments would be lost.",),
+    }
+    for connection in factory.connections:
+        assert connection.closed
+        assert sum("/* schemii_" in sql for sql, _ in connection.executed) == 1
+    safety[1]["table_name"] = "z"
+    with pytest.raises(PostgresCatalogValidationError):
+        gateway.table_column_rebuild_blockers(target, "public", ["a", "z"])
+    factory.responses["schemii_column_rebuild_safety"] = [_rebuild_safety()]
+    with pytest.raises(PostgresCatalogValidationError):
+        gateway.table_column_rebuild_blockers(target, "public", ["a"])
+
+
+def _conversion_review(
+    monkeypatch: pytest.MonkeyPatch, access: Any, gateway: PsycopgPostgresGateway,
+) -> tuple[MigrationService, MigrationPlanCreate]:
+    catalog = _single_table_catalog()
+    table = catalog.tables[0]
+    other = table.columns[0].model_copy(update={"name": "other", "ordinal": 2})
+    table = table.model_copy(update={"columns": (*table.columns, other)})
+    catalog = catalog.model_copy(update={"tables": (table,)})
+    live = import_postgres_catalog(catalog).content
+    desired = live.model_copy(deep=True)
+    for column in desired.tables[0].columns:
+        column.data_type = "integer"
+    designs = _DesignRepository(design_fingerprint(desired), content=desired)
+    repository = InMemoryMigrationRepository(designs)
+    _seed_baseline(repository, catalog=catalog, content=live)
+    monkeypatch.setattr(gateway, "introspect", lambda *_: catalog)
+    service = MigrationService(
+        repository=repository, connection_access=access, postgres=gateway,
+        workspaces=_WorkspaceRepository(), designs=designs, clock=lambda: NOW,
+    )
+    request = MigrationPlanCreate.model_validate({
+        "expectedWorkspaceRevision": 1, "expectedDesignRevision": 1,
+        "columnTypeConversions": [
+            {"columnId": column.id, "strategy": "strict"}
+            for column in reversed(desired.tables[0].columns)
+        ],
+    })
+    return service, request
+
+
+@pytest.mark.parametrize("failure", [None, "revision", "owner", "revoked", "rollback"])
+def test_review_reuses_conversion_connection_but_rechecks_authority_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch, failure: str | None,
+) -> None:
+    from tests.test_postgres_gateway import resolved_connection
+
+    target = resolved_connection().model_copy(update={"id": CONNECTION_ID, "owner_id": OWNER_ID})
+
+    @contextmanager
+    def use(*_args: Any) -> Iterator[Any]:
+        yield target
+
+    access = SimpleNamespace(use=use, get=MagicMock(return_value=target))
+    if failure == "revision":
+        access.get.return_value = target.model_copy(update={"revision": 2})
+    elif failure == "owner":
+        access.get.return_value = target.model_copy(update={"owner_id": "other"})
+    elif failure == "revoked":
+        access.get.side_effect = ConnectionNotFoundError()
+    connect = MagicMock()
+    gateway = PsycopgPostgresGateway(connect_factory=connect)
+    database = connect.return_value
+    if failure == "rollback":
+        database.rollback.side_effect = RuntimeError("rollback failed")
+    cursor = database.cursor.return_value.__enter__.return_value
+    cursor.execute.side_effect = [ValueError("private row"), None]
+    cursor.fetchone.return_value = {"invalid": False}
+    service, request = _conversion_review(monkeypatch, access, gateway)
+    if failure:
+        with pytest.raises(MigrationServiceError) as caught:
+            service.create_plan(OWNER_ID, WORKSPACE_ID, request)
+        assert caught.value.code == {
+            "revision": "connection_changed",
+            "owner": "workspace_target_changed",
+            "revoked": "conversion_validation_unavailable",
+            "rollback": "conversion_validation_unavailable",
+        }[failure]
+    else:
+        plan = service.create_plan(OWNER_ID, WORKSPACE_ID, request)
+        first, second = plan.column_type_conversions
+        assert first.column_name == "id" and first.validation_error
+        assert second.column_name == "other" and second.validation_error is None
+        assert not plan.apply_capable and "private row" not in plan.model_dump_json()
+    connect.assert_called_once()
+    if failure != "rollback":
+        access.get.assert_called_once_with(OWNER_ID, CONNECTION_ID)
+    assert cursor.execute.call_count == database.rollback.call_count == (1 if failure else 2)
+    database.commit.assert_not_called()
+    database.close.assert_called_once()
+    assert gateway.observation_snapshot()["ordinary"]["permits"] == 0
+
+
+def test_conversion_batch_releases_capacity_before_handing_off_owner_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_postgres_gateway import resolved_connection
+
+    target = resolved_connection().model_copy(update={"id": CONNECTION_ID, "owner_id": OWNER_ID})
+    profiles = SimpleNamespace(get=lambda *_: target, resolve=lambda *_: target)
+    access = ConnectionService(profiles, ()).for_product("schemii")
+    full, cancelled, handoff, peer_acquired = Event(), Event(), Event(), Event()
+    use = access.use
+
+    @contextmanager
+    def ordered_use(*args: str) -> Iterator[Any]:
+        with use(*args) as connection:
+            if handoff.is_set():
+                peer_acquired.set()
+            yield connection
+        # Force the peer's catalog lookup into the very first gap after
+        # conversion work, irrespective of thread scheduling or lock fairness.
+        if full.is_set() and not handoff.is_set():
+            handoff.set()
+            assert peer_acquired.wait(1)
+
+    monkeypatch.setattr(access, "use", ordered_use)
+
+    def connect(**_kwargs: Any) -> Any:
+        db = MagicMock()
+        db.cursor.return_value.__enter__.return_value.fetchone.return_value = {"invalid": False}
+        db.cursor.return_value.fetchall.return_value = [{"cancelled": True}]
+        return db
+
+    gateway = PsycopgPostgresGateway(
+        connect_factory=connect, maximum_connections=2,
+        maximum_connections_per_identity=2, connection_acquire_timeout=0.05,
+    )
+    service, request = _conversion_review(monkeypatch, access, gateway)
+    catalog = gateway.introspect(target, "public")
+    validate = gateway.validate_column_conversion
+
+    def check(*args: Any, **kwargs: Any) -> str | None:
+        result = validate(*args, **kwargs)
+        full.set()
+        assert cancelled.wait(1)
+        return result
+
+    def inspect(connection: Any, _namespace: str) -> Any:
+        with closing(gateway._connect(connection)):
+            return catalog
+
+    monkeypatch.setattr(gateway, "introspect", inspect)
+    monkeypatch.setattr(gateway, "validate_column_conversion", check)
+    with closing(gateway._connect(target, retained=True)), ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(service.create_plan, OWNER_ID, WORKSPACE_ID, request)
+        assert full.wait(1)
+        assert gateway.observation_snapshot()["ordinary"]["permits"] == 2
+        assert gateway.cancel_console(target, 42)
+        cancelled.set()
+        assert handoff.wait(1)
+        second = service.create_plan(OWNER_ID, WORKSPACE_ID, request)
+        assert first.result(timeout=1).column_type_conversions == second.column_type_conversions
+        assert all(not item.validation_error for item in second.column_type_conversions)
+        assert gateway.observation_snapshot()["ordinary"]["permits"] == 1
+        assert gateway.observation_snapshot()["control"]["permits"] == 0
+    assert gateway.observation_snapshot()["ordinary"]["permits"] == 0
 
 
 def test_execution_transition_is_revision_cas_and_rejects_illegal_edges() -> None:
