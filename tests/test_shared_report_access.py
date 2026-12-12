@@ -444,6 +444,36 @@ def test_shared_context_serializes_only_dashboard_controls_and_preserves_owner_d
     assert "private_predicate" in owner_dashboard.text
 
 
+def test_paired_context_preserves_saved_selection_keys_for_author_and_viewer(report_api):
+    report = report_api
+    report.actor = "admin"
+    report.services.admin_config = NS(console=NS(maximum_statements_per_run=20))
+    definition = report.model.definition.model_copy(deep=True)
+    # FastAPI's untyped encoder treats valid _sa-prefixed IDs as SQLAlchemy internals.
+    scope = definition.scopes[0]
+    scope.id = "_sales"
+    option = scope.alternatives[0]
+    option.inputs[0].id = option.conditions[0].parameterId = "_sample"
+    model = report.services.models.update("admin", report.model.id, ModelUpdate(
+        name="Sales", expected_revision=1, definition=definition))
+    saved = report.client.put(report.url, json={
+        "name": "Sales", "expectedRevision": 1, "modelId": model.id, "modelRevision": model.revision,
+        "selections": {"_sales": {"values": {"_sample": ["West"], "old": "private_input"}}},
+    })
+    assert saved.status_code == 200, saved.text
+    library = report.client.get("/api/v1/schemer/dashboards").json()["dashboards"]
+    assert next(d for d in library if d["id"] == report.dashboard.id) == saved.json()
+    for actor in ("admin", "viewer"):
+        report.actor = actor
+        detail = report.client.get(report.url).json()
+        context = report.client.get(report.url + "/context").json()
+        paired = report.client.get(report.url + "/context?includeDashboard=true").json()
+        values = detail["selections"]["_sales"]["values"]
+        assert values["_sample"] == ["West"]
+        assert ("old" in values) == (actor == "admin")
+        assert paired == {**context, "dashboard": detail}
+
+
 def test_paired_direct_link_checks_current_grants_and_unpublished_model(report_api):
     report = report_api
     url = report.url + "/context?includeDashboard=true"

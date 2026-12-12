@@ -124,7 +124,7 @@ def validate_dashboard(services, owner, body):
 
 @router.get("")
 def list_dashboards(request: Request, principal: Principal = Depends(get_current_principal),
-                    summary: bool = False):
+                    summary: bool = False) -> dict:
     """With summary=true, return only id, name and tileCount for every entry."""
     with dashboard_errors():
         return {"dashboards": available_dashboards(request, principal.user_id, summary=summary)}

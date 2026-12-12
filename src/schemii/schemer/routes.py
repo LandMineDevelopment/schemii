@@ -186,7 +186,7 @@ async def export_report(body: ReportQuery, request: Request,
 @router.get("/dashboards/{dashboard_id}/context")
 def dashboard_context(dashboard_id: str, request: Request,
                       principal: Principal = Depends(get_current_principal),
-                      include_dashboard: Annotated[bool, Query(alias="includeDashboard")] = False):
+                      include_dashboard: Annotated[bool, Query(alias="includeDashboard")] = False) -> dict:
     """Optionally include the selected dashboard using this context's authorization and catalog."""
     from schemii.schemoo.service import load_model, model_catalog, document
     with dashboard_errors():
