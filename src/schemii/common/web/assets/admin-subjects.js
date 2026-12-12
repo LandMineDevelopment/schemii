@@ -21,16 +21,16 @@ function groupedAccess(access) {
       ),
     ]),
   ];
-  function grants(name, items) {
+  function grants(name, items, describe) {
     const rows = items.map((item) => item.node);
-    return rows.length > 5 ? [searchList(name, rows)] : rows;
+    return rows.length > 5 ? [searchList(name, rows, undefined, { searchText: i => describe(items[i]) })] : rows;
   }
   cards.push(
     section(
       'Database access',
       'PostgreSQL controls the rows, columns and operations available to these profiles.',
       access.profiles.length
-        ? grants('profiles', access.profiles)
+        ? grants('profiles', access.profiles, ({ connection }) => `${connection.name || connection.database} ${connection.username}`)
         : [paragraph('No database profiles are available. Add one in Databases.')],
     ),
   );
@@ -39,7 +39,10 @@ function groupedAccess(access) {
       section(
         'Shared dashboards',
         'Enable Schemer and the matching database in this access set.',
-        grants('dashboards', access.dashboards),
+        grants('dashboards', access.dashboards, ({ dashboard, enabled, select }) => {
+          const connection = enabled.input.checked && select.value ? select.selectedOptions[0].text : '';
+          return `${dashboard.name || dashboard.id} ${connection}`;
+        }),
       ),
     );
   return cards;

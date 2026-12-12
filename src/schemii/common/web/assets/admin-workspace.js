@@ -35,6 +35,11 @@ function stylesheet() {
 export async function loadAdministration(main) {
   document.title = 'Administration · Schemii';
   let dispose = () => {};
+  // Both sign-out controls emit this after the session is revoked, before navigating.
+  window.addEventListener('schemii:logout', () => {
+    dispose();
+    document.body.replaceChildren(el('p', { text: 'Signed out.', attrs: { role: 'status' } }));
+  }, { once: true });
   async function reload(message = '') {
     dispose();
     main.className = 'admin-workspace';
@@ -195,7 +200,7 @@ function workspace({ main, users, roles, resources, managedResult, zen, codex, r
         action: editButton(user.username, () => go(`users/${encodeURIComponent(user.id)}`)),
       });
     });
-    body.append(searchList('users', rows, 'No users match your search.', ['Active', 'Administrator', 'Disabled']));
+    body.append(searchList('users', rows, 'No users match your search.', { filters: ['Active', 'Administrator', 'Disabled'] }));
   }
 
   function render(route) {

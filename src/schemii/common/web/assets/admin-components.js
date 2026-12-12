@@ -15,11 +15,15 @@ export function record(title, description, detail, action) {
   return el('div', { className: 'account-row' }, [copy, action]);
 }
 
-export function searchList(name, rows, empty, filters = []) {
+export function searchList(name, rows, empty, { filters = [], searchText } = {}) {
   if (!rows.length) return el('div', { className: 'admin-empty' }, [icon('index'), paragraph(empty)]);
   const search = field('', { type: 'search', required: false, glyph: 'search' });
   search.input.placeholder = `Search ${name}`;
   search.input.setAttribute('aria-label', search.input.placeholder);
+  // A filter inside a permission editor must never submit its enclosing form.
+  search.input.onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) event.preventDefault();
+  };
   const controls = el('div', { className: 'admin-search' }, [search.node]);
   const filter = el('select', { className: 'admin-filter', attrs: { 'aria-label': `Filter ${name}` } });
   if (filters.length) {
@@ -37,12 +41,13 @@ export function searchList(name, rows, empty, filters = []) {
       search.input.focus();
     }),
   ]);
-  const terms = rows.map(row => normalizedSearch(row.textContent));
+  const terms = searchText ? null : rows.map(row => normalizedSearch(row.textContent));
   function update() {
     const query = normalizedSearch(search.input.value);
     let visible = 0;
     rows.forEach((row, i) => {
-      row.hidden = !terms[i].includes(query) || (filter.value && !row.dataset.filter.split(' ').includes(filter.value));
+      const matches = !query || (terms ? terms[i] : normalizedSearch(searchText(i))).includes(query);
+      row.hidden = !matches || (filter.value && !row.dataset.filter.split(' ').includes(filter.value));
       if (!row.hidden) visible++;
     });
     count.textContent = `${visible} of ${rows.length}`;
@@ -50,6 +55,10 @@ export function searchList(name, rows, empty, filters = []) {
     noResults.hidden = visible > 0;
   }
   search.input.oninput = filter.onchange = update;
+  if (searchText) list.onchange = event => {
+    update();
+    if (event.target.closest('[hidden]')) search.input.focus();
+  };
   update();
   return el('div', { className: 'admin-results' }, [controls, list, noResults]);
 }
