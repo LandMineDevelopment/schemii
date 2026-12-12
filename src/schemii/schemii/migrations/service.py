@@ -61,7 +61,7 @@ from .models import (
     MigrationReconciliationRequest,
     MigrationWarning,
 )
-from .conversions import compile_conversion, conversion_candidates, quote
+from .conversions import CompiledConversion, compile_conversion, conversion_candidates, quote
 from .type_changes import classify_type_change
 from .planner import (
     column_order_differences,
@@ -571,24 +571,14 @@ class MigrationService:
         if choices:
             raise MigrationServiceError(409, "column_conversion_changed", "A selected column no longer requires conversion. Refresh the review.")
 
-        conversions = {}
-        try:
-            with ColumnConversionBatch() as batch:
-                for compiled in pending_conversions:
-                    # Re-authorize each check. Only the physical connection is
-                    # shared, and only for this catalog's owner and revision.
-                    with self._connections.use(owner_id, workspace.connection_id) as connection:
-                        if (getattr(connection, "owner_id", None) or owner_id) != (getattr(workspace, "connection_owner_id", None) or owner_id):
-                            raise MigrationServiceError(409, "workspace_target_changed", "The workspace PostgreSQL identity changed")
-                        if connection.revision != connection_revision or connection.database != workspace.database:
-                            raise MigrationServiceError(409, "connection_changed", "The PostgreSQL connection changed during migration review")
-                        compiled.review.validation_error = self._postgres.validate_column_conversion(
-                            connection, compiled.validation_sql, batch=batch,
-                        )
-                    if not compiled.review.validation_error:
-                        conversions[compiled.review.column_id] = compiled
-        except (PostgresGatewayError, ConnectionNotFoundError) as error:
-            raise MigrationServiceError(502, "conversion_validation_unavailable", str(error), retryable=True) from error
+        conversions = self._validate_conversions(
+            pending_conversions,
+            owner_id=owner_id,
+            connection_id=workspace.connection_id,
+            connection_owner_id=getattr(workspace, "connection_owner_id", None) or owner_id,
+            connection_revision=connection_revision,
+            database=workspace.database,
+        )
         conversion_blockers = [
             MigrationWarning(
                 code="column_type_conversion_invalid", message=review.validation_error,
@@ -756,6 +746,52 @@ class MigrationService:
             raise self._repository_conflict(error) from error
         except MigrationStorageUnavailableError as error:
             raise self._storage_error(error) from error
+
+    def _validate_conversions(
+        self,
+        pending: list[CompiledConversion],
+        *,
+        owner_id: str,
+        connection_id: str,
+        connection_owner_id: str,
+        connection_revision: int,
+        database: str,
+    ) -> dict[str, CompiledConversion]:
+        if not pending:
+            return {}
+        validated = {}
+        try:
+            # As in catalog inspection, bind the owner before taking capacity.
+            # Release the permit before another request can acquire this binding.
+            with (
+                self._connections.use(owner_id, connection_id) as target,
+                ColumnConversionBatch() as batch,
+            ):
+                for index, compiled in enumerate(pending):
+                    # use() authorized the first check under the owner's lock.
+                    # Recheck product access and the selected identity for each
+                    # further check without entering another owner's lock.
+                    current = target if index == 0 else self._connections.get(owner_id, connection_id)
+                    if (getattr(current, "owner_id", None) or owner_id) != connection_owner_id:
+                        raise MigrationServiceError(
+                            409, "workspace_target_changed", "The workspace PostgreSQL identity changed",
+                        )
+                    if (
+                        current.id != connection_id
+                        or current.revision != connection_revision
+                        or current.database != database
+                    ):
+                        raise MigrationServiceError(
+                            409, "connection_changed", "The PostgreSQL connection changed during migration review",
+                        )
+                    compiled.review.validation_error = self._postgres.validate_column_conversion(
+                        target, compiled.validation_sql, batch=batch,
+                    )
+                    if not compiled.review.validation_error:
+                        validated[compiled.review.column_id] = compiled
+        except (PostgresGatewayError, ConnectionNotFoundError) as error:
+            raise MigrationServiceError(502, "conversion_validation_unavailable", str(error), retryable=True) from error
+        return validated
 
     def analyze_column_type(self, owner_id: str, workspace_id: str, request: ColumnTypeAnalysisRequest) -> ColumnTypeAnalysis:
         workspace = self._workspace(owner_id, workspace_id)
