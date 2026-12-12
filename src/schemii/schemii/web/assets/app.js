@@ -484,7 +484,6 @@ const state = {
   viewFilter: "all",
   workspaceSubmitting: false,
   workspaceDialogGeneration: 0,
-  workspaceNamespaceGeneration: 0,
   layoutTimer: null,
   layoutSaving: false,
   layoutSavePromise: null,
@@ -574,6 +573,7 @@ setAssistantDesignSavedHandler(async workspaceId => {
 });
 const runtimeRequests = createLatestRequestController();
 const workspaceListRequests = createLatestRequestController();
+const workspaceNamespaceRequests = createLatestRequestController();
 const changeCues = createTransientCueManager({ root: document });
 const changeTransitions = createChangeTransitionManager({ root: document });
 const migrationReview = createMigrationReviewController({
@@ -862,6 +862,7 @@ const updateFitAvailability = bindCanvasFitControl({
 });
 
 let desiredViewAnalysisContexts = new Map();
+let desiredViewAnalysisCatalog = null;
 let desiredViewAnalysisSignature = null;
 let desiredViewAnalysisWorkspaceId = null;
 let desiredViewAnalysisGeneration = 0;
@@ -890,7 +891,14 @@ const viewAnalysis = createViewAnalysisCollection({
 
 function syncViewAnalysisSelection({ force = false, notify = false } = {}) {
   const workspaceId = state.activeWorkspace?.id;
-  const desired = isDesignWorkspace() && state.design && state.catalog?.source === "design";
+  // A design commit projects a new catalog, including for optimistic undo.
+  // Selection, layout and matching history confirmations reuse its projection.
+  const catalog = isDesignWorkspace() && state.design && state.catalog?.source === "design"
+    ? state.catalog : null;
+  if (catalog === desiredViewAnalysisCatalog && workspaceId === desiredViewAnalysisWorkspaceId) {
+    return viewAnalysis.select(desiredViewAnalysisContext(), { force, notify });
+  }
+  const desired = catalog && state.design.content.views.length > 0;
   const signature = desired ? viewAnalysisContextSignature(state.design.content) : null;
   // Compare the complete context once. Compact generations keep per-view keys
   // linear in view count and distinguish edits, workspace switches and undo.
@@ -899,6 +907,7 @@ function syncViewAnalysisSelection({ force = false, notify = false } = {}) {
     desiredViewAnalysisWorkspaceId = workspaceId;
     desiredViewAnalysisSignature = signature;
   }
+  desiredViewAnalysisCatalog = catalog;
   desiredViewAnalysisContexts = new Map(
     desired
       ? allViews(state.catalog).map(view => [view.designId, {
@@ -934,7 +943,9 @@ function notifyWorkspaceTransition(transition, metadata = {}) {
       canvas.setCatalog(state.catalog, workspaceCanvasPositions(metadata), state.selectedTableId);
     } else canvas.clear();
   }
-  void syncViewAnalysisSelection({ notify: false });
+  if (transition.changed.catalog || transition.changed.activeWorkspace || transition.changed.selectedViewId) {
+    void syncViewAnalysisSelection();
+  }
   if (metadata.render === false) {
     updateHeader();
     return;
@@ -1074,8 +1085,8 @@ function workspaceStorage() {
 }
 
 function currentWorkspaceNavigation() {
-  const table = currentCatalogTable();
-  const view = currentCatalogView();
+  const table = state.activeLayer === "tables" ? currentCatalogTable() : null;
+  const view = state.activeLayer === "views" ? currentCatalogView() : null;
   return {
     workspaceId: state.activeWorkspace?.id || null,
     layer: state.activeLayer,
@@ -1463,21 +1474,21 @@ function openWorkspaces() {
   state.workspaceDialogGeneration += 1;
   closeDetailsMenus();
   renderWorkspaces();
-  renderWorkspaceConnectionOptions();
+  populateWorkspaceConnections();
   updateWorkspaceMode();
   openDialog(elements.workspacesDialog);
 }
 
-function renderWorkspaceConnectionOptions() {
+function populateWorkspaceConnections() {
   const selected = elements.workspaceConnection.value;
   replace(elements.workspaceConnection, element("option", { text: "Select a PostgreSQL connection", attrs: { value: "" } }));
   for (const connection of state.connections) elements.workspaceConnection.append(element("option", { text: `${connection.name} · ${connection.database}`, attrs: { value: connection.id } }));
   if (state.connections.some(connection => connection.id === selected)) elements.workspaceConnection.value = selected;
-  void updateWorkspaceDatabase();
 }
 
 async function updateWorkspaceDatabase() {
-  const generation = ++state.workspaceNamespaceGeneration;
+  const request = workspaceNamespaceRequests.begin();
+  elements.workspaceFormStatus.querySelector("[data-namespace-error]")?.remove();
   const connection = connectionById(elements.workspaceConnection.value);
   const targeted = elements.workspaceMode.value === "postgres";
   const profileName = byId("workspace-profile-name");
@@ -1490,10 +1501,10 @@ async function updateWorkspaceDatabase() {
   elements.workspaceNamespace.placeholder = connection
     ? "Loading visible namespaces…"
     : "Select a connection first";
-  if (!connection || !targeted) return;
   try {
-    const result = await api.listConnectionNamespaces(connection.id);
-    if (generation !== state.workspaceNamespaceGeneration) return;
+    if (!connection || !targeted) return;
+    const result = await api.listConnectionNamespaces(connection.id, { signal: request.signal });
+    if (!request.isCurrent()) return;
     const options = result.namespaces.map(namespace => ({
       value: namespace.name,
       label: namespace.name,
@@ -1507,9 +1518,13 @@ async function updateWorkspaceDatabase() {
     const preferred = options.find(option => option.value === "public") || options.find(option => option.group === "Available schemas");
     if (preferred) workspaceNamespaceSelect.setValue(preferred.value);
   } catch (error) {
-    if (generation !== state.workspaceNamespaceGeneration) return;
+    if (!request.isCurrent()) return;
     elements.workspaceNamespace.placeholder = "Namespaces unavailable";
-    replace(elements.workspaceFormStatus, errorPanel(error));
+    const panel = errorPanel(error);
+    panel.dataset.namespaceError = "";
+    replace(elements.workspaceFormStatus, panel);
+  } finally {
+    request.finish();
   }
 }
 
@@ -2833,7 +2848,7 @@ async function executeDesignHistoryMoveConfirmed(direction) {
       // View analysis uses server-side source columns, including wildcard
       // expansion. Do not analyze an optimistic design against the old server.
       deferPreview: Boolean(state.design.content.views?.length
-        || applyJsonDelta(state.design.content, state.designHistory?.[direction]?.delta || []).views?.length),
+        || state.designHistory?.[direction]?.delta?.some(({ path }) => !path.length || path[0] === "views")),
       applyPreview: applyDesignHistoryPreview,
       requestMove: (move, ...args) => api[move === "undo" ? "undoDesign" : "redoDesign"](...args),
       applyMutation: applyDesignHistoryMutation,
@@ -3167,7 +3182,9 @@ function bindEvents() {
   elements.workspaceMode.addEventListener("change", updateWorkspaceMode);
   elements.workspaceForm.addEventListener("submit", submitWorkspace);
   elements.workspacesDialog.addEventListener("close", () => {
+    if (elements.workspacesDialog.open) return;
     state.workspaceDialogGeneration += 1;
+    workspaceNamespaceRequests.cancel();
   });
 
   elements.addDesignColumnButton.addEventListener("click", () => tableEditor.appendColumn());
@@ -3341,9 +3358,9 @@ const tableEditor = createTableEditor({
   onSettled: updateHeader,
   flushLayoutBeforeTransition,
   saveTable: table => {
-    const content = structuredClone(state.design.content);
-    content.tables = content.tables.map(item => item.id === table.id ? table : item);
-    return replaceActiveDesign(content, { selectedTableId: table.id });
+    const content = state.design.content;
+    const tables = content.tables.map(item => item.id === table.id ? table : item);
+    return replaceActiveDesign({ ...content, tables }, { selectedTableId: table.id });
   },
   onSaved: (table, design) => {
     canvas.select(table.id, { focus: true, notify: true });
@@ -3375,7 +3392,12 @@ const connections = createConnectionManager({
   api, state, elements, connectionById, stateCard, openDialog, askConfirmation,
   showToast, errorToast, flushLayoutBeforeTransition, invalidateActiveCatalog,
   loadActiveWorkspace, openWorkspace, deleteWorkspaceRecord,
-  renderWorkspaceConnectionOptions, renderSqlTarget,
+  renderWorkspaceConnectionOptions() {
+    if (!elements.workspacesDialog.open) return;
+    populateWorkspaceConnections();
+    void updateWorkspaceDatabase();
+  },
+  renderSqlTarget,
 });
 const { loadConnections, renderConnections, openConnections } = connections;
 const impact = createDesignImpactController({

@@ -314,6 +314,24 @@ test("many pointer events produce one frame and mutate only incident relationshi
   assert.equal(connectedEntry.line.writes.length, 1);
 });
 
+test("unchanged geometry does no graph work and cancelling a rendered drag restores its edges", () => {
+  const { canvas, handle, card, frames, savedPositionCount } = fixture();
+  const routes = [];
+  canvas.drawRelationships = name => routes.push([name, canvas.positionFor("orders").x]);
+  card.offsetWidth = 302;
+  canvas.refreshGeometry();
+  canvas.setPositions(canvas.getPositions());
+  assert.deepEqual(routes, []);
+  card.offsetWidth = 280;
+  canvas.refreshGeometry();
+  handle.dispatch("pointerdown");
+  handle.dispatch("pointermove", { clientX: 20 });
+  frames.flush();
+  canvas.discardDrag();
+  assert.deepEqual(routes, [[undefined, 100], ["orders", 120], ["orders", 100]]);
+  assert.equal(savedPositionCount(), 0);
+});
+
 test("returning to the origin redraws but does not save a layout revision", () => {
   const { canvas, card, frames, handle, savedPositionCount } = fixture();
 

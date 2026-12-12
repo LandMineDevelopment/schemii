@@ -32,6 +32,8 @@ export class GraphViewport {
     this.canStartPan = canStartPan;
     this.scheduleFrame = scheduleFrame;
     this.cancelFrame = cancelFrame;
+    this.viewFrame = null;
+    this.painted = null;
     this.view = {
       x: finite(initialView.x, 0),
       y: finite(initialView.y, 0),
@@ -108,16 +110,20 @@ export class GraphViewport {
     if (!a || !b) return;
     const zoom = clamp(this.pinch.zoom * Math.hypot(b.x - a.x, b.y - a.y) / this.pinch.distance, this.minZoom, this.maxZoom);
     const bounds = this.host.getBoundingClientRect();
-    this.setView({ zoom,
+    this.view = { zoom,
       x: (a.x + b.x) / 2 - bounds.left - this.pinch.anchor.x * zoom,
-      y: (a.y + b.y) / 2 - bounds.top - this.pinch.anchor.y * zoom });
+      y: (a.y + b.y) / 2 - bounds.top - this.pinch.anchor.y * zoom };
+    this.scheduleView();
   }
 
   endTouch(event) {
     if (!this.touches.delete(event.pointerId)) return;
     if (!this.suppressTouchClick) return;
     event.preventDefault(); event.stopImmediatePropagation();
-    if (this.pinch?.ids.includes(event.pointerId)) this.pinch = null;
+    if (this.pinch?.ids.includes(event.pointerId)) {
+      this.pinch = null;
+      this.applyView();
+    }
     if (this.host.hasPointerCapture?.(event.pointerId)) this.host.releasePointerCapture(event.pointerId);
     // Do not turn the last remaining finger into an accidental pan or click.
   }
@@ -131,12 +137,27 @@ export class GraphViewport {
     this.applyView();
   }
 
+  // Input and persistence always see the latest camera. Coalesce only the DOM
+  // writes for continuous gestures, flushing at gesture end or direct commands.
+  scheduleView() {
+    if (this.viewFrame !== null) return;
+    this.viewFrame = this.scheduleFrame(() => {
+      this.viewFrame = null;
+      this.applyView();
+    });
+  }
+
   applyView() {
-    this.stage.style.transform = `translate(${this.view.x}px, ${this.view.y}px) scale(${this.view.zoom})`;
+    if (this.viewFrame !== null) this.cancelFrame(this.viewFrame);
+    this.viewFrame = null;
+    const { x, y, zoom } = this.view;
+    if (this.painted && x === this.painted.x && y === this.painted.y && zoom === this.painted.zoom) return;
+    this.stage.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
+    this.painted = { x, y, zoom };
     if (!this.zoomOutput) return;
-    const label = `${Math.round(this.view.zoom * 100)}%`;
-    this.zoomOutput.value = label;
-    this.zoomOutput.textContent = label;
+    const label = `${Math.round(zoom * 100)}%`;
+    if (this.zoomOutput.value !== label) this.zoomOutput.value = label;
+    if (this.zoomOutput.textContent !== label) this.zoomOutput.textContent = label;
   }
 
   startPan(event) {
@@ -158,13 +179,14 @@ export class GraphViewport {
     event.preventDefault();
     this.view.x = this.pan.originX + event.clientX - this.pan.startX;
     this.view.y = this.pan.originY + event.clientY - this.pan.startY;
-    this.applyView();
+    this.scheduleView();
   }
 
   endPan(event) {
     if (!this.pan || event.pointerId !== this.pan.pointerId) return;
     const pointerId = this.pan.pointerId;
     this.pan = null;
+    this.applyView();
     this.host.classList.remove("panning");
     if (this.host.hasPointerCapture?.(pointerId)) this.host.releasePointerCapture(pointerId);
   }
@@ -172,12 +194,12 @@ export class GraphViewport {
   handleWheel(event) {
     event.preventDefault();
     if (event.ctrlKey || event.metaKey) {
-      this.zoomAt(event.deltaY < 0 ? 0.1 : -0.1, event.clientX, event.clientY);
+      this.zoomAt(event.deltaY < 0 ? 0.1 : -0.1, event.clientX, event.clientY, { continuous: true });
       return;
     }
     this.view.x -= event.deltaX;
     this.view.y -= event.deltaY;
-    this.applyView();
+    this.scheduleView();
   }
 
   handleKeydown(event) {
@@ -209,7 +231,7 @@ export class GraphViewport {
     };
   }
 
-  zoomAt(amount, clientX, clientY) {
+  zoomAt(amount, clientX, clientY, { continuous = false } = {}) {
     const next = clamp(this.view.zoom + amount, this.minZoom, this.maxZoom);
     if (next === this.view.zoom) return false;
     const bounds = this.host.getBoundingClientRect();
@@ -220,7 +242,8 @@ export class GraphViewport {
     this.view.x = pointX - worldX * next;
     this.view.y = pointY - worldY * next;
     this.view.zoom = next;
-    this.applyView();
+    if (continuous) this.scheduleView();
+    else this.applyView();
     return true;
   }
 
@@ -340,6 +363,7 @@ export class GraphViewport {
 
   renderNodeDrag(drag, { commit = false } = {}) {
     const geometryChanged = drag.x !== drag.renderedX || drag.y !== drag.renderedY;
+    if (!commit && !geometryChanged) return;
     if (commit) {
       drag.element.style.left = `${drag.x}px`;
       drag.element.style.top = `${drag.y}px`;
@@ -384,6 +408,7 @@ export class GraphViewport {
   }
 
   cancelInteractions() {
+    if (this.viewFrame !== null) this.applyView();
     this.pinch = null;
     for (const id of this.touches.keys()) {
       if (this.host.hasPointerCapture?.(id)) this.host.releasePointerCapture(id);

@@ -37,6 +37,10 @@ export function createTableEditor({
   let editingId = null;
   let dirty = false;
   let populating = false;
+  let savedTable = null;
+  let primaryIds = new Set();
+  const savedByRow = new Map();
+  const changedRows = new Set();
   let designColumnDraftSequence = 0;
   const typeAnalysisSessions = new Map();
 
@@ -136,7 +140,6 @@ export function createTableEditor({
       : null;
     const scheduleTypeAnalysis = () => typeAnalysis?.select(typeInput.value);
     row.__cancelTypeAnalysis = () => typeAnalysis?.dispose();
-    row.__originalDataType = dataType;
     typeSelector.root.dataset.changeObjectId = transitionId;
     typeSelector.root.dataset.changeField = "dataType";
     const typeModifierCopy = element("span", { className: "design-type-modifier-summary" });
@@ -306,7 +309,7 @@ export function createTableEditor({
     behaviorSelect.addEventListener("change", syncBehavior);
     nameInput.addEventListener("input", () => {
       typeSelector.setLabel(`PostgreSQL type for ${nameInput.value || "column"}`);
-      sorter.refresh();
+      sorter.refreshLabel(row);
     });
     const remove = createIconButton({
       icon: "delete",
@@ -334,7 +337,6 @@ export function createTableEditor({
         row.remove();
         sorter.refresh();
         onMutate?.();
-        if (container === elements.inspectorDesignColumns) updateInspectorColumnCount();
         changeTransitions.reflow(prepared);
       };
       if (!id) {
@@ -365,12 +367,32 @@ export function createTableEditor({
     syncTypeModifierEditor();
     syncBehavior();
     row.__designTypeSelector = typeSelector;
+    row.__readColumn = () => {
+      const behavior = behaviorSelect.value;
+      const type = typeInput.value;
+      return {
+        id,
+        name: nameInput.value,
+        dataType: type === dataType || columnTypeKey(type) === columnTypeKey(dataType) ? dataType : type,
+        nullable: nullableInput.checked,
+        primary: primaryInput.checked,
+        defaultExpression: behavior === "default" ? expressionInput.value : null,
+        identity: behavior === "identity_always" ? "always" : behavior === "identity_by_default" ? "by_default" : null,
+        generatedExpression: behavior === "generated" ? expressionInput.value : null,
+      };
+    };
     container.append(row);
-    sorter.refresh();
+    if (!populating) sorter.refresh();
     return row;
   }
 
   function clearDesignColumns(container) {
+    if (container === elements.inspectorDesignColumns) {
+      savedTable = null;
+      savedByRow.clear();
+      changedRows.clear();
+      primaryIds.clear();
+    }
     const analysis = typeAnalysisSessions.get(container);
     analysis?.session.dispose();
     analysis?.warning.remove();
@@ -383,21 +405,7 @@ export function createTableEditor({
   }
 
   function designColumnValues(container = elements.designColumns) {
-    return [...container.children].map(row => {
-      const behavior = row.querySelector("[data-design-column-behavior]").value;
-      const expression = row.querySelector("[data-design-column-expression]").value;
-      return {
-        id: row.dataset.designColumnId || null,
-        name: row.querySelector("[data-design-column-name]").value,
-        dataType: columnTypeKey(row.querySelector("[data-design-column-type]").value) === columnTypeKey(row.__originalDataType)
-          ? row.__originalDataType : row.querySelector("[data-design-column-type]").value,
-        nullable: row.querySelector("[data-design-column-nullable]").checked,
-        primary: row.querySelector("[data-design-column-primary]").checked,
-        defaultExpression: behavior === "default" ? expression : null,
-        identity: behavior === "identity_always" ? "always" : behavior === "identity_by_default" ? "by_default" : null,
-        generatedExpression: behavior === "generated" ? expression : null,
-      };
-    });
+    return Array.from(container.children, row => row.__readColumn());
   }
 
   function inspectorTableContext() {
@@ -423,20 +431,44 @@ export function createTableEditor({
     elements.inspectorContent.toggleAttribute("inert", dirty || busy);
   }
 
-  function markInspectorTableDirty() {
+  function checkRow(row) {
+    const saved = savedByRow.get(row);
+    const value = row.__readColumn();
+    const matches = saved && value.id === saved.id && value.name === saved.name
+      && value.dataType === saved.dataType && value.nullable === saved.nullable
+      && value.primary === primaryIds.has(saved.id)
+      && value.defaultExpression === (saved.defaultExpression ?? null)
+      && value.identity === (saved.identity ?? null)
+      && value.generatedExpression === (saved.generatedExpression ?? null);
+    if (matches) changedRows.delete(row);
+    else changedRows.add(row);
+  }
+
+  function markInspectorTableDirty(event) {
     if (populating || !editingId) return;
-    const saved = getContext().design?.content.tables.find(table => table.id === editingId);
-    const signature = (name, columns) => JSON.stringify([name, columns.map(column => [
-      column.id, column.name, column.dataType, column.nullable, column.primary,
-      column.defaultExpression ?? null, column.identity ?? null, column.generatedExpression ?? null,
-    ])]);
-    const primaryIds = new Set(saved?.keys.find(key => key.kind === "primary")?.columnIds || []);
-    dirty = !saved || signature(elements.inspectorTableName.value, designColumnValues(elements.inspectorDesignColumns))
-      !== signature(saved.name, saved.columns.map(column => ({ ...column, primary: primaryIds.has(column.id) })));
-    updateInspectorColumnCount();
-    updateInspectorTableActions();
-    onDraftChange();
-    syncRevision();
+    const row = event?.target?.closest?.(".design-column-row");
+    if (row && savedByRow.has(row)) checkRow(row);
+    else if (event?.target !== elements.inspectorTableName) {
+      // Structural edits can change every ordinal. Ordinary input only needs
+      // the edited row, including its dependent controls (type, primary, etc).
+      savedTable = getContext().design?.content.tables.find(table => table.id === editingId);
+      primaryIds = new Set(savedTable?.keys.find(key => key.kind === "primary")?.columnIds || []);
+      changedRows.clear();
+      savedByRow.clear();
+      for (const row of elements.inspectorDesignColumns.children) {
+        savedByRow.set(row, savedTable?.columns[savedByRow.size]);
+        checkRow(row);
+      }
+      updateInspectorColumnCount();
+    }
+    const next = !savedTable || elements.inspectorTableName.value !== savedTable.name
+      || savedByRow.size !== savedTable.columns.length || changedRows.size > 0;
+    if (dirty !== next) {
+      dirty = next;
+      updateInspectorTableActions();
+      onDraftChange();
+      syncRevision();
+    }
   }
 
   function syncRevision() {
@@ -447,6 +479,7 @@ export function createTableEditor({
   }
 
   function populateInspectorTableEditor(table) {
+    const hadDraft = dirty;
     populating = true;
     editingId = table.id;
     dirty = false;
@@ -456,15 +489,18 @@ export function createTableEditor({
     elements.inspectorTableName.dataset.changeField = "name";
     elements.inspectorTableName.value = table.name;
     clearDesignColumns(elements.inspectorDesignColumns);
-    const primaryIds = new Set(table.keys.find(key => key.kind === "primary")?.columnIds || []);
-    for (const column of table.columns) appendDesignColumn({
-      ...column,
-      primary: primaryIds.has(column.id),
-    }, inspectorTableContext());
+    savedTable = table;
+    primaryIds = new Set(table.keys.find(key => key.kind === "primary")?.columnIds || []);
+    const context = inspectorTableContext();
+    for (const column of table.columns) {
+      const row = appendDesignColumn({ ...column, primary: primaryIds.has(column.id) }, context);
+      savedByRow.set(row, column);
+    }
+    inspectorTableColumnSorter.refresh();
     populating = false;
     updateInspectorColumnCount();
     updateInspectorTableActions();
-    onDraftChange();
+    if (hadDraft) onDraftChange();
     syncRevision();
   }
 
@@ -489,6 +525,7 @@ export function createTableEditor({
       return;
     }
     if (editingId === designedTable.id && dirty) {
+      if (savedTable !== designedTable) markInspectorTableDirty();
       elements.inspectorTitle.textContent = elements.inspectorTableName.value.trim() || "Untitled table";
       updateInspectorColumnCount();
       updateInspectorTableActions();
@@ -557,7 +594,7 @@ export function createTableEditor({
       row?.__cancelTypeAnalysis?.();
       row?.__designTypeSelector?.destroy();
       row?.remove();
-      updateInspectorColumnCount();
+      inspectorTableColumnSorter.refresh();
     }
     if (result.kind === "key" && result.object.kind === "primary") {
       const ids = new Set(result.object.columnIds);
@@ -565,33 +602,29 @@ export function createTableEditor({
         if (ids.has(row.dataset.designColumnId)) row.querySelector("[data-design-column-primary]").checked = false;
       }
     }
+    markInspectorTableDirty();
   }
 
   const inspectorTableColumnSorter = installSortableList(elements.inspectorDesignColumns, {
     itemSelector: ".design-column-row",
     itemLabel: item => item.querySelector("[data-design-column-name]")?.value || "new column",
-    onReorder: () => {
-      markInspectorTableDirty();
-      inspectorTableColumnSorter.refresh();
-    },
+    onReorder: () => markInspectorTableDirty(),
   });
   const designTableColumnSorter = installSortableList(elements.designColumns, {
     itemSelector: ".design-column-row",
     itemLabel: item => item.querySelector("[data-design-column-name]")?.value || "new column",
-    onReorder: () => designTableColumnSorter.refresh(),
   });
 
   elements.addInspectorColumnButton.addEventListener("click", () => {
     const row = appendDesignColumn({}, inspectorTableContext());
     markInspectorTableDirty();
-    updateInspectorColumnCount();
     row.querySelector("[data-design-column-name]")?.focus();
   });
   elements.inspectorTableForm.addEventListener("input", event => {
     if (event.target === elements.inspectorTableName) {
       elements.inspectorTitle.textContent = event.target.value.trim() || "Untitled table";
     }
-    markInspectorTableDirty();
+    markInspectorTableDirty(event);
   });
   elements.inspectorTableForm.addEventListener("change", markInspectorTableDirty);
   elements.inspectorTableForm.addEventListener("submit", submitInspectorTable);
