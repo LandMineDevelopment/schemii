@@ -51,9 +51,65 @@ def test_compose_matches_source_contract_with_live_acceptance_pending():
     assert result["live_acceptance"] == "pending"
 
 
+def test_ingress_limits_only_report_work_and_preserves_retryable_errors():
+    nginx = (ROOT / "dev/ingress/nginx.conf").read_text()
+    assert nginx.count("limit_conn ") == 1
+    rule = re.search(r'location ~ "([^"]+)" \{\s+limit_conn reports [^}]+}', nginx)
+    assert rule
+    for route in (
+        "plan",
+        "query/export",
+        "dashboards/d/context",
+        "dashboards/d/parameter-values",
+        "dashboards/d/executions",
+        "dashboards/d/tiles/t/executions/stream",
+    ):
+        assert re.match(rule[1], "/api/v1/schemer/" + route)
+    for path in (
+        "/schemer-assets/app.js",
+        "/api/v1/auth/login",
+        "/api/v1/readiness",
+        "/api/v1/schemer/dashboards/d",
+        "/api/v1/schemer/ai/chats/c/cancel",
+        "/api/v1/common/query-executions/q",
+        "/api/v1/schemii/workspaces/w/console/sessions/s/cancel",
+    ):
+        assert not re.match(rule[1], path)
+
+    assert "proxy_pass http://schemii_backend;" in rule[0]
+    assert "proxy_intercept_errors off;" in rule[0]
+    assert "limit_conn_status 503;" in rule[0]
+    assert "error_page 503 = @report_busy;" in rule[0]
+    busy = nginx.split("location @report_busy {", 1)[1]
+    assert "default_type application/json;" in busy
+    assert "add_header Cache-Control no-store always;" in busy
+    assert "add_header Retry-After 1 always;" in busy
+    assert "add_header X-Request-ID $request_id always;" in busy
+    body = re.search(r"return 503 '([^']+)';", busy)
+    assert body
+    error = json.loads(body[1])["error"]
+    assert error["code"] == "ingress_capacity_exceeded"
+    assert error["retryable"] is True
+    assert error["requestId"] == "$request_id"
+    assert error["message"] and error["details"] == {}
+
+
 @pytest.mark.parametrize(
     ("path", "old", "new", "failure"),
     [
+        ("compose.test.yaml", "soft: 4096", "soft: 1024", "ingress resource"),
+        (
+            "dev/ingress/nginx.conf",
+            "worker_connections 3072",
+            "worker_connections 256",
+            "ingress directive",
+        ),
+        (
+            "dev/ingress/nginx.conf",
+            "keepalive_timeout 10s",
+            "keepalive_timeout 75s",
+            "ingress directive",
+        ),
         (
             "compose.test.yaml",
             "  ai-prototype-runtime:\n",

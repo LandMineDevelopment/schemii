@@ -135,6 +135,10 @@ services:
     mem_limit: ${SCHEMII_INGRESS_MEMORY:-128m}
     cpus: ${SCHEMII_INGRESS_CPUS:-0.5}
     pids_limit: ${SCHEMII_INGRESS_PIDS:-64}
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 4096
     logging: *bounded-logging
     image: nginx:1.29.1-alpine@sha256:42a516af16b852e33b7682d5ef8acbd5d13fe08fecadc7ed98605ba5e3b26ab8
     entrypoint: ["nginx"]
