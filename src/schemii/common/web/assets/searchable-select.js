@@ -250,6 +250,7 @@ export function createSearchableSelect({
       }
       control.addEventListener("pointerdown", event => event.preventDefault());
       control.addEventListener("click", () => {
+        if (!open || filtered[index] !== option) return;
         input.focus();
         commit(option);
       });
@@ -331,7 +332,7 @@ export function createSearchableSelect({
 
   input.addEventListener("focus", () => {
     input.select();
-    show({ showAll: true });
+    if (!open) show({ showAll: true });
   });
   input.addEventListener("click", () => { if (!open) show({ showAll: true }); });
   input.addEventListener("input", event => {
@@ -425,7 +426,8 @@ export function createSearchableSelect({
       committed = exact?.value ?? "";
       input.value = displayValue();
       setValidity();
-      if (open && !refreshPromise) show({ showAll: true });
+      if (!available.length && !onOpen) close();
+      else if (open && !refreshPromise) show({ showAll: true });
     },
     setValue(nextValue) {
       const exact = matchingSearchableSelectOption(available, nextValue);

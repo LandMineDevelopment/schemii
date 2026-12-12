@@ -79,12 +79,14 @@ export function formWithSubmit(
     } catch (e) {
       form.inert = false;
       error.textContent = failure(e);
-      if (form.contains(previous) && previous !== save) previous.focus({ preventScroll: true });
       error.scrollIntoView({ block: 'nearest' });
     } finally {
       form.inert = false;
       save.disabled = false;
       save.textContent = text;
+      if (error.textContent && document.activeElement === document.body && form.isConnected && form.contains(previous)) {
+        previous.focus({ preventScroll: true });
+      }
     }
   };
   return form;

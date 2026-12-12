@@ -72,6 +72,7 @@ export function createAsyncValueSelect({
         if (destroyed) return;
         selected.delete(item);
         renderChips();
+        input.focus();
         if (open) { updateSelection(item); position(); }
         onChange?.([...selected]);
       });
@@ -157,7 +158,7 @@ export function createAsyncValueSelect({
       });
       list.append(button);
     }
-    if (!options.length) status("No matching values. Try another search.");
+    if (!options.length) return status("No matching values. Try another search.");
     position();
     updateActive(Math.max(0, selectedIndex));
   }

@@ -120,7 +120,7 @@ export async function loadAdministration(main, account, updateNavigation) {
     form.addEventListener('change', markDirty);
     form.onsubmit = async event => {
       event.preventDefault();
-      if (saving) return;
+      if (saving || disposed) return;
       saving = true;
       content.inert = save.disabled = cancel.disabled = true;
       status.textContent = 'Saving changes…';
@@ -130,11 +130,12 @@ export async function loadAdministration(main, account, updateNavigation) {
         await finish(returnTo, { users: 'User saved.', roles: 'Role saved.', databases: 'Database profile saved.' }[returnTo], refreshAccount);
       } catch (e) {
         if (disposed) return;
+        if (e.status === 401) return leaveAdministration(401);
         dirty = true;
         error.textContent = e.message;
         status.textContent = 'Save incomplete — review and retry';
       } finally {
-        saving = false;
+        if (form.isConnected) saving = false;
         content.inert = save.disabled = cancel.disabled = false;
       }
     };
@@ -215,10 +216,12 @@ export async function loadAdministration(main, account, updateNavigation) {
     for (const c of resources?.connections || connections) profiles.set(key(c.owner_id || c.ownerId || POOL, c.id), c);
     // Older grants can refer to personal profiles outside the managed inventory.
     const missingPrivate = grant => grant.owner_id !== POOL && !profiles.has(key(grant.owner_id, grant.connection_id));
-    const subject = tab === 'users' && id ? users.find(user => encodeURIComponent(user.id) === id) : null;
+    const records = tab === 'users' ? users : roles;
+    const subject = id && id !== 'new' ? records.find(item => encodeURIComponent(item.id) === id) : null;
+    const visibleRoles = tab === 'roles' && id ? (subject ? [subject] : []) : roles;
     let policies;
-    if ((tab === 'roles' || subject || (tab === 'users' && id === 'new')) &&
-        (roles.some(role => role.connections.some(missingPrivate)) || directAccess(subject).connections.some(missingPrivate))) {
+    if ((tab === 'roles' || (tab === 'users' && id)) &&
+        (visibleRoles.some(role => role.connections.some(missingPrivate)) || directAccess(subject).connections.some(missingPrivate))) {
       policies = await readPolicies(signal);
       if (signal.aborted) return;
       for (const { state } of policies.providers) {
@@ -236,8 +239,6 @@ export async function loadAdministration(main, account, updateNavigation) {
       signal, actor: account.user.id, removed: (...args) => !signal.aborted && finish(...args) };
     const unavailable = () => page('Record unavailable', 'Choose another record or reload the list.', button('Reload', () => render(currentRoute)));
     if (id && (tab === 'users' || tab === 'roles')) {
-      const records = tab === 'users' ? users : roles;
-      const subject = id === 'new' ? null : records.find(item => encodeURIComponent(item.id) === id);
       if (subject === undefined) return unavailable();
       const selected = resources.connections.find(c => c.ownership === 'schemii' && encodeURIComponent(c.id) === mode);
       if (mode && mode !== 'members' && !selected) return unavailable();
@@ -249,8 +250,7 @@ export async function loadAdministration(main, account, updateNavigation) {
       const connection = profile || connections.find(c => encodeURIComponent(c.id) === id);
       if (!connection) return unavailable();
       if (mode === 'edit') return editConnection(connection);
-      await databasePage(connection);
-      return;
+      return databasePage(connection);
     }
     if (tab === 'users') return usersPage(users, roles);
     if (tab === 'roles') {
@@ -280,7 +280,7 @@ export async function loadAdministration(main, account, updateNavigation) {
     } else if (tab === 'diagnostics') {
       page('Diagnostics', 'Inspect how this installation handles requests and database operations.');
       for (const [name, description, url] of [['Live system map','Follow request journeys through the application.','/system-map'],['API lens','Inspect routes and request contracts.','/api-map'],['Database lens','Trace application calls into database operations.','/db-map']]) {
-        body.append(record(name, description, '', el('a', { className: 'ui-button', text: `Open ${name.toLowerCase()}`, attrs: { href: url } })));
+        body.append(record(name, description, '', el('a', { className: 'ui-button', text: `Open ${name}`, attrs: { href: url } })));
       }
     } else page('Page unavailable', 'Choose an administration section to continue.');
   }
