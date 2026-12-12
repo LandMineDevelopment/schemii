@@ -66,12 +66,18 @@ def role_has_instance_scope(role, product, connection_owner_id, connection_id):
         return product == "schemii" and connection_owner_id is None
     if connection_owner_id != SCHEMII_CONNECTION_OWNER_ID:
         return False
-    if any(grant["owner_id"] == connection_owner_id and grant["connection_id"] == connection_id
-           and grant["allow_authoring"] for grant in role.get("connections", ())):
+    if any(
+        grant["owner_id"] == connection_owner_id
+        and grant["connection_id"] == connection_id
+        and grant["allow_authoring"]
+        for grant in role.get("connections", ())
+    ):
         return product != "schemer" or "schemer:author" in role.get("capabilities", ())
     return product == "schemer" and any(
-        grant["connection_owner_id"] == connection_owner_id and grant["connection_id"] == connection_id
-        for grant in role.get("dashboards", ()))
+        grant["connection_owner_id"] == connection_owner_id
+        and grant["connection_id"] == connection_id
+        for grant in role.get("dashboards", ())
+    )
 
 
 def _memory_grants(store, auth, owner, providers, scope, generation):
@@ -79,46 +85,83 @@ def _memory_grants(store, auth, owner, providers, scope, generation):
     roles = auth.store.memory_actor_roles(owner) if enabled else {}
     capabilities = {cap for role in roles.values() for cap in role["capabilities"]}
     with store._lock:
-        connected = {provider for provider in providers if store.status(provider)["connected"]
-                     and (generation is None or store.generation(provider) == generation)}
+        connected = {
+            provider
+            for provider in providers
+            if store.status(provider)["connected"]
+            and (generation is None or store.generation(provider) == generation)
+        }
 
         def matches(key):
             return key[0] in connected and (scope is None or key[2:5] == scope)
 
-        direct = [(key, value["revision"]) for key, value in store._grants.items()
-                  if key[1] == owner and matches(key)
-                  and (not enabled or f"{key[2]}:access" in capabilities)]
-        inherited = [(key, revision) for key, revision in store._role_grants.items()
-                     if key[1] in roles and matches(key)
-                     and role_has_instance_scope(roles[key[1]], *key[2:5])]
+        direct = [
+            (key, value["revision"])
+            for key, value in store._grants.items()
+            if key[1] == owner
+            and matches(key)
+            and (not enabled or f"{key[2]}:access" in capabilities)
+        ]
+        inherited = [
+            (key, revision)
+            for key, revision in store._role_grants.items()
+            if key[1] in roles
+            and matches(key)
+            and role_has_instance_scope(roles[key[1]], *key[2:5])
+        ]
     return direct, sorted(inherited, key=lambda item: item[0][1])
 
 
 def read_instance_grants(store, auth, owner, providers, scope=None, *, generation=None):
     """Resolve connected providers together. A detached scope is never a wildcard."""
     if isinstance(store, PostgresInstanceAiProviderStore):
-        product, source_owner, source = scope if scope is not None else (None, None, None)
-        params = dict(owner=owner, enabled=auth is not None and auth.enabled,
-                      pool=SCHEMII_CONNECTION_OWNER_ID, providers=list(providers),
-                      scoped=scope is not None, product=product, source_owner=source_owner,
-                      source=source, generation=generation)
+        product, source_owner, source = (
+            scope if scope is not None else (None, None, None)
+        )
+        params = dict(
+            owner=owner,
+            enabled=auth is not None and auth.enabled,
+            pool=SCHEMII_CONNECTION_OWNER_ID,
+            providers=list(providers),
+            scoped=scope is not None,
+            product=product,
+            source_owner=source_owner,
+            source=source,
+            generation=generation,
+        )
         with store._connection_factory() as connection, connection.cursor() as cursor:
             cursor.execute(_GRANTS, params)
             rows = cursor.fetchall()
         direct, inherited = [], []
         for row in rows:
             role_id = row["role_id"]
-            key = (row["provider_id"], role_id or owner, row["product"], row["connection_owner_id"],
-                   row["connection_id"], row["model_id"], row["reasoning_effort"])
+            key = (
+                row["provider_id"],
+                role_id or owner,
+                row["product"],
+                row["connection_owner_id"],
+                row["connection_id"],
+                row["model_id"],
+                row["reasoning_effort"],
+            )
             (direct if role_id is None else inherited).append((key, row["revision"]))
     else:
-        direct, inherited = _memory_grants(store, auth, owner, providers, scope, generation)
+        direct, inherited = _memory_grants(
+            store, auth, owner, providers, scope, generation
+        )
 
     result = {}
     for key, revision in direct:
-        grant = _public_grant(key[1:5], provider_id=key[0], model_id=key[5],
-                              reasoning_effort=key[6], revision=revision)
+        grant = _public_grant(
+            key[1:5],
+            provider_id=key[0],
+            model_id=key[5],
+            reasoning_effort=key[6],
+            revision=revision,
+        )
         result.setdefault(key[0], []).append({**grant, "source": "user"})
     for key, revision in inherited:
-        result.setdefault(key[0], []).append({**_public_role_grant(key, revision), "source": "role"})
+        result.setdefault(key[0], []).append(
+            {**_public_role_grant(key, revision), "source": "role"}
+        )
     return result
