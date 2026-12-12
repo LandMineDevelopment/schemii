@@ -55,7 +55,16 @@ function tableCatalogEntry(table, columns, triggers = []) {
       deferrable: false,
       initiallyDeferred: false,
     })),
-    notNullConstraints: [],
+    notNullConstraints: table.columns
+      .filter(column => !column.nullable && column.notNullConstraintName)
+      .map(column => ({
+        name: column.notNullConstraintName,
+        columns: [column.name],
+        definition: "NOT NULL",
+        validated: true,
+        deferrable: false,
+        initiallyDeferred: false,
+      })),
     exclusionConstraints: [],
     indexes: table.indexes.map(index => ({
       designId: index.id,
@@ -369,11 +378,14 @@ function designTableFromValues(existingTable, name, columnValues, randomUUID) {
   const designColumns = columns.map(column => {
     const existing = existingColumns.get(column.id);
     const identity = column.identity === undefined ? existing?.identity ?? null : column.identity;
+    const nullable = identity ? false : column.nullable;
     return {
       id: existing?.id || id("column", randomUUID),
       name: column.name,
       dataType: column.dataType,
-      nullable: identity ? false : column.nullable,
+      nullable,
+      ...(!nullable && existing?.notNullConstraintName
+        ? { notNullConstraintName: existing.notNullConstraintName } : {}),
       defaultExpression: column.defaultExpression === undefined ? existing?.defaultExpression ?? null : column.defaultExpression,
       identity,
       generatedExpression: column.generatedExpression === undefined ? existing?.generatedExpression ?? null : column.generatedExpression,

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from schemii.common.connections.store import ConnectionInUseError
 from schemii.common.postgres.models import build_postgres_catalog
@@ -72,6 +74,49 @@ def _request() -> WorkspaceCreateRecord:
         database="analytics",
         namespace="public",
     )
+
+
+def test_postgres_import_reads_legacy_and_typed_issues_without_inferring_safety() -> None:
+    legacy = {"category": "view", "object_name": "sales", "reason": "Unsupported view"}
+    identity = {"kind": "relation", "namespace": "public", "name": "sales", "signature": ""}
+    retained = {
+        **legacy,
+        "feature_code": "view",
+        "identity": identity,
+        "protected_scope": [identity],
+        "dependency_complete": False,
+        "unknown_reasons": ["Untracked dependencies"],
+    }
+    row = {
+        "catalog_fingerprint": "a" * 64,
+        "catalog_captured_at": NOW,
+        "complete": False,
+        "imported_objects": {"tables": 1},
+        "issues": [legacy, retained],
+        "safety_evidence_version": 2,
+        "migration_guidance": "Review dependencies before migrating.",
+    }
+    summary = PostgresWorkspaceRepository._import_summary(row)
+    assert summary.safety_evidence_version == 2
+    assert summary.migration_guidance == row["migration_guidance"]
+    assert summary.issues[0].identity is None
+    assert summary.issues[0].dependency_complete is False
+    assert summary.issues[1].model_dump(mode="json") == retained
+    # The 4 MiB JSONB limit applies to the whole array. Keep legacy entries
+    # compact but retain explicit false values and empty arrays.
+    bootstrap, _ = _import_records()
+    connection = _MetadataConnection(_MetadataState())
+    PostgresWorkspaceRepository(lambda: connection).create(
+        OWNER_ID,
+        _request(),
+        bootstrap=WorkspaceDesignBootstrap(bootstrap.content, bootstrap.layout, summary),
+        expected_connection_revision=1,
+    )
+    assert connection.cursor_instance.saved_issues == [legacy, retained]
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        PostgresWorkspaceRepository._import_summary(
+            dict(row, issues=[dict(retained, unexpected=True)])
+        )
 
 
 def test_in_memory_import_commits_workspace_design_layout_and_baseline_together() -> None:
@@ -196,6 +241,7 @@ class _MetadataCursor:
     def __init__(self, connection: "_MetadataConnection") -> None:
         self.connection = connection
         self._row: dict[str, Any] | None = None
+        self.saved_issues: list[dict[str, Any]] = []
 
     def __enter__(self) -> "_MetadataCursor":
         return self
@@ -241,6 +287,7 @@ class _MetadataCursor:
         elif statement.startswith("INSERT INTO schemii.workspace_design_layouts"):
             self.connection.state.pending.append("layout")
         elif statement.startswith("INSERT INTO schemii.workspace_design_imports"):
+            self.saved_issues = json.loads(parameters[6])
             self.connection.state.pending.append("provenance")
         elif statement.startswith("DELETE FROM schemii.workspaces"):
             self.connection.state.pending.append("workspace_delete")

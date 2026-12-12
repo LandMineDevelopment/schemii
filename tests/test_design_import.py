@@ -1,6 +1,10 @@
 from datetime import datetime, timezone
+import json
+
+import pytest
 
 from schemii.common.postgres.models import (
+    PostgresCatalog,
     PostgresCheckConstraint,
     PostgresColumn,
     PostgresForeignKeyRelationship,
@@ -13,8 +17,13 @@ from schemii.common.postgres.models import (
     PostgresUniqueConstraint,
     PostgresView,
     build_postgres_catalog,
+    compute_catalog_fingerprint,
 )
 from schemii.schemii.designs.importer import import_postgres_catalog
+from schemii.schemii.designs.models import SchemiiDesignContent
+from schemii.schemii.designs.postgres_store import PostgresDesignRepository
+from schemii.schemii.designs.store import design_fingerprint
+from schemii.schemii.migrations.repository import PostgresMigrationRepository
 from schemii.schemii.migrations.planner import (
     compile_migration_steps,
     new_baseline_content,
@@ -369,3 +378,80 @@ def test_catalog_import_preserves_constraint_names_scoped_to_source_tables() -> 
         repeated_name,
     ]
     assert len({relationship.source_table_id for relationship in imported.content.relationships}) == 2
+
+
+# Frozen from 7b03aae1's PostgreSQL 18 importer. Digests come from that build,
+# independent of the current serializer and fingerprint functions.
+_RETAINED_CATALOG = """{
+    "database":"historical", "namespace":"public", "server_version":"18.0",
+    "server_version_num":180000, "server_timezone":"UTC", "types":[],
+    "tables":[{"namespace":"public", "name":"items", "kind":"table", "is_partition":false,
+        "columns":[{"name":"value","ordinal":1,"data_type":"bigint","nullable":false}],
+        "not_null_constraints":[{"name":"items_value_not_null","table":"items",
+            "columns":["value"],"definition":"NOT NULL value","validated":true,
+            "is_local":true,"inheritance_count":0,"no_inherit":false}]}],
+    "relationships":[], "functions":[], "views":[], "materialized_views":[],
+    "captured_at":"2026-01-01T00:00:00Z", "fingerprint_version":2,
+    "safety":{"version":2, "dependencies":[], "dependency_complete":true,
+        "unknown_reasons":[], "preservation":[{
+            "identity":{"kind":"relation","namespace":"public","name":"items"},
+            "relation_kind":"r","owner":"author","actor":"author","acl":[],"column_acl":[],
+            "identity_sequence_owner":null,"reloptions":[],"tablespace":null,
+            "access_method":"heap","partition_bound":null,"partition_parents":[],
+            "indexes":[],"default_grantees":[],"properties":"{}"}]},
+    "fingerprint":"518fd8246a215a903d22e10a88cb189b8c7ca047aab628644a63c181cca009b5"
+}"""
+
+
+def test_retained_import_reopens_design_and_baseline_with_original_fingerprints() -> None:
+    column = {
+        "name": "value", "id": "column_299ab5df97669002692b4fb4b35a4249",
+        "data_type": "bigint", "nullable": False, "not_null_constraint_name": "items_value_not_null",
+    }
+    content = {"tables": [{
+        "id": "table_654472592ddce45a627bde387164d487", "name": "items", "columns": [column],
+    }]}
+    digest = "139f34308cf3ba2cf3b2f56c0b88dbf3fc7247fffa695df3c053718fca44533d"
+    workspace = "ws_" + "1" * 32
+    design = PostgresDesignRepository(lambda: None)._design(
+        workspace, {"content": content, "revision": 1, "fingerprint": digest}
+    )
+    baseline = PostgresMigrationRepository(lambda: None)._baseline({
+        "id": "mbl_" + "2" * 32, "owner_id": "owner", "workspace_id": workspace,
+        "revision": 1, "predecessor_id": None, "connection_id": "pg_" + "3" * 32,
+        "connection_revision": 1, "database_name": "historical", "namespace": "public",
+        "design_revision": 1, "design_content": content, "catalog": _RETAINED_CATALOG,
+        "complete": True, "issues": [], "source": "import", "source_execution_id": None,
+        "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+    })
+    assert design.content == baseline.content
+    assert design.fingerprint == design_fingerprint(baseline.content) == digest
+    assert baseline.catalog.fingerprint == compute_catalog_fingerprint(baseline.catalog)
+    assert baseline.catalog.safety.preservation[0].column_acl == ()
+    assert design.content.tables[0].columns[0].not_null_constraint_name == "items_value_not_null"
+    column.pop("not_null_constraint_name")
+    assert design_fingerprint(SchemiiDesignContent.model_validate(content)) == (
+        "9c89973bf9d6fe8bb8d9e91ee5535f7dc96061b8685e1bf29b649f13ed3ea9dd"
+    )
+
+
+def test_retained_catalog_validates_evidence_against_its_original_format() -> None:
+    doc = json.loads(_RETAINED_CATALOG)
+    descriptor = doc["safety"]["preservation"][0]
+    descriptor["owner"] = "changed"
+    with pytest.raises(ValueError, match="fingerprint does not match"):
+        PostgresCatalog.model_validate_json(json.dumps(doc))
+    descriptor["owner"] = "author"
+    doc["safety"]["version"] = 1
+    with pytest.raises(ValueError, match="historical evidence"):
+        PostgresCatalog.model_validate_json(json.dumps(doc))
+    del descriptor["column_acl"], descriptor["identity_sequence_owner"]
+    with pytest.raises(ValueError, match="NOT NULL ownership"):
+        PostgresCatalog.model_validate_json(json.dumps(doc))
+    constraint = doc["tables"][0]["not_null_constraints"][0]
+    del constraint["is_local"], constraint["inheritance_count"], constraint["no_inherit"]
+    doc["fingerprint"] = "45f24eae997373fb8a487829e23558571cac571920b972d5ee95a5c9cd71833c"
+    assert PostgresCatalog.model_validate_json(json.dumps(doc)).safety.version == 1
+    del doc["fingerprint_version"], doc["safety"]
+    doc["fingerprint"] = "c6d73ab9d78c8af624d3cfe362c0eacdfd091c70e6925f047b28bd0c0cbf925c"
+    assert PostgresCatalog.model_validate_json(json.dumps(doc)).safety is None

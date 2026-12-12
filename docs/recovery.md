@@ -44,6 +44,21 @@ metadata backup. PostgreSQL working space can exceed the compressed dump size.
 Keep at least one verified off-machine backup before upgrades and back up daily
 when friends are saving work. Rehearse a fresh-install recovery periodically.
 
+## Upgrading metadata from version 0046
+
+Startup and `--verify-backup` recognize both deployed histories. New installations
+and databases through 0045 apply console report origin at 0046 and workspace
+import safety at 0047. If either change is already recorded at 0046, only the
+missing change runs at 0047. Both orders retain the original ledger entries.
+Every version, filename and SHA-256 must match the selected history.
+
+Once a database reaches 0047, reopening it or verifying its backup requires
+the Schemii build with [#386](https://github.com/LandMineDevelopment/schemii/issues/386)
+or a later compatible build. Both 0046 builds reject the upgraded ledger.
+Keep a verified pre-upgrade backup. If history validation fails, preserve the
+database and check the application build and backup provenance. Never edit the
+migration ledger to bypass validation.
+
 ## Restore on a fresh host or clean installation
 
 `--restore-backup-new` is deliberately a **fresh-install-only** operation. It
