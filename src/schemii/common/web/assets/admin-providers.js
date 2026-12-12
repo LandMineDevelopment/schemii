@@ -1,13 +1,13 @@
 import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button, field, formWithSubmit, icon, link } from './accounts-controls.js';
-import { PROVIDERS, readAdmin } from './admin-data.js';
+import { PROVIDERS } from './admin-data.js';
 import { confirmAction } from './confirmation.js';
 
 const ADMIN = '/api/v1/admin';
 
 // Each connection can load, fail or refresh without replacing its sibling's draft.
-export function providerPanels(signal) {
+export function providerPanels(signal, access) {
   const panels = el('div', { className: 'admin-providers' });
   for (const { path, name } of PROVIDERS) {
     const render = path === 'zen' ? zenAdministration : sharedCodexAdministration;
@@ -23,12 +23,15 @@ export function providerPanels(signal) {
     // A write supersedes any earlier test. No test or second write may
     // invalidate its refresh while the server is changing the credential.
     async function write(method, body, message) {
+      if (signal.aborted || access.pending(path)) return;
       const { current, reload } = begin();
       const controls = host.querySelectorAll('button, input');
       for (const control of controls) control.disabled = true;
       try {
-        await requestJson(`${ADMIN}/ai/${path}/credential`, { method, body });
+        await access.write(path, method, body, message);
         await reload(message);
+      } catch (error) {
+        if (current()) throw error;
       } finally {
         if (current()) for (const control of controls) control.disabled = false;
       }
@@ -36,11 +39,25 @@ export function providerPanels(signal) {
     async function load(message = '') {
       if (signal.aborted) return;
       const { current } = begin();
+      const pending = access.pending(path);
+      let failure;
+      if (pending) {
+        host.replaceChildren(el('p', { text: `Saving ${name}…`, attrs: { role: 'status' } }));
+        try {
+          message = await pending;
+        } catch (error) {
+          failure = error;
+        }
+        if (!current()) return;
+      }
       host.replaceChildren(el('p', { text: `Loading ${name}…`, attrs: { role: 'status' } }));
-      const state = await readAdmin(`ai/${path}`, signal).catch(error => ({ error }));
+      const state = await access.read(path, signal).catch(error => ({ error }));
       if (!current()) return;
       const panel = render(state, begin, write);
       host.replaceChildren(panel);
+      if (failure) panel.prepend(el('p', {
+        text: `Could not update ${name}: ${failure.message}`, className: 'account-error', attrs: { role: 'alert' },
+      }));
       if (message) panel.prepend(el('p', { text: message, className: 'account-message', attrs: { role: 'status' } }));
     }
     void load();

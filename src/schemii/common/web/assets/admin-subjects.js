@@ -3,7 +3,6 @@ import { requestJson } from './http.js';
 import { button as btn, field, check } from './accounts-controls.js';
 import { paragraph, record, section, searchList } from './admin-components.js';
 import { accessEditor, directAccess, roleAiScopes, aiScopeLabel } from './admin-access.js';
-import { readPolicies } from './admin-data.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
 import { confirmAction } from './confirmation.js';
@@ -49,7 +48,7 @@ function groupedAccess(access) {
 }
 
 export function editSubject(
-  { users, roles, resources, editor, go, removed, dbName, roleSummary, appNames, signal, actor, refreshAccess },
+  { users, roles, resources, editor, go, removed, dbName, roleSummary, appNames, signal, actor, refreshAccess, readPolicies },
   kind,
   subject,
   selectedConnection,
@@ -290,7 +289,7 @@ export function editSubject(
     aiPanel.replaceChildren(el('p', { text: 'Loading AI access…', attrs: { role: 'status' } }));
     try {
       const [{ stagedAi }, { providers, subjectPolicies }] = await Promise.all([
-        import('./admin-policy-editor.js'), readPolicies(signal),
+        import('./admin-policy-editor.js'), readPolicies(),
       ]);
       if (signal.aborted) return;
       ai = stagedAi({

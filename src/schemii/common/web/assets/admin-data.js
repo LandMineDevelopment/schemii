@@ -10,21 +10,62 @@ export function readAdmin(path, signal) {
   return requestJson(`/api/v1/admin/${path}`, { signal });
 }
 
-// Both provider endpoints include the same profile inventory. A missing
-// legacy label must not block an account edit or imply an empty AI policy.
-export async function readLegacyProfiles(signal) {
+const denied = error => error.status === 401 || error.status === 403;
+
+// Only descriptive labels are optional. Never mistake failed inventory
+// reads for empty permissions, a zero database count or permission to stay.
+async function optionalInventory(path, signal) {
   try {
-    const state = await readAdmin('ai/zen', signal);
-    return state.connections || [];
+    return await readAdmin(path, signal);
   } catch (error) {
-    if (signal.aborted || error.status === 401 || error.status === 403) throw error;
-    return [];
+    if (signal?.aborted || denied(error)) throw error;
+    return undefined;
   }
 }
 
-export async function readPolicies(signal) {
+// Both providers include the same profile inventory.
+export async function readLegacyProfiles(signal) {
+  return (await optionalInventory('ai/zen', signal))?.connections || [];
+}
+
+// One owner for the workspace lifetime. Track only unsettled writes,
+// never a catalog or access decision from a previous visit.
+export function createProviderAccess(leaveAdministration) {
+  const writes = new Map();
+  async function write(path, method, body, message) {
+    if (writes.has(path)) throw new Error('A connection change is already in progress.');
+    const operation = requestJson(`/api/v1/admin/ai/${path}/credential`, { method, body })
+      .then(() => message);
+    writes.set(path, operation);
+    try {
+      return await operation;
+    } catch (error) {
+      if (denied(error)) leaveAdministration(error.status);
+      throw error;
+    } finally {
+      writes.delete(path);
+    }
+  }
+  async function read(path, signal) {
+    const pending = writes.get(path);
+    // A failed write can have an uncertain outcome. Read the actual state.
+    if (pending) await pending.catch(error => {
+      if (denied(error)) throw error;
+    });
+    signal.throwIfAborted();
+    try {
+      return await readAdmin(`ai/${path}`, signal);
+    } catch (error) {
+      if (!signal.aborted && denied(error)) leaveAdministration(error.status);
+      throw error;
+    }
+  }
+  return { write, read, pending: path => writes.get(path) };
+}
+
+export async function readPolicies(signal, access) {
   const providers = await Promise.all(PROVIDERS.map(async provider => ({
-    ...provider, state: await readAdmin(`ai/${provider.path}`, signal),
+    ...provider, state: await access.read(provider.path, signal),
   })));
   const bySubject = { role: new Map(), user: new Map() };
   for (const { path, state } of providers) {
@@ -58,7 +99,7 @@ export async function readSection(tab, id, mode, signal) {
   if (tab === 'roles' && !id) {
     const roles = await read('roles');
     if (roles.some(role => role.connections.some(grant => grant.owner_id === POOL))) {
-      return { roles, managed: await read('schemii-connections') };
+      return { roles, managed: await optionalInventory('schemii-connections', signal) };
     }
     return { roles };
   }

@@ -2,7 +2,7 @@ import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button as btn, field, label } from './accounts-controls.js';
 import { paragraph, section } from './admin-components.js';
-import { readPolicies, rolesByUser } from './admin-data.js';
+import { rolesByUser } from './admin-data.js';
 import { directAccess, roleAiScopes } from './admin-access.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
@@ -22,6 +22,7 @@ export function databaseWorkspace({
   roleSummary,
   appNames,
   signal,
+  readPolicies,
 }) {
   function databasePage(connection) {
     const userNames = new Map(users.map(user => [user.id, user.display_name || user.username]));
@@ -149,7 +150,7 @@ export function databaseWorkspace({
       const status = el('div', { attrs: { role: 'status' } });
       let data;
       try {
-        data = await readPolicies(signal);
+        data = await readPolicies();
       } catch (error) {
         if (signal.aborted) return;
         for (const { policyCell } of policyCells) policyCell.textContent = 'Unavailable';

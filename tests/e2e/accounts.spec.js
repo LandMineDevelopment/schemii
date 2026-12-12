@@ -376,6 +376,14 @@ test('a pending credential replacement excludes tests and removal until the cata
     await replace.click();
     await expect(page.getByRole('button', { name: 'Test shared Codex connection' })).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Remove shared Codex connection' })).toBeDisabled();
+    for (let visit = 0; visit < 2; visit++) {
+      await page.getByRole('link', { name: 'Diagnostics', exact: true }).click();
+      await expect(page.getByRole('heading', { name: 'Diagnostics' })).toBeVisible();
+      await page.getByRole('link', { name: 'AI Connections', exact: true }).click();
+      await expect(page.getByText('Saving Shared Codex…')).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Test shared Codex connection' })).toHaveCount(0);
+      await expect(replace).toHaveCount(0);
+    }
   } finally {
     release();
   }

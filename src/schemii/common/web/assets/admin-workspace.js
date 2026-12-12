@@ -1,7 +1,7 @@
 import { element as el } from './dom.js';
 import { currentAccount } from './accounts-session.js';
 import { loginUrl } from './login-return.js';
-import { POOL, readSection, readLegacyProfiles, rolesByUser } from './admin-data.js';
+import { POOL, createProviderAccess, readSection, readLegacyProfiles, readPolicies, rolesByUser } from './admin-data.js';
 import { confirmAction } from './confirmation.js';
 import { button, icon } from './accounts-controls.js';
 import { directoryRow, editButton, editorTabs, paragraph, record, searchList, section } from './admin-components.js';
@@ -34,6 +34,7 @@ export async function loadAdministration(main, account, updateNavigation) {
   await stylesheet();
   main.className = 'admin-workspace';
   let controller, disposed = false;
+  const providerAccess = createProviderAccess(leaveAdministration);
   let message = '', navigationStale = false;
   const body = el('div', { className: 'admin-content' });
   const navigation = el('nav', { className: 'admin-nav', attrs: { 'aria-label': 'Administration sections' } });
@@ -229,7 +230,9 @@ export async function loadAdministration(main, account, updateNavigation) {
         (visibleRoles.some(role => role.connections.some(missingPrivate)) || directAccess(subject).connections.some(missingPrivate))) {
       const legacy = await readLegacyProfiles(signal);
       if (signal.aborted) return;
-      for (const c of legacy) profiles.set(key(c.connectionOwnerId, c.connectionId), c);
+      for (const c of legacy) {
+        if (c.connectionOwnerId !== POOL) profiles.set(key(c.connectionOwnerId, c.connectionId), c);
+      }
     }
     const dbName = grant => {
       const { connection_id: id, owner_id: owner } = grant;
@@ -239,6 +242,7 @@ export async function loadAdministration(main, account, updateNavigation) {
     };
     const roleSummary = role => `${appNames(role) || 'No apps'} · ${role.connections.map(dbName).join(', ') || 'No database'}`;
     const context = { users, roles, resources, body, page, editor, go, dbName, roleSummary, appNames,
+      readPolicies: () => readPolicies(signal, providerAccess),
       signal, actor: account.user.id, refreshAccess, removed: (...args) => !signal.aborted && finish(...args) };
     const unavailable = () => page('Record unavailable', 'Choose another record or reload the list.', button('Reload', () => render(currentRoute)));
     if (id && (tab === 'users' || tab === 'roles')) {
@@ -279,7 +283,7 @@ export async function loadAdministration(main, account, updateNavigation) {
       })), 'No database profiles yet. Add an existing PostgreSQL login to share it with users.'));
     } else if (tab === 'ai') {
       page('AI Connections', 'Connect a provider here, then grant access through a user or role. App and database permissions still apply.');
-      body.append(module.providerPanels(signal));
+      body.append(module.providerPanels(signal, providerAccess));
     } else if (tab === 'diagnostics') {
       page('Diagnostics', 'Inspect how this installation handles requests and database operations.');
       for (const [name, description, url] of [['Live system map','Follow request journeys through the application.','/system-map'],['API lens','Inspect routes and request contracts.','/api-map'],['Database lens','Trace application calls into database operations.','/db-map']]) {
@@ -297,6 +301,7 @@ export async function loadAdministration(main, account, updateNavigation) {
     document.body.replaceChildren(el('p', { text: 'Session changed.', attrs: { role: 'status' } }));
   }
   function leaveAdministration(status) {
+    if (disposed) return;
     dispose();
     location.replace(status === 401 ? loginUrl() : '/account');
   }
