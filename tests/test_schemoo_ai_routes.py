@@ -1,8 +1,13 @@
 """HTTP integration with real product services and a deterministic provider."""
 from dataclasses import replace, asdict
+import json
+from types import SimpleNamespace
+
 import pytest
 from schemii.common.ai.pi import PiReply
 from schemii.common.metadata.models import Principal, get_current_principal
+from schemii.common.postgres.models import PostgresNamespace
+from schemii.schemoo.catalog import ModelCatalogs
 from test_schemoo_routes import setup
 from test_schemoo_ai_conversations import FakeRuntime, call
 
@@ -149,6 +154,125 @@ def test_first_model_chat_adopts_created_model_and_keeps_history(setup):
     assert latest["status"] == "idle" and latest["modelId"] == adopted["modelId"]
     assert latest["activity"][-1]["operation"] == "get_model"
     assert latest["messages"][-1]["text"] == "The model is open."
+
+
+def test_schema_discovery_after_empty_public_in_reopened_source_chat(setup, monkeypatch):
+    api, model, _, _ = setup
+    service = api.app.state.schemoo_ai
+    source = model["connectionId"]
+    reads = []
+
+    def inspect(connection, namespace):
+        reads.append((connection.id, namespace))
+        table = SimpleNamespace(name="invoices", columns=[])
+        return SimpleNamespace(tables=[table] if namespace == "Sales EU" else [], relationships=[], fingerprint="one")
+
+    def discover(connection):
+        reads.append((connection.id, "list"))
+        return [PostgresNamespace(name=name, system=False) for name in ("public", "Archives", "Sales EU")]
+
+    monkeypatch.setattr(service.services.model_catalogs, "get", ModelCatalogs().get)
+    monkeypatch.setattr(service.services.postgres, "introspect", inspect)
+    monkeypatch.setattr(service.services.postgres, "list_namespaces", discover)
+    listing = {"operation": "list_namespaces", "args": {"connectionId": source}}
+
+    def catalog(namespace):
+        return call({"operation": "catalog", "args": {"connectionId": source, "namespace": namespace}})
+
+    def pick_sales(*args, messages, **kwargs):
+        receipt = json.loads(messages[-1]["content"][0]["text"])["results"][0]["result"]
+        return catalog(next(name for name in receipt["namespaces"] if "Sales" in name))
+
+    def request_schemas(owner, turn, provider, ai_model, system, prompt, tools, **kwargs):
+        schema = tools[0]["parameters"]
+        assert tools[0]["name"] == "schemoo_actions"
+        assert {"$ref": "#/$defs/SchemooListNamespaces"} in schema["properties"]["actions"]["items"]["anyOf"]
+        assert schema["$defs"]["ConnectionArguments"]["required"] == ["connectionId"]
+        return call(listing)
+
+    runtime = FakeRuntime([catalog("public"), request_schemas, pick_sales, PiReply("Found invoices.", ())])
+    service.runtime = runtime
+    chat = api.post("/api/v1/schemoo/ai/chats", json={"sourceConnectionId": source,
+        "providerId": "openai", "aiModelId": "fixture"}).json()
+    assert chat["modes"]["list_namespaces"] == "ask"
+    # Reopen a chat saved before schema discovery existed.
+    service.store.update(model["ownerId"], chat["id"], lambda value: value["modes"].pop("list_namespaces"))
+    url = f"/api/v1/schemoo/ai/chats/{chat['id']}"
+    reopened = api.get(url).json()
+    assert reopened["modes"]["list_namespaces"] == "ask"
+    assert api.post(url + "/messages", json={"text": "Check public, then find sales invoices.",
+        "expectedRevision": reopened["revision"]}).status_code == 202
+    pending = api.get(url).json()
+    assert pending["pending"]["actions"] == [listing]
+    assert reads == [(source, "public")] and "Sales EU" not in str(runtime.requests)
+    assert json.loads(runtime.requests[1][-1]["content"][0]["text"])[0]["result"]["tables"] == []
+    assert api.post(url + "/approval", json={"approved": True, "pendingId": pending["pending"]["id"],
+        "expectedRevision": pending["revision"]}).status_code == 202
+    assert reads == [(source, "public"), (source, "list"), (source, "Sales EU")]
+    assert "invoices" in runtime.requests[-1][-1]["content"][0]["text"]
+    saved = api.get(url).json()
+    assert saved["status"] == "idle" and saved["sourceConnectionId"] == source
+    assert "Sales EU" not in str(saved)
+    assert [item["status"] for item in saved["activity"]] == ["succeeded"] * 3
+    assert all(not {"result", "action", "page", "executionId"} & item.keys() for item in saved["activity"])
+
+
+def test_approval_after_restart_keeps_only_fresh_schema_names_in_provider_context(setup, monkeypatch):
+    api, model, catalog, _ = setup
+    service = api.app.state.schemoo_ai
+    args = {"connectionId": model["connectionId"]}
+    catalog["tables"][0]["name"] = "unrelated_table_snapshot"
+    monkeypatch.setattr(service.services.postgres, "list_namespaces",
+        lambda connection: [PostgresNamespace(name="Sales EU", system=False)])
+    batch = call({"operation": "catalog", "args": {**args, "namespace": "public"}},
+                 {"operation": "list_namespaces", "args": args})
+    service.runtime = FakeRuntime([batch, PiReply("Found one schema.", ())])
+    chat = create(api, model)
+    url = f"/api/v1/schemoo/ai/chats/{chat['id']}"
+    api.post(url + "/messages", json={"text": "Inspect public and list schemas.", "expectedRevision": chat["revision"]})
+    pending = api.get(url).json()
+    service.continuations.clear()  # Pending approval survives a restart, native tool history does not.
+    assert api.post(url + "/approval", json={"approved": True, "pendingId": pending["pending"]["id"],
+        "expectedRevision": pending["revision"]}).status_code == 202
+    resumed = service.runtime.requests[-1][-1]["content"]
+    assert "Sales EU" in resumed and "unrelated_table_snapshot" not in resumed
+    saved = api.get(url).json()
+    assert saved["status"] == "idle" and "Sales EU" not in str(saved)
+
+
+@pytest.mark.parametrize("bound,operation,mode", [
+    (False, "list_namespaces", "ask"), (False, "catalog", "automatic"),
+    (True, "list_namespaces", "automatic"), (True, "catalog", "ask"),
+    (False, "list_namespaces", "disabled"),
+])
+def test_source_reads_cannot_switch_connections_or_bypass_disabled(setup, monkeypatch, bound, operation, mode):
+    api, model, _, calls = setup
+    calls.clear()
+    service = api.app.state.schemoo_ai
+    source = model["connectionId"]
+    other = api.post("/api/v1/connections", json={"name": "Other", "host": "localhost",
+        "database": "warehouse", "username": "reader"}).json()["id"]
+    args = {"connectionId": source if mode == "disabled" else other}
+    if operation == "catalog":
+        args["namespace"] = "public"
+    monkeypatch.setattr(service.services.postgres, "list_namespaces", lambda connection: pytest.fail("unexpected read"))
+    runtime = FakeRuntime([call({"operation": operation, "args": args}), PiReply("No access.", ())])
+    scopes = []
+    runtime.require_instance_policy = lambda owner, provider, ai_model, effort, scope: scopes.append(scope())
+    service.runtime = runtime
+    selection = {"modelId": model["id"]} if bound else {"sourceConnectionId": source}
+    chat = api.post("/api/v1/schemoo/ai/chats", json={**selection, "providerId": "instance-codex",
+        "aiModelId": "fixture", "modes": {operation: mode}}).json()
+    url = f"/api/v1/schemoo/ai/chats/{chat['id']}"
+    assert api.post(url + "/messages", json={"text": "Inspect schemas", "expectedRevision": chat["revision"]}).status_code == 202
+    if mode == "ask":
+        pending = api.get(url).json()
+        assert api.post(url + "/approval", json={"approved": True, "pendingId": pending["pending"]["id"],
+            "expectedRevision": pending["revision"]}).status_code == 202
+    expected = "permission_denied" if mode == "disabled" else "ai_source_mismatch"
+    assert expected in runtime.requests[-1][-1]["content"][0]["text"]
+    assert set(scopes) == {("schemoo", model["ownerId"], source)}
+    assert not calls
 
 
 def test_bootstrap_preferences_recheck_selected_source_for_shared_codex(setup):
