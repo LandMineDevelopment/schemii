@@ -259,7 +259,7 @@ export function editSubject(
     accessCards.push(
       section(
         'Inactive legacy database grants',
-        'Saving removes these private profiles. Choose replacement profiles and rebind their dashboards first.',
+        'Saving removes these inactive grants. The private profiles remain. Reassign their dashboards to replacement profiles before saving.',
         [paragraph(legacyGrants.map(dbName).join(', ')), acknowledgeLegacy.node],
       ),
     );
