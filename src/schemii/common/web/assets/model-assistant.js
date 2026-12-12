@@ -33,7 +33,7 @@ export function createProductAssistant({
 }) {
   let chat = null, settings = null, runtime = null, available = [], pollTimer, loginTimer, login = null;
   let busy = false, opened = false, contextId = null, generation = 0, loadFailed = false, draftRevision = 0;
-  let submission = null, streamNode = null;
+  let submission = null, draftTarget = null, streamNode = null;
   let elapsedTimer = null, activityCard = null, activityRun = null, activityChatId = null;
   let modelState = null, operationViews = new Map(), pollRequest = null, providerRequest = 0;
   const revisions = new Map(), observedMutations = new Map();
@@ -71,6 +71,7 @@ export function createProductAssistant({
     try {
       if (await newChat(ticket, id)) {
         if (draft === draftRevision) input.value = "";
+        draftTarget = null;
         input.focus();
       }
     } catch (error) { if (ownsContext(ticket, id)) tell(error.message, true); }
@@ -101,14 +102,14 @@ export function createProductAssistant({
   function ownsContext(ticket, id) { return generation === ticket && subject() === id; }
   function needsSource() { return allowEmptySubject && !subject(); }
   function sourceReady() { return !needsSource() || Boolean(sourceSelect.value); }
-  async function loadSources(ticket, id) {
+  async function loadSources(current) {
     if (!needsSource()) return;
     const { connections } = await requestJson("/api/v1/connections?product=schemoo");
-    if (!ownsContext(ticket, id)) return;
+    if (!current()) return;
     const previous = sourceSelect.value;
     sourceSelect.replaceChildren(element("option", { text: "Choose connection", attrs: { value: "" } }),
       ...connections.map(item => element("option", { text: `${item.name} · ${item.database}`, attrs: { value: item.id } })));
-    sourceSelect.value = connections.some(item => item.id === previous) ? previous : connections.length === 1 ? connections[0].id : "";
+    sourceSelect.value = connections.some(item => item.id === previous) ? previous : !draftTarget && connections.length === 1 ? connections[0].id : "";
   }
   sourceSelect.onchange = controls;
   function populateModels() {
@@ -125,7 +126,11 @@ export function createProductAssistant({
         model.providerId !== available[i].providerId || model.providerName !== available[i].providerName);
       available = models;
     }
-    if (rebuild) populateModelOptions(modelSelect, available, selectedProvider, selectedId);
+    if (rebuild) {
+      populateModelOptions(modelSelect, available, selectedProvider, selectedId);
+      // A model change from another session needs an explicit choice here.
+      if (draftTarget && draftTarget.chatId === chat?.id && modelSelect.value !== draftTarget.model) modelSelect.value = "";
+    }
     if (rebuild || changed || modelState.effort !== effort || reasoningSelect.value !== modelState.reasoning) {
       populateScopedReasoningOptions(reasoningSelect, runtime, selected(), effort, busy || active(chat));
       modelState = { runtime, choice, effort, value: modelSelect.value, reasoning: reasoningSelect.value };
@@ -134,7 +139,10 @@ export function createProductAssistant({
   let permissionEditor = null, editorRequest = 0, resourcesReady = false;
   function modelProblem() { return modelIssue(runtime, available, selected()); }
   function updateSend() {
-    send.disabled = busy || loadFailed || active(chat) || !hasContext() || !sourceReady() || Boolean(modelProblem()) || !input.value.trim();
+    if (!input.value.trim()) draftTarget = null;
+    else if (!busy && !loadFailed && !draftTarget) draftTarget = { chatId: chat?.id, model: modelSelect.value };
+    send.disabled = busy || loadFailed || active(chat) || !hasContext() || !sourceReady() ||
+      Boolean(modelProblem()) || !draftTarget || draftTarget.chatId !== chat?.id || draftTarget.model !== modelSelect.value;
   }
   function controls() {
     const running = active(chat);
@@ -263,7 +271,7 @@ export function createProductAssistant({
         title: emptyTitle, description: emptyDescription, prompts: examplePrompts,
         onPrompt: prompt => { input.value = prompt; draftRevision++; input.focus(); updateSend(); },
         issue: loadFailed ? { title: "Couldn’t load the assistant", description: "Check your connection and try again.", retry: true } : modelProblem(),
-        onSettings: showSettings, onRetry: loadCurrentContext,
+        onSettings: showSettings, onRetry: () => loadCurrentContext(),
       });
       empty.classList.add("model-ai-empty");
       content.push(empty);
@@ -362,17 +370,21 @@ export function createProductAssistant({
     chat = null; loadFailed = true;
     render();
   }
-  async function refresh({ signal, checkingProviders = false } = {}) {
-    if (!chat) return;
-    const id = chat.id, ticket = generation;
-    try {
-      const next = await requestJson(`${api}/chats/${encodeURIComponent(id)}`, { signal });
-      if (!signal?.aborted && generation === ticket && chat?.id === id) await accept(next, { checkingProviders });
-    } catch (error) {
-      if (signal?.aborted || generation !== ticket || chat?.id !== id) return;
+  // Each read owns its denial, even if a sibling already failed or is still pending.
+  async function readResource(pending, current) {
+    try { return await pending; }
+    catch (error) {
+      if (!current()) return;
       clearDenied(error);
       throw error;
     }
+  }
+  async function refresh({ signal, editor } = {}) {
+    if (!chat) return;
+    const id = chat.id, ticket = generation;
+    const current = () => !signal?.aborted && generation === ticket && chat?.id === id && (!editor || editor());
+    const next = await readResource(requestJson(`${api}/chats/${encodeURIComponent(id)}`, { signal }), current);
+    if (current()) await accept(next, { checkingProviders: Boolean(editor) });
   }
   async function newChat(ticket, id) {
     const choice = selected(); if (!choice || !hasContext()) throw new Error(`Choose a saved ${subjectLabel} and connect an AI provider first.`);
@@ -383,37 +395,35 @@ export function createProductAssistant({
     tell("Started a new conversation. Previous conversations remain in history.");
     return next;
   }
-  async function load() {
+  async function load(owner) {
     const id = subject(); if (!hasContext()) { tell(`Open or create a saved ${subjectLabel} to start a conversation.`); return; }
     const ticket = ++generation; contextId = id;
+    const current = () => ownsContext(ticket, id) && owner();
     stopPolling();
     resourcesReady = false;
     if (chat?.[subjectKey] !== id) chat = null;
     async function readChat() {
-      let chatId = chat?.id;
-      if (!chatId) {
+      // Revocation clears the transcript, but must not redirect a retained
+      // draft to the latest chat. An unsent first draft has no chat yet.
+      let chatId = chat?.id || draftTarget?.chatId;
+      if (!chatId && !draftTarget) {
         const list = await requestJson(`${api}/chats?${subjectQueryKey}=${encodeURIComponent(id)}`);
-        if (!ownsContext(ticket, id)) return;
+        if (!current()) return;
         chatId = list.chats?.[0]?.id;
       }
       if (chatId) return requestJson(`${api}/chats/${encodeURIComponent(chatId)}`);
     }
-    // A provider outage must never mask a later chat denial. Clear sensitive
-    // content immediately, and retain successful setup reads for history recovery.
+    // Keep successful setup reads for history recovery after a missing chat.
     const [prefs, status, snapshot, sources] = await Promise.allSettled([
       requestJson(`${api}/settings`), requestJson(aiStatusPath(productLabel.toLowerCase(), id)),
-      readChat().catch(error => {
-        if (ownsContext(ticket, id)) clearDenied(error);
-        throw error;
-      }), loadSources(ticket, id),
-    ]);
-    if (!ownsContext(ticket, id)) return;
+      readChat(), loadSources(current),
+    ].map(pending => readResource(pending, current)));
+    if (!current()) return;
     settings = prefs.value; runtime = status.value;
     const failure = [prefs, status, sources].find(result => result.status === "rejected");
     resourcesReady = !failure;
+    if (loadFailed) return;
     if (snapshot.status === "rejected") throw snapshot.reason;
-    const denied = [prefs, status, sources].find(result => [401, 403].includes(result.reason?.status));
-    if (denied) { clearDenied(denied.reason); throw denied.reason; }
     if (snapshot.value) await accept(snapshot.value, { checkingProviders: true });
     else populateModels();
     if (failure) throw failure.reason;
@@ -426,19 +436,25 @@ export function createProductAssistant({
     else await loadCurrentContext();
     if (opened) (messages.querySelector(".model-ai-empty .primary") || input).focus();
   }
-  async function loadCurrentContext() {
+  async function loadCurrentContext(owner = () => true) {
     const id = subject();
     messages.querySelector(".model-ai-empty")?.remove();
     busy = true; loadFailed = false; tell(); controls();
-    const pending = load(), ticket = generation;
+    const pending = load(owner), ticket = generation;
     try { await pending; }
     catch (error) {
-      if (ownsContext(ticket, id)) {
+      if (ownsContext(ticket, id) && owner()) {
         loadFailed = true;
         if (chat) tell(error.message, true);
       }
     }
-    finally { if (ownsContext(ticket, id)) { busy = false; if (chat) controls(); else render(); } }
+    finally {
+      if (ownsContext(ticket, id)) {
+        if (!owner()) loadFailed = true;
+        busy = false;
+        if (chat) controls(); else render();
+      }
+    }
   }
   function close() {
     opened = false; stopPolling(); trigger.focus(); panel.inert = true; panel.classList.remove("open"); panel.setAttribute("aria-hidden", "true"); trigger.setAttribute("aria-expanded", "false");
@@ -463,6 +479,7 @@ export function createProductAssistant({
     const acknowledgment = providerId === "opencode";
     if (acknowledgment && !confirm(`${provider?.privacy || provider?.privacyNotice || "This provider may use prompts and responses for training."}\n\nSend this message and conversation context to this provider?`)) return;
     const ticket = ++generation, id = subject(), draft = draftRevision, submittedDraft = input.value;
+    const intendedModel = modelSelect.value;
     const ownsSubmission = () => ownsContext(ticket, id);
     let target = chat;
     submission = { ticket, id };
@@ -475,6 +492,7 @@ export function createProductAssistant({
     } catch (error) {
       if (!ownsSubmission()) return;
       if (draft === draftRevision && !input.value) input.value = submittedDraft;
+      if (input.value.trim()) draftTarget = { chatId: target?.id, model: intendedModel };
       clearDenied(error);
       tell(error.message, true); await guard(refresh);
     } finally {
@@ -517,6 +535,7 @@ export function createProductAssistant({
   }
   modelSelect.onchange = () => {
     const choice = selected(); if (!choice || busy) return;
+    if (draftTarget) draftTarget.model = modelSelect.value;
     void savePreferences({
       providerId: choice.providerId, aiModelId: choice.id, modes: chat?.modes || settings?.modes || {},
       reasoningEffort: reasoningForSelection(runtime, choice, chat?.reasoningEffort || settings?.reasoningEffort),
@@ -537,13 +556,15 @@ export function createProductAssistant({
     const request = editorRequest, id = subject();
     const current = () => settingsDialog.open && request === editorRequest && id === subject();
     try {
-      if (!settings || !runtime || loadFailed) await loadCurrentContext();
+      if (!settings || !runtime || loadFailed) await loadCurrentContext(current);
       else {
         const ticket = generation, provider = ++providerRequest;
+        const ownsEditor = () => ownsContext(ticket, id) && current();
         const [next] = await Promise.all([
-          requestJson(aiStatusPath(productLabel.toLowerCase(), id)), refresh({ checkingProviders: true }),
+          readResource(requestJson(aiStatusPath(productLabel.toLowerCase(), id)), () => ownsEditor() && provider === providerRequest),
+          refresh({ editor: ownsEditor }),
         ]);
-        if (!ownsContext(ticket, id) || !current()) return;
+        if (!ownsEditor()) return;
         if (provider === providerRequest) runtime = next;
       }
       if (!current()) return;
@@ -553,10 +574,7 @@ export function createProductAssistant({
       renderProviders(); renderPermissions();
       settingsStatus.textContent = active(chat) ? "Saving permissions stops the current turn and clears its pending batch. Send a follow-up to continue with the new permissions." : "";
     } catch (error) {
-      if (current()) {
-        if ([401, 403].includes(error.status)) clearDenied(error);
-        settingsStatus.textContent = error.message;
-      }
+      if (current()) settingsStatus.textContent = error.message;
     }
   }
   function renderPermissions() {
@@ -578,8 +596,9 @@ export function createProductAssistant({
   }
   async function refreshProviders({ refresh = false } = {}) {
     const ticket = generation, id = subject(), request = ++providerRequest;
-    const next = await requestJson(aiStatusPath(productLabel.toLowerCase(), id, refresh), { timeoutMs: refresh ? 20_000 : 10_000 });
-    if (!ownsContext(ticket, id) || request !== providerRequest) return;
+    const current = () => ownsContext(ticket, id) && request === providerRequest;
+    const next = await readResource(requestJson(aiStatusPath(productLabel.toLowerCase(), id, refresh), { timeoutMs: refresh ? 20_000 : 10_000 }), current);
+    if (!current()) return;
     runtime = next;
     populateModels();
     if (settingsDialog.open) renderProviders();
@@ -691,7 +710,7 @@ export function createProductAssistant({
     open,
     async subjectChanged() {
       if (contextId === getSubjectId()) return;
-      generation++; chat = null; input.value = ""; tell(); stopPolling(); contextId = getSubjectId();
+      generation++; chat = null; input.value = ""; draftTarget = null; tell(); stopPolling(); contextId = getSubjectId();
       messages.replaceChildren(); operationViews.clear();
       if (settingsDialog.open) settingsDialog.close();
       if (historyDialog.open) historyDialog.close();
