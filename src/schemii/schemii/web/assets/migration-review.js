@@ -62,6 +62,7 @@ export function clearAppliedMigrationReview(state) {
   state.rebuildTableIds = null;
   state.columnTypeConversions?.clear();
   state.conversionDrafts?.clear();
+  state.conversionSources = null;
   state.allowDestructive = false;
   state.confirmExternalChanges = false;
   state.resolutions.clear();
@@ -70,6 +71,28 @@ export function clearAppliedMigrationReview(state) {
 export function retainedConversionChoices(conversions, choices) {
   const available = new Set((conversions || []).map(item => item.columnId));
   return new Map([...choices].filter(([columnId]) => available.has(columnId)));
+}
+
+function retainedConversionDrafts(previous, current, drafts) {
+  if (!drafts.size) return drafts;
+  // A reused ID, rename, or changed cast can give the same SQL a different
+  // meaning. Only carry text across a unique match in both reviews.
+  function index(conversions) {
+    const byId = new Map();
+    for (const item of conversions || []) {
+      if (!drafts.has(item.columnId)) continue;
+      byId.set(item.columnId, byId.has(item.columnId) ? null : item);
+    }
+    return byId;
+  }
+  const before = index(previous);
+  const after = index(current);
+  const fields = ["tableId", "tableName", "columnName", "sourceType", "targetType"];
+  return new Map([...drafts].filter(([id]) => {
+    const old = before.get(id);
+    const next = after.get(id);
+    return old && next && fields.every(field => old[field] && old[field] === next[field]);
+  }));
 }
 
 export function hasUnreviewedConversions(choices, drafts) {
@@ -448,6 +471,7 @@ export function createMigrationReviewController({
     rebuildTableIds: null,
     columnTypeConversions: new Map(),
     conversionDrafts: new Map(),
+    conversionSources: null,
     version: 0,
     controller: null,
     pollTimer: null,
@@ -701,6 +725,24 @@ export function createMigrationReviewController({
     }, 700);
   }
 
+  function handleReviewError(error) {
+    state.error = error;
+    if (error?.code === "migration_execution_active") state.needsExecutionLookup = true;
+    if (error?.code !== "column_conversion_changed" && error?.code !== "migration_execution_active") return;
+
+    // Ask for current candidates on retry. A previously submitted expression
+    // can survive as editable text, but never as an approved choice.
+    for (const [id, choice] of state.columnTypeConversions) {
+      if (choice.strategy === "custom" && !state.conversionDrafts.has(id)) {
+        state.conversionDrafts.set(id, choice.expression);
+      }
+    }
+    state.columnTypeConversions.clear();
+    state.allowDestructive = false;
+    state.confirmExternalChanges = false;
+    state.plan = null;
+  }
+
   function retry() {
     if (migrationExecutionNeedsPolling(state.execution)) {
       state.error = null;
@@ -716,22 +758,37 @@ export function createMigrationReviewController({
   }
 
   async function refresh({ preserveExecution = false } = {}) {
-    const value = context();
-    if (!value) return;
-    // Only a failed execution lookup needs to restart the dialog. A failed
-    // plan request still owns its choices and unsent custom drafts.
-    if (state.needsExecutionLookup) return open();
+    const workspaceId = context()?.workspace.id;
+    if (!workspaceId) return;
     const execution = preserveExecution ? state.execution : null;
     invalidate();
     const version = state.version;
-    const workspaceId = value.workspace.id;
-    const alreadyLoading = state.loading && !state.plan && !state.execution;
     state.loading = true;
     state.error = null;
     state.execution = execution;
     state.resolutions.clear();
-    if (!alreadyLoading) render();
+    render();
     try {
+      if (state.needsExecutionLookup) {
+        const executions = await api.listMigrationExecutions(workspaceId, {
+          limit: 25,
+          signal: beginRequest(),
+        });
+        if (!current(version, workspaceId)) return;
+        const active = executions.find(item => (
+          migrationExecutionNeedsPolling(item) || migrationExecutionNeedsReconciliation(item)
+        ));
+        state.needsExecutionLookup = false;
+        if (active) {
+          state.plan = null;
+          state.execution = active;
+          if (migrationExecutionNeedsPolling(active)) schedulePoll(version, workspaceId, active.id);
+          return;
+        }
+      }
+      // The saved design can advance while the execution lookup is in flight.
+      const value = context();
+      if (value?.workspace.id !== workspaceId) return;
       const plan = await api.createMigrationPlan(workspaceId, {
         expectedWorkspaceRevision: value.workspace.revision,
         expectedDesignRevision: value.design.revision,
@@ -745,7 +802,10 @@ export function createMigrationReviewController({
       if (!current(version, workspaceId)) return;
       state.plan = plan;
       state.columnTypeConversions = retainedConversionChoices(plan.columnTypeConversions, state.columnTypeConversions);
-      state.conversionDrafts = retainedConversionChoices(plan.columnTypeConversions, state.conversionDrafts);
+      state.conversionDrafts = retainedConversionDrafts(
+        state.conversionSources, plan.columnTypeConversions, state.conversionDrafts,
+      );
+      state.conversionSources = plan.columnTypeConversions;
       state.rebuildTableIds = new Set(
         plan.columnOrderRebuilds
           .filter(rebuild => rebuild.selected)
@@ -756,7 +816,7 @@ export function createMigrationReviewController({
       if (!current(version, workspaceId)) return;
       // A failed replacement must never re-enable the superseded review.
       state.plan = null;
-      state.error = error;
+      handleReviewError(error);
     } finally {
       if (current(version, workspaceId)) {
         state.loading = false;
@@ -768,50 +828,13 @@ export function createMigrationReviewController({
   async function open() {
     const value = context();
     if (!value) return false;
-    invalidate();
-    state.plan = null;
+    clearAppliedMigrationReview(state);
     state.execution = null;
-    state.error = null;
-    state.loading = true;
     state.needsExecutionLookup = true;
     state.submitting = false;
-    state.allowDestructive = false;
-    state.confirmExternalChanges = false;
-    state.resolutions.clear();
-    state.rebuildTableIds = null;
-    state.columnTypeConversions.clear();
-    state.conversionDrafts.clear();
     state.handledExecutionId = null;
     closeRebuildHelp();
     if (!elements.dialog.open) elements.dialog.showModal();
-    render();
-    const version = state.version;
-    const workspaceId = value.workspace.id;
-    try {
-      const executions = await api.listMigrationExecutions(workspaceId, {
-        limit: 25,
-        signal: beginRequest(),
-      });
-      if (!current(version, workspaceId)) return true;
-      state.needsExecutionLookup = false;
-      const active = executions.find(execution => (
-        migrationExecutionNeedsPolling(execution)
-          || migrationExecutionNeedsReconciliation(execution)
-      ));
-      if (active) {
-        state.execution = active;
-        state.loading = false;
-        render();
-        if (migrationExecutionNeedsPolling(active)) schedulePoll(version, workspaceId, active.id);
-        return true;
-      }
-    } catch (error) {
-      if (!current(version, workspaceId) || error?.code === "request_cancelled") return true;
-      state.error = error;
-      state.loading = false;
-      render();
-      return true;
-    }
     await refresh();
     return true;
   }
@@ -847,7 +870,7 @@ export function createMigrationReviewController({
       await refresh();
     } catch (error) {
       if (!current(version, workspaceId) || error?.code === "request_cancelled") return;
-      state.error = error;
+      handleReviewError(error);
       state.submitting = false;
       render();
     }
@@ -885,7 +908,7 @@ export function createMigrationReviewController({
       else await finishExecution(version, workspaceId);
     } catch (error) {
       if (!current(version, workspaceId) || error?.code === "request_cancelled") return;
-      state.error = error;
+      handleReviewError(error);
       state.submitting = false;
       render();
     }
@@ -949,7 +972,8 @@ export function createMigrationReviewController({
     close: () => {
       closeRebuildHelp({ restoreFocus: false });
       invalidate();
-      state.plan = renderedPlan = executionSection = null;
+      clearAppliedMigrationReview(state);
+      renderedPlan = executionSection = null;
       replace(elements.body);
     },
     refresh,

@@ -54,7 +54,7 @@ test("mobile migration review exposes complete readable SQL and keeps actions in
       conflicts: [],
       columnOrderRebuilds: [],
       columnTypeConversions: [{
-        columnId: "code", tableName: "qa_projects", columnName: "code",
+        columnId: "code", tableId: "projects", tableName: "qa_projects", columnName: "code",
         sourceType: "text", targetType: "varchar(24)", defaultExpression: "code::varchar(24)",
         reason: "The target type can narrow values.",
         ...(planRequests === 1 ? { strategy: "strict" } : custom),

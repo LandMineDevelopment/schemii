@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   clearAppliedMigrationReview,
+  createMigrationReviewController,
   migrationCanApply,
   migrationConflictsResolved,
   migrationExecutionNeedsPolling,
@@ -121,4 +122,118 @@ test("editing a custom expression requires a new review before apply", () => {
   assert.equal(hasUnreviewedConversions(choices, new Map([["column", " value::integer "]])), false);
   assert.equal(hasUnreviewedConversions(choices, new Map([["column", "round(value)::integer"]])), true);
   assert.equal(hasUnreviewedConversions(new Map(), new Map([["column", "value::integer"]])), true);
+});
+
+// Run the controller's real input and retry handlers without a browser or target.
+function reviewFixture(t, api) {
+  class Control extends EventTarget {
+    children = [];
+    classList = { add() {} };
+    dataset = {};
+    constructor(tag) {
+      super();
+      this.tag = tag;
+      if (tag === "template") this.content = { firstElementChild: new Control("svg") };
+    }
+    showModal() { this.open = true; }
+    setAttribute() {}
+    cloneNode() { return new Control(this.tag); }
+    append(...nodes) { this.children.push(...nodes); }
+    prepend(node) { this.children.unshift(node); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    querySelectorAll(tag) {
+      return this.children.flatMap(node => [
+        ...(node.tag === tag ? [node] : []), ...node.querySelectorAll(tag),
+      ]);
+    }
+    click() { this.dispatchEvent(new Event("click")); }
+  }
+  const document = {
+    createElement: tag => new Control(tag),
+    createDocumentFragment: () => new Control("fragment"),
+  };
+  for (const [key, value] of Object.entries({ Node: Control, document })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    globalThis[key] = value;
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, key, original);
+      else delete globalThis[key];
+    });
+  }
+  const elements = Object.fromEntries(
+    ["body", "dialog", "status", "apply", "refresh", "resolve", "rebuildHelp"].map(key => [key, new Control(key)]),
+  );
+  elements.rebuildHelp.parentElement = new Control("shell");
+  const controller = createMigrationReviewController({ api, elements, getContext: () => ({ workspace, design }) });
+  t.after(controller.close);
+  const click = async (root, label) => {
+    root.querySelectorAll("button").find(button => button.textContent === label).click();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  return { controller, ...elements, click };
+}
+
+test("retry after a stale conversion rediscovers candidates and preserves only unchanged drafts", async t => {
+  const requests = [];
+  const column = id => ({
+    columnId: id, tableId: "t", tableName: "events", columnName: id,
+    sourceType: "text", targetType: "integer", defaultExpression: id + "::integer",
+  });
+  const original = ["removed", "unchanged", "renamed", "retyped", "moved", "ambiguous"].map(column);
+  const fresh = [
+    column("unchanged"), { ...column("renamed"), columnName: "new_name" },
+    { ...column("retyped"), targetType: "bigint" }, { ...column("moved"), tableId: "other" },
+    column("ambiguous"), column("ambiguous"),
+  ];
+  const { controller, body, status, apply, click } = reviewFixture(t, {
+    listMigrationExecutions: async () => [],
+    async createMigrationPlan(_id, request) {
+      requests.push(request.columnTypeConversions);
+      if (requests.length === 2) throw Object.assign(new Error(), { code: "column_conversion_changed" });
+      return {
+        status: "blocked", steps: [], columnOrderRebuilds: [], conflicts: [], externalChanges: [],
+        columnTypeConversions: requests.length === 1 ? original : fresh,
+      };
+    },
+  });
+  await controller.open();
+  body.querySelectorAll("textarea").forEach((field, index) => {
+    field.value = "  " + original[index].columnName + "::int  ";
+    field.dispatchEvent(new Event("input"));
+  });
+  await click(body, "Review custom conversion");
+  assert.equal(apply.disabled, true);
+  await click(status, "Try again");
+  assert.deepEqual(requests, [[], [{ columnId: "removed", strategy: "custom", expression: "removed::int" }], []]);
+  assert.deepEqual(body.querySelectorAll("textarea").map(field => field.value), [
+    "  unchanged::int  ", ...fresh.slice(1).map(item => item.defaultExpression),
+  ]);
+  assert.equal(apply.disabled, true);
+  await click(body, "Review custom conversion");
+  assert.deepEqual(requests[3], [{ columnId: "unchanged", strategy: "custom", expression: "unchanged::int" }]);
+});
+
+test("retry checks a newly active execution before planning and leaves reconciliation explicit", async t => {
+  let lookups = 0;
+  let plans = 0;
+  let reconciliations = 0;
+  const { controller, status, apply, refresh, click } = reviewFixture(t, {
+    async listMigrationExecutions() {
+      return ++lookups === 1 ? [] : [{ id: "active", status: "uncertain", completedStepCount: 1 }];
+    },
+    async createMigrationPlan() {
+      plans++;
+      throw Object.assign(new Error(), { code: "migration_execution_active" });
+    },
+    async reconcileMigrationExecution() { reconciliations++; },
+  });
+  await controller.open();
+  assert.equal(apply.disabled, true);
+  await click(status, "Try again");
+  assert.equal(lookups, 2);
+  assert.equal(plans, 1);
+  assert.equal(reconciliations, 0);
+  assert.equal(refresh.disabled, true);
+  assert.equal(apply.textContent, "Check transaction outcome");
+  assert.equal(apply.disabled, false);
 });
