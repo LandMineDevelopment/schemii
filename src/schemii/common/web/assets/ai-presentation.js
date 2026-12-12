@@ -62,7 +62,10 @@ export function populateModelOptions(select, models, providerId, modelId) {
 
 /** Only an active model from a healthy runtime can receive a new prompt. */
 export function modelIssue(runtime, models, selected) {
-  if (!runtime || runtime.healthy === false || runtime.enabled === false) {
+  if (runtime?.enabled === false) {
+    return { status: "Unavailable", title: "Assistant disabled", description: "Ask your administrator to enable the assistant for this deployment.", retry: true };
+  }
+  if (!runtime || runtime.healthy === false) {
     return { status: "Unavailable", title: "Assistant unavailable", description: runtime?.message || "The assistant service is unavailable. Check the connection and try again.", retry: true };
   }
   if (!models.length) {
@@ -81,7 +84,7 @@ export function setAssistantStatus(node, label) {
 
 export function assistantEmpty({ title, description, prompts = [], onPrompt, issue, onSettings, onRetry }) {
   const section = element("section", { className: "ai-empty-state" }, [
-    createIconElement(issue ? "settings" : "assistant"),
+    createIconElement(issue?.retry ? "refresh" : issue ? "settings" : "assistant"),
     element("h3", { text: issue?.title || title }),
     element("p", { text: issue?.description || description }),
   ]);
@@ -151,6 +154,10 @@ export function updateStream(parent, existing, { text, turnId, assistantName, on
   if (!text || !parent) {
     existing?.remove();
     return null;
+  }
+  if (existing && existing.dataset.messageTurnId !== (turnId || "")) {
+    existing.remove();
+    existing = null;
   }
   const message = {
     id: turnId ? `stream:${turnId}` : "stream", role: "assistant", turnId, text, transient,

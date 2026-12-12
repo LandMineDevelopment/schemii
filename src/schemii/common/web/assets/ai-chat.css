@@ -20,6 +20,8 @@
   transform: translateX(100%);
   transition: visibility 0s .16s, transform .16s ease-out;
 }
+.model-ai .ui-button.primary, .model-ai-dialog .ui-button.primary { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
+.model-ai .ui-button.primary:enabled:hover, .model-ai-dialog .ui-button.primary:enabled:hover { background: var(--accent-bright); }
 :is(.ai-assistant, .model-ai).open { visibility: visible; transform: none; transition-delay: 0s; }
 :is(.ai-assistant, .model-ai)[aria-hidden="true"] { pointer-events: none; }
 :is(.ai-assistant, .model-ai, .model-ai-dialog, .ai-settings-dialog, .ai-proposal-dialog, .ai-history-dialog) :focus-visible {
@@ -44,6 +46,7 @@
 :is(.ai-assistant__identity, .model-ai-head > div) h2 { margin: 0; color: var(--text); font: 650 17px/1.25 var(--font-sans); letter-spacing: -.02em; }
 :is(.ai-assistant__head, .model-ai-head) .ui-icon-button {
   --icon-size: 36px;
+  width: var(--icon-size); height: var(--icon-size);
   grid-row: 1 / 3;
   background: transparent;
   border-color: transparent;
@@ -142,7 +145,7 @@
 :is(.ai-assistant__messages, .model-ai-messages, .ai-turn) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 15px; }
 .ai-turn + .ai-turn { padding-top: 19px; border-top: 1px solid var(--line); }
 .ai-turn__activity:empty, .ai-turn__activity:has(.ai-assistant__activity:empty), .ai-assistant__activity:empty { display: none; }
-.ai-empty-state { display: grid; justify-items: start; max-width: 360px; padding: clamp(12px, 8vh, 88px) 5px 0; margin: auto; }
+.ai-empty-state { display: grid; justify-items: start; width: 100%; max-width: 360px; padding: clamp(12px, 8vh, 88px) 5px 0; margin: auto; }
 .ai-empty-state > svg, .ai-prompt svg, :is(.ai-permissions-summary, .model-ai-permissions-summary) svg {
   width: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round;
 }
@@ -160,7 +163,7 @@
 .ai-message.user { justify-self: end; max-width: 91%; }
 .ai-message.user .ai-message__meta { justify-content: end; color: var(--muted); margin-bottom: 2px; }
 .ai-message.user .ai-message__surface { padding: 10px 14px; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius-lg) var(--radius-sm) var(--radius-lg) var(--radius-lg); }
-.ai-message__copy.ui-icon-button { --icon-size: 30px; margin-left: auto; }
+.ai-message__copy.ui-icon-button { --icon-size: 30px; width: var(--icon-size); height: var(--icon-size); margin-left: auto; }
 .ai-message__copy.copied { color: var(--accent); background: var(--accent-bg); }
 .ai-message__privacy { margin-top: 4px; color: var(--muted); font-size: var(--ui-type-helper); }
 .ai-message__content { font: 14px/1.6 var(--font-sans); user-select: text; overflow-wrap: anywhere; }
@@ -261,7 +264,7 @@
 :is(.ai-assistant__composer, .model-ai-composer) textarea::placeholder { color: var(--muted); }
 .model-ai-composer > div { display: contents; }
 .ai-composer-hint, .model-ai-composer small { grid-area: hint; color: var(--faint); font-size: var(--ui-type-helper); }
-:is(.ai-assistant__composer, .model-ai-composer) .ui-icon-button { grid-area: send; --icon-size: 38px; border-radius: var(--radius); }
+:is(.ai-assistant__composer, .model-ai-composer) .ui-icon-button { grid-area: send; --icon-size: 38px; width: var(--icon-size); height: var(--icon-size); border-radius: var(--radius); }
 :is(.ai-assistant__composer, .model-ai-composer) .ui-icon-button.primary { background: var(--accent); color: var(--accent-ink); }
 :is(.ai-assistant__composer, .model-ai-composer) .ui-icon-button.primary:disabled { color: var(--muted); background: var(--panel-3); opacity: 1; }
 :is(.ai-assistant__composer, .model-ai-composer) .ui-icon-button.primary svg { transform: rotate(-90deg); width: 22px; }
@@ -284,7 +287,8 @@
 :is(.ai-settings-dialog, .model-ai-dialog) .permission-bundles :is(.permission-bulk, select, .permission-bundle) { color: var(--text); border-color: var(--line); background: var(--canvas); }
 :is(.ai-settings-dialog, .model-ai-dialog) .permission-bundles .permission-selection { color: var(--text); }
 :is(.ai-settings-dialog, .model-ai-dialog) .permission-bundles input[type="checkbox"] { accent-color: var(--accent); }
+:is(.ai-settings-dialog, .ai-history-dialog, .ai-proposal-dialog) .ui-dialog__head p { font-size: var(--ui-type-helper); color: var(--muted); line-height: 1.45; }
 :is(.ai-settings-dialog, .ai-history-dialog, .ai-proposal-dialog) .ui-dialog__head small { color: var(--accent); font-size: 11px; letter-spacing: .06em; }
 @media (max-width: 640px) {
-  :is(.ai-settings-dialog, .ai-history-dialog, .ai-proposal-dialog, .model-ai-dialog) :is(.ui-button, .ui-icon-button) { min-height: 44px; }
+  :is(.ai-settings-dialog, .ai-history-dialog, .ai-proposal-dialog, .model-ai-dialog) :is(.ui-button, .ui-icon-button) { min-width: 44px; min-height: 44px; }
 }

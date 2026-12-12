@@ -255,8 +255,8 @@ export function createProductAssistant({
     // The store increments revision on each persisted change. Progress and
     // streaming text live separately. A transient message can expire between
     // polls, so verify its displayed content before retaining the transcript.
-    if (chat?.id === next.id && chat.status === "working" && next.status === "working"
-        && chat.revision === next.revision && chat.progress?.turnId === next.progress?.turnId
+    if (!adopted && chat?.id === next.id && chat.status === "working" && next.status === "working"
+        && chat.revision === next.revision && chat.turnId === next.turnId && chat.progress?.turnId === next.progress?.turnId
         && chat.messages.length === next.messages.length
         && next.messages.every((message, i) => message.id === chat.messages[i].id && message.text === chat.messages[i].text)) {
       const follow = nearBottom(scroll);
@@ -324,8 +324,6 @@ export function createProductAssistant({
       if (!ownsContext(ticket, id)) return;
       await accept(next);
     }
-    else render();
-
   }
   async function open() {
     opened = true; panel.classList.add("open"); panel.inert = false; panel.setAttribute("aria-hidden", "false"); trigger.setAttribute("aria-expanded", "true");
@@ -337,6 +335,7 @@ export function createProductAssistant({
   }
   async function loadCurrentContext() {
     const id = subject();
+    messages.querySelector(".model-ai-empty")?.remove();
     busy = true; loadFailed = false; tell(); controls();
     const pending = load(), ticket = generation;
     try { await pending; }

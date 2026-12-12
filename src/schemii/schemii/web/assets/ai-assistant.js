@@ -84,10 +84,11 @@ let activitySequence = 0;
 let activityRun = null;
 let resultContextOperationId = null;
 let timelineMessages = [];
-let turns = new Map();
+const turns = new Map();
 let loading = false;
 let loadFailed = false;
 let sending = false;
+let changingModel = false;
 let pendingDeleteChatId = null;
 let providerLogin = null;
 let loginTimer = null;
@@ -114,7 +115,7 @@ function modelProblem() {
 }
 
 function updateSend() {
-  elements.send.disabled = loading || loadFailed || sending || !chat || Boolean(modelProblem())
+  elements.send.disabled = loading || loadFailed || sending || changingModel || !chat || Boolean(modelProblem())
     || ["working", "waiting_approval"].includes(chat.status) || !elements.input.value.trim();
 }
 
@@ -142,14 +143,15 @@ function updateContextControls() {
   // A catalog refresh may make the first model available after opening
   // without a chat. Require a selection before creating that conversation.
   if (!chat && models.length) elements.model.selectedIndex = -1;
-  const working = chat?.status === "working" || sending || loading;
+  const busy = loading || sending || changingModel || loadFailed;
+  const working = chat?.status === "working" || busy;
   const problem = modelProblem();
   elements.model.disabled = working;
   populateScopedReasoningOptions(elements.reasoning, runtime, selectedModel(), chat?.reasoningEffort || settings?.defaultReasoningEffort || "default", working);
-  elements.newButton.disabled = !models.length || working || loadFailed || runtime?.healthy === false || runtime?.enabled === false;
-  elements.settingsButton.disabled = loading || sending;
-  elements.permissions.disabled = loading || sending;
-  elements.historyButton.disabled = loading || sending;
+  elements.newButton.disabled = !models.length || working || runtime?.healthy === false || runtime?.enabled === false;
+  elements.settingsButton.disabled = busy;
+  elements.permissions.disabled = busy;
+  elements.historyButton.disabled = busy;
   updateStatus();
   const capabilities = chat?.capabilities || settings?.defaultCapabilities || {};
   const automatic = (settings?.permissionActions || []).some(({ id }) => permissionMode(capabilities, id) === "automatic");
@@ -174,13 +176,22 @@ function emptyTranscript() {
 }
 
 function renderStream(stream) {
+  // A pruned prompt can leave no saved group for this turn yet.
+  if (stream?.turnId && stream.text && !turns.has(stream.turnId)) {
+    const section = document.createElement("section");
+    section.className = "ai-turn"; section.dataset.turnId = stream.turnId;
+    const slot = document.createElement("div"); slot.className = "ai-turn__activity";
+    section.append(slot);
+    turns.set(stream.turnId, { section, answered: false });
+    elements.messages.querySelector(".ai-empty-state")?.remove();
+    elements.messages.append(section);
+    placeActivity();
+  }
   const group = turns.get(stream?.turnId);
-  const follow = nearBottom(elements.body);
-  streamingResponse = updateStream(group, streamingResponse, {
+  streamingResponse = updateStream(group?.section, streamingResponse, {
     text: !group?.answered && stream?.text, turnId: stream?.turnId, assistantName: "Schemii AI",
     transient: true, onError: message => setNotice(message, "error"),
   });
-  if (follow) elements.body.scrollTop = elements.body.scrollHeight;
 }
 
 function renderAttachment() {
@@ -202,13 +213,12 @@ function turnKey(item, fallback) {
 
 function renderTimeline(messages, proposals, operations) {
   timelineMessages = messages;
-  const wasNearBottom = nearBottom(elements.body);
   const previous = new Map([...elements.messages.querySelectorAll("[data-message-id]")].map(node => [node.dataset.messageId, node]));
   const messageNode = message => createMessageNode(message, {
     assistantName: "Schemii AI", onError: text => setNotice(text, "error"), existing: previous.get(message.id),
   });
   const loadedResults = new Map([...elements.messages.querySelectorAll("[data-operation-id]")].map(card => [card.dataset.operationId, card.querySelector(".ai-operation__result")]));
-  turns = new Map();
+  turns.clear();
 
   const groups = new Map();
   const ensureGroup = (key, createdAt = "") => {
@@ -234,8 +244,7 @@ function renderTimeline(messages, proposals, operations) {
     const section = document.createElement("section"); section.className = "ai-turn"; section.dataset.turnId = group.key;
     const userMessages = group.messages.filter(item => item.role === "user").sort((a, b) => a.sequence - b.sequence);
     const responseMessages = group.messages.filter(item => item.role !== "user").sort((a, b) => a.sequence - b.sequence);
-    section.answered = responseMessages.some(item => item.role === "assistant");
-    turns.set(group.key, section);
+    turns.set(group.key, { section, answered: responseMessages.some(item => item.role === "assistant") });
     section.append(...userMessages.map(messageNode));
     const activitySlot = document.createElement("div"); activitySlot.className = "ai-turn__activity";
     const pending = group.proposals.filter(item => item.status === "pending");
@@ -292,18 +301,18 @@ function renderTimeline(messages, proposals, operations) {
     if (retained?.childNodes.length) card.querySelector(".ai-operation__result").replaceWith(retained);
   }
   placeActivity();
-  if (wasNearBottom) elements.body.scrollTop = elements.body.scrollHeight;
 }
 
 function placeActivity() {
   if (!elements.activity || !elements.messages) return;
   const turnId = activityRun?.turnId;
-  const group = turns.get(turnId) || elements.messages.lastElementChild;
+  const group = turns.get(turnId)?.section || elements.messages.lastElementChild;
   const destination = group?.querySelector(".ai-turn__activity") || elements.body;
   if (elements.activity.parentElement !== destination) destination.append(elements.activity);
 }
 
 function beginActivity(turnId = null) {
+  globalThis.clearInterval(elapsedTimer); elapsedTimer = null;
   activityRun = { turnId, startedAt: Date.now(), state: "working", stages: new Map() };
   elements.activity.replaceChildren();
   renderActivity(); placeActivity();
@@ -527,7 +536,7 @@ function openProposalReview(proposal) {
   globalThis.clearTimeout(proposalArmTimer);
   elements.proposalReview.replaceChildren(proposalDetailsNode(proposal));
   elements.proposalConfirm.textContent = actionPresentation(proposal.actionType).confirm || "Confirm action";
-  elements.proposalConfirm.classList.toggle("danger", proposal.destructive);
+  elements.proposalConfirm.classList.toggle("danger", Boolean(proposal.destructive));
   elements.proposalConfirm.classList.toggle("primary", !proposal.destructive);
   elements.proposalConfirm.disabled = true;
   openDialog(elements.proposalDialog);
@@ -719,7 +728,7 @@ async function refreshProviderStatus({ refresh = false } = {}) {
   populateScopedReasoningOptions(elements.settingsReasoning, runtime, selectedModel(elements.settingsModel), elements.settingsReasoning.value || chat?.reasoningEffort || settings?.defaultReasoningEffort || "default", chat?.status === "working");
   renderProviders(); updateContextControls();
   const empty = elements.messages.querySelector(".ai-empty-state");
-  if (empty) empty.replaceWith(emptyTranscript());
+  if (empty && !loadFailed) empty.replaceWith(emptyTranscript());
   if (refresh && (runtime.healthy === false || runtime.providers?.some(provider => provider.catalogError))) {
     throw new Error(runtime.message || "Could not check available models. Try again.");
   }
@@ -772,14 +781,16 @@ let progressPollFailures = 0;
 function scheduleProgressPoll() {
   globalThis.clearTimeout(pollTimer);
   if (!elements.panel.classList.contains("open")) return;
+  const chatId = chat.id;
   const delay = progressPollFailures ? Math.min(10000, 1000 * 2 ** progressPollFailures) : 700;
-  pollTimer = globalThis.setTimeout(() => void pollProgress().catch(error => {
+  pollTimer = globalThis.setTimeout(() => void pollProgress().catch(() => {
+    if (chat?.id !== chatId || !elements.panel.classList.contains("open")) return;
     progressPollFailures += 1;
     if (chat?.status === "working") {
       setAssistantStatus(elements.status, "Reconnecting");
       setNotice("Connection interrupted. Checking progress again…", "error");
-    } else showError(error);
-    if (chat?.status === "working" && elements.panel.classList.contains("open")) scheduleProgressPoll();
+    } else showRefreshFailure("Couldn’t refresh this conversation.");
+    if (chat?.status === "working") scheduleProgressPoll();
   }), delay);
 }
 
@@ -791,7 +802,8 @@ async function pollProgress() {
     requestJson(`/api/v1/schemii/ai/chats/${chatId}`),
     requestJson(`/api/v1/schemii/ai/chats/${chatId}/stream`),
   ]);
-  if (chat?.id !== chatId) return;
+  if (chat?.id !== chatId || chat.status !== "working") return;
+  const follow = nearBottom(elements.body);
   if (progressPollFailures) setNotice("");
   progressPollFailures = 0;
   chat = currentChat; applyActivityPage(activity, currentChat);
@@ -805,7 +817,12 @@ async function pollProgress() {
       renderTimeline(timelineMessages, proposalList.proposals, operationList.operations);
     }
     if (!activityRun) beginActivity(stream?.turnId);
+    else if (!activityRun.turnId && stream?.turnId) {
+      activityRun.turnId = stream.turnId;
+      renderActivity(); placeActivity();
+    }
     renderStream(stream);
+    if (follow) elements.body.scrollTop = elements.body.scrollHeight;
     updateStatus(); scheduleProgressPoll(); return;
   }
   updateContextControls();
@@ -831,6 +848,7 @@ async function refresh({ includeChat = true } = {}) {
   if (chat?.id !== chatId) return;
   await refreshChangedDesign(chatId, operationList.operations);
   if (chat?.id !== chatId) return;
+  const follow = nearBottom(elements.body);
   streamingResponse = null;
   const transientByTurn = new Map((transient.responses || []).map(item => [item.turnId, item]));
   const renderedMessages = history.messages.map(message => {
@@ -847,6 +865,18 @@ async function refresh({ includeChat = true } = {}) {
     finishActivity(chat.status === "waiting_approval" || chat.status === "failed" ? chat.status
       : activityRun.state === "cancelled" ? "cancelled" : "completed");
   }
+  if (follow) elements.body.scrollTop = elements.body.scrollHeight;
+}
+
+function showRefreshFailure(message) {
+  loadFailed = true;
+  globalThis.clearInterval(elapsedTimer); elapsedTimer = null;
+  setNotice(message, "error");
+  const retry = document.createElement("button");
+  retry.className = "ui-button"; retry.type = "button"; retry.textContent = "Retry";
+  retry.onclick = openAssistant;
+  elements.notice.append(retry);
+  updateContextControls();
 }
 
 function showError(error) {
@@ -856,7 +886,8 @@ function showError(error) {
 
 async function openAssistant() {
   elements.panel.classList.add("open"); elements.panel.removeAttribute("inert"); elements.panel.setAttribute("aria-hidden", "false"); elements.button.setAttribute("aria-expanded", "true");
-  if (loading || sending) return;
+  if (loading || sending || changingModel) return;
+  elements.messages.querySelector(".ai-empty-state")?.remove();
   loading = true; loadFailed = false;
   updateContextControls(); setNotice("Loading the current workspace context…");
   try {
@@ -866,14 +897,14 @@ async function openAssistant() {
   } catch (error) {
     loadFailed = true;
     setNotice("");
-    const failure = assistantEmpty({
-      issue: { title: "Couldn’t load the assistant", description: error.message || "Check the connection and try again.", retry: true },
-      onRetry: openAssistant,
-    });
     if (elements.messages.querySelector(".ai-turn")) {
-      setNotice("Couldn’t refresh this conversation.", "error");
-      elements.notice.append(failure.querySelector("button"));
-    } else elements.messages.replaceChildren(failure);
+      showRefreshFailure("Couldn’t refresh this conversation.");
+    } else {
+      elements.messages.replaceChildren(assistantEmpty({
+        issue: { title: "Couldn’t load the assistant", description: error.message || "Check the connection and try again.", retry: true },
+        onRetry: openAssistant,
+      }));
+    }
   } finally {
     loading = false;
     updateContextControls();
@@ -906,7 +937,9 @@ function fillSettings() {
   permissionEditor = renderPermissionBundles(elements.permissionActions, settings?.permissionActions || [], capabilities.actionModes);
   for (const name of ["liveCatalog", "structuredDataRead", "monitorQueries"]) elements.settingsForm.elements[name].checked = Boolean(capabilities[name]);
   refreshContextSelection();
-  elements.settingsStatus.textContent = "Permission changes apply to this conversation and become the default for new ones.";
+  elements.settingsStatus.textContent = chat?.status === "working" || chat?.status === "waiting_approval"
+    ? "Saving settings stops the current turn and clears pending approvals."
+    : "Permission changes apply to this conversation and become the default for new ones.";
   renderProviders();
 }
 
@@ -1016,37 +1049,43 @@ elements.newButton?.addEventListener("click", async () => {
   try { await createConversation({ model: selectedModel() || defaultModel(), capabilities: chat?.capabilities || defaultCapabilities() }); setNotice("Started a new conversation. Your previous conversation remains in history."); await refresh(); elements.input.focus(); } catch (error) { showError(error); }
 });
 
-elements.model?.addEventListener("change", async () => {
-  const model = selectedModel(); if (!model || (model.providerId === chat?.providerId && model.id === chat?.modelId)) return;
-  elements.model.disabled = true;
+async function changePreference(model, reasoningEffort, message) {
+  if (!model || changingModel) return;
+  changingModel = true;
+  const controls = [elements.model, elements.reasoning, elements.send, elements.settingsButton,
+    elements.permissions, elements.newButton, elements.historyButton];
+  controls.forEach(control => { control.disabled = true; });
   try {
-    if (!chat) await createConversation({ model, capabilities: defaultCapabilities() });
+    if (!chat) await createConversation({ model, reasoningEffort });
     else {
-      const result = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/preferences`, { method: "PUT", body: { expectedSettingsRevision: settings.revision, expectedChatRevision: chat.revision, providerId: model.providerId, modelId: model.id, capabilities: chat.capabilities, reasoningEffort: reasoningForSelection(runtime, model, chat.reasoningEffort) } });
+      const result = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/preferences`, {
+        method: "PUT",
+        body: {
+          expectedSettingsRevision: settings.revision, expectedChatRevision: chat.revision,
+          providerId: model.providerId, modelId: model.id, capabilities: chat.capabilities, reasoningEffort,
+        },
+      });
       settings = result.settings; chat = result.chat;
     }
-    setNotice(`Switched to ${model.name}. Conversation retained.`); await refresh(); elements.input.focus();
-  }
-  catch (error) { showError(error); updateContextControls(); }
-});
+    setNotice(message);
+    await refresh();
+    elements.input.focus();
+  } catch (error) { showError(error); }
+  finally { changingModel = false; updateContextControls(); }
+}
 
+elements.model?.addEventListener("change", () => {
+  const model = selectedModel();
+  if (!model || (model.providerId === chat?.providerId && model.id === chat?.modelId)) return;
+  const effort = reasoningForSelection(runtime, model, chat?.reasoningEffort || settings?.defaultReasoningEffort);
+  void changePreference(model, effort, `Switched to ${model.name}. Conversation retained.`);
+});
 elements.settingsModel?.addEventListener("change", () => {
   const model = selectedModel(elements.settingsModel);
   populateScopedReasoningOptions(elements.settingsReasoning, runtime, model, reasoningForSelection(runtime, model, elements.settingsReasoning.value));
 });
-elements.reasoning?.addEventListener("change", async () => {
-  const reasoningEffort = elements.reasoning.value;
-  const model = selectedModel(); if (!model) return;
-  elements.reasoning.disabled = true;
-  try {
-    if (!chat) await createConversation({ model, reasoningEffort });
-    else {
-      const result = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/preferences`, { method: "PUT", body: { expectedSettingsRevision: settings.revision, expectedChatRevision: chat.revision, providerId: model.providerId, modelId: model.id, capabilities: chat.capabilities, reasoningEffort } });
-      settings = result.settings; chat = result.chat;
-    }
-    setNotice("Reasoning level saved for your next message."); await refresh();
-  } catch (error) { showError(error); }
-  finally { updateContextControls(); }
+elements.reasoning?.addEventListener("change", () => {
+  void changePreference(selectedModel(), elements.reasoning.value, "Reasoning level saved for your next message.");
 });
 
 elements.input?.addEventListener("keydown", event => {
@@ -1058,18 +1097,34 @@ elements.form?.addEventListener("submit", async event => {
   const provider = runtime?.providers?.find(item => item.id === chat.providerId);
   const requiresAcknowledgment = chat.providerId === "opencode";
   if (requiresAcknowledgment && !window.confirm(`${provider?.privacy || provider?.privacyNotice || "OpenCode Zen free models may use prompts and responses for training. Do not send sensitive, private, or confidential data."}\n\nSend this message and the conversation context to this provider?`)) return;
+  const draft = elements.input.value;
+  let sent = false;
   sending = true; elements.input.value = ""; updateContextControls(); beginActivity(); setNotice("");
   try {
     design = await requestJson(`/api/v1/schemii/workspaces/${workspaceId()}/design`);
     const turn = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/messages`, { method: "POST", body: { text, expectedChatRevision: chat.revision, expectedDesignRevision: design.revision, resultContextOperationId, ...(requiresAcknowledgment ? { acknowledgeProviderDataPolicy: true } : {}) } });
-    if (activityRun) { activityRun.turnId = turn.id; placeActivity(); }
+    sent = true;
+    if (activityRun) { activityRun.turnId = turn.id; renderActivity(); placeActivity(); }
     resultContextOperationId = null; renderAttachment(); await refresh();
-  } catch (error) { if (!elements.input.value) elements.input.value = text; finishActivity("failed"); showError(error); }
+  } catch (error) {
+    if (sent) {
+      showRefreshFailure("Message sent. Refresh to check the current turn.");
+    } else {
+      if (!elements.input.value) elements.input.value = draft;
+      finishActivity("failed"); showError(error);
+    }
+  }
   finally { sending = false; updateContextControls(); }
 });
 
 elements.settingsForm?.addEventListener("submit", async event => {
-  event.preventDefault(); if (settingsSaving) return; const model = selectedModel(elements.settingsModel); if (!model) return;
+  event.preventDefault(); if (settingsSaving) return;
+  const model = selectedModel(elements.settingsModel);
+  if (!model) {
+    elements.settingsStatus.textContent = "Choose an available model before saving.";
+    elements.settingsDialog.querySelector(".ai-model-picker input").focus();
+    return;
+  }
   const capabilities = {
     ...Object.fromEntries(["liveCatalog", "structuredDataRead", "monitorQueries"].map(name => [name, elements.settingsForm.elements[name].checked])),
     ...permissionValues(Object.fromEntries([...elements.permissionActions.querySelectorAll("select[data-permission-action]")].map(control => [control.dataset.permissionAction, control.value])), settings?.permissionActions || []),
