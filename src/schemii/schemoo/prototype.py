@@ -241,6 +241,11 @@ class _Model:
         return cycles
 
 
+def validate_connections(catalog: dict, graph: dict) -> None:
+    """Drafts must bind their joins, but may still have cycles or incomplete filters."""
+    _Model(catalog, graph)
+
+
 def analyze_model(catalog: dict, request: dict) -> dict:
     """Validate alias bindings and expose every enabled cycle edge before execution."""
     return {"cycleEdges": _Model(catalog, request).cycles()}

@@ -11,14 +11,15 @@ from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.postgres.errors import PostgresGatewayError
 from schemii.common.query_executions.errors import ConsoleServiceError
-from .catalog import initial_positions, catalog_contract
+from .catalog import initial_positions
 from .models import (Contract, ModelCreate, ModelDuplicate, ModelUpdate, ModelPatch, LayoutUpdate, ExploreUpdate,
                      ModelDefinition, ExploreState, SchemooModel, ModelSummary, DomainValues,
                      PreviewCreate, PreviewUpdate, SavedPreview)
 from .store import (ModelInUseError, ModelNotFoundError, ModelConflictError, ModelStorageUnavailableError, ModelLimitError, ModelDocumentLimitError, PreviewNameConflictError)
-from .service import load_model, model_catalog, plan_query, execute_query, domain_query, domain_values_plan, document, patch_model_definition
+from .service import (load_model, model_catalog, plan_query, execute_query, domain_query, domain_values_plan,
+                      document, patch_model_definition, replace_model_definition, validate_draft_connections,
+                      with_source_contract)
 from .domain import domain_table
-from .prototype import analyze_model
 
 router = APIRouter(prefix="/api/v1/schemoo", tags=["schemoo"])
 
@@ -104,13 +105,6 @@ def api_errors():
                          retryable=error.retryable, limit_event=error.limit_event) from error
 
 
-def _validate_connections(catalog, definition):
-    try:
-        analyze_model(catalog, document(definition))
-    except ValueError as error:
-        raise ApiProblem(422, "invalid_model_connection", str(error)) from error
-
-
 @router.get("/catalog")
 def get_catalog(request: Request, connection_id: str = Query(pattern=r"^pg_[0-9a-f]{32}$"),
                 namespace: str = Query(min_length=1, max_length=63),
@@ -133,13 +127,12 @@ def create_model(body: CreateRequest, request: Request, principal: Principal = D
         services = _services(request)
         catalog = services.model_catalogs.get(services, principal.user_id, body.connection_id, body.namespace, fresh=True)
         profile = services.connections.get(principal.user_id, body.connection_id)
-        definition = ModelDefinition.model_validate({**body.definition.model_dump(mode="json", by_alias=True),
-                                                     "sourceContract": catalog_contract(catalog)})
-        record = ModelCreate.model_validate({**body.model_dump(), "definition": definition,
-                                             "database": catalog["database"],
-                                             "catalog_fingerprint": catalog["fingerprint"]})
-        if any(edge.kind == "logical" for edge in record.definition.edges):
-            _validate_connections(catalog, record.definition)
+        if any(edge.kind == "logical" for edge in body.definition.edges):
+            validate_draft_connections(catalog, body.definition)
+        record = ModelCreate(name=body.name, connection_id=body.connection_id, namespace=body.namespace,
+                             database=catalog["database"], catalog_fingerprint=catalog["fingerprint"],
+                             definition=with_source_contract(catalog, body.definition),
+                             layout=body.layout, explore=body.explore)
         return services.models.create(principal.user_id, record,
                                       connection_owner_id=getattr(profile, "owner_id", None) or principal.user_id)
 
@@ -165,16 +158,7 @@ def duplicate_model(model_id: str, body: ModelDuplicate, request: Request,
 @router.put("/models/{model_id}", response_model=SchemooModel)
 def update_model(model_id: str, body: ModelUpdate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        services = _services(request)
-        current = load_model(services, principal.user_id, model_id, body.expected_revision)
-        if body.definition.sourceContract is None:
-            catalog = model_catalog(services, principal.user_id, current, fresh=True)
-            definition = ModelDefinition.model_validate({**body.definition.model_dump(mode="json", by_alias=True),
-                                                         "sourceContract": catalog_contract(catalog)})
-            body = body.model_copy(update={"definition": definition})
-        if any(edge.kind == "logical" for edge in body.definition.edges):
-            _validate_connections(model_catalog(services, principal.user_id, current, fresh=True), body.definition)
-        return services.models.update(principal.user_id, model_id, body)
+        return replace_model_definition(_services(request), principal.user_id, model_id, body)
 
 
 @router.put("/models/{model_id}/layout", response_model=SchemooModel)

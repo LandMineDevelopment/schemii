@@ -25,17 +25,17 @@ EXPLORE = {"root": "people", "fields": [{"table": "people", "column": "name"}]}
 
 @pytest.fixture
 def services():
-    def catalog(services, owner, connection_id, namespace, fresh=False):
+    def catalog(services, owner, connection_id, namespace, fresh=False, expected_profile=None):
         if owner != "alice" or connection_id != CONNECTION_ID:
             raise ConnectionNotFoundError("Connection not found")
-        return {"connectionId": CONNECTION_ID, "namespace": namespace, "database": "warehouse",
+        return {"connectionId": CONNECTION_ID, "connectionRevision": 1, "namespace": namespace, "database": "warehouse",
                 "fingerprint": "catalog-one", "positions": [], "relationships": [],
                 "tables": [{"name": "people", "columns": [{"name": "id", "dataType": "uuid"},
                     {"name": "name", "dataType": "text"}]}]}
     return SimpleNamespace(models=InMemoryModelRepository(),
                            model_catalogs=SimpleNamespace(get=catalog),
                            connections=SimpleNamespace(get=lambda owner, connection_id: SimpleNamespace(
-                               id=CONNECTION_ID, database="warehouse", owner_id=owner)
+                               id=CONNECTION_ID, database="warehouse", owner_id=owner, revision=1)
                                if owner == "alice" and connection_id == CONNECTION_ID
                                else (_ for _ in ()).throw(ConnectionNotFoundError("Connection not found")),
                                list=lambda owner: [SimpleNamespace(

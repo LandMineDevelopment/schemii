@@ -31,21 +31,32 @@ def test_chat_http_tools_context_and_owner_boundary(setup):
 
 
 def test_reviewed_model_change_uses_real_revision_and_completes_followup(setup):
-    api,model,_,_=setup
-    action={"operation":"update_model","args":{"expectedRevision":1,"name":"Reviewed model","definition":model["definition"]}}
+    api,model,_,calls=setup
+    calls.clear()
+    definition = {**model["definition"], "sourceContract": {},
+                  "nodes": [*model["definition"]["nodes"], {"id": "manager", "table": "people", "label": "Manager"}],
+                  "edges": [{"id": "link", "kind": "logical", "source": "people", "target": "manager",
+                             "sourceColumn": "id", "targetColumn": "id"}]}
+    action={"operation":"update_model","args":{"expectedRevision":1,"name":"Reviewed model",
+                                               "definition":definition,"catalogFingerprint":"untrusted"}}
     api.app.state.schemoo_ai.runtime=FakeRuntime([call(action),PiReply("Renamed the model.",())])
     chat=create(api,model); url=f"/api/v1/schemoo/ai/chats/{chat['id']}"
     api.post(url+"/messages",json={"text":"Rename it","expectedRevision":chat["revision"]})
     pending=api.get(url).json()
     assert pending["status"] == "waiting_approval"
     assert api.get(f"/api/v1/schemoo/models/{model['id']}").json()["revision"] == 1
+    assert calls == []
     body={"pendingId":pending["pending"]["id"],"expectedRevision":pending["revision"],"approved":True}
     assert api.post(url+"/approval",json=body).status_code == 202
     done=api.get(url).json()
     assert done["status"] == "idle",done
     assert done["messages"][-1]["text"] == "Renamed the model."
-    assert api.get(f"/api/v1/schemoo/models/{model['id']}").json()["name"] == "Reviewed model"
+    saved = api.get(f"/api/v1/schemoo/models/{model['id']}").json()
+    assert saved["name"] == "Reviewed model" and saved["revision"] == 2
+    assert saved["definition"]["sourceContract"] == model["definition"]["sourceContract"]
+    assert saved["catalogFingerprint"] == model["catalogFingerprint"]
     assert api.post(url+"/approval",json=body).status_code == 409
+    assert calls == [True]
 
 
 def test_preference_change_invalidates_pending_authority(setup):
