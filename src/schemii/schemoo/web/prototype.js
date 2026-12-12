@@ -1,7 +1,9 @@
 import { edgeRelationship, validateLogicalRelationship } from "./logical-relationships.js";
 import { requestJson } from "#common/http.js";
 import { element } from "#common/dom.js";
-import { createDataGrid } from "#common/data-grid.js";
+import { fetchModel, validateModel, persistModel, domainOptions } from "./model-api.js";
+import { createQueryPreview } from "./query-preview.js";
+import { createModelOutline } from "./model-outline.js";
 import { createIconButton, initializeUi } from "/assets/common/ui.js";
 import { helpButton, helpHeading } from "./help.js";
 import { modelSelect, disposeSelects } from "./select.js";
@@ -13,11 +15,8 @@ import { boundFilterSources, filtersAffectingNode, columnFilterBindings, describ
 import { createColumnFilterEditor } from "./column-filter-editor.js";
 import { importedDraft, staffingDraft } from "./model-draft.js";
 import { splitDraft, joinModel, changedParts, exposedFields, setFieldExposure, inheritAliasExposure, initializeExposureFromPreview } from "./model-state.js";
+import { PREVIEW_OUTPUT_LIMIT } from "./preview-state.js";
 import { renderPreviewFields } from "./preview-fields.js";
-import { createQueryPlanView, parseQueryPlan } from "#common/query-plan.js";
-import { confirmAction } from "#common/confirmation.js";
-import { formatElapsed } from "#common/elapsed-time.js";
-import { readExecution } from "/assets/common/query-execution.js";
 import { openModelLibrary, confirmModelDeletion, refreshModelLibraryActions } from "./model-library.js";
 import { createPreviewLibrary } from "./preview-library.js";
 import { installProductNavigation } from "#common/product-navigation.js";
@@ -29,7 +28,7 @@ import { reconcileSourceCatalog, acceptSourceIssue } from "./source-reconciliati
 import { createModelAssistant } from "#common/model-assistant.js";
 
 const $ = id => document.getElementById(id), API = "/api/v1/schemoo";
-const MODEL_EXECUTION_TIMEOUT_MS = 900_000;
+
 function setModelName(value) {
   const input = $("model-name");
   input.value = value;
@@ -45,21 +44,38 @@ let inspectorTab = "model", selectedFilterId = null;
 let sourceAdditions = {tables:[],columns:[],relationships:[],initialized:false};
 const expandedFilterColumns = new Set();
 let columnEditor = null;
-const consoleId = `con_${crypto.randomUUID().replaceAll("-", "")}`;
-const previewHost = element("section", { className: "saved-previews", attrs: { "aria-label": "Saved previews" } });
-$("explore-pane").prepend(previewHost);
-const previewRootHost = element("div", { className: "stack" });
-previewHost.after(previewRootHost);
+const context = () => ({ model, draft, name: $("model-name").value.trim(), ready: Boolean(plan && model && !saving) });
+const loadDomainOptions = options => domainOptions(context(), options);
+const query = createQueryPreview({
+  getContext: context, showError, syncTools: syncInspectorTools,
+  setBusy(value) {
+    busy = value;
+    $("model-shell").inert = value;
+    document.querySelector(".topbar").inert = value;
+    syncDraft();
+  },
+});
+const outline = createModelOutline({
+  onInspect: inspectSelection,
+  onLocate(id) {
+    canvas.center(id);
+    if (matchMedia("(max-width:850px)").matches) $("inspector").hidden = true;
+    canvas.select({ node: id });
+    canvas.focusNode(id);
+    syncInspectorTools();
+  },
+  onToggle: changed,
+});
 const previewLibrary = createPreviewLibrary({
-  host: previewHost,
-  onPendingChange: () => { refreshModelLibraryActions(); save(); },
+  host: $("saved-previews"),
+  onPendingChange: () => { refreshModelLibraryActions(); syncDraft(); },
   getContext: () => ({ draft, catalog, definitionDirty: !!model && !!draft && changedParts(model, draft, $("model-name").value.trim()).definition }),
   isBlocked: () => busy || saving || conflicted || !model,
   applyExplore: explore => {
     Object.assign(draft, structuredClone(explore));
-    $("results").replaceChildren(element("p", { className: "empty", text: "Run this preview to see its results." }));
+    query.reset();
     $("result-status").textContent = "Preview changed · nothing run yet";
-    refreshForms(); changed();
+    refreshExplore(); changed({ outputs: true });
   },
 });
 const name = id => draft.nodes.find(n => n.id === id)?.label || id;
@@ -73,8 +89,7 @@ function sourceIssueNotice(issue) {
     accept.onclick=()=>{
       if(!confirm(`${issue.message}\n\nAccept the current database definition as the model baseline? Changed foreign-key connections will be disabled and must be explicitly re-enabled.`))return;
       if(acceptSourceIssue(draft,catalog,issue)){
-        showError();changed({structure:true});
-        renderSelection();renderObjectFilters();renderObjectSourceIssues();
+        showError(); refreshForms(); changed();
       }
     };
     notice.append(accept);
@@ -102,12 +117,13 @@ function renderObjectSourceIssues(){
   $("selection-inspector").prepend(section);
 }
 function saveBlocked() { return saving || busy || conflicted || previewLibrary.isPending(); }
-function save() {
+function syncDraft({ layoutOnly = false } = {}) {
   if (!model || !draft) return;
   dirty = Object.values(changedParts(model, draft, $("model-name").value.trim(), initialLayout)).some(Boolean);
   $("save-model").disabled = saveBlocked() || !dirty;
   $("draft-status").textContent = conflicted ? "Save conflict · reload to continue" : saving ? "Saving model…" : dirty ? "Unsaved changes" : `Saved · revision ${model.revision} · read-only preview`;
-  previewLibrary.render();
+  $("draft-status").classList.toggle("dirty", dirty || conflicted);
+  if (!layoutOnly) previewLibrary.render();
 }
 function syncInspectorTools() {
   for (const id of ["model","filters","explore"]) {
@@ -122,26 +138,33 @@ function highlightFilter(scope) {
   selectedFilterId=scope?.id || null;
   canvas?.highlightFilters(scope ? [...boundFilterSources(scope)] : []);
 }
-function panel(tab) { maximizeQuery(false); inspectorTab=tab; $("table-inspector").hidden = true; $("inspector").hidden = false; for (const id of ["model","filters","explore"]) { $(`${id}-pane`).hidden = id !== tab; $(`${id}-tab`).classList.toggle("active", id === tab); } if(tab!=="filters")highlightFilter(null); syncInspectorTools(); }
-function inspectSelection() {
-  maximizeQuery(false);
+function panel(tab) {
+  inspectorTab = tab;
+  $("table-inspector").hidden = true;
+  $("inspector").hidden = false;
+  canvas?.select(null);
+  for (const id of ["model", "filters", "explore"]) {
+    $(`${id}-pane`).hidden = id !== tab;
+    $(`${id}-tab`).classList.toggle("active", id === tab);
+  }
+  if (tab !== "filters") highlightFilter(null);
+  query.maximize(false);
+}
+
+function inspectSelection(next = selected) {
+  selected = next;
   $("inspector").hidden = true;
   $("table-inspector").hidden = false;
-  highlightFilter(null);syncInspectorTools();
-  renderAliasTools(); renderSelection();renderObjectFilters();renderObjectSourceIssues();
+  canvas.select(selected);
+  highlightFilter(null);
+  query.maximize(false);
+  renderSelection();
+  renderObjectFilters();
+  renderObjectSourceIssues();
   $("table-pane").scrollTop = 0;
 }
-function dock(tab) { $("query-dock").hidden = false; for (const id of ["sql","results"]) { $(id).hidden = id !== tab; $(`${id}-tab`).classList.toggle("active",id === tab); } }
-function maximizeQuery(maximized) {
-  $("workbench").classList.toggle("query-maximized", maximized);
-  const button = $("maximize-query"), label = maximized ? "Restore split view" : "Maximize query preview";
-  button.setAttribute("aria-pressed", String(maximized));
-  button.setAttribute("aria-label", label);
-  button.dataset.uiTooltip = label;
-  button.classList.toggle("active", maximized);
-  if($("show-filters"))syncInspectorTools();
-}
-function filterOptions(force = false) { return { draft, catalog, onChange: changed, activeScopes: diagnostics.activeScopes, force, onLoadDomain: loadDomainOptions, onSelect:highlightFilter, redraw:refreshFilterNavigation }; }
+
+function filterOptions(force = false) { return { draft, catalog, onChange: changed, activeScopes: diagnostics.activeScopes, force, onLoadDomain: loadDomainOptions, onSelect: highlightFilter }; }
 function refreshFilterNavigation() {
   if(!draft)return;
   renderModelFilters($("model-filters"), filterOptions());
@@ -152,7 +175,7 @@ function refreshFilterNavigation() {
   $("show-filters").setAttribute("aria-description",description);
   $("show-filters").dataset.uiTooltip=`Model filters · ${description}. Define reusable rules and parameters.`;
   const focused=draft.scopes.find(scope=>scope.id===selectedFilterId);
-  highlightFilter(focused);renderObjectFilters();
+  highlightFilter(focused);
 }
 function openContextFilter(scope, sourceId, returnTarget) {
   panel("filters");
@@ -171,28 +194,57 @@ function renderObjectFilters() {
   }
   if($("table-columns"))$("table-columns").before(section);else $("table-pane").append(section);
 }
+function renderRoot(host, label, value, choose) {
+  disposeSelects(host);
+  host.replaceChildren(modelSelect(label, draft.nodes.filter(n => !n.derivation).map(n => [n.id, n.label]), value, choose));
+}
+function renderPreviewRoot() {
+  renderRoot($("preview-root"), "Preview starting object", draft.root, value => {
+    draft.root = value;
+    changed({ root: true });
+  });
+}
+function refreshExplore() {
+  renderReportFilters($("report-filters"), { ...filterOptions(), onChange: () => changed() });
+  renderParameterValues($("parameter-values"), filterOptions(true));
+  renderPreviewRoot();
+}
 function refreshForms() {
-  refreshFilterNavigation(); renderReportFilters($("report-filters"), filterOptions());
-  renderParameterValues($("parameter-values"), filterOptions(true)); renderFields(); renderSelection(); renderRelationships();
-  disposeSelects($("root"));
-  const root = modelSelect("Starting model object", draft.nodes.filter(n => !n.derivation).map(n => [n.id,n.label]), draft.defaultRoot ?? draft.root, value => { draft.defaultRoot=value; draft.root=value; changed(); });
-  root.id = "root"; $("root").replaceWith(root);
-  disposeSelects(previewRootHost);
-  previewRootHost.replaceChildren(modelSelect("Preview starting object", draft.nodes.filter(n => !n.derivation).map(n => [n.id,n.label]), draft.root,
-    value => { draft.root = value; changed(); }));
-  renderAliasTools();renderObjectFilters();
+  refreshFilterNavigation();
+  refreshExplore();
+  renderFields();
+  renderRoot($("root"), "Starting model object", draft.defaultRoot ?? draft.root, value => {
+    draft.defaultRoot = draft.root = value;
+    renderPreviewRoot();
+    changed({ root: true });
+  });
+  outline.render(draft, catalog);
+  canvas.render();
+  if (!$("table-inspector").hidden) {
+    if (selected) inspectSelection();
+    else panel("model");
+  }
+  updateGraph();
 }
 function renderFields() {
-  $("field-count").textContent = draft.fields.length;
-  renderPreviewFields($("fields"), { draft, catalog, onChange: changed });
+  $("field-count").textContent = `${draft.fields.length} / ${PREVIEW_OUTPUT_LIMIT}`;
+  renderPreviewFields($("fields"), { draft, catalog, onChange: () => changed({ outputs: true }) });
 }
+
+function updateGraph() {
+  const cycles = new Set(diagnostics.cycleEdges || []);
+  const used = new Set(plan?.usedRelationships || []);
+  outline.update(draft, cycles, used);
+  canvas.update({ cycleEdges: cycles, usedEdges: used, sourceIssues: currentSourceIssues() });
+}
+
 function editLogicalRelationship(existing, source) {
   const nodes = draft.nodes.filter(node => !node.derivation && catalog.tables.some(table => table.name === node.table));
   if (!nodes.length) return;
   const value = existing ? {...existing} : {id:`logical_${crypto.randomUUID().replaceAll("-", "")}`,kind:"logical",relationshipId:null,source:source || nodes[0].id,target:nodes.find(node => node.id !== source)?.id || nodes[0].id,sourceColumn:"",targetColumn:"",cardinality:"many_to_many",enabled:true};
   const host = $("selection-inspector");
   selected = existing ? {edge:existing.id} : null;
-  maximizeQuery(false); $("inspector").hidden=true; $("table-inspector").hidden=false; $("alias-tools").hidden=true;
+  query.maximize(false); $("inspector").hidden=true; $("table-inspector").hidden=false; $("alias-tools").hidden=true;
   $("table-inspector-title").textContent="Logical relationship"; $("table-inspector-kind").textContent="MODEL CONNECTION";syncInspectorTools();
   const render = () => {
     disposeSelects(host); host.replaceChildren(element("h3",{text:existing ? "Edit logical relationship" : "Add logical relationship"}),element("p",{className:"hint",text:"Join two columns by equality. This relationship belongs to the model and does not create a database constraint. Query traversal follows the model’s starting object."}));
@@ -202,42 +254,11 @@ function editLogicalRelationship(existing, source) {
     }
     const error=element("p",{className:"warning",attrs:{role:"alert"}});
     const save=element("button",{type:"button",className:"ui-button primary",text:existing ? "Save relationship" : "Add relationship"});
-    save.onclick=()=>{error.textContent=validateLogicalRelationship(value,draft,catalog);if(error.textContent)return;if(existing)Object.assign(existing,value);else draft.edges.push(value);selected={edge:value.id};refreshForms();changed();inspectSelection();};
+    save.onclick=()=>{error.textContent=validateLogicalRelationship(value,draft,catalog);if(error.textContent)return;if(existing)Object.assign(existing,value);else draft.edges.push(value);selected={edge:value.id};refreshForms();changed();};
     const cancel=element("button",{type:"button",className:"ui-button",text:"Cancel"});cancel.onclick=()=>{refreshForms();if(!existing)panel("model");};
     host.append(error,element("div",{className:"actions"},[save,cancel]));
   };
   render(); host.scrollIntoView({block:"nearest"});
-}
-function renderRelationships() {
-  const cycles = new Set(diagnostics.cycleEdges || []);
-  $("relationship-count").textContent = `${draft.edges.filter(e => e.enabled).length} / ${draft.edges.length}`;
-  const add = element("button",{type:"button",className:"ui-button",text:"Add logical relationship"});
-  add.onclick=()=>{canvas.startConnection();$("inspector").hidden=true;$("table-inspector").hidden=true;syncInspectorTools();};
-  $("relationships").replaceChildren(add,...draft.edges.map(e => {
-    const r = edgeRelationship(e, catalog);
-    const checkbox = element("input", { attrs: { type: "checkbox", "aria-label": `Enable ${e.id}` } }); checkbox.checked = e.enabled;
-    checkbox.onchange = () => { e.enabled = checkbox.checked; changed(); };
-    const label = element("button", { className: "edge-name", type: "button", text: `${name(e.source)}.${r?.sourceColumn || "missing FK"} → ${name(e.target)}.${r?.targetColumn || "missing FK"}${cycles.has(e.id) ? " · CYCLE" : ""}` });
-    label.onclick = () => { selected = { edge: e.id }; inspectSelection(); };
-    return element("div", { className: `relationship${cycles.has(e.id) ? " cyclic" : ""}` }, [checkbox,label]);
-  }));
-  renderNodeConnections();
-}
-function renderNodeConnections() {
-  const host=$("node-connections"); if(!host || !selected?.node) return;
-  const cycles=new Set(diagnostics.cycleEdges || []);
-  const edges=draft.edges.filter(e=>e.source===selected.node || e.target===selected.node);
-  host.replaceChildren(element("h3",{text:`Connections · ${edges.length}`}),element("p",{className:"hint",text:"Toggle each connection independently. Dashed lines are disabled; red lines belong to a cycle."}));
-  for(const edge of edges) {
-    const relation=edgeRelationship(edge, catalog);
-    const text=`${name(edge.source)}.${relation?.sourceColumn || "missing FK"} → ${name(edge.target)}.${relation?.targetColumn || "missing FK"}`;
-    const enabled=element("input",{attrs:{type:"checkbox","aria-label":`Enable connection ${text}`}}); enabled.checked=edge.enabled;
-    enabled.onchange=()=>{edge.enabled=enabled.checked;changed();};
-    const edit=element("button",{type:"button",className:"edge-name",text:`${text}${cycles.has(edge.id)?" · CYCLE":""}`});
-    edit.className="node-edge-name";
-    edit.onclick=()=>{selected={edge:edge.id};inspectSelection();};
-    host.append(element("div",{className:`relationship${cycles.has(edge.id)?" cyclic":""}`},[enabled,edit]));
-  }
 }
 function labeled(text, control) { return element("label", { className: "stack" }, [text,control]); }
 function nextAliasLabel(node) {
@@ -253,7 +274,7 @@ function editDerived(owner, existing, initial) {
     draft.fields=draft.fields.filter(f=>f.table!==node.id || available.has(f.column));
     draft.exposedFields=exposure.filter(f=>f.table!==node.id || available.has(f.column));
     for(const output of node.derivation.outputs) if(!previous.has(output.id)) setFieldExposure(draft,catalog,node.id,output.id,true);
-    selected={node:node.id}; refreshForms(); changed(); inspectSelection();
+    selected={node:node.id}; refreshForms(); changed(); if ($("table-inspector").hidden) inspectSelection();
   }});
 }
 function renderSelection() {
@@ -310,7 +331,7 @@ function renderSelection() {
     }));
     const calculation=element("button",{type:"button",className:"ui-button",text:"Add calculated source",attrs:{"data-ui-tooltip":"Define row calculations or summarize related records without changing the database."}});
     calculation.onclick=()=>editDerived(node);
-    host.append(calculation,element("section",{attrs:{id:"table-columns"}}), element("div",{attrs:{id:"node-connections"}})); renderTableColumns(); renderNodeConnections();
+    host.append(calculation,element("section",{attrs:{id:"table-columns"}}), element("div",{attrs:{id:"node-connections"}})); renderTableColumns(); outline.inspectNode(node.id); outline.update(draft, new Set(diagnostics.cycleEdges), new Set(plan?.usedRelationships));
   } else if (selected?.edge) {
     const edge = draft.edges.find(e => e.id === selected.edge); if (!edge) return;
     const r = edgeRelationship(edge, catalog);
@@ -337,7 +358,7 @@ function renderSelection() {
         if(draft.edges.some(e=>e.id!==edge.id && e.relationshipId===edge.relationshipId && e.source===next.source && e.target===next.target)) {
           showError("That connection is already available. Toggle the existing connection instead.");renderSelection();return;
         }
-        edge[side]=value;showError();changed();
+        edge[side]=value;showError();refreshForms();changed();
       });
       host.append(labeled(`${side === "source" ? "From" : "To"} object`,select));
     }
@@ -351,13 +372,14 @@ function renderTableColumns() {
   if (!host || !node) return;
   if (columnEditor?.nodeId !== node.id) { if (columnEditor) disposeSelects(columnEditor.element); columnEditor = null; }
   columnEditor?.element.remove();
-  host.replaceChildren(helpHeading("Exposed columns", "fields"), element("p", {className:"hint", text:"Choose fields Schemer users may use. Preview has its own output selections and measures. Hiding a field also removes its preview outputs; existing report filters remain visible for repair."}));
+  host.replaceChildren(helpHeading("Exposed columns", "fields"), element("p", {className:"hint", text:"Hiding a field removes it from preview outputs. Check any filters that still use it."}));
+  const exposed = new Set(exposedFields(draft, catalog).filter(f => f.table === node.id).map(f => f.column));
   for (const column of columns(node.id)) {
     const toggle = element("input", {attrs:{type:"checkbox", "aria-label":`Expose ${node.label}.${column.name}`}});
-    toggle.checked = exposedFields(draft, catalog).some(field => field.table === node.id && field.column === column.name);
+    toggle.checked = exposed.has(column.name);
     toggle.onchange = () => {
       setFieldExposure(draft, catalog, node.id, column.name, toggle.checked);
-      changed();
+      changed({ exposure: true, inspector: true });
     };
     const key = JSON.stringify([node.id, column.name]);
     const bindings = columnFilterBindings(draft, node.id, column.name);
@@ -418,7 +440,6 @@ function addAlias(table, label, source = draft.nodes.find(n => n.table === table
   const copy = { id: `alias_${crypto.randomUUID().replaceAll("-","").slice(0,12)}`, table, label };
   canvas?.placeNode(copy, source);
   draft.nodes.push(copy); inheritAliasExposure(draft, source?.id, copy.id); ensureAliasConnections(draft,catalog); selected={node:copy.id}; refreshForms(); changed();
-  inspectSelection();
   $("table-pane").scrollTop=0;
 }
 function addTable(table) {
@@ -446,7 +467,7 @@ function addTable(table) {
     ids.add(id); tuples.add(tuple);
   }
   ensureAliasConnections(draft, catalog);
-  selected = { node: node.id }; diagnostics = {}; refreshForms(); changed({ structure: true }); inspectSelection();
+  selected = { node: node.id }; diagnostics = {}; refreshForms(); changed();
   $("table-pane").scrollTop = 0;
 }
 function renderAliasTools() {
@@ -490,6 +511,7 @@ function openAddTable() {
   if (!draft) return;
   selected = null;
   inspectSelection();
+  renderAliasTools();
   $("table-inspector-title").textContent = "Add table";
   $("table-inspector-kind").textContent = "MODEL SOURCE";
   $("selection-inspector").hidden = true;
@@ -498,19 +520,35 @@ function openAddTable() {
 }
 
 function changed(event = {}) {
-  if (event?.layoutOnly) { save(); return; }
-  version++; plan = null; diagnostics = { ...diagnostics, activeScopes: undefined }; clearTimeout(timer); $("run").disabled = true;
+  if (event.layoutOnly) { syncDraft(event); return; }
+  version++; plan = null; diagnostics = { ...diagnostics, activeScopes: undefined }; clearTimeout(timer); query.enable(false);
   $("plan-status").textContent = "Checking model and required parameters…"; $("sql").textContent = "Checking model…"; $("warnings").replaceChildren();
   if ($("results").querySelector("table")) $("result-status").textContent = "Previous preview · selections changed";
-  if (event?.structure) {renderParameterValues($("parameter-values"), filterOptions(true));refreshFilterNavigation();}
-  renderFields(); renderTableColumns(); canvas.render({cycleEdges:diagnostics.cycleEdges || [],usedEdges:[],sourceIssues:diagnostics.issues || diagnostics.sourceIssues || []});
-  save();
+  $("plan-status").className = "checking";
+  if (event.structure) {
+    renderParameterValues($("parameter-values"), filterOptions(true));
+    refreshFilterNavigation();
+    renderObjectFilters();
+    renderTableColumns();
+    canvas.render();
+  }
+  if (event.exposure) {
+    canvas.syncExposure();
+    outline.updateCounts(draft, catalog);
+    if (!event.inspector) renderTableColumns();
+    renderReportFilters($("report-filters"), { ...filterOptions(), onChange: () => changed() });
+  }
+  if (event.outputs || event.exposure) renderFields();
+  if (event.outputs || event.root) canvas.updatePreview();
+  updateGraph();
+  syncDraft();
   timer = setTimeout(() => compile(version),300);
 }
 async function compile(ticket) {
   try {
-    const { definition, explore } = splitDraft(draft);
-    const next = await requestJson(`${API}/models/${model.id}/validate`, { method:"POST",body:{expectedRevision:model.revision,definition,explore},timeoutMs:MODEL_EXECUTION_TIMEOUT_MS }); if (ticket !== version) return;
+    const next = await validateModel(model, draft);
+    if (ticket !== version) return;
+    $("plan-status").className = "valid";
     plan = next; diagnostics = next; $("sql").textContent = next.sql;
     $("plan-status").textContent = `${next.usedRelationships.length} required connections · ${next.grain}`;
     const repetitionMessages = new Set(repetitionDiagnostics(next).map(item => item.message));
@@ -520,9 +558,10 @@ async function compile(ticket) {
       onEditSummary: summary => editDerived(null, summary),
     });
     if (repetition) $("warnings").prepend(repetition);
-    $("run").disabled = busy;
+    query.enable(!busy);
   } catch (error) {
     if (ticket !== version) return;
+    plan = null; query.enable(false); $("plan-status").className = "invalid";
     diagnostics = error.details || {}; $("plan-status").textContent = error.message; $("sql").textContent = error.message;
     const warnings = (diagnostics.issues || []).map(sourceIssueNotice);
     if (diagnostics.suggestedRoot?.id && draft.nodes.some(node => node.id === diagnostics.suggestedRoot.id)) {
@@ -532,8 +571,8 @@ async function compile(ticket) {
       ]);
       resolution.querySelector("button").onclick = () => {
         draft.root = diagnostics.suggestedRoot.id;
-        refreshForms();
-        changed();
+        refreshExplore();
+        changed({ root: true });
       };
       warnings.unshift(resolution);
     }
@@ -542,86 +581,23 @@ async function compile(ticket) {
   const count = diagnostics.cycleEdges?.length || 0;
   const additions=sourceAdditionText(),sourceIssues=currentSourceIssues();
   $("graph-status").textContent = sourceIssues.length ? `${sourceIssues.length} source change${sourceIssues.length===1?"":"s"} need${sourceIssues.length===1?"s":""} review` : count ? `${count} connections belong to cycles · resolve before running` : additions || `${draft.nodes.length} objects · cycle-free model`;
-  $("graph-status").classList.toggle("has-cycles",count > 0);
-  renderRelationships(); renderParameterValues($("parameter-values"), filterOptions());refreshFilterNavigation();
+  $("graph-status").classList.toggle("has-cycles", count > 0 || sourceIssues.length > 0);
+  renderParameterValues($("parameter-values"), filterOptions());
   renderObjectSourceIssues();
-  canvas.render({cycleEdges:diagnostics.cycleEdges || [],usedEdges:plan?.usedRelationships || [],sourceIssues:diagnostics.issues || diagnostics.sourceIssues || []});
-}
-let queryController = null, comparisonPlan = null;
-const stopQuery = element("button", { type: "button", className: "ui-button", text: "Stop", attrs: { hidden: "" } });
-const explainQuery = element("button", { type: "button", className: "ui-button", text: "Explain" });
-const analyzeQuery = element("button", { type: "button", className: "ui-button", text: "Run & Analyze" });
-$("run").before(explainQuery, analyzeQuery, stopQuery);
-stopQuery.onclick = () => { queryController?.abort(); stopQuery.disabled = true; };
-explainQuery.onclick = () => void run(false);
-analyzeQuery.onclick = () => void confirmAction({
-  title: "Run & Analyze", message: "Execute the full read-only query on a fresh snapshot to measure its plan? This can take as long as the query itself.",
-  confirmLabel: "Run & Analyze", onConfirm: () => { void run(true); },
-});
-async function run(analyze = null) {
-  if (!plan || busy || saving) return;
-  // A click event is not an analysis request.
-  if (typeof analyze !== "boolean") analyze = null;
-  busy = true; $("model-shell").inert = true; document.querySelector(".topbar").inert = true; $("run").disabled = true; explainQuery.disabled = true; analyzeQuery.disabled = true;
-  save();
-  queryController = new AbortController(); stopQuery.hidden = false; stopQuery.disabled = false;
-  showError(); dock("results");
-  const started = Date.now();
-  const progress = activity => {
-    const waits = activity.waitEvent ? ` · waiting: ${activity.waitEvent}` : "";
-    const blockers = activity.blockerPids?.length ? ` · blocked by ${activity.blockerPids.join(", ")}` : "";
-    $("result-status").textContent = `${activity.phase || "Preparing query"} · ${formatElapsed(Date.now() - started)}${waits}${blockers}${activity.monitorUnavailable || activity.monitoringAvailable === false ? " · live details unavailable" : ""}`;
-  };
-  progress({});
-  const timer = setInterval(() => { if (!receiptReceived) progress({}); }, 100);
-  let receiptReceived = false;
-  try {
-    if (changedParts(model, draft, $("model-name").value.trim()).definition) throw new Error("Save model changes before running. Preview executes the saved server model.");
-    const response = await requestJson(`${API}/models/${model.id}/${analyze === null ? "executions" : "explain"}`, {
-      method: "POST", body: { expectedRevision: model.revision, explore: splitDraft(draft).explore, consoleId, ...(analyze === null ? {} : { analyze }) }, timeoutMs: MODEL_EXECUTION_TIMEOUT_MS,
-    });
-    receiptReceived = true;
-    const result = await readExecution(response, { signal: queryController.signal, onActivity: progress });
-    if (analyze === null) {
-      $("results").replaceChildren(createDataGrid(result));
-      if (!result.rows.length) $("results").append(element("p", {className:"empty",text:"No matching rows. The chosen scope or dates may exclude all records."}));
-    } else {
-      const record = { plan: parseQueryPlan(result.rows[0]?.[0]), sql: result.plan.sql, analyze, capturedAt: new Date().toISOString() };
-      $("results").replaceChildren(createQueryPlanView(record, { comparison: comparisonPlan, onCompare: value => { comparisonPlan = value; } }));
-    }
-    $("result-status").textContent = `${analyze === null ? `${result.rows.length} rows · preview` : analyze ? "Analyzed plan" : "Estimated plan"} · ${formatElapsed(Date.now() - started)}`;
-    $("sql").textContent = result.plan.sql;
-    if (result.cleanupWarning) showError(result.cleanupWarning);
-  } catch (error) {
-    showError(error.message); $("result-status").textContent = `${queryController.signal.aborted && error.message === "Query cancelled." ? "Cancelled" : "Query failed"} · ${formatElapsed(Date.now() - started)}`;
-    $("results").replaceChildren(element("p", {className:"empty",text:error.message}));
-  } finally {
-    clearInterval(timer); $("model-shell").inert = false; document.querySelector(".topbar").inert = false; busy = false; queryController = null; stopQuery.hidden = true;
-    save();
-    $("run").disabled = !plan; explainQuery.disabled = !plan; analyzeQuery.disabled = !plan;
-  }
-}
-async function loadDomainOptions(context) {
-  const authoring = !!context.draft;
-  if (!authoring && changedParts(model, draft, $("model-name").value.trim()).definition) throw new Error("Save model changes before browsing its configured values.");
-  const domain = context.domain || context.input?.domain;
-  const target = authoring ? "domain-values" : "parameter-values";
-  const binding = authoring ? { definition: splitDraft(context.draft).definition, domain } : { scopeId: context.scope.id, alternativeId: context.alternative.id, parameterId: context.input.id };
-  const response = await requestJson(`${API}/models/${model.id}/${target}`, { method: "POST", body: { expectedRevision: model.revision, ...binding, search: context.search, consoleId } });
-  const result = await readExecution(response);
-  const hasLabel = domain?.labelColumn && domain.labelColumn !== domain.column;
-  return result.rows.filter(row => row[0] !== null).map(row => ({ value: row[0], label: String(hasLabel ? row[1] ?? row[0] : row[0]), description: hasLabel ? String(row[0]) : "" }));
+  updateGraph();
 }
 
 document.querySelector(".top-actions").prepend(helpButton("overview"));
 $("graph-status").after(helpButton("connectionColors"));
-$("table-pane").append(element("section",{className:"editor-section",attrs:{id:"alias-tools"}}), $("selection-inspector"));
-$("model-pane").prepend($("root").parentElement);
-$("show-model").before(icon("add", "Add table", openAddTable));
-const filtersTool=icon("filter","Model filters",()=>panel("filters"));filtersTool.id="show-filters";$("show-model").after(filtersTool);
-document.querySelector("#relationships").before(helpHeading("Relationship paths", "cycles"));
-$("root").parentElement.before(helpHeading("Starting object", "root"));
-$("fields").before(helpHeading("Field selection and measures", "fields"));
+$("add-table").onclick = openAddTable;
+$("add-relationship").onclick = () => {
+  canvas.startConnection();
+  $("inspector").hidden = true;
+  syncInspectorTools();
+};
+$("relationship-count").parentElement.after(helpButton("cycles"));
+$("root").before(helpHeading("Starting object", "root"));
+$("field-count").parentElement.after(helpButton("fields"));
 document.querySelector("#query-dock .dock-header .tabs").append(helpButton("preview"));
 $("query-actions").prepend(icon("edit", "Configure preview fields and measures", () => panel("explore")));
 const tooltips = {
@@ -661,12 +637,12 @@ const assistant = createModelAssistant({
       try { await requestJson(`${API}/models/${encodeURIComponent(id)}`); }
       catch (error) {
         if (error.status !== 404) throw error;
-        conflicted = true; save();
+        conflicted = true; syncDraft();
         return "The assistant deleted the saved model. The current canvas is preserved for reference. Open the model library to choose another model.";
       }
     }
     if (dirty || saving || busy) {
-      conflicted = true; save();
+      conflicted = true; syncDraft();
       return "The assistant saved model changes. Your local edits are preserved. Use Reload saved model to review the saved version when ready.";
     }
     await loadModel(id);
@@ -675,17 +651,20 @@ const assistant = createModelAssistant({
 });
 initializeUi();
 for (const tab of ["model","filters","explore"]) { $(`${tab}-tab`).onclick=()=>panel(tab); $(`show-${tab}`).onclick=()=>panel(tab); }
-for (const tab of ["sql","results"]) $(`${tab}-tab`).onclick=()=>dock(tab);
-$("close-inspector").onclick=()=>{$("inspector").hidden=true;highlightFilter(null);syncInspectorTools();}; $("show-query").onclick=()=>dock("sql"); $("close-query").onclick=()=>{maximizeQuery(false); $("query-dock").hidden=true; $("show-query").focus();};
-$("maximize-query").onclick=()=>maximizeQuery(!$("workbench").classList.contains("query-maximized"));
-document.querySelector("#query-dock .dock-header").addEventListener("contextmenu", event => {
-  if (event.target.closest("#query-actions")) return;
-  event.preventDefault();
-  maximizeQuery(!$("workbench").classList.contains("query-maximized"));
-});
-$("close-table-inspector").onclick=()=>{$("table-inspector").hidden=true;};
+$("close-inspector").onclick = () => {
+  $("inspector").hidden = true;
+  highlightFilter(null);
+  syncInspectorTools();
+  $(`show-${inspectorTab}`).focus();
+};
+$("close-table-inspector").onclick = () => {
+  $("table-inspector").hidden = true;
+  canvas.select(null);
+  if (selected?.node) canvas.focusNode(selected.node);
+  else $("canvas-host").focus();
+};
 $("fit").onclick=()=>canvas?.fit(); $("zoom-in").onclick=()=>canvas?.zoomBy(1.2); $("zoom-out").onclick=()=>canvas?.zoomBy(1/1.2);
-$("run").onclick=run;
+
 function replaceDraft(factory) { if (!catalog || busy || saving) return; if (!confirm("Replace the editable model? Save afterward to keep it. The warehouse will not be changed.")) return; try {draft=factory(catalog);ensureAliasConnections(draft,catalog);selected=null;diagnostics={};refreshForms();changed();panel("model");requestAnimationFrame(()=>canvas.fit());}catch(error){showError(error.message);} }
 $("reset").onclick=()=>replaceDraft(importedDraft); $("example").onclick=()=>replaceDraft(staffingDraft);
 // Set the initial mobile layout before loading, so a user's toolbar choice
@@ -699,8 +678,7 @@ async function loadModel(id) {
   $("workbench").inert = true;
   let nextModel, nextCatalog;
   try {
-    nextModel = await requestJson(`${API}/models/${encodeURIComponent(id)}`);
-    nextCatalog = await requestJson(`${API}/catalog?connection_id=${encodeURIComponent(nextModel.connectionId)}&namespace=${encodeURIComponent(nextModel.namespace)}`,{timeoutMs:MODEL_EXECUTION_TIMEOUT_MS});
+    ({ model: nextModel, catalog: nextCatalog } = await fetchModel(id));
   } catch (error) { $("workbench").inert=!model; throw error; }
   if (ticket !== catalogTicket) return;
   model=nextModel; catalog=nextCatalog; draft=joinModel(model); initialLayout=undefined; selected=null; plan=null; diagnostics={}; conflicted=false;
@@ -716,13 +694,19 @@ async function loadModel(id) {
   $("import-browser").onclick=()=>replaceDraft(()=>{const imported=structuredClone(saved.draft);initializeExposureFromPreview(imported);return imported;});
   $("example").hidden=!catalog.tables.some(t=>t.name==="org_hier");
   canvas?.destroy();
+  $("find-source").value = "";
+  $("table-inspector").hidden = true;
+  $("graph-status").textContent = "Checking relationships…";
   canvas=createModelCanvas({host:$("canvas-host"),connectionButton:$("draw-connection"),catalog,getDraft:()=>draft,onChange:changed,
-    onSelectNode:id=>{selected={node:id};inspectSelection();},
-    onSelectEdge:id=>{selected={edge:id};inspectSelection();},
-    onCreateConnection:edge=>{draft.edges.push(edge);selected={edge:edge.id};refreshForms();changed();inspectSelection();}});
+    onSelect: inspectSelection, zoomOutput: $("zoom-level"),
+    onCreateConnection: edge => { draft.edges.push(edge); refreshForms(); changed(); inspectSelection({ edge: edge.id }); }});
   const url=new URL(location.href); url.searchParams.set("model",model.id); history.replaceState(null,"",url);
-  $("results").replaceChildren(element("p", {className:"empty",text:"Run a read-only preview."})); $("result-status").textContent="Nothing run yet";
-  refreshForms();canvas.render();initialLayout=splitDraft(draft).layout;changed();$("workbench").inert=false;
+  query.reset();
+  query.maximize(false);
+  refreshForms();
+  initialLayout = splitDraft(draft).layout;
+  changed();
+  $("workbench").inert = false;
   void previewLibrary.load(model.id);
   void assistant.modelChanged();
   if (model.catalogFingerprint !== catalog.fingerprint && !sourceAdditionText()) showError("The source schema changed. Your model is preserved. Review the labeled source changes before saving. Reload never replaces your model with a fresh import.");
@@ -732,36 +716,24 @@ async function loadModel(id) {
 async function saveModel() {
   if (!model || saveBlocked()) return;
   if (!$("model-name").value.trim()) { showError("Give the model a name before saving."); $("model-name").focus(); return; }
-  saving=true; $("workbench").inert=true; $("model-name").disabled=true; save(); showError();
-  const parts=splitDraft(draft), differences=changedParts(model,draft,$("model-name").value.trim(),initialLayout);
-  // Capture every expected revision before saving: a semantic response must not
-  // silently authorize overwriting a layout/Explore edit from another tab.
-  const expected={definition:model.revision,layout:model.layoutRevision,explore:model.exploreRevision};
-  const acceptSaved = (next, part) => {
-    const expectedRevisions={revision:expected.definition,layoutRevision:expected.layout,exploreRevision:expected.explore};
-    const ownKey={definition:"revision",layout:"layoutRevision",explore:"exploreRevision"}[part];
-    for(const [key,revision] of Object.entries(expectedRevisions)) {
-      if(key!==ownKey && next[key]!==revision) {
-        const error=new Error("Another tab changed this model while saving. Some requested changes may already be saved; reload to review the current model.");
-        error.status=409;throw error;
-      }
-    }
-    expected[part]=next[ownKey]; model=next;
-  };
+  saving=true; $("workbench").inert=true; $("model-name").disabled=true; syncDraft(); showError();
+  clearTimeout(timer);
+  version++;
+  query.enable(false);
   try {
-    if (differences.definition || model.catalogFingerprint !== catalog.fingerprint) acceptSaved(await requestJson(`${API}/models/${model.id}`, {method:"PUT",body:{expectedRevision:expected.definition,name:$("model-name").value.trim(),definition:parts.definition,catalogFingerprint:catalog.fingerprint}}),"definition");
-    if (differences.layout) acceptSaved(await requestJson(`${API}/models/${model.id}/layout`, {method:"PUT",body:{expectedRevision:expected.layout,layout:parts.layout}}),"layout");
-    if (differences.explore) acceptSaved(await requestJson(`${API}/models/${model.id}/explore`, {method:"PUT",body:{expectedRevision:expected.explore,explore:parts.explore}}),"explore");
-    draft=joinModel(model); sourceAdditions={tables:[],columns:[],relationships:[],initialized:false}; refreshForms(); canvas.render({cycleEdges:diagnostics.cycleEdges || [],usedEdges:plan?.usedRelationships || [],sourceIssues:diagnostics.issues || diagnostics.sourceIssues || []});
+    await persistModel({ ...context(), catalog, initialLayout, onSaved: saved => { model = saved; } });
+    draft = joinModel(model);
+    sourceAdditions = { tables: [], columns: [], relationships: [], initialized: false };
+    refreshForms();
     initialLayout=splitDraft(draft).layout;
     version++; await compile(version);
   } catch(error) {
     conflicted=error.status===409;
     showError(`${error.message} Your edits remain here. If another tab saved newer work, use Reload saved model to inspect it before trying again.`);
-  } finally { saving=false; $("workbench").inert=false; $("model-name").disabled=false; save(); }
+  } finally { saving=false; $("workbench").inert=false; $("model-name").disabled=false; syncDraft(); query.enable(!!plan); }
 }
 
-$("model-name").oninput=()=>{setModelName($("model-name").value);save();};
+$("model-name").oninput=()=>{setModelName($("model-name").value);syncDraft();};
 $("save-model").onclick=saveModel;
 function openLibrary() {
   return openModelLibrary(loadModel, {
@@ -771,8 +743,9 @@ function openLibrary() {
   });
 }
 function clearDeletedModel() {
-  dirty=false; model=null; canvas?.destroy(); canvas=null; draft=null; clearTimeout(timer); version++;
+  dirty=false; model=null; plan=null; query.reset(); canvas?.destroy(); canvas=null; draft=null; clearTimeout(timer); version++;
   void previewLibrary.load(null);
+  $("sql").textContent = "Select fields to build a query.";
   setModelName(""); $("model-name").disabled=true; $("save-model").disabled=true; $("reload-model").disabled=true; $("delete-model").disabled=true; $("run").disabled=true; $("workbench").inert=true;
   $("target").textContent="Choose a saved model or create one"; $("draft-status").textContent="Model deleted";
   const url=new URL(location.href);url.searchParams.delete("model");history.replaceState(null,"",url);

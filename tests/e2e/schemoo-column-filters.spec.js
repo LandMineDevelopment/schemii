@@ -62,7 +62,7 @@ test("column bindings show only exact column predicates and survive save without
   const markerIcon = canvasColumn("certs", "Certifications.effective_date").locator(".sc-column-filter svg");
   await expect(markerIcon).toHaveCSS("fill", "none");
   await expect(markerIcon).not.toHaveCSS("stroke", "none");
-  await expect(markerIcon).toHaveCSS("stroke", "rgb(101, 169, 255)");
+  await expect(markerIcon).toHaveCSS("stroke", "rgb(131, 186, 255)");
   const nameStarts = await page.locator('[data-node-id="certs"] .sc-column-name').evaluateAll(names => names.map(name => name.getBoundingClientRect().left));
   expect(Math.max(...nameStarts) - Math.min(...nameStarts)).toBeLessThan(1);
   await expect(page.locator('[data-node-id="history"] .sc-column-filter')).toHaveCount(0);

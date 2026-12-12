@@ -7,7 +7,7 @@ export const helpTopics = Object.freeze({
   connectionColors: {
     title: "Connection colors",
     intro: "Enabled connections and the current preview path are different things. A gray connection can still be correctly connected and ready to use.",
-    sections: [["Purple · current preview", "The current valid preview uses this connection. Add a field from a historical alias in Preview to include its path; exposing a field on the canvas alone does not select it for Preview."], ["Solid gray · enabled", "Available to the model, but not needed by the current preview selections and filters. No change is required to enable it."], ["Dashed gray · disabled", "Not available to queries. Select the connection or its table inspector to enable it."], ["Red · cycle", "The enabled connections form a cycle that must be resolved before running a preview."]],
+    sections: [["Teal · current preview", "The current valid preview uses this connection. Add a field from a historical alias in Preview to include its path; exposing a field on the canvas alone does not select it for Preview."], ["Solid gray · enabled", "Available to the model, but not needed by the current preview selections and filters. No change is required to enable it."], ["Dashed gray · disabled", "Not available to queries. Select the connection or its table inspector to enable it."], ["Red · cycle", "The enabled connections form a cycle that must be resolved before running a preview."]],
   },
   columnBinding: {
     title: "Column filter binding",
@@ -95,13 +95,13 @@ export const helpTopics = Object.freeze({
   aliases: {
     title: "Source aliases",
     intro: "An alias is another named role for the same physical table. It does not create or copy a database table.",
-    steps: ["Use Model → Add alias, or select a table card and create an alias. Give it a role name, such as Job certification requirement. Alias cards have an ALIAS badge and a dashed purple border.", "Select the alias header to see its incoming and outgoing connections. Each alias has its own copies, initially disabled. Toggle the ones this role needs; the original table's switches are independent. Enabling multiple paths can introduce a red cycle.", "Choose that alias explicitly when selecting fields or binding a model parameter. To remove it, select its header and use Delete alias, then confirm."],
+    steps: ["Use Model → Add alias, or select a table card and create an alias. Give it a role name, such as Job certification requirement. Alias cards have an ALIAS badge and a dashed border.", "Select the alias header to see its incoming and outgoing connections. Each alias has its own copies, initially disabled. Toggle the ones this role needs; the original table's switches are independent. Enabling multiple paths can introduce a red cycle.", "Choose that alias explicitly when selecting fields or binding a model parameter. To remove it, select its header and use Delete alias, then confirm."],
     note: "Deleting an alias removes its model connections and selected fields, not the physical table or data. Affected filters remain but require a new source binding. Creating an alias alone does not redirect existing connections or remove a cycle.",
   },
   cycles: {
     title: "Connections and cycles",
     intro: "Connections come from the warehouse’s foreign keys. Red connections belong to a cycle: there is more than one route around part of the model, or a table connects back to itself.",
-    sections: [["Why execution stops", "This prototype needs an unambiguous connection tree. It does not guess which route the model author intended, even if a particular preview uses only part of the model."], ["Resolve a cycle", "Disable a connection that should not participate, or create a role alias and redirect the appropriate connection to it. Disabled connections remain visible but are not used."], ["Canvas colors", "Red marks cycle connections. Purple marks connections used by the current valid preview plan. Dashed connections are disabled."]],
+    sections: [["Why execution stops", "This prototype needs an unambiguous connection tree. It does not guess which route the model author intended, even if a particular preview uses only part of the model."], ["Resolve a cycle", "Disable a connection that should not participate, or create a role alias and redirect the appropriate connection to it. Disabled connections remain visible but are not used."], ["Canvas colors", "Red marks cycle connections. Teal marks connections used by the current valid preview plan. Dashed connections are disabled."]],
     note: "Changing a model connection does not change or remove the warehouse foreign key. Use Staffing example for a ready-to-test acyclic model.",
   },
   fields: {

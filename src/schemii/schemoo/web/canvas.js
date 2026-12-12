@@ -1,4 +1,6 @@
-import { edgeRelationship, comparableTypes, validateLogicalRelationship } from "./logical-relationships.js";
+import { createLinkLayer, svgNode } from "./canvas-links.js";
+import { PREVIEW_OUTPUT_LIMIT } from "./preview-state.js";
+import { comparableTypes, validateLogicalRelationship } from "./logical-relationships.js";
 import { GraphViewport } from "#common/graph-viewport.js";
 import { isAlias } from "./alias-model.js";
 import { exposedFields, setFieldExposure } from "./model-state.js";
@@ -7,11 +9,6 @@ import { columnFilterBindings } from "./model-filter-links.js";
 import { createIconElement } from "/assets/common/ui.js";
 
 const WIDTH = 286, HEADER = 60, ROW = 30, VISIBLE_ROWS = 10, CARD_GAP = 24;
-const svgNode = (tag, attrs = {}) => {
-  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
-  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
-  return node;
-};
 const el = (tag, className, text) => {
   const node = document.createElement(tag);
   node.className = className;
@@ -20,7 +17,7 @@ const el = (tag, className, text) => {
 };
 
 /** A model-specific rendering surface backed by the shared product viewport. */
-export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectNode, onSelectEdge, onCreateConnection, connectionButton }) {
+export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect, onCreateConnection, connectionButton, zoomOutput }) {
   host.classList.add("sc-canvas");
   host.tabIndex = 0;
   host.setAttribute("aria-label", "Semantic model canvas. Drag background or focus the canvas and use arrow keys to pan; focus a source and use arrow keys to move it; scroll to zoom.");
@@ -32,16 +29,16 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
   const controls=el("div","sc-connection-tools"), connect=connectionButton, notice=el("span","sc-connection-status");
   connect.disabled=false;notice.setAttribute("role","status");
   controls.append(notice);host.append(controls);
-  function connectionMode(enabled) {connecting=enabled;connectionSource=null;connect.title=enabled?"Cancel connection":"Draw connection";connect.setAttribute("aria-label",connect.title);connect.setAttribute("aria-pressed",String(enabled));notice.textContent=enabled?"Choose the first column, then a compatible column. Query direction follows the starting object.":"";render();}
+  function connectionMode(enabled, redraw = true) {connecting=enabled;connectionSource=null;connect.title=enabled?"Cancel connection":"Draw connection";connect.setAttribute("aria-label",connect.title);connect.setAttribute("aria-pressed",String(enabled));notice.textContent=enabled?"Choose the first column, then a compatible column. Query direction follows the starting object.":"";if(redraw)render();}
   connect.onclick=()=>connectionMode(!connecting);
   function chooseColumn(node,column) {
     if(!connectionSource){connectionSource={node,column};notice.textContent=`${node.label}.${column.name} selected. Choose a highlighted column.`;render();return;}
     const edge={id:`logical_${crypto.randomUUID().replaceAll("-","")}`,kind:"logical",source:connectionSource.node.id,sourceColumn:connectionSource.column.name,target:node.id,targetColumn:column.name,enabled:true};
     const error=validateLogicalRelationship(edge,getDraft(),catalog);
     if(error){notice.textContent=error;return;}
-    connectionMode(false);onCreateConnection?.(edge);
+    connectionMode(false, false);onCreateConnection(edge);
   }
-  const viewport = new GraphViewport({ host, stage, minZoom: 0.08, maxZoom: 1.8,
+  const viewport = new GraphViewport({ host, stage, zoomOutput, minZoom: 0.08, maxZoom: 1.8,
     canStartPan: event => !event.target.closest(".sc-node, .sc-edge, .sc-connection-tools") });
   viewport.handleWheel = event => {
     if (event.target.closest(".sc-node-fields") && !event.ctrlKey && !event.metaKey) return;
@@ -49,19 +46,28 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
     const zoom = viewport.getView().zoom;
     viewport.zoomAt(zoom * (Math.exp(-event.deltaY * 0.0015) - 1), event.clientX, event.clientY);
   };
-  let cycleEdges = new Set(), usedEdges = new Set(), selectedNode = null, selectedEdge = null;
+  let cycleEdges = new Set(), usedEdges = new Set(), selection = null;
   let filterNodes = new Set(), sourceIssueNodes = new Set(), sourceIssueEdges = new Set();
   let destroyed = false, initialFit = true, fitFrame;
   const columns = node => nodeColumns(getDraft(), catalog, node);
   const height = node => HEADER + Math.min(columns(node).length, VISIBLE_ROWS) * ROW + 2;
-  const fieldLists = new Map();
+  const fieldLists = new Map(), portIndexes = new Map(), cardViews = new Map();
+  const fieldViews = new Map();
   const port = (node, column) => {
-    const index = columns(node).findIndex(candidate => candidate.name === column);
+    const index = portIndexes.get(node.id)?.get(column) ?? -1;
     if (index < 0) return HEADER / 2;
     const offset = fieldLists.get(node.id)?.scrollTop || 0;
-    return Math.max(HEADER + ROW / 2, Math.min(height(node) - ROW / 2, HEADER + (index + .5) * ROW - offset));
+    return Math.max(HEADER + ROW / 2, Math.min(HEADER + Math.min(portIndexes.get(node.id).size, VISIBLE_ROWS) * ROW - ROW / 2, HEADER + (index + .5) * ROW - offset));
   };
   const position = node => viewport.dragPosition(node.id) || { x: node.x, y: node.y };
+
+  const links = createLinkLayer({ host: edges, catalog, width: WIDTH, position, port, onSelect });
+
+  function select(next) {
+    selection = next;
+    for (const [id, view] of cardViews) view.card.classList.toggle("sc-selected", id === next?.node);
+    links.select(next?.edge);
+  }
 
   // Search the nearby card edges so a new or displaced card moves only as far
   // as needed. The same geometry is used for drawing, Fit, and placement.
@@ -98,13 +104,14 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
       const next = openPosition(node, { x: node.x, y: node.y }, occupied);
       if (next.x !== node.x || next.y !== node.y) {
         node.x = next.x; node.y = next.y;
-        const card = [...cards.children].find(item => item.dataset.nodeId === node.id);
+        const card = cardViews.get(node.id)?.card;
+        links.reposition(node.id);
         if (card) { card.style.left = `${node.x}px`; card.style.top = `${node.y}px`; }
         changed = true;
       }
       occupied.push(node);
     }
-    if (changed) { drawEdges(); onChange?.({ layoutOnly: true }); }
+    if (changed) onChange?.({ layoutOnly: true });
   }
 
   function ensureLayout() {
@@ -121,69 +128,54 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
     });
   }
 
-  function drawEdges() {
-    edges.replaceChildren();
-    const nodes = new Map(getDraft().nodes.map(node => [node.id, node]));
-    for(const target of nodes.values()) {
-      const source=nodes.get(target.derivation?.connection?.target || target.derivation?.source);if(!source)continue;
-      const a=position(source),b=position(target),right=b.x>=a.x;
-      const pair=target.derivation.connection?.columns[0];
-      const x1=a.x+(right?WIDTH:0),x2=b.x+(right?0:WIDTH),y1=a.y+port(source,pair?.target),y2=b.y+port(target,pair?.source);
-      const d=`M ${x1} ${y1} C ${(x1+x2)/2} ${y1}, ${(x1+x2)/2} ${y2}, ${x2} ${y2}`;
-      const group=svgNode("g",{class:"sc-edge sc-derived-edge",tabindex:"0",role:"button","aria-label":pair ? `${target.label}.${pair.source} connects to ${source.label}.${pair.target}` : `${target.label} calculated from ${source.label}`});
-      group.append(svgNode("path",{d,class:"sc-edge-hit"}),svgNode("path",{d,class:"sc-edge-line"}));
-      const select=()=>{selectedNode=target.id;selectedEdge=null;onSelectNode?.(target.id);};
-      group.addEventListener("click",select);
-      group.addEventListener("keydown",event=>{if(["Enter"," "].includes(event.key)){event.preventDefault();select();}});
-      edges.append(group);
+  function updatePreview() {
+    const draft = getDraft();
+    const plain = new Set(), included = new Set();
+    for (const field of draft.fields) {
+      const key = JSON.stringify([field.table, field.column]);
+      included.add(key);
+      if (!field.aggregate || field.aggregate === "none") plain.add(key);
     }
-    for (const edge of getDraft().edges) {
-      const source = nodes.get(edge.source), target = nodes.get(edge.target);
-      if (!source || !target) continue;
-      const relation = edgeRelationship(edge, catalog);
-      if (!relation) continue;
-      const a = position(source), b = position(target);
-      const self = source.id === target.id;
-      const right = self || b.x >= a.x;
-      const x1 = a.x + (right ? WIDTH : 0), x2 = b.x + (right && !self ? 0 : WIDTH);
-      const y1 = a.y + port(source, relation.sourceColumn), y2 = b.y + port(target, relation.targetColumn);
-      const bend = Math.max(65, Math.abs(x2 - x1) * 0.45);
-      const d = self
-        ? `M ${x1} ${y1} C ${x1 + 115} ${y1 - 65}, ${x2 + 115} ${y2 + 65}, ${x2} ${y2}`
-        : `M ${x1} ${y1} C ${x1 + (right ? bend : -bend)} ${y1}, ${x2 + (right ? -bend : bend)} ${y2}, ${x2} ${y2}`;
-      const cycle = edge.enabled && cycleEdges.has(edge.id), sourceChanged=sourceIssueEdges.has(edge.id);
-      const state = !edge.enabled ? "disabled" : cycle ? "cycle" : usedEdges.has(edge.id) ? "current preview path" : "enabled · not in current preview";
-      const label = `${source.label || source.table}.${relation.sourceColumn} to ${target.label || target.table}.${relation.targetColumn}${edge.kind === "logical" ? " · logical relationship" : ""} · ${state}`;
-      const group = svgNode("g", { class: `sc-edge${!edge.enabled ? " sc-disabled" : ""}${cycle ? " sc-cycle" : ""}${sourceChanged ? " sc-source-changed" : ""}${usedEdges.has(edge.id) ? " sc-used" : ""}${selectedEdge === edge.id ? " sc-selected" : ""}`, tabindex: "0", role: "button", "aria-label": label, "data-edge-id": edge.id });
-      const title = svgNode("title"); title.textContent = label;
-      group.append(title, svgNode("path", { d, class: "sc-edge-hit" }), svgNode("path", { d, class: "sc-edge-line" }));
-      group.append(svgNode("circle", { cx: x1, cy: y1, r: 4 }), svgNode("circle", { cx: x2, cy: y2, r: 4 }));
-      if (cycle) {
-        const text = svgNode("text", { x: self ? x1 + 76 : (x1 + x2) / 2, y: (y1 + y2) / 2 - 7, class: "sc-edge-label" });
-        text.textContent = "CYCLE"; group.append(text);
-      }
-      const select = () => { selectedEdge = edge.id; selectedNode = null; drawEdges(); onSelectEdge?.(edge.id); };
-      group.addEventListener("click", select);
-      group.addEventListener("keydown", event => {
-        if (["Enter", " "].includes(event.key)) { event.preventDefault(); select(); }
-      });
-      edges.append(group);
+    for (const [id, { card, root }] of cardViews) {
+      card.classList.toggle("sc-root", id === draft.root);
+      root.hidden = id !== draft.root;
+    }
+    for (const [key, { row, quick, label }] of fieldViews) {
+      row.classList.toggle("sc-output", included.has(key));
+      if (!quick) continue;
+      const selected = plain.has(key);
+      const disabled = !selected && draft.fields.length >= PREVIEW_OUTPUT_LIMIT;
+      quick.disabled = disabled;
+      const action = selected ? `Remove ${label} from preview` : `Add ${label} to preview`;
+      if (quick.title === action) continue;
+      quick.title = action;
+      quick.setAttribute("aria-label", action);
+      quick.replaceChildren(createIconElement(selected ? "check" : "add"));
     }
   }
 
-  function render(options = {}) {
-    if (destroyed) return;
+  function update(options) {
     if (options.cycleEdges !== undefined) cycleEdges = new Set(options.cycleEdges);
     if (options.usedEdges !== undefined) usedEdges = new Set(options.usedEdges);
     if (options.sourceIssues !== undefined) {
-      sourceIssueNodes=new Set();sourceIssueEdges=new Set();
-      for(const issue of options.sourceIssues) {
-        if(issue.nodeId)sourceIssueNodes.add(issue.nodeId);
-        for(const id of issue.nodeIds || [])sourceIssueNodes.add(id);
-        for(const id of issue.edgeIds || [])sourceIssueEdges.add(id);
-        if(issue.table)for(const node of getDraft().nodes)if(node.table===issue.table)sourceIssueNodes.add(node.id);
+      sourceIssueNodes = new Set(); sourceIssueEdges = new Set();
+      for (const issue of options.sourceIssues) {
+        if (issue.nodeId) sourceIssueNodes.add(issue.nodeId);
+        if (issue.edgeId) sourceIssueEdges.add(issue.edgeId);
+        for (const id of issue.nodeIds || []) sourceIssueNodes.add(id);
+        for (const id of issue.edgeIds || []) sourceIssueEdges.add(id);
+        if (issue.table) for (const node of getDraft().nodes) if (node.table === issue.table) sourceIssueNodes.add(node.id);
+      }
+      for (const [id, view] of cardViews) {
+        view.card.classList.toggle("sc-source-changed", sourceIssueNodes.has(id));
+        view.issue.hidden = !sourceIssueNodes.has(id);
       }
     }
+    links.update(cycleEdges, usedEdges, sourceIssueEdges);
+  }
+
+  function render() {
+    if (destroyed) return;
     // Redrawing cards detaches node drag handles, but the host stays mounted.
     // Keep host pan and pinch gestures active while validation refreshes.
     if (viewport.drag) viewport.cancelInteractions();
@@ -191,38 +183,46 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
     const scrollPositions = new Map([...fieldLists].map(([id, list]) => [id, list.scrollTop]));
     const focusedRow = document.activeElement?.closest?.(".sc-column");
     const focusKey = focusedRow && [focusedRow.closest(".sc-node")?.dataset.nodeId, focusedRow.dataset.columnName];
-    fieldLists.clear();
+    fieldLists.clear(); portIndexes.clear(); cardViews.clear(); fieldViews.clear();
     cards.replaceChildren();
     const draft = getDraft();
     const exposed = new Set(exposedFields(draft, catalog).map(field => JSON.stringify([field.table, field.column])));
     for (const node of draft.nodes) {
-      const card = el("section", `sc-node${isAlias(node) ? " sc-alias" : ""}${node.derivation ? " sc-derived" : ""}${node.id === draft.root ? " sc-root" : ""}${selectedNode === node.id ? " sc-selected" : ""}${filterNodes.has(node.id) ? " sc-filter-bound" : ""}${sourceIssueNodes.has(node.id) ? " sc-source-changed" : ""}`);
+      const card = el("section", `sc-node${isAlias(node) ? " sc-alias" : ""}${node.derivation ? " sc-derived" : ""}${filterNodes.has(node.id) ? " sc-filter-bound" : ""}`);
+      const table = catalog.tables.find(table => table.name === node.table);
+      const nodeFields = columns(node);
+      portIndexes.set(node.id, new Map(nodeFields.map((column, index) => [column.name, index])));
       card.dataset.nodeId = node.id;
       card.style.left = `${node.x}px`; card.style.top = `${node.y}px`;
       card.setAttribute("aria-label", `${node.label || node.table} model source`);
       const header = el("button", "sc-node-header"); header.type = "button";
       header.title = "Select source to inspect. Drag to move; arrow keys move the source.";
-      header.append(el("strong", "sc-node-name", node.label || node.table), el("small", "sc-node-detail", `${node.table}${node.id === draft.root ? " · ROOT" : ""}`));
-      if(isAlias(node)) header.append(el("span","sc-alias-badge","ALIAS"));
-      if(sourceIssueNodes.has(node.id))header.append(el("span","sc-source-badge","SOURCE CHANGED"));
-      if(node.derivation) {
-        header.querySelector("small").textContent=`${draft.nodes.find(n=>n.id===node.derivation.source)?.label || node.table} · virtual`;
-        header.append(el("span","sc-alias-badge",node.derivation.kind==="row" ? "CALC" : "SUMMARY"));
-      }
+      const root = el("span", "sc-root-label", "ROOT"), issue = el("span", "sc-source-badge", "SOURCE CHANGED");
+      issue.hidden = !sourceIssueNodes.has(node.id);
+      card.classList.toggle("sc-source-changed", !issue.hidden);
+      const detail = node.derivation ? draft.nodes.find(n => n.id === node.derivation.source)?.label || node.table : node.table;
+      const source = el("small", "sc-node-detail", detail);
+      source.title = detail;
+      const title = el("strong", "sc-node-name", node.label || node.table);
+      title.title = title.textContent;
+      const flags = el("span", "sc-node-flags");
+      if (isAlias(node)) flags.append(el("span", "sc-alias-badge", "ALIAS"));
+      if (node.derivation) flags.append(el("span", "sc-alias-badge", node.derivation.kind === "row" ? "CALC" : "SUMMARY"));
+      flags.append(root, issue);
+      header.append(createIconElement(node.derivation ? "schemas" : "tables"), title, source, flags);
+      cardViews.set(node.id, { card, root, issue });
       let moved = false;
       header.addEventListener("pointerdown", event => {
         event.stopPropagation(); moved = false;
         viewport.beginNodeDrag(event, { key: node.id, element: card, position: node,
-          onFrame: () => { moved = true; drawEdges(); },
-          onCommit: next => { Object.assign(node, next); onChange?.({ layoutOnly: true }); drawEdges(); },
-          onCancel: drawEdges,
+          onFrame: () => { moved = true; links.reposition(node.id); },
+          onCommit: next => { Object.assign(node, next); onChange?.({ layoutOnly: true }); },
+          onCancel: () => links.reposition(node.id),
         });
       });
       header.addEventListener("click", () => {
         if (moved) { moved = false; return; }
-        selectedNode = node.id; selectedEdge = null;
-        for (const item of cards.children) item.classList.toggle("sc-selected", item.dataset.nodeId === node.id);
-        drawEdges(); onSelectNode?.(node.id);
+        onSelect({ node: node.id });
       });
       header.addEventListener("keydown", event => {
         const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
@@ -230,16 +230,17 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
         event.preventDefault(); const distance = event.shiftKey ? 50 : 10;
         node.x += delta[0] * distance; node.y += delta[1] * distance;
         card.style.left = `${node.x}px`; card.style.top = `${node.y}px`;
-        drawEdges(); onChange?.({ layoutOnly: true });
+        links.reposition(node.id); onChange?.({ layoutOnly: true });
       });
       card.append(header);
       const fields = el("div", "sc-node-fields");
       fields.tabIndex = 0;
       fields.setAttribute("role", "group");
-      fields.setAttribute("aria-label", `${node.label || node.table} fields; scroll to see all ${columns(node).length} fields`);
-      fields.addEventListener("scroll", drawEdges, { passive: true });
-      for (const column of columns(node)) {
-        const row = el(connecting ? "div" : "label", "sc-column"), input = document.createElement("input");
+      fields.setAttribute("aria-label", `${node.label || node.table} fields; scroll to see all ${nodeFields.length} fields`);
+      fields.addEventListener("scroll", () => links.reposition(node.id), { passive: true });
+      for (const column of nodeFields) {
+        const row = el("div", "sc-column"), input = document.createElement("input");
+        const field = el(connecting ? "div" : "label", "sc-field");
         row.dataset.columnName = column.name;
         input.type = "checkbox";
         if(connecting) {
@@ -256,9 +257,9 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
         input.addEventListener("change", () => {
           const current = getDraft();
           setFieldExposure(current, catalog, node.id, column.name, input.checked);
-          onChange?.();
+          onChange?.({ exposure: true });
         });
-        const name = el("span", "sc-column-name", column.label || column.name), type = el("small", "sc-column-type", column.dataType);
+        const name = el("span", "sc-column-name", column.label || column.name), type = el("small", "sc-column-type", column.dataType?.replace("character varying", "varchar"));
         name.title = column.label || column.name; type.title = column.dataType;
         const bindings = columnFilterBindings(draft, node.id, column.name);
         const badges = el("span", "sc-column-badges");
@@ -270,7 +271,28 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
           marker.append(createIconElement("filter"));
           badges.append(marker);
         }
-        row.append(input, badges, name, type); fields.append(row);
+        if (!bindings.length && !node.derivation && table?.primaryKey?.includes(column.name)) {
+          badges.append(createIconElement("key"));
+          badges.title = "Primary key";
+        }
+        field.append(input, badges, name, type);
+        row.append(field);
+        const label = `${node.label || node.table}.${column.name}`;
+        const quick = connecting ? null : el("button", "sc-quick");
+        if (quick) {
+          quick.type = "button";
+          quick.hidden = !input.checked;
+          quick.onclick = () => {
+            const { fields } = getDraft();
+            const index = fields.findIndex(f => f.table === node.id && f.column === column.name && (!f.aggregate || f.aggregate === "none"));
+            if (index >= 0) fields.splice(index, 1);
+            else if (fields.length < PREVIEW_OUTPUT_LIMIT) fields.push({ table: node.id, column: column.name, aggregate: "none" });
+            onChange({ outputs: true });
+          };
+          row.append(quick);
+        }
+        fieldViews.set(JSON.stringify([node.id, column.name]), { row, quick, input, label });
+        fields.append(row);
       }
       card.append(fields);
       fieldLists.set(node.id, fields);
@@ -281,7 +303,10 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
       const row = [...fieldLists.get(focusKey[0])?.children || []].find(candidate => candidate.dataset.columnName === focusKey[1]);
       (connecting ? row : row?.querySelector("input"))?.focus({ preventScroll: true });
     }
-    drawEdges();
+    links.rebuild(draft);
+    links.update(cycleEdges, usedEdges, sourceIssueEdges);
+    select(selection);
+    updatePreview();
     if (initialFit) { initialFit = false; fitFrame = requestAnimationFrame(fitInitial); }
   }
 
@@ -290,12 +315,12 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
     ensureLayout(); const nodes = getDraft().nodes;
     if (!nodes.length) return;
     repairOverlaps();
-    viewport.fitBounds({ minX: Math.min(...nodes.map(n => n.x)) - 20, minY: Math.min(...nodes.map(n => n.y)),
-      maxX: Math.max(...nodes.map(n => n.x + WIDTH)) + 120, maxY: Math.max(...nodes.map(n => n.y + height(n))) }, { maxZoom: 1 });
+    viewport.fitBounds({ minX: Math.min(...nodes.map(n => n.x)), minY: Math.min(...nodes.map(n => n.y)),
+      maxX: Math.max(...nodes.map(n => n.x + WIDTH)) + (getDraft().edges.some(e => e.source === e.target) ? 100 : 0), maxY: Math.max(...nodes.map(n => n.y + height(n))) }, { maxZoom: 1, paddingScale: .98 });
   }
   function fitInitial() {
     fit();
-    if (viewport.getView().zoom >= .95) return;
+    if (viewport.getView().zoom >= .82) return;
     const draft = getDraft();
     const root = draft.nodes.find(node => node.id === (draft.defaultRoot || draft.root)) || draft.nodes[0];
     if (!root) return;
@@ -305,12 +330,37 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
       zoom: 1,
     });
   }
+  // Keep the same point in view as the results dock opens or closes.
+  let previousHeight = host.clientHeight;
+  const resize = new ResizeObserver(() => {
+    const height = host.clientHeight;
+    if (!height) return;
+    if (!initialFit && previousHeight && previousHeight !== height) {
+      const view = viewport.getView();
+      viewport.setView({ ...view, y: view.y + (height - previousHeight) / 2 });
+    }
+    previousHeight = height;
+  });
+  resize.observe(host);
   const keyboard = event => {
     if(event.key === "Escape" && connecting){event.preventDefault();connectionMode(false);return;}
     if (event.target === host && event.key.toLowerCase() === "f") { event.preventDefault(); fit(); }
   };
   host.addEventListener("keydown", keyboard);
-  return { render, fit,
+  return { render, fit, update, updatePreview, select,
+    syncExposure() {
+      const exposed = new Set(exposedFields(getDraft(), catalog).map(f => JSON.stringify([f.table, f.column])));
+      for (const [key, { input, quick }] of fieldViews) {
+        input.checked = exposed.has(key);
+        if (quick) quick.hidden = !input.checked;
+      }
+      updatePreview();
+    },
+    focusNode(id) { cardViews.get(id)?.card.querySelector(".sc-node-header")?.focus({ preventScroll: true }); },
+    center(id) {
+      const node = getDraft().nodes.find(node => node.id === id);
+      if (node) viewport.setView({ zoom: 1, x: (host.clientWidth - WIDTH) / 2 - node.x, y: (host.clientHeight - height(node)) / 2 - node.y });
+    },
     placeNode(node, source) {
       ensureLayout();
       const desired = { x: (source?.x ?? 0) + WIDTH + CARD_GAP, y: source?.y ?? 0 };
@@ -320,5 +370,5 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelectN
       filterNodes=new Set(ids);
       for(const card of cards.children)card.classList.toggle("sc-filter-bound",filterNodes.has(card.dataset.nodeId));
     }, zoomBy: factor => viewport.zoomBy(viewport.getView().zoom * (factor - 1)),
-    destroy() { connect.onclick=null;connect.disabled=true;connect.setAttribute("aria-pressed","false");connect.title="Draw connection";connect.setAttribute("aria-label","Draw connection"); destroyed = true; cancelAnimationFrame(fitFrame); viewport.destroy(); host.removeEventListener("keydown", keyboard); stage.remove(); controls.remove(); } };
+    destroy() { resize.disconnect(); connect.onclick=null;connect.disabled=true;connect.setAttribute("aria-pressed","false");connect.title="Draw connection";connect.setAttribute("aria-label","Draw connection"); destroyed = true; cancelAnimationFrame(fitFrame); viewport.destroy(); host.removeEventListener("keydown", keyboard); stage.remove(); controls.remove(); } };
 }

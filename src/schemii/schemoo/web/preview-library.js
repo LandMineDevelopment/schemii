@@ -103,7 +103,6 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
   }
   function render() {
     disposeSelects(host); host.replaceChildren();
-    host.append(element("h3", { text: "Saved previews" }));
     const controls = element("div", { className: "saved-preview-controls" }, [
       modelSelect("Saved preview", [["", "Working preview"], ...records.map(p => [p.id, p.name])], activeId, id => void choose(id)),
       element("div", { className: "actions" }, [
@@ -115,7 +114,7 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     ]);
     controls.querySelector(".ui-searchable-select").inert = blocked();
     const status = notice === "Preview saved" && modified() ? "" : notice;
-    host.append(controls, element("p", { className: error ? "warning" : "hint", text: error || (pending ? "Loading or saving previews…" : status || (modified() ? "Modified preview · save changes or save as a new preview" : "Query choices only · uses current model rules")), attrs: { role: error ? "alert" : "status" } }));
+    host.append(controls, element("p", { className: error ? "warning" : "hint", text: error || (pending ? "Loading or saving previews…" : status || (modified() ? "Modified preview · save or save as a copy" : "")), attrs: { role: error ? "alert" : "status" } }));
   }
   return { load, render, isPending: () => pending };
 }

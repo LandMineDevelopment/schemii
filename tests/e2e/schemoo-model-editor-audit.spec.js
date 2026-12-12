@@ -135,8 +135,6 @@ async function assertKeyboardToggle(page, field, observations, label = keyboardF
 
 async function fieldScrollGeometry(page, { bottom = false } = {}) {
   return page.evaluate(bottom => {
-    // Resolve, scroll and measure in one browser callback. A locator's resolved
-    // element can have been detached by the canvas validation redraw.
     const list = document.querySelector('.sc-node[data-node-id="people"] .sc-node-fields');
     const row = list?.querySelector('[data-column-name="field_20"]');
     const anchor = document.querySelector('[data-edge-id="late_field"] circle');
@@ -264,6 +262,7 @@ test("missing saved positions stay clean; tall fields scroll with visible relati
     observations.initial = await keyboardSnapshot(page);
     const card = page.locator('.sc-node[data-node-id="people"]');
     const list = card.locator(".sc-node-fields");
+    const path = await page.locator('[data-edge-id="late_field"] .sc-edge-line').elementHandle();
     expect(await card.evaluate(node => node.getBoundingClientRect().height)).toBeLessThan(370);
     expect(await list.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
     observations.gesture = await page.evaluate(() => {
@@ -317,6 +316,13 @@ test("missing saved positions stay clean; tall fields scroll with visible relati
     observations.alreadyBottom = await fieldScrollGeometry(page, { bottom: true });
     expect(observations.alreadyBottom.atBottom).toBe(true);
     expect(observations.alreadyBottom.anchorAligned).toBe(true);
+    expect(await path.evaluate(node => node.isConnected), "field scrolling retains the SVG path").toBe(true);
+    const before = await path.getAttribute("d");
+    await card.locator(".sc-node-header").press("ArrowRight");
+    expect(await path.evaluate(node => node.isConnected), "moving the source retains the same path").toBe(true);
+    expect(await path.getAttribute("d")).not.toBe(before);
+    await card.locator(".sc-node-header").press("ArrowLeft");
+    expect(await path.getAttribute("d")).toBe(before);
     const field = list.getByRole("checkbox", { name: keyboardFieldLabel, exact: true });
     await assertKeyboardToggle(page, field, observations);
   } finally {
