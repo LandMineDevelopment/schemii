@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
 import gzip
 import hashlib
+from io import BytesIO
 import json
 from typing import Any
 
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import TypeAdapter
 
 from schemii.common import system_inspection
@@ -53,6 +56,14 @@ def build_developer_inspection_snapshot(application: FastAPI) -> dict[str, Any]:
     }
 
 
+def _identity_chunks(compressed: bytes) -> Generator[bytes, None, None]:
+    # StreamingResponse advances a synchronous iterator in its worker pool.
+    # Keep only a bounded decompressor and one chunk per active reader.
+    with gzip.GzipFile(fileobj=BytesIO(compressed), mode="rb") as stream:
+        while chunk := stream.read(256 * 1024):
+            yield chunk
+
+
 def install_developer_inspection(application: FastAPI) -> None:
     """Install one canonical snapshot and compatibility views of its documents."""
 
@@ -63,6 +74,7 @@ def install_developer_inspection(application: FastAPI) -> None:
         # Only immutable, startup-derived data. Retain bytes instead of the much
         # larger Python graphs. Never share a Response or any request headers.
         body = serializer.dump_json(document)
+        length = str(len(body))
         compressed = gzip.compress(body, compresslevel=3, mtime=0)
         # A weak validator describes the same JSON across content encodings.
         etag = f'W/"{digest}"'
@@ -80,12 +92,16 @@ def install_developer_inspection(application: FastAPI) -> None:
             if encoding == "gzip":
                 headers["Content-Encoding"] = "gzip"
                 return Response(compressed, media_type="application/json", headers=headers)
-            return Response(body, media_type="application/json", headers=headers)
+            headers["Content-Length"] = length
+            return StreamingResponse(
+                _identity_chunks(compressed), media_type="application/json", headers=headers,
+            )
 
-    install(DEVELOPER_INSPECTION_PATH, "developer_inspection", snapshot, snapshot["snapshotId"])
+    # Pack the largest component first, before allocating the full envelope.
     for key, path in (
+        ("system", system_inspection.DEVELOPER_SYSTEM_PATH),
         ("routes", route_inspection.DEVELOPER_ROUTES_PATH),
         ("database", database_inspection.DEVELOPER_DATABASE_PATH),
-        ("system", system_inspection.DEVELOPER_SYSTEM_PATH),
     ):
         install(path, f"developer_{key}", snapshot["documents"][key], snapshot["documentDigests"][key])
+    install(DEVELOPER_INSPECTION_PATH, "developer_inspection", snapshot, snapshot["snapshotId"])

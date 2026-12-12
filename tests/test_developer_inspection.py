@@ -287,6 +287,7 @@ def test_snapshot_revalidation_is_authorized_even_for_a_known_validator(inspecti
         changed = client.get(path, headers={"If-None-Match": '"old"', "Accept-Encoding": "identity"})
         assert changed.status_code == 200 and changed.content == first.content
         assert "content-encoding" not in changed.headers
+        assert int(changed.headers["content-length"]) == len(first.content)
 
         identity.capabilities.clear()
         assert client.get(path, headers=headers).status_code == 403
@@ -317,3 +318,19 @@ def test_page_and_snapshot_negotiate_all_fields_before_revalidation(inspection_h
             ])
             assert matched.status_code == 304 and not matched.content
             assert client.get(path, headers={"If-None-Match": "*"}).status_code == 304
+
+
+def test_identity_readers_are_bounded_and_independent_on_early_close():
+    import gzip
+
+    from schemii.common.developer_inspection import _identity_chunks
+
+    body = b"0123456789" * 100_000
+    compressed = gzip.compress(body)
+    first = _identity_chunks(compressed)
+    second = _identity_chunks(compressed)
+    prefix = next(first)
+    assert 0 < len(prefix) < len(body)
+    assert next(second) == prefix
+    first.close()
+    assert prefix + b"".join(second) == body
