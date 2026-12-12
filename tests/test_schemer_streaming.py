@@ -217,6 +217,21 @@ def test_cancellation_during_fetch_joins_worker_and_closes():
 def test_asgi_transport_failures_release_source(monkeypatch, spec_version, failure):
     console, services, model = setup([[[1]], [[2]]])
     monkeypatch.setattr(streaming, "STREAM_SECONDS", .05)
+    # A stalled send alone no longer keeps a source alive. Make the *fetch*
+    # block so every transport failure must still interrupt and join it.
+    release = threading.Event()
+    fetch = console.page
+
+    def page(*args):
+        if args[-1]:
+            assert release.wait(1)
+        return fetch(*args)
+
+    def cancel(*args):
+        console.cancelled = True
+        release.set()
+
+    console.page, console.cancel = page, cancel
 
     async def run():
         rows_sent = asyncio.Event()
@@ -231,13 +246,12 @@ def test_asgi_transport_failures_release_source(monkeypatch, spec_version, failu
                 await asyncio.Event().wait()
 
         async def receive():
-            if failure == "disconnect" and spec_version == "2.3":
+            if failure == "disconnect":
                 await rows_sent.wait()
                 return {"type": "http.disconnect"}
             await asyncio.Event().wait()
 
-        # ASGI2.4 reports disconnect through send(), not receive(). A blocked
-        # send still falls under the same overall response deadline.
+        # A stalled send can be interrupted by receive even on ASGI 2.4.
         try:
             await report({"type": "http", "asgi": {"spec_version": spec_version}}, receive, send)
         except (OSError, TimeoutError):
@@ -246,6 +260,7 @@ def test_asgi_transport_failures_release_source(monkeypatch, spec_version, failu
             from starlette.requests import ClientDisconnect
             assert isinstance(error, ClientDisconnect)
         assert rows_sent.is_set()
+        assert report.budget.active == report.budget.reserved == 0
         assert console.cancelled
         assert console.closed == ["result"]
 
@@ -579,3 +594,146 @@ def test_multi_result_cleanup_propagates_unknown_failures(operation):
         ["first", "second"] if operation == "cancel" else ["first"]
     )
     assert console.cancelled
+
+
+def test_delivery_joins_failed_close_once_and_recovers_capacity():
+    console, services, model, tiles = setup_multi_result()
+    close = console.close_result
+
+    def fail_after_close(*args):
+        close(*args)
+        if args[-1] == "first":
+            raise RuntimeError("private close failure")
+
+    console.close_result = fail_after_close
+
+    async def run():
+        report = streaming.response(services, "owner", model, tiles)
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        with pytest.raises(RuntimeError, match="private close failure"):
+            await report.stream_response(send)
+        assert_results_released_once(console)
+        assert report.budget.active == report.budget.reserved == 0
+        assert all(frame.get("more_body", True) for frame in sent)
+        assert b"private" not in b"".join(frame.get("body", b"") for frame in sent)
+
+    asyncio.run(run())
+
+
+def test_metadata_close_failure_retires_only_the_owned_live_result(monkeypatch):
+    from test_console import RetainedReadGateway, console_client, target_workspace
+    from schemii.schemii.console.repository import ConsoleStorageUnavailableError
+
+    api, gateway = console_client(RetainedReadGateway())
+    target_workspace(api)
+    profile, = api.get("/api/v1/connections").json()["connections"]
+    console = api.app.state.services.console
+    model = NS(connection_id=profile["id"], database="analytics", namespace="public")
+    owner = "user_local_prototype"
+    writes, closes = [], []
+    failure = ConsoleStorageUnavailableError("metadata unavailable")
+
+    def fail_write(*args):
+        writes.append(args[:4])
+        raise failure
+
+    def page(*args):
+        result, = console._transient_results.values()
+        for actor, workspace, execution in [
+            ("other", None, result.execution_id),
+            (owner, "other", result.execution_id),
+            (owner, None, "other"),
+        ]:
+            with pytest.raises(ConsoleServiceError):
+                console.close_result(actor, workspace, execution, result.result_id)
+        assert result.result_id in console._transient_results and not closes
+        return ((1,),)
+
+    from test_console import BlockingReadSession
+    monkeypatch.setattr(BlockingReadSession, "page", page)
+    monkeypatch.setattr(BlockingReadSession, "close", lambda self: closes.append(self))
+    monkeypatch.setattr(console._repository, "close_result", fail_write)
+
+    async def run():
+        report = streaming.response(api.app.state.services, owner, model,
+            [{"tileId": "t", "plan": {"sql": "SELECT 1"}}])
+
+        async def send(message):
+            pass
+
+        with pytest.raises(ConsoleServiceError) as caught:
+            await report.stream_response(send)
+        assert caught.value.__cause__ is failure
+        assert report.budget.active == report.budget.reserved == 0
+
+    asyncio.run(run())
+    assert len(writes) == 4 and closes == gateway.sessions and len(closes) == 1
+    assert not console._active_read_sessions and not console._transient_results
+    assert not console._result_cursors and not console._protected_results
+
+
+def test_metadata_outage_before_first_read_retires_only_the_failed_execution(monkeypatch):
+    from schemii.common.metadata.models import LOCAL_PROTOTYPE_USER_ID as owner
+    from schemii.schemii.console.repository import ConsoleStorageUnavailableError
+    from test_console import BlockingReadSession, RetainedReadGateway
+    from test_shared_query_executions import setup_target
+
+    api, _, console, args = setup_target()
+    gateway = console._postgres = RetainedReadGateway()
+    closes = []
+    monkeypatch.setattr(BlockingReadSession, "close", lambda session: closes.append(session))
+    peer = console.reserve_read_target(owner, **args, protect_result=True)
+    console.run(owner, peer.id)
+    peer_result, = console.get_owned(owner, peer.id).results
+    late = console.reserve_read_target(owner, **{**args, "console_id": "con_" + "b" * 32},
+                                       protect_result=True)
+    failure = ConsoleStorageUnavailableError("controlled metadata outage")
+
+    def unavailable(*args):
+        raise failure
+
+    run = console.run
+
+    def run_then_disconnect(actor, execution_id):
+        run(actor, execution_id)
+        assert execution_id in console._active_read_sessions
+        # Lose every metadata operation before Schemer sees a single result ID.
+        monkeypatch.setattr(console._repository, "get", unavailable)
+        monkeypatch.setattr(console._repository, "request_cancel", unavailable)
+        monkeypatch.setattr(console._repository, "close_result", unavailable)
+
+    monkeypatch.setattr(console, "run", run_then_disconnect)
+
+    async def consume():
+        report = streaming.response(api.app.state.services, owner, NS(**args),
+            [{"tileId": "tile", "plan": {"sql": "SELECT 1"}}])
+
+        async def send(message):
+            assert b'"type":"rows"' not in message.get("body", b"")
+
+        with pytest.raises(ConsoleServiceError) as caught:
+            await report.stream_response(send)
+        assert report.budget.active == report.budget.reserved == 0
+        return caught.value
+
+    error = asyncio.run(consume())
+    assert error.__cause__ is failure
+    assert closes == [gateway.sessions[1]]
+    # A cancellation that beats the worker has a protection marker only.
+    with pytest.raises(ConsoleServiceError):
+        console.cancel("another-owner", None, late.id)
+    assert late.id in console._protected_results
+    with pytest.raises(ConsoleServiceError):
+        console.cancel(owner, None, late.id)
+    assert list(console._active_read_sessions) == list(console._protected_results) == [peer.id]
+    assert list(console._transient_results) == [peer_result.id]
+    console.retire_read_target("another-owner", peer.id)
+    assert closes == [gateway.sessions[1]] and peer.id in console._protected_results
+    console.retire_read_target(owner, peer.id)
+    assert closes == gateway.sessions[::-1]
+    assert not console._active_read_sessions and not console._transient_results
+    assert not console._result_cursors and not console._protected_results

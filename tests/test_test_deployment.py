@@ -42,6 +42,23 @@ def _service(compose: str, name: str) -> str:
     return "\n".join(lines[start:end])
 
 
+@pytest.mark.parametrize(
+    ("path", "service", "user", "database"),
+    [
+        ("compose.test.yaml", "metadata-postgres", "$$POSTGRES_USER", "$$POSTGRES_DB"),
+        ("compose.test.yaml", "demo-postgres", "schemii_demo_admin", "postgres"),
+        ("testing/compose.yaml", "qa-postgres", "qa_admin", "schemii_qa"),
+        ("dev/recovery/compose.yaml", "database", "verifier", "schemii_verify"),
+    ],
+)
+def test_postgres_health_requires_tcp(path, service, user, database) -> None:
+    # A temporary init server can accept Unix socket connections before TCP is ready.
+    postgres = _service((ROOT / path).read_text(encoding="utf-8"), service)
+    probe = f"pg_isready -h 127.0.0.1 -p 5432 -U {user} -d {database}"
+    assert f'    healthcheck:\n      test: ["CMD-SHELL", "{probe}"]\n' in postgres
+    assert "ports:" not in postgres
+
+
 def test_compose_keeps_postgres_private_and_never_mounts_docker_socket() -> None:
     compose = (ROOT / "compose.test.yaml").read_text(encoding="utf-8")
     schemii = _service(compose, "schemii")

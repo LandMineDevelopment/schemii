@@ -467,3 +467,73 @@ def test_stream_and_export_revision_checks(dashboard):
         response = client.post(url + "/" + action, json={"expectedRevision": 99})
         assert response.status_code == 409
     assert not hasattr(console, "target")
+
+
+@pytest.mark.parametrize("planning_source", ["shared"], indirect=True)
+def test_mounted_stalled_previews_drain_then_recheck_grants(planning_source, monkeypatch):
+    """One source serves four stuck clients. Their delivery reservations stay live."""
+    import asyncio
+    import anyio
+    from schemii.main import create_app
+    from schemii.schemer import delivery
+    from schemii.schemer.admission import ReportAdmission
+
+    source = planning_source
+    app = create_app(services=source.services)
+    app.state.auth = source.request.app.state.auth
+    gate = app.state.report_admission = ReportAdmission(interactive=1)
+    # Five slots, but byte reservations for just four one-tile reports.
+    budget = delivery.DeliveryBudget(5, 180 * delivery.MIB)
+    monkeypatch.setattr(delivery, "PREVIEWS", budget)
+
+    async def request(block_at, blocked, resume):
+        incoming = asyncio.Queue()
+        incoming.put_nowait({"type": "http.request", "body": b'{"expectedRevision":1}'})
+        scope = dict(type="http", method="POST", scheme="https", query_string=b"",
+                     path=f"/api/v1/schemer/dashboards/{source.dashboard.id}/executions/stream",
+                     headers=[(b"host", b"localhost"), (b"origin", b"https://localhost"),
+                              (b"cookie", b"schemii_session=test"), (b"content-type", b"application/json")])
+        frames = []
+        async def send(message):
+            frames.append(message)
+            if len(frames) == block_at:
+                blocked.set()
+                await resume.wait()
+
+        await app(scope, incoming.get, send)
+        return frames
+
+    async def scenario():
+        resume = asyncio.Event()
+        tasks = []
+        try:
+            with anyio.fail_after(2):
+                # Stall at headers, first body, execution ID, and first rows.
+                for position in range(1, 5):
+                    blocked = asyncio.Event()
+                    tasks.append(asyncio.create_task(request(position, blocked, resume)))
+                    await blocked.wait()
+                    while not gate.interactive.value:
+                        await asyncio.sleep(.001)
+                    assert len(source.console.closed) == budget.active == position
+                    assert not any(task.done() for task in tasks)
+                denied = await request(0, None, None)
+                assert denied[0]["status"] == 503
+                assert dict(denied[0]["headers"])[b"retry-after"] == b"1"
+                assert json.loads(denied[1]["body"])["error"]["code"] == "report_capacity_exceeded"
+                assert len(source.console.runs) == 4
+                source.state["granted"] = False
+        finally:
+            resume.set()
+            replies = await asyncio.gather(*tasks)
+
+        for position, frames in enumerate(replies, 1):
+            remaining = [json.loads(frame["body"]) for frame in frames[position:] if frame.get("body")]
+            assert [item["type"] for item in remaining] == ["error", "end"]
+            assert remaining[0]["code"] == "report_access_revoked"
+            assert remaining[0]["tileId"] is None
+        assert not source.console.cancelled
+        assert gate.interactive.value == 1 and budget.active == budget.reserved == 0
+        assert gate.workers.borrowed_tokens == gate.cleanup.borrowed_tokens == 0
+
+    asyncio.run(scenario())
