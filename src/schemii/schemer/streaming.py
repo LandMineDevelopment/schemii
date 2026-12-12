@@ -85,7 +85,13 @@ async def _cleanup(console, owner, receipt, execution, pending, close_attempts, 
             if closing:
                 cancel_error = error
     if execution is None:
-        execution = await run_native(console.get_owned, owner, receipt.id)
+        try:
+            execution = await run_native(console.get_owned, owner, receipt.id)
+        except Exception:
+            # The joined worker may have published local cursors before the
+            # first receipt read failed. No result IDs or metadata are needed.
+            await run_native(console.retire_read_target, owner, receipt.id)
+            raise
     first_error = cancel_error
     for result in execution.results:
         if result.id in close_attempts:

@@ -128,6 +128,12 @@ class _ActiveConsoleTransaction:
 
 
 @dataclass(slots=True)
+class _ProtectedRead:
+    owner_id: str
+    expires_at: datetime
+
+
+@dataclass(slots=True)
 class _TransientConsoleResult:
     owner_id: str
     workspace_id: str | None
@@ -316,7 +322,7 @@ class ConsoleService:
         self._transient_results: dict[str, _TransientConsoleResult] = {}
         self._result_cursors: dict[str, tuple[str, int, datetime]] = {}
         self._transient_results_lock = threading.RLock()
-        self._protected_results: dict[str, datetime] = {}
+        self._protected_results: dict[str, _ProtectedRead] = {}
         self._active_read_sessions: OrderedDict[
             str, _ActiveConsoleReadSession
         ] = OrderedDict()
@@ -572,7 +578,7 @@ class ConsoleService:
         if protect_result:
             with self._transient_results_lock:
                 self._purge_transient_results(self._clock())
-                self._protected_results[receipt.id] = self._clock() + self._result_ttl
+                self._protected_results[receipt.id] = _ProtectedRead(owner_id, self._clock() + self._result_ttl)
         return receipt
 
     def _reserve_read(
@@ -1131,8 +1137,24 @@ class ConsoleService:
         return record.execution
 
     def cancel(self, owner_id: str, workspace_id: str | None, execution_id: str) -> ConsoleExecution:
-        self._workspace_record(owner_id, workspace_id, execution_id)
-        return self.cancel_owned(owner_id, execution_id).execution
+        try:
+            self._workspace_record(owner_id, workspace_id, execution_id)
+            return self.cancel_owned(owner_id, execution_id).execution
+        except Exception:
+            # Connection acquisition itself can fail before repository mapping.
+            # A late reservation may have only a protection marker. If metadata
+            # is down, the original owner can still interrupt its local fetch.
+            if workspace_id is None:
+                with self._transient_results_lock:
+                    lease = self._protected_results.get(execution_id)
+                    if lease is not None and lease.owner_id == owner_id:
+                        self._protected_results.pop(execution_id)
+                        active = self._active_read_sessions.get(execution_id)
+                    else:
+                        active = None
+                if active is not None and active.owner_id == owner_id and active.workspace_id is None:
+                    self._interrupt_read(active)
+            raise
 
     def cancel_owned(self, owner_id: str, execution_id: str) -> ConsoleExecutionRecord:
         """Cancel by exact owner and return the durable origin with the resulting status."""
@@ -1156,15 +1178,18 @@ class ConsoleService:
             retained = self._active_read_sessions.get(execution_id)
             self._protected_results.pop(execution_id, None)
         if retained is not None:
-            cancel_read = getattr(retained.postgres, "cancel", None)
-            if callable(cancel_read):
-                cancel_read()
-            elif retained.target is not None:
-                self._postgres.cancel_console(retained.target, retained.postgres.backend_pid)
+            self._interrupt_read(retained)
         # A running worker can publish its terminal state while being signalled.
         if record.execution.status == "running":
             return self._owned_record(owner_id, execution_id)
         return record
+
+    def _interrupt_read(self, retained: _ActiveConsoleReadSession) -> None:
+        cancel_read = getattr(retained.postgres, "cancel", None)
+        if callable(cancel_read):
+            cancel_read()
+        elif retained.target is not None:
+            self._postgres.cancel_console(retained.target, retained.postgres.backend_pid)
 
     @contextmanager
     def _operation(self, execution_id: str, phase: str, statement_index=None, *, authorize=None):
@@ -1324,25 +1349,39 @@ class ConsoleService:
         finally:
             # A failed metadata write cannot keep a request-owned cursor alive.
             # The local lease is independently bound to the full caller identity.
-            self._retire_local_result(owner_id, workspace_id, execution_id, result_id)
+            self._retire_local_results(owner_id, workspace_id, execution_id, (result_id,))
 
-    def _retire_local_result(self, owner_id, workspace_id, execution_id, result_id):
+    def retire_read_target(self, owner_id: str, execution_id: str) -> None:
+        """Discard a joined product read when its durable receipt is unavailable."""
+        self._retire_local_results(owner_id, None, execution_id)
+
+    def _retire_local_results(self, owner_id, workspace_id, execution_id, result_ids=None):
         with self._transient_results_lock:
-            current = self._transient_results.get(result_id)
-            if (current is None or current.owner_id != owner_id
-                    or current.workspace_id != workspace_id or current.execution_id != execution_id):
+            retired = {
+                key for key, item in self._transient_results.items()
+                if item.owner_id == owner_id and item.workspace_id == workspace_id
+                and item.execution_id == execution_id and (result_ids is None or key in result_ids)
+            }
+            if not retired and result_ids is not None:
                 return
-            if current.active_exports:
-                current.pending_close = True
-            else:
-                self._transient_results.pop(result_id, None)
+            for key in retired:
+                current = self._transient_results[key]
+                if current.active_exports:
+                    current.pending_close = True
+                else:
+                    del self._transient_results[key]
             self._result_cursors = {
                 token: value for token, value in self._result_cursors.items()
-                if value[0] != result_id
+                if value[0] not in retired
             }
-            self._close_unreferenced_read_sessions()
-            if not any(item.execution_id == execution_id for item in self._transient_results.values()):
-                self._protected_results.pop(execution_id, None)
+            if any(item.execution_id == execution_id for item in self._transient_results.values()):
+                return
+            lease = self._protected_results.get(execution_id)
+            if workspace_id is None and lease is not None and lease.owner_id == owner_id:
+                del self._protected_results[execution_id]
+            active = self._active_read_sessions.get(execution_id)
+            if active is not None and active.owner_id == owner_id and active.workspace_id == workspace_id:
+                self._active_read_sessions.pop(execution_id).postgres.close()
 
     def export_csv(
         self,
@@ -1487,7 +1526,7 @@ class ConsoleService:
         with self._transient_results_lock:
             self._purge_transient_results(self._clock())
             if execution.id in self._protected_results:
-                self._protected_results[execution.id] = expires_at
+                self._protected_results[execution.id].expires_at = expires_at
             if not summaries:
                 self._protected_results.pop(execution.id, None)
             for query in results:
@@ -1535,7 +1574,9 @@ class ConsoleService:
                     self._evict_read_session(evicted_execution, evicted)
 
     def _purge_transient_results(self, now: datetime) -> None:
-        self._protected_results = {key: expires for key, expires in self._protected_results.items() if expires > now}
+        self._protected_results = {
+            key: lease for key, lease in self._protected_results.items() if lease.expires_at > now
+        }
         with self._active_targets_lock:
             for key, value in list(self._activity.items()):
                 if not value.get("active") and time.monotonic() - value.get("started", 0) > self._result_ttl.total_seconds():
@@ -1995,7 +2036,9 @@ class ConsoleService:
 
     def _record_run_failure(self, owner_id: str, execution_id: str, error: Exception) -> None:
         with self._transient_results_lock:
-            self._protected_results.pop(execution_id, None)
+            lease = self._protected_results.get(execution_id)
+            if lease is not None and lease.owner_id == owner_id:
+                del self._protected_results[execution_id]
         try:
             current = self._repository.get(owner_id, execution_id)
             cancelled = current.cancel_requested or isinstance(
