@@ -707,12 +707,9 @@ class PsycopgPostgresGateway:
                     """,
                     (namespace, *batch),
                 )
-                if len(batch) == 1:
-                    by_name = {batch[0]: self._one(rows)}
-                else:
-                    by_name = {row["table_name"]: row for row in rows}
-                    if len(rows) != len(batch) or by_name.keys() != set(batch):
-                        raise PostgresCatalogValidationError()
+                by_name = {row["table_name"]: row for row in rows}
+                if len(rows) != len(batch) or by_name.keys() != set(batch):
+                    raise PostgresCatalogValidationError()
                 fields = {
                     "column_privileges": "Column-specific privileges would be lost.",
                     "column_comments": "Column comments would be lost.",
@@ -731,9 +728,7 @@ class PsycopgPostgresGateway:
                 }
                 for table_name in batch:
                     row = by_name[table_name]
-                    if row.get("table_name", table_name) != table_name or any(
-                        type(row.get(key)) is not bool for key in fields
-                    ):
+                    if any(type(row.get(key)) is not bool for key in fields):
                         raise PostgresCatalogValidationError()
                     result[table_name] = tuple(
                         message for key, message in fields.items() if row[key]

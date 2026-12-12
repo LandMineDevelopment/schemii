@@ -701,6 +701,9 @@ def test_review_probes_validate_and_assign_each_table_in_one_batch() -> None:
     safety[1]["table_name"] = "z"
     with pytest.raises(PostgresCatalogValidationError):
         gateway.table_column_rebuild_blockers(target, "public", ["a", "z"])
+    factory.responses["schemii_column_rebuild_safety"] = [_rebuild_safety()]
+    with pytest.raises(PostgresCatalogValidationError):
+        gateway.table_column_rebuild_blockers(target, "public", ["a"])
 
 
 @pytest.mark.parametrize("changed", [False, True])

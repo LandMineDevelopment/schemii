@@ -24,6 +24,9 @@ from schemii.common.postgres.errors import (
 )
 
 
+_REQUESTED_TABLE = object()
+
+
 class FakeCursor:
     def __init__(self, connection: "FakeConnection") -> None:
         self.connection = connection
@@ -35,6 +38,8 @@ class FakeCursor:
         self.connection.executed.append((query, parameters))
         self.rows = [dict(row) for row in self.connection.rows_for(query)]
         for row in self.rows:
+            if row.get("table_name") is _REQUESTED_TABLE:
+                _, row["table_name"] = parameters
             for field in (
                 "partition_key",
                 "default_expression",
@@ -709,12 +714,12 @@ def _rebuild_safety(**changes: bool) -> dict[str, bool]:
 def test_column_rebuild_safety_reports_unpreserved_postgresql_features() -> None:
     responses = metadata_responses()
     responses["schemii_column_rebuild_safety"] = [
-        _rebuild_safety(
+        dict(_rebuild_safety(
             column_comments=True,
             table_inheritance=True,
             forced_row_security=True,
             policies=True,
-        )
+        ), table_name="events")
     ]
     factory = FakeConnectFactory(responses)
 
@@ -756,7 +761,7 @@ def _migration_target() -> tuple[PsycopgPostgresGateway, FakeConnectFactory, str
         {
             "pg_advisory_xact_lock": [],
             "LOCK TABLE": [],
-            "schemii_column_rebuild_safety": [_rebuild_safety()],
+            "schemii_column_rebuild_safety": [dict(_rebuild_safety(), table_name=_REQUESTED_TABLE)],
             "schemii_table_emptiness": [{"is_empty": True}],
             "AS database_oid": [
                 {

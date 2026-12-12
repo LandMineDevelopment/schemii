@@ -18,6 +18,8 @@ test("mobile migration review exposes complete readable SQL and keeps actions in
   expect(workspace, "An existing database-backed workspace is required").toBeTruthy();
 
   let planRequests = 0;
+  const expression = "  lower(code)  ";
+  const custom = { columnId: "code", strategy: "custom", expression: expression.trim() };
   await page.route(`**/api/v1/schemii/workspaces/${workspace.id}/migration-executions?*`, route => {
     expect(route.request().method()).toBe("GET");
     return route.fulfill({ json: { executions: [] } });
@@ -25,18 +27,21 @@ test("mobile migration review exposes complete readable SQL and keeps actions in
   await page.route(`**/api/v1/schemii/workspaces/${workspace.id}/migration-plans`, async route => {
     expect(route.request().method()).toBe("POST");
     planRequests += 1;
+    if (planRequests > 1) {
+      expect(route.request().postDataJSON().columnTypeConversions).toEqual([custom]);
+    }
     if (planRequests === 2) {
       // The pending request must keep the disclosure mounted and inert.
       await expect(page.locator("#migration-status")).toContainText("Refreshing review");
       await expect(page.locator(".migration-step[open] pre")).toHaveText(sql);
       await expect(page.locator("#migration-review-body")).toHaveJSProperty("inert", true);
-      return route.fulfill({ status: 409, json: { message: "Design changed" } });
+      return route.fulfill({ status: 503, json: { error: { message: "Temporarily unavailable" } } });
     }
     return route.fulfill({ json: {
       id: "plan_mobile_review_fixture",
       status: "reviewable",
-      applyCapable: false,
-      complete: false,
+      applyCapable: true,
+      complete: true,
       designRevision: 1,
       baselineRevision: 1,
       driftStatus: "none",
@@ -48,7 +53,12 @@ test("mobile migration review exposes complete readable SQL and keeps actions in
       externalChanges: [],
       conflicts: [],
       columnOrderRebuilds: [],
-      columnTypeConversions: [],
+      columnTypeConversions: [{
+        columnId: "code", tableName: "qa_projects", columnName: "code",
+        sourceType: "text", targetType: "varchar(24)", defaultExpression: "code::varchar(24)",
+        reason: "The target type can narrow values.",
+        ...(planRequests === 1 ? { strategy: "strict" } : custom),
+      }],
       steps: [{ index: 1, operation: "create_table", objectPath: "public.qa_projects", objectKind: "table", sql,
         destructive: false, dataMovement: false, requiresLock: false }],
     } });
@@ -115,12 +125,17 @@ test("mobile migration review exposes complete readable SQL and keeps actions in
   await expect(hideSql).toBeHidden();
   await expect(step.locator("pre")).toBeHidden();
   await summary.click();
-  await dialog.getByRole("button", { name: "Refresh review" }).click();
+  await dialog.getByText("Custom USING expression", { exact: true }).click();
+  const draft = dialog.getByRole("textbox", { name: "Custom USING expression for qa_projects.code" });
+  await draft.fill(expression);
+  await dialog.getByRole("button", { name: "Review custom conversion" }).click();
   await expect(dialog.getByRole("alert")).toBeVisible();
   await expect(step).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: "Apply migration" })).toBeDisabled();
   await dialog.getByRole("button", { name: "Try again" }).click();
   await expect(step.locator("pre code")).toHaveText(sql);
   await expect(page.locator("#migration-review-body")).toHaveJSProperty("inert", false);
+  await expect(draft).toHaveValue(expression);
+  await expect(dialog.getByText("Custom conversion selected for this review.")).toBeVisible();
   expect(planRequests).toBe(3);
 });

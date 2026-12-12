@@ -440,6 +440,7 @@ export function createMigrationReviewController({
     execution: null,
     error: null,
     loading: false,
+    needsExecutionLookup: true,
     submitting: false,
     allowDestructive: false,
     confirmExternalChanges: false,
@@ -529,9 +530,9 @@ export function createMigrationReviewController({
     const locked = busy || migrationExecutionNeedsReconciliation(state.execution);
     elements.refresh.disabled = locked;
     elements.body.inert = Boolean(plan && state.loading) || !state.rebuildHelp.hidden;
-    if (plan) {
+    if (plan && !state.loading) {
       for (const section of elements.body.children) {
-        if (section !== executionSection) section.inert = locked;
+        if (section !== executionSection && section.inert !== locked) section.inert = locked;
       }
     }
     elements.resolve.hidden = !plan?.conflicts?.length;
@@ -707,8 +708,8 @@ export function createMigrationReviewController({
       schedulePoll(state.version, context().workspace.id, state.execution.id);
       return;
     }
-    if (!state.plan && !state.execution) {
-      void open();
+    if (migrationExecutionNeedsReconciliation(state.execution)) {
+      void reconcile();
       return;
     }
     void refresh();
@@ -717,6 +718,9 @@ export function createMigrationReviewController({
   async function refresh({ preserveExecution = false } = {}) {
     const value = context();
     if (!value) return;
+    // Only a failed execution lookup needs to restart the dialog. A failed
+    // plan request still owns its choices and unsent custom drafts.
+    if (state.needsExecutionLookup) return open();
     const execution = preserveExecution ? state.execution : null;
     invalidate();
     const version = state.version;
@@ -749,7 +753,7 @@ export function createMigrationReviewController({
       );
       state.confirmExternalChanges = false;
     } catch (error) {
-      if (!current(version, workspaceId) || error?.code === "request_cancelled") return;
+      if (!current(version, workspaceId)) return;
       // A failed replacement must never re-enable the superseded review.
       state.plan = null;
       state.error = error;
@@ -769,6 +773,7 @@ export function createMigrationReviewController({
     state.execution = null;
     state.error = null;
     state.loading = true;
+    state.needsExecutionLookup = true;
     state.submitting = false;
     state.allowDestructive = false;
     state.confirmExternalChanges = false;
@@ -788,6 +793,7 @@ export function createMigrationReviewController({
         signal: beginRequest(),
       });
       if (!current(version, workspaceId)) return true;
+      state.needsExecutionLookup = false;
       const active = executions.find(execution => (
         migrationExecutionNeedsPolling(execution)
           || migrationExecutionNeedsReconciliation(execution)
