@@ -103,6 +103,80 @@ def test_revocation_disable_and_rotation_invalidate_bound_access(shared):
     with pytest.raises(ApiProblem,match='removed'): scoped.report_access.check()
 
 
+@pytest.mark.parametrize("change", ["role", "dashboard", "session", "actor", "profile", "owner"])
+def test_shared_report_rechecks_viewer_and_exact_source_after_wait(shared, monkeypatch, change):
+    shared.request.cookies = {"schemii_session": "viewer-session"}
+    shared.auth.resolve = lambda token: {"id": "viewer"}
+    _, scoped, _ = prepare_dashboard(shared.request, "viewer", shared.dashboard.id)
+    use = shared.services.connections.use
+
+    @contextmanager
+    def delayed(owner, key):
+        with use(owner, key) as target:
+            if change == "role":
+                shared.db_grant["role_id"] = "other"
+            elif change == "dashboard":
+                shared.auth.dashboard_grants = lambda actor: []
+            elif change == "session":
+                shared.auth.resolve = lambda token: None
+            elif change == "actor":
+                shared.auth.resolve = lambda token: {"id": "another-viewer"}
+            elif change == "profile":
+                shared.profiles[key] = NS(**{**vars(target), "revision": 2})
+            else:
+                target = NS(**{**vars(target), "owner_id": "another-owner"})
+            yield target
+
+    monkeypatch.setattr(shared.services.connections, "use", delayed)
+    with pytest.raises(ApiProblem) as denied:
+        with scoped.connections.use("viewer", shared.grant["connection_id"]):
+            pytest.fail("A stale report capability reached the target")
+    assert denied.value.status_code in {403, 409}
+
+
+def test_report_denied_before_claim_retires_reservation(shared):
+    _, scoped, _ = prepare_dashboard(shared.request, "viewer", shared.dashboard.id)
+    cancelled = []
+    shared.services.console.cancel = lambda *args: cancelled.append(args)
+    shared.auth.dashboard_grants = lambda actor: []
+    with pytest.raises(ApiProblem, match="changed"):
+        scoped.console.run("viewer", "reserved")
+    assert cancelled == [("viewer", None, "reserved")] and not shared.calls
+
+
+@pytest.mark.parametrize("identity", ["admin", "other", None])
+def test_author_session_is_checked_after_product_use_wait(shared, identity):
+    from schemii.schemer.access import OwnerReportAccess
+
+    shared.auth.capabilities = lambda actor: ["schemer:access", "schemer:author"]
+    shared.auth.resolve = lambda token: {"id": "admin"}
+    connections = shared.services.connections
+    connections.for_product = lambda product: connections
+    use = connections.use
+
+    @contextmanager
+    def delayed(owner, key):
+        with use(owner, key) as target:
+            shared.auth.resolve = lambda token: {"id": identity} if identity else None
+            yield target
+
+    connections.use = delayed
+    access = OwnerReportAccess(shared.services, shared.auth, "admin", shared.dashboard.id, "session")
+    if identity == "admin":
+        with access.use("admin", shared.model.connection_id) as target:
+            assert target.owner_id == "admin"
+            # A later statement re-enters get(), without acquiring another use lock.
+            shared.auth.resolve = lambda token: {"id": "other"}
+            with pytest.raises(ApiProblem) as denied:
+                access.get("admin", shared.model.connection_id)
+            assert denied.value.code == "report_access_revoked"
+    else:
+        with pytest.raises(ApiProblem) as denied:
+            with access.use("admin", shared.model.connection_id):
+                pytest.fail("An expired author session reached the target")
+        assert denied.value.status_code == 403
+
+
 def test_shared_catalog_hides_forbidden_columns_and_relationships(shared):
     _, scoped, _=prepare_dashboard(shared.request,'viewer',shared.dashboard.id)
     catalog={'tables':[{'name':'sales','columns':[{'name':'id'},{'name':'secret'}],

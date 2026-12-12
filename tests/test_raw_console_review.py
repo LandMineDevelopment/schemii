@@ -1,12 +1,12 @@
 """Regression checks for raw COPY ownership and release on interrupted downloads."""
 from builtins import ExceptionGroup
-from collections import OrderedDict
 import threading
 
 import pytest
 
 from schemii.common.api.errors import ApiProblem
-from schemii.schemii.console.raw_session import RawSessionService, SqlCreate
+from schemii.schemii.console.raw_session import SqlCreate
+from tests.test_raw_console import policy_fixture
 
 
 class CopySource:
@@ -40,13 +40,8 @@ class CopySource:
 
 
 def copy_fixture(error=None):
-    manager = RawSessionService(None, None, None)
-    session = {
-        "raw": CopySource(error), "operation": threading.Lock(),
-        "signalLock": threading.RLock(), "status": "open",
-        "tickets": OrderedDict(), "currentExecutionId": None, "revision": 1,
-        "pendingStatements": [], "pendingStatementsTruncated": False, "transactionStartedAt": None,
-    }
+    manager, session = policy_fixture()
+    session["raw"] = CopySource(error)
     ticket = {
         "id": "cpy_test", "sql": "COPY (SELECT 1) TO STDOUT",
         "direction": "download", "status": "ready", "errorMessage": None,
@@ -63,6 +58,16 @@ def test_copy_response_closed_before_first_byte_releases_session():
     assert session["status"] == "open"
     assert ticket["status"] == "failed"
     assert ticket["errorMessage"]
+
+
+def test_reserved_download_rechecks_profile_before_opening_copy():
+    manager, session, ticket = copy_fixture()
+    stream = manager.download(session, ticket)
+    manager.connections.get().revision += 1
+    with pytest.raises(ApiProblem, match="Connection changed"):
+        next(stream)
+    assert session["raw"].executed == [] and session["raw"].closed_streams == 0
+    assert ticket["status"] == "failed" and not session["operation"].locked()
 
 
 def test_copy_response_interrupted_between_chunks_closes_postgres_stream():
@@ -134,7 +139,8 @@ def test_copy_response_disconnect_cancels_blocked_read_and_releases_session():
     assert ticket["status"] == "failed"
 
 
-def test_cancelled_upload_waits_for_write_before_closing_protocol(monkeypatch):
+@pytest.mark.parametrize("stop", ["cancel", "revoked", "approval"])
+def test_stopped_upload_waits_for_write_and_aborts_protocol(monkeypatch, stop):
     import anyio
     from types import SimpleNamespace
     from schemii.schemii.console import raw_session
@@ -144,6 +150,13 @@ def test_cancelled_upload_waits_for_write_before_closing_protocol(monkeypatch):
     ticket.update(sql="COPY events FROM STDIN", direction="upload")
     session["tickets"][ticket["id"]] = ticket
     cleanups = []
+
+    def approve():
+        if stop == "approval" and finished.is_set():
+            manager.cancel(session)
+        return True
+
+    ticket["isAuthorized"] = approve
 
     class Transfer:
         def __enter__(self):
@@ -155,7 +168,7 @@ def test_cancelled_upload_waits_for_write_before_closing_protocol(monkeypatch):
             finished.set()
 
         def __exit__(self, *error):
-            cleanups.append(("exit", finished.is_set()))
+            cleanups.append(("abort" if error[0] else "commit", finished.is_set()))
 
     class Cursor:
         statusmessage = "COPY 1"
@@ -172,11 +185,22 @@ def test_cancelled_upload_waits_for_write_before_closing_protocol(monkeypatch):
     monkeypatch.setattr(raw_session, "service", lambda request: manager)
 
     class Request:
+        app = SimpleNamespace(state=SimpleNamespace(auth=SimpleNamespace(enabled=False)))
+
         async def stream(self):
             yield b"1\n"
-            await anyio.sleep_forever()
+            if stop == "revoked":
+                manager.connections.get().revision += 1
+            elif stop == "cancel":
+                await anyio.sleep_forever()
 
     async def run():
+        if stop != "cancel":
+            proceed.set()
+            message = "Connection changed" if stop == "revoked" else "cancelled"
+            with pytest.raises(ApiProblem, match=message):
+                await raw_session.upload_copy("ws", "session", ticket["id"], Request(), None)
+            return
         async with anyio.create_task_group() as group:
             with anyio.CancelScope() as scope:
                 async def cancel():
@@ -187,6 +211,6 @@ def test_cancelled_upload_waits_for_write_before_closing_protocol(monkeypatch):
                 await raw_session.upload_copy("ws", "session", ticket["id"], Request(), None)
 
     anyio.run(run)
-    assert cleanups == [("exit", True), ("close", True)]
+    assert cleanups == [("abort", True), ("close", True)]
     assert ticket["status"] == "failed"
     assert not session["operation"].locked()

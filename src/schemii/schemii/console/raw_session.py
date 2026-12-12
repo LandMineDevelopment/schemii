@@ -22,8 +22,9 @@ from schemii.common.api.models import ApiModel
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres.console.raw import RawSession
-from schemii.common.postgres.errors import PostgresGatewayError
-from .service import ConsoleServiceError
+from schemii.common.postgres.errors import PostgresConsoleCancelledError, PostgresGatewayError
+from .routes import worker_session_check
+from .service import ConsoleServiceError, matches_target
 
 
 RAW_SESSION_IDLE_SECONDS = 1800
@@ -51,11 +52,18 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def copy_policy(ticket):
+    # COPY is a single protocol operation, including in whole-run mode.
+    mode = "each_statement" if ticket["commitMode"] == "whole_run" else ticket["commitMode"]
+    return SqlCreate(sql=ticket["sql"], commit_mode=mode)
+
+
 class CopyDownload:
     """Close COPY and release its lease even if iteration never starts."""
 
-    def __init__(self, manager, session, ticket):
+    def __init__(self, manager, session, ticket, check_session):
         self.manager, self.session, self.ticket = manager, session, ticket
+        self.check_session = check_session
         self.released = False
         self.iterator = self.stream()
 
@@ -85,11 +93,16 @@ class CopyDownload:
             self.finish()
 
     def stream(self):
+        dispatched = False
+
+        def authorize():
+            self.manager.check_dispatch(self.session, self.check_session, ticket=self.ticket)
+
         try:
             self.manager.start_reserved(self.session)
-            self.manager.authorize_ticket(self.ticket)
-            self.manager.prepare_policy(self.session, SqlCreate(
-                sql=self.ticket["sql"], commit_mode=("each_statement" if self.ticket["commitMode"] == "whole_run" else self.ticket["commitMode"])))
+            self.manager.prepare_policy(self.session, copy_policy(self.ticket), authorize)
+            authorize()
+            dispatched = True
             for chunk in self.session["raw"].copy_download(self.ticket["sql"]):
                 self.manager.authorize_ticket(self.ticket)
                 yield chunk
@@ -99,7 +112,8 @@ class CopyDownload:
             raise
         finally:
             try:
-                self.manager.track_pending(self.session, self.ticket["sql"], self.ticket["status"])
+                if dispatched:
+                    self.manager.track_pending(self.session, self.ticket["sql"], self.ticket["status"])
             finally:
                 self.finish()
 
@@ -154,14 +168,20 @@ class RawSessionService:
         finally:
             self.lock.release()
 
-    def create(self, owner, workspace, body):
+    def _check_opening(self, connection=None):
+        """Called under the registry lock before admitting or publishing a session."""
+        if self.closed:
+            if connection is not None:
+                connection.close()
+            raise ApiProblem(503, "console_service_closed", "Database sessions are shutting down")
+
+    def create(self, owner, workspace, body, *, check_session=None):
         _, target = self.console._workspace_target(owner, workspace, body.expected_workspace_revision)
         self.console._validate_settings_revision(owner, body.expected_settings_revision)
         self.reap()
         key = (owner, body.console_id)
         with self.lock:
-            if self.closed:
-                raise ApiProblem(503, "console_service_closed", "Database sessions are shutting down")
+            self._check_opening()
             maximum = self.console._maximum_live_read_sessions
             per_owner = self.console._maximum_live_read_sessions_per_identity
             owner_count = sum(s["owner"] == owner for s in self.sessions.values()) + sum(k[0] == owner for k in self.opening)
@@ -172,12 +192,20 @@ class RawSessionService:
             self.opening.add(key)
         try:
             with self.connections.use(owner, target.connection_id) as resolved:
-                if (getattr(resolved, "owner_id", None) or owner) != (target.connection_owner_id or owner) or resolved.revision != target.connection_revision or resolved.database != target.database:
+                if not matches_target(owner, target, resolved):
                     raise ApiProblem(409, "console_target_changed", "The PostgreSQL connection changed")
                 connection = self.postgres._connect(resolved, retained=True)
+                with self.lock:
+                    self._check_opening(connection)
                 try:
+                    # Admission can block. Recheck before RawSession sends setup SQL,
+                    # without holding the registry lock across metadata reads.
+                    row_limit = self.console.settings(owner).row_page_size
+                    self._validate_target(owner, workspace, target)
+                    if check_session is not None:
+                        check_session()
                     raw = RawSession(connection, target.namespace, autocommit=True,
-                                     row_limit=self.console.settings(owner).row_page_size,
+                                     row_limit=row_limit,
                                      byte_limit=self.console._page_memory_bytes)
                 except Exception:
                     connection.close()
@@ -189,9 +217,7 @@ class RawSessionService:
                                revision=1, pendingStatements=[], pendingStatementsTruncated=False, transactionStartedAt=None,
                                operation=threading.Lock(), signalLock=threading.RLock(), cancelled=threading.Event())
                 with self.lock:
-                    if self.closed:
-                        raw.close()
-                        raise ApiProblem(503, "console_service_closed", "Database sessions are shutting down")
+                    self._check_opening(raw)
                     self.sessions[session["id"]] = session
             return self.view(session)
         except ConnectionNotFoundError as error:
@@ -207,20 +233,37 @@ class RawSessionService:
             session = self.sessions.get(session_id)
             if session is None or session["owner"] != owner or session["workspaceId"] != workspace:
                 raise ApiProblem(404, "console_session_not_found", "Database session closed or expired; uncommitted work was rolled back. Open a new session.")
-        if not validate_target:
-            return session
-        self.console._require_workspace(owner, workspace)
-        current = self.console._workspaces.get(owner, workspace)
-        target = session["target"]
-        if (current.connection_id, getattr(current, "connection_owner_id", None) or owner, current.database, current.namespace) != (target.connection_id, target.connection_owner_id or owner, target.database, target.namespace):
+        if validate_target:
+            self._validate_target(owner, workspace, session["target"])
+        return session
+
+    def _validate_target(self, owner, workspace, target):
+        current = self.console._workspace(owner, workspace)
+        if (
+            current.connection_id != target.connection_id
+            or (getattr(current, "connection_owner_id", None) or owner) != (target.connection_owner_id or owner)
+            or current.database != target.database
+            or current.namespace != target.namespace
+        ):
             raise ApiProblem(409, "console_target_changed", "Workspace target changed; close this database session and reconnect")
         try:
-            profile = self.connections.get(owner, session["target"].connection_id)
+            profile = self.connections.get(owner, target.connection_id)
         except ConnectionNotFoundError as error:
             raise ApiProblem(403, "console_connection_revoked", "Access to the PostgreSQL connection was revoked") from error
-        if profile.revision != session["target"].connection_revision or (getattr(profile, "owner_id", None) or owner) != (target.connection_owner_id or owner):
+        if not matches_target(owner, target, profile):
             raise ApiProblem(409, "console_connection_changed", "Connection changed; close this session and reconnect")
-        return session
+
+    def check_dispatch(self, session, check_session, *, is_authorized=None, ticket=None):
+        # The operation lease protects the retained connection. Do not reap or
+        # take registry/signal locks while reading live authority.
+        self._validate_target(session["owner"], session["workspaceId"], session["target"])
+        if check_session is not None:
+            check_session()
+        if ticket is not None:
+            self.authorize_ticket(ticket)
+        # Approval checks can block too. Read the operation flag last.
+        if (is_authorized and not is_authorized()) or session["cancelled"].is_set():
+            raise PostgresConsoleCancelledError()
 
     @staticmethod
     def view(session):
@@ -281,7 +324,7 @@ class RawSessionService:
                 session["raw"].cancel()
 
     def validate_policy(self, session, body):
-        # Commit policies are explicit user conveniences. Manual sends the exact script.
+        # Commit policies are explicit user conveniences.
         if body.commit_mode != "manual":
             if session["raw"].transaction_status != "idle":
                 raise ApiProblem(409, "console_transaction_open", "Finish the current transaction before choosing an automatic commit policy")
@@ -292,7 +335,8 @@ class RawSessionService:
                 nodes = ()  # PostgreSQL supplies authoritative syntax diagnostics.
             if any(type(node.stmt).__name__ == "TransactionStmt" for node in nodes):
                 raise ApiProblem(422, "console_commit_policy_conflict", "Choose Manual to run SQL containing transaction commands")
-    def prepare_policy(self, session, body):
+
+    def prepare_policy(self, session, body, authorize):
         self.validate_policy(session, body)
         raw = session["raw"]
         if body.commit_mode == "whole_run":
@@ -307,6 +351,7 @@ class RawSessionService:
         else:
             begin = False
         if begin:
+            authorize()
             result = raw.execute("BEGIN", lambda _: None)
             if result["errorMessage"]:
                 raise ApiProblem(422, "console_begin_failed", result["errorMessage"])
@@ -325,7 +370,7 @@ class RawSessionService:
         session["currentExecutionId"] = execution["id"]
         return execution
 
-    def run(self, session, execution, body, is_authorized=None):
+    def run(self, session, execution, body, is_authorized=None, *, check_session=None):
         try:
             self.start_reserved(session)
         except ApiProblem as error:
@@ -339,22 +384,28 @@ class RawSessionService:
                 execution["notices"].append({"severity": diagnostic.severity, "message": (diagnostic.message_primary or "")[:2048]})
         raw = session["raw"]
         byte_limit = raw.byte_limit
-        raw.connection.add_notice_handler(notice)
+        dispatched = 0
+
+        def authorize():
+            self.check_dispatch(session, check_session, is_authorized=is_authorized)
+
+        attached = False
         try:
+            raw.connection.add_notice_handler(notice)
+            attached = True
             self.console._repository.record_history(session["owner"], session["workspaceId"], body.sql,
                                                      datetime.now(timezone.utc), self.console._query_history_limit)
             if session["cancelled"].is_set() or (is_authorized and not is_authorized()):
                 execution.update(status="cancelled", errorMessage="Query cancelled before it started", sqlstate="57014")
                 return
             if body.commit_mode == "whole_run":
-                self.prepare_policy(session, body)
+                self.prepare_policy(session, body, authorize)
             statements = split(body.sql, with_parser=False) if body.commit_mode in {"manual", "each_statement"} else (body.sql,)
             for statement in statements:
-                if session["cancelled"].is_set() or (is_authorized and not is_authorized()):
-                    execution.update(errorMessage="Query cancelled", sqlstate="57014")
-                    break
                 if body.commit_mode == "manual":
-                    self.prepare_policy(session, SqlCreate(sql=statement, commit_mode="manual"))
+                    self.prepare_policy(session, SqlCreate(sql=statement, commit_mode="manual"), authorize)
+                authorize()
+                dispatched += 1
                 result = raw.execute(statement, execution.update)
                 if raw.transaction_status in {"intrans", "inerror"}:
                     session["transactionStartedAt"] = session["transactionStartedAt"] or now()
@@ -366,24 +417,22 @@ class RawSessionService:
                 execution.update(result)
                 if execution["errorMessage"]:
                     break
-            if (session["cancelled"].is_set() or (is_authorized and not is_authorized())) and not execution["errorMessage"]:
-                execution.update(errorMessage="Query cancelled", sqlstate="57014")
             if body.commit_mode == "whole_run":
                 if execution["errorMessage"]:
                     raw.rollback()
                 else:
+                    authorize()
                     boundary = raw.execute("COMMIT", lambda _: None)
                     if boundary["errorMessage"]:
                         execution.update(errorMessage=boundary["errorMessage"], sqlstate=boundary["sqlstate"])
                         if raw.transaction_status in {"intrans", "inerror"}:
                             raw.rollback()
-            for index, result in enumerate(execution["results"]):
-                result["statementIndex"] = index
-            execution["completedStatements"] = len(execution["results"])
+            elif not execution["errorMessage"] and (session["cancelled"].is_set() or (is_authorized and not is_authorized())):
+                execution.update(errorMessage="Query cancelled", sqlstate="57014")
             execution["status"] = "cancelled" if execution["sqlstate"] == "57014" else "failed" if execution["errorMessage"] else "succeeded"
         except Exception as error:
             uncertain = isinstance(error, (OperationalError, InterfaceError)) and not getattr(error, "sqlstate", None)
-            cancelled = session["cancelled"].is_set() and not uncertain
+            cancelled = (session["cancelled"].is_set() or isinstance(error, PostgresConsoleCancelledError)) and not uncertain
             execution.update(status="uncertain" if uncertain else "cancelled" if cancelled else "failed", errorMessage=str(error)[:2048], sqlstate="57014" if cancelled else getattr(error, "sqlstate", None))
             if body.commit_mode == "whole_run" and raw.transaction_status in {"intrans", "inerror"}:
                 try:
@@ -391,13 +440,20 @@ class RawSessionService:
                 except Exception:
                     raw.close()
         finally:
-            raw.byte_limit = byte_limit
-            raw.connection.remove_notice_handler(notice)
-            execution.update(elapsedMs=round((time.monotonic() - started) * 1000), transactionStatus=raw.transaction_status)
-            self.track_pending(session, body.sql, execution["status"], execution["results"])
-            self.release(session)
+            try:
+                raw.byte_limit = byte_limit
+                if attached:
+                    raw.connection.remove_notice_handler(notice)
+                for index, result in enumerate(execution["results"]):
+                    result["statementIndex"] = index
+                execution.update(completedStatements=len(execution["results"]),
+                                 elapsedMs=round((time.monotonic() - started) * 1000),
+                                 transactionStatus=raw.transaction_status)
+                self.track_pending(session, body.sql, execution["status"], execution["results"], dispatched=dispatched)
+            finally:
+                self.release(session)
 
-    def track_pending(self, session, sql_text, status, results=()):
+    def track_pending(self, session, sql_text, status, results=(), *, dispatched=None):
         if session["raw"].transaction_status not in {"intrans", "inerror"}:
             session.update(pendingStatements=[], pendingStatementsTruncated=False, transactionStartedAt=None)
             return
@@ -409,6 +465,8 @@ class RawSessionService:
         except Exception:
             parts = (sql_text,)
         for index, statement in enumerate(parts):
+            if dispatched is not None and index >= dispatched:
+                break
             if results and index >= len(results) and status == "succeeded":
                 break
             try:
@@ -449,7 +507,7 @@ class RawSessionService:
         data = self.view(session)
         try:
             with self.connections.use(session["owner"], session["target"].connection_id) as resolved:
-                if (getattr(resolved, "owner_id", None) or session["owner"]) != (session["target"].connection_owner_id or session["owner"]):
+                if not matches_target(session["owner"], session["target"], resolved):
                     raise ApiProblem(409, "console_target_changed", "The PostgreSQL connection changed")
                 data.update(self.postgres.console_activity(resolved, data["backendPid"],
                                                           started_before=datetime.fromisoformat(session["createdAt"])))
@@ -492,14 +550,14 @@ class RawSessionService:
             raise ApiProblem(404, "console_copy_not_found", "COPY transfer not found")
         return ticket
 
-    def download(self, session, ticket):
+    def download(self, session, ticket, *, check_session=None):
         with session["signalLock"]:
             if ticket["status"] != "ready":
                 raise ApiProblem(409, "console_copy_used", "COPY transfer has already started; create another to run it again")
             self.authorize_ticket(ticket)
             self.claim(session, ticket.get("expectedRevision"), reserved=True)
             ticket["status"] = "running"
-        return CopyDownload(self, session, ticket)
+        return CopyDownload(self, session, ticket, check_session)
 
     def close_session(self, session, expected_revision=None):
         with session["signalLock"]:
@@ -595,7 +653,8 @@ def list_sessions(workspace_id: str, request: Request, principal: Principal = De
 def create_session(workspace_id: str, body: SessionCreate, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
     """Open an owner-bound PostgreSQL session using the connection role's privileges."""
     try:
-        return service(request).create(principal.user_id, workspace_id, body)
+        return service(request).create(principal.user_id, workspace_id, body,
+                                       check_session=worker_session_check(request, principal.user_id))
     except ConsoleServiceError as error:
         raise ApiProblem(error.status, error.code, str(error)) from error
     except PostgresGatewayError as error:
@@ -620,7 +679,8 @@ def create_execution(workspace_id: str, session_id: str, body: SqlCreate, reques
     """Run exact human SQL; automatic commit policies apply only when explicitly selected."""
     session = owned(request, principal, workspace_id, session_id)
     execution = service(request).reserve(session, body)
-    background_tasks.add_task(service(request).run, session, execution, body)
+    background_tasks.add_task(service(request).run, session, execution, body,
+                              check_session=worker_session_check(request, principal.user_id))
     return execution.copy()
 
 
@@ -674,6 +734,11 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
     session = await anyio.to_thread.run_sync(owned, request, principal, workspace_id, session_id)
     manager = service(request)
     ticket = manager.find_ticket(session, ticket_id, "upload")
+    check_session = worker_session_check(request, session["owner"])
+
+    def authorize():
+        manager.check_dispatch(session, check_session, ticket=ticket)
+
     with session["signalLock"]:
         if ticket["status"] != "ready":
             raise ApiProblem(409, "console_copy_used", "COPY transfer has already started")
@@ -682,21 +747,31 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
         ticket["status"] = "running"
     cursor = context = None
     entered = False
-    try:
-        policy = SqlCreate(sql=ticket["sql"], commit_mode=(
-            "each_statement" if ticket["commitMode"] == "whole_run" else ticket["commitMode"]))
-        await anyio.to_thread.run_sync(manager.prepare_policy, session, policy)
+    dispatched = False
+
+    def start_copy():
+        nonlocal cursor, context, dispatched
+        manager.prepare_policy(session, copy_policy(ticket), authorize)
         cursor = session["raw"].cursor()
         context = cursor.copy(ticket["sql"])
-        copy = await anyio.to_thread.run_sync(context.__enter__)
+        authorize()
+        dispatched = True
+        return context.__enter__()
+
+    def finish_copy():
+        nonlocal entered
+        authorize()
+        entered = False
+        context.__exit__(None, None, None)
+
+    try:
+        copy = await anyio.to_thread.run_sync(start_copy)
         entered = True
         async for chunk in request.stream():
             # Cancellation must wait for this worker before COPY cleanup/release.
             manager.authorize_ticket(ticket)
             await anyio.to_thread.run_sync(copy.write, chunk)
-        manager.authorize_ticket(ticket)
-        entered = False
-        await anyio.to_thread.run_sync(context.__exit__, None, None, None)
+        await anyio.to_thread.run_sync(finish_copy)
         ticket["status"] = "succeeded"
         return manager.ticket_view(ticket) | {"command": cursor.statusmessage, "transactionStatus": session["raw"].transaction_status}
     except BaseException as error:
@@ -717,7 +792,8 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
             try:
                 if cursor is not None:
                     await anyio.to_thread.run_sync(cursor.close)
-                manager.track_pending(session, ticket["sql"], ticket["status"])
+                if dispatched:
+                    manager.track_pending(session, ticket["sql"], ticket["status"])
             finally:
                 manager.release(session)
 
@@ -740,7 +816,8 @@ def download_copy(workspace_id: str, session_id: str, ticket_id: str, request: R
     """Stream COPY bytes directly to the browser download manager."""
     session = owned(request, principal, workspace_id, session_id)
     ticket = service(request).find_ticket(session, ticket_id, "download")
-    return CopyStreamingResponse(service(request).download(session, ticket), media_type="application/octet-stream",
+    download = service(request).download(session, ticket, check_session=worker_session_check(request, principal.user_id))
+    return CopyStreamingResponse(download, media_type="application/octet-stream",
                              headers={"Content-Disposition": 'attachment; filename="query-copy.dat"', "Cache-Control": "no-store"})
 
 

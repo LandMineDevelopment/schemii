@@ -14,11 +14,13 @@ from contextlib import contextmanager, nullcontext
 import time
 from typing import Callable, Iterator
 
-from schemii.common.connections.models import ResolvedPostgresConnection
+from schemii.common.api.errors import ApiProblem
+from schemii.common.connections.models import PostgresConnectionProfile, ResolvedPostgresConnection
 from schemii.common.connections.service import ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.common.query_executions.activity import report_progress
+from schemii.common.query_executions.cancellation import check_query_authority
 from schemii.common.metadata.limit_events import (
     LimitEventNotice,
     LimitEventRecorder,
@@ -89,6 +91,31 @@ CONSOLE_TRANSACTION_IDLE_TTL = timedelta(minutes=5)
 CONSOLE_TRANSACTION_MAXIMUM_TTL = timedelta(minutes=30)
 
 
+def matches_target(
+    owner_id: str, target: ConsoleTarget, profile: PostgresConnectionProfile | ResolvedPostgresConnection,
+) -> bool:
+    """Check a profile fetched by the reserved connection ID against its binding."""
+    return (
+        profile.revision == target.connection_revision
+        and profile.database == target.database
+        and (getattr(profile, "owner_id", None) or owner_id) == (target.connection_owner_id or owner_id)
+    )
+
+
+class _StatementAccessError(PostgresConsoleQueryError):
+    """Carry an access denial through the gateway's statement cleanup path."""
+
+    def __init__(self, error: ConsoleServiceError | ApiProblem, index: int):
+        super().__init__(str(error), statement_index=index)
+        self.code = error.code
+
+
+@dataclass(slots=True)
+class _ActiveConsoleExecution:
+    target: ResolvedPostgresConnection
+    cancelled: bool = False
+
+
 @dataclass(slots=True)
 class _ActiveConsoleTransaction:
     owner_id: str
@@ -97,6 +124,7 @@ class _ActiveConsoleTransaction:
     target: ResolvedPostgresConnection
     postgres: PostgresConsoleTransaction
     lock: threading.RLock
+    rollback_only: bool = False
 
 
 @dataclass(slots=True)
@@ -258,7 +286,7 @@ class ConsoleService:
         self._maximum_saved_queries_per_workspace = maximum_saved_queries_per_workspace
         self._limit_events = limit_events
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._active_targets: dict[str, ResolvedPostgresConnection] = {}
+        self._active_targets: dict[str, _ActiveConsoleExecution] = {}
         self._active_targets_lock = threading.RLock()
         self._activity: dict[str, dict] = {}
         self._active_transactions: dict[str, _ActiveConsoleTransaction] = {}
@@ -585,42 +613,53 @@ class ConsoleService:
             raise ConsoleServiceError(404, "console_execution_not_found", "Execution was not found") from error
         except ConsoleRepositoryError as error:
             raise self._repository_error(error) from error
+        self._authorize_target(owner_id, record.target, connection_access)
+
+    @staticmethod
+    def _authorize_target(owner_id: str, target: ConsoleTarget, connection_access) -> None:
         try:
-            profile = connection_access.get(owner_id, record.target.connection_id)
+            profile = connection_access.get(owner_id, target.connection_id)
         except ConnectionNotFoundError as error:
             raise ConsoleServiceError(403, "console_connection_revoked", "Access to the PostgreSQL connection was revoked") from error
-        if (
-            profile.revision != record.target.connection_revision
-            or profile.database != record.target.database
-            or (getattr(profile, "owner_id", None) or owner_id) != (record.target.connection_owner_id or owner_id)
-        ):
+        if not matches_target(owner_id, target, profile):
             raise ConsoleServiceError(409, "console_target_changed", "The PostgreSQL connection changed")
 
-    def run(self, owner_id: str, execution_id: str, *, connection_access=None) -> None:
+    def _check_statement(self, record, access, check_session, index: int) -> None:
+        try:
+            self._authorize_target(record.owner_id, record.target, access)
+            if check_session is not None:
+                check_session()
+        except (ConsoleServiceError, ApiProblem) as error:
+            raise _StatementAccessError(error, index) from error
+        # A backend signal sent during a metadata or login wait hits an idle
+        # connection. Check both the enclosing turn and the human cancellation.
+        check_query_authority()
+        with self._active_targets_lock:
+            if self._active_targets[record.execution.id].cancelled:
+                raise PostgresConsoleCancelledError()
+
+    def run(self, owner_id: str, execution_id: str, *, connection_access=None, check_session=None) -> None:
         """Execute one previously returned receipt; failures become durable state."""
 
         try:
             record = self._repository.claim(owner_id, execution_id, self._clock())
             if record is None:
                 return
-            with (connection_access or self._connections).use(owner_id, record.target.connection_id) as target:
-                if (
-                    target.revision != record.target.connection_revision
-                    or target.database != record.target.database
-                    or (getattr(target, "owner_id", None) or owner_id) != (record.target.connection_owner_id or owner_id)
-                ):
-                    self._repository.fail(
-                        owner_id,
-                        execution_id,
-                        code="console_target_changed",
-                        message="PostgreSQL connection changed before execution began",
-                        statement_index=None,
-                        cancelled=False,
-                        now=self._clock(),
+            access = connection_access or self._connections
+
+            def authorize(index: int) -> None:
+                self._check_statement(record, access, check_session, index)
+
+            with access.use(owner_id, record.target.connection_id) as target:
+                if check_session is not None:
+                    check_session()
+                if not matches_target(owner_id, record.target, target):
+                    raise ConsoleServiceError(
+                        409, "console_target_changed",
+                        "PostgreSQL connection changed before execution began",
                     )
-                    return
                 with self._active_targets_lock:
-                    self._active_targets[execution_id] = target
+                    self._active_targets[execution_id] = _ActiveConsoleExecution(target)
                 try:
 
                     def publish(backend_pid: int) -> bool:
@@ -634,6 +673,8 @@ class ConsoleService:
                         )
                         if accepted:
                             self._record_history(record)
+                            # Connection admission and history can both block.
+                            authorize(0)
                         return accepted
 
                     open_read_session = getattr(
@@ -642,7 +683,7 @@ class ConsoleService:
                     read_session: PostgresConsoleReadSession | None = None
                     if callable(open_read_session):
                         self._make_read_session_capacity(record.target)
-                        with self._operation(execution_id, "preparing"):
+                        with self._operation(execution_id, "preparing", authorize=authorize):
                             read_session = open_read_session(
                                 target,
                                 record.target.namespace,
@@ -652,7 +693,7 @@ class ConsoleService:
                             )
                         results = read_session.results
                     else:
-                        with self._operation(execution_id, "executing"):
+                        with self._operation(execution_id, "executing", authorize=authorize):
                             results = self._postgres.execute_console(
                                 target,
                                 record.target.namespace,
@@ -670,6 +711,10 @@ class ConsoleService:
                 expires_at,
                 self._clock(),
             )
+            if completed.execution.status == "cancelled":
+                if read_session is not None:
+                    read_session.close()
+                return
             self._retain_results(
                 record,
                 completed.execution,
@@ -720,11 +765,7 @@ class ConsoleService:
             postgres_transaction: PostgresConsoleTransaction | None = None
             try:
                 with self._connections.use(owner_id, target.connection_id) as resolved:
-                    if (
-                        resolved.revision != target.connection_revision
-                        or resolved.database != target.database
-                        or (getattr(resolved, "owner_id", None) or owner_id) != (target.connection_owner_id or owner_id)
-                    ):
+                    if not matches_target(owner_id, target, resolved):
                         raise ConsoleServiceError(
                             409,
                             "console_target_changed",
@@ -734,6 +775,8 @@ class ConsoleService:
                         resolved,
                         target.namespace,
                     )
+                    # Admission can wait for a backend after profile selection.
+                    self._authorize_target(owner_id, target, self._connections)
                     record = self._repository.create_transaction(
                         owner_id,
                         workspace_id,
@@ -757,8 +800,10 @@ class ConsoleService:
                     )
                     postgres_transaction = None
                     return record.transaction
-            except ConsoleServiceError:
-                raise
+            except ConnectionNotFoundError as error:
+                raise ConsoleServiceError(
+                    403, "console_connection_revoked", "Access to the PostgreSQL connection was revoked"
+                ) from error
             except ConsoleRepositoryError as error:
                 raise self._repository_error(error) from error
             except PostgresGatewayError as error:
@@ -813,11 +858,11 @@ class ConsoleService:
         session = self._session(owner_id, workspace_id, transaction_id)
         with session.lock:
             record = self._transaction_record(owner_id, workspace_id, transaction_id)
-            if record.transaction.status == "failed":
+            if session.rollback_only or record.transaction.status == "failed":
                 raise ConsoleServiceError(
                     409,
                     "console_transaction_failed",
-                    "PostgreSQL rejected an earlier statement; roll back this transaction",
+                    "An earlier execution failed. Roll back this transaction.",
                 )
             if record.transaction.status != "open":
                 raise ConsoleServiceError(
@@ -825,6 +870,7 @@ class ConsoleService:
                     "console_transaction_not_open",
                     "The Console transaction is not open",
                 )
+            self._authorize_transaction(record, session)
             if record.transaction.revision != request.expected_revision:
                 raise ConsoleServiceError(
                     409,
@@ -862,10 +908,37 @@ class ConsoleService:
                 raise self._repository_error(error) from error
             return execution.execution
 
-    def run_transaction(self, owner_id: str, execution_id: str) -> None:
+    @contextmanager
+    def _transaction_execution(
+        self, transaction_id: str, session: _ActiveConsoleTransaction,
+    ) -> Iterator[_ActiveConsoleExecution]:
+        """Keep dispatch and receipt failures inside the transaction's lock."""
+        with session.lock:
+            active = _ActiveConsoleExecution(session.target)
+            try:
+                yield active
+            except BaseException as error:
+                # A commit may already hold a reference to this session. Even
+                # if metadata is unavailable it must never see a writable one.
+                session.rollback_only = True
+                keep_for_rollback = False
+                try:
+                    if not active.cancelled and not isinstance(
+                        error, (_StatementAccessError, PostgresConsoleCancelledError)
+                    ):
+                        failed = self._repository.fail_transaction(session.owner_id, transaction_id, self._clock())
+                        keep_for_rollback = failed.transaction.status == "failed"
+                except Exception:
+                    # Admission can fail before the repository wraps the error.
+                    LOGGER.warning("Could not record failed Console transaction, rolling back")
+                finally:
+                    if not keep_for_rollback:
+                        self._expire_live_transaction(session.owner_id, transaction_id, session, self._clock())
+                raise
+
+    def run_transaction(self, owner_id: str, execution_id: str, *, check_session=None) -> None:
         """Run a reserved execution on its already-open PostgreSQL connection."""
 
-        transaction_id: str | None = None
         try:
             record = self._repository.claim(owner_id, execution_id, self._clock())
             if record is None:
@@ -878,30 +951,34 @@ class ConsoleService:
                 record.execution.workspace_id,
                 transaction_id,
             )
-            with session.lock:
+            with self._transaction_execution(transaction_id, session) as active:
                 transaction = self._transaction_record(
                     owner_id,
                     record.execution.workspace_id,
                     transaction_id,
                 )
-                if transaction.transaction.status != "open":
+                if session.rollback_only or transaction.transaction.status != "open":
                     raise ConsoleServiceError(
                         409,
                         "console_transaction_not_open",
                         "The Console transaction is not open",
                     )
-                if not self._repository.publish_backend(
-                    owner_id,
-                    execution_id,
-                    transaction.backend_pid,
-                    self._clock(),
-                ):
-                    raise PostgresConsoleCancelledError()
-                self._record_history(record)
+
+                def authorize(index: int) -> None:
+                    self._check_statement(record, self._connections, check_session, index)
+
+                # Publication checks earlier cancellations. Register first so
+                # cancellation during publication or history cannot be lost.
                 with self._active_targets_lock:
-                    self._active_targets[execution_id] = session.target
+                    self._active_targets[execution_id] = active
                 try:
-                    with self._operation(execution_id, "executing"):
+                    if not self._repository.publish_backend(
+                        owner_id, execution_id, transaction.backend_pid, self._clock(),
+                    ):
+                        raise PostgresConsoleCancelledError()
+                    self._record_history(record)
+                    with self._operation(execution_id, "executing", authorize=authorize):
+                        authorize(0)
                         results = session.postgres.execute(record.statements)
                 finally:
                     with self._active_targets_lock:
@@ -914,18 +991,14 @@ class ConsoleService:
                     expires_at,
                     self._clock(),
                 )
+                if completed.execution.status == "cancelled":
+                    # Cancellation won the receipt race after the last dispatch.
+                    # Retire the transaction before another request can commit.
+                    self._expire_live_transaction(owner_id, transaction_id, session, self._clock())
+                    return
                 self._retain_results(record, completed.execution, results, expires_at)
         except Exception as error:
             self._record_run_failure(owner_id, execution_id, error)
-            if transaction_id is not None:
-                try:
-                    self._repository.fail_transaction(
-                        owner_id,
-                        transaction_id,
-                        self._clock(),
-                    )
-                except ConsoleRepositoryError:
-                    pass
 
     def commit_transaction(
         self,
@@ -933,6 +1006,8 @@ class ConsoleService:
         workspace_id: str,
         transaction_id: str,
         request: ConsoleTransactionCommand,
+        *,
+        check_session=None,
     ) -> ConsoleTransaction:
         return self._finish_transaction(
             owner_id,
@@ -940,6 +1015,7 @@ class ConsoleService:
             transaction_id,
             request.expected_revision,
             "commit",
+            check_session=check_session,
         )
 
     def rollback_transaction(
@@ -1021,6 +1097,16 @@ class ConsoleService:
             )
         except ConsoleRepositoryError as error:
             raise self._repository_error(error) from error
+        if record.execution.status == "running" and record.backend_pid is not None:
+            with self._active_targets_lock:
+                active = self._active_targets.get(execution_id)
+                if active is not None:
+                    active.cancelled = True
+            if active is not None:
+                try:
+                    self._postgres.cancel_console(active.target, record.backend_pid)
+                except PostgresGatewayError:
+                    pass
         with self._transient_results_lock:
             retained = self._active_read_sessions.get(execution_id)
             self._protected_results.pop(execution_id, None)
@@ -1030,18 +1116,10 @@ class ConsoleService:
                 cancel_read()
             elif retained.target is not None:
                 self._postgres.cancel_console(retained.target, retained.postgres.backend_pid)
-        if record.execution.status == "running" and record.backend_pid is not None:
-            try:
-                with self._active_targets_lock:
-                    target = self._active_targets.get(execution_id)
-                if target is not None:
-                    self._postgres.cancel_console(target, record.backend_pid)
-            except PostgresGatewayError:
-                pass
         return self._repository.get(owner_id, execution_id).execution
 
     @contextmanager
-    def _operation(self, execution_id: str, phase: str, statement_index=None):
+    def _operation(self, execution_id: str, phase: str, statement_index=None, *, authorize=None):
         started = time.monotonic()
         with self._active_targets_lock:
             state = self._activity.setdefault(execution_id, {})
@@ -1050,8 +1128,16 @@ class ConsoleService:
             state.update(phase=phase, statementIndex=statement_index, started=started,
                          active=state.get("active", 0) + 1)
         def progress(index, completed):
+            # Both PostgreSQL script executors signal each subsequent dispatch
+            # here. Keep metadata reads outside the activity registry lock.
+            if authorize is not None and not completed and index > 0:
+                authorize(index)
             with self._active_targets_lock:
                 state["statementIndex"] = index
+                # The gateway also checks its own turn before progress(0),
+                # after the first statement's admission check has returned.
+                if authorize is not None and not completed and self._active_targets[execution_id].cancelled:
+                    raise PostgresConsoleCancelledError()
                 if completed:
                     indexes = state.setdefault("completedStatementIndexes", [])
                     if index not in indexes:
@@ -1074,7 +1160,8 @@ class ConsoleService:
         receipt = self.get_owned(owner_id, execution_id)
         with self._active_targets_lock:
             state = dict(self._activity.get(execution_id, {}))
-            target = self._active_targets.get(execution_id)
+            execution = self._active_targets.get(execution_id)
+            target = execution.target if execution is not None else None
         with self._transient_results_lock:
             retained = self._active_read_sessions.get(execution_id)
             if retained is not None:
@@ -1542,6 +1629,8 @@ class ConsoleService:
         transaction_id: str,
         expected_revision: int,
         action: str,
+        *,
+        check_session=None,
     ) -> ConsoleTransaction:
         session = self._session(owner_id, workspace_id, transaction_id)
         with session.lock:
@@ -1555,7 +1644,7 @@ class ConsoleService:
                 )
             if record.transaction.status not in {"open", "failed"}:
                 return record.transaction
-            if action == "commit" and record.transaction.status == "failed":
+            if action == "commit" and (session.rollback_only or record.transaction.status == "failed"):
                 raise ConsoleServiceError(
                     409,
                     "console_transaction_failed",
@@ -1564,6 +1653,7 @@ class ConsoleService:
             terminal_status = "committed" if action == "commit" else "rolled_back"
             try:
                 if action == "commit":
+                    self._authorize_transaction(record, session, check_session)
                     session.postgres.commit()
                 else:
                     session.postgres.rollback()
@@ -1642,15 +1732,17 @@ class ConsoleService:
                 "console_transaction_interrupted",
                 "The server process owning this transaction ended; PostgreSQL rolled it back",
             )
-        try:
-            profile = self._connections.get(owner_id, record.target.connection_id)
-        except ConnectionNotFoundError as error:
-            self._expire_live_transaction(owner_id, transaction_id, session, self._clock())
-            raise ConsoleServiceError(403, "console_connection_revoked", "Access to the PostgreSQL connection was revoked") from error
-        if (getattr(profile, "owner_id", None) or owner_id) != (record.target.connection_owner_id or owner_id) or profile.revision != record.target.connection_revision:
-            self._expire_live_transaction(owner_id, transaction_id, session, self._clock())
-            raise ConsoleServiceError(409, "console_target_changed", "The PostgreSQL connection changed")
         return session
+
+    def _authorize_transaction(self, record, session: _ActiveConsoleTransaction, check_session=None) -> None:
+        """Only the session lock holder may retire a revoked transaction."""
+        try:
+            self._authorize_target(session.owner_id, record.target, self._connections)
+            if check_session is not None:
+                check_session()
+        except ConsoleServiceError:
+            self._expire_live_transaction(session.owner_id, record.transaction.id, session, self._clock())
+            raise
 
     def _transaction_record(
         self,
@@ -1704,6 +1796,7 @@ class ConsoleService:
         session: _ActiveConsoleTransaction,
         now: datetime,
     ) -> None:
+        session.rollback_only = True
         self._drop_session(transaction_id)
         try:
             session.postgres.rollback()
@@ -1711,8 +1804,10 @@ class ConsoleService:
             session.postgres.close()
         try:
             self._repository.expire_transaction(owner_id, transaction_id, now)
-        except ConsoleRepositoryError:
-            pass
+        except Exception:
+            # Expiry is best effort. Preserve the original execution failure
+            # even when the metadata connection itself is unavailable.
+            LOGGER.warning("Could not record expiry of a retired Console transaction")
 
     def _drop_session(self, transaction_id: str) -> None:
         with self._active_transactions_lock:
@@ -1854,7 +1949,11 @@ class ConsoleService:
                         owner_id=owner_id,
                         workspace_id=current.execution.workspace_id,
                     )
-            elif isinstance(error, PostgresGatewayError):
+            elif isinstance(error, ConnectionNotFoundError):
+                statement_index = None
+                code = "console_connection_revoked"
+                message = "Access to the PostgreSQL connection was revoked"
+            elif isinstance(error, (PostgresGatewayError, ConsoleServiceError, ApiProblem)):
                 statement_index = None
                 code = error.code
                 message = str(error)

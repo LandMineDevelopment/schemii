@@ -41,7 +41,7 @@ class ReportAccess:
 
     def check(self):
         user = self.auth.resolve(self.session_token) if self.session_token is not None else self.auth.user(self.actor)
-        if not user or user.get("disabled"):
+        if not user or user.get("disabled") or (self.session_token is not None and user.get("id") != self.actor):
             raise ApiProblem(403, "report_access_revoked", "Your report access has been removed.")
         if "schemer:access" not in self.auth.capabilities(self.actor):
             raise ApiProblem(403, "report_access_revoked", "Your Schemer access has been removed.")
@@ -54,7 +54,7 @@ class ReportAccess:
         if not matches:
             raise ApiProblem(403, "report_access_revoked", "The role no longer has access to this database.")
         current = self.services.connections.get(self.grant["connection_owner_id"], self.grant["connection_id"])
-        if current.ownership != "schemii":
+        if current.ownership != "schemii" or current.owner_id != self.connection_owner_id:
             raise ApiProblem(403, "report_access_revoked", "The role no longer has a Schemii-owned database connection.")
         if current.revision != self.profile.revision:
             raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
@@ -75,7 +75,10 @@ class ReportAccess:
     def use(self, actor, connection_id):
         self._validate(actor, connection_id)
         with self.services.connections.use(self.grant["connection_owner_id"], connection_id) as target:
-            if target.revision != self.profile.revision:
+            # Viewers use the report's same-role grants, independent of authoring.
+            self._validate(actor, connection_id)
+            if (target.id != connection_id or target.owner_id != self.connection_owner_id
+                    or target.ownership != "schemii" or target.revision != self.profile.revision):
                 raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
             yield target
 
@@ -106,7 +109,12 @@ class ReportConsole:
         return self.console.reserve_read_target(owner, connection_access=self.access, **kwargs)
 
     def run(self, owner, execution_id):
-        self.access.check()
+        try:
+            self.access.check()
+        except Exception:
+            # A denial before the Console claims this reservation must retire it.
+            self.console.cancel(owner, None, execution_id)
+            raise
         return self.console.run(owner, execution_id, connection_access=self.access)
 
     def page(self, *args, **kwargs):
@@ -197,7 +205,8 @@ class OwnerReportAccess:
 
     def check(self):
         user = self.auth.resolve(self.token)
-        if not user or not {"schemer:access", "schemer:author"}.issubset(self.auth.capabilities(self.actor)):
+        if (not user or user.get("disabled") or user.get("id") != self.actor
+                or not {"schemer:access", "schemer:author"}.issubset(self.auth.capabilities(self.actor))):
             raise ApiProblem(403, "report_access_revoked", "Your report access has been removed. Sign in again or contact an administrator.")
 
     def get(self, actor, connection_id):
@@ -210,8 +219,12 @@ class OwnerReportAccess:
 
     @contextmanager
     def use(self, actor, connection_id):
-        self.get(actor, connection_id)
+        profile = self.get(actor, connection_id)
         with self.connections.use(actor, connection_id) as target:
+            self.check()
+            if (target.id != connection_id or target.owner_id != profile.owner_id
+                    or target.revision != profile.revision):
+                raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
             yield target
 
 

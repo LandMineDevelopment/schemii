@@ -60,13 +60,13 @@ def report():
         "can_export":False, "can_drill":False}
     db_grant = {"role_id":"east", "owner_id":SCHEMII_CONNECTION_OWNER_ID,
                 "connection_id":shared_id}
-    state = {"grant":True, "viewer_author":False, "active":True}
+    state = {"grant":True, "viewer_author":False, "active":True, "actor":"viewer"}
     def capabilities(actor):
         if actor == "author" or state["viewer_author"]:
             return ["schemer:access", "schemer:author"]
         return ["schemer:access"] if actor == "viewer" else []
     auth = NS(enabled=True, capabilities=capabilities, resolve=lambda token:
-              {"id":"viewer", "disabled":False} if state["active"] else None,
+              {"id":state["actor"], "disabled":False} if state["active"] else None,
               user=lambda actor:{"disabled":False}, audit=lambda *args:None,
               dashboard_grants=lambda actor:[deepcopy(grant)] if actor == "viewer" and state["grant"] else [],
               connection_grants=lambda actor:[deepcopy(db_grant)] if actor == "viewer" and state["grant"] else [])
@@ -145,6 +145,7 @@ def test_viewer_cannot_edit_selected_dashboard_even_with_automatic_mode(report):
 
 
 def test_author_can_edit_owned_dashboard_with_current_revision(report):
+    report.state["actor"] = "author"
     scope = ai_tools.authorize(report.services, "author", report.dashboard.id, report.request)
     assert scope.permissions["edit"]
     assert "update_dashboard" in ai_tools.available_actions(report.services,"author",report.dashboard.id,report.request)

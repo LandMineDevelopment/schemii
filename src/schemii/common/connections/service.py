@@ -274,24 +274,27 @@ class ProductConnectionAccess:
             raise ConnectionNotFoundError("PostgreSQL connection was not found")
         return auth
 
-    def _owner(self, actor_id: str, connection_id: str) -> str:
+    def get(self, actor_id: str, connection_id: str) -> PostgresConnectionProfile:
         auth = self._authority(actor_id)
         try:
-            personal = self._connections.get(actor_id, connection_id)
+            profile = self._connections.get(actor_id, connection_id)
         except ConnectionNotFoundError:
             if auth is None:
                 raise
-        else:
-            if personal.ownership != "user":
+            grant = auth.connection_access(actor_id, connection_id, self.product)
+            if grant is None:
+                raise
+            owner_id = grant["owner_id"]
+            profile = self._connections.get(owner_id, connection_id)
+            if profile.ownership != "schemii":
                 raise ConnectionNotFoundError("PostgreSQL connection was not found")
-            return actor_id
-        grant = auth.connection_access(actor_id, connection_id, self.product)
-        if grant is None:
+        else:
+            owner_id = actor_id
+            if profile.ownership != "user":
+                raise ConnectionNotFoundError("PostgreSQL connection was not found")
+        if profile.id != connection_id or (profile.owner_id or owner_id) != owner_id:
             raise ConnectionNotFoundError("PostgreSQL connection was not found")
-        shared = self._connections.get(grant["owner_id"], connection_id)
-        if shared.ownership != "schemii":
-            raise ConnectionNotFoundError("PostgreSQL connection was not found")
-        return grant["owner_id"]
+        return profile.model_copy(update={"owner_id": owner_id})
 
     def list(self, actor_id: str) -> list[PostgresConnectionProfile]:
         auth = self._authority(actor_id)
@@ -326,17 +329,25 @@ class ProductConnectionAccess:
                 profiles[connection_id] = profile.model_copy(update={"owner_id": owner_id})
         return sorted(profiles.values(), key=lambda item: (item.name.casefold(), item.id))
 
-    def get(self, actor_id: str, connection_id: str) -> PostgresConnectionProfile:
-        owner_id = self._owner(actor_id, connection_id)
-        profile = self._connections.get(owner_id, connection_id)
-        return profile.model_copy(update={"owner_id": owner_id})
-
     @contextmanager
     def use(
         self, actor_id: str, connection_id: str
     ) -> Iterator[ResolvedPostgresConnection]:
-        owner_id = self._owner(actor_id, connection_id)
+        selected = self.get(actor_id, connection_id)
+        owner_id = selected.owner_id or actor_id
         with self._connections.use(owner_id, connection_id) as resolved:
+            # The wait for this owner's lock can outlive the grant or profile.
+            # Re-read metadata only. Never acquire a second owner's use lock.
+            current = self.get(actor_id, connection_id)
+            if (
+                current.owner_id != owner_id
+                or current.revision != selected.revision
+                or resolved.id != connection_id
+                or (resolved.owner_id or actor_id) != owner_id
+                or resolved.ownership != selected.ownership
+                or resolved.revision != selected.revision
+            ):
+                raise ConnectionNotFoundError("PostgreSQL connection was not found")
             yield resolved.model_copy(update={"owner_id": owner_id})
 
 
