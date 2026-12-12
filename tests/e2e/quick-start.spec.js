@@ -7,7 +7,12 @@ for (const product of [
 ]) {
   test(`${product.name} quick start can be completed and reopened`, async ({ page }) => {
     const errors = [];
+    const assets = [];
     page.on("pageerror", error => errors.push(error.message));
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (path.startsWith("/assets/common/quick-start")) assets.push(path.split("/").pop());
+    });
     await page.goto(product.path);
     if (product.name === "Schemoo") await page.getByRole("button", { name: "Close model library" }).click();
     const trigger = product.name === "Schemii"
@@ -15,6 +20,8 @@ for (const product of [
       : page.locator("#quick-start-button");
     const helpMenu = page.locator('summary[aria-label="Help"]');
     if (product.name === "Schemii") await helpMenu.click();
+    expect(assets).toEqual(["quick-start-entry.js"]);
+    await expect(page.locator(".quick-start-dialog")).toHaveCount(0);
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: `Welcome to ${product.name}` });
     await expect(dialog).toBeVisible();
@@ -49,6 +56,10 @@ for (const product of [
     await expect(dialog.locator(".quick-start-count")).toHaveText(`1 of ${product.steps}`);
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
+    expect(assets.sort()).toEqual([
+      "quick-start-entry.js", "quick-start.js", "quick-start.css",
+      `quick-start-${product.slug}.js`, `quick-start-${product.slug}.css`,
+    ].sort());
     expect(errors).toEqual([]);
   });
 
@@ -82,8 +93,8 @@ for (const product of [
       : page.locator("#quick-start-button")).click();
     const dialog = page.getByRole("dialog", { name: `Welcome to ${product.name}` });
     const steps = await page.evaluate(async slug => {
-      const { QUICK_STARTS } = await import("/assets/common/quick-start.js");
-      return QUICK_STARTS[slug].steps.map(step => step.actions.map(action => ({ target: action.target, state: action.state })));
+      const { guide } = await import(`/assets/common/quick-start-${slug}.js`);
+      return guide.steps.map(step => step.actions.map(action => ({ target: action.target, state: action.state })));
     }, product.slug);
     for (const [stepIndex, actions] of steps.entries()) {
       if (stepIndex) await dialog.getByRole("button", { name: "Next" }).click();
@@ -105,6 +116,18 @@ for (const product of [
     }
   });
 }
+
+test("a failed walkthrough can be retried without leaving the workspace", async ({ page }) => {
+  await page.goto("/schemer");
+  await page.route("**/quick-start-schemer.js*", route => route.abort(), { times: 1 });
+  await page.locator("#quick-start-button").press("Enter");
+  const retry = page.getByRole("button", { name: "Try again" });
+  await expect(retry).toBeFocused();
+  await retry.press("Enter");
+  const guide = page.getByRole("dialog", { name: "Welcome to Schemer" });
+  await expect(guide.getByRole("button", { name: "Next" })).toBeFocused();
+  await expect(page.locator('link[href*="quick-start"]')).toHaveCount(2);
+});
 
 test("animated cursor follows its control when the guide is resized", async ({ page }) => {
   await page.goto("/");
@@ -151,8 +174,8 @@ for (const product of [
       await page.goto(`/${product.slug}`);
       if (product.name === "Schemoo") await page.getByRole("button", { name: "Close model library" }).click();
       actions = await page.evaluate(async slug => {
-        const { QUICK_STARTS } = await import("/assets/common/quick-start.js");
-        return QUICK_STARTS[slug].steps[0].actions.map(action => ({
+        const { guide } = await import(`/assets/common/quick-start-${slug}.js`);
+        return guide.steps[0].actions.map(action => ({
           target: action.target, delay: action.delay ?? 900,
         }));
       }, product.slug);
