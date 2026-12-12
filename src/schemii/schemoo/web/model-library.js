@@ -16,18 +16,24 @@ export function refreshModelLibraryActions() {
   if (!document.getElementById("model-library")?.open) return;
   for (const refresh of refreshActions) refresh();
 }
-export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete = () => true, onAssistant = null } = {}) {
+export async function openModelLibrary(onOpen, options = {}) {
+  const { confirmOpen = () => true, onDeleted = () => {}, canDelete = () => true, onAssistant = null } = options;
   libraryRequest?.abort();
   libraryRequest = new AbortController();
   const { signal } = libraryRequest;
   refreshActions.clear();
   const dialog = document.getElementById("model-library"), content = document.getElementById("library-content");
-  dialog.addEventListener("close", () => {
-    if (dialog.open) return;
+  const disposeLibrary = () => {
     libraryRequest.abort();
     refreshActions.clear();
     disposeSelects(content);
+  };
+  // The close event is queued. Abort before a ready catalog can replace
+  // the draft, retaining close as a fallback for older dialog implementations.
+  dialog.addEventListener("beforetoggle", event => {
+    if (event.newState === "closed") disposeLibrary();
   }, { signal });
+  dialog.addEventListener("close", () => { if (!dialog.open) disposeLibrary(); }, { signal });
   const loading = element("p", { text: "Loading your models and connections…", attrs: { role: "status" } });
   const alert = element("p", { className: "warning", attrs: { role: "alert" } });
   disposeSelects(content);
@@ -41,10 +47,13 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
     let selection = 0;
     const choose = async (model, created = false) => {
       if (signal.aborted || !dialog.open) return;
-      const ticket = ++selection;
-      alert.textContent = "";
-      status.textContent = `Opening ${model.name}…`;
+      let ticket = selection;
       try {
+        // A declined choice must leave the accepted request and its feedback together.
+        if (!confirmOpen()) return;
+        ticket = ++selection;
+        alert.textContent = "";
+        status.textContent = `Opening ${model.name}…`;
         const opened = await onOpen(model.id, { source: model, created: created ? model : null, signal });
         if (signal.aborted || !dialog.open || ticket !== selection) return;
         if (opened !== false) dialog.close();
@@ -61,7 +70,7 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
     const list = element("div", { className: "model-list" });
     const refresh = createIconButton({ icon: "refresh", label: "Refresh models" });
     refresh.title = "Refresh models";
-    refresh.onclick = () => openModelLibrary(onOpen, { onDeleted, canDelete, onAssistant });
+    refresh.onclick = () => openModelLibrary(onOpen, options);
     const heading = element("div", { className: "model-list-heading" }, [element("h3", { text: "Your saved models" }), refresh]);
 
     // A committed write belongs to the library even if another selection
@@ -187,6 +196,7 @@ export async function openModelLibrary(onOpen, { onDeleted = () => {}, canDelete
         const parts = splitDraft(importedDraft(catalog));
         const model = await requestJson(`${API}/models`, { method: "POST", body: { name: name.value.trim(), connectionId, namespace, ...parts, catalogFingerprint: catalog.fingerprint }, timeoutMs: 30000 });
         name.value = "";
+        if (ticket === selection) status.textContent = "";
         await showSaved(model, ticket);
       } catch (error) { if (ticket === selection) status.textContent = error.message; }
       finally { form.inert = false; }

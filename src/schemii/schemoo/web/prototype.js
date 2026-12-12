@@ -706,9 +706,14 @@ $("reset").onclick=()=>replaceDraft(importedDraft); $("example").onclick=()=>rep
 if (inspectorOverlay.matches) $("inspector").hidden=true;
 inspectorOverlay.addEventListener("change", syncCanvasAccess);
 syncInspectorTools();
-async function loadModel(id, { source = model, created, signal } = {}) {
+function confirmModelOpen() {
   if (busy || saving || previewLibrary.isPending()) throw new Error("Wait for the current operation to finish.");
-  if (dirty && !confirm("Discard unsaved model, layout, and Explore changes?")) return false;
+  return !dirty || confirm("Discard unsaved model, layout, and Explore changes?");
+}
+async function loadModel(id) {
+  return confirmModelOpen() && loadConfirmedModel(id);
+}
+async function loadConfirmedModel(id, { source = model, created, signal } = {}) {
   const ticket = ++catalogTicket;
   opening?.abort();
   opening = new AbortController();
@@ -820,7 +825,8 @@ async function saveModel() {
 $("model-name").oninput=()=>{setModelName($("model-name").value);syncDraft({ nameOnly: true });};
 $("save-model").onclick=saveModel;
 function openLibrary() {
-  return openModelLibrary(loadModel, {
+  return openModelLibrary(loadConfirmedModel, {
+    confirmOpen: confirmModelOpen,
     onAssistant: () => assistant.open(),
     canDelete: () => !busy && !saving && !opening && !previewLibrary.isPending(),
     onDeleted: deleted => { if (deleted.id === model?.id) clearDeletedModel(); },
