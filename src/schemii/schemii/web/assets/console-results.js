@@ -1,6 +1,6 @@
 import { createQueryPlanView } from "#common/query-plan.js";
 import { element, replace } from "#common/dom.js";
-import { createDataGrid } from "#common/data-grid.js";
+import { appendDataGridRows, createDataGrid } from "#common/data-grid.js";
 import { createIconButton } from "./ui.js";
 
 export function statePanel(mark, title, message, { error = false } = {}) {
@@ -28,6 +28,9 @@ function progressText({ page, summary, loadingMore }) {
 /** The grid is replaced only when its visible result or first page changes. */
 export function createResultView({ results, onPaneRequest, retry, exportResult, onCompare }) {
   let visible = null;
+  // Only the current and most recently visited grids. Never retain a card
+  // after its result is released, even if the query itself stays open.
+  const cards = new Map();
   function show(content, tab = null) {
     if (visible) visible.scroll = { top: results.scrollTop, left: results.scrollLeft };
     visible = tab;
@@ -53,7 +56,7 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
 
   function updateProgress(tab) {
     if (visible !== tab) return;
-    const progress = results.querySelector("[data-result-progress]");
+    const progress = cards.get(tab)?.progress;
     if (!progress) return;
     if (tab.pagingError) {
       const message = resultUnavailable(tab.pagingError)
@@ -72,6 +75,14 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
       show(createQueryPlanView(tab.plan, { comparison, onCompare }), tab);
       return;
     }
+    const cached = cards.get(tab);
+    if (cached) {
+      cards.delete(tab);
+      cards.set(tab, cached);
+      show(cached.card, tab);
+      updateProgress(tab);
+      return;
+    }
     const { summary, page, pageError } = tab;
     const card = element("article", { className: "sql-result-card", attrs: { "aria-label": `Statement ${summary.statementIndex + 1} · ${summary.command}` } });
     if (pageError) {
@@ -82,8 +93,10 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     } else if (!page) {
       card.append(statePanel("FETCHING", "Loading result", "Reading the first page from PostgreSQL."));
     } else {
+      let grid;
       if (page.rows.length) {
-        card.append(createDataGrid({ columns: page.columns, rows: page.rows, className: "sql-result-viewport" }));
+        grid = createDataGrid({ columns: page.columns, rows: page.rows, className: "sql-result-viewport" });
+        card.append(grid);
       } else if (page.columns.length) {
         card.append(statePanel(summary.command, "No rows returned", "The result contains no records."));
       } else {
@@ -96,13 +109,20 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
           tooltip: tab.rawSessionId ? "Export displayed rows · use COPY for a full download" : "Export CSV", className: "compact",
         });
         download.addEventListener("click", () => exportResult(tab));
-        card.append(element("footer", {}, [
-          element("div", { attrs: { "data-result-progress": "", role: "status" } }), download,
-        ]));
+        const progress = element("div", { attrs: { "data-result-progress": "", role: "status" } });
+        card.append(element("footer", {}, [progress, download]));
+        cards.set(tab, { card, grid, progress });
+        if (cards.size > 2) cards.delete(cards.keys().next().value);
       }
     }
     show(card, tab);
     updateProgress(tab);
   }
-  return { render, show, updateProgress };
+  function appendRows(tab, rows) {
+    if (!rows.length) return;
+    const grid = cards.get(tab)?.grid;
+    if (grid) appendDataGridRows(grid, rows, { rowOffset: tab.page.rows.length });
+    else cards.delete(tab); // A previously empty result now needs a table.
+  }
+  return { render, show, updateProgress, appendRows, forget: tab => cards.delete(tab) };
 }

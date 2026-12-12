@@ -45,13 +45,15 @@ function trimmedRange(source, start, end) {
   let last = end;
   while (first < last && space.test(source[first])) first += 1;
   while (last > first && space.test(source[last - 1])) last -= 1;
-  return first < last ? { start: first, end: last, sql: source.slice(first, last) } : null;
+  return first < last ? { start: first, end: last } : null;
 }
 
 export function sqlStatementRanges(source) {
   const sql = String(source ?? "");
-  const ranges = [];
-  let start = 0;
+  return scan(sql, 0, []).map(({ start, end }) => ({ start, end, sql: sql.slice(start, end) }));
+}
+
+function scan(sql, start, ranges) {
   let quote = null;
   let escapeString = false;
   let dollarQuote = null;
@@ -62,7 +64,7 @@ export function sqlStatementRanges(source) {
     if (range) ranges.push(range);
   };
 
-  for (let index = 0; index < sql.length; index += 1) {
+  for (let index = start; index < sql.length; index += 1) {
     const character = sql[index];
     const next = sql[index + 1] || "";
     if (dollarQuote) {
@@ -141,18 +143,48 @@ export function sqlStatementRanges(source) {
   return ranges;
 }
 
-export function sqlForRun(source, selectionStart, selectionEnd, { all = false } = {}) {
+// A caret in whitespace belongs to the preceding statement, except before
+// the first statement. Offsets and selections use native textarea code units.
+function precedingIndex(ranges, cursor) {
+  let low = 0, high = ranges.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (ranges[middle].start <= cursor) low = middle + 1;
+    else high = middle;
+  }
+  return low - 1;
+}
+
+// Cache offsets only so slices cannot retain earlier versions of a large
+// draft. Resume only after a previously parsed delimiter
+// whose entire prefix is unchanged. An edit can change quoting to EOF.
+export function createStatementIndex() {
+  const ranges = [];
+  let previous = "";
+  return (source, cursor) => {
+    if (source === previous) return ranges;
+    let keep = precedingIndex(ranges, cursor) + 1;
+    // When appending to an unterminated statement the new caret is past
+    // its old end. Restart at the preceding delimiter in that case too.
+    if (keep && ranges[keep - 1].end >= Math.min(cursor, previous.length)) keep--;
+    const end = keep ? previous.indexOf(";", ranges[keep - 1].end) : -1;
+    if (end < 0 || !source.startsWith(previous.slice(0, end + 1))) keep = 0;
+    ranges.length = keep;
+    previous = source;
+    return scan(source, keep ? end + 1 : 0, ranges);
+  };
+}
+
+export function sqlForRun(source, selectionStart, selectionEnd, { all = false, index } = {}) {
   const sql = String(source ?? "");
   if (all) return sql.trim();
   const start = Number.isInteger(selectionStart) ? selectionStart : 0;
   const end = Number.isInteger(selectionEnd) ? selectionEnd : start;
   if (start !== end) return sql.slice(Math.min(start, end), Math.max(start, end)).trim();
 
-  const ranges = sqlStatementRanges(sql);
-  const containing = ranges.find(range => start >= range.start && start <= range.end);
-  if (containing) return containing.sql;
-  const preceding = ranges.filter(range => range.end <= start).at(-1);
-  return (preceding ?? ranges.find(range => range.start >= start))?.sql ?? "";
+  const ranges = index ? index(sql, start) : scan(sql, 0, []);
+  const range = ranges[Math.max(0, precedingIndex(ranges, start))];
+  return range ? sql.slice(range.start, range.end) : "";
 }
 
 export function transactionTerminalAction(source) {

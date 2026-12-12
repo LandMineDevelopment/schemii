@@ -22,7 +22,8 @@ export function createEditorGuide(root, draft, results, onPaneRequest) {
   const gutter = root.querySelector(".sql-lines");
   const code = root.querySelector(".sql-highlight");
   const position = root.querySelector("#sql-position");
-  let previous;
+  let previous, previousCursor;
+  const lines = [];
   function scroll() {
     gutter.scrollTop = code.scrollTop = draft.scrollTop;
     code.scrollLeft = draft.scrollLeft;
@@ -40,16 +41,28 @@ export function createEditorGuide(root, draft, results, onPaneRequest) {
 
   return () => {
     const source = draft.value;
+    const cursor = draft.selectionDirection === "backward" ? draft.selectionStart : draft.selectionEnd;
+    if (source === previous && cursor === previousCursor) return;
+    previousCursor = cursor;
     if (source !== previous) {
       previous = source;
-      const count = source.split("\n").length;
-      gutter.textContent = Array.from({ length: count }, (_, i) => i + 1).join("\n");
+      const count = lines.length;
+      lines.length = 1;
+      lines[0] = 0;
+      for (let end = source.indexOf("\n"); end >= 0; end = source.indexOf("\n", end + 1)) {
+        lines.push(end + 1);
+      }
+      if (lines.length !== count) gutter.textContent = lines.map((_, i) => i + 1).join("\n");
       code.hidden = !source || source.length > 32768;
       if (!code.hidden) highlight(code, source);
       scroll();
     }
-    const cursor = draft.selectionDirection === "backward" ? draft.selectionStart : draft.selectionEnd;
-    const before = source.slice(0, cursor);
-    position.textContent = `Ln ${before.split("\n").length}, Col ${cursor - before.lastIndexOf("\n")}`;
+    let line = 0, high = lines.length;
+    while (line + 1 < high) {
+      const middle = (line + high) >>> 1;
+      if (lines[middle] <= cursor) line = middle;
+      else high = middle;
+    }
+    position.textContent = `Ln ${line + 1}, Col ${cursor - lines[line] + 1}`;
   };
 }
