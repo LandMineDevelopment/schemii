@@ -132,9 +132,12 @@ export function createTabStrip(root, { result = false, select, close, rename }) 
       let entry = previous.get(tab);
       if (!entry || entry.name !== label(tab) || entry.meta !== tab.meta) entry = makeEntry(tab);
       const active = tab.id === activeId;
-      entry.item.className = `sql-${kind}-tab${active ? " active" : ""}`;
-      entry.button.setAttribute("aria-selected", String(active));
-      entry.button.tabIndex = active ? 0 : -1;
+      if (entry.active !== active) {
+        entry.active = active;
+        entry.item.className = `sql-${kind}-tab${active ? " active" : ""}`;
+        entry.button.setAttribute("aria-selected", String(active));
+        entry.button.tabIndex = active ? 0 : -1;
+      }
       entries.set(tab, entry);
     }
     if (previous.size !== entries.size || items.some(tab => entries.get(tab) !== previous.get(tab))) {

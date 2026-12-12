@@ -15,6 +15,7 @@ test('bounded preview closes its retained result immediately', async () => {
     const result = await readExecution(receipt, { maximumRows: 1 });
     assert.deepEqual(result.rows, [[1]]);
     assert.ok(result.elapsedMs >= 0);
+    assert.equal(calls.length, 2);
     assert.ok(calls.some(([url, method]) => url.endsWith('/results/r') && method === 'DELETE'));
     assert.equal(calls.filter(([url]) => url.includes('?cursor')).length, 0);
   } finally { globalThis.fetch = original; }
@@ -48,4 +49,17 @@ test('page failure cancels and releases the retained result', async () => {
     await assert.rejects(readExecution(receipt), /could not be reached/);
     assert.ok(calls.some(([url, method]) => url.endsWith('/results/r') && method === 'DELETE'));
   } finally { globalThis.fetch = original; }
+});
+
+test('aborting a pending status wait cancels once and releases results published during Stop', async t => {
+  const controller = new AbortController(), calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    calls.push([url, method]);
+    return response(receipt.execution);
+  });
+  const pending = readExecution({ execution: { id: 'e', status: 'running' } }, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, /Query cancelled/);
+  const base = '/api/v1/common/query-executions/e';
+  assert.deepEqual(calls, [[base, 'DELETE'], [base + '/results/r', 'DELETE']]);
 });

@@ -44,18 +44,26 @@ const page = (value, nextCursor = null) => ({
 
 function fixture(t, ids = ["one"], { withQueries = false } = {}) {
   const frames = [], polls = [], requests = [], submissions = [], errors = [], panes = [];
-  const document = {
+  const document = Object.assign(new EventTarget(), {
     createElement: tag => new TestNode(tag, document),
     createDocumentFragment: () => document.createElement("fragment"),
     createTextNode: text => Object.assign(document.createElement("text"), { textContent: text }),
-  };
+  });
   const globals = { Node: TestNode, document, requestAnimationFrame: callback => frames.push(callback) };
   for (const [name, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name);
     globalThis[name] = value;
     t.after(() => { if (original) Object.defineProperty(globalThis, name, original); else delete globalThis[name]; });
   }
-  t.mock.method(globalThis, "setTimeout", callback => { polls.push(callback); });
+  t.mock.method(globalThis, "setTimeout", (callback, delay) => {
+    const timer = { callback, delay };
+    polls.push(timer);
+    polls.sort((a, b) => a.delay - b.delay);
+    return timer;
+  });
+  t.mock.method(globalThis, "clearTimeout", timer => {
+    if (polls.includes(timer)) polls.splice(polls.indexOf(timer), 1);
+  });
   const results = Object.assign(document.createElement("div"), { clientHeight: 200, scrollHeight: 1000, scrollTop: 0 });
   const resultTabs = document.createElement("div"), runButton = document.createElement("button");
   const queryTabs = withQueries ? document.createElement("div") : null;
@@ -90,9 +98,9 @@ function fixture(t, ids = ["one"], { withQueries = false } = {}) {
     for (const callback of frames.splice(0)) void callback();
     await settle();
   };
-  const poll = () => polls.shift()();
+  const poll = () => polls.shift().callback();
   return {
-    api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame, poll,
+    api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame, poll, polls,
     activity: () => results.diagnostics.querySelector("summary").textContent,
     exportCsv: () => results.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Export complete result as CSV").click(),
     pin: () => resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Pin Result 1").click(),
@@ -199,9 +207,11 @@ test("a failed first page retries explicitly, then stops if the result is gone",
   assert.equal(f.submissions.length, 1);
 });
 
-test("an inactive first page keeps its error and retry off the successful result", async t => {
+test("an inactive result fetches only on selection and keeps its error and retry local", async t => {
   const f = fixture(t, ["one", "other"]);
+  const requested = [];
   f.api.getConsoleResultPage = async (_, execution, id) => {
+    requested.push(id);
     if (id === "other") throw new Error("Second page unavailable");
     return page(id);
   };
@@ -209,7 +219,10 @@ test("an inactive first page keeps its error and retry off the successful result
   assert.deepEqual(f.errors, []);
   assert.deepEqual(f.rows(), ["one"]);
   assert.match(f.activity(), /^succeeded/);
+  assert.deepEqual(requested, ["one"]);
   f.tab(1);
+  await settle();
+  assert.deepEqual(requested, ["one", "other"]);
   assert.match(f.results.textContent, /Second page unavailable/);
   assert.match(f.activity(), /^failed/);
   assert.ok(f.button("Retry result page"));
@@ -288,7 +301,10 @@ test("a late reserved activity sample cannot replace a terminal receipt", async 
   const f = fixture(t);
   let respond;
   f.api.getConsoleActivity = () => new Promise(resolve => { respond = resolve; });
-  await f.run();
+  await f.console.run();
+  const status = f.polls.shift();
+  void f.poll(); // A slow receipt lets the activity request start.
+  await status.callback();
   respond({ phase: "reserved" });
   await settle();
   assert.match(f.activity(), /^succeeded/);
@@ -314,10 +330,11 @@ test("a pending CSV poll cannot replace another query's rejection", async t => {
   f.api.getConsoleActivity = activity;
   f.exportCsv();
   await settle();
+  const queued = f.polls[0].callback;
   f.queryTabs.querySelectorAll("[role]")[0].click();
   assert.match(f.activity(), /^failed/);
   now = 750;
-  await f.poll(); // Exercise even a callback already queued when the query changed.
+  await queued(); // Exercise even a callback already queued when the query changed.
   assert.match(f.activity(), /^failed/);
   assert.match(f.results.diagnostics.textContent, /Rejected/);
   assert.equal(activity.mock.callCount(), 1);
@@ -342,6 +359,7 @@ test("a CSV monitoring timeout restores the selected result and releases Stop", 
   assert.match(f.activity(), /^exporting/);
   now = 15001;
   await f.poll();
+  await settle();
   assert.equal(f.runButton.hidden, false);
   assert.match(f.activity(), /^failed/);
   assert.match(f.results.diagnostics.textContent, /Other result unavailable/);
@@ -441,4 +459,55 @@ test("back-to-back result arrow keys follow the focused tab in the same frame", 
     assert.equal(document.activeElement, target);
   }
   assert.deepEqual(f.rows(), ["one"]);
+});
+
+test("paging follows the selected tab once, reuses its grid and closes even unseen results", async t => {
+  const f = fixture(t, ["one", "two", "three", "four"]);
+  const first = [], closed = [];
+  const get = f.api.getConsoleResultPage;
+  f.api.getConsoleResultPage = (...args) => {
+    if (!args[3]) first.push(args[2]);
+    return get(...args);
+  };
+  f.api.closeConsoleResult = async (_, execution, id) => closed.push(id);
+  await f.run();
+  const grid = f.results.querySelector("tbody");
+  await f.scroll();
+  f.tab(1);
+  f.tab(2);
+  assert.deepEqual(first, ["one"]);
+  f.requests[0].resolve(page("last"));
+  await settle();
+  assert.deepEqual(first, ["one", "three"]);
+  assert.deepEqual(f.rows(), ["three"]);
+  f.tab(0);
+  assert.equal(f.results.querySelector("tbody"), grid);
+  assert.deepEqual(f.rows(), ["one", "last"]);
+  f.console.reset();
+  assert.deepEqual(closed, ["one", "two", "three", "four"]);
+});
+
+test("a burst of edits flushes the latest draft on hide and before leaving the workspace", t => {
+  const f = fixture(t, ["one"], { withQueries: true });
+  const saved = [];
+  const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
+    setItem: (key, value) => saved.push([key, JSON.parse(value).queries[0].sql]),
+  } });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else delete globalThis.sessionStorage;
+  });
+  for (const sql of ["SELECT", "SELECT 2"]) {
+    f.draft.value = sql;
+    f.draft.dispatchEvent(new Event("input"));
+  }
+  assert.equal(f.polls.length, 1);
+  document.hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  f.draft.value = "SELECT 3";
+  f.draft.dispatchEvent(new Event("input"));
+  f.console.syncWorkspace(null);
+  assert.deepEqual(saved, [["schemii.sql.queries.ws", "SELECT 2"], ["schemii.sql.queries.ws", "SELECT 3"]]);
+  assert.equal(f.polls.length, 0);
 });

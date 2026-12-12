@@ -46,7 +46,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       element("p", { text: "Runs this SQL in your current database session. SQL options determine the file format. Your transaction stays under your control." }),
       details, element("label", { text: "Input file for COPY FROM STDIN" }, [file]), status, browserLink, elapsed, error,
     ]), element("footer", { className: "ui-dialog__actions" }, [upload, download, stop, close]));
-  let busy = false, controller = null, transferred = 0, poll = null, polling = false;
+  let busy = false, controller = null, transferred = 0, poll = null, polling = null;
   let resolveClosed;
   const closed = new Promise(resolve => { resolveClosed = resolve; });
   const timer = createElapsedTimer({ onTick: value => { elapsed.textContent = `${formatElapsed(value)}${transferred ? ` · ${transferred.toLocaleString()} bytes` : ""}`; } });
@@ -55,10 +55,9 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
     close.disabled = value; stop.hidden = !value; stop.disabled = false;
   }
   async function refresh() {
-    if (polling) return;
-    polling = true;
-    try { const state = await requestJson(base); await onStatus(state); await onActivity(state); return state; }
-    finally { polling = false; }
+    const state = await requestJson(base);
+    await onStatus(state);
+    await onActivity(state);
   }
   async function perform(kind) {
     if (busy) return;
@@ -72,7 +71,10 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
     setBusy(true); transferred = 0; error.textContent = ""; browserLink.hidden = true;
     status.textContent = kind === "upload" ? "Uploading COPY data…" : "Downloading COPY data…";
     controller = new AbortController(); timer.start();
-    poll = setInterval(() => { refresh().catch(() => {}); }, 1000);
+    poll = setInterval(() => {
+      if (polling || document.hidden) return;
+      polling = refresh().catch(() => {}).finally(() => { polling = null; });
+    }, 1000);
     try {
       if (kind === "upload") {
         const ticket = await requestJson(`${base}/copy/uploads`, { method: "POST", body: { sql, commitMode }, signal: controller.signal });
@@ -80,7 +82,8 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
           method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: file.files[0],
           credentials: "same-origin", signal: controller.signal,
         }));
-        const result = await response.json(); transferred = file.files[0].size; await onStatus(result);
+        await response.json();
+        transferred = file.files[0].size;
         status.textContent = "COPY upload completed.";
       } else if (writable) {
         const response = await fetch(`${base}/copy/download`, {
@@ -98,8 +101,12 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       error.textContent = failure.name === "AbortError" ? "COPY transfer interrupted. Check the session status before continuing." : failure.message;
       onError(failure);
     } finally {
-      clearInterval(poll); poll = null; timer.stop(); controller = null; browserLink.hidden = true; setBusy(false);
+      clearInterval(poll); poll = null; timer.stop(); controller = null; browserLink.hidden = true; stop.hidden = true;
+      // A progress sample may predate completion. Always finish on a fresh
+      // session view before enabling another transfer.
+      await polling;
       await refresh().catch(failure => { error.textContent += ` Could not refresh session status: ${failure.message}`; });
+      setBusy(false);
     }
   }
   async function browserDownload() {
