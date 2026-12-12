@@ -7,6 +7,7 @@ import json
 import time
 
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.metadata.database import MetadataConnectionFactory
 
 
 def _lock_identity(cursor):
@@ -202,6 +203,8 @@ class AuthStore:
             return grants
 
     def query(self, sql, parameters=()):
+        if isinstance(self.factory, MetadataConnectionFactory):
+            return self.factory.query_auth(sql, parameters)
         with self.factory() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(sql,parameters)
