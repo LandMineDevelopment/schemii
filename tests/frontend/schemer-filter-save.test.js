@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { dashboardUpdate } from '../../src/schemii/schemer/web/dashboard-state.js';
-import { appliedFilterSummary } from '../../src/schemii/schemer/web/filter-summary.js';
+import { DashboardStreams } from '../../src/schemii/schemer/web/dashboard-streams.js';
+import { summaryOf, viewerRequestSelections } from '../../src/schemii/schemer/web/dashboard-refresh.js';
+import { lostAccess } from '../../src/schemii/schemer/web/result-cache.js';
+import { appliedFilterSummary, createSlicerDraft, missingValues } from '../../src/schemii/schemer/web/filter-summary.js';
 
 const source = readFileSync(new URL('../../src/schemii/schemer/web/studio.js', import.meta.url), 'utf8');
 const deferred = () => {
@@ -40,7 +43,8 @@ function fixture({ useSlicers = false } = {}) {
   ] } };
   const context = vm.createContext({
     document, window: { addEventListener() {} }, structuredClone, URLSearchParams,
-    element, dashboardUpdate, appliedFilterSummary, currentAccount: () => new Promise(() => {}),
+    DashboardStreams, createTileGrid: () => ({}), summaryOf, viewerRequestSelections, lostAccess, AbortController,
+    element, dashboardUpdate, appliedFilterSummary, createSlicerDraft, missingValues, currentAccount: () => new Promise(() => {}),
     disposeSelects() {}, renderParameterValues(_, controls) { context.controls = controls; },
     createProductAssistant: () => ({}), CacheBudget: class {}, initializeUi() {}, installProductNavigation() {},
     createIconButton: ({ label }) => element('button', { text: label }),
@@ -233,7 +237,7 @@ test('Apply saves a snapshot and leaves newer filter edits in place for the next
   assert.equal(f.context.controls, controls);
   assert.equal(f.value(), 'South');
   assert.equal(f.dirty(), true);
-  assert.deepEqual(f.summary(), ['Applied', 'required: North', 'Unapplied changes']);
+  assert.deepEqual(f.summary(), ['Applied', 'Filter: North', 'Unapplied changes']);
   assert.equal(f.ids.get('apply-slicers').disabled, false);
   assert.match(f.ids.get('slicer-status').textContent, /Apply/);
   assert.equal(f.renders.includes('run'), false);
@@ -243,7 +247,7 @@ test('Apply saves a snapshot and leaves newer filter edits in place for the next
   assert.equal(f.writes[1].body.selections.required.values.region, 'South');
   f.resolve(1); await latest;
   assert.equal(f.dirty(), false);
-  assert.deepEqual(f.summary(), ['Applied', 'required: South']);
+  assert.deepEqual(f.summary(), ['Applied', 'Filter: South']);
   assert.equal(f.renders.filter(render => render === 'run').length, 1);
 });
 
@@ -258,13 +262,13 @@ test('a failed Apply retains the latest draft, saved summary and revision for ex
   assert.equal(f.ids.get('apply-slicers').disabled, false);
   assert.equal(f.value(), 'South');
   assert.equal(f.dirty(), true);
-  assert.deepEqual(f.summary(), ['Applied', 'required: HQ', 'Unapplied changes']);
+  assert.deepEqual(f.summary(), ['Applied', 'Filter: HQ', 'Unapplied changes']);
   assert.equal(f.renders.includes('run'), false);
   const retry = f.apply();
   assert.equal(f.writes[1].body.expectedRevision, 7);
   assert.equal(f.writes[1].body.selections.required.values.region, 'South');
   f.resolve(1); await retry;
-  assert.deepEqual(f.summary(), ['Applied', 'required: South']);
+  assert.deepEqual(f.summary(), ['Applied', 'Filter: South']);
   assert.equal(f.notices.at(-1), '');
 });
 
@@ -294,7 +298,7 @@ test('viewer Apply still updates the local dashboard without a write', async () 
   f.change('Branch');
   await f.apply();
   assert.equal(f.writes.length, 0);
-  assert.deepEqual(f.summary(), ['Applied', 'required: Branch']);
+  assert.deepEqual(f.summary(), ['Applied', 'Filter: Branch']);
   assert.equal(f.dirty(), false);
   assert.equal(f.renders.at(-1), 'run');
 });

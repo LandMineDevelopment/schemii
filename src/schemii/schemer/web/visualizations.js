@@ -1,15 +1,15 @@
 import { element } from '#common/dom.js';
 import { createResultGrid } from './scroll-results.js';
 import { dimensionLabel, lineSeries, linePath } from './chart-dimensions.js';
-import { barGroups, dimensionName, barMeasureName } from './bar-series.js';
+import { barColor, barGroups, dimensionName, barMeasureName } from './bar-series.js';
 import { chartPreview } from './chart-preview.js';
 import { timeSeries } from './time-analysis.js';
 import { markSelection } from './dashboard-state.js';
 import { repetitionNotice } from '#model/repetition.js';
-const colors = ['#f4b942', '#65a9ff', '#9b82f4', '#71d49a', '#f36b74', '#55c5c2'];
+const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 const label = value => value === null ? 'NULL' : String(value);
 const numeric = value => value !== null && value !== '' && Number.isFinite(Number(value));
-const format = value => numeric(value) ? new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format(Number(value)) : label(value);
+const format = value => numeric(value) ? number.format(Number(value)) : label(value);
 function svg(tag, attributes = {}) {
   const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, String(value));
@@ -19,8 +19,14 @@ function actionable(node, text, callback) {
   if (!callback) return;
   node.setAttribute('tabindex', '0'); node.setAttribute('role', 'button'); node.setAttribute('aria-label', text);
   node.classList.add('drill-mark');
-  node.onclick = event => { event.stopPropagation(); callback(); };
-  node.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); callback(); } };
+  function select(event) {
+    event.stopPropagation();
+    node.closest('.expanded-chart-body')?.querySelector('[aria-pressed=true]')?.removeAttribute('aria-pressed');
+    node.setAttribute('aria-pressed', 'true');
+    callback();
+  }
+  node.onclick = select;
+  node.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(event); } };
 }
 export function renderVisualization(host, tile, result, { onDrill, compact = false, modelId } = {}) {
   const fullResult = result;
@@ -37,11 +43,16 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
     if (focusLabel) [...host.querySelectorAll('select')].find(node => node.getAttribute('aria-label') === focusLabel)?.focus();
   };
   host.replaceChildren();
+  if (!result.rows.length) {
+    const text = result.loading ? 'Waiting for the first rows…' : result.error ? result.error
+      : result.limitReached ? 'No rows fit in this preview.' : 'No matching rows for these slicers and filters.';
+    host.append(element('p', { className: 'empty-state', text }));
+    return;
+  }
   const repetition = repetitionNotice(result?.plan, { modelId });
   if (repetition) host.append(repetition);
   if (result.visualTruncated) host.append(element('p', { className: 'chart-partial-notice', text: `Chart shows the first ${result.rows.length} of ${result.cachedRows} cached groups. Export cached rows or download full results to see more.` }));
   if (!['detail', 'aggregate', 'kpi'].includes(tile.kind) && (result?.loading || result?.limitReached || result?.error || result?.visualTruncated)) host.append(element('p', { className: 'chart-partial-notice', text: tile.kind === 'donut' ? 'Partial result · percentages reflect displayed groups only.' : 'Partial result · showing received groups.' }));
-  if (!result?.rows.length) { host.append(element('p', { className: 'empty-state', text: result?.loading ? 'Waiting for the first rows…' : result?.error ? 'The query did not complete.' : 'No matching rows for these slicers and filters.' })); return; }
   const drill = (row, index) => onDrill && index !== null ? () => onDrill(markSelection(tile, row, index)) : null;
   if (tile.kind === 'detail' || tile.kind === 'aggregate') {
     const grid = createResultGrid(result, (tr, rowIndex) => {
@@ -72,7 +83,7 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
   const lines = tile.kind === 'line' ? lineSeries(tile, result, series) : null;
   (lines?.series || series).forEach(({ column, label: name }, index) => {
     const item = element('span', { text: name || result.columns[column]?.name || `Measure ${index + 1}` });
-    item.style.setProperty('--series-color', colors[index % colors.length]); legend.append(item);
+    item.style.setProperty('--series-color', barColor(index)); legend.append(item);
   });
   if (tile.kind === 'bar') {
     const groupIndex = Math.min(Math.max(0, Number(host.dataset.barGroupIndex) || 0), tile.dimensions.length - 1);
@@ -121,32 +132,51 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
       }
       chart.append(group);
     }
+    if (compact && (grouped.groups.length > 5 || grouped.groups.length * grouped.series.length > 5)) {
+      toolbar.append(element('span', { className: 'chart-overflow', text: 'Scroll for more ↓' }));
+    }
+    if (!multidimensional && series.length === 1) {
+      const axis = element('div', { className: 'bar-axis', attrs: { 'aria-hidden': 'true' } });
+      const ticks = min === max ? [0] : [min, (min + max) / 2, max];
+      axis.append(...ticks.map(value => element('span', { text: format(value) })));
+      chart.append(axis);
+    }
     host.append(header, chart); return;
   }
   if (tile.kind === 'line') {
-    const width = compact ? Math.max(360, lines.axis.length * 28) : Math.max(760, lines.axis.length * 40), height = compact ? 270 : 450, pad = compact ? 34 : 52;
+    const width = compact ? Math.max(310, lines.axis.length * 34) : Math.max(680, lines.axis.length * 48), height = compact ? 200 : 450, pad = compact ? 45 : 68;
     const values = result.rows.flatMap(row => series.map(({ column }) => row[column])).filter(numeric).map(Number);
     const low = values.reduce((a, b) => Math.min(a, b), 0), high = values.reduce((a, b) => Math.max(a, b), 1), span = high - low || 1;
     const chart = svg('svg', { viewBox: `0 0 ${width} ${height}`, preserveAspectRatio: 'none', class: 'line-chart', role: 'img', 'aria-label': tile.title });
     chart.style.minWidth = `${width}px`;
-    const x = index => pad + index / Math.max(1, lines.axis.length - 1) * (width - pad * 2);
+    const x = index => lines.axis.length === 1 ? width / 2 : pad + index / (lines.axis.length - 1) * (width - pad * 2);
     const y = n => height - pad - (n - low) / span * (height - pad * 2);
     for (let i = 0; i <= 4; i++) {
       const value = low + span * i / 4;
       chart.append(svg('line', { x1: pad, x2: width - pad, y1: y(value), y2: y(value), class: 'chart-gridline' }));
-      const text = svg('text', { x: pad - 8, y: y(value) + 4, 'text-anchor': 'end' }); text.textContent = format(value); chart.append(text);
+      const text = svg('text', { x: pad - 6, y: y(value) + 4, 'text-anchor': 'end' });
+      text.textContent = format(value).length > 6 ? value.toExponential(1) : format(value);
+      chart.append(text);
     }
     lines.series.forEach(({ column, drill: measureIndex, points, label: name }, seriesIndex) => {
       const path = linePath(points, column, x, y);
-      chart.append(svg('path', { d: path, fill: 'none', stroke: colors[seriesIndex % colors.length], 'stroke-width': 2.5 }));
+      chart.append(svg('path', { d: path, fill: 'none', stroke: barColor(seriesIndex), 'stroke-width': 2.5 }));
       points.forEach(({ row, index }) => {
         if (!numeric(row[column])) return;
-        const point = svg('circle', { cx: x(index), cy: y(Number(row[column])), r: compact ? 4 : 6, fill: colors[seriesIndex % colors.length] });
+        const point = svg('circle', { cx: x(index), cy: y(Number(row[column])), r: compact ? 4 : 6, fill: barColor(seriesIndex) });
         const title = svg('title'); title.textContent = `${dimensionLabel(tile, row)} · ${name}: ${format(row[column])}`; point.append(title);
         actionable(point, title.textContent, drill(row, measureIndex)); chart.append(point);
       });
     });
-    lines.axis.forEach((value, index) => { if (index % Math.max(1, Math.ceil(lines.axis.length / 6)) !== 0) return; const text = svg('text', { x: x(index), y: height - 17, 'text-anchor': 'middle' }); text.textContent = label(value).slice(0, 18); chart.append(text); });
+    const stride = Math.max(1, Math.ceil(lines.axis.length / (compact ? 4 : 6)));
+    lines.axis.forEach((value, index) => {
+      if (index % stride !== 0) return;
+      const text = svg('text', { x: x(index), y: height - 17, 'text-anchor': 'middle' });
+      const limit = compact ? 9 : 15;
+      text.textContent = label(value).length <= limit ? label(value) : label(value).slice(0, limit - 1) + '…';
+      const title = svg('title'); title.textContent = label(value); text.append(title);
+      chart.append(text);
+    });
     host.append(legend, chart); return;
   }
   if (tile.kind === 'donut') {
@@ -160,14 +190,14 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
     result.rows.forEach((row, index) => {
       const fraction = values[index] / total;
       if (fraction > 0) {
-        const mark = svg('circle', { cx: 150, cy: 150, r: radius, fill: 'none', stroke: colors[index % colors.length], 'stroke-width': 42, 'stroke-dasharray': `${fraction * circumference} ${circumference}`, 'stroke-dashoffset': -offset * circumference, transform: 'rotate(-90 150 150)' });
+        const mark = svg('circle', { cx: 150, cy: 150, r: radius, fill: 'none', stroke: barColor(index), 'stroke-width': 42, 'stroke-dasharray': `${fraction * circumference} ${circumference}`, 'stroke-dashoffset': -offset * circumference, transform: 'rotate(-90 150 150)' });
         const title = svg('title'); title.textContent = `${dimensionLabel(tile, row)}: ${format(row[column])}`; mark.append(title); actionable(mark, title.textContent, drill(row, measureIndex)); chart.append(mark);
       }
       offset += fraction;
       const entry = element('div', { className: 'donut-entry', text: `${dimensionLabel(tile, row)} · ${format(row[column])} · ${(fraction * 100).toFixed(1)}%` });
-      entry.style.setProperty('--series-color', colors[index % colors.length]); actionable(entry, entry.textContent, drill(row, measureIndex)); entries.append(entry);
+      entry.style.setProperty('--series-color', barColor(index)); actionable(entry, entry.textContent, drill(row, measureIndex)); entries.append(entry);
     });
-    const text = svg('text', { x: 150, y: 156, 'text-anchor': 'middle', class: 'donut-total' }); text.textContent = format(total); chart.append(text);
+    const text = svg('text', { x: 150, y: 156, 'text-anchor': 'middle', class: 'donut-total' }); text.textContent = result.limitReached || result.loading || result.error || result.visualTruncated ? 'Preview' : format(total); chart.append(text);
     host.append(element('div', { className: 'donut-layout' }, [chart, entries]));
   }
 }

@@ -79,17 +79,17 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
     if (!tabs.some(([id]) => id === tab)) tab = 'fields';
     for (const [id, label] of tabs) {
       const button = element('button', { type: 'button', className: 'ui-button', text: label, attrs: { role: 'tab', 'aria-selected': id === tab, 'aria-controls': `tile-${id}-pane` } });
-      button.onclick = () => { tab = id; render(); }; tabbar.append(button);
+      button.onclick = () => { tab = id; render(); tabbar.querySelector('[aria-selected=true]').focus(); }; tabbar.append(button);
     }
     body.id = `tile-${tab}-pane`; body.setAttribute('role', 'tabpanel');
     if (tab === 'fields') {
       if (current.kind === 'detail') body.append(element('p', { className: 'hint', text: 'Return raw joined rows using these columns. No grouping or aggregation is applied.' }), fieldList('Detail columns', 'detailFields'));
       else {
-        body.append(element('p', { className: 'hint', text: current.kind === 'aggregate' ? 'Dimensions become GROUP BY columns. Measures calculate one value per group.' : current.kind === 'kpi' ? 'Choose one measure across all matching records.' : current.kind === 'line' ? 'The first dimension is the horizontal axis; remaining dimensions define separate lines for each measure. Move dimensions to change their roles. Put the date first for time trends. Missing points break lines.' : current.kind === 'donut' ? 'Choose one or more dimensions and one numeric measure. Each complete dimension combination becomes a slice.' : 'Choose one or more dimensions and numeric measures. The first dimension groups the bars; remaining dimensions become colored series. Move dimensions to set the default grouping.' }));
+        body.append(element('p', { className: 'hint', text: current.kind === 'aggregate' ? 'Dimensions become GROUP BY columns. Measures calculate one value per group.' : current.kind === 'kpi' ? 'Choose one measure across all matching records.' : current.kind === 'line' ? 'The first dimension is the horizontal axis; remaining dimensions define separate lines for each measure. Move dimensions to change their roles. Put the date first for time trends. Missing points break lines.' : current.kind === 'donut' ? 'Choose one or more dimensions and one numeric measure. Each complete dimension combination becomes a slice.' : 'Choose one or more dimensions and numeric measures. The first dimension groups the bars. Additional dimensions define the series.' }));
         if (current.kind !== 'kpi') body.append(fieldList('Dimensions', 'dimensions'));
         body.append(fieldList('Measures', 'measures', true));
       }
-      body.append(element('p', { className: 'hint', text: 'Results stream automatically into a bounded browser cache. Scroll to browse received rows or groups; scrolling does not run another query. Previews stop at row or memory limits, and charts may display fewer groups. Refresh runs the query again. Expand a tile and choose Download full results to run the full query against a fresh snapshot.' }));
+      body.append(element('p', { className: 'hint', text: 'Results stream automatically into a bounded browser cache. Previews stop at row or memory limits. Browse locally, scrolling does not run another query. Refresh runs the query again. Choose Download full results to run the full query against a fresh snapshot.' }));
 
     } else if (tab === 'filters') {
       const parameters = element('section'), filters = element('section'); body.append(parameters, filters);
@@ -115,7 +115,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
     finally { pending = false; save.disabled = false; body.inert = false; }
   };
   dialog.append(element('header', { className: 'ui-dialog__head' }, [element('h2', { text: 'Configure tile' }), icon('close', 'Close tile editor', close)]),
-    element('div', { className: 'tile-basics' }, [element('label', { className: 'stack' }, ['Title', name]), type]), tabbar, body,
+    element('div', { className: 'tile-basics' }, [element('label', { className: 'stack' }, ['Title', name]), element('div', { className: 'stack' }, ['Analytics view', type])]), tabbar, body,
     element('footer', { className: 'ui-dialog__actions' }, [error, element('button', { type: 'button', className: 'ui-button', text: 'Cancel', attrs: { id: 'cancel-tile-edit' } }), save]));
   dialog.querySelector('#cancel-tile-edit').onclick = close;
   dialog.oncancel = event => { event.preventDefault(); close(); };

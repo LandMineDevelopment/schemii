@@ -33,3 +33,14 @@ export function staleModelMessage(canEdit) {
     ? 'The source model changed. Update this dashboard after reviewing the model in Schemoo.'
     : 'This report needs an update from its owner. Ask them to update the dashboard, then refresh it here.';
 }
+
+export function summaryOf({ id, name, tiles }) {
+  return { id, name, tileCount: tiles.length };
+}
+
+// Only a confirmed author save may carry an existing result into the revision
+// it just created. A context read (even of the same ID) always starts clean.
+export function sameQuery(previous, next) {
+  const query = ({ title, kind, ...fields }) => [kind === 'detail', fields];
+  return JSON.stringify(query(previous)) === JSON.stringify(query(next));
+}

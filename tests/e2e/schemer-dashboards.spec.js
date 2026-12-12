@@ -65,7 +65,7 @@ async function mock(page, { emptySlicers = false, chartTypes = false, manyBars =
     const request = route.request(), url = new URL(request.url()), body = request.headers()['content-type']?.includes('application/x-www-form-urlencoded') ? JSON.parse(new URLSearchParams(request.postData()).get('payload')) : request.postDataJSON();
     let response;
     if (url.pathname.startsWith('/api/v1/auth/')) { await route.fallback(); return; }
-    if (url.pathname === `/api/v1/schemer/dashboards/${dashboardId}/context`) response = { model: fixture.model, catalog: fixture.catalog, permissions: { edit: true, export: true, drill: true } };
+    if (url.pathname === `/api/v1/schemer/dashboards/${dashboardId}/context`) response = { dashboard: fixture.dashboard, model: fixture.model, catalog: fixture.catalog, permissions: { edit: true, export: true, drill: true } };
     else if (url.pathname === '/api/v1/schemoo/models') response = { models: [fixture.model] };
     else if (url.pathname === `/api/v1/schemoo/models/${modelId}`) response = fixture.model;
     else if (url.pathname === '/api/v1/schemoo/catalog') response = fixture.catalog;
@@ -87,6 +87,9 @@ async function mock(page, { emptySlicers = false, chartTypes = false, manyBars =
         await route.fulfill({ status: 200, contentType: 'application/x-ndjson', body: framesFor([tile], body.selection) }); return;
       }
     } else response = {};
+    if (url.searchParams.get('summary') === 'true') {
+      response.dashboards = response.dashboards.map(({ id, name, tiles }) => ({ id, name, tileCount: tiles.length }));
+    }
     await route.fulfill({ status: 200, json: response });
   });
   return { fixture, requests, errors };
@@ -182,9 +185,9 @@ test('a failed model reload hides the previous applied filter summary', async ({
   const { errors } = await mock(page);
   await page.goto('/schemer');
   await expect(page.locator('#filter-summary')).toContainText('Organization: HQ');
-  await page.route(`**/api/v1/schemer/dashboards/${dashboardId}/context`, route => route.fulfill({ status: 503, json: { error: { message: 'Model unavailable' } } }));
+  await page.route(`**/api/v1/schemer/dashboards/${dashboardId}/context?includeDashboard=true`, route => route.fulfill({ status: 503, json: { error: { message: 'Model unavailable' } } }));
   await page.locator('.dashboard-link').click();
-  await expect(page.locator('#tile-grid')).toContainText('The source model could not be loaded');
+  await expect(page.locator('#notice')).toContainText('The source model could not be loaded');
   await expect(page.locator('#filter-summary')).toBeHidden();
   await expect(page.locator('#slicer-panel')).toBeHidden();
   await expect(page.getByRole('button', { name: 'Filters', exact: true })).toHaveAttribute('aria-expanded', 'false');
@@ -252,12 +255,14 @@ test('dashboard creators expose optional model filters and viewers explicitly ac
   expect(errors).toEqual([]);
 });
 
-test('square tiles expand into chart, SQL, and correctly filtered paged detail rows', async ({ page }) => {
+test('report tiles expand into chart, SQL, and correctly filtered paged detail rows', async ({ page }) => {
   const { requests, errors } = await mock(page);
   await page.goto('/schemer');
   const tile = page.locator('.analytics-tile');
   await expect(tile).toContainText('2 groups');
-  const box = await tile.boundingBox(); expect(Math.abs(box.width - box.height)).toBeLessThan(2);
+  const box = await tile.boundingBox();
+  expect(box.width).toBeGreaterThan(280);
+  expect((await tile.locator('.tile-body').boundingBox()).height).toBeGreaterThan(120);
   await tile.getByRole('heading', { name: 'Positions by org' }).click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true }); await expect(expanded).toBeVisible();
   await expanded.getByRole('button', { name: 'HQ: 3. View records', exact: true }).click();
@@ -357,10 +362,12 @@ test('removing a grouped date clears its time settings', async ({ page }) => {
 });
 
 test('every tile editor explains bounded streaming without an ineffective batch control', async ({ page }) => {
-  const { fixture, errors } = await mock(page, { chartTypes: true });
+  const { fixture, errors, requests } = await mock(page, { chartTypes: true });
   await page.goto('/schemer');
   await expect(page.locator('.analytics-tile')).toHaveCount(6);
 
+  await expect(page.locator('.tile-status').filter({ hasText: 'complete' })).toHaveCount(6);
+  const initial = requests.length;
   for (const tile of [...fixture.dashboard.tiles]) {
     await page.getByRole('button', { name: `Edit ${tile.title}`, exact: true }).click();
     const editor = page.getByRole('dialog', { name: 'Configure analytics tile' });
@@ -377,11 +384,12 @@ test('every tile editor explains bounded streaming without an ineffective batch 
     const saved = fixture.dashboard.tiles.find(saved => saved.id === tile.id);
     expect(saved.title).toBe(`${tile.title} updated`);
     expect(saved.limit).toBe(tile.limit);
+    expect(requests).toHaveLength(initial);
   }
   expect(errors).toEqual([]);
 });
 
-test('all supported tile views render in a responsive square grid', async ({ page }, testInfo) => {
+test('all supported tile views render in a responsive report grid', async ({ page }, testInfo) => {
   const { errors } = await mock(page, { chartTypes: true });
   await page.goto('/schemer');
   await expect(page.locator('.analytics-tile')).toHaveCount(6);
@@ -389,7 +397,10 @@ test('all supported tile views render in a responsive square grid', async ({ pag
   await expect(page.locator('.tile-status').filter({ hasText: 'Running' })).toHaveCount(0);
   await expect(page.locator('.tile-error')).toHaveCount(0);
   await expect(page.locator('.line-chart')).toHaveCount(1); await expect(page.locator('.donut-chart')).toHaveCount(1);
-  for (const tile of await page.locator('.analytics-tile').all()) { const box = await tile.boundingBox(); expect(Math.abs(box.width - box.height)).toBeLessThan(2); }
+  for (const tile of await page.locator('.analytics-tile').all()) {
+    expect((await tile.boundingBox()).width).toBeGreaterThan(220);
+    expect((await tile.locator('.tile-body').boundingBox()).height).toBeGreaterThan(120);
+  }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath('dashboard.png'), fullPage: true });
   expect(errors).toEqual([]);
@@ -518,7 +529,7 @@ test('cached CSV browser download preserves JSON object and array cells', async 
   const { errors } = await mock(page, { jsonCells: true });
   await page.goto('/schemer');
   const tile = page.locator('.analytics-tile');
-  await expect(tile.locator('.tile-status')).toContainText('1 rows cached');
+  await expect(tile.locator('.tile-status')).toContainText('1 row cached');
   await tile.getByRole('heading', { name: 'Positions by org' }).click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
   await expect(expanded.getByRole('button', { name: 'Export cached rows as CSV' })).toBeVisible();
@@ -689,7 +700,7 @@ test('large dimension legends scroll while compact plots stay visible and result
     if (kind === 'donut') {
       await tile.locator('.tile-body').evaluate(node => { node.scrollTop = node.scrollHeight; });
       const legend = await tile.locator('.donut-legend').boundingBox();
-      const status = await tile.locator('.stream-progress').boundingBox();
+      const status = await tile.locator('.tile-footer').boundingBox();
       expect(status.y).toBeGreaterThanOrEqual(legend.y + legend.height);
     }
   }

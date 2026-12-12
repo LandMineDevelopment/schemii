@@ -1,0 +1,153 @@
+import { CacheBudget, DashboardResultGroup, ResultCache, lostAccess, readResultStream } from './result-cache.js';
+import { sameQuery } from './dashboard-refresh.js';
+
+const MAX_DRILLS = 16;
+const tileUrl = (view, id) => `${view.url}/tiles/${encodeURIComponent(id)}`;
+
+function exportRows(view, id, selection) {
+  const form = document.createElement('form');
+  form.method = 'POST'; form.action = `${tileUrl(view, id)}/export`; form.target = '_blank';
+  const input = document.createElement('input');
+  input.type = 'hidden'; input.name = 'payload';
+  input.value = JSON.stringify({ ...view.body, selection });
+  form.append(input); document.body.append(form); form.submit(); form.remove();
+}
+
+// One in-memory view. Never index results by URL alone or persist them across
+// a new context, selection, session or permission boundary.
+export class DashboardStreams {
+  constructor({ changed, running, denied, busy }) {
+    Object.assign(this, { changed, running, denied, busy });
+    this.main = new Map();
+    this.drills = new Map();
+    this.active = new Set();
+    this.budget = new CacheBudget();
+  }
+  stop(keep = false) {
+    void this.group?.close();
+    this.group = null;
+    for (const cache of this.main.values()) {
+      if (keep) void cache.close();
+      else cache.dispose();
+    }
+    if (!keep) this.main.clear();
+    for (const [key, cache] of this.drills) {
+      if (keep && cache.complete) continue;
+      cache.dispose();
+      this.drills.delete(key);
+    }
+    this.active.clear();
+    this.running(false);
+    if (!keep) this.view = null;
+  }
+  // Reconcile only on successful PUT, never on tentative editor changes.
+  saved(previous, view) {
+    const old = this.view;
+    if (!old) return;
+    const next = view.dashboard;
+    if (old.dashboard !== previous || previous.id !== next.id || previous.modelId !== next.modelId
+      || previous.modelRevision !== next.modelRevision || !view.permissions.edit
+      || JSON.stringify(previous.optionalFilters) !== JSON.stringify(next.optionalFilters)
+      || JSON.stringify(old.body.selections) !== JSON.stringify(view.body.selections)) {
+      this.stop();
+      return;
+    }
+    void this.group?.close();
+    this.group = null;
+    const tiles = new Map(next.tiles.map(tile => [tile.id, tile]));
+    for (const tile of previous.tiles) {
+      const cache = this.main.get(tile.id);
+      if (!cache) continue;
+      if (!cache.complete || cache.error || cache.limitReached || !tiles.has(tile.id) || !sameQuery(tile, tiles.get(tile.id))) {
+        this.remove(tile.id);
+      }
+    }
+    for (const cache of this.drills.values()) cache.dispose();
+    this.drills.clear();
+    this.view = view;
+  }
+  remove(id) {
+    const cache = this.main.get(id);
+    this.main.delete(id);
+    this.group?.listeners.delete(id);
+    cache?.dispose();
+    this.active.delete(cache);
+    for (const [key, drill] of this.drills) {
+      if (drill.tileId === id) { drill.dispose(); this.drills.delete(key); }
+    }
+    this.running(this.active.size > 0);
+  }
+  async all(view) {
+    this.stop();
+    this.view = view;
+    const group = new DashboardResultGroup({
+      start: (emit, signal) => readResultStream(`${view.url}/executions/stream`, view.body, emit, signal),
+    });
+    this.group = group;
+    try {
+      await Promise.all(view.dashboard.tiles.map(tile => this.run(view, tile, group)));
+    } finally {
+      group.listeners.clear();
+      if (this.group === group) this.group = null;
+    }
+  }
+  async run(view, tile, group = null) {
+    if (!group && this.view?.dashboard !== view.dashboard) {
+      this.stop();
+      this.view = view;
+    }
+    this.remove(tile.id);
+    const cache = this.create(tile, null, group);
+    this.main.set(tile.id, cache);
+    this.active.add(cache);
+    this.running(true);
+    try { await cache.loadMore(); }
+    finally {
+      if (this.active.delete(cache)) this.running(this.active.size > 0);
+    }
+  }
+  create(tile, selection, group = null) {
+    const view = this.view, id = tile.id;
+    const cache = new ResultCache({
+      pageSize: tile.limit, budget: this.budget,
+      start: (emit, signal) => group ? group.tile(id, emit)
+        : readResultStream(`${tileUrl(view, id)}/executions/stream`, { ...view.body, selection }, frame => {
+          if (frame.type === 'start') emit({ ...frame, plan: frame.tiles.find(item => item.tileId === id)?.plan });
+          else emit(frame);
+        }, signal),
+      onChange: () => {
+        if (lostAccess(cache.failure)) { this.denied(cache.failure); return; }
+        if (cache.failure?.busy) this.busy(cache.failure, group ? null : id, selection);
+        if (!selection) this.changed(id);
+      },
+    });
+    cache.tileId = id;
+    if (view.permissions.export) cache.download = () => {
+      if (!cache.disposed && this.view?.permissions.export) exportRows(this.view, id, selection);
+    };
+    return cache;
+  }
+  drill(tile, selection, refresh = false) {
+    const key = JSON.stringify([tile.id, selection]);
+    let cache = this.drills.get(key);
+    this.drills.delete(key);
+    if (refresh) { cache?.dispose(); cache = null; }
+    if (!cache) {
+      // Bound all entries, including empty responses and failures which never
+      // consume the shared row budget.
+      if (this.drills.size >= MAX_DRILLS) {
+        const oldest = this.drills.keys().next().value;
+        this.drills.get(oldest).dispose(); this.drills.delete(oldest);
+      }
+      cache = this.create(tile, selection);
+    }
+    this.drills.set(key, cache);
+    return cache;
+  }
+  hideDrill(cache) {
+    if (!cache?.loading) return;
+    for (const [key, entry] of this.drills) {
+      if (cache === entry) { this.drills.delete(key); cache.dispose(); }
+    }
+  }
+}
