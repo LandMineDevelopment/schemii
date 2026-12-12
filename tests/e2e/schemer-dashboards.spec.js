@@ -10,7 +10,7 @@ function fixtures() {
   const dashboard = { id: dashboardId, revision: 1, modelId, modelRevision: 1, name: 'Workforce overview', optionalFilters: [], selections: { organization: { alternativeId: 'choose', values: { org: 'HQ' } } }, tiles: [tile] };
   return { model, dashboard, catalog: { connectionId: model.connectionId, connectionRevision: 1, tables: [{ name: 'personnel', columns: [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }, { name: 'org', dataType: 'text' }, { name: 'hired_at', dataType: 'date' }] }], relationships: [] } };
 }
-async function mock(page, { emptySlicers = false, chartTypes = false, manyBars = false, aggregationWarning = false, manyRows = false, modelRevision = 1, optionalFilter = false, capped = false, streamError = false, emptyRows = false, multidimensional = false, jsonCells = false } = {}) {
+async function mock(page, { permissions = { edit: true, export: true, drill: true }, emptySlicers = false, chartTypes = false, manyBars = false, aggregationWarning = false, manyRows = false, modelRevision = 1, optionalFilter = false, capped = false, streamError = false, emptyRows = false, multidimensional = false, jsonCells = false } = {}) {
   const fixture = fixtures();
   fixture.model.revision = modelRevision;
   if (jsonCells) {
@@ -65,7 +65,7 @@ async function mock(page, { emptySlicers = false, chartTypes = false, manyBars =
     const request = route.request(), url = new URL(request.url()), body = request.headers()['content-type']?.includes('application/x-www-form-urlencoded') ? JSON.parse(new URLSearchParams(request.postData()).get('payload')) : request.postDataJSON();
     let response;
     if (url.pathname.startsWith('/api/v1/auth/')) { await route.fallback(); return; }
-    if (url.pathname === `/api/v1/schemer/dashboards/${dashboardId}/context`) response = { dashboard: fixture.dashboard, model: fixture.model, catalog: fixture.catalog, permissions: { edit: true, export: true, drill: true } };
+    if (url.pathname === `/api/v1/schemer/dashboards/${dashboardId}/context`) response = { dashboard: fixture.dashboard, model: fixture.model, catalog: fixture.catalog, permissions };
     else if (url.pathname === '/api/v1/schemoo/models') response = { models: [fixture.model] };
     else if (url.pathname === `/api/v1/schemoo/models/${modelId}`) response = fixture.model;
     else if (url.pathname === '/api/v1/schemoo/catalog') response = fixture.catalog;
@@ -407,6 +407,23 @@ test('all supported tile views render in a responsive report grid', async ({ pag
 });
 
 
+test('read-only charts keep a keyboard scroll stop between Close and the pane title', async ({ page }) => {
+  await mock(page, { manyBars: true, permissions: { edit: false, export: false, drill: false } });
+  await page.goto('/schemer');
+  await expect(page.locator('.tile-status')).toContainText('500 groups');
+  await page.locator('.analytics-tile').getByRole('heading').click();
+  const dialog = page.locator('.expanded-dialog');
+  const chart = dialog.getByRole('region', { name: 'Positions by org results' });
+  await dialog.getByRole('button', { name: 'Close expanded tile' }).press('Tab');
+  await expect(chart).toBeFocused();
+  await page.keyboard.press('PageDown');
+  await expect.poll(() => chart.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+  await page.keyboard.press('Tab');
+  await expect(dialog.locator('.pane-title').first()).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(chart).toBeFocused();
+});
+
 test('500-bar chart arrives eagerly and expanded views reuse every cached group', async ({ page }) => {
   const { requests, errors } = await mock(page, { manyBars: true });
   await page.goto('/schemer');
@@ -418,7 +435,7 @@ test('500-bar chart arrives eagerly and expanded views reuse every cached group'
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
   await expect(expanded.locator('.viewer-status').first()).toContainText('500 groups');
   const marks = expanded.locator('.drill-mark');
-  await expect(expanded.locator('.drill-mark[tabindex="0"]')).toHaveCount(1);
+  await expect(expanded.locator('.expanded-chart-body[tabindex="0"], .drill-mark[tabindex="0"]')).toHaveCount(1);
   await marks.first().press('End');
   await expect(marks.last()).toBeFocused();
   await page.keyboard.press('ArrowUp');

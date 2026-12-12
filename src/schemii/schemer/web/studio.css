@@ -243,6 +243,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
 .viewer-status.attention { color: var(--warning); }
 .viewer-status { display: block; text-wrap: balance; color: var(--muted); font-size: 12px; margin-top: 3px; }
 .expanded-chart-body { padding: 24px; }
+.expanded-chart-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
 .expanded-chart-body .line-chart { flex: none; height: min(52vh,450px); max-height: none; }
 .expanded-chart-body .donut-chart { height: min(50vh,400px); }
 .expanded-chart-body .donut-legend { max-height: 42vh; }

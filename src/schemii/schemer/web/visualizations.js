@@ -29,14 +29,21 @@ function actionable(node, text, callback) {
   node.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(event); } };
 }
 // Keep one tab stop per chart. The table viewport manages its cells separately.
-function chartNavigation() {
+function chartNavigation(viewport) {
+  // The scroll region owns the Tab stop until the chart renders a drillable
+  // mark. The displayed metric can change this even with the same permissions.
+  if (viewport) viewport.tabIndex = 0;
   const marks = [];
   let current;
   return (node, text, callback) => {
     if (!callback) return;
     actionable(node, text, callback);
     const index = marks.push(node) - 1;
-    if (!index) { current = node; node.tabIndex = 0; }
+    if (!index) {
+      if (viewport) viewport.tabIndex = -1;
+      current = node;
+      node.tabIndex = 0;
+    }
     node.onfocus = () => {
       current.tabIndex = -1;
       current = node;
@@ -98,7 +105,7 @@ export function renderVisualization(host, tile, result, { onDrill, compact = fal
     if (tile.timeAnalysis) host.append(element('p', { className: 'hint', text: 'Select a period’s base measure to see its contributing records. Comparison and running-total columns combine periods and do not drill through.' }));
     host.append(grid); return;
   }
-  const chartMark = chartNavigation();
+  const chartMark = chartNavigation(compact ? null : host);
   if (tile.kind === 'kpi') {
     const value = element('div', { className: 'kpi-value' }, [element('strong', { text: format(result.rows[0][0]) }), element('span', { text: result.columns[0].name })]);
     chartMark(value, 'View contributing records', drill(result.rows[0], 0)); host.append(value); return;

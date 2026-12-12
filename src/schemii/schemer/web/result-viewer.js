@@ -46,7 +46,7 @@ function gridInteractions(host, result) {
 export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill, retryAt, onRefresh, verifyExport, canExport = true, canDrill = true, canViewSql = true }) {
   const dialog = element('dialog', { className: 'expanded-dialog', attrs: { 'aria-label': tile.title } });
   const chartPane = element('section', { className: 'expanded-chart-pane' });
-  const chartBody = element('div', { className: 'expanded-chart-body' });
+  const chartBody = element('div', { className: 'expanded-chart-body', attrs: { role: 'region', 'aria-label': `${tile.title} results` } });
   const detailPane = element('section', { className: 'drill-pane', hidden: true });
   const detailBody = element('div', { className: 'drill-body' });
   const chartTitle = element('button', { type: 'button', className: 'pane-title', text: tile.title });
