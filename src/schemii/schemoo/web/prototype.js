@@ -45,6 +45,7 @@ let sourceAdditions = {tables:[],columns:[],relationships:[],initialized:false};
 const context = () => ({ model, draft, name: $("model-name").value.trim(), ready: Boolean(plan && model && !saving) });
 const loadDomainOptions = options => domainOptions(context(), options);
 const columnInspector = createColumnInspector({
+  refreshColumns: renderTableColumns,
   onChange: changed, onLoadDomain: loadDomainOptions, onOpenFilters: () => panel("filters"),
   onOpenBinding: (scope, link) => openContextFilter(scope, null, link),
 });
@@ -288,9 +289,12 @@ function editDerived(owner, existing, initial) {
   }});
 }
 function renderSelection() {
-  $("selection-inspector").hidden = false;
-  const host = $("selection-inspector"); disposeSelects(host); host.replaceChildren();
   const selectedNode = draft.nodes.find(n => n.id === selected?.node);
+  columnInspector.detachEditor(selectedNode?.id);
+  const host = $("selection-inspector");
+  host.hidden = false;
+  disposeSelects(host);
+  host.replaceChildren();
   $("table-inspector-title").textContent = selectedNode?.label || (selected?.edge ? "Relationship" : "Select a table");
   $("table-inspector-kind").textContent = selectedNode ? (isAlias(selectedNode) ? "TABLE ALIAS" : "MODEL TABLE") : "MODEL CONNECTION";
   $("alias-tools").hidden = Boolean(selected);

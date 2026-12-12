@@ -13,19 +13,27 @@ function icon(type, label, action) {
   return button;
 }
 
-export function createColumnInspector({ onChange, onLoadDomain, onOpenFilters, onOpenBinding }) {
+export function createColumnInspector({ onChange, onLoadDomain, onOpenFilters, onOpenBinding, refreshColumns }) {
   const expandedFilterColumns = new Set();
   let columnEditor = null;
 
-  function reset() {
+  function discardEditor() {
     if (columnEditor) disposeSelects(columnEditor.element);
     columnEditor = null;
+  }
+
+  function reset() {
+    discardEditor();
     expandedFilterColumns.clear();
   }
 
+  // Move a pending binding out of the old selection before its selects are destroyed.
+  function detachEditor(nextNodeId) {
+    if (columnEditor && columnEditor.nodeId === nextNodeId) columnEditor.element.remove();
+    else discardEditor();
+  }
+
   function render({ host, node, draft, catalog }) {
-    if (columnEditor?.nodeId !== node.id) { if (columnEditor) disposeSelects(columnEditor.element); columnEditor = null; }
-    columnEditor?.element.remove();
     host.replaceChildren(helpHeading("Exposed columns", "fields"), element("p", {className:"hint", text:"Hiding a field removes it from preview outputs. Check any filters that still use it."}));
     const exposed = new Set(exposedFields(draft, catalog).filter(f => f.table === node.id).map(f => f.column));
     for (const column of nodeColumns(draft, catalog, node)) {
@@ -48,14 +56,14 @@ export function createColumnInspector({ onChange, onLoadDomain, onOpenFilters, o
       expand.setAttribute("aria-expanded", String(!details.hidden));
       expand.setAttribute("aria-controls", details.id);
       function editBinding(binding) {
-        if (columnEditor) disposeSelects(columnEditor.element);
+        discardEditor();
         expandedFilterColumns.add(key);
         const editor = createColumnFilterEditor({
           draft, catalog, nodeId: node.id, column, binding, onLoadDomain, onChange, onOpenFilters,
-          onClose() { columnEditor = null; render({ host, node, draft, catalog }); },
+          onClose() { columnEditor = null; refreshColumns(); },
         });
         columnEditor = { nodeId: node.id, column: column.name, element: editor };
-        render({ host, node, draft, catalog });
+        refreshColumns();
         editor.scrollIntoView({ block: "nearest" });
       }
       const add = icon("add", `Add filter to ${node.label}.${column.name}`, () => editBinding());
@@ -87,5 +95,5 @@ export function createColumnInspector({ onChange, onLoadDomain, onOpenFilters, o
       host.append(row);
     }
   }
-  return { reset, render };
+  return { reset, detachEditor, render };
 }
