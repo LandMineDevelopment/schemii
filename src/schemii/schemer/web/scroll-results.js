@@ -1,9 +1,6 @@
 import { rowOrder } from './row-order.js';
-import { createDataGrid } from '#common/data-grid.js';
+import { appendDataGridRows, createDataGrid } from '#common/data-grid.js';
 import { element } from '#common/dom.js';
-
-export function scrollPosition(host) { const viewport = host.querySelector('.data-grid-viewport') || host; return { top: viewport.scrollTop, left: viewport.scrollLeft }; }
-export function restoreScroll(host, position) { const viewport = host.querySelector('.data-grid-viewport') || host; viewport.scrollTop = position.top; viewport.scrollLeft = position.left; viewport.dispatchEvent(new Event('scroll')); }
 
 /** Only a small window of cached rows enters the DOM, regardless of result size. */
 export function createResultGrid(result, decorate = () => {}) {
@@ -11,10 +8,17 @@ export function createResultGrid(result, decorate = () => {}) {
   viewport.classList.add('virtual-result-grid'); viewport.tabIndex = -1;
   viewport.setAttribute('aria-label', 'Cached report rows');
   const body = viewport.querySelector('tbody'), height = 34, windowSize = 100;
-  let previous = -1, order, activeRow = 0, activeColumn = 0;
+  const table = body.parentElement;
+  const batch = element('table', {}, [element('tbody')]);
+  const spacer = () => element('tr', { className: 'result-spacer', attrs: { 'aria-hidden': 'true' } },
+    [element('td', { attrs: { colspan: result.columns.length + 1 } })]);
+  const above = spacer(), below = spacer();
+  let first = 0, end = 0, count = 0, order, sortable = false;
+  let activeRow = 0, activeColumn = 0, activeCell;
   // Sort complete results by index so export, cell inspection and drill keep
   // the original row identity. A truncated preview cannot establish global order.
-  if (result.complete && !result.limitReached && !result.error && result.rows.length > 1) {
+  function enableSort() {
+    sortable = true;
     const headers = [...viewport.querySelectorAll('thead th')].slice(1);
     headers.forEach((header, column) => {
       const sort = element('button', { type: 'button', className: 'sort-column', attrs: { 'aria-label': 'Sort by ' + result.columns[column].name } });
@@ -26,36 +30,86 @@ export function createResultGrid(result, decorate = () => {}) {
         header.setAttribute('aria-sort', ascending ? 'ascending' : 'descending');
         order = rowOrder(result.rows, column, result.columns[column].dataType, ascending);
         activeRow = 0;
-        previous = -1; viewport.scrollTop = 0; draw();
+        viewport.scrollTop = 0;
+        body.replaceChildren();
+        first = end = 0;
+        draw();
       };
     });
   }
-  const spacer = size => { const tr = element('tr', { className: 'result-spacer', attrs: { 'aria-hidden': 'true' } }); const td = element('td', { attrs: { colspan: result.columns.length + 1 } }); td.style.height = `${size}px`; tr.append(td); return tr; };
-  function draw() {
-    const first = Math.max(0, Math.min(Math.max(0, result.rows.length - windowSize), Math.floor(viewport.scrollTop / height) - 20));
-    if (first === previous) return; previous = first;
-    const hadFocus = body.contains(document.activeElement);
-    const end = Math.min(result.rows.length, first + windowSize);
-    if (activeRow < first || activeRow >= end) activeRow = Math.min(end - 1, Math.floor(viewport.scrollTop / height));
-    const chunk = createDataGrid({ columns: result.columns, rows: order ? order.slice(first, end).map(index => result.rows[index]) : result.rows.slice(first, end), rowOffset: first });
-    const rows = [...chunk.querySelectorAll('tbody tr')];
-    rows.forEach((row, index) => {
-      const original = order?.[first + index] ?? first + index;
+  function insert(start, stop, before) {
+    if (start >= stop) return;
+    const rows = order ? order.slice(start, stop).map(index => result.rows[index]) : result.rows.slice(start, stop);
+    appendDataGridRows(batch, rows, { rowOffset: start });
+    const fragment = document.createDocumentFragment();
+    for (let index = start; index < stop; index++) {
+      const row = batch.tBodies[0].firstElementChild;
+      const original = order?.[index] ?? index;
       row.dataset.resultIndex = String(original);
-      row.dataset.displayIndex = String(first + index);
+      row.dataset.displayIndex = String(index);
+      row.setAttribute('aria-rowindex', index + 2);
       decorate(row, original);
-      for (const cell of row.querySelectorAll('td')) {
-        cell.tabIndex = first + index === activeRow && cell.cellIndex - 1 === activeColumn ? 0 : -1;
-      }
-    });
-    body.replaceChildren(...(first ? [spacer(first * height)] : []), ...rows, ...(end < result.rows.length ? [spacer((result.rows.length - end) * height)] : []));
-    if (hadFocus) body.querySelector('td[tabindex="0"]')?.focus({ preventScroll: true });
+      for (let i = 1; i < row.cells.length; i++) row.cells[i].tabIndex = -1;
+      fragment.append(row);
+    }
+    body.insertBefore(fragment, before);
   }
+  function selectCell(cell) {
+    if (activeCell === cell) return;
+    if (activeCell) activeCell.tabIndex = -1;
+    activeCell = cell;
+    if (cell) cell.tabIndex = 0;
+  }
+  function cellAtCursor() { return body.rows[activeRow - first + (first ? 1 : 0)]?.cells[activeColumn + 1]; }
+  function draw() {
+    const visible = Math.floor(viewport.scrollTop / height);
+    const start = Math.max(0, Math.min(result.rows.length - windowSize, visible - 20));
+    const stop = Math.min(result.rows.length, start + windowSize);
+    if (first === start && end === stop && count === result.rows.length) return;
+    count = result.rows.length;
+    // Keep the intersection connected, including its selection, focus and
+    // original drill handlers. Large jumps cost at most one window.
+    const hadFocus = body.contains(document.activeElement);
+    if (!above.parentNode) body.prepend(above);
+    if (!below.parentNode) body.append(below);
+    for (let i = first; i < Math.min(start, end); i++) above.nextElementSibling.remove();
+    for (let i = end; i > Math.max(stop, first); i--) below.previousElementSibling.remove();
+    insert(start, Math.min(stop, first), above.nextElementSibling);
+    insert(Math.max(start, end), stop, below);
+    first = start; end = stop;
+    if (first) above.cells[0].style.height = `${first * height}px`;
+    else above.remove();
+    if (end < count) below.cells[0].style.height = `${(count - end) * height}px`;
+    else below.remove();
+    if (activeRow < first || activeRow >= end) activeRow = Math.max(first, Math.min(end - 1, visible));
+    selectCell(cellAtCursor());
+    if (hadFocus && activeCell !== document.activeElement) activeCell?.focus({ preventScroll: true });
+  }
+  // Rows within one ResultCache are append-only. Finishing a stream enables
+  // sorting without replacing the viewport or resetting horizontal scroll.
+  viewport.updateResult = data => {
+    result = data;
+    table.setAttribute('aria-rowcount', result.rows.length + 1);
+    const canSort = result.complete && !result.limitReached && !result.error && result.rows.length > 1;
+    if (!sortable && canSort) enableSort();
+    // A transport failure after a tile's completion frame invalidates the
+    // complete-result guarantee, even if no more rows arrived.
+    if (sortable && !canSort) {
+      sortable = false;
+      for (const button of table.querySelectorAll('.sort-column')) {
+        button.parentElement.removeAttribute('aria-sort');
+        button.replaceWith(...button.childNodes);
+      }
+      if (order) {
+        order = null; first = end = 0;
+        body.replaceChildren();
+      }
+    }
+    draw();
+  };
   body.addEventListener('focusin', ({ target }) => {
     if (!target.matches('td')) return;
-    const previousCell = body.querySelector('td[tabindex="0"]');
-    if (previousCell) previousCell.tabIndex = -1;
-    target.tabIndex = 0;
+    selectCell(target);
     activeRow = Number(target.parentElement.dataset.displayIndex);
     activeColumn = target.cellIndex - 1;
   });
@@ -72,22 +126,32 @@ export function createResultGrid(result, decorate = () => {}) {
       default: return;
     }
     event.preventDefault();
-    if (activeRow < previous || activeRow >= previous + windowSize) {
+    if (activeRow < first || activeRow >= end) {
       viewport.scrollTop = activeRow * height;
       draw();
     }
-    const cell = body.querySelector(`tr[data-display-index="${activeRow}"]`).cells[activeColumn + 1];
+    const cell = cellAtCursor();
     cell.focus({ preventScroll: true });
     viewport.style.scrollPaddingTop = viewport.querySelector('thead').offsetHeight + 'px';
     cell.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   });
-  viewport.addEventListener('scroll', draw, { passive: true }); draw(); return viewport;
+  viewport.addEventListener('scroll', draw, { passive: true }); viewport.updateResult(result); return viewport;
 }
-export function appendStreamStatus(host, result) {
-  if (!result.rows.length && result.error) return;
+export function updateStreamStatus(host, result, compact = false) {
+  const viewport = host.querySelector('.data-grid-viewport') || host;
+  let status = viewport.lastElementChild;
+  if (!status?.classList.contains('stream-progress')) status = null;
+  if ((!result.rows.length && result.error) || (compact && !result.loading && !result.limitReached && !result.error)) {
+    status?.remove();
+    return;
+  }
   const text = result.error || (result.limitReached ? 'Preview limit reached' : result.loading ? 'Loading more rows…' : 'End of result');
-  const status = element('div', { className: `stream-progress${result.loading ? ' is-loading' : ''}${result.error ? ' is-error' : ''}`, attrs: { role: 'status' }, text });
-  const viewport = host.querySelector('.data-grid-viewport'); (viewport || host).append(status);
+  if (!status) {
+    status = element('div', { attrs: { role: 'status' } });
+    viewport.append(status);
+  }
+  if (status.textContent !== text) status.textContent = text;
+  status.className = `stream-progress${result.loading ? ' is-loading' : ''}${result.error ? ' is-error' : ''}`;
 }
 
 export function resultCount(tile, data) {

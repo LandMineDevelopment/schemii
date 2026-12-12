@@ -176,8 +176,11 @@ async function persistDashboard(original, source, patch) {
   }
   dashboard = saved;
   if (streams.view) streams.saved(original, currentView());
-  library = library.map(item => item.id === saved.id ? summaryOf(saved) : item);
-  renderLibrary(); renderHeading(); return saved;
+  if (saved.name !== original.name || saved.tiles.length !== original.tiles.length) {
+    library = library.map(item => item.id === saved.id ? summaryOf(saved) : item);
+    renderLibrary(); renderHeading();
+  }
+  return saved;
 }
 async function update(patch) {
   if (saving) throw new Error('A dashboard change is still saving. Try again shortly.');
@@ -188,14 +191,27 @@ async function update(patch) {
   } finally { setSaving(false); }
 }
 function renderLibrary() {
-  $('dashboard-list').replaceChildren(...library.map(item => {
-    const button = element('button', { type: 'button', className: 'dashboard-link', attrs: { 'aria-current': item.id === dashboard?.id ? 'page' : undefined } }, [createIconElement('schemer'), element('span', {}, [
-      element('strong', { text: item.name }), element('small', { text: `${item.tileCount} tile${item.tileCount === 1 ? '' : 's'}` }),
-    ])]);
+  const host = $('dashboard-list');
+  const buttons = new Map([...host.children].map(button => [button.dataset.id, button]));
+  const ids = new Set(library.map(item => item.id));
+  for (const [id, button] of buttons) if (!ids.has(id)) button.remove();
+  library.forEach(({ id, name, tileCount }, index) => {
+    let button = buttons.get(id);
+    if (!button) {
+      button = element('button', { type: 'button', className: 'dashboard-link', dataset: { id } },
+        [createIconElement('schemer'), element('span', {}, [element('strong'), element('small')])]);
+      button.onclick = () => { if (!saving && checkLeave()) void openDashboard(id); };
+    }
+    const title = button.querySelector('strong'), count = button.querySelector('small');
+    const text = `${tileCount} tile${tileCount === 1 ? '' : 's'}`;
+    if (title.textContent !== name) title.textContent = name;
+    if (count.textContent !== text) count.textContent = text;
+    if (id === dashboard?.id) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
     button.disabled = Date.now() < retryAt;
-    button.onclick = () => { if (!saving && checkLeave()) void openDashboard(item.id); }; return button;
-  }));
-  if (!library.length) $('dashboard-list').append(element('p', { className: 'hint', text: author ? 'Your saved dashboards appear here.' : 'No reports have been shared with you yet.' }));
+    if (host.children[index] !== button) host.insertBefore(button, host.children[index] || null);
+  });
+  if (!library.length) host.append(element('p', { className: 'hint', text: author ? 'Your saved dashboards appear here.' : 'No reports have been shared with you yet.' }));
 }
 function renderHeading() {
   renderAccess();
@@ -217,10 +233,17 @@ function renderSlicers() {
   slicerDraft = createSlicerDraft(model, dashboard);
   renderParameterValues($('slicers'), { draft: slicerDraft, catalog, force: true, optionalSelectionLabel: 'Activate', onLoadDomain: loadDomainOptions, onChange: () => {
     slicerEditVersion += 1;
-    if (!slicersDirty) { slicersDirty = true; stopRuns(); renderTiles(); if (retryAt) message(''); }
-    $('slicer-status').textContent = 'Filters changed. Apply to update every tile.'; $('apply-slicers').classList.add('primary');
+    const status = $('slicer-status'), pending = 'Filters changed. Apply to update every tile.';
+    if (status.textContent !== pending) status.textContent = pending;
+    if (slicersDirty) return;
+    slicersDirty = true; stopRuns(); renderTiles();
+    if (retryAt) message('');
+    $('apply-slicers').classList.add('primary');
     renderFilterDisclosure();
   } });
+  renderAppliedFilters();
+}
+function renderAppliedFilters() {
   $('apply-slicers').classList.remove('primary');
   const missing = missingSlicers(); $('slicer-status').textContent = missing.length ? `Choose ${missing.join(', ')} to load data.` : '';
   if (missing.length) filtersExpanded = true;
@@ -630,6 +653,9 @@ $('stop-dashboard').onclick = () => { stopRuns({ keepCache: true }); };
 $('apply-slicers').onclick = async () => {
   if (saving || Date.now() < retryAt || !dashboard || !model || !slicerDraft) return;
   const missing = missingSlicers(); if (missing.length) { $('slicer-status').textContent = `Choose ${missing.join(', ')}.`; return; }
+  // Reapplying an unchanged filter still refreshes the authorized snapshot,
+  // without creating a new dashboard revision and revalidating the write.
+  if (!slicersDirty) return refreshDashboard();
   const draft = slicerDraft, source = model, version = slicerEditVersion;
   let current = dashboard;
   try {
@@ -648,7 +674,8 @@ $('apply-slicers').onclick = async () => {
       return;
     }
     slicersDirty = false;
-    renderSlicers();
+    if (JSON.stringify(draft.selections) === JSON.stringify(current.selections)) renderAppliedFilters();
+    else renderSlicers();
     await runAll();
   } catch (error) {
     if (dashboard === current && model === source) message(error.message);

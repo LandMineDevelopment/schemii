@@ -33,6 +33,27 @@ test('byte budget accounts for decoded values and rejects oversized rows', async
   const budget = new CacheBudget({ bytes: 120 }); const cache = new ResultCache({ budget, start: async emit => { emit(startFrame); emit(rows(['x'.repeat(300)])); emit(complete); } });
   await cache.loadMore(); assert.equal(cache.rows.length, 0); assert.equal(cache.reason, 'browser_budget'); assert.equal(cache.error, '');
 });
+test('a row crossing the result byte limit is never charged to the shared budget', async () => {
+  const budget = new CacheBudget(), limit = 24 * 1024 * 1024;
+  // A single string cell has 96 bytes of overhead plus four JSON delimiters.
+  const value = 'x'.repeat((limit - 104) / 2 - 1);
+  const cache = new ResultCache({ budget, start: async emit => {
+    emit(startFrame); emit(rows([value, 1])); emit(complete);
+  } });
+  const result = await cache.loadMore();
+  assert.equal(result.rows.length, 1);
+  assert.equal(result.limitReached, true);
+  assert.equal(result.reason, 'browser_budget');
+  assert.equal(cache.controller.signal.aborted, true);
+  assert.equal(cache.bytes, limit - 2);
+  assert.equal(budget.bytes, cache.bytes);
+  assert.equal(budget.rows, 1);
+  cache.dispose(); cache.dispose();
+  assert.equal(budget.bytes, 0);
+  assert.equal(budget.rows, 0);
+  assert.equal(result.rows.length, 0);
+});
+
 test('dashboard fans batches to all tiles while sharing only one request', async () => {
   let starts = 0; const group = new DashboardResultGroup({ start: async emit => { starts++; emit({ type: 'start', tiles: ['A', 'B', 'C'].map(tileId => ({ tileId, plan: {} })) }); for (const tileId of ['C', 'A', 'B']) { emit({ ...rows([tileId]), tileId }); emit({ ...complete, tileId }); } } });
   const caches = ['A', 'B', 'C'].map(id => new ResultCache({ start: emit => group.tile(id, emit) })); await Promise.all(caches.map(cache => cache.loadMore()));

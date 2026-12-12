@@ -469,6 +469,15 @@ test('row reports arrive without scrolling and reuse all cached rows when expand
   const grid = tile.locator('.data-grid-viewport');
   await expect(tile.locator('.tile-status')).toContainText('500 groups');
   await expect(grid.locator('tr[data-result-index]').first()).toContainText('Organization 1');
+  const retained = await grid.evaluate(node => {
+    const row = node.querySelector('[data-display-index="42"]');
+    row.cells[1].focus({ preventScroll: true });
+    node.scrollTop = 34 * 24;
+    node.dispatchEvent(new Event('scroll'));
+    return row.isConnected && document.activeElement === row.cells[1]
+      && row.getAttribute('aria-rowindex') === '44' && node.querySelectorAll('td[tabindex="0"]').length === 1;
+  });
+  expect(retained).toBe(true);
   await grid.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
   await expect(grid.locator('tr[data-result-index]').last()).toContainText('Organization 500');
   await tile.getByRole('heading', { name: 'Positions by org' }).click();
@@ -517,8 +526,13 @@ test('incoming rows show a bottom loading indicator and keep arriving without sc
   await expect(expanded.locator('.viewer-status').first()).toContainText('20 groups cached · Loading');
   await expect(expanded.locator('.stream-progress.is-loading')).toBeVisible();
   expect(requests).toHaveLength(1);
+  const first = expanded.locator('tr[data-result-index="0"] td').first();
+  await first.focus();
+  await expect(expanded.locator('.sort-column')).toHaveCount(0);
   await page.evaluate(() => window.finishReportStream());
   await expect(expanded.locator('.viewer-status').first()).toContainText('500 groups');
+  await expect(first).toBeFocused();
+  await expect(expanded.locator('.sort-column')).toHaveCount(2);
   expect(await expanded.locator('tr[data-result-index]').count()).toBeLessThanOrEqual(100);
   await expect(expanded.locator('.stream-progress.is-loading')).toHaveCount(0);
   await expanded.getByRole('button', { name: 'Close expanded tile' }).click();

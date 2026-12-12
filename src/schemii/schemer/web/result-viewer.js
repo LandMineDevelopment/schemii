@@ -1,12 +1,13 @@
-import { resultCount, scrollPosition, restoreScroll, createResultGrid, appendStreamStatus } from './scroll-results.js';
+import { resultCount, createResultGrid, updateStreamStatus } from './scroll-results.js';
 import { element } from '#common/dom.js';
 import { createIconButton, downloadContent } from '#common/ui.js';
 import { renderVisualization } from './visualizations.js';
 import { csvContent } from './report-state.js';
+const startTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' });
 function showStatus(host, tile, data, note = '') {
   const state = data.error ? (data.rows.length ? 'Interrupted · partial result' : 'Query failed')
     : data.limitReached ? 'Preview limit reached' : data.loading ? 'Loading…' : '';
-  const time = data.snapshotAt && new Date(data.snapshotAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+  const time = data.snapshotAt && startTime.format(new Date(data.snapshotAt));
   host.classList.toggle('attention', !!(data.error || data.limitReached));
   host.textContent = [resultCount(tile, data), state, time && 'Started ' + time, note].filter(Boolean).join(' · ');
 }
@@ -38,7 +39,7 @@ function gridInteractions(host, result) {
     const row = event.target.closest('tr[data-result-index]'); if (!row) return;
     if (event.target.closest('th')) { row.classList.toggle('selected-row'); return; }
     const cell = event.target.closest('td'); if (!cell || cell.classList.contains('drill-mark')) return;
-    const column = [...row.querySelectorAll('td')].indexOf(cell);
+    const column = cell.cellIndex - 1;
     viewCell(result.rows[Number(row.dataset.resultIndex)][column], result.columns[column].name);
   });
   viewport.addEventListener('keydown', event => { if (event.key === 'Enter' && event.target.matches('td:not(.drill-mark)')) { event.preventDefault(); event.target.click(); } });
@@ -59,13 +60,18 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   const chartActions = element('div', { className: 'actions' });
   const detailActions = element('div', { className: 'actions' });
   let currentSelection, exportRequest;
-  let detailCache, unsubscribeDrill, mainScheduled = false, detailScheduled = false;
-  const scheduleMain = () => { if (!mainScheduled) { mainScheduled = true; requestAnimationFrame(() => { mainScheduled = false; renderMain(); }); } };
-  const scheduleDetails = () => { if (!detailScheduled) { detailScheduled = true; requestAnimationFrame(() => { detailScheduled = false; renderDetails(); }); } };
+  let detailCache, unsubscribeDrill, mainFrame, detailFrame;
+  function scheduleMain() {
+    mainFrame ??= requestAnimationFrame(() => { mainFrame = null; renderMain(); });
+  }
+  function scheduleDetails() {
+    detailFrame ??= requestAnimationFrame(() => { detailFrame = null; renderDetails(); });
+  }
   function pane(which) { dialog.classList.toggle('show-details', which === 'details'); chartTitle.setAttribute('aria-expanded', which === 'chart'); detailTitle.setAttribute('aria-expanded', which === 'details'); }
   function closeDetails() {
     exportRequest?.abort();
     unsubscribeDrill?.(); unsubscribeDrill = null;
+    cancelAnimationFrame(detailFrame); detailFrame = null;
     hideDrill(detailCache);
     detailCache = currentSelection = null;
     detailBody.replaceChildren(); detailFooter.replaceChildren(); chips.replaceChildren();
@@ -88,30 +94,37 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   detailTitle.onclick = () => pane('details');
   function showDetails(selected, refresh = false) {
     if (Date.now() < retryAt()) return;
+    if (!refresh && detailCache?.complete && !detailCache.disposed
+      && JSON.stringify(currentSelection) === JSON.stringify(selected)) {
+      pane('details'); detailTitle.focus();
+      return;
+    }
     closeDetails();
     currentSelection = selected;
     detailCache = createDrillCache(selected, refresh);
     unsubscribeDrill = detailCache.subscribe(scheduleDetails);
     chips.replaceChildren(...selected.dimensions.map(d => element('span', { text: `${d.column}: ${d.value === null ? 'NULL' : d.value}` })));
     detailPane.hidden = false; pane('details'); detailTitle.focus();
-    void detailCache.loadMore();
-    scheduleDetails();
+    if (detailCache.hasMore) void detailCache.loadMore();
+    else renderDetails();
   }
   function footer(host, stream) {
-    host.replaceChildren(); if (!stream) return;
     host.hidden = !canExport;
     if (!canExport) return;
-    const data = stream.snapshot();
+    const withCsv = !!verifyExport && stream.rows.length > 0;
+    if (host.childElementCount && host.dataset.csv === String(withCsv)) return;
+    host.dataset.csv = String(withCsv);
+    host.replaceChildren();
     const status = element('span', { className: 'hint', attrs: { role: 'status' } });
     host.append(status);
-    if (verifyExport && data.rows.length) {
+    if (withCsv) {
       const csv = icon('download', 'Export cached rows as CSV', async () => {
         exportRequest?.abort();
         const controller = exportRequest = new AbortController();
         csv.disabled = true;
         try {
           if (await verifyExport(stream, controller.signal) && dialog.open && !stream.disposed) {
-            downloadContent(csvContent(data), 'schemer-cached-rows.csv', 'text/csv;charset=utf-8');
+            downloadContent(csvContent(stream.snapshot()), 'schemer-cached-rows.csv', 'text/csv;charset=utf-8');
           }
         } catch (error) { status.textContent = error.message; }
         finally { csv.disabled = false; }
@@ -124,23 +137,29 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   }
   function renderMain() {
     if (!dialog.open) return;
-    const position = scrollPosition(chartBody), result = cache.snapshot();
-    renderVisualization(chartBody, tile, result, { modelId, canExport, canExportCached: canExport && !!verifyExport, onDrill: !canDrill || tile.kind === 'detail' ? null : showDetails });
-    gridInteractions(chartBody, result); appendStreamStatus(chartBody, result); restoreScroll(chartBody, position);
+    const result = cache.snapshot();
+    const mounted = renderVisualization(chartBody, tile, result, { modelId, canExport, canExportCached: canExport && !!verifyExport, onDrill: !canDrill || tile.kind === 'detail' ? null : showDetails });
+    if (mounted) gridInteractions(chartBody, result);
+    updateStreamStatus(chartBody, result);
     showStatus(chartStatus, tile, result);
     footer(chartFooter, cache);
   }
   function renderDetails() {
     if (!dialog.open || !detailCache) return;
-    const position = scrollPosition(detailBody), data = detailCache.snapshot();
+    const data = detailCache.snapshot();
     if (data.rows.length) {
-      detailBody.replaceChildren(createResultGrid(data));
-      gridInteractions(detailBody, data); appendStreamStatus(detailBody, data); restoreScroll(detailBody, position);
+      const grid = detailBody.querySelector('.data-grid-viewport');
+      if (grid) grid.updateResult(data);
+      else {
+        detailBody.replaceChildren(createResultGrid(data));
+        gridInteractions(detailBody, data);
+      }
+      updateStreamStatus(detailBody, data);
     } else {
       const text = data.error || (data.limitReached ? 'No rows fit in this preview.' : data.loading ? 'Loading detail rows…' : 'No matching detail rows.');
       detailBody.replaceChildren(element('p', { className: 'empty-state', text }));
     }
-    if (data.error) {
+    if (data.error && !detailBody.querySelector('.report-retry')) {
       const retry = element('button', { type: 'button', className: 'ui-button', text: 'Retry detail rows' });
       retry.classList.add('report-retry');
       retry.disabled = Date.now() < retryAt();
@@ -173,7 +192,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   const unsubscribe = cache.subscribe(scheduleMain);
   dialog.onclose = () => {
     document.removeEventListener('visibilitychange', onVisibilityChange);
-    unsubscribe(); closeDetails(); dialog.remove();
+    unsubscribe(); cancelAnimationFrame(mainFrame); closeDetails(); dialog.remove();
   };
   document.body.append(dialog); pane('chart'); dialog.showModal(); renderMain(); void cache.loadMore();
 }
