@@ -2,7 +2,11 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from threading import RLock
+import hashlib
 import json
+import time
+
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 
 
 class AuthStore:
@@ -94,6 +98,33 @@ class AuthStore:
                                            (role['id'],*[grant[column] for column in columns]))
                 for audit in state['audit']:
                     cursor.execute('INSERT INTO metadata.auth_audit(actor_id,action,target_id) VALUES(%s,%s,%s)',audit)
+
+    def memory_report_grants(self, actor, token, dashboard_id):
+        # Read under the writer lock without cloning the whole account inventory.
+        with self.lock:
+            user = self.state["users"].get(actor)
+            if not user or user["disabled"]:
+                return None
+            if token is not None:
+                token_hash = hashlib.sha256(token.encode()).hexdigest()
+                session = self.state["sessions"].get(token_hash)
+                if not session or session["user_id"] != actor or session["expires_at"] <= time.time():
+                    return None
+            grants = []
+            for role in self.state["roles"].values():
+                if actor not in role["user_ids"]:
+                    continue
+                for grant in role["dashboards"]:
+                    if (grant["dashboard_id"] != dashboard_id
+                            or grant["connection_owner_id"] != SCHEMII_CONNECTION_OWNER_ID):
+                        continue
+                    grants.append({
+                        **grant, "role_id": role["id"], "has_access": "schemer:access" in role["capabilities"],
+                        "connected": any(c["connection_id"] == grant["connection_id"]
+                                         and c["owner_id"] == grant["connection_owner_id"]
+                                         for c in role["connections"]),
+                    })
+            return grants
 
     def query(self, sql, parameters=()):
         with self.factory() as connection:

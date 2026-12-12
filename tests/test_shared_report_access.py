@@ -19,6 +19,24 @@ from schemii.schemoo.service import document, load_model
 from schemii.schemoo.store import InMemoryModelRepository, ModelNotFoundError
 
 
+def report_store(auth):
+    """Adapt the injected test authority to the report store read."""
+    return NS(factory=None, memory_report_grants=lambda *args: _service_grants(auth, *args))
+
+
+def _service_grants(auth, actor, token, dashboard_id):
+    user = auth.resolve(token) if token is not None else auth.user(actor)
+    if not user or user.get("disabled") or (token is not None and user.get("id") != actor):
+        return None
+    has_access = "schemer:access" in auth.capabilities(actor)
+    connections = {(c["role_id"], c["owner_id"], c["connection_id"]) for c in auth.connection_grants(actor)}
+    return [
+        dict(g, has_access=has_access,
+             connected=(g["role_id"], g["connection_owner_id"], g["connection_id"]) in connections)
+        for g in auth.dashboard_grants(actor) if g["dashboard_id"] == dashboard_id
+    ]
+
+
 @pytest.fixture
 def shared():
     profiles = {
@@ -45,6 +63,7 @@ def shared():
     auth = NS(enabled=True, is_admin=lambda actor:False, capabilities=lambda actor:['schemer:access'] if actor == 'viewer' else [], audit=lambda *args:None, user=lambda actor: {'disabled':False},
               dashboard_grants=lambda actor: [deepcopy(grant)] if actor=='viewer' else [],
               connection_grants=lambda actor: [deepcopy(db_grant)])
+    auth.store = report_store(auth)
     calls=[]
     console=NS(reserve_read_target=lambda actor, **kwargs: calls.append((actor,kwargs)),
                run=lambda actor, execution_id, **kwargs: calls.append((actor,kwargs)))
@@ -86,6 +105,86 @@ def test_database_and_report_grants_must_come_from_same_role(shared):
     shared.db_grant['role_id']='different-role'
     with pytest.raises(ApiProblem,match='no longer'):
         prepare_dashboard(shared.request,'viewer',shared.dashboard.id)
+
+
+def test_actions_and_rechecks_are_bound_to_one_role(shared):
+    grant = {**shared.grant, "can_export": True}
+    other = {**shared.grant, "role_id": "west", "can_drill": True}
+    shared.auth.dashboard_grants = lambda actor: [grant, other]
+    shared.auth.connection_grants = lambda actor: [shared.db_grant, {**shared.db_grant, "role_id": "west"}]
+    args = shared.request, "viewer", shared.dashboard.id
+    _, scoped, permissions = prepare_dashboard(*args, export=True)
+    assert permissions == {"edit": False, "export": True, "drill": False}
+    assert prepare_dashboard(*args, drill=True)[2] == {"edit": False, "export": False, "drill": True}
+    with pytest.raises(ApiProblem) as denied:
+        prepare_dashboard(*args, export=True, drill=True)
+    assert denied.value.code == "report_action_forbidden"
+    other["can_export"] = True
+    grant["can_export"] = False
+    with pytest.raises(ApiProblem) as denied:
+        scoped.report_access.check()
+    assert denied.value.code == "report_access_revoked"
+
+
+@pytest.mark.parametrize("conflict,code", [(False, "report_access_revoked"), (True, "report_access_ambiguous")])
+def test_role_change_while_fetching_discards_the_pending_page(shared, conflict, code):
+    import asyncio
+    from hashlib import sha256
+    from threading import Event
+    from time import time
+
+    from schemii.common.auth.service import AuthService
+    from schemii.schemer.streaming import events
+    from test_schemer_streaming import Console
+
+    auth = AuthService(enabled=True, setup_token="unused")
+    shared.request.app.state.auth = auth
+    shared.request.cookies = {"schemii_session": "test-session"}
+    with auth.store.transaction(write=True) as state:
+        state["users"]["viewer"] = dict(id="viewer", username="viewer", display_name="Viewer",
+                                        is_admin=False, disabled=False)
+        state["sessions"][sha256(b"test-session").hexdigest()] = dict(user_id="viewer", expires_at=time() + 60)
+        state["roles"]["east"] = dict(id="east", user_ids=["viewer"], capabilities=["schemer:access"],
+                                      dashboards=[shared.grant], connections=[shared.db_grant])
+    console = shared.services.console = Console([[["visible"]], [["withheld"]]])
+    blocked, release = Event(), Event()
+    fetch = console.page
+
+    def page(*args):
+        if args[-1] is not None:
+            blocked.set()
+            assert release.wait(2)
+        return fetch(*args)
+
+    console.page = page
+    console.run = lambda *args, **kwargs: None
+    _, scoped, _ = prepare_dashboard(shared.request, "viewer", shared.dashboard.id)
+    model = scoped.models.get("viewer", shared.model.id)
+
+    async def stream():
+        tiles = [{"tileId": "sales", "plan": {"sql": "select 1"}}]
+        return [event async for event in events(scoped, "viewer", model, tiles)]
+
+    async def run():
+        pending = asyncio.create_task(stream())
+        try:
+            assert await asyncio.to_thread(blocked.wait, 2)
+            with auth.store.transaction(write=True) as state:
+                if conflict:
+                    west = deepcopy(state["roles"]["east"])
+                    west["id"] = "west"
+                    west["dashboards"][0]["connection_id"] = west["connections"][0]["connection_id"] = "pg_" + "c" * 32
+                    state["roles"]["west"] = west
+                else:
+                    state["roles"]["east"]["connections"].clear()
+        finally:
+            release.set()
+        return await pending
+
+    frames = asyncio.run(run())
+    assert [frame["rows"] for frame in frames if frame["type"] == "rows"] == [[["visible"]]]
+    assert frames[-2]["code"] == code and frames[-1]["type"] == "end"
+    assert console.cancelled and console.closed == ["result"]
 
 
 def test_mismatched_database_and_ambiguous_profiles_fail_closed(shared):
