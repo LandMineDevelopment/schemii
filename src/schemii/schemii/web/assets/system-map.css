@@ -41,6 +41,8 @@ select {
   height: 100dvh;
   line-height: 1.45;
 }
+.skip-entries { position: absolute; z-index: 4; top: 8px; left: 10px; transform: translateY(-160%); }
+.skip-entries:focus { transform: none; }
 .system-topbar {
   z-index: 2;
   display: flex;
@@ -229,18 +231,30 @@ select {
 .step-scroll { padding: 16px 14px 24px 20px; }
 #flow-list { padding: 0; list-style: none; }
 #flow-list > li { position: relative; padding-bottom: 10px; }
+#flow-list [data-level="1"] { --indent: 12px; }
+#flow-list [data-level="2"] { --indent: 24px; }
+#flow-list [data-level="3"] { --indent: 36px; }
+#flow-list > li:not([data-level="0"])::after {
+  content: "";
+  position: absolute;
+  top: 31px;
+  left: 5px;
+  width: calc(var(--indent) - 5px);
+  border-top: 1px solid var(--line-strong);
+}
 #flow-list > li:not(:last-child)::before {
   content: "";
   position: absolute;
   top: 28px;
-  bottom: -30px;
-  left: 27px;
+  bottom: -32px;
+  left: 5px;
   border-left: 1px solid var(--line-strong);
 }
 .step-button {
   display: grid;
   position: relative;
-  width: 100%;
+  width: calc(100% - var(--indent, 0px));
+  margin-left: var(--indent, 0px);
   grid-template-columns: 30px minmax(0, 1fr) 18px;
   align-items: center;
   gap: 12px;
@@ -302,7 +316,7 @@ select {
 .data-flow { border-top: 1px solid var(--line); padding-top: 16px; }
 .data-flow-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .data-flow-section h3 { font-weight: 600; }
-.data-flow-direction { margin: 8px 0; padding-left: 10px; color: var(--faint); font-size: 17px; }
+.data-flow-direction { margin: 4px 0; padding-left: 10px; color: var(--faint); font-size: 17px; }
 .data-mappings { display: grid; gap: 6px; }
 .data-mapping {
   display: grid;
@@ -384,18 +398,28 @@ select {
   #journey-track:has(#source-inspector:not([hidden])) { display: block; }
   .step-button[aria-expanded="true"] > svg { transform: rotate(90deg); }
   #source-inspector { position: relative; margin: 6px 0 10px; border: 1px solid var(--line); border-radius: var(--radius); }
-  #source-inspector > header { border-radius: var(--radius) var(--radius) 0 0; padding: 3px 8px 3px 12px; }
+  #source-inspector > header { position: sticky; z-index: 1; top: 0; border-radius: var(--radius) var(--radius) 0 0; padding: 3px 8px 3px 12px; }
   #source-inspector-body { padding: 14px 12px; }
+  .step-button { scroll-margin-top: 12px; }
+  .data-mapping { grid-template-columns: auto minmax(0, 1fr); gap: 4px 8px; }
+  .data-mapping-target { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 10px; }
+  .ui-segmented button { min-width: 40px; }
+  .code-block pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  #focus-controls { gap: 8px; }
   .step-tools { padding-block: 12px; gap: 8px; }
   .system-stats > div { padding-inline: 8px; }
   #inspection-status:not(.error) { display: none; }
   #inspection-status.error { position: absolute; inset: 54px 0 auto; text-align: center; background: var(--panel); padding: 4px; margin: 0; }
   .system-shell:has(#inspection-status.error) .browse-bar { padding-top: 32px; }
   #flow-title { font-size: 20px; }
+  #flow-title > span:only-child { font-size: 18px; }
   #journey-tabs { gap: 8px; }
   .journey-stage-toggle { justify-content: center; }
   .journey-stage-toggle::before, .journey-stage-toggle::after { display: none; }
   #entry-dialog .ui-dialog__head { padding: 10px 14px; }
+  #flow-list [data-level="1"] { --indent: 9px; }
+  #flow-list [data-level="2"] { --indent: 18px; }
+  #flow-list [data-level="3"] { --indent: 27px; }
 }
 @media (max-width: 600px) {
   .system-topbar { padding-inline: 12px; }

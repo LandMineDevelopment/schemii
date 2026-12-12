@@ -344,7 +344,6 @@ export function entriesForLens(model, lens) {
         type: "database",
         title: operation.title,
         subtitle: operation.implementation.qualname,
-        glyph: "SQL",
         roots: [operation.implementation.id],
         operation,
         groupId: group.id,
@@ -361,7 +360,6 @@ export function entriesForLens(model, lens) {
         type: "component",
         title: component.implementation.name,
         subtitle: component.contracts.map(contract => contract.name).join(" · ") || component.implementation.kind,
-        glyph: component.implementation.kind.includes("gateway") ? "DB" : component.implementation.kind.includes("repository") ? "REPO" : "SVC",
         roots: component.methods.map(method => method.id),
         component,
         groupId: group.id,
@@ -542,7 +540,7 @@ function sqlNodes(model, objectId, parentNode, depth, order) {
     call: {
       expression: statement.expression,
       line: statement.line,
-      contexts: [{ kind: "transaction", label: "read-only transaction", line: statement.line }],
+      contexts: [{ kind: "transaction", label: statement.statement, line: statement.line }],
       resolution: "inline-sql",
     },
     journey: {
@@ -558,7 +556,7 @@ function sqlNodes(model, objectId, parentNode, depth, order) {
 function nodeSearchText(node) {
   const values = node.query
     ? [node.query.name, node.query.marker, node.query.statement, node.query.sql, ...node.query.catalogObjects]
-    : [node.object?.name, node.object?.qualname, node.object?.kind, node.object?.module, node.object?.docstring, node.object?.location.path];
+    : [node.object?.name, node.object?.qualname, node.object?.kind, node.object?.module, node.object?.docstring, node.object?.location?.path];
   values.push(node.call?.expression, node.call?.resolution);
   values.push(...array(node.call?.contexts).flatMap(context => [context.kind, context.label]));
   return values.filter(Boolean).join(" ");
@@ -798,7 +796,7 @@ export function buildJourneyOverview(model, entry) {
       issues.push({ kind: "missing-journey-classification", nodeKey: node.key });
     }
     phases.set(node.key, phase);
-    grouped.get(phase).push({ ...node, phase });
+    grouped.get(phase).push(node);
   }
   const contractResponses = array(entry.route.contract?.responses);
   const responseNodes = grouped.get("response");
@@ -810,9 +808,8 @@ export function buildJourneyOverview(model, entry) {
     sourceErrors,
     documentedErrors: contractResponses.filter(response => !/^[23]/.test(response.status)),
   };
-  const stages = JOURNEY_STAGE_IDS.map((id, index) => ({
+  const stages = JOURNEY_STAGE_IDS.map(id => ({
     id,
-    index,
     nodes: grouped.get(id),
     ...journeyStageCopy(id, grouped.get(id), entry, responses),
   }));
@@ -825,14 +822,8 @@ export function buildJourneyOverview(model, entry) {
     flow,
     stages,
     responses,
-    phases,
     transitions,
     issues,
-    guide: {
-      eyebrow: "How to read this",
-      title: "Follow the request across four ownership boundaries",
-      description: "Select an area to reveal only the source calls that make that part of the journey happen.",
-    },
   };
 }
 
@@ -841,7 +832,6 @@ function focusedStageCopy(entry, lens, flow) {
     const methods = entry.component.methods.map(method => method.name);
     return {
       id: "internals",
-      index: 0,
       label: "Internals",
       eyebrow: "Installed component",
       title: entry.component.implementation.qualname,
@@ -857,7 +847,6 @@ function focusedStageCopy(entry, lens, flow) {
     .join(", ") || "∅";
   return {
     id: "database",
-    index: 0,
     label: "DB interface",
     eyebrow: "Gateway operation",
     title: entry.title,
@@ -876,12 +865,7 @@ export function buildFocusedJourneyOverview(model, entry, lens) {
     return {
       ...requestOverview,
       scope: "focused",
-      stages: [{ ...stage, index: 0 }],
-      guide: {
-        eyebrow: "Focused source journey",
-        title: `Follow ${entry.title} from transport inputs into the handler`,
-        description: "Expand the boundary, then open a step to inspect its data shape, transformation, and installed source.",
-      },
+      stages: [stage],
     };
   }
   if ((lens === "internals" && entry.type !== "component") || (lens === "database" && entry.type !== "database")) {
@@ -899,14 +883,8 @@ export function buildFocusedJourneyOverview(model, entry, lens) {
     flow,
     stages: [stage],
     responses: { success: [], sourceErrors: [], documentedErrors: [] },
-    phases: new Map(flow.nodes.map(node => [node.key, stage.id])),
     transitions: [],
     issues: [],
-    guide: {
-      eyebrow: "Focused source journey",
-      title: `Follow ${entry.title} from parameters to return value`,
-      description: "Expand the boundary, then open a step to inspect its data shape, transformation, and installed source.",
-    },
   };
 }
 
@@ -944,10 +922,6 @@ export function buildApiJourneySteps(model, entry, overview) {
         ? `${dependency.object.qualname} → ${returnedNames.join(" · ")}`
         : signatureFlow(signature),
       explanation: callableEvidenceDescription(dependency.object, signature),
-      facts: [
-        ["Dependency", dependency.object.qualname],
-        ["Result", returnedNames.join(" · ") || "Injected request value"],
-      ],
       evidence: [node, ...dependency.resultObjects.map(object => ({
         key: `dependency-result:${object.id}`,
         kind: object.kind,
@@ -986,10 +960,6 @@ export function buildApiJourneySteps(model, entry, overview) {
         ? `${array(contract?.request?.content)[0]?.mediaType || "application/json"} → ${bodyLabel}`
         : parameters.join(" · "),
       explanation: contractEvidenceDescription(entry, requestObjects, parameters, requestContract),
-      facts: [
-        ["Body", bodyLabel || "No JSON body"],
-        ["Parameters", parameters.join(" · ") || "None"],
-      ],
       evidence: requestObjects.map(object => ({
         key: `contract:${object.id}`,
         kind: object.kind,
@@ -1046,10 +1016,6 @@ export function buildApiJourneySteps(model, entry, overview) {
     title: "Run the route handler",
     summary: `${entry.method.toUpperCase()} ${entry.path} → ${entry.route.endpoint.qualname}`,
     explanation: `${entry.method.toUpperCase()} ${entry.path} → ${callableEvidenceDescription(entry.route.endpoint, handlerSignature)}`,
-    facts: [
-      ["Handler", entry.route.endpoint.qualname],
-      ["Source", sourceLocation(entry.route.endpoint)],
-    ],
     evidence: [handlerNode].filter(Boolean),
     dataFlow: {
       signature: handlerSignature,
@@ -1071,10 +1037,6 @@ export function buildApiJourneySteps(model, entry, overview) {
       title: `Hand off to ${nextLabel}`,
       summary: `${handoffFrom?.object?.qualname || entry.route.endpoint.qualname} → ${handoffTo.object.qualname}`,
       explanation: sourceEvidenceDescription(handoffTo, nodeSignature(model, handoffTo)),
-      facts: [
-        ["From", handoffFrom?.object?.qualname || entry.route.endpoint.qualname],
-        ["To", handoffTo.object.qualname],
-      ],
       evidence: [handoffTo],
       nextStage: handoff.toStage,
       dataFlow: {
@@ -1114,8 +1076,8 @@ function sourceStepTitle(node, stageId) {
     }
     const setting = node.query.sql.match(/\bSET\s+LOCAL\s+([a-z_][a-z0-9_]*)/i)?.[1];
     if (setting) return `Set ${humanizeIdentifier(setting)}`;
-    if (/\bBEGIN\s+TRANSACTION\b/i.test(node.query.sql)) return "Begin read-only transaction";
-    return `Run ${humanizeIdentifier(text(node.query.statement, "SQL").toLocaleLowerCase())} statement`;
+    if (/\bBEGIN\s+TRANSACTION\b/i.test(node.query.sql)) return "Begin transaction";
+    return `Run ${text(node.query.statement, "SQL")} statement`;
   }
   if (node.call?.outcome || node.object?.kind === "outcome") {
     return [
@@ -1316,11 +1278,12 @@ export function journeyStageFlow(overview, stageId, query = "") {
 
 export function filterSteps(steps, value) {
   const term = text(value).toLocaleLowerCase();
-  if (!term) return steps;
+  if (!term) return { visible: steps, matches: null };
   const byKey = new Map(steps.filter(step => step.key).map(step => [step.key, step]));
-  return withAncestors(steps, byKey, step => [
+  const matches = new Set(steps.filter(step => [
     step.title, step.eyebrow, step.summary, step.explanation, ...step.evidence.map(nodeSearchText),
-  ].join(" ").toLocaleLowerCase().includes(term));
+  ].join(" ").toLocaleLowerCase().includes(term)));
+  return { visible: withAncestors(steps, byKey, step => matches.has(step)), matches };
 }
 
 function sourceEvidenceDescription(node, signature = null) {

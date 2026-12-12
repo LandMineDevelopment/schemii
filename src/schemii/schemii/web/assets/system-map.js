@@ -55,6 +55,16 @@ function syncUrl() {
   history.replaceState(null, "", `${location.pathname}?${params}`);
 }
 
+// Provide natural wrap points without changing the selectable or copied text.
+function technicalLabel(value) {
+  const label = element("span");
+  for (const part of value.split(/(?=[/.])/)) {
+    if (label.hasChildNodes()) label.append(element("wbr"));
+    label.append(part);
+  }
+  return label;
+}
+
 function methodBadge(method) {
   return element("span", { className: `method-badge method-${method}`, text: method.toUpperCase() });
 }
@@ -62,7 +72,7 @@ function methodBadge(method) {
 function entryButton(item) {
   const copy = element("span", { className: "entry-copy" }, [
     element("strong", { text: item.title }),
-    element("code", { text: item.path || item.subtitle }),
+    element("code", {}, technicalLabel(item.path || item.subtitle)),
   ]);
   const button = element("button", {
     type: "button", className: "entry-button",
@@ -130,7 +140,7 @@ function renderEntries({ refreshGroups = false } = {}) {
   }
   list.replaceChildren(...sections);
   list.scrollTop = 0;
-  if (refreshGroups) list.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+  if (refreshGroups) list.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "center" });
 }
 
 // The picker and the rail share the actual results, including selection and scroll position.
@@ -182,6 +192,7 @@ function selectEntry(item, { preserve = false } = {}) {
     return;
   }
   if (!model.objects.has(locationState.rootObjectId)) locationState.rootObjectId = null;
+  if (!preserve) document.querySelector(".flow-surface").scrollTop = 0;
   renderJourney(preserve);
 }
 
@@ -198,17 +209,17 @@ function renderJourney(preserve = false) {
   overview = root ? null : buildSelectedJourneyOverview(model, entry, lens);
   const flow = root ? buildVisibleFlow(model, { entry, lens, depth, showOutcomes, rootObjectId }) : overview.flow;
   const title = byId("flow-title");
-  title.textContent = root?.qualname || entry.title;
+  title.replaceChildren(technicalLabel(root?.qualname || entry.title));
   if (!root && entry.method) title.prepend(methodBadge(entry.method));
   if (!root && entry.lifecycle === "planned") title.append(element("small", { className: "planned", text: "Planned · 501" }));
   byId("flow-eyebrow").textContent = root ? "Focused internal function" : [entry.groupLabel, entry.featureLabel].filter(Boolean).join(" / ");
-  byId("flow-description").textContent = root ? sourceLocation(root) : entry.path || entry.subtitle;
+  byId("flow-description").replaceChildren(technicalLabel(root ? sourceLocation(root) : entry.path || entry.subtitle));
   byId("step-count").textContent = flow.nodes.length;
   byId("link-count").textContent = flow.edgeCount;
   byId("sql-count").textContent = flow.sqlCount;
   byId("focus-controls").hidden = !root;
   byId("show-outcomes").checked = showOutcomes;
-  for (const button of document.querySelectorAll("[data-depth]")) {
+  for (const button of document.querySelectorAll("button[data-depth]")) {
     button.setAttribute("aria-pressed", String(button.dataset.depth === String(depth)));
     button.disabled = lens === "api";
   }
@@ -216,8 +227,13 @@ function renderJourney(preserve = false) {
   tabs.hidden = Boolean(root) || lens !== "e2e";
   tabs.replaceChildren();
   if (!tabs.hidden) {
+    // Several source nodes can describe one API step. Count the same steps we display.
+    const apiStage = overview.stages.find(stage => stage.id === "api");
+    apiStage.steps = buildJourneyStageSteps(model, entry, overview, "api");
     for (const stage of overview.stages) {
-      const total = stage.id === "response" ? overview.responses.success.length + overview.responses.sourceErrors.length : stage.nodes.length;
+      const total = stage.id === "response"
+        ? overview.responses.success.length + overview.responses.sourceErrors.length
+        : (stage.steps || stage.nodes).length;
       const unit = stage.id === "response" ? "path" : "step";
       const button = action("", () => {
         locationState.stage = stage.id;
@@ -225,6 +241,7 @@ function renderJourney(preserve = false) {
         syncUrl();
       }, lensIcons[stage.id], "journey-stage-toggle");
       button.dataset.journeyStage = stage.id;
+      button.title = [stage.eyebrow, stage.title, stage.summary].join(" · ");
       button.setAttribute("aria-label", `Jump to ${stage.label}`);
       button.append(element("span", {}, [
         element("strong", { text: stage.label }),
@@ -236,7 +253,7 @@ function renderJourney(preserve = false) {
   const issues = overview?.issues.length || 0;
   byId("integrity").hidden = !issues;
   byId("integrity").textContent = `${issues} unclassified source relationship${issues === 1 ? "" : "s"}. Check the installed source.`;
-  byId("flow-note").textContent = flow.truncated ? "Inspection limit reached. Only bounded source is shown." : "Branches show possible outcomes, not a runtime trace.";
+  byId("flow-note").textContent = flow.truncated ? "Inspection limit reached. Only bounded source is shown." : "Branches show possible outcomes.";
   const digest = entry.route?.implementationDigest || entry.operation?.implementationDigest;
   byId("digest").textContent = digest ? `sha ${digest.slice(0, 9)}` : "";
   if (root) {
@@ -254,12 +271,14 @@ function renderStage(preserve = false) {
   for (const button of byId("journey-tabs").children) {
     button.setAttribute("aria-pressed", String(button.dataset.journeyStage === stage.id));
   }
-  steps = buildJourneyStageSteps(model, entry, overview, stage.id);
-  byId("step-title").textContent = `${stage.label} steps`;
+  stage.steps ??= buildJourneyStageSteps(model, entry, overview, stage.id);
+  steps = stage.steps;
+  byId("step-title").textContent = {
+    internals: "Internal calls", database: "Database calls", api: "API steps", response: "Response paths",
+  }[stage.id];
   renderFacts(stage);
   renderSteps(preserve);
 }
-
 
 function renderFacts(stage) {
   const facts = byId("entry-facts");
@@ -279,7 +298,15 @@ function renderFacts(stage) {
     fact("Success", responses.success.map(item => [item.status, ...item.schemas].join(" · ")).join(", ")
       || route.response.objects.map(object => object.name).join(", ") || route.response.statusCode);
     fact("Mapped errors", responses.sourceErrors.map(item => item.label).join(", ") || "None in source");
-    fact("Documented errors", responses.documentedErrors.map(item => [item.status, ...item.schemas].join(" · ")).join(", "));
+    const documented = new Map();
+    for (const { status, schemas } of responses.documentedErrors) {
+      const shape = schemas.join(", ");
+      if (!documented.has(shape)) documented.set(shape, []);
+      documented.get(shape).push(status);
+    }
+    for (const [shape, statuses] of documented) {
+      fact("Documented errors", [statuses.join(", "), shape].filter(Boolean).join(" · "));
+    }
     if (stage.nodes.length && stage.id !== "api") fact(stage.label, stage.summary);
   } else if (entry.operation) {
     fact("Contract", entry.operation.contract.qualname);
@@ -298,7 +325,9 @@ function renderFacts(stage) {
 }
 
 function stepButton(step, index) {
-  const name = step.evidence[0]?.query?.name || step.evidence[0]?.object?.qualname;
+  const evidence = step.evidence[0];
+  const name = evidence?.call?.resolution === "inline-sql"
+    ? evidence.query.sql : evidence?.query?.name || evidence?.object?.qualname;
   const button = action("", () => {
     if (selected?.button === button && !sourceTrigger) {
       closeDetail();
@@ -318,25 +347,28 @@ function stepButton(step, index) {
     ]),
     icon("expand"),
   );
-  const item = element("li", { dataset: { kind: step.kind, depth: Math.min(step.depth || 0, 3) } }, button);
-  return item;
+  return element("li", { dataset: { kind: step.kind, level: Math.min(step.depth || 0, 3) } }, button);
 }
 
 function renderSteps(preserve = false) {
   if (!preserve) stepSearch.value = "";
-  const visible = filterSteps(steps, stepSearch.value);
-  const chosen = preserve && visible.find(step => step.id === selected?.step.id) || visible[0];
+  const { visible, matches } = filterSteps(steps, stepSearch.value);
+  const choices = matches ? [...matches] : visible;
+  const chosen = (preserve && choices.find(step => step.id === selected?.step.id)) || choices[0];
   // On small screens the same inspector lives inside the selected list item.
   byId("journey-track").append(inspector);
   closeDetail();
   const list = byId("flow-list");
   list.replaceChildren(...visible.map(stepButton));
-  byId("step-count-visible").textContent = visible.length === steps.length ? steps.length : `${visible.length} of ${steps.length}`;
+  byId("step-count-visible").textContent = matches
+    ? `${matches.size} of ${steps.length} matched` : steps.length;
   const state = byId("step-state");
   state.hidden = Boolean(visible.length);
   document.querySelector(".step-scroll").scrollTop = 0;
   if (chosen) {
-    selectStep(chosen, list.children[visible.indexOf(chosen)].firstElementChild);
+    const button = list.children[visible.indexOf(chosen)].firstElementChild;
+    selectStep(chosen, button);
+    if (preserve && !inlineDetail.matches) button.scrollIntoView({ block: "nearest" });
     return;
   }
   const db = locationState.stage === "database" && !locationState.rootObjectId;
@@ -360,6 +392,12 @@ function placeInspector() {
   if (inspector.parentElement !== container) container.append(inspector);
 }
 
+function inspectorCloseLabel(label) {
+  const button = byId("close-source-inspector");
+  button.setAttribute("aria-label", label);
+  button.dataset.uiTooltip = label;
+}
+
 function closeDetail() {
   selected?.button.setAttribute("aria-expanded", "false");
   selected = sourceTrigger = null;
@@ -375,14 +413,20 @@ function selectStep(step, button) {
   inspector.hidden = false;
   sourceTrigger = null;
   byId("source-inspector-title").textContent = "Step details";
-  byId("close-source-inspector").setAttribute("aria-label", "Close step details");
+  inspectorCloseLabel("Close step details");
   const body = byId("source-inspector-body");
   const actions = element("div", { className: "definition-actions" });
   const nodes = new Map(step.evidence.map(node => [node.query?.id || node.object.id, node]));
   for (const node of nodes.values()) {
-    const source = action(node.query ? "Open SQL" : `Open ${node.object.qualname || node.object.name} source`,
+    const label = node.query ? "Open SQL" : `Open ${node.object.qualname || node.object.name} source`;
+    const source = action(!node.query && nodes.size === 1 ? "Open source" : label,
       () => openSource(node, source), node.query ? "sql" : "views");
+    source.setAttribute("aria-label", label);
     actions.append(source);
+  }
+  const object = step.evidence[0]?.object;
+  if (step.key && object && object.id !== locationState.rootObjectId) {
+    actions.append(action("Focus here", () => focusObject(object), "fit"));
   }
   const summary = element("section", { className: "detail-summary" }, [
     element("h3", { text: step.title }),
@@ -411,7 +455,7 @@ function openSource(node, trigger) {
   const title = byId("source-inspector-title");
   const body = byId("source-inspector-body");
   const { query, object } = node;
-  byId("close-source-inspector").setAttribute("aria-label", "Close source inspector");
+  inspectorCloseLabel("Close source inspector");
   title.textContent = query ? "SQL inspector" : "Source inspector";
   const summary = element("section", { className: "detail-summary" });
   body.replaceChildren(summary);
@@ -424,7 +468,7 @@ function openSource(node, trigger) {
     body.append(codeBlock({ text: query.sql, label: `${query.location.path}:${query.location.definitionLine || "?"}`, language: "sql" }));
     if (query.truncated) body.append(element("p", { text: "SQL truncated by the inspection limit." }));
   } else {
-    summary.append(element("h3", { text: object.qualname }), element("code", { text: `${object.kind} · ${sourceLocation(object)}` }));
+    summary.append(element("h3", {}, technicalLabel(object.qualname)), element("code", { text: `${object.kind} · ${sourceLocation(object)}` }));
     if (locationState.rootObjectId !== object.id) summary.append(action("Focus here", () => focusObject(object), "fit"));
     const calls = model.system.callables.get(object.id)?.calls || [];
     const targets = new Set(calls.map(call => call.object));
@@ -500,14 +544,26 @@ function bindControls() {
   }
   groupPicker.onchange = () => renderEntries();
   byId("entry-list").onkeydown = event => moveFocus(event, ".entry-button");
-  byId("flow-list").onkeydown = event => moveFocus(event, ".step-button");
+  byId("flow-list").onkeydown = event => {
+    if (event.key === "ArrowRight" && event.target.matches(".step-button")) {
+      event.preventDefault();
+      if (event.target !== selected?.button) event.target.click();
+      byId("source-inspector-title").focus();
+    } else moveFocus(event, ".step-button");
+  };
+  stepSearch.onkeydown = event => {
+    if (event.key === "ArrowDown" || event.key === "Enter") {
+      event.preventDefault();
+      selected?.button.focus();
+    }
+  };
   stepSearch.oninput = () => renderSteps(true);
   byId("show-outcomes").onchange = event => {
     locationState.showOutcomes = event.target.checked;
     renderJourney(true);
     syncUrl();
   };
-  for (const button of document.querySelectorAll("[data-depth]")) {
+  for (const button of document.querySelectorAll("button[data-depth]")) {
     button.onclick = () => {
       locationState.depth = button.dataset.depth === "all" ? "all" : Number(button.dataset.depth);
       renderJourney(true);
@@ -518,6 +574,7 @@ function bindControls() {
   byId("close-source-inspector").onclick = dismissInspector;
   byId("journey-track").onkeydown = event => {
     if (event.key === "Escape" && event.target !== stepSearch) dismissInspector();
+    if (event.key === "ArrowLeft" && event.target === byId("source-inspector-title")) selected?.button.focus();
   };
   inlineDetail.addEventListener("change", placeInspector);
   byId("refresh-system").onclick = loadSystem;
