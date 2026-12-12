@@ -145,16 +145,25 @@ class AuthStore:
             """, (self._expiry_after[table],))
             self._expiry_after[table] = cursor.fetchone()["bookmark"]
 
+    def _memory_roles_for(self, actor):
+        """Read under the writer lock. The index and role records commit together."""
+        roles = self.state["roles"]
+        if self._role_ids_by_user is None:
+            # Directly seeded initial state has no index until its first write.
+            for key, role in roles.items():
+                if actor in role["user_ids"]:
+                    yield key, role
+            return
+        for key in self._role_ids_by_user.get(actor, ()):
+            yield key, roles[key]
+
     def memory_capabilities(self, actor):
         with self.lock:
             user = self.state["users"].get(actor)
             if not user or user["disabled"]:
                 return []
-            roles = self.state["roles"]
-            # Directly supplied initial state has no indexes until its first write.
-            keys = roles if self._role_ids_by_user is None else self._role_ids_by_user.get(actor, ())
-            return sorted({capability for key in keys if actor in roles[key]["user_ids"]
-                           for capability in roles[key]["capabilities"]})
+            return sorted({capability for _, role in self._memory_roles_for(actor)
+                           for capability in role["capabilities"]})
 
     def memory_actor_roles(self, actor):
         """Read only the active actor's rights, without copying other members or sessions."""
@@ -164,7 +173,7 @@ class AuthStore:
                 return {}
             return {
                 role_id: {key: deepcopy(role[key]) for key in ("capabilities", "connections", "dashboards")}
-                for role_id, role in self.state["roles"].items() if actor in role["user_ids"]
+                for role_id, role in self._memory_roles_for(actor)
             }
 
     def memory_report_grants(self, actor, token, dashboard_id):
@@ -179,9 +188,7 @@ class AuthStore:
                 if not session or session["user_id"] != actor or session["expires_at"] <= time.time():
                     return None
             grants = []
-            for role in self.state["roles"].values():
-                if actor not in role["user_ids"]:
-                    continue
+            for _, role in self._memory_roles_for(actor):
                 for grant in role["dashboards"]:
                     if (grant["dashboard_id"] != dashboard_id
                             or grant["connection_owner_id"] != SCHEMII_CONNECTION_OWNER_ID):

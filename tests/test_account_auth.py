@@ -133,6 +133,39 @@ def test_login_and_me_read_only_current_memory_identity(client, app, monkeypatch
     assert client.get("/api/v1/auth/me").status_code == 401
 
 
+def test_memory_authority_uses_committed_memberships_without_scanning_members(app):
+    store = app.state.auth.store
+    comparisons = 0
+
+    class Members(list):
+        def __contains__(self, actor):
+            nonlocal comparisons
+            for member in self:
+                comparisons += 1
+                if actor == member:
+                    return True
+            return False
+
+    store.state["users"]["reader"] = dict(username="reader", disabled=False)
+    store.state["roles"]["shared"] = dict(
+        user_ids=Members([str(i) for i in range(999)] + ["reader"]),
+        capabilities=["schemer:access"], connections=[], dashboards=[],
+    )
+    assert store.memory_capabilities("reader") == ["schemer:access"]
+    assert comparisons == 1000  # Seeded directly, no index yet.
+    with store.transaction(write=True) as state:
+        state["roles"]["shared"]["name"] = "Shared"
+    comparisons = 0
+    assert store.memory_capabilities("reader") == ["schemer:access"]
+    assert comparisons == 0
+    assert "shared" in store.memory_actor_roles("reader")
+    assert store.memory_report_grants("reader", None, "missing") == []
+    assert comparisons == 0
+    with store.transaction(write=True) as state:
+        state["roles"]["shared"]["user_ids"].pop()
+    assert store.memory_capabilities("reader") == []
+
+
 def test_role_changes_take_effect_without_new_session(client,app):
     from types import SimpleNamespace
     app.state.services=SimpleNamespace()
