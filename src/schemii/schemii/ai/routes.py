@@ -101,11 +101,12 @@ def activity(
     view: Literal["events", "progress", "snapshot"] = "events",
     revision: int | None = Query(None, ge=1),
     stream_id: str | None = Query(None, alias="streamId", max_length=64),
+    executing_id: str | None = Query(None, alias="executingProposalId", pattern=r"^prop_[0-9a-f]{32}$"),
     offset: int = Query(0, ge=0), principal: Principal = Depends(get_current_principal),
 ):
     if view != "events":
         return _call(_service(request).progress, principal.user_id, chat_id, after,
-                     revision, view == "snapshot", stream_id, offset)
+                     revision, view == "snapshot", stream_id, offset, executing_id)
     events = _call(_service(request).repository.activity, principal.user_id, chat_id, after); return SchemiiActivityPage(events=events, next_sequence=events[-1].sequence if events else after)
 @router.get("/ai/chats/{chat_id}/policy", response_model=SchemiiChatPolicy)
 def policy(chat_id: str, request: Request, principal: Principal = Depends(get_current_principal)):

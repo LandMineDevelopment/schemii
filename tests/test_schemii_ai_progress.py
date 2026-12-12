@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -13,6 +13,7 @@ from schemii.common.ai.pi import PiReply
 from schemii.common.api.errors import install_api_error_handlers
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemii.ai.models import AiCapabilities
+from schemii.schemii.ai.repository import PostgresAiRepository
 from schemii.schemii.ai.routes import router
 from test_pi_chat_flow import setup_flow
 
@@ -129,11 +130,53 @@ def test_expired_approval_keeps_turn_retryable_without_dispatch_or_execution(cou
         page = client.get(f"{path}/activity?view=snapshot").json()
         assert page["status"] == page["turnStatus"] == "waiting_approval"
         assert [p["status"] for p in page["proposals"]] == ["expired"] * count
+        assert [p["revision"] for p in page["proposals"]] == [p.revision + 1 for p in proposals]
+        assert all(repo.get_proposal(owner, chat.id, p.id) == p for p in proposals)
         assert client.post(f"{path}/continue").json() == {"resumed": True}
         assert client.post(f"{path}/continue").json() == {"resumed": False}
     runner.assert_called_once_with(owner, chat.id, turn.id)
     assert repo.get_turn(owner, chat.id, turn.id).status == "succeeded"
     assert repo.list_operations(owner, chat.id) == []
+
+
+def test_postgres_snapshot_reads_expiry_without_writing_or_locking_proposals():
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = {
+        "status": "waiting_approval", "turn_status": "waiting_approval", "changed_chat": None,
+        "turn_id": "turn_" + "a" * 32, "events": [], "error_message": None,
+    }
+    repo = PostgresAiRepository(lambda: connection)
+    repo.progress("alice", "chat", 0, 1, True, 100)
+    setup, *queries = [call.args[0].strip() for call in cursor.execute.call_args_list]
+    assert "REPEATABLE READ" in setup and "READ ONLY" in setup
+    assert any("ai_proposals" in query for query in queries)
+    assert all(query.startswith("SELECT") and "FOR UPDATE" not in query for query in queries)
+
+
+def test_execution_cursor_skips_only_the_same_running_action_and_returns_resumed_receipt():
+    client, owner, repo, chat, turn, proposals, runner = waiting_for_approval()
+    proposal, = proposals
+    operation, _, _ = repo.begin_operation(
+        owner, chat.id, proposal.id, proposal.revision, proposal.digest, chat.revision,
+        proposal.capability, datetime.now(timezone.utc),
+    )
+    path = f"/ai/chats/{chat.id}/activity?view=snapshot&revision={chat.revision}"
+    cursor = f"{path}&executingProposalId={proposal.id}"
+    with client:
+        assert client.get(path).json()["proposals"][0]["status"] == "executing"
+        assert client.post(f"/ai/chats/{chat.id}/continue").json() == {"resumed": False}
+        runner.assert_not_called()
+        tick = client.get(cursor).json()
+        assert tick["status"] == "waiting_approval" and tick["turnId"] == turn.id
+        assert not {"messages", "proposals", "operations", "responses"}.intersection(tick)
+        assert "proposals" in client.get(f"{path}&executingProposalId=prop_{'a' * 32}").json()
+        repo.finish_operation(owner, chat.id, operation.id, status="succeeded")
+        repo.resume_turn(owner, chat.id, turn.id)
+        resumed = client.get(cursor).json()
+        assert resumed["status"] == "working"
+        assert resumed["operations"][0]["status"] == resumed["proposals"][0]["status"] == "succeeded"
 
 
 def test_dismissal_at_capacity_keeps_continue_guidance_in_waiting_turn_snapshot():

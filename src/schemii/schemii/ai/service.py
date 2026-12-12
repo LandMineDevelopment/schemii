@@ -167,9 +167,10 @@ class AiService:
                 stream.data.clear()
 
     def progress(self, owner: str, chat_id: str, after: int, revision: int | None,
-                 snapshot: bool, stream_id: str | None, offset: int) -> SchemiiProgress:
+                 snapshot: bool, stream_id: str | None, offset: int,
+                 executing_id: str | None = None) -> SchemiiProgress:
         page = self.repository.progress(owner, chat_id, after, revision, snapshot,
-                                        self.policy.message_history_limit)
+                                        self.policy.message_history_limit, executing_id)
         if page.messages is not None:
             answered = {item.turn_id for item in page.messages if item.role == "assistant"}
             page.responses = [item for item in self._chat_responses(owner, chat_id)

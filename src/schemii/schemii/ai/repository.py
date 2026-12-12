@@ -93,7 +93,7 @@ class AiRepository(Protocol):
     def set_chat_runtime(self, owner_id: str, chat_id: str, *, status: str | None = None, external_session_id: str | None = None) -> SchemiiChat: ...
     def register_turn_runtime(self, owner_id: str, chat_id: str, turn_id: str, revision: int) -> bool: ...
     def clear_chat_runtime(self, owner_id: str, chat_id: str, session_id: str) -> None: ...
-    def progress(self, owner_id: str, chat_id: str, after: int, revision: int | None, snapshot: bool, history_limit: int) -> SchemiiProgress: ...
+    def progress(self, owner_id: str, chat_id: str, after: int, revision: int | None, snapshot: bool, history_limit: int, executing_id: str | None = None) -> SchemiiProgress: ...
     def external_session_id(self, owner_id: str, chat_id: str) -> str | None: ...
     def list_messages(self, owner_id: str, chat_id: str, limit: int) -> list[SchemiiMessage]: ...
     def create_turn(self, owner_id: str, chat_id: str, text: str, result_context_operation_id: str | None, maximum_total: int, maximum_per_owner: int, history_limit: int) -> tuple[SchemiiTurn, SchemiiMessage]: ...
@@ -130,6 +130,14 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _proposal_at(proposal: SchemiiProposal, observed_at: datetime) -> SchemiiProposal:
+    # A snapshot reports the same revision as the eventual expiry transition
+    # without competing with an approval or another reader for the row.
+    if proposal.status == "pending" and proposal.expires_at <= observed_at:
+        return proposal.model_copy(update={"status": "expired", "revision": proposal.revision + 1})
+    return proposal
+
+
 def _progress(status, changed_chat, turn_id, turn_status, error_message, events, after):
     # The UI tracks the latest turn. Older activity is still available via
     # the paginated activity API, but must never replace the current Stop target.
@@ -141,7 +149,11 @@ def _progress(status, changed_chat, turn_id, turn_status, error_message, events,
     )
 
 
-def _include_timeline(page, snapshot, messages, proposals, operations):
+def _include_timeline(page, snapshot, messages, proposals, operations, still_executing):
+    # A timed-out approval can keep running. Only reuse the timeline while
+    # the same action is executing on the same turn, with no new activity.
+    if page.status == "waiting_approval" and page.chat is None and not page.events and still_executing():
+        return page
     full = snapshot or page.status != "working" or page.chat is not None
     if full or any(event.payload.get("stage") in {"query", "analysis", "action"}
                    for event in page.events):
@@ -468,7 +480,7 @@ class InMemoryAiRepository:
         self.get_chat(owner_id, chat_id)
         with self._lock: return [event.model_copy(deep=True) for event in self._events[chat_id] if event.sequence > after][:limit]
 
-    def progress(self, owner_id, chat_id, after, revision, snapshot, history_limit):
+    def progress(self, owner_id, chat_id, after, revision, snapshot, history_limit, executing_id=None):
         with self._lock:
             chat = self.get_chat(owner_id, chat_id)
             turn = next((turn for owner, turn in reversed(self._turns.values())
@@ -478,10 +490,16 @@ class InMemoryAiRepository:
             page = _progress(chat.status, chat if chat.revision != revision else None,
                              turn.id if turn else None, turn.status if turn else None,
                              turn.error_message if turn else None, events, after)
+
+            def still_executing():
+                entry = self._proposals.get(executing_id)
+                return (entry is not None and entry[0] == owner_id and entry[1].chat_id == chat_id
+                        and entry[1].turn_id == page.turn_id and entry[1].status == "executing")
+
             return _include_timeline(
                 page, snapshot, lambda: self.list_messages(owner_id, chat_id, history_limit),
-                lambda: self.list_proposals(owner_id, chat_id),
-                lambda: self.list_operations(owner_id, chat_id),
+                lambda: self._list_proposals(owner_id, chat_id, persist_expiry=False),
+                lambda: self.list_operations(owner_id, chat_id), still_executing,
             )
 
     def create_proposal(self, owner_id, chat_id, turn_id, capability, action_type, summary, action, digest, workspace_revision, design_revision, destructive, expires_at, chat_revision=None):
@@ -498,17 +516,21 @@ class InMemoryAiRepository:
         return proposal
 
     def list_proposals(self, owner_id, chat_id):
-        self.get_chat(owner_id, chat_id)
         with self._lock:
-            now = _now()
-            for proposal_id, (proposal_owner, proposal, action) in list(self._proposals.items()):
-                if proposal_owner == owner_id and proposal.chat_id == chat_id and proposal.status == "pending" and proposal.expires_at <= now:
-                    self._proposals[proposal_id] = (
-                        proposal_owner,
-                        proposal.model_copy(update={"revision": proposal.revision + 1, "status": "expired"}),
-                        action,
-                    )
-            return [p.model_copy(deep=True) for owner, p, _ in self._proposals.values() if owner == owner_id and p.chat_id == chat_id]
+            self.get_chat(owner_id, chat_id)
+            return self._list_proposals(owner_id, chat_id, persist_expiry=True)
+
+    def _list_proposals(self, owner_id, chat_id, *, persist_expiry):
+        now = _now()
+        result = []
+        for key, (owner, proposal, action) in self._proposals.items():
+            if owner != owner_id or proposal.chat_id != chat_id:
+                continue
+            current = _proposal_at(proposal, now)
+            if persist_expiry and current is not proposal:
+                self._proposals[key] = (owner, current, action)
+            result.append(current.model_copy(deep=True))
+        return result
 
     def get_proposal(self, owner_id, chat_id, proposal_id):
         self.get_chat(owner_id, chat_id)
@@ -1042,11 +1064,11 @@ class PostgresAiRepository:
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute("SELECT event.id,event.kind,event.payload,event.created_at FROM schemii.ai_activity_events event JOIN schemii.ai_chats chat ON chat.id=event.chat_id WHERE event.owner_id=%s AND event.chat_id=%s AND event.id>%s AND chat.status<>'deleted' ORDER BY event.id LIMIT %s",(owner_id,chat_id,after,limit)); return [SchemiiActivityEvent(sequence=row["id"],kind=row["kind"],payload=row["payload"],created_at=row["created_at"]) for row in cursor.fetchall()]
 
-    def progress(self, owner_id, chat_id, after, revision, snapshot, history_limit):
+    def progress(self, owner_id, chat_id, after, revision, snapshot, history_limit, executing_id=None):
         # The status, actions and messages belong to one snapshot even if
         # another tab submits a prompt between reads. No locks across requests.
         with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             cursor.execute("""
                 SELECT chat.status, CASE WHEN chat.revision IS DISTINCT FROM %s
                         THEN to_jsonb(chat) END AS changed_chat,
@@ -1072,10 +1094,20 @@ class PostgresAiRepository:
             events = [SchemiiActivityEvent.model_validate(item) for item in row["events"] or []]
             page = _progress(row["status"], chat, row["turn_id"], row["turn_status"],
                              row["error_message"], events, after)
+
+            def still_executing():
+                if executing_id is None:
+                    return False
+                cursor.execute("""
+                    SELECT 1 FROM schemii.ai_proposals
+                    WHERE id=%s AND owner_id=%s AND chat_id=%s AND turn_id=%s AND status='executing'
+                """, (executing_id, owner_id, chat_id, page.turn_id))
+                return cursor.fetchone() is not None
+
             return _include_timeline(
                 page, snapshot, lambda: self._list_messages(cursor, chat_id, history_limit),
                 lambda: self._list_proposals(cursor, owner_id, chat_id),
-                lambda: self._list_operations(cursor, owner_id, chat_id),
+                lambda: self._list_operations(cursor, owner_id, chat_id), still_executing,
             )
 
     def create_proposal(self, owner_id, chat_id, turn_id, capability, action_type, summary, action, digest, workspace_revision, design_revision, destructive, expires_at, chat_revision=None):
@@ -1098,14 +1130,18 @@ class PostgresAiRepository:
 
     def list_proposals(self, owner_id, chat_id):
         with self._transaction() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE schemii.ai_proposals SET revision=revision+1,status='expired' WHERE owner_id=%s AND chat_id=%s AND status='pending' AND expires_at<=clock_timestamp()",
+                (owner_id, chat_id),
+            )
             return self._list_proposals(cursor, owner_id, chat_id)
 
     def _list_proposals(self, cursor, owner_id, chat_id):
         cursor.execute(
-            "UPDATE schemii.ai_proposals SET revision=revision+1,status='expired' WHERE owner_id=%s AND chat_id=%s AND status='pending' AND expires_at<=clock_timestamp()",
+            "SELECT *, CURRENT_TIMESTAMP AS observed_at FROM schemii.ai_proposals WHERE owner_id=%s AND chat_id=%s ORDER BY created_at",
             (owner_id, chat_id),
         )
-        cursor.execute("SELECT * FROM schemii.ai_proposals WHERE owner_id=%s AND chat_id=%s ORDER BY created_at",(owner_id,chat_id)); return [self._proposal(row) for row in cursor.fetchall()]
+        return [_proposal_at(self._proposal(row), row["observed_at"]) for row in cursor.fetchall()]
 
     def get_proposal(self, owner_id, chat_id, proposal_id):
         with self._transaction() as connection, connection.cursor() as cursor:

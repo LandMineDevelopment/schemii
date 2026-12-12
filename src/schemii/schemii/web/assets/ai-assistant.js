@@ -84,6 +84,7 @@ let elapsedTimer = null;
 let activitySequence = 0;
 let activityRun = null;
 let resultContextOperationId = null;
+let timelineTurnId = null;
 let timelineMessages = [];
 let timelineProposals = [];
 let timelineOperations = [];
@@ -123,12 +124,30 @@ function updateSend() {
     || ["working", "waiting_approval"].includes(chat.status) || !elements.input.value.trim();
 }
 
-function waitingToContinue() {
-  return chat?.status === "waiting_approval" && !timelineProposals.some(proposal => proposal.status === "pending");
+function activeApproval() {
+  if (chat?.status !== "waiting_approval") return null;
+  // A batch can have one action running while later actions are still pending.
+  // An older, cancelled turn's receipts must never keep this turn polling.
+  let pending = null;
+  for (const proposal of timelineProposals) {
+    if (timelineTurnId && proposal.turnId !== timelineTurnId) continue;
+    if (proposal.status === "executing") return proposal;
+    if (proposal.status === "pending") pending = proposal;
+  }
+  return pending;
+}
+
+function approvalState() {
+  return chat?.status === "waiting_approval" ? activeApproval()?.status ?? "resolved" : null;
+}
+
+function needsProgress() {
+  return chat?.status === "working" || approvalState() === "executing";
 }
 
 function updateStatus() {
-  const active = waitingToContinue() ? "Paused" : { working: "Working", waiting_approval: "Awaiting approval" }[chat?.status];
+  const active = chat?.status === "working" ? "Working"
+    : { executing: "Running action", pending: "Awaiting approval", resolved: "Paused" }[approvalState()];
   const label = loading ? "Loading" : loadFailed ? "Unavailable" : sending ? "Working"
     : active || modelProblem()?.status || (chat?.status === "failed" ? "Needs attention" : "Ready");
   setAssistantStatus(elements.status, label);
@@ -152,7 +171,7 @@ function updateContextControls() {
   // without a chat. Require a selection before creating that conversation.
   if (!chat && models.length) elements.model.selectedIndex = -1;
   const busy = loading || sending || changingModel || loadFailed;
-  const working = chat?.status === "working" || busy;
+  const working = needsProgress() || busy;
   const problem = modelProblem();
   elements.model.disabled = working;
   populateScopedReasoningOptions(elements.reasoning, runtime, selectedModel(), chat?.reasoningEffort || settings?.defaultReasoningEffort || "default", working);
@@ -253,10 +272,12 @@ function turnKey(item, fallback) {
   return item.turnId || fallback;
 }
 
-function renderTimeline(messages, proposals, operations) {
+function renderTimeline(messages, proposals, operations, turnId = proposals.at(-1)?.turnId) {
+  timelineTurnId = turnId;
   timelineMessages = messages;
   timelineProposals = proposals;
   timelineOperations = operations;
+  const approval = approvalState();
   const previous = new Map([...elements.messages.querySelectorAll("[data-message-id]")].map(node => [node.dataset.messageId, node]));
   const messageNode = message => createMessageNode(message, {
     assistantName: "Schemii AI", onError: text => setNotice(text, "error"), existing: previous.get(message.id),
@@ -291,14 +312,14 @@ function renderTimeline(messages, proposals, operations) {
     turns.set(group.key, { section, answered: responseMessages.some(item => item.role === "assistant") });
     section.append(...userMessages.map(messageNode));
     const activitySlot = document.createElement("div"); activitySlot.className = "ai-turn__activity";
-    const pending = group.proposals.filter(item => item.status === "pending");
+    const pending = approval === "executing" ? [] : group.proposals.filter(item => item.status === "pending");
     if (pending.length > 1) {
       const batch = document.createElement("button"); batch.type = "button"; batch.className = "ui-button compact primary";
       batch.dataset.reviewBatch = group.key; batch.textContent = `Review pending batch (${pending.length})`;
       section.append(batch);
     }
     const entries = responseMessages.map(message => ({ createdAt: message.createdAt, node: messageNode(message) }));
-    for (const proposal of group.proposals.filter(item => item.status === "pending")) {
+    for (const proposal of pending) {
       const actions = document.createElement("div"); actions.className = "ai-turn__actions";
       actions.innerHTML = renderProposalCards([proposal]); entries.push({ createdAt: proposal.createdAt, node: actions });
     }
@@ -311,7 +332,7 @@ function renderTimeline(messages, proposals, operations) {
     section.replaceChildren(...placeTurnActivity([...section.children], activitySlot, { turnId: group.key }));
     return section;
   });
-  if (waitingToContinue()) {
+  if (approval === "resolved") {
     const recovery = document.createElement("div"); recovery.className = "ai-operation";
     const copy = document.createElement("p"); copy.textContent = "No approvals are pending. Continue to resume the answer.";
     const button = document.createElement("button"); button.type = "button"; button.className = "ui-button compact primary"; button.dataset.continueTurn = ""; button.textContent = "Continue answer";
@@ -395,8 +416,10 @@ function finishActivity(state = "completed") {
 function renderActivity() {
   if (!activityRun) { elements.activity.replaceChildren(); return; }
   const existing = elements.activity.querySelector(".ai-run");
-  const card = renderAiActivity(activityRun, { existing });
-  if (waitingToContinue()) card.querySelector(".ai-run-title").textContent = "Answer paused";
+  const approval = approvalState();
+  const card = renderAiActivity(activityRun, { existing,
+    workingLabel: approval === "executing" ? "Running approved action" : undefined });
+  if (approval === "resolved") card.querySelector(".ai-run-title").textContent = "Answer paused";
   if (!existing) elements.activity.replaceChildren(card);
   if (!elapsedTimer && activityRun.state === "working" && progressVisible()) {
     elapsedTimer = globalThis.setInterval(() => updateElapsed(card, activityRun), 1000);
@@ -416,7 +439,7 @@ function resetConversation() {
   progressPollFailures = 0;
   activitySequence = 0; streamingResponse = null;
   resultContextOperationId = null;
-  turns.clear(); timelineMessages = []; timelineProposals = []; timelineOperations = [];
+  turns.clear(); timelineTurnId = null; timelineMessages = []; timelineProposals = []; timelineOperations = [];
   elements.messages.replaceChildren();
   renderAttachment();
 }
@@ -834,10 +857,10 @@ function applyActivityPage(page, initial) {
     if (start >= 0) events = events.slice(start);
   }
   for (const event of events) applyActivityEvent(event);
-  const paused = page.status === "waiting_approval" && waitingToContinue();
-  if (page.status !== "waiting_approval" || paused) activityRun?.stages.delete("approval");
-  if (!paused) activityRun?.stages.delete("capacity");
-  if (page.status === "working") {
+  const approval = approvalState();
+  if (approval !== "pending") activityRun?.stages.delete("approval");
+  if (approval !== "resolved") activityRun?.stages.delete("capacity");
+  if (page.status === "working" || approval === "executing") {
     const turnId = page.turnId || page.stream?.turnId;
     if (!activityRun) beginActivity(turnId);
     if (!activityRun.turnId && turnId) activityRun.turnId = turnId;
@@ -873,11 +896,11 @@ function pauseProgress() {
 
 function resumeProgress() {
   if (!progressVisible() || !chat || progressRead || pollTimer || loadFailed) return;
-  if (interruptedRefresh || chat.status === "working") void checkProgress(true);
+  if (interruptedRefresh || needsProgress()) void checkProgress(true);
 }
 
 function scheduleProgressPoll(first) {
-  if (!progressVisible() || chat?.status !== "working") return;
+  if (!progressVisible() || !needsProgress()) return;
   // One early check for the first token, then the normal active-turn cadence.
   const delay = progressPollFailures ? Math.min(10000, 1000 * 2 ** progressPollFailures) : first ? 200 : 700;
   pollTimer = globalThis.setTimeout(() => void checkProgress(false), delay);
@@ -889,7 +912,7 @@ async function checkProgress(snapshot) {
     await refresh({ snapshot });
   } catch (error) {
     if (chat?.id !== chatId || !progressVisible()) return;
-    if (chat.status !== "working" || [401, 403, 404].includes(error.status)) {
+    if (!needsProgress() || [401, 403, 404].includes(error.status)) {
       if ([401, 403, 404].includes(error.status)) resetConversation();
       showRefreshFailure("Couldn’t refresh this conversation.");
       return;
@@ -905,7 +928,12 @@ async function readProgress(current, snapshot, signal) {
   const chatId = current.id;
   const cursor = streamingResponse?.streamId
     ? `&streamId=${encodeURIComponent(streamingResponse.streamId)}&offset=${streamingResponse.offset}` : "";
-  const page = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/activity?after=${activitySequence}&view=${snapshot ? "snapshot" : "progress"}&revision=${current.revision}${cursor}`, { signal });
+  // Ask for the receipt even if the action finished and the turn resumed
+  // without a new event. An unchanged execution can omit the whole timeline.
+  const approval = snapshot ? null : activeApproval();
+  const execution = approval?.status === "executing" ? `&executingProposalId=${encodeURIComponent(approval.id)}` : "";
+  const view = snapshot || execution ? "snapshot" : "progress";
+  const page = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/activity?after=${activitySequence}&view=${view}&revision=${current.revision}${cursor}${execution}`, { signal });
   if (page.status) return page;
 
   // Older servers return the original events-only page for an unknown view.
@@ -913,7 +941,7 @@ async function readProgress(current, snapshot, signal) {
   const root = `/api/v1/schemii/ai/chats/${chatId}`;
   page.chat = await requestJson(root, { signal });
   page.status = page.chat.status;
-  const full = snapshot || page.status !== "working";
+  const full = view === "snapshot" || page.status !== "working";
   const actions = full || page.events.some(event => ["query", "analysis"].includes(event.payload?.stage));
   const [history, proposals, operations, transient, stream] = await Promise.all([
     full && requestJson(`${root}/messages`, { signal }),
@@ -965,14 +993,14 @@ async function refresh({ snapshot = true } = {}) {
         const response = message.role === "assistant" && transient.get(message.turnId);
         return response ? { ...message, text: response.text, transient: true } : message;
       });
-      renderTimeline(messages || timelineMessages, page.proposals, page.operations);
+      renderTimeline(messages || timelineMessages, page.proposals, page.operations, page.turnId);
     }
     if (activityChanged) applyActivityPage(page, activitySequence === 0);
     else activitySequence = page.nextSequence;
     if (regroup || streamChanged) renderStream(page.stream);
     if (page.messages || current.revision !== chat.revision) updateContextControls();
     if (follow) elements.body.scrollTop = elements.body.scrollHeight;
-    if (chat.status === "working") scheduleProgressPoll(snapshot && !streamingResponse);
+    if (needsProgress()) scheduleProgressPoll(chat.status === "working" && snapshot && !streamingResponse);
     else if (!snapshot && chat.status === "failed") await refreshProviderStatus();
   } catch (error) {
     if (!controller.signal.aborted) throw error;
@@ -1349,10 +1377,11 @@ async function reconcileDecision(chatId, error) {
   setNotice(error.message || "Check the current action status.", "error");
   // A stale or uncertain write can only be reconciled with a read.
   await refreshAfterDecision(chatId);
+  if (chat?.id === chatId && !loadFailed && approvalState() === "executing") setNotice("");
 }
 
 async function handleProposalAction(button) {
-  if (!chat || loadFailed || button.disabled) return;
+  if (!chat || loadFailed || button.disabled || approvalState() === "executing") return;
   const chatId = chat.id;
   // Submit exactly what was rendered. The server checks the digest, revisions,
   // expiry and authority before execution. Never substitute a newer proposal.
