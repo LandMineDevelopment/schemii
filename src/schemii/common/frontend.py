@@ -5,6 +5,7 @@ import gzip
 import os
 from pathlib import Path
 import re
+from typing import Literal
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, Response
@@ -20,22 +21,42 @@ from starlette.types import Scope
 COMMON_IMPORT_MAP = '{"imports":{"#common/":"/assets/common/"}}'
 
 
-def accepts_gzip(value: str) -> bool:
-    for item in value.split(","):
-        match = re.fullmatch(r"gzip(?:\s*;\s*q=([01](?:\.[0-9]{0,3})?))?", item.strip(), re.I)
-        if match:
-            return 0 < float(match[1] or "1") <= 1
-    return False
+_CODING = re.compile(
+    r"(gzip|identity|\*)(?:\s*;\s*q=(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?))?", re.I,
+)
+_ENTITY_TAG = re.compile(r'(?:^|,)[ \t]*(?:W/)?("[^"]*")[ \t]*(?=,|$)')
+
+
+def select_encoding(
+    request: Headers, *, prefer_range: bool = False,
+) -> Literal["gzip", "identity"] | None:
+    """Negotiate the two available representations across all field lines."""
+    weights: dict[str, float] = {}
+    for field in request.getlist("accept-encoding"):
+        for item in field.split(","):
+            match = _CODING.fullmatch(item.strip())
+            if match:
+                weights[match[1].lower()] = float(match[2] or "1")
+    # A specific coding overrides '*'. Identity is acceptable by default
+    # unless explicitly excluded or excluded by an unmatched wildcard.
+    gzip_weight = weights.get("gzip", weights.get("*", 0))
+    identity = weights.get("identity", 0 if weights.get("*") == 0 else 1)
+    if identity and (prefer_range or ("identity" in weights and identity > gzip_weight)):
+        return "identity"
+    if gzip_weight:
+        return "gzip"
+    return "identity" if identity else None
 
 
 def matches_etag(request: Headers, etag: str) -> bool:
-    """GET and HEAD use weak comparison, including across repeated header fields."""
+    """Compare weakly. Commas and asterisks inside an opaque tag are data."""
+    value = ",".join(request.getlist("if-none-match")).strip()
+    if not value:
+        return False
     target = etag.removeprefix("W/")
-    return any(
-        tag.strip() == "*" or tag.strip().removeprefix("W/") == target
-        for field in request.getlist("if-none-match")
-        for tag in field.split(",")
-    )
+    if value == "*" or value.removeprefix("W/") == target:
+        return True
+    return any(match[1] == target for match in _ENTITY_TAG.finditer(value))
 
 
 def _compress(path: str, revision: str) -> bytes:
@@ -61,7 +82,10 @@ class PackagedAssets(StaticFiles):
             return super().file_response(full_path, stat_result, scope, status_code)
 
         request = Headers(scope=scope)
-        encoded = "range" not in request and accepts_gzip(request.get("accept-encoding", ""))
+        encoding = select_encoding(request, prefer_range="range" in request)
+        if encoding is None:
+            return Response(status_code=406, headers={"Vary": "Accept-Encoding"})
+        encoded = encoding == "gzip"
         # Different bytes need different validators. A same-size replacement
         # preserving mtime must also invalidate the compressed representation.
         revision = (

@@ -9,8 +9,8 @@ import { renderDataFlow } from "./detail-map.js";
 import { sourceLocation } from "./inspection-map.js";
 import { codeBlock, sourceDefinitionContent } from "./source-inspection.js";
 import {
-  buildEntryCatalog, buildJourneyStageSteps, buildSelectedJourneyOverview, buildSystemMapModel,
-  buildVisibleFlow, entriesForLens, filterSteps, mapLocation, routeFeatureGroups, sourceNarrativeStep,
+  buildEntryCatalog, buildJourneyStageSteps, buildSelectedJourneyOverview, createMapController,
+  buildVisibleFlow, filterSteps, mapLocation, routeFeatureGroups, sourceNarrativeStep,
 } from "./system-graph.js";
 
 const byId = id => document.getElementById(id);
@@ -32,7 +32,6 @@ const lensLabels = {
 
 let model;
 let entries = [];
-const lensEntries = new Map();
 const entryButtons = new WeakMap();
 let entry;
 let overview;
@@ -177,11 +176,7 @@ function showLens(lens, { refresh = false } = {}) {
   byId("entry-dialog-title").textContent = prompt;
   railSearch.disabled = false;
   railSearch.placeholder = dialogSearch.placeholder = placeholder;
-  // Journeys and API routes use the same catalog. Keep at most one set
-  // of entries per catalog, only for the currently displayed snapshot.
-  const key = lens === "e2e" ? "api" : lens;
-  if (!lensEntries.has(key)) lensEntries.set(key, entriesForLens(model, lens));
-  entries = lensEntries.get(key);
+  entries = snapshots.entries(lens);
   const match = entries.find(item => item.id === locationState.entryId);
   selectEntry(match || entries[0], { preserve: refresh && Boolean(match || !locationState.entryId) });
   renderEntries({ refreshGroups: true });
@@ -607,27 +602,23 @@ function bindControls() {
   });
 }
 
-let fingerprint;
 let refreshTimer;
 let activeRequest;
 
-async function readSnapshot(signal) {
-  // Only validate a model that was successfully built and displayed. Keep
-  // requestJson's no-store, same-origin, timeout and sign-in handling.
-  const validator = fingerprint && `W/"${fingerprint}"`;
-  try {
-    return await requestJson("/_developer/inspection", {
-      signal,
-      fetcher: (path, options) => {
-        if (validator) options.headers["If-None-Match"] = validator;
-        return fetch(path, options);
-      },
-    });
-  } catch (error) {
-    // requestJson reports non-2xx responses (including 304) as ApiError.
-    if (validator && error.status === 304) return undefined;
-    throw error;
-  }
+const snapshots = createMapController(readSnapshot, next => {
+  model = next;
+  showLens(locationState.lens, { refresh: true });
+});
+
+function readSnapshot(validator, signal) {
+  // Keep the shared no-store, same-origin, timeout and sign-in handling.
+  return requestJson("/_developer/inspection", {
+    signal,
+    fetcher: (path, options) => {
+      if (validator) options.headers["If-None-Match"] = validator;
+      return fetch(path, options);
+    },
+  });
 }
 
 async function loadSystem() {
@@ -638,31 +629,18 @@ async function loadSystem() {
   const status = byId("inspection-status");
   setControlLoading(refresh, true, { loadingLabel: "Refreshing system map" });
   try {
-    const snapshot = await readSnapshot(controller.signal);
+    await snapshots.refresh(controller.signal);
     if (controller.signal.aborted) return;
-    if (snapshot !== undefined) {
-      if (snapshot?.schemaVersion !== 1 || snapshot.generation !== "application-startup" ||
-          typeof snapshot.snapshotId !== "string" || !/^[a-f0-9]{64}$/.test(snapshot.snapshotId)) {
-        throw new Error("The server returned an unsupported inspection snapshot.");
-      }
-      if (snapshot.snapshotId !== fingerprint) {
-        const { system, routes, database, openapi } = snapshot.documents;
-        model = buildSystemMapModel(system, routes, database, openapi);
-        lensEntries.clear();
-        showLens(locationState.lens, { refresh: true });
-        fingerprint = snapshot.snapshotId;
-      }
-    }
     const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
     status.classList.remove("error");
     status.textContent = `${model.system.analysis.generation === "application-startup" ? "Startup snapshot" : "Source-derived"} · ${time}`;
   } catch (error) {
     if (controller.signal.aborted) return;
     status.classList.add("error");
-    if (fingerprint && ![401, 403, 404].includes(error.status)) {
+    if (snapshots.loaded && ![401, 403, 404].includes(error.status)) {
       status.textContent = "Refresh failed · showing last snapshot";
     } else {
-      if (fingerprint) {
+      if (snapshots.loaded) {
         // A revoked session must not retain the previous source tree or search results.
         document.body.replaceChildren();
         if (error.status !== 401) location.reload();

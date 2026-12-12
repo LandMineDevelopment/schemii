@@ -293,3 +293,27 @@ def test_snapshot_revalidation_is_authorized_even_for_a_known_validator(inspecti
         assert client.get("/api-map", headers={"If-None-Match": "*"}).status_code == 403
         identity = None
         assert client.get(path, headers=headers).status_code == 401
+
+
+def test_page_and_snapshot_negotiate_all_fields_before_revalidation(inspection_http_documents):
+    application = create_app(developer_inspection=True)
+    with TestClient(application, base_url="https://localhost") as client:
+        for path in ("/", "/_developer/inspection"):
+            encoded = client.get(path, headers=[
+                ("Accept-Encoding", "identity;q=0"), ("Accept-Encoding", "*;q=1"),
+                ("If-None-Match", '"old,*,tag"'),
+            ])
+            assert encoded.status_code == 200 and encoded.headers["content-encoding"] == "gzip"
+            for value in ("*;q=1, gzip;q=0", "identity;q=1, gzip;q=0.5", "*;q=0, identity;q=1"):
+                plain = client.get(path, headers={"Accept-Encoding": value})
+                assert plain.content == encoded.content and "content-encoding" not in plain.headers
+            excluded = client.get(path, headers={"Accept-Encoding": "gzip;q=0, identity;q=0"})
+            assert excluded.status_code == 406 and not excluded.content
+            assert excluded.headers["vary"] == "Accept-Encoding"
+            tag = encoded.headers["etag"]
+            matched = client.get(path, headers=[
+                ("Accept-Encoding", "br"), ("Accept-Encoding", "gzip"),
+                ("If-None-Match", '"old,*,tag"'), ("If-None-Match", tag),
+            ])
+            assert matched.status_code == 304 and not matched.content
+            assert client.get(path, headers={"If-None-Match": "*"}).status_code == 304

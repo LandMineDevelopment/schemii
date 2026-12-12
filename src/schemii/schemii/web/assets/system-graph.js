@@ -335,6 +335,47 @@ export function buildSystemMapModel(
   };
 }
 
+export function createMapController(readSnapshot, display) {
+  let fingerprint;
+  let model;
+  const catalogs = new Map();
+  return {
+    get loaded() { return Boolean(model); },
+
+    entries(lens) {
+      // Journeys and API routes use the same catalog within this snapshot.
+      const key = lens === "e2e" ? "api" : lens;
+      if (!catalogs.has(key)) catalogs.set(key, entriesForLens(model, lens));
+      return catalogs.get(key);
+    },
+
+    async refresh(signal) {
+      const validator = fingerprint && `W/"${fingerprint}"`;
+      let snapshot;
+      try {
+        snapshot = await readSnapshot(validator, signal);
+      } catch (error) {
+        // The shared JSON client reports non-2xx responses, including 304.
+        if (validator && error.status === 304) return;
+        throw error;
+      }
+      if (signal.aborted) return;
+      if (snapshot?.schemaVersion !== 1 || snapshot.generation !== "application-startup" ||
+          typeof snapshot.snapshotId !== "string" || !/^[a-f0-9]{64}$/.test(snapshot.snapshotId)) {
+        throw new Error("The server returned an unsupported inspection snapshot.");
+      }
+      if (snapshot.snapshotId === fingerprint) return;
+      const { system, routes, database, openapi } = snapshot.documents;
+      model = buildSystemMapModel(system, routes, database, openapi);
+      // Never reuse the old validator if rendering a new model fails.
+      fingerprint = undefined;
+      catalogs.clear();
+      display(model);
+      fingerprint = snapshot.snapshotId;
+    },
+  };
+}
+
 export function entriesForLens(model, lens) {
   if (lens === "database") {
     return model.database.operations.map(operation => {

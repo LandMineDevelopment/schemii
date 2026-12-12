@@ -12,7 +12,7 @@ from pydantic import TypeAdapter
 
 from schemii.common import system_inspection
 from schemii.common.api import inspection as route_inspection
-from schemii.common.frontend import accepts_gzip, matches_etag
+from schemii.common.frontend import matches_etag, select_encoding
 from schemii.common.postgres import inspection as database_inspection
 from schemii.common.source_inspection import SourceAnalysis
 
@@ -70,10 +70,14 @@ def install_developer_inspection(application: FastAPI) -> None:
         @application.get(path, name=name, include_in_schema=False)
         async def read_document(request: Request) -> Response:
             # AuthenticationMiddleware authorizes every request before dispatch.
-            headers = {"Cache-Control": "no-store", "ETag": etag, "Vary": "Accept-Encoding"}
+            headers = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
+            encoding = select_encoding(request.headers)
+            if encoding is None:
+                return Response(status_code=406, headers=headers)
+            headers["ETag"] = etag
             if matches_etag(request.headers, etag):
                 return Response(status_code=304, headers=headers)
-            if accepts_gzip(request.headers.get("accept-encoding", "")):
+            if encoding == "gzip":
                 headers["Content-Encoding"] = "gzip"
                 return Response(compressed, media_type="application/json", headers=headers)
             return Response(body, media_type="application/json", headers=headers)
