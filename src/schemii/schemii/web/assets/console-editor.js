@@ -1,0 +1,55 @@
+import { element } from "#common/dom.js";
+
+// A cosmetic layer only. Native text editing, selection, and the statement
+// scanner remain authoritative, including for scripts too large to decorate.
+const tokens = /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|\b(?:select|as|from|where|join|left|right|inner|outer|on|group|order|by|limit|offset|returning|with|and|or|not|null|true|false|case|when|then|else|end|insert|into|values|update|set|delete|create|table|drop|alter|begin|commit|rollback|copy|distinct|having|union|all|asc|desc|\d+(?:\.\d+)?)\b/gi;
+
+function highlight(node, source) {
+  const fragment = document.createDocumentFragment();
+  let offset = 0;
+  for (const match of source.matchAll(tokens)) {
+    const text = match[0];
+    const kind = /^--|^\/\*/.test(text) ? "comment" : /^['"]/.test(text) ? "quoted" : /^\d/.test(text) ? "number" : "keyword";
+    fragment.append(source.slice(offset, match.index), element("span", { className: kind, text }));
+    offset = match.index + text.length;
+  }
+  fragment.append(source.slice(offset) + "\n");
+  node.replaceChildren(fragment);
+}
+
+export function createEditorGuide(root, draft, results, onPaneRequest) {
+  if (!root) return () => {};
+  const gutter = root.querySelector(".sql-lines");
+  const code = root.querySelector(".sql-highlight");
+  const position = root.querySelector("#sql-position");
+  let previous;
+  function scroll() {
+    gutter.scrollTop = code.scrollTop = draft.scrollTop;
+    code.scrollLeft = draft.scrollLeft;
+  }
+  draft.addEventListener("scroll", scroll, { passive: true });
+  root.addEventListener("keydown", event => {
+    if (event.key !== "F6" || event.altKey || event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    if (event.target.closest(".sql-results-panel")) onPaneRequest("editor");
+    else {
+      onPaneRequest("results");
+      results.focus({ preventScroll: true });
+    }
+  });
+
+  return () => {
+    const source = draft.value;
+    if (source !== previous) {
+      previous = source;
+      const count = source.split("\n").length;
+      gutter.textContent = Array.from({ length: count }, (_, i) => i + 1).join("\n");
+      code.hidden = !source || source.length > 32768;
+      if (!code.hidden) highlight(code, source);
+      scroll();
+    }
+    const cursor = draft.selectionDirection === "backward" ? draft.selectionStart : draft.selectionEnd;
+    const before = source.slice(0, cursor);
+    position.textContent = `Ln ${before.split("\n").length}, Col ${cursor - before.lastIndexOf("\n")}`;
+  };
+}

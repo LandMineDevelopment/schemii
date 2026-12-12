@@ -1,0 +1,108 @@
+import { createQueryPlanView } from "#common/query-plan.js";
+import { element, replace } from "#common/dom.js";
+import { createDataGrid } from "#common/data-grid.js";
+import { createIconButton } from "./ui.js";
+
+export function statePanel(mark, title, message, { error = false } = {}) {
+  return element("div", { className: `sql-results-state${error ? " error" : ""}` }, [
+    element("span", { text: mark }), element("strong", { text: title }), element("p", { text: message }),
+  ]);
+}
+
+function resultUnavailable(error) {
+  return [404, 410].includes(error.status)
+    || ["console_result_gone", "console_result_replay_required", "console_execution_not_found"].includes(error.code);
+}
+
+function progressText({ page, summary, loadingMore }) {
+  if (loadingMore) return "Loading more rows…";
+  const count = page.rows.length;
+  if (page.nextCursor) return summary.rowCount == null ? `${count} rows loaded · scroll for more` : `${count} of ${summary.rowCount} rows loaded · scroll for more`;
+  if (page.truncated) return page.rawPreview
+    ? `${count} rows displayed · use COPY TO STDOUT to download the full result`
+    : `${count} rows loaded · result reached the server retention limit`;
+  if (count === 1) return "1 row loaded";
+  return summary.rowCount == null ? `${count} rows loaded · end of result` : `${count} of ${summary.rowCount} rows loaded`;
+}
+
+/** The grid is replaced only when its visible result or first page changes. */
+export function createResultView({ results, onPaneRequest, retry, exportResult, onCompare }) {
+  let visible = null;
+  function show(content, tab = null) {
+    if (visible) visible.scroll = { top: results.scrollTop, left: results.scrollLeft };
+    visible = tab;
+    replace(results, content);
+    results.scrollTop = tab?.scroll?.top || 0;
+    results.scrollLeft = tab?.scroll?.left || 0;
+  }
+
+  function recovery(container, error, tab, more) {
+    const expired = resultUnavailable(error);
+    if (expired && !onPaneRequest) return;
+    const button = element("button", { type: "button", className: "ui-button compact",
+      text: expired ? "Open editor" : more ? "Retry page" : "Retry result page" });
+    button.addEventListener("click", () => {
+      if (expired) onPaneRequest("editor");
+      else if (visible === tab && error === (more ? tab.pagingError : tab.pageError)) {
+        if (document.activeElement === button) results.focus({ preventScroll: true });
+        retry(tab, more);
+      }
+    });
+    container.append(button);
+  }
+
+  function updateProgress(tab) {
+    if (visible !== tab) return;
+    const progress = results.querySelector("[data-result-progress]");
+    if (!progress) return;
+    if (tab.pagingError) {
+      const message = resultUnavailable(tab.pagingError)
+        ? "Page expired or unavailable. Run the query again." : "Could not load more rows.";
+      replace(progress, element("small", { text: `${tab.page.rows.length} rows loaded. ${message} ` }));
+      recovery(progress, tab.pagingError, tab, true);
+    } else progress.textContent = progressText(tab);
+  }
+
+  function render(tab, comparison) {
+    if (tab.kind === "error") {
+      show(statePanel(tab.mark, tab.title, tab.message, { error: !tab.cancelled }), tab);
+      return;
+    }
+    if (tab.plan) {
+      show(createQueryPlanView(tab.plan, { comparison, onCompare }), tab);
+      return;
+    }
+    const { summary, page, pageError } = tab;
+    const card = element("article", { className: "sql-result-card", attrs: { "aria-label": `Statement ${summary.statementIndex + 1} · ${summary.command}` } });
+    if (pageError) {
+      const message = resultUnavailable(pageError) ? "This result is unavailable. Run the query again." : pageError.message;
+      const failure = statePanel("FETCH ERROR", "Could not fetch result page", message, { error: true });
+      recovery(failure, pageError, tab, false);
+      card.append(failure);
+    } else if (!page) {
+      card.append(statePanel("FETCHING", "Loading result", "Reading the first page from PostgreSQL."));
+    } else {
+      if (page.rows.length) {
+        card.append(createDataGrid({ columns: page.columns, rows: page.rows, className: "sql-result-viewport" }));
+      } else if (page.columns.length) {
+        card.append(statePanel(summary.command, "No rows returned", "The result contains no records."));
+      } else {
+        card.append(statePanel("COMPLETED", summary.command, "PostgreSQL returned no result set."));
+      }
+      if (page.columns.length) {
+        const download = createIconButton({
+          icon: "download",
+          label: tab.rawSessionId ? "Export displayed rows as CSV" : "Export complete result as CSV",
+          tooltip: tab.rawSessionId ? "Export displayed rows · use COPY for a full download" : "Export CSV", className: "compact",
+        });
+        download.addEventListener("click", () => exportResult(tab));
+        card.append(element("footer", {}, [
+          element("div", { attrs: { "data-result-progress": "", role: "status" } }), download,
+        ]));
+      }
+    }
+    show(card, tab);
+    updateProgress(tab);
+  }
+  return { render, show, updateProgress };
+}

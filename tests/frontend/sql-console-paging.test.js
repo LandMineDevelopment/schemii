@@ -19,7 +19,7 @@ class TestNode extends EventTarget {
   }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   removeAttribute(name) { delete this.attributes[name]; }
-  before() {}
+  before(node) { if (node.className === "sql-diagnostics") this.diagnostics = node; }
   focus() { this.ownerDocument.activeElement = this; }
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
   append(...nodes) {
@@ -42,7 +42,7 @@ const page = (value, nextCursor = null) => ({
   columns: [{ name: "id", dataType: "integer" }], rows: [[value]], nextCursor,
 });
 
-function fixture(t, ids = ["one"]) {
+function fixture(t, ids = ["one"], { withQueries = false } = {}) {
   const frames = [], polls = [], requests = [], submissions = [], errors = [], panes = [];
   const document = {
     createElement: tag => new TestNode(tag, document),
@@ -58,9 +58,13 @@ function fixture(t, ids = ["one"]) {
   t.mock.method(globalThis, "setTimeout", callback => { polls.push(callback); });
   const results = Object.assign(document.createElement("div"), { clientHeight: 200, scrollHeight: 1000, scrollTop: 0 });
   const resultTabs = document.createElement("div"), runButton = document.createElement("button");
+  const queryTabs = withQueries ? document.createElement("div") : null;
   const draft = Object.assign(document.createElement("textarea"), { value: "SELECT 1", selectionStart: 0, selectionEnd: 0 });
+  draft.setSelectionRange = (start, end) => { draft.selectionStart = start; draft.selectionEnd = end; };
   const workspace = { id: "ws", connectionId: "connection", database: "db", namespace: "public" };
   const api = {
+    listConsoleSavedQueries: async () => [],
+    listConsoleHistory: async () => [],
     getConsoleSettings: async () => ({ revision: 1 }),
     createConsoleExecution: async (_, body) => {
       submissions.push(body.statements);
@@ -74,9 +78,10 @@ function fixture(t, ids = ["one"]) {
       return new Promise((resolve, reject) => requests.push({ id, cursor, resolve, reject }));
     },
     closeConsoleResult: async () => {},
+    consoleResultExportUrl: () => "/export.csv",
   };
   const console = createSqlConsole({
-    api, results, resultTabs, runButton, draft,
+    api, results, resultTabs, runButton, draft, queryTabs, initialDraft: draft.value,
     cancelButton: document.createElement("button"), editorStatus: document.createElement("p"),
     getWorkspace: () => workspace, onError: error => errors.push(error), onPaneRequest: pane => panes.push(pane),
   });
@@ -85,9 +90,13 @@ function fixture(t, ids = ["one"]) {
     for (const callback of frames.splice(0)) void callback();
     await settle();
   };
+  const poll = () => polls.shift()();
   return {
-    api, results, requests, submissions, errors, panes, draft, runButton, console, frame,
-    run: async () => { await console.run(); await polls.shift()(); },
+    api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame, poll,
+    activity: () => results.diagnostics.querySelector("summary").textContent,
+    exportCsv: () => results.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Export complete result as CSV").click(),
+    pin: () => resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Pin Result 1").click(),
+    run: async () => { await console.run(); await poll(); },
     scroll: async () => {
       results.scrollTop = results.scrollHeight - results.clientHeight;
       results.dispatchEvent(new Event("scroll"));
@@ -181,12 +190,49 @@ test("a failed first page retries explicitly, then stops if the result is gone",
   await f.run();
   await f.scroll();
   assert.equal(calls, 1);
+  assert.equal(f.errors.length, 1);
   f.button("Retry result page").click();
   await settle();
   assert.equal(calls, 2);
   assert.match(f.results.textContent, /run the query again/i);
   assert.equal(f.button("Retry result page"), undefined);
   assert.equal(f.submissions.length, 1);
+});
+
+test("an inactive first page keeps its error and retry off the successful result", async t => {
+  const f = fixture(t, ["one", "other"]);
+  f.api.getConsoleResultPage = async (_, execution, id) => {
+    if (id === "other") throw new Error("Second page unavailable");
+    return page(id);
+  };
+  await f.run();
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.rows(), ["one"]);
+  assert.match(f.activity(), /^succeeded/);
+  f.tab(1);
+  assert.match(f.results.textContent, /Second page unavailable/);
+  assert.match(f.activity(), /^failed/);
+  assert.ok(f.button("Retry result page"));
+});
+
+test("hidden diagnostics close when notices clear or activity resets", async t => {
+  const f = fixture(t);
+  const notices = f.results.diagnostics.querySelector(".sql-query-notices");
+  const activity = f.results.diagnostics.querySelector(".sql-query-activity");
+  const receipt = f.api.getConsoleExecution;
+  f.api.getConsoleExecution = async () => ({ ...await receipt(), notices: [{ message: "Notice" }] });
+  await f.run();
+  assert.equal(notices.hidden, false);
+  notices.open = true;
+  f.api.getConsoleExecution = receipt;
+  await f.run();
+  assert.equal(notices.hidden, true);
+  assert.equal(notices.open, false);
+  assert.equal(activity.hidden, false);
+  activity.open = true;
+  f.console.reset();
+  assert.equal(activity.hidden, true);
+  assert.equal(activity.open, false);
 });
 
 test("a late cursor failure stays with its tab while the other result keeps paging", async t => {
@@ -198,13 +244,16 @@ test("a late cursor failure stays with its tab while the other result keeps pagi
   await settle();
   assert.deepEqual(f.errors, []);
   assert.deepEqual(f.rows(), ["other"]);
+  assert.match(f.activity(), /^succeeded/);
   assert.match(f.progress(), /scroll for more/);
   await f.scroll();
   assert.equal(f.requests[1].cursor, "other-cursor");
   f.requests[1].resolve(page("last"));
   await settle();
   assert.deepEqual(f.rows(), ["other", "last"]);
+  assert.match(f.activity(), /^succeeded/);
   f.tab(0);
+  assert.match(f.activity(), /^failed/);
   await f.scroll();
   assert.equal(f.requests.length, 2);
   assert.match(f.progress(), /run the query again/i);
@@ -233,4 +282,163 @@ test("reset during paging releases the old operation without interrupting the ne
   assert.equal(f.draft.readOnly, false);
   assert.deepEqual(f.errors, []);
   assert.equal(f.draft.value, "SELECT 2");
+});
+
+test("a late reserved activity sample cannot replace a terminal receipt", async t => {
+  const f = fixture(t);
+  let respond;
+  f.api.getConsoleActivity = () => new Promise(resolve => { respond = resolve; });
+  await f.run();
+  respond({ phase: "reserved" });
+  await settle();
+  assert.match(f.activity(), /^succeeded/);
+
+  const grid = f.results.querySelector("tbody");
+  f.pin();
+  assert.equal(f.results.querySelector("tbody"), grid);
+});
+
+test("a pending CSV poll cannot replace another query's rejection", async t => {
+  const f = fixture(t, ["one"], { withQueries: true });
+  const submit = f.api.createConsoleExecution;
+  f.api.createConsoleExecution = async () => { throw new Error("Rejected"); };
+  await f.console.run();
+  f.console.addQuery();
+  f.console.setDraft("SELECT 2");
+  f.api.createConsoleExecution = submit;
+  await f.run();
+
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const activity = t.mock.fn(async () => ({ executionId: "execution", phase: "ready", cancellable: false }));
+  f.api.getConsoleActivity = activity;
+  f.exportCsv();
+  await settle();
+  f.queryTabs.querySelectorAll("[role]")[0].click();
+  assert.match(f.activity(), /^failed/);
+  now = 750;
+  await f.poll(); // Exercise even a callback already queued when the query changed.
+  assert.match(f.activity(), /^failed/);
+  assert.match(f.results.diagnostics.textContent, /Rejected/);
+  assert.equal(activity.mock.callCount(), 1);
+});
+
+test("a CSV monitoring timeout restores the selected result and releases Stop", async t => {
+  const f = fixture(t, ["one", "other"]);
+  f.api.getConsoleResultPage = async (_, execution, id) => {
+    if (id === "other") throw new Error("Other result unavailable");
+    return page(id);
+  };
+  await f.run();
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  f.api.getConsoleActivity = async () => ({ phase: "exporting", cancellable: true });
+  f.exportCsv();
+  await settle();
+  assert.equal(f.runButton.hidden, true);
+  f.tab(1);
+  f.api.getConsoleActivity = async () => { throw new Error("Monitor offline"); };
+  await f.poll();
+  assert.match(f.activity(), /^exporting/);
+  now = 15001;
+  await f.poll();
+  assert.equal(f.runButton.hidden, false);
+  assert.match(f.activity(), /^failed/);
+  assert.match(f.results.diagnostics.textContent, /Other result unavailable/);
+});
+
+test("Stop and the terminal poll create a single cancellation result", async t => {
+  const f = fixture(t);
+  const cancelled = { id: "execution", status: "cancelled" };
+  f.api.cancelConsoleExecution = async () => cancelled;
+  f.api.getConsoleExecution = async () => { await f.console.cancel(); return cancelled; };
+  await f.run();
+  assert.match(f.activity(), /^cancelled/);
+  assert.equal(f.resultTabs.children.length, 1);
+  assert.match(f.results.textContent, /Execution cancelled/);
+});
+
+test("a pinned success never supplies status for a rejected or disconnected run", async t => {
+  const f = fixture(t);
+  await f.run();
+  f.pin();
+  const submit = f.api.createConsoleExecution;
+  f.api.createConsoleExecution = async () => { throw new Error("Rejected"); };
+  await f.console.run();
+  assert.match(f.results.textContent, /Query could not start/);
+  assert.match(f.activity(), /^failed/);
+  f.api.createConsoleExecution = submit;
+  f.api.getConsoleExecution = async () => { throw new Error("Offline"); };
+  await f.run();
+  assert.ok(f.button("Reconnect to execution"));
+  assert.match(f.activity(), /^unavailable/);
+  f.console.reset();
+});
+
+test("a short first page advances without a scroll gesture", async t => {
+  const f = fixture(t);
+  f.results.scrollHeight = f.results.clientHeight;
+  await f.run();
+  await f.frame();
+  assert.equal(f.requests.length, 1);
+  f.requests[0].resolve(page("last"));
+  await settle();
+  assert.deepEqual(f.rows(), ["one", "last"]);
+});
+
+test("returning to a rejected query restores its failure alongside its pinned result", async t => {
+  const f = fixture(t, ["one"], { withQueries: true });
+  await f.run();
+  f.pin();
+  f.api.createConsoleExecution = async () => { throw new Error("Rejected"); };
+  await f.console.run();
+  f.console.addQuery();
+  f.queryTabs.querySelectorAll("[role]")[0].click();
+  assert.match(f.results.textContent, /Query could not start/);
+  assert.match(f.activity(), /^failed/);
+  f.tab(0);
+  assert.deepEqual(f.rows(), ["one"]);
+  assert.match(f.activity(), /^succeeded/);
+  f.tab(1);
+  assert.match(f.activity(), /^failed/);
+});
+
+test("retrying a short page resumes auto-paging without another scroll", async t => {
+  const f = fixture(t);
+  f.results.scrollHeight = f.results.clientHeight;
+  await f.run();
+  await f.frame();
+  f.requests[0].reject(new Error("Offline"));
+  await settle();
+  f.button("Retry page").click();
+  f.requests[1].resolve(page("two", "next"));
+  await settle();
+  await f.frame();
+  assert.deepEqual(f.requests.map(request => request.cursor), ["one-cursor", "one-cursor", "next"]);
+  f.requests[2].resolve(page("three"));
+  await settle();
+  assert.deepEqual(f.rows(), ["one", "two", "three"]);
+});
+
+test("closing a loading result restores the surviving tab's activity after completion", async t => {
+  const f = fixture(t, ["one", "other"]);
+  await f.run();
+  await f.scroll();
+  f.resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Close Result 1").click();
+  f.requests[0].resolve(page("late"));
+  await settle();
+  assert.deepEqual(f.rows(), ["other"]);
+  assert.match(f.activity(), /^succeeded/);
+});
+
+test("back-to-back result arrow keys follow the focused tab in the same frame", async t => {
+  const f = fixture(t, ["one", "other"]);
+  await f.run();
+  const [first, second] = f.resultTabs.querySelectorAll("[role]");
+  first.focus();
+  for (const [key, target] of [["ArrowRight", second], ["ArrowLeft", first]]) {
+    document.activeElement.dispatchEvent(Object.assign(new Event("keydown"), { key }));
+    assert.equal(document.activeElement, target);
+  }
+  assert.deepEqual(f.rows(), ["one"]);
 });

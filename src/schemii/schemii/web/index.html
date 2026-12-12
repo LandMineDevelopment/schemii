@@ -84,12 +84,12 @@
             <button class="danger" id="delete-view-tool" type="button" data-tool-layers="views" data-ui-icon="delete" title="Delete selected view" aria-label="Delete selected view" disabled></button>
 
             <button data-label="New query" id="new-query-tool" type="button" data-tool-layers="sql" data-ui-icon="new-query" title="New query" aria-label="New query"></button>
-            <button id="saved-queries-tool" type="button" data-tool-layers="sql" data-ui-icon="history" title="Saved queries and history" aria-label="Open saved queries and history" aria-expanded="false"></button>
+            <button id="saved-queries-tool" data-label="History" aria-controls="sql-query-drawer" type="button" data-tool-layers="sql" data-ui-icon="history" title="Saved queries and history" aria-label="Open saved queries and history" aria-expanded="false"></button>
             <button id="save-query-tool" type="button" data-tool-layers="sql" data-ui-icon="save" title="Save current query" aria-label="Save current query"></button>
             <button id="write-mode-tool" type="button" data-tool-layers="sql" data-ui-icon="write" title="Use write mode" aria-label="Use write mode" aria-pressed="false" disabled></button>
-            <button data-label="Run" id="run-sql-button" type="button" data-tool-layers="sql" data-ui-icon="run" title="Run current statement" aria-label="Run current statement" disabled></button>
-            <button data-label="Run all" id="run-all-sql-button" type="button" data-tool-layers="sql" data-ui-icon="run-all" title="Run all statements" aria-label="Run all statements" disabled></button>
-            <button class="stop" id="cancel-sql-button" type="button" data-tool-layers="sql" data-ui-icon="stop" title="Stop query" aria-label="Stop query" disabled hidden></button>
+            <button data-label="Run" id="run-sql-button" aria-keyshortcuts="Control+Enter Meta+Enter" type="button" data-tool-layers="sql" data-ui-icon="run" title="Run current statement" aria-label="Run current statement" disabled></button>
+            <button data-label="Run all" id="run-all-sql-button" aria-keyshortcuts="Control+Shift+Enter Meta+Shift+Enter" type="button" data-tool-layers="sql" data-ui-icon="run-all" title="Run all statements" aria-label="Run all statements" disabled></button>
+            <button class="stop" id="cancel-sql-button" data-label="Stop" type="button" data-tool-layers="sql" data-ui-icon="stop" title="Stop query" aria-label="Stop query" disabled hidden></button>
 
             <span class="rail-divider" data-tool-layers="tables views" data-tool-active aria-hidden="true"></span>
             <button id="undo-design-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="undo" title="Undo design change" aria-label="Undo design change" disabled></button>
@@ -256,42 +256,52 @@
 
         <section class="sql-workspace layer-panel" id="sql-workspace" data-layer-panel="sql" data-change-scope="sql" aria-label="SQL workspace" hidden>
           <header class="sql-head">
-            <div><small>PostgreSQL</small><h1>SQL Console</h1></div>
+            <h1 data-ui-icon-leading="sql">SQL Console</h1>
             <dl aria-label="Current PostgreSQL target">
               <div><dt>Connection</dt><dd id="sql-target-connection">No workspace open</dd></div>
               <div><dt>Database</dt><dd id="sql-target-database">No workspace open</dd></div>
               <div><dt>Namespace</dt><dd id="sql-target-namespace">No workspace open</dd></div>
             </dl>
+            <span class="sql-mode-label"><span>Read-only</span><span>Write mode</span></span>
           </header>
           <section class="sql-transaction-bar" id="sql-transaction-bar" aria-label="Write transaction status" hidden>
-            <strong>WRITE MODE</strong>
+            <strong class="sr-only">WRITE MODE</strong>
             <div class="sql-transaction-controls">
-              <span id="sql-transaction-status">No write transaction open</span>
+              <span id="sql-transaction-status" role="status">No write transaction open</span>
               <button class="ui-icon-button compact" id="rollback-sql-button" type="button" data-ui-icon="undo" aria-label="Roll back" hidden></button>
               <button class="ui-icon-button compact" id="commit-sql-button" type="button" data-ui-icon="check" aria-label="Commit" hidden></button>
             </div>
           </section>
           <aside class="sql-query-drawer" id="sql-query-drawer" aria-label="Saved queries and recent history" hidden>
-            <header><div><small>Schemii metadata</small><strong>Queries</strong></div><button class="ui-icon-button compact" id="close-sql-query-drawer" type="button" data-ui-icon="close" aria-label="Close queries"></button></header>
+            <header><strong data-ui-icon-leading="history">Query library</strong><button class="ui-icon-button compact" id="close-sql-query-drawer" type="button" data-ui-icon="close" aria-label="Close queries"></button></header>
+            <input type="search" id="sql-library-filter" aria-label="Filter saved queries and history" placeholder="Search names or SQL" autocomplete="off" />
             <section><header><strong>Saved queries</strong><button class="ui-icon-button compact" id="save-query-drawer-button" type="button" data-ui-icon="add" aria-label="Save current query"></button></header><div id="sql-saved-queries"></div></section>
             <section><header><strong>Recent history</strong><small id="sql-history-count">0 entries</small></header><div id="sql-query-history"></div></section>
           </aside>
           <div class="sql-body" id="sql-panes" data-active-pane="editor">
             <section class="sql-editor-panel">
               <header class="sql-pane-header">
-                <button class="sql-pane-heading" id="show-sql-editor" type="button" aria-expanded="true"><span><small>Browser-local query</small><strong>Editor</strong></span><em id="sql-editor-summary">Ready</em></button>
+                <button class="sql-pane-heading" id="show-sql-editor" type="button" aria-expanded="true" aria-controls="sql-editor-content"><strong>Editor</strong><em id="sql-editor-summary">Ready</em></button>
                 <div class="sql-pane-actions"><button class="ui-icon-button compact" id="copy-sql-button" type="button" data-ui-icon="copy" aria-label="Copy current query"></button><button class="ui-icon-button compact danger" id="new-sql-draft-button" type="button" data-ui-icon="delete" aria-label="Clear current query"></button></div>
               </header>
               <div class="sql-query-tabs" id="sql-query-tabs" role="tablist" aria-label="Open queries"></div>
               <div class="sql-editor-content" id="sql-editor-content">
-                <textarea id="sql-draft" data-change-object-id="sql-draft" data-change-root data-change-field="value" aria-label="Unsaved SQL draft" rows="14" placeholder="-- Write PostgreSQL here. Select text or place the cursor in a statement, then run it.&#10;SELECT current_database();" spellcheck="false"></textarea>
-                <footer><span id="sql-editor-status">Select text or place the cursor in a statement.</span></footer>
+                <div class="sql-code">
+                  <pre class="sql-lines" aria-hidden="true">1</pre>
+                  <pre class="sql-highlight" aria-hidden="true"></pre>
+                  <textarea wrap="off" autocapitalize="off" autocorrect="off" id="sql-draft" data-change-object-id="sql-draft" data-change-root data-change-field="value" aria-label="Unsaved SQL draft" rows="14" placeholder="-- Write PostgreSQL here&#10;SELECT current_database();" spellcheck="false"></textarea>
+                </div>
+                <footer>
+                  <span id="sql-position"></span>
+                  <span id="sql-editor-status">Select text or place the cursor in a statement.</span>
+                  <span class="sql-keys"><kbd>Ctrl ↵</kbd> Run <kbd>Ctrl Shift ↵</kbd> Run all <kbd>F6</kbd> Switch pane</span>
+                </footer>
               </div>
             </section>
             <section class="sql-results-panel">
-              <header class="sql-pane-header"><button class="sql-pane-heading" id="show-sql-results" type="button" aria-expanded="false"><span><small>Query results</small><strong>Results</strong></span><em id="sql-results-summary">Nothing run yet</em></button></header>
+              <header class="sql-pane-header"><button class="sql-pane-heading" id="show-sql-results" type="button" aria-expanded="false" aria-controls="sql-results"><strong>Results</strong><em role="status" id="sql-results-summary">Nothing run yet</em></button></header>
               <div class="sql-result-tabs" id="sql-result-tabs" role="tablist" aria-label="Query result tabs" inert></div>
-              <div class="sql-results" id="sql-results" aria-label="SQL results" aria-live="polite" inert>
+              <div class="sql-results" id="sql-results" role="region" aria-label="SQL results" inert>
                 <div class="sql-results-state"><span>RESULTS</span><strong>Ready for a query</strong><p>Open a database-backed workspace and run PostgreSQL.</p></div>
               </div>
             </section>
