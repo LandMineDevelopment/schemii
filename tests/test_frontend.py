@@ -1,6 +1,8 @@
+import os
 import re
 from collections.abc import Iterator
 from importlib.resources import files
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -40,7 +42,7 @@ def test_frontend_is_served_with_browser_security_and_cache_headers(api: TestCli
     assert "default-src 'self'" in response.headers["content-security-policy"]
     assert "connect-src 'self'" in response.headers["content-security-policy"]
     assert '<script type="module" src="assets/app.js"></script>' in response.text
-    assert 'href="assets/ui.css"' in response.text
+    assert 'href="/assets/common/ui.css"' in response.text
     assert 'href="/assets/common/query-story.css"' in response.text
     assert 'href="/assets/common/transient-cue.css"' in response.text
     assert 'data-ui-icon="database"' in response.text
@@ -298,6 +300,51 @@ def test_every_packaged_frontend_asset_is_available_and_revalidated(api: TestCli
     revalidated = api.get("/assets/app.js", headers={"If-None-Match": first.headers["etag"]})
     assert revalidated.status_code == 304
     assert revalidated.headers["cache-control"] == "public, max-age=0, must-revalidate"
+
+
+def test_public_asset_variants_preserve_headers_and_revalidate(api: TestClient) -> None:
+    path = "/schemer-assets/studio.js"
+    compressed = api.get(path, headers={"Accept-Encoding": "br, gzip"})
+    headers = compressed.headers
+    assert headers["content-encoding"] == "gzip"
+    assert headers["vary"] == "Accept-Encoding"
+    assert headers["cache-control"] == "public, max-age=0, must-revalidate"
+    assert "default-src 'self'" in headers["content-security-policy"]
+    assert headers["x-content-type-options"] == "nosniff"
+    assert int(headers["content-length"]) < len(compressed.content)
+    conditional = {"If-None-Match": headers["etag"], "Accept-Encoding": "gzip"}
+    unchanged = api.get(path, headers=conditional)
+    assert unchanged.status_code == 304
+    assert unchanged.headers["vary"] == "Accept-Encoding"
+    plain = api.get(path, headers={**conditional, "Accept-Encoding": "gzip;q=0"})
+    assert plain.content == compressed.content
+    assert plain.headers["etag"] != headers["etag"]
+    assert "content-encoding" not in plain.headers
+    head = api.head(path, headers={"Accept-Encoding": "gzip"})
+    assert head.headers["content-length"] == headers["content-length"]
+    assert not head.content
+    part = api.get(path, headers={"Range": "bytes=0-15", "Accept-Encoding": "gzip"})
+    assert part.status_code == 206
+    assert part.content == plain.content[:16]
+
+
+def test_replacing_a_packaged_script_invalidates_its_gzip_bytes(tmp_path: Path) -> None:
+    from schemii.common.frontend import PackagedAssets
+
+    script = tmp_path / "entry.js"
+    script.write_bytes(b"a" * 1024)
+    modified = script.stat().st_mtime_ns
+    application = FastAPI()
+    application.mount("/", PackagedAssets(tmp_path))
+    with TestClient(application, headers={"Accept-Encoding": "gzip"}) as client:
+        first = client.get("/entry.js")
+        replacement = tmp_path / "replacement.js"
+        replacement.write_bytes(b"b" * 1024)
+        os.utime(replacement, ns=(modified, modified))
+        replacement.replace(script)
+        second = client.get("/entry.js", headers={"If-None-Match": first.headers["etag"]})
+        assert second.content == b"b" * 1024
+        assert second.headers["etag"] != first.headers["etag"]
 
 
 def test_column_type_editor_uses_the_shared_searchable_selector() -> None:

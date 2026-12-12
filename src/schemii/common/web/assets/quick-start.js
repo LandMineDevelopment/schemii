@@ -1,9 +1,4 @@
 /** Animated, read-only walkthroughs of the controls used in each product. */
-import { guide as schemii } from "./quick-start-schemii.js";
-import { guide as schemoo } from "./quick-start-schemoo.js";
-import { guide as schemer } from "./quick-start-schemer.js";
-
-export const QUICK_STARTS = Object.freeze({ schemii, schemoo, schemer });
 
 const POINTER = '<svg viewBox="0 0 26 32" aria-hidden="true"><path d="M2 2v24l6.5-6.5 4.5 9 4-2-4.5-9H23Z"/></svg>';
 
@@ -66,8 +61,8 @@ function createPlayback(page, step) {
     positionCursor(scene, cursor, currentTarget, currentLabel);
     if (clicking) cursor.classList.add("clicking");
   };
-  new ResizeObserver(syncCursor).observe(scene);
-  new MutationObserver(syncCursor).observe(mock, { attributes: true, childList: true, subtree: true });
+  const resize = new ResizeObserver(syncCursor);
+  const changes = new MutationObserver(syncCursor);
   scene.addEventListener("transitionend", syncCursor);
   const clear = () => { clearTimeout(timer); timer = undefined; };
   const queue = (callback, delay) => { clear(); timer = setTimeout(callback, delay); };
@@ -115,13 +110,21 @@ function createPlayback(page, step) {
   };
   const start = (forceMotion = false) => {
     active = true;
+    resize.observe(scene);
+    changes.observe(mock, { attributes: true, childList: true, subtree: true });
     paused = !forceMotion && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     reset(paused);
     toggle.textContent = paused ? "Play demo" : "Pause demo";
     toggle.setAttribute("aria-pressed", String(!paused));
     if (!paused) queue(run, 500);
   };
-  const stop = () => { active = false; clear(); hideCursor(); };
+  const stop = () => {
+    active = false;
+    clear();
+    resize.disconnect();
+    changes.disconnect();
+    hideCursor();
+  };
   const togglePlayback = () => {
     if (paused) {
       const wasStatic = phase === "idle" && actionIndex === 0 && step.states.every(state => mock.classList.contains(`demo-${state}`));
@@ -145,33 +148,29 @@ function createPlayback(page, step) {
   return { start, stop };
 }
 
-export function installQuickStart(product, trigger) {
-  const guide = QUICK_STARTS[product];
-  if (!guide || !(trigger instanceof HTMLElement)) throw new TypeError("A known product and trigger are required");
-  const menu = trigger.closest("details");
-  const focusReturn = menu?.querySelector("summary") || trigger;
-  const dialog = document.createElement("dialog");
+export function createQuickStart(dialog, product, guide) {
   dialog.className = "ui-dialog quick-start-dialog";
-  dialog.setAttribute("aria-labelledby", "quick-start-title");
   dialog.innerHTML = `<div class="quick-start-panel"><header class="quick-start-head"><div><small>Quick start</small><h2 id="quick-start-title">Welcome to ${guide.name}</h2></div><span class="quick-start-count" aria-live="polite"></span></header><div class="quick-start-pages"></div><footer class="quick-start-footer"><div class="quick-start-progress" aria-label="Guide progress"></div><div class="quick-start-actions"><button type="button" class="ui-button quick-start-skip">Skip</button><button type="button" class="ui-button quick-start-back" aria-label="Previous step">←</button><button type="button" class="ui-button primary quick-start-next">Next →</button></div></footer></div>`;
   const pages = dialog.querySelector(".quick-start-pages");
-  const demos = guide.steps.map((step, index) => {
+  const demos = [];
+  function createStep(index) {
+    const step = guide.steps[index];
     const page = document.createElement("section");
     page.className = "quick-start-page";
-    page.hidden = index !== 0;
     page.innerHTML = `<div class="quick-start-scene quick-start-scene--${product}" aria-hidden="true" inert>${step.scene}<div class="quick-start-cursor">${POINTER}<span></span></div></div><div class="quick-start-playback"><span class="quick-start-status" role="status" aria-live="polite"></span><div class="quick-start-playback-actions"><button type="button" class="ui-button quick-start-replay">Replay</button><button type="button" class="ui-button quick-start-toggle" aria-pressed="true">Pause demo</button></div></div><div class="quick-start-copy"><span>${String(index + 1).padStart(2, "0")}</span><div><h3>${step.title}</h3><p>${step.text}</p><p class="quick-start-tip">${step.tip}</p><div class="quick-start-action-summary"><strong>Actions shown</strong><ol>${step.actions.map(action => `<li>${action.caption}</li>`).join("")}</ol></div></div></div>`;
-    pages.append(page);
-    return createPlayback(page, step);
-  });
+    return { page, ...createPlayback(page, step) };
+  }
   const count = dialog.querySelector(".quick-start-count");
   const progress = dialog.querySelector(".quick-start-progress");
   const back = dialog.querySelector(".quick-start-back");
   const next = dialog.querySelector(".quick-start-next");
   const skip = dialog.querySelector(".quick-start-skip");
   let index = 0;
+  let current;
   function render() {
-    demos.forEach(demo => demo.stop());
-    [...pages.children].forEach((page, pageIndex) => { page.hidden = pageIndex !== index; });
+    current?.stop();
+    current = demos[index] ??= createStep(index);
+    pages.replaceChildren(current.page);
     pages.scrollTop = 0;
     count.textContent = `${index + 1} of ${guide.steps.length}`;
     progress.replaceChildren(...guide.steps.map((_, markerIndex) => {
@@ -182,20 +181,14 @@ export function installQuickStart(product, trigger) {
     }));
     back.disabled = index === 0;
     next.textContent = index === guide.steps.length - 1 ? "Finish" : "Next →";
-    demos[index].start();
+    current.start();
     next.focus();
   }
-  function open() {
-    index = 0;
-    menu?.removeAttribute("open");
-    dialog.showModal();
-    render();
-  }
-  trigger.addEventListener("click", open);
   back.addEventListener("click", () => { if (index > 0) { index -= 1; render(); } });
   next.addEventListener("click", () => { if (index + 1 === guide.steps.length) dialog.close(); else { index += 1; render(); } });
   skip.addEventListener("click", () => dialog.close());
-  dialog.addEventListener("close", () => { demos.forEach(demo => demo.stop()); focusReturn.focus(); });
-  document.body.append(dialog);
-  return { open, dialog };
+  return {
+    start() { index = 0; render(); },
+    stop() { current?.stop(); },
+  };
 }

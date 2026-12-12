@@ -79,7 +79,8 @@ def install_api_middleware(application: FastAPI) -> None:
             )
             raise
         path = request.url.path
-        if path.startswith(("/assets/", "/schemoo-assets/")):
+        is_asset = path.startswith(("/assets/", "/schemoo-assets/", "/schemer-assets/"))
+        if is_asset and response.status_code in (200, 206, 304):
             response.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
         elif path in FRONTEND_DOCUMENT_PATHS:
             response.headers["Cache-Control"] = "no-store" if getattr(getattr(request.app.state, "auth", None), "enabled", False) else "no-cache"
@@ -93,7 +94,7 @@ def install_api_middleware(application: FastAPI) -> None:
         response.headers["Referrer-Policy"] = "same-origin"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        if path in FRONTEND_DOCUMENT_PATHS or path.startswith(("/assets/", "/schemoo-assets/")):
+        if path in FRONTEND_DOCUMENT_PATHS or is_asset:
             response.headers["Content-Security-Policy"] = FRONTEND_CONTENT_SECURITY_POLICY
         response.headers["X-Request-ID"] = request_id
         emit_event(

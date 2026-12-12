@@ -4,7 +4,8 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+
+from schemii.common.frontend import PackagedAssets
 
 
 def install_schemii_frontend(application: FastAPI) -> None:
@@ -22,7 +23,7 @@ def install_schemii_frontend(application: FastAPI) -> None:
 
     application.mount(
         "/assets",
-        StaticFiles(directory=assets_directory),
+        PackagedAssets(assets_directory),
         name="schemii-assets",
     )
 
@@ -30,29 +31,15 @@ def install_schemii_frontend(application: FastAPI) -> None:
     async def schemii_frontend() -> FileResponse:
         return FileResponse(index_file, media_type="text/html")
 
-    @application.api_route(
-        "/api-map",
-        methods=("GET", "HEAD"),
-        include_in_schema=False,
-    )
-    async def schemii_api_map() -> FileResponse:
-        """Open the unified system map with its API lens selected."""
-        return FileResponse(system_map_file, media_type="text/html")
-
-    @application.api_route(
-        "/db-map",
-        methods=("GET", "HEAD"),
-        include_in_schema=False,
-    )
-    async def schemii_db_map() -> FileResponse:
-        """Open the unified system map with its database lens selected."""
-        return FileResponse(system_map_file, media_type="text/html")
-
-    @application.api_route(
-        "/system-map",
-        methods=("GET", "HEAD"),
-        include_in_schema=False,
-    )
     async def schemii_system_map() -> FileResponse:
-        """Serve the unified source-derived application topology."""
+        """One document selects its initial lens from the requested path."""
         return FileResponse(system_map_file, media_type="text/html")
+
+    for path, name in (
+        ("/api-map", "schemii_api_map"),
+        ("/db-map", "schemii_db_map"),
+        ("/system-map", "schemii_system_map"),
+    ):
+        application.add_api_route(
+            path, schemii_system_map, methods=("GET", "HEAD"), name=name, include_in_schema=False
+        )
