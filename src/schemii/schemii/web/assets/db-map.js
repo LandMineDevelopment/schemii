@@ -100,6 +100,7 @@ export function buildDbMapModel(databaseDocument, inspection = inspectionRoutes(
     const operationQueries = [...reachable.queryIds].map(queryId => queries.get(queryId)).filter(Boolean);
     const callers = routes.filter(route => route.calls.some(call => call.objectId === implementation.id));
     const reachableObjects = [...reachable.objectIds].map(objectId => objects.get(objectId)).filter(Boolean);
+    const inlineStatements = reachableObjects.flatMap(object => callables.get(object.id)?.inlineStatements ?? []);
     const parameters = array(operation.parameters).map(rawParameter => {
       const parameter = asRecord(rawParameter);
       return {
@@ -117,7 +118,8 @@ export function buildDbMapModel(databaseDocument, inspection = inspectionRoutes(
       contract.qualname,
       returnAnnotation,
       ...parameters.flatMap(parameter => [parameter.name, parameter.annotation]),
-      ...operationQueries.flatMap(query => [query.name, query.marker, query.statement, ...query.catalogObjects]),
+      ...operationQueries.flatMap(query => [query.name, query.marker, query.statement, query.sql, ...query.catalogObjects]),
+      ...inlineStatements.map(statement => statement.expression),
       ...reachableObjects.flatMap(object => [object.name, object.qualname, object.kind]),
       ...callers.flatMap(route => [route.method, route.path, route.operationId, route.endpoint.name, route.endpoint.docstring]),
     ].join(" ").toLocaleLowerCase();

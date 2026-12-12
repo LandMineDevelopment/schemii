@@ -339,11 +339,13 @@ export function entriesForLens(model, lens) {
   if (lens === "database") {
     return model.database.operations.map(operation => {
       const group = sourceEntryGroup(operation.implementation, "database");
+      const labels = [operation.title, group.label, operation.implementation.module].join(" ");
       return {
         id: operation.id,
         type: "database",
         title: operation.title,
         subtitle: operation.implementation.qualname,
+        searchText: `${labels.toLocaleLowerCase()} ${operation.searchText}`,
         roots: [operation.implementation.id],
         operation,
         groupId: group.id,
@@ -421,15 +423,7 @@ function entrySearchText(entry) {
       ...entry.component.methods.flatMap(method => [method.name, method.qualname, method.docstring]),
     ].filter(Boolean).join(" ").toLocaleLowerCase();
   }
-  return [
-    entry.id,
-    entry.title,
-    entry.subtitle,
-    entry.groupLabel,
-    entry.operation.searchText,
-    entry.operation.implementation.module,
-    ...entry.operation.queries.map(query => query.sql),
-  ].filter(Boolean).join(" ").toLocaleLowerCase();
+  return entry.searchText;
 }
 
 export function buildEntryCatalog(entries, {

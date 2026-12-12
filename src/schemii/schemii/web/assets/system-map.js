@@ -324,7 +324,7 @@ function renderFacts(stage) {
   facts.replaceChildren(element("h3", { text: stage && route ? "Route contract" : "Source context" }), rows);
 }
 
-function stepButton(step, index) {
+function stepButton(step, index, matches) {
   const evidence = step.evidence[0];
   const name = evidence?.call?.resolution === "inline-sql"
     ? evidence.query.sql : evidence?.query?.name || evidence?.object?.qualname;
@@ -338,10 +338,18 @@ function stepButton(step, index) {
   }, null, "step-button");
   button.setAttribute("aria-expanded", "false");
   button.setAttribute("aria-controls", "source-inspector");
+  const eyebrow = element("small", { text: step.eyebrow });
+  if (matches) {
+    const direct = matches.has(step);
+    eyebrow.append(element("span", {
+      className: direct ? "step-match" : "step-parent",
+      text: direct ? "Match" : "Parent",
+    }));
+  }
   button.append(
     element("span", { className: "step-number", text: String(index + 1).padStart(2, "0") }),
     element("span", { className: "step-copy" }, [
-      element("small", { text: step.eyebrow }),
+      eyebrow,
       element("strong", { text: step.title }),
       element("code", { text: name || step.summary }),
     ]),
@@ -359,7 +367,7 @@ function renderSteps(preserve = false) {
   byId("journey-track").append(inspector);
   closeDetail();
   const list = byId("flow-list");
-  list.replaceChildren(...visible.map(stepButton));
+  list.replaceChildren(...visible.map((step, index) => stepButton(step, index, matches)));
   byId("step-count-visible").textContent = matches
     ? `${matches.size} of ${steps.length} matched` : steps.length;
   const state = byId("step-state");

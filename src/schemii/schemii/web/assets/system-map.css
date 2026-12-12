@@ -278,6 +278,9 @@ select {
 .step-button > svg { color: var(--faint); }
 .step-copy { display: grid; gap: 3px; overflow-wrap: anywhere; }
 .step-copy small, .step-copy code { color: var(--muted); font-size: var(--ui-type-helper); }
+.step-copy small { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 8px; }
+.step-match { color: var(--accent); font-weight: 650; }
+.step-parent { color: var(--muted); }
 .step-copy strong { font-size: 14px; font-weight: 600; }
 .step-copy code { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 [data-kind="query"] .step-copy small { color: var(--blue); }

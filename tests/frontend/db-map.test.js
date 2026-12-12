@@ -4,6 +4,7 @@ import test from "node:test";
 import { inspectionRoutes } from "../../src/schemii/schemii/web/assets/inspection-map.js";
 import { CatalogCanvas } from "../../src/schemii/schemii/web/assets/canvas.js";
 import { buildDbMapModel } from "../../src/schemii/schemii/web/assets/db-map.js";
+import { buildEntryCatalog, entriesForLens } from "../../src/schemii/schemii/web/assets/system-graph.js";
 
 function sourceObject(id, name, kind = "helper") {
   return {
@@ -119,6 +120,21 @@ test("DB map joins runtime gateway operations to API callers and reachable SQL",
   assert.deepEqual(operation.queries[0].resultColumns, ["oid", "relname"]);
   assert.deepEqual(operation.callers.map(route => route.id), ["get:/catalog"]);
   assert.match(operation.searchText, /pg_catalog\.pg_class/);
+});
+
+test("operation search includes named SQL and only reachable inline SQL", () => {
+  const document = structuredClone(databaseDocument);
+  document.callables[1].inlineStatements = [
+    { expression: "SELECT set_config('statement_timeout', '0', true)" },
+    { expression: "BEGIN TRANSACTION READ ONLY" },
+  ];
+  document.objects.push(sourceObject("unrelated", "other"));
+  document.callables.push({ objectId: "unrelated", inlineStatements: [{ expression: "SET LOCAL work_mem" }] });
+  const entries = entriesForLens({ database: buildDbMapModel(document) }, "database");
+  for (const query of ["SELECT set_config", "BEGIN TRANSACTION", "where relnamespace"]) {
+    assert.equal(buildEntryCatalog(entries, { query }).visibleCount, 1, query);
+  }
+  assert.equal(buildEntryCatalog(entries, { query: "SET LOCAL work_mem" }).visibleCount, 0);
 });
 
 test("DB map rejects non-versioned inspection data instead of guessing", () => {
