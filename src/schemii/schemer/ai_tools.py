@@ -1,7 +1,8 @@
 """Dashboard-scoped assistant actions; current grants remain the authority."""
 from __future__ import annotations
 
-from functools import reduce
+from copy import deepcopy
+from functools import lru_cache, reduce
 from operator import or_
 import secrets
 from types import SimpleNamespace
@@ -132,10 +133,16 @@ class ActionBatch(Contract):
     actions: list[Action] = Field(min_length=1, max_length=8)
 
 
+@lru_cache(maxsize=1)
+def _action_schema():
+    # Only the static typed contract is shared. Each caller owns its copy.
+    return provider_schema(ActionBatch.model_json_schema(by_alias=True))
+
+
 def tool_definitions():
     return [{"name": TOOL_NAME,
              "description": "Use saved Schemer dashboard APIs through typed, dashboard-scoped actions. Each action has its own permission; edits require ownership. Report execution uses the viewer's current grants and a bounded temporary sample.",
-             "parameters": provider_schema(ActionBatch.model_json_schema(by_alias=True))}]
+             "parameters": deepcopy(_action_schema())}]
 
 
 def validate_action(action):
@@ -191,8 +198,11 @@ def permissions(services, owner, dashboard_id, request):
 
 
 def available_actions(services, owner, dashboard_id, request):
+    return actions_for_permissions(permissions(services, owner, dashboard_id, request))
+
+
+def actions_for_permissions(rights):
     allowed = [name for name in ACTIONS if name != "update_dashboard"]
-    rights = permissions(services, owner, dashboard_id, request)
     if not rights["drill"]:
         allowed.remove("drill_tile")
     if rights["edit"]:

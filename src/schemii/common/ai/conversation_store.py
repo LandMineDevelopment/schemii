@@ -35,28 +35,49 @@ class ConversationStore:
                 if value is not None: self.preferences[owner] = deepcopy(value)
                 return deepcopy(self.preferences.get(owner, {}))
             if value is not None:
-                cursor.execute("INSERT INTO metadata.ai_preferences VALUES (%s,%s,%s) ON CONFLICT(owner_id,product) DO UPDATE SET document=excluded.document", (owner,self.product,Jsonb(value)))
-            cursor.execute("SELECT document FROM metadata.ai_preferences WHERE owner_id=%s AND product=%s", (owner,self.product))
+                cursor.execute("INSERT INTO metadata.ai_preferences VALUES (%s,%s,%s) ON CONFLICT(owner_id,product) DO UPDATE SET document=excluded.document RETURNING document", (owner,self.product,Jsonb(value)))
+            else:
+                cursor.execute("SELECT document FROM metadata.ai_preferences WHERE owner_id=%s AND product=%s", (owner,self.product))
             row = cursor.fetchone()
             return row["document"] if row else {}
-
-    def _all(self, cursor, owner):
-        if cursor is None: return deepcopy([v for (o,_),v in self.memory.items() if o == owner])
-        cursor.execute("SELECT document FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s ORDER BY updated_at DESC", (owner,self.product))
-        return [row["document"] for row in cursor.fetchall()]
 
     def list(self, owner, subject=None):
         self.prune()
         with self.session(owner) as cursor:
             if cursor is not None:
-                cursor.execute("SELECT document - 'messages' - 'activity' - 'pending' AS document FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND (%s::text IS NULL OR subject_id=%s) ORDER BY updated_at DESC", (owner,self.product,subject,subject))
+                cursor.execute("SELECT document - ARRAY['messages','activity','pending'] AS document FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND (%s::text IS NULL OR subject_id=%s) ORDER BY updated_at DESC", (owner,self.product,subject,subject))
                 return [row["document"] for row in cursor.fetchall()]
-            return [{k:val for k,val in v.items() if k not in {"messages","activity","pending"}} for v in self._all(cursor,owner) if subject is None or v[self.subject_key] == subject]
+            return [deepcopy({k: val for k, val in value.items() if k not in {"messages", "activity", "pending"}})
+                    for (actor, _), value in self.memory.items()
+                    if actor == owner and (subject is None or value[self.subject_key] == subject)]
+
+    def _cutoff(self):
+        return (datetime.now(timezone.utc) - timedelta(days=self.policy.chat_retention_days)).isoformat()
+
+    def subject(self, owner, chat_id):
+        """Read the current binding for a turn check without loading its transcript."""
+        with self.session(owner) as cursor:
+            if cursor is None:
+                value = self.memory.get((owner, chat_id))
+                if value is not None and value["updatedAt"] >= self._cutoff():
+                    return value[self.subject_key]
+            else:
+                cursor.execute("SELECT subject_id FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND id=%s AND updated_at >= %s",
+                               (owner, self.product, chat_id, self._cutoff()))
+                row = cursor.fetchone()
+                if row:
+                    return row["subject_id"]
+            raise ApiProblem(404, "ai_chat_not_found", "This conversation is unavailable or has expired.")
 
     def _get(self, cursor, owner, chat_id):
-        if cursor is None: value = deepcopy(self.memory.get((owner,chat_id)))
+        # Reopening a known chat goes straight to this read, without listing first.
+        cutoff = self._cutoff()
+        if cursor is None:
+            stored = self.memory.get((owner, chat_id))
+            value = deepcopy(stored) if stored and stored["updatedAt"] >= cutoff else None
         else:
-            cursor.execute("SELECT document FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND id=%s", (owner,self.product,chat_id))
+            cursor.execute("SELECT document FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND id=%s AND updated_at >= %s",
+                           (owner, self.product, chat_id, cutoff))
             row = cursor.fetchone(); value = row["document"] if row else None
         if value is None: raise ApiProblem(404,"ai_chat_not_found","This conversation is unavailable or has expired.")
         return value
@@ -68,11 +89,19 @@ class ConversationStore:
         value["messages"] = value["messages"][-self.policy.message_history_limit:]
         value["activity"] = value["activity"][-self.policy.activity_history_limit:]
         limit = self.policy.context_bytes + self.policy.proposal_bytes_per_turn
-        while len(json.dumps(value).encode()) > limit and len(value["messages"]) > 1:
-            value["messages"].pop(0)
-        while len(json.dumps(value).encode()) > limit and value["activity"]:
-            value["activity"].pop(0)
-        observed = len(json.dumps(value).encode())
+        # The existing budget uses ASCII-escaped JSON and the default ", "
+        # separator. Dropping the last item leaves [] and removes no separator.
+        observed = len(json.dumps(value))
+        for key, keep in (("messages", 1), ("activity", 0)):
+            items = value[key]
+            drop = 0
+            while observed > limit and len(items) - drop > keep:
+                observed -= len(json.dumps(items[drop]))
+                drop += 1
+                if drop < len(items):
+                    observed -= 2
+            if drop:
+                del items[:drop]
         if observed > limit:
             raise ApiProblem(413,"ai_chat_size_limit","This conversation exceeds the configured chat size budget. Start a new chat or reduce the action batch.",
                 limit_event=LimitEventNotice(f"{self.product}_ai_chat", "ai.context_bytes + ai.proposal_bytes_per_turn", limit, observed))
@@ -83,7 +112,12 @@ class ConversationStore:
     def create(self, owner, value):
         self.prune()
         with self.session(owner) as cursor:
-            count = len(self._all(cursor,owner))
+            if cursor is None:
+                count = sum(actor == owner for actor, _ in self.memory)
+            else:
+                cursor.execute("SELECT count(*) AS count FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s",
+                               (owner, self.product))
+                count = cursor.fetchone()["count"]
             if count >= self.policy.maximum_chats_per_workspace:
                 raise ApiProblem(409,"ai_chat_limit",f"The configured conversation limit across your {self.product.title()} resources has been reached. Delete an old chat first.",
                     limit_event=LimitEventNotice(f"{self.product}_ai_chat", "ai.maximum_chats_per_workspace", self.policy.maximum_chats_per_workspace, count))
@@ -108,7 +142,7 @@ class ConversationStore:
             else: cursor.execute("DELETE FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND id=%s", (owner,self.product,chat_id))
 
     def prune(self, recover=False):
-        cutoff = (datetime.now(timezone.utc)-timedelta(days=self.policy.chat_retention_days)).isoformat()
+        cutoff = self._cutoff()
         with self.lock:
             if self.factory is None:
                 self.memory = {key:value for key,value in self.memory.items() if value["updatedAt"] >= cutoff}

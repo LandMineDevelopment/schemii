@@ -252,3 +252,50 @@ test("same-subject reopen preserves the next draft during first-chat creation", 
   assert.equal(f.input.value, "Next draft");
   assert.equal(f.requests.filter(item => item.path.endsWith("/messages")).length, 1);
 });
+
+test("reopening refreshes the current chat without relisting or rebuilding unchanged controls and receipts", async t => {
+  let revision = 0;
+  const f = await fixture(t, { chatRead: () => ({
+    ...conversation("A"), revision: ++revision,
+    activity: [{ id: "a", operation: "inspect", status: "succeeded", result: { rows: 4 } }],
+  }) });
+  const original = f.document.body.querySelector(".model-ai-operation");
+  original.querySelector("details").open = true;
+  const option = f.document.body.querySelector("option");
+  await f.assistant.open();
+  assert.equal(revision, 2);
+  assert.equal(f.requests.filter(request => request.path.endsWith("/chats")).length, 1);
+  assert.equal(f.document.body.querySelector("option"), option);
+  assert.equal(f.document.body.querySelector(".model-ai-operation"), original);
+  assert.ok(original.querySelector("details").open);
+});
+
+test("hidden polls are cancelled and a fresh denial on resume clears the transcript", async t => {
+  let reads = 0;
+  const f = await fixture(t, { chatRead: () => {
+    reads++;
+    return { ...conversation("A"), status: "working", turnId: "turn",
+      activity: [{ id: "a", operation: "inspect", status: "succeeded" }] };
+  } });
+  const hide = hidden => {
+    f.document.hidden = hidden;
+    f.document.dispatchEvent(new Event("visibilitychange"));
+  };
+  assert.ok(f.document.body.querySelector(".model-ai-operation"));
+  hide(true);
+  assert.equal(reads, 1);
+  const pending = deferred();
+  let signal;
+  globalThis.fetch = (_, options) => { signal = options.signal; return pending.promise; };
+  hide(false);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  hide(true);
+  assert.ok(signal.aborted);
+  globalThis.fetch = async () => new Response("{}", { status: 403 });
+  hide(false);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(f.document.body.querySelector(".model-ai-operation"), null);
+  pending.resolve(new Response(JSON.stringify({ ...conversation("A"), status: "working" })));
+  await settle();
+  assert.equal(f.document.body.querySelector(".model-ai-status").textContent, "Unavailable");
+});

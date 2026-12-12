@@ -318,3 +318,31 @@ def test_revocation_write_failure_still_releases_capacity(report, monkeypatch):
     report.state["grant"] = True
     assert service.snapshot("viewer", chat["id"], report.request)["progress"]["state"] == "failed"
     assert service.cancel("viewer", chat["id"], report.request)["status"] == "idle"
+
+
+@pytest.mark.parametrize("count", [1, 50])
+def test_history_and_snapshot_prepare_once_per_dashboard_per_request(report, monkeypatch, count):
+    service, chat = _chat(report)
+    for i in range(1, count):
+        service.store.create("viewer", {**chat, "id": f"chat_{i}"})
+    calls = []
+    prepare = ai_tools.prepare_dashboard
+
+    def measured(request, owner, dashboard):
+        calls.append((owner, dashboard))
+        return prepare(request, owner, dashboard)
+
+    monkeypatch.setattr(ai_tools, "prepare_dashboard", measured)
+    dashboard = report.dashboard.id
+    for subject in (dashboard, None):
+        assert len(service.list("viewer", subject, report.request)) == count
+        assert calls == [("viewer", dashboard)]
+        calls.clear()
+    snapshot = service.snapshot("viewer", chat["id"], report.request)
+    assert not snapshot["permissions"]["drill"] and "drill_tile" not in snapshot["availableActions"]
+    assert calls == [("viewer", dashboard)]
+    report.state["grant"] = False
+    assert service.list("viewer", None, report.request) == []
+    with pytest.raises(ApiProblem):
+        service.snapshot("viewer", chat["id"], report.request)
+    assert calls == [("viewer", dashboard)] * 3
