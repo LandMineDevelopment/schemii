@@ -16,7 +16,8 @@ def planning_source(request, monkeypatch):
     """Real managed/shared planning adapters over counted, row-free transport."""
     from schemii.main import create_services
     from schemii.common.connections.models import PostgresConnectionCreate, SCHEMII_CONNECTION_OWNER_ID
-    from schemii.common.postgres.models import PostgresColumn
+    from schemii.common.postgres import PsycopgPostgresGateway
+    from test_postgres_gateway import FakeConnectFactory, metadata_responses
     from schemii.schemer.dashboard_models import DashboardCreate
     from schemii.schemoo.models import ModelCreate
     from test_schemer_routes import Console, DEFINITION
@@ -42,9 +43,7 @@ def planning_source(request, monkeypatch):
              "can_export": True, "can_drill": True}
     db_grant = {"role_id": "reader-role", "owner_id": SCHEMII_CONNECTION_OWNER_ID,
                 "connection_id": profile.id, "allow_authoring": True}
-    state = {"enabled": True, "granted": True,
-             "product": True,
-             "readable": {("people", "id"), ("people", "name")}}
+    state = {"enabled": True, "granted": True, "product": True}
     user = lambda: {"id": "viewer", "disabled": False} if state["enabled"] else None
     auth = SimpleNamespace(enabled=True, resolve=lambda token: user(), user=lambda actor: user(),
         capabilities=lambda actor: (["schemer:access", "schemer:author"] if mode == "managed"
@@ -59,16 +58,18 @@ def planning_source(request, monkeypatch):
         counts["model"] += 1
         return original_get(*args)
     monkeypatch.setattr(services.models, "get", model_get)
-    columns = [PostgresColumn(name=name, ordinal=index + 1, data_type=kind, nullable=False)
-               for index, (name, kind) in enumerate([("id", "uuid"), ("name", "text")])]
-    live = SimpleNamespace(fingerprint="source-one", relationships=[], tables=[
-        SimpleNamespace(name="people", columns=columns, primary_key=None, unique_constraints=[])])
-    def introspect(*args):
-        counts["introspect"] += 1
-        return live
-    def readable(*args):
-        counts["readable"] += 1
-        return set(state["readable"])
+    rows = metadata_responses()
+    rows["schemii_catalog_metadata"][0]["database"] = "warehouse"
+    for group in ("types", "constraints", "indexes", "triggers", "functions", "views"):
+        rows[f"schemii_catalog_{group}"] = []
+    rows["schemii_catalog_tables"] = [{"table_name": "people", "relation_kind": "r", "is_partition": False}]
+    rows["schemii_catalog_columns"] = [
+        {"relation_name": "people", "relation_kind": "r", "column_name": name,
+         "ordinal": index, "data_type": kind, "nullable": False}
+        for index, (name, kind) in enumerate([("id", "uuid"), ("name", "text")], 1)]
+    rows["schemii_report_readable_columns"] = [
+        {"relation_name": "people", "column_name": name} for name in ("id", "name")]
+    factory = FakeConnectFactory(rows)
     console = Console()
     console.runs = []
     def run(owner, identifier, **kwargs):
@@ -81,12 +82,11 @@ def planning_source(request, monkeypatch):
         kwargs.pop("connection_access", None)
         return original_reserve(*args, **kwargs)
     console.reserve_read_target = reserve
-    services = replace(services, postgres=SimpleNamespace(introspect=introspect, readable_columns=readable),
-                       console=console)
+    services = replace(services, postgres=PsycopgPostgresGateway(connect_factory=factory), console=console)
     route_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services, auth=auth)),
                                     cookies={"schemii_session": "test-viewer-session"})
     return SimpleNamespace(mode=mode, services=services, request=route_request, counts=counts,
-                           state=state, model=model, dashboard=dashboard, tile=tile, owner=owner,
+                           state=state, factory=factory, model=model, dashboard=dashboard, tile=tile, owner=owner,
                            profile=profile, grant=grant, db_grant=db_grant, console=console)
 
 
@@ -116,8 +116,14 @@ def test_dashboard_planning_source_acquisition_is_bounded(planning_source, count
     assert events[-1] == {"type": "end"}
     assert source.console.runs == [("viewer", source.console.receipt.id)]
     assert len(source.console.closed) == count
-    assert source.counts["introspect"] == 1, dict(source.counts)
-    assert source.counts["readable"] == (2 if source.mode == "shared" else 1), dict(source.counts)
+    connection, = source.factory.connections
+    assert source.factory.parameters[0]["user"] == "reader"
+    queries = [sql for sql, _ in connection.executed]
+    assert [sql for sql in queries if sql.startswith("BEGIN")] == [
+        "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"]
+    for marker in ("schemii_catalog_metadata", "schemii_catalog_columns", "schemii_report_readable_columns"):
+        assert sum(marker in sql for sql in queries) == 1
+    assert connection.closed and connection.rollbacks == 1 and connection.commits == 0
     assert source.counts["model"] <= (3 if source.mode == "shared" else 2), dict(source.counts)
 
 
@@ -129,7 +135,7 @@ def test_request_projection_preserves_single_tile_sql_and_results(planning_sourc
     source = planning_source
     dashboard, scoped, _ = prepare_dashboard(source.request, "viewer", source.dashboard.id)
     _, expected = tile_plan(scoped, "viewer", dashboard, "people", fresh=True)
-    source.counts.clear()
+    source.factory.connections.clear()
     events = asyncio.run(plan_dashboard(source, 5))
     assert source.console.target["statements"] == [expected["sql"]] * 5
     if source.mode == "shared":
@@ -139,7 +145,7 @@ def test_request_projection_preserves_single_tile_sql_and_results(planning_sourc
     for index in range(5):
         batches = [event["rows"] for event in events if event["type"] == "rows" and event["tileId"] == f"tile-{index}"]
         assert batches == [[["A"], ["B"]], [["C"], ["D"]]]
-    assert source.counts["introspect"] == 1
+    assert len(source.factory.connections) == 1
 
 
 @pytest.mark.parametrize("planning_source", ["managed", "shared"], indirect=True)
@@ -156,7 +162,7 @@ def test_request_projection_preserves_empty_and_invalid_tiles(planning_source, c
                "Expose them in the model or remove them from the preview.")
     assert start["tileErrors"] == [{"tileId": f"tile-{i}", "code": "field_not_exposed",
                                      "message": message} for i in invalid]
-    assert source.counts["introspect"] == (1 if count else 0)
+    assert len(source.factory.connections) == (1 if count else 0)
     assert len(source.console.runs) == (1 if count > len(invalid) else 0)
     assert events[-1] == {"type": "end"}
 
@@ -167,12 +173,14 @@ def test_request_projection_refreshes_column_privileges_between_requests(plannin
     source = planning_source
     first = asyncio.run(plan_dashboard(source, 5))
     assert len(first[0]["tiles"]) == 5
-    source.state["readable"] = {("people", "id")}
+    source.factory.responses["schemii_report_readable_columns"] = [
+        {"relation_name": "people", "column_name": "id"}]
     second = asyncio.run(plan_dashboard(source, 5))
     assert second[0]["tiles"] == []
     assert [error["code"] for error in second[0]["tileErrors"]] == ["model_source_drift"] * 5
-    assert source.counts["introspect"] == 2
-    assert source.counts["readable"] == (4 if source.mode == "shared" else 2)
+    assert len(source.factory.connections) == 2
+    assert all(sum("schemii_report_readable_columns" in sql for sql, _ in connection.executed) == 1
+               for connection in source.factory.connections)
     assert len(source.console.runs) == 1
 
 
@@ -209,7 +217,7 @@ def test_current_authority_and_revisions_are_checked_after_compilation(planning_
     assert denied.value.status_code == (404 if change == "grant" and source.mode == "managed"
                                        else 403 if change in {"session", "product", "grant"} else 409)
     assert source.console.runs == [] and not hasattr(source.console, "target")
-    assert source.counts["introspect"] == 1
+    assert len(source.factory.connections) == 1
 
 
 @pytest.mark.parametrize("planning_source", ["shared"], indirect=True)
@@ -238,7 +246,7 @@ def test_catalog_projection_failure_stays_bounded_and_is_reported_per_tile(plann
     def unavailable(*args):
         source.counts["introspect"] += 1
         raise ApiProblem(422, "source_unavailable", "The source catalog is unavailable.")
-    source.services.postgres.introspect = unavailable
+    source.services.postgres.introspect_readable = unavailable
     events = asyncio.run(plan_dashboard(source, 5))
     assert events[0]["tiles"] == []
     assert events[0]["tileErrors"] == [{"tileId": f"tile-{i}", "code": "source_unavailable",

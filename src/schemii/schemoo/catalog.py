@@ -18,20 +18,23 @@ class ModelCatalogs:
         # Recheck ownership and connection revision even for cached catalogs.
         profile = services.connections.get(owner, connection_id)
         profile_owner = getattr(profile, "owner_id", None) or owner
-        managed = profile_owner != owner
+        managed = profile_owner != owner or getattr(profile, "ownership", None) == "schemii"
         key = (owner, profile_owner, connection_id, profile.revision, namespace)
-        with self._lock:
-            cached = self._cache.get(key)
-            if not managed and not fresh and cached and monotonic() - cached[0] < self.refresh_seconds:
-                self._cache.move_to_end(key)
-                return deepcopy(cached[1])
+        if not managed and not fresh:
+            with self._lock:
+                cached = self._cache.get(key)
+                if cached and monotonic() - cached[0] < self.refresh_seconds:
+                    self._cache.move_to_end(key)
+                    return deepcopy(cached[1])
         with services.connections.use(owner, connection_id) as connection:
-            live = services.postgres.introspect(connection, namespace)
             database = connection.database
-            # Catalog metadata itself must not reveal columns that the exact
-            # PostgreSQL identity cannot read. Grants can change without a
-            # connection revision, so managed catalogs are never cached.
-            readable = services.postgres.readable_columns(connection, namespace) if managed else None
+            # Grants can change without a profile revision. Managed catalogs
+            # always use the privileges from this same live snapshot.
+            if managed:
+                live, readable = services.postgres.introspect_readable(connection, namespace)
+            else:
+                live = services.postgres.introspect(connection, namespace)
+                readable = None
         # Schemoo sources are read-only relations. Keep the existing `tables`
         # response key for API compatibility, but include views and materialized
         # views so they can be used as semantic-model sources as well.

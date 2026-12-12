@@ -421,7 +421,7 @@ def test_system_inspection_joins_routes_services_repositories_and_gateway_calls(
             next(
                 object_id
                 for object_id, item in objects.items()
-                if item["qualname"] == "PsycopgPostgresGateway.introspect"
+                if item["qualname"] == "PsycopgPostgresGateway._catalog_snapshot"
             )
         ]["calls"]
         for context in call["contexts"]

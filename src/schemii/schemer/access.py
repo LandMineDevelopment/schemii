@@ -133,24 +133,12 @@ class ReportCatalogs:
         self.base, self.access = base, access
 
     def get(self, services, actor, connection_id, namespace, *, fresh=False):
-        # Database GRANT changes do not change a saved profile's revision.
-        # Always refresh shared catalogs and intersect with current privileges.
+        # ModelCatalogs projects grants through this report's scoped connection.
+        if services.connections is not self.access:
+            raise ApiProblem(403, "report_source_forbidden", "This report cannot use that database connection.")
         catalog = self.base.get(services, actor, connection_id, namespace, fresh=True)
-        with self.access.use(actor, connection_id) as target:
-            readable = services.postgres.readable_columns(target, namespace)
-        tables = []
-        for table in catalog["tables"]:
-            columns = [c for c in table["columns"] if (table["name"], c["name"]) in readable]
-            if columns:
-                table["columns"] = columns
-                table["primaryKey"] = table.get("primaryKey", []) if all((table["name"], c) in readable for c in table.get("primaryKey", [])) else []
-                table["uniqueKeys"] = [key for key in table.get("uniqueKeys", [])
-                                       if all((table["name"], c) in readable for c in key)]
-                tables.append(table)
-        catalog["tables"] = tables
-        catalog["relationships"] = [r for r in catalog["relationships"]
-            if (r["sourceTable"], r["sourceColumn"]) in readable
-            and (r["targetTable"], r["targetColumn"]) in readable]
+        # Recheck application grants and revisions after target I/O.
+        self.access.check()
         return catalog
 
 
