@@ -20,8 +20,6 @@
   transform: translateX(100%);
   transition: visibility 0s .16s, transform .16s ease-out;
 }
-.model-ai .ui-button.primary, .model-ai-dialog .ui-button.primary { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
-.model-ai .ui-button.primary:enabled:hover, .model-ai-dialog .ui-button.primary:enabled:hover { background: var(--accent-bright); }
 :is(.ai-assistant, .model-ai).open { visibility: visible; transform: none; transition-delay: 0s; }
 :is(.ai-assistant, .model-ai)[aria-hidden="true"] { pointer-events: none; }
 :is(.ai-assistant, .model-ai, .model-ai-dialog, .ai-settings-dialog, .ai-proposal-dialog, .ai-history-dialog) :focus-visible {
@@ -45,14 +43,13 @@
 :is(.ai-assistant__identity, .model-ai-head > div) small { display: none; }
 :is(.ai-assistant__identity, .model-ai-head > div) h2 { margin: 0; color: var(--text); font: 650 17px/1.25 var(--font-sans); letter-spacing: -.02em; }
 :is(.ai-assistant__head, .model-ai-head) .ui-icon-button {
-  --icon-size: 36px;
-  width: var(--icon-size); height: var(--icon-size);
+  --icon-size: var(--control-size);
   grid-row: 1 / 3;
   background: transparent;
   border-color: transparent;
 }
 :is(.ai-assistant__head, .model-ai-head) .ui-icon-button svg { width: 19px; }
-:is(.ai-assistant__head, .model-ai-head) .ui-icon-button:hover { background: var(--panel-3); color: var(--text); }
+:is(.ai-assistant__head, .model-ai-head) .ui-icon-button:enabled:hover { background: var(--panel-3); color: var(--text); }
 :is(.ai-status-pill, .model-ai-status) {
   grid-row: 2;
   grid-column: 1;
@@ -112,8 +109,9 @@
 }
 :is(.ai-permissions-summary, .model-ai-permissions-summary) strong { margin-left: auto; font-weight: 550; color: var(--text); }
 :is(.ai-permissions-summary, .model-ai-permissions-summary)::after { content: ""; width: 6px; height: 6px; margin-right: 5px; border: solid currentColor; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
-:is(.ai-permissions-summary, .model-ai-permissions-summary):hover,
-:is(.ai-permissions-summary, .model-ai-permissions-summary):hover strong { color: var(--accent); }
+:is(.ai-permissions-summary, .model-ai-permissions-summary):enabled:hover,
+:is(.ai-permissions-summary, .model-ai-permissions-summary):enabled:hover strong { color: var(--accent); }
+:is(.ai-permissions-summary, .model-ai-permissions-summary):disabled { opacity: .55; cursor: not-allowed; }
 :is(.ai-assistant__context, .model-ai-context) p { grid-column: 1 / -1; margin: -4px 0 0; font-size: var(--ui-type-helper); color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
 :is(.ai-assistant__notice, .model-ai-notice) {
   grid-area: notice;
@@ -163,7 +161,7 @@
 .ai-message.user { justify-self: end; max-width: 91%; }
 .ai-message.user .ai-message__meta { justify-content: end; color: var(--muted); margin-bottom: 2px; }
 .ai-message.user .ai-message__surface { padding: 10px 14px; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius-lg) var(--radius-sm) var(--radius-lg) var(--radius-lg); }
-.ai-message__copy.ui-icon-button { --icon-size: 30px; width: var(--icon-size); height: var(--icon-size); margin-left: auto; }
+.ai-message__copy.ui-icon-button { --icon-size: var(--compact-size); margin-left: auto; }
 .ai-message__copy.copied { color: var(--accent); background: var(--accent-bg); }
 .ai-message__privacy { margin-top: 4px; color: var(--muted); font-size: var(--ui-type-helper); }
 .ai-message__content { font: 14px/1.6 var(--font-sans); user-select: text; overflow-wrap: anywhere; }
@@ -210,7 +208,8 @@
 .ai-run-step.completed .ai-run-step-marker { width: 6px; height: 10px; transform: rotate(45deg); border: solid var(--accent); border-width: 0 1.5px 1.5px 0; background: none; border-radius: 0; }
 .ai-run-step.failed { color: var(--danger); }
 .ai-run-step.failed .ai-run-step-marker { background: currentColor; }
-.ai-run-stop.ui-icon-button { display: flex; gap: 5px; width: auto; padding: 0 10px; margin: 0 0 10px auto; background: var(--panel-2); border-color: var(--line-strong); color: var(--text); }
+.ai-run-stop.ui-icon-button { display: flex; gap: 5px; width: auto; padding: 0 10px; margin: 0 0 10px auto; }
+.ai-run-stop, .model-ai-composer :where([data-ui-icon="stop"]) { background: var(--panel-2); border-color: var(--control-line); color: var(--text); }
 .ai-run-stop::after { content: "Stop"; font-size: var(--ui-type-label); }
 @keyframes ai-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
@@ -241,7 +240,7 @@
 :is(.ai-proposal, .ai-operation, .model-ai-operation, .model-ai-approval, .model-ai-failure) p { margin: 0; color: var(--muted); }
 :is(.ai-proposal, .ai-operation) footer, .model-ai-actions { display: flex; flex-wrap: wrap; margin-top: 4px; justify-content: flex-end; gap: 8px; }
 :is(.ai-proposal, .ai-operation, .model-ai-operation, .model-ai-approval) summary { cursor: pointer; color: var(--accent); }
-:is(.ai-proposal, .ai-operation, .model-ai-approval) .ui-button { min-height: 36px; }
+:is(.ai-proposal, .ai-operation, .model-ai-approval) .ui-button { min-height: var(--control-size); }
 
 :is(.ai-assistant__composer, .model-ai-composer) {
   grid-area: composer;
@@ -264,9 +263,7 @@
 :is(.ai-assistant__composer, .model-ai-composer) textarea::placeholder { color: var(--muted); }
 .model-ai-composer > div { display: contents; }
 .ai-composer-hint, .model-ai-composer small { grid-area: hint; color: var(--faint); font-size: var(--ui-type-helper); }
-:is(.ai-assistant__composer, .model-ai-composer) .ui-icon-button { grid-area: send; --icon-size: 38px; width: var(--icon-size); height: var(--icon-size); border-radius: var(--radius); }
-:is(.ai-assistant__composer, .model-ai-composer) .ui-icon-button.primary { background: var(--accent); color: var(--accent-ink); }
-:is(.ai-assistant__composer, .model-ai-composer) .ui-icon-button.primary:disabled { color: var(--muted); background: var(--panel-3); opacity: 1; }
+:is(.ai-assistant__composer, .model-ai-composer) .ui-icon-button { grid-area: send; --icon-size: max(38px, var(--control-size)); }
 :is(.ai-assistant__composer, .model-ai-composer) .ui-icon-button.primary svg { transform: rotate(-90deg); width: 22px; }
 
 @media (max-width: 640px), (pointer: coarse) {

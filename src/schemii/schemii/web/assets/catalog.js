@@ -36,7 +36,7 @@ function section(title, count, action = null) {
 
 function actionButton(label, onClick, { danger = false } = {}) {
   const button = element("button", {
-    className: `ui-button compact${danger ? " danger-text" : ""}`,
+    className: `ui-button compact${danger ? " danger" : ""}`,
     type: "button",
     text: label,
   });

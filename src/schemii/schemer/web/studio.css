@@ -34,6 +34,8 @@ button:disabled { cursor: default; }
   border-right: 1px solid var(--line); background: var(--bg);
 }
 .dashboard-library > header { padding: 0 6px 12px 10px; min-height: 46px; }
+/* The welcome screen already offers the labeled Create dashboard action. */
+.dashboard-shell:has(#empty-dashboard:not([hidden])) #create-dashboard { display: none; }
 .dashboard-library h2, .welcome small { color: var(--muted); font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .1em; }
 #dashboard-list { flex: 1; min-height: 0; overflow: auto; padding: 4px; }
 .dashboard-link {
@@ -76,7 +78,6 @@ button:disabled { cursor: default; }
   .dashboard-byline { contain: inline-size; }
 }
 .management { gap: 2px; padding-right: 10px; border-right: 1px solid var(--line); }
-#delete-dashboard:hover { color: var(--danger); }
 #stop-dashboard { color: var(--warning); }
 .filter-bar { min-height: 54px; gap: 16px; padding-block: 9px; margin-bottom: 18px; border-block: 1px solid var(--line); }
 #toggle-dashboard-filters[aria-expanded=true] { color: var(--accent-bright); background: var(--accent-bg); border-color: var(--accent-line); }
@@ -116,7 +117,6 @@ button:disabled { cursor: default; }
 .tile-header h2 { font-size: 15px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 .tile-header small { color: var(--muted); font-size: 11px; }
 .tile-actions { flex: none; gap: 2px; }
-.tile-actions .ui-button, .tile-menu > summary { min-width: 32px; height: 32px; min-height: 32px; }
 .tile-body, .expanded-chart-body { min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: auto; padding: 14px 18px; }
 .tile-body:has(.data-grid-viewport), .expanded-chart-body:has(.data-grid-viewport) { padding: 0; }
 .tile-footer { border-top: 1px solid var(--line); padding: 9px 16px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -129,15 +129,6 @@ button:disabled { cursor: default; }
 [data-state=ready] .tile-status { --series-color: var(--green); }
 .expand-hint { display: inline-flex; align-items: center; gap: 6px; }
 .expand-hint svg { width: 14px; }
-.tile-menu { position: relative; }
-.tile-menu > summary { display: grid; place-items: center; list-style: none; color: var(--muted); border-radius: var(--radius-sm); }
-.tile-menu > summary::-webkit-details-marker { display: none; }
-.tile-menu[open] > summary, .tile-menu > summary:hover { background: var(--panel-3); color: var(--accent-bright); }
-.tile-menu-content { position: absolute; z-index: 5; top: 100%; right: 0; min-width: 156px; padding: 5px; background: var(--panel-2); border: 1px solid var(--line-strong); border-radius: var(--radius); box-shadow: var(--shadow-popup); }
-.tile-menu-content button { display: block; width: 100%; border: 0; text-align: left; padding: 9px; background: transparent; border-radius: 4px; }
-.tile-menu-content button:hover { background: var(--panel-3); }
-.tile-menu-content button:disabled { opacity: .5; }
-
 /* Plot scales, labels and legends share the same bounded viewport. */
 .chart-legend, .donut-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; flex: none; max-height: 120px; overflow: auto; color: var(--muted); font-size: 12px; }
 .chart-legend { margin-bottom: 8px; }
@@ -227,9 +218,8 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
 .tile-editor[open] { display: grid; grid-template-rows: auto auto auto minmax(96px,1fr) auto; }
 .tile-editor .ui-dialog__actions > .ui-button { min-height: 40px; white-space: normal; }
 .tile-basics, .time-analysis-controls { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; padding: 18px; }
-.editor-tabs { display: flex; gap: 12px; padding: 0 18px; border-bottom: 1px solid var(--line); }
-.editor-tabs .ui-button { color: var(--muted); padding: 9px 4px; border-radius: 0; background: transparent; border: 0; border-bottom: 2px solid transparent; }
-.editor-tabs [aria-selected=true] { color: var(--accent-bright); border-color: var(--accent); }
+.editor-tabs { justify-self: start; margin: 0 18px 14px; }
+.editor-tabs .ui-button { min-height: var(--control-size); font-size: var(--ui-type-control); }
 .tile-editor-body { padding: 18px; overflow: auto; min-height: 0; background: var(--canvas); }
 /* Short screens need one scrolling surface for the fields, validation and actions. */
 @media (max-height: 540px) {
@@ -306,7 +296,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .dashboard-heading h1 { font-size: 23px; }
   .dashboard-tools { width: 100%; flex-wrap: wrap; gap: 6px; }
   .management { gap: 0; margin-right: auto; padding-right: 0; border: 0; }
-  .dashboard-tools .ui-button { padding-inline: 8px; }
+  .dashboard-tools .ui-button:not(.ui-icon-button) { padding-inline: 8px; }
   .dashboard-tools .ui-icon-button, .tile-actions .ui-button, .tile-menu > summary,
   .app-header-actions .ui-icon-button, .expanded-pane-header .ui-icon-button { min-width: 40px; min-height: 40px; }
   .dashboard-tools .ui-button, .filter-bar .ui-button, .slicer-panel .ui-button, .dashboard-link { min-height: 40px; }
@@ -328,8 +318,8 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .data-grid .sort-column { column-gap: 4px; grid-template-columns: minmax(min-content,1fr) 12px; }
   .data-grid .sort-column strong { overflow-wrap: break-word; }
   .tile-basics, .time-analysis-controls { grid-template-columns: minmax(0,1fr); gap: 10px; padding: 12px; }
-  .editor-tabs { padding: 0 10px; flex-wrap: wrap; gap: 4px; }
-  .editor-tabs .ui-button { font-size: 12px; }
+  .editor-tabs { justify-self: stretch; margin: 0 12px 12px; }
+  .editor-tabs .ui-button { flex: 1; padding-inline: 3px; min-height: 44px; white-space: normal; overflow-wrap: anywhere; text-wrap: balance; font-size: var(--ui-type-label); }
   .tile-editor-body, .expanded-chart-body { padding: 12px; }
   .ui-dialog__actions .error-message { flex-basis: 100%; }
   .tile-editor .ui-dialog__actions > .ui-button { flex: 1; }

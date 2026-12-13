@@ -8,7 +8,7 @@ import { createColumnFilterEditor } from "./column-filter-editor.js";
 import { disposeSelects } from "./select.js";
 
 function icon(type, label, action) {
-  const button = createIconButton({ icon: type, label, className: "ui-button" });
+  const button = createIconButton({ icon: type, label });
   button.onclick = action;
   return button;
 }
@@ -86,7 +86,6 @@ export function createColumnInspector({ onChange, onLoadDomain, onOpenFilters, o
             const edit = icon("edit", `Edit binding ${scope.label} for ${node.label}.${column.name}`, () => editBinding({
               scopeId: scope.id, alternativeId: alternative.id, conditionIndex: binding.conditionIndexes[index],
             }));
-            edit.classList.add("column-filter-binding__edit");
             group.append(element("div",{className:"column-filter-binding__condition"},[
               element("p",{className:"column-filter-predicate matches-column",text:predicate}),edit]));
           });

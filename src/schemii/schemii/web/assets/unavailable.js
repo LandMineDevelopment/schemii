@@ -7,8 +7,6 @@ export const UNAVAILABLE_CAPABILITIES = Object.freeze({
   "relationship-create": { title: "Create relationship", description: "The active API can inspect foreign keys but cannot create relationships." },
   "relationship-edit": { title: "Edit relationship", description: "The active API has no contract for altering foreign-key relationships." },
   "relationship-delete": { title: "Delete relationship", description: "The active API has no contract for dropping foreign-key relationships." },
-  "sql-upload": { title: "Upload SQL", description: "The active API has no contract for parsing or importing an uploaded SQL document." },
-  "workspace-naming": { title: "Name workspace", description: "Active workspaces are target bindings and do not have a mutable name field." },
 });
 
 function capability(id) {

@@ -139,7 +139,7 @@
 .sql-query-tabs:empty, .sql-result-tabs:empty { display: none; }
 .sql-query-tab, .sql-result-tab { display: flex; flex: none; align-items: center; padding-right: 4px; border-right: 1px solid var(--line); color: var(--muted); }
 .sql-workspace [role="tablist"] .active { box-shadow: inset 0 -2px var(--accent); color: var(--text); background: var(--panel-2); }
-.sql-workspace [role="tab"] { display: grid; align-content: center; gap: 2px; padding: 5px 10px 6px 14px; min-height: 36px; border: 0; color: inherit; font-weight: 600; text-align: left; background: transparent; cursor: pointer; }
+.sql-workspace [role="tab"] { outline-offset: -2px; display: grid; align-content: center; gap: 2px; padding: 5px 10px 6px 14px; min-height: 36px; border: 0; color: inherit; font-weight: 600; text-align: left; background: transparent; cursor: pointer; }
 .sql-workspace [role="tab"] :is(span, small) { overflow: hidden; max-width: 190px; white-space: nowrap; text-overflow: ellipsis; }
 .sql-workspace [role="tab"] small { color: var(--muted); font-size: 11px; font-weight: 400; }
 .sql-workspace [role="tab"]:hover, .sql-workspace .active [role="tab"] { color: var(--accent); }
@@ -371,7 +371,7 @@
 .bulk-jobs-body input, .bulk-jobs-body select, .bulk-jobs-body textarea { width: 100%; min-width: 0; box-sizing: border-box; padding: 8px 10px; color: #d9e1eb; background: #090e14; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
 .bulk-jobs-body input:focus-visible, .bulk-jobs-body select:focus-visible, .bulk-jobs-body textarea:focus-visible { outline: 2px solid #6e9fe8; outline-offset: 2px; }
 .bulk-jobs-body summary { cursor: pointer; padding-block: 6px; }
-.bulk-jobs-dialog .ui-button { min-height: 36px; font-size: 11px; }
+:is(.bulk-jobs-dialog, .console-transactions-dialog, .console-copy-dialog) .ui-button { min-height: max(36px, var(--control-size)); font-size: var(--ui-type-label); }
 .bulk-job-batches { display: grid; gap: 10px; margin-block: 12px; }
 .bulk-job-batches fieldset { min-width: 0; border: 1px solid var(--line); border-radius: 6px; }
 .bulk-job-batches textarea { min-height: 100px; resize: vertical; font-family: monospace; }
@@ -384,13 +384,11 @@
 .console-transactions-list pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow: auto; }
 .console-transactions-list summary { cursor: pointer; padding-block: 8px; }
 .console-transactions-dialog .ui-dialog__actions { flex-wrap: wrap; }
-.console-transactions-dialog .ui-button { min-height: 36px; font-size: 11px; }
 .console-transactions-body [role="alert"] { white-space: pre-wrap; color: #f39b91; }
 
 .console-copy-dialog { width: min(760px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; }
 .console-copy-dialog .ui-dialog__body { padding: 16px; font-size: 12px; line-height: 1.5; }
 .console-copy-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow: auto; }
 .console-copy-dialog input[type="file"] { display: block; max-width: 100%; margin-top: 8px; }
-.console-copy-dialog .ui-button { min-height: 36px; font-size: 11px; }
 .console-copy-dialog .ui-dialog__actions { flex-wrap: wrap; }
 .console-transactions-dialog .ui-dialog__actions { position: sticky; bottom: 0; background: #10151c; }

@@ -55,7 +55,7 @@ async function seedWorkspace(request, workspaceId, referenceType = "text") {
 const editors = [
   {
     name: "view",
-    createButton: "#create-view-button",
+    createButton: "#create-view-tool",
     validDefinition: "SELECT id FROM draft_analysis_orders",
     endpoint: "view-analysis",
     dialog: "#design-view-dialog",
@@ -63,7 +63,7 @@ const editors = [
     preview: "#design-view-preview",
     initialDefinition: null,
     async open(page) {
-      const create = page.locator("#create-view-button");
+      const create = page.locator(this.createButton);
       await expect(create).toBeEnabled();
       await create.click();
     },
@@ -446,7 +446,7 @@ for (const loadingPhase of ["initial snapshot", "readiness"]) {
       if (loadingPhase === "initial snapshot") {
         await expect(page.locator("#workspace-title")).toHaveText(first.name);
       } else await expect(page.locator("#catalog-state")).toContainText("Loading active server state");
-      await expect(page.locator("#create-view-button")).toBeDisabled();
+      await expect(page.locator("#create-view-tool")).toBeDisabled();
       const initialHistory = await page.evaluate(() => ({
         length: window.history.length,
         index: window.history.state.schemiiNavigationIndex,
@@ -458,7 +458,7 @@ for (const loadingPhase of ["initial snapshot", "readiness"]) {
       await openSecond.click();
       await expect(page).toHaveURL(new RegExp(`workspace=${second.id}`));
       await expect(page.locator("#workspace-title")).toHaveText(second.name);
-      await expect(page.locator("#create-view-button")).toBeEnabled();
+      await expect(page.locator("#create-view-tool")).toBeEnabled();
       if (loadingPhase === "readiness") {
         await expect(page.locator("#catalog-state")).toContainText("Loading active server state");
       }
@@ -488,7 +488,7 @@ for (const loadingPhase of ["initial snapshot", "readiness"]) {
       await confirmation.getByRole("button", { name: "Discard changes", exact: true }).click();
       await expect(page).toHaveURL(new RegExp(`workspace=${first.id}`));
       await expect(page.locator("#workspace-title")).toHaveText(first.name);
-      await expect(page.locator("#create-view-button")).toBeEnabled();
+      await expect(page.locator("#create-view-tool")).toBeEnabled();
       await expect(page.locator(editor.dialog)).toBeHidden();
     } finally {
       releaseInitial.resolve();

@@ -10,13 +10,13 @@
 .inspector-data-workspace[data-active-pane="console"] .inspector-rows-pane { flex: 0 0 var(--pane-header-height); }
 .inspector-data-workspace[data-active-pane="console"] .inspector-console-pane { flex: 1 1 0; }
 .inspector-data-header { display: flex; min-height: var(--pane-header-height); flex: none; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--line); background: #131920; cursor: pointer; transition: background .15s; }
-.inspector-data-header:hover, .inspector-data-header:focus-within, .inspector-console-bar:hover, .inspector-console-bar:focus-visible { outline: 0; background: #171d25; }
+.inspector-data-header:hover, .inspector-data-header:focus-within, .inspector-console-bar:hover, .inspector-console-bar:focus-visible { outline-offset: -2px; background: #171d25; }
 .inspector-pane-heading { display: grid; min-width: 0; min-height: var(--pane-header-height); flex: 1; align-content: center; gap: 2px; padding: 6px 4px 6px 13px; border: 0; color: inherit; text-align: left; background: transparent; cursor: pointer; }
 .inspector-pane-heading small, .inspector-console-bar small { color: var(--faint); font-size: 12px; font-weight: 750; text-transform: uppercase; letter-spacing: .13em; }
 .inspector-pane-heading strong, .inspector-console-bar strong { min-width: 0; overflow: hidden; color: #dce4ed; font: 700 12px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .inspector-data-actions { display: flex; flex: none; align-items: center; gap: 4px; padding-right: 8px; }
 .inspector-data-actions > span { max-width: 180px; margin-right: 3px; overflow: hidden; color: var(--muted); font: 12px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
-.inspector-data-actions .ui-icon-button { width: 30px; min-width: 30px; height: 30px; min-height: 30px; }
+.inspector-data-actions .ui-icon-button { --icon-size: var(--compact-size); }
 .inspector-rows-content { display: grid; min-height: 0; flex: 1; grid-template-rows: minmax(0, 1fr) auto; opacity: 1; transform: translate3d(0, 0, 0); transition: opacity .22s ease, transform .34s cubic-bezier(.22, 1, .36, 1); }
 .inspector-rows-content[hidden], .inspector-console-content[hidden], .inspector-rows-body[hidden], .inspector-sql-results[hidden] { display: none; }
 .inspector-rows-body, .inspector-sql-results { min-width: 0; min-height: 0; overflow: auto; padding: 9px; background: var(--canvas); }
@@ -46,7 +46,6 @@
 .section-title h3 { margin: 0; color: #a0abb8; font-size: 12px; text-transform: uppercase; letter-spacing: .12em; }
 .section-title > span { color: var(--faint); font: 12px var(--font-mono); }
 .section-title > .section-actions { display: flex; gap: 4px; }
-.section-title button { min-height: 27px; padding: 0 7px; border: 1px solid var(--line-strong); border-radius: 4px; color: #9ca8b5; background: var(--panel-2); font-size: 12px; cursor: pointer; }
 .metadata-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; margin: 0; }
 .metadata-grid > div { min-width: 0; padding: 8px; border: 1px solid #262f3a; border-radius: 5px; background: var(--panel-2); }
 .metadata-grid dt { color: var(--faint); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
@@ -61,10 +60,9 @@
 .inspector-item dt { color: var(--muted); font-size: 12px; }
 .inspector-item dd { min-width: 0; margin: 0; overflow-wrap: anywhere; color: #aab5c1; font: 12px/1.45 var(--font-mono); }
 .inspector-item-actions { display: flex; justify-content: flex-end; gap: 4px; margin-top: 8px; }
-.inspector-item-actions button { min-height: 27px; padding: 0 7px; border: 1px solid var(--line-strong); border-radius: 4px; color: var(--muted); background: #171d25; font-size: 12px; cursor: pointer; }
 .none-reported { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .column-order-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
-.column-order-controls .ui-button.active { border-color: var(--muted); color: #c4b1f0; background: #241d37; box-shadow: inset 0 0 0 1px rgba(167, 137, 225, .16); }
+.column-order-controls .ui-button.active { border-color: var(--accent-line); color: var(--accent); background: var(--accent-bg); }
 .column-order-copy { margin: -3px 0 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .live-column-order-list { touch-action: pan-x; }
 .live-column-order-row { position: relative; }

@@ -364,11 +364,47 @@ test('dashboard dialogs update local validation without hiding save failures and
   expect(errors).toEqual([]);
 });
 
+test('opening the initial dashboard keeps the quick start guide and its focus', async ({ page }) => {
+  await mock(page);
+  let release;
+  const hold = new Promise(resolve => { release = resolve; });
+  await page.route(url => url.pathname === '/api/v1/schemer/dashboards', async route => {
+    await hold;
+    await route.fallback();
+  });
+  await page.goto('/schemer');
+  await page.getByRole('button', { name: 'Quick start guide' }).click();
+  const next = page.getByRole('dialog', { name: 'Welcome to Schemer' }).getByRole('button', { name: 'Next' });
+  await expect(next).toBeFocused();
+  release();
+  await expect(page.locator('#dashboard-content')).toBeVisible();
+  await expect(next).toBeFocused();
+});
+
+test('dashboard creation and first tile each have a single action', async ({ page }) => {
+  const { fixture } = await mock(page);
+  await page.route(url => url.pathname === '/api/v1/schemer/dashboards', route => route.fulfill({ json: { dashboards: [] } }), { times: 1 });
+  await page.goto('/schemer');
+  await expect(page.locator('#empty-dashboard')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Create dashboard' })).toHaveCount(1);
+  fixture.dashboard.tiles = [];
+  await page.reload();
+  await expect(page.locator('.empty-canvas')).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Add (analytics )?tile$/ })).toHaveCount(1);
+  await page.getByRole('button', { name: 'Add tile' }).click();
+  await expect(page.getByRole('dialog', { name: 'Configure analytics tile' })).toBeVisible();
+});
+
 test('tile editor replaces chart requirements when switching to a detail report', async ({ page, isMobile }) => {
   const { errors } = await mock(page);
   await page.goto('/schemer');
   await page.locator('#add-tile').click();
   const editor = page.getByRole('dialog', { name: 'Configure analytics tile' });
+  const tabs = editor.getByRole('tab');
+  await expect(tabs).toHaveCount(3);
+  expect(await tabs.evaluateAll(items => items.every(item =>
+    item.offsetTop === items[0].offsetTop && item.scrollWidth <= item.clientWidth
+  ))).toBe(true);
   const feedback = editor.locator('[role=alert]');
   await editor.getByRole('button', { name: 'Apply & run' }).click();
   await expect(feedback).toContainText('Choose at least one dimension');

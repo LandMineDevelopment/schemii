@@ -83,8 +83,7 @@
 }
 .relationship-authoring-banner strong { font-size: var(--ui-type-label); overflow-wrap: anywhere; max-height: 5em; overflow: auto; }
 .relationship-authoring-banner > span { color: var(--accent); font: 700 14px var(--font-mono); }
-.relationship-authoring-banner button { min-height: 32px; flex: none; padding: 0 8px; border: 1px solid var(--accent-line); border-radius: var(--radius-sm); background: var(--panel); font-size: 12px; cursor: pointer; }
-.relationship-authoring-banner button:hover { border-color: var(--accent); }
+.relationship-authoring-banner button { flex: none; }
 .relationship-output { top: auto; bottom: 10px; color: var(--warning); background: var(--panel); border-color: var(--line); font-size: var(--ui-type-label); }
 
 .table-card {
@@ -140,6 +139,5 @@
   .diagram-controls { gap: 4px; padding-inline: 8px; }
   #diagram-summary { display: none; }
   .relationship-authoring-banner { gap: 6px; }
-  .relationship-authoring-banner button { min-height: 40px; }
   .table-card { width: min(302px, calc(100vw - 34px)); }
 }

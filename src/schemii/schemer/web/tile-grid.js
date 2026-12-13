@@ -21,9 +21,9 @@ function tileHeader(entry, actions) {
     control.onclick = () => action(entry.tile);
     return control;
   };
-  const menu = element('details', { className: 'tile-menu', attrs: { name: 'tile-actions' } });
-  const trigger = element('summary', { title: 'Tile actions', attrs: { 'aria-label': `More actions for ${tile.title}` } }, [createIconElement('more')]);
-  const contents = element('div', { className: 'tile-menu-content' });
+  const menu = element('details', { className: 'tile-menu ui-menu', attrs: { name: 'tile-actions' } });
+  const trigger = element('summary', { className: 'ui-icon-button', title: 'Tile actions', attrs: { 'aria-label': `More actions for ${tile.title}` } }, [createIconElement('more')]);
+  const contents = element('div', { className: 'tile-menu-content ui-menu__surface' });
   function item(text, action) {
     const control = element('button', { type: 'button', text });
     control.onclick = () => { menu.open = false; trigger.focus(); action(); };
@@ -33,7 +33,7 @@ function tileHeader(entry, actions) {
   entry.earlier = item('Move earlier', () => actions.move(entry.index, -1));
   entry.later = item('Move later', () => actions.move(entry.index, 1));
   item('Duplicate', () => actions.duplicate(entry.tile));
-  item('Delete tile', () => actions.remove(entry.tile));
+  item('Delete tile', () => actions.remove(entry.tile)).classList.add('danger-text');
   menu.append(trigger, contents);
   menu.onkeydown = event => {
     if (event.key === 'Escape') { menu.open = false; trigger.focus(); }
@@ -126,11 +126,9 @@ export function createTileGrid(host, streams, actions) {
       entry.card.remove(); entries.delete(id);
     }
     if (!tiles.length) {
-      const add = element('button', { type: 'button', className: 'ui-button primary' }, [createIconElement('add'), 'Add analytics tile']);
-      add.onclick = actions.add;
       host.replaceChildren(element('div', { className: 'empty-canvas' }, [
         createIconElement('schemer'), element('h2', { text: editable ? 'Add your first tile' : 'No tiles yet' }),
-        editable ? add : 'New charts and reports will appear here.',
+        editable ? 'Choose Add tile above to create a chart or report.' : 'New charts and reports will appear here.',
       ]));
       return;
     }

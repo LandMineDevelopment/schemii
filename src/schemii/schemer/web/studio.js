@@ -46,7 +46,7 @@ const streams = new DashboardStreams({
   busy: reportBusy, verify: verifyScope,
 });
 const grid = createTileGrid($('tile-grid'), streams, {
-  edit: editTile, add: () => editTile(newTile()), move: moveTile, duplicate: duplicateTile,
+  edit: editTile, move: moveTile, duplicate: duplicateTile,
   remove: deleteTile, sql: showTileSql, expand, retry: runTile,
 });
 
@@ -462,7 +462,8 @@ function clearView() {
   contextRequest?.abort(); contextRequest = null;
   deferredOpen = null;
   stopRuns(); grid.clear(); labels.clear();
-  for (const dialog of document.querySelectorAll('dialog[open]')) {
+  // The first dashboard can finish loading while the product guide is open.
+  for (const dialog of document.querySelectorAll('dialog[open]:not(#quick-start-dialog)')) {
     disposeSelects(dialog); dialog.close();
   }
   dashboard = model = catalog = slicerDraft = null;

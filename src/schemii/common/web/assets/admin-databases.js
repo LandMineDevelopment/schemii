@@ -1,6 +1,6 @@
 import { element as el } from './dom.js';
 import { requestJson } from './http.js';
-import { button as btn, field, label } from './accounts-controls.js';
+import { button as btn, dangerButton, field, label } from './accounts-controls.js';
 import { paragraph, section } from './admin-components.js';
 import { rolesByUser } from './admin-data.js';
 import { directAccess, roleAiScopes } from './admin-access.js';
@@ -209,6 +209,7 @@ export function databaseWorkspace({
     d.append(
       label('User', select),
       el('div', { className: 'account-actions' }, [
+        btn('Cancel', () => d.close()),
         btn(
           'Continue',
           () => {
@@ -217,7 +218,6 @@ export function databaseWorkspace({
           },
           true,
         ),
-        btn('Cancel', () => d.close()),
       ]),
     );
     d.onclose = () => d.remove();
@@ -263,7 +263,7 @@ export function databaseWorkspace({
     d.append(
       label('Role', select),
       summary,
-      el('div', { className: 'account-actions' }, [next, btn('Cancel', () => d.close())]),
+      el('div', { className: 'account-actions' }, [btn('Cancel', () => d.close()), next]),
     );
     d.onclose = () => d.remove();
     document.body.append(d);
@@ -338,7 +338,7 @@ export function databaseWorkspace({
           'Remove profile',
           'Remove dependent grants and saved work first. This does not delete the PostgreSQL login.',
           [
-            btn('Delete database profile', () =>
+            dangerButton('Delete database profile', () =>
               confirmAction({
                 title: 'Delete database profile?',
                 message: `Delete “${connection.name}”?`,

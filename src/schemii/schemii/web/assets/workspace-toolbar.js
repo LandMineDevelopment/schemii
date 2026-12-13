@@ -22,7 +22,7 @@ export function syncWorkspaceToolbar(root, layer) {
 export function adaptWorkspaceActions(actions, fileMenu) {
   const compact = window.matchMedia("(max-width: 970px)");
   const secondary = actions.querySelectorAll(
-    "#new-workspace-button, #refresh-catalog-button, #save-layout-button, [data-unavailable='sql-upload']",
+    "#new-workspace-button, #refresh-catalog-button, #save-layout-button",
   );
   const anchor = fileMenu.closest("details");
   const trigger = anchor.querySelector("summary");

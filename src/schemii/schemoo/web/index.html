@@ -62,11 +62,7 @@
       </section>
       <aside id="inspector" aria-label="Model inspector">
         <header class="inspector-header">
-          <div class="tabs">
-            <button id="model-tab" class="ui-button active" type="button">Model</button>
-            <button id="filters-tab" class="ui-button" type="button">Filters</button>
-            <button id="explore-tab" class="ui-button" type="button">Explore</button>
-          </div>
+          <h2 id="inspector-title">Model</h2>
           <button id="close-inspector" class="ui-button" type="button" data-ui-icon="close" aria-label="Close inspector"></button>
         </header>
         <div id="model-pane" class="pane-body">
@@ -116,7 +112,7 @@
     </main>
     <section id="query-dock" hidden aria-label="Query preview">
       <header class="dock-header">
-        <div class="tabs">
+        <div class="tabs ui-segmented">
           <button id="sql-tab" type="button" class="ui-button active">Generated SQL</button>
           <button id="results-tab" type="button" class="ui-button">Results</button>
         </div>
@@ -132,9 +128,11 @@
   </div>
   <footer class="toolbar">
     <div class="tools">
-      <button id="show-model" type="button" class="ui-button" data-ui-icon-leading="schemoo" aria-label="Edit model">Model</button>
-      <button id="show-filters" type="button" class="ui-button" data-ui-icon-leading="filter" aria-label="Model filters">Filters</button>
-      <button id="show-explore" type="button" class="ui-button" data-ui-icon-leading="rows" aria-label="Explore model">Explore</button>
+      <div class="inspector-switch ui-segmented" role="group" aria-label="Model inspector sections">
+        <button id="show-model" type="button" aria-controls="inspector" data-ui-icon-leading="schemoo" aria-label="Edit model">Model</button>
+        <button id="show-filters" type="button" aria-controls="inspector" data-ui-icon-leading="filter" aria-label="Model filters">Filters</button>
+        <button id="show-explore" type="button" aria-controls="inspector" data-ui-icon-leading="rows" aria-label="Explore model">Explore</button>
+      </div>
       <button id="show-query" type="button" class="ui-button" data-ui-icon-leading="sql" aria-label="Show query preview">SQL</button>
     </div>
     <span id="draft-status" role="status">Choose a model</span>

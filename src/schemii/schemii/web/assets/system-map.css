@@ -54,20 +54,9 @@ select {
 .ui-brand { width: calc(var(--rail-size) - 16px); }
 .ui-brand-copy { display: flex; align-items: center; gap: 12px; }
 .ui-brand-copy small { border-left: 1px solid var(--line-strong); padding-left: 12px; color: var(--text); font-size: 14px; }
-.system-actions, .lenses, .lens, .browse-bar { display: flex; align-items: center; }
-.lenses { align-self: stretch; gap: 4px; }
-.lens {
-  align-self: stretch;
-  gap: 7px;
-  padding: 0 14px;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-weight: 550;
-}
-.lens:hover { background: var(--panel-2); color: var(--text); }
-.lens[aria-pressed="true"] { color: var(--accent); box-shadow: inset 0 -3px var(--accent); }
-.lens:focus-visible, .entry-button:focus-visible { outline-offset: -2px; }
+.system-actions, .browse-bar { display: flex; align-items: center; }
+.lenses .lens { min-height: var(--control-size); padding-inline: 14px; font-size: var(--ui-type-control); }
+.entry-button:focus-visible { outline-offset: -2px; }
 .system-actions { gap: 4px; margin-left: auto; }
 #inspection-status { margin-right: 8px; color: var(--muted); font-size: var(--ui-type-helper); }
 #inspection-status::before {
@@ -361,12 +350,12 @@ select {
 .token-definition, .token-json-key { color: var(--blue); }
 
 @media (max-width: 1370px) {
-  .lens { padding-inline: 9px; }
+  .lenses .lens { padding-inline: 9px; }
   #inspection-status:not(.error) { display: none; }
 }
 @media (max-width: 1160px) {
   .ui-brand { width: auto; margin-right: 20px; }
-  .lens { padding-inline: 7px; }
+  .lenses .lens { padding-inline: 7px; }
   .journey-stage-toggle { padding: 10px; gap: 8px; }
   .journey-stage-toggle strong { font-size: var(--ui-type-body); }
   .step-tools, .step-scroll, #source-inspector-body { padding-inline: 14px; }

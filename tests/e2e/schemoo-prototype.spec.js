@@ -74,8 +74,8 @@ test("opening Explore while the catalog loads preserves the user's panel choice"
   try {
     await page.getByRole("button", { name: "Explore model", exact: true }).click();
     await expect(page.locator("#inspector")).toBeVisible();
-    await expect(page.locator("#explore-tab")).toHaveAccessibleName("Explore");
-    await expect(page.locator("#explore-tab")).toHaveText("Explore");
+    await expect(page.locator("#show-explore")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator("#inspector-title")).toHaveText("Explore");
     await expect(page.locator("#explore-pane")).toBeVisible();
   } finally {
     releaseCatalog();

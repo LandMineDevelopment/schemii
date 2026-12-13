@@ -28,7 +28,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
     if (value === 'donut') current.measures = current.measures.slice(0, 1);
     render();
   });
-  const tabbar = element('div', { className: 'editor-tabs', attrs: { role: 'tablist', 'aria-label': 'Tile configuration' } });
+  const tabbar = element('div', { className: 'editor-tabs ui-segmented', attrs: { role: 'tablist', 'aria-label': 'Tile configuration' } });
   let tab = 'fields', pending = false, invalid = false;
   function validate() {
     const problem = tileErrors(current).join(' ');

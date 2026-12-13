@@ -82,7 +82,7 @@
 .design-column-value > label, .design-expression-field { display: grid; min-width: 0; gap: 5px; color: var(--muted); font-size: 12px; }
 .design-column-value > label[hidden], .design-expression-field[hidden] { display: none; }
 .design-expression-heading { display: flex; min-height: 20px; align-items: center; justify-content: space-between; gap: 8px; }
-.design-expression-heading .ui-icon-button { width: 24px; min-width: 24px; height: 24px; min-height: 24px; }
+.design-expression-heading .ui-icon-button { --icon-size: var(--compact-size); }
 .design-expression-heading .ui-icon-button svg { width: 13px; }
 .design-table-dialog .form-status { min-height: 16px; padding-bottom: 5px; }
 /* Let the form scroll instead of shrinking its clipped, rounded sections. */
@@ -105,7 +105,6 @@
 .design-key-column strong { overflow: hidden; color: #cad3dd; font: 12px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .design-key-column code { min-width: 0; color: var(--muted); font: 12px var(--font-mono); }
 .design-key-column-actions { display: flex; gap: 4px; }
-.design-key-column-actions button { width: 30px; min-height: 30px; padding: 0; }
 .design-key-dialog .form-status { min-height: 16px; padding-bottom: 5px; }
 .design-check-dialog { width: min(660px, calc(100vw - 28px)); }
 .design-check-dialog > .ui-dialog__shell { grid-template-rows: auto minmax(0, 1fr) auto auto; }
@@ -154,7 +153,7 @@
 .relationship-mapping > header > span { display: grid; min-width: 0; gap: 3px; }
 .relationship-mapping > header strong { color: var(--muted); font-size: 12px; }
 .relationship-mapping > header small { color: var(--muted); font-size: 12px; }
-.relationship-mapping > header .ui-button { min-height: 30px; flex: none; }
+.relationship-mapping > header .ui-button { min-height: var(--compact-size); flex: none; }
 #design-relationship-mappings { display: grid; gap: 1px; background: var(--line); }
 .relationship-mapping-row { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 8px; padding: 9px; background: var(--panel-2); }
 .relationship-mapping-row > span { color: var(--muted); font-size: 10px; }
@@ -187,14 +186,12 @@
   .design-column-row > .design-sort-handle { grid-column: 1; grid-row: 1; }
   .design-column-row > .design-column-check { min-height: 32px; }
   .design-column-value { grid-template-columns: 1fr; }
-  .design-expression-heading .ui-icon-button { width: 40px; min-width: 40px; height: 40px; min-height: 40px; }
   .design-key-column { grid-template-columns: 40px 20px minmax(0, 1fr) auto; gap: 6px; padding: 7px; }
   .design-key-column-actions { display: none; }
   .design-key-column > .design-sort-handle { width: 40px; min-width: 40px; height: 40px; min-height: 40px; }
   .ui-icon-button.design-sort-handle svg { width: 18px; }
   .design-relationship-body { grid-template-columns: 1fr; }
   .relationship-mapping > header { flex-wrap: wrap; }
-  .relationship-mapping > header .ui-button { min-height: 36px; }
   .design-key-body { grid-template-columns: 1fr; }
   .design-check-body { grid-template-columns: 1fr; }
   .design-index-body { grid-template-columns: 1fr; }

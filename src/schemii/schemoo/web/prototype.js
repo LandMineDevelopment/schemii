@@ -94,7 +94,7 @@ const previewLibrary = createPreviewLibrary({
 });
 const name = id => draft.nodes.find(n => n.id === id)?.label || id;
 const columns = id => nodeColumns(draft, catalog, draft.nodes.find(n => n.id === id));
-function icon(type, label, action) { const b = createIconButton({ icon: type, label, className: "ui-button" }); b.onclick = action; return b; }
+function icon(type, label, action) { const b = createIconButton({ icon: type, label }); b.onclick = action; return b; }
 function showError(message = "") { $("error").textContent = message; $("error").hidden = !message; }
 function sourceIssueNotice(issue) {
   const notice=element("div",{className:`warning source-drift-${issue.severity || "breaking"}`},[element("span",{text:issue.message})]);
@@ -145,7 +145,7 @@ function syncCanvasAccess() {
   const tableOpen = !$("table-inspector").hidden;
   const covered = inspectorOverlay.matches && (tableOpen || !$("inspector").hidden);
   if (covered && area.contains(document.activeElement)) {
-    $(tableOpen ? "close-table-inspector" : `${inspectorTab}-tab`).focus();
+    $(tableOpen ? "close-table-inspector" : "close-inspector").focus();
   }
   area.inert = covered;
 }
@@ -155,7 +155,6 @@ function syncInspectorTools() {
     const active=!$("inspector").hidden && !$("workbench").classList.contains("query-maximized") && inspectorTab===id;
     $(`show-${id}`).classList.toggle("active",active);
     $(`show-${id}`).setAttribute("aria-pressed",String(active));
-    $(`${id}-tab`).setAttribute("aria-pressed",String(inspectorTab===id));
   }
   $("inspector").setAttribute("aria-label",inspectorTab==="filters" ? "Model filters inspector" : inspectorTab==="explore" ? "Preview inspector" : "Model inspector");
 }
@@ -167,15 +166,15 @@ function panel(tab) {
   inspectorTab = tab;
   $("table-inspector").hidden = true;
   $("inspector").hidden = false;
+  $("inspector-title").textContent = $(`show-${tab}`).textContent;
   canvas?.select(null);
   for (const id of ["model", "filters", "explore"]) {
     $(`${id}-pane`).hidden = id !== tab;
-    $(`${id}-tab`).classList.toggle("active", id === tab);
   }
   if (tab !== "filters") highlightFilter(null);
   if (tab === "explore" && $("plan-status").classList.contains("invalid")) $("explore-pane").scrollTop = 0;
   query.maximize(false);
-  if (inspectorOverlay.matches) $(`${tab}-tab`).focus();
+  if (inspectorOverlay.matches) $("close-inspector").focus();
 }
 
 function inspectSelection(next = selected) {
@@ -633,14 +632,10 @@ $("add-relationship").onclick = () => {
 $("relationship-count").parentElement.after(helpButton("cycles"));
 $("root").before(helpHeading("Starting object", "root"));
 $("field-count").parentElement.after(helpButton("fields"));
-document.querySelector("#query-dock .dock-header .tabs").append(helpButton("preview"));
-$("query-actions").prepend(icon("edit", "Configure preview fields and measures", () => panel("explore")));
+document.querySelector("#query-dock .dock-header .tabs").after(helpButton("preview"));
 const tooltips = {
   example: "Load the acyclic staffing example with organization and time filters. Save afterward to keep this model.",
   reset: "Replace this editable model with warehouse foreign keys, including cycles. Does not change the database. Save afterward to keep it.",
-  "model-tab": "Choose the query starting table and relationship paths.",
-  "filters-tab": "Author required and conditional model rules and their parameters.",
-  "explore-tab": "Choose return fields, supply model parameter values, and add report filters.",
   "show-model": "Edit model: starting table and connections.",
   "show-explore": "Configure preview: independent output fields, measures, column order, parameters, and report filters.",
   "show-query": "Inspect the generated SQL and the last preview's rows.",
@@ -655,7 +650,7 @@ for (const [id, text] of Object.entries(tooltips)) {
   else $(id).dataset.uiTooltip = text;
 }
 installProductNavigation(document.getElementById("product-navigation"), { activeProduct: "schemoo" });
-const assistantButton = createIconButton({ icon: "assistant", label: "Open model assistant", className: "ui-button" });
+const assistantButton = createIconButton({ icon: "assistant", label: "Open model assistant" });
 assistantButton.id = "ai-assistant-button";
 document.querySelector(".toolbar .tools").append(assistantButton);
 const assistant = createModelAssistant({
@@ -689,7 +684,7 @@ const assistant = createModelAssistant({
   },
 });
 initializeUi();
-for (const tab of ["model","filters","explore"]) { $(`${tab}-tab`).onclick=()=>panel(tab); $(`show-${tab}`).onclick=()=>panel(tab); }
+for (const tab of ["model", "filters", "explore"]) $(`show-${tab}`).onclick = () => panel(tab);
 $("close-inspector").onclick = () => {
   $("inspector").hidden = true;
   highlightFilter(null);

@@ -67,7 +67,7 @@ export function openDerivedSource({ draft, catalog, owner, existing, initial, on
     }
     for (const [index, output] of definition.outputs.entries()) {
       const card = element("section", { className: "derived-output" });
-      const remove = createIconButton({ icon: "delete", label: `Remove calculated field ${index + 1}`, className: "ui-button" });
+      const remove = createIconButton({ icon: "delete", label: `Remove calculated field ${index + 1}` });
       remove.disabled = definition.outputs.length === 1;
       remove.onclick = () => { definition.outputs.splice(index,1); render(); };
       const title = element("input", { attrs: { "aria-label": `Field ${index+1} name`, placeholder: "e.g. Certification names", maxlength: 100 } }); title.value = output.label;

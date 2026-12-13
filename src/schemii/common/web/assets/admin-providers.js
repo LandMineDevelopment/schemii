@@ -1,6 +1,6 @@
 import { element as el } from './dom.js';
 import { requestJson } from './http.js';
-import { button, field, formWithSubmit, icon, link } from './accounts-controls.js';
+import { button, dangerButton, field, formWithSubmit, icon, link } from './accounts-controls.js';
 import { PROVIDERS } from './admin-data.js';
 import { confirmAction } from './confirmation.js';
 
@@ -115,7 +115,7 @@ function zenAdministration(zen, begin, write) {
   const keyActions = el('div', { className: 'account-actions' }, [keyForm]);
   if (zen.connected)
     keyActions.append(
-      button('Remove installation key', () =>
+      dangerButton('Remove installation key', () =>
         confirmAction({
           title: 'Remove installation Zen key?',
           message: 'Zen will stop working for everyone on this installation.',
@@ -241,7 +241,7 @@ function sharedCodexAdministration(shared, begin, write) {
   }
   if (shared.connected)
     credentialActions.append(
-      button('Remove shared Codex connection', () =>
+      dangerButton('Remove shared Codex connection', () =>
         confirmAction({
           title: 'Remove shared Codex connection?',
           message: 'Shared Codex will stop working for everyone on this installation.',

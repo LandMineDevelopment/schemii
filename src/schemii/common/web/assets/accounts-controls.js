@@ -14,6 +14,12 @@ export function button(text, action, primary = false, glyph) {
   return node;
 }
 
+export function dangerButton(text, action) {
+  const node = button(text, action);
+  node.classList.add('danger');
+  return node;
+}
+
 export const link = (text, href) => el('a', { className: 'ui-button', text, attrs: { href } });
 export const label = (text, input) => el('label', { className: 'account-field' }, [text, input]);
 

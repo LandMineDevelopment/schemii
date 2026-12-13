@@ -25,7 +25,7 @@ const analysisSource = appSource.slice(
 );
 const detailSource = appSource.slice(
   appSource.indexOf("function renderSelectedViewDetail("),
-  appSource.indexOf("function selectedDesignView("),
+  appSource.indexOf("async function findLiveRelation("),
 );
 
 class Element {

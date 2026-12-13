@@ -52,8 +52,6 @@ const elements = {
 elements.status.setAttribute("role", "status");
 elements.permissions.prepend(createIconElement("administration"));
 elements.form.querySelector("label").classList.add("sr-only");
-elements.send.dataset.uiIcon = "later";
-elements.send.replaceChildren(createIconElement("later"));
 
 let chat = null;
 let chats = [];

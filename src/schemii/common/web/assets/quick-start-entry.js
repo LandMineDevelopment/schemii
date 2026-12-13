@@ -13,9 +13,9 @@ function stylesheet(name) {
 
 function createLauncher(product, trigger) {
   if (!["schemii", "schemoo", "schemer"].includes(product)) throw new TypeError("Unknown quick start product");
-  const menu = trigger.closest("details");
-  const focusReturn = menu?.querySelector("summary") || trigger;
   const dialog = document.createElement("dialog");
+  dialog.id = "quick-start-dialog";
+  trigger.setAttribute("aria-controls", dialog.id);
   dialog.setAttribute("aria-labelledby", "quick-start-title");
   document.body.append(dialog);
   let playback;
@@ -65,11 +65,10 @@ function createLauncher(product, trigger) {
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
     playback?.stop();
-    focusReturn.focus();
+    trigger.focus();
   });
   return () => {
     if (dialog.open) return;
-    menu?.removeAttribute("open");
     if (!playback && !loading) load();
     dialog.showModal();
     playback?.start();

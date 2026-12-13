@@ -15,11 +15,7 @@ for (const product of [
     });
     await page.goto(product.path);
     if (product.name === "Schemoo") await page.getByRole("button", { name: "Close model library" }).click();
-    const trigger = product.name === "Schemii"
-      ? page.getByRole("button", { name: "Quick start guide" })
-      : page.locator("#quick-start-button");
-    const helpMenu = page.locator('summary[aria-label="Help"]');
-    if (product.name === "Schemii") await helpMenu.click();
+    const trigger = page.getByRole("button", { name: "Quick start guide" });
     expect(assets).toEqual(["quick-start-entry.js"]);
     await expect(page.locator(".quick-start-dialog")).toHaveCount(0);
     await trigger.click();
@@ -50,8 +46,7 @@ for (const product of [
     await dialog.getByRole("button", { name: "Next" }).click();
     await dialog.getByRole("button", { name: "Finish" }).click();
     await expect(dialog).toBeHidden();
-    await expect(product.name === "Schemii" ? helpMenu : trigger).toBeFocused();
-    if (product.name === "Schemii") await helpMenu.click();
+    await expect(trigger).toBeFocused();
     await trigger.click();
     await expect(dialog.locator(".quick-start-count")).toHaveText(`1 of ${product.steps}`);
     await page.keyboard.press("Escape");
@@ -67,10 +62,7 @@ for (const product of [
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto(product.path);
     if (product.name === "Schemoo") await page.getByRole("button", { name: "Close model library" }).click();
-    if (product.name === "Schemii") await page.locator('summary[aria-label="Help"]').click();
-    const trigger = product.name === "Schemii"
-      ? page.getByRole("button", { name: "Quick start guide" })
-      : page.locator("#quick-start-button");
+    const trigger = page.getByRole("button", { name: "Quick start guide" });
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: `Welcome to ${product.name}` });
     const scene = dialog.locator(".quick-start-page:visible .quick-start-scene");
@@ -87,10 +79,7 @@ for (const product of [
   test(`${product.name} demo points to controls visible in each workflow state`, async ({ page }) => {
     await page.goto(product.path);
     if (product.name === "Schemoo") await page.getByRole("button", { name: "Close model library" }).click();
-    if (product.name === "Schemii") await page.locator('summary[aria-label="Help"]').click();
-    await (product.name === "Schemii"
-      ? page.getByRole("button", { name: "Quick start guide" })
-      : page.locator("#quick-start-button")).click();
+    await page.getByRole("button", { name: "Quick start guide" }).click();
     const dialog = page.getByRole("dialog", { name: `Welcome to ${product.name}` });
     const steps = await page.evaluate(async slug => {
       const { guide } = await import(`/assets/common/quick-start-${slug}.js`);
@@ -131,7 +120,6 @@ test("a failed walkthrough can be retried without leaving the workspace", async 
 
 test("animated cursor follows its control when the guide is resized", async ({ page }) => {
   await page.goto("/");
-  await page.locator('summary[aria-label="Help"]').click();
   await page.getByRole("button", { name: "Quick start guide" }).click();
   const scene = page.getByRole("dialog", { name: "Welcome to Schemii" }).locator(".quick-start-page:visible .quick-start-scene");
   await expect(scene.locator(".quick-start-cursor")).toHaveClass(/visible/);
@@ -246,7 +234,7 @@ test("mobile and reduced-motion guides expose a readable action list", async ({ 
   await expect(dialog.locator(".quick-start-page:visible .quick-start-action-summary"))
     .toContainText("Choose SQL to see the generated query");
   const previewStage = dialog.locator(".quick-start-page:visible .smq-stage-preview");
-  await expect(previewStage.locator('[data-quick-start-target="preview-tab"]')).toHaveText(await page.locator("#explore-tab").textContent());
+  await expect(previewStage.locator('[data-quick-start-target="preview-tab"]')).toHaveText(await page.locator("#show-explore").textContent());
   await expect(previewStage.locator('[data-quick-start-target="show-query"]')).toHaveText(await page.locator("#show-query").textContent());
   await previewStage.evaluate(stage => stage.classList.add("demo-preview", "demo-query", "demo-results"));
   const orders = await previewStage.locator(".smq-node-orders").boundingBox();

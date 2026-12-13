@@ -91,7 +91,9 @@ test("desired ordinary and materialized column summaries agree with the inspecto
     // again instead of retaining the old projected output count.
     content.tables[0].columns.push({ id: designId("column"), name: "tier", dataType: "text", nullable: true });
     await saveDesign(request, workspaceId, content);
-    await page.locator("#refresh-views-button").click();
+    const actions = page.locator('summary[aria-label="Workspace actions"]');
+    if (await actions.isVisible()) await actions.click();
+    await page.getByRole("button", { name: "Refresh saved design" }).click();
     await expect(page.locator("#view-detail .query-story-head p")).toContainText("producing 4 columns");
     await openObjects(page);
     await expect(materialized.locator("summary small")).toHaveText("4 columns");
