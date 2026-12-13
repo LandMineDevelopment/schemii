@@ -12,6 +12,7 @@ from schemii.main import create_app, create_services
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.service import AuthService, password_hash
 from schemii.common.connections.models import PostgresConnectionCreate, SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.operations import TargetOperation
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres.console import ConsoleResultColumn
 from schemii.schemer.service import _materialize
@@ -36,13 +37,13 @@ class Console:
         self.target = kwargs
         return self.receipt
 
-    def run(self, owner, identifier):
+    def run(self, owner, identifier, *, connection_access=None):
         pass
 
     def get_owned(self, owner, identifier):
         return self.receipt
 
-    def page(self, owner, workspace, execution, result, cursor):
+    def page(self, owner, workspace, execution, result, cursor, *, connection_access=None):
         self.pages.append(cursor)
         return SimpleNamespace(columns=[ConsoleResultColumn(name="name", data_type="text")],
                                rows=[["A"], ["B"]] if cursor is None else [["C"], ["D"]],
@@ -59,7 +60,7 @@ class Console:
 def setup():
     services = create_services()
     fresh_calls = []
-    def catalog(services, owner, connection_id, namespace, fresh=False):
+    def catalog(services, owner, connection_id, namespace, fresh=False, expected=None):
         profile = services.connections.get(owner, connection_id)
         fresh_calls.append(fresh)
         return {**deepcopy(CATALOG), "connectionId": connection_id,
@@ -213,10 +214,13 @@ def test_standalone_stream_and_export_are_unbounded_plans_with_short_lived_resul
     events = [json.loads(line) for line in response.text.splitlines()]
     assert response.status_code == 200
     assert events[-2]["rowCount"] == 4
+    assert console.target["operation"] is TargetOperation.REPORT_READ
+    assert console.target["expected"].product == "schemer"
     assert "LIMIT" not in console.target["statements"][0]
     assert console.closed == ["result"]
     response = client.post("/api/v1/schemer/query/export", json=body)
     assert response.status_code == 200
+    assert console.target["operation"] is TargetOperation.REPORT_EXPORT
     assert response.text.splitlines() == ["name", "A", "B", "C", "D"]
     assert console.closed == ["result", "result"]
 
@@ -226,7 +230,7 @@ def test_role_managed_author_can_create_update_plan_and_reopen_dashboard():
     profile = services.connections.create_schemii_owned(PostgresConnectionCreate(
         name="Managed warehouse", host="localhost", database="warehouse",
         username="report_reader", password="managed-test-password"))
-    def catalog(scoped, owner, connection_id, namespace, fresh=False):
+    def catalog(scoped, owner, connection_id, namespace, fresh=False, expected=None):
         selected = scoped.connections.get(owner, connection_id)
         return {**deepcopy(CATALOG), "connectionId": connection_id, "database": selected.database}
     services = replace(services, model_catalogs=SimpleNamespace(get=catalog))
@@ -335,10 +339,10 @@ def test_mounted_report_disconnect_and_shutdown(setup, monkeypatch, path, trigge
     if streaming:
         page = console.page
 
-        def read(*args):
+        def read(*args, **kwargs):
             if args[-1] and trigger != "completed":
                 block()
-            return page(*args)
+            return page(*args, **kwargs)
 
         console.page = read
         console.run = lambda *args, **kwargs: None

@@ -8,7 +8,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from schemii.common.api.errors import ApiProblem, install_api_error_handlers
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, PostgresConnectionCreate, PostgresConnectionUpdate
+from schemii.common.connections.service import ConnectionService
+from schemii.common.connections.store import InMemoryConnectionRepository
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres import PostgresColumn
 from schemii.schemer import ai_tools, dashboard_routes, routes
@@ -41,25 +43,24 @@ def _service_grants(auth, actor, token, dashboard_id):
 
 @pytest.fixture
 def shared():
-    profiles = {
-        'pg_'+'a'*32: NS(id='pg_'+'a'*32, owner_id='admin', host='postgres', port=5432, database='sales', revision=1, username='author', ownership='user'),
-        'pg_'+'b'*32: NS(id='pg_'+'b'*32, owner_id=SCHEMII_CONNECTION_OWNER_ID, host='postgres', port=5432, database='sales', revision=1, username='east', ownership='schemii'),
-    }
     uses = []
-    class Connections:
-        def get(self, owner, key):
-            expected = 'admin' if key == 'pg_'+'a'*32 or profiles[key].ownership == 'user' else SCHEMII_CONNECTION_OWNER_ID
-            assert owner == expected
-            return profiles[key]
+    class Connections(ConnectionService):
         @contextmanager
         def use(self, owner, key):
             uses.append((owner, key))
-            yield self.get(owner, key)
+            with super().use(owner, key) as connection:
+                yield connection
+
+    connections = Connections(InMemoryConnectionRepository(), ())
+    author = connections.create("admin", PostgresConnectionCreate(
+        name="Sales author", host="postgres", database="sales", username="author"))
+    assigned = connections.create_schemii_owned(PostgresConnectionCreate(
+        name="Sales viewer", host="postgres", database="sales", username="east", password="synthetic"))
     models, dashboards = InMemoryModelRepository(), InMemoryDashboardRepository()
-    model = models.create('admin', ModelCreate(name='Sales', connection_id='pg_'+'a'*32,
+    model = models.create('admin', ModelCreate(name='Sales', connection_id=author.id,
         database='sales', namespace='public', definition={'root':'sales','nodes':[{'id':'sales','table':'sales','label':'Sales'}]}))
     dashboard = dashboards.create('admin', DashboardCreate(name='Sales',model_id=model.id,model_revision=1))
-    grant = dict(role_id='east',owner_id='admin',dashboard_id=dashboard.id,connection_id='pg_'+'b'*32,
+    grant = dict(role_id='east',owner_id='admin',dashboard_id=dashboard.id,connection_id=assigned.id,
                  connection_owner_id=SCHEMII_CONNECTION_OWNER_ID,can_export=False,can_drill=False)
     db_grant = dict(role_id='east',owner_id=SCHEMII_CONNECTION_OWNER_ID,connection_id=grant['connection_id'])
     auth = NS(enabled=True, is_admin=lambda actor:False, capabilities=lambda actor:['schemer:access'] if actor == 'viewer' else [], audit=lambda *args:None, user=lambda actor: {'disabled':False},
@@ -69,10 +70,10 @@ def shared():
     calls=[]
     console=NS(reserve_read_target=lambda actor, **kwargs: calls.append((actor,kwargs)),
                run=lambda actor, execution_id, **kwargs: calls.append((actor,kwargs)))
-    services=NS(models=models,dashboards=dashboards,connections=Connections(),console=console,model_catalogs=ModelCatalogs())
+    services=NS(models=models,dashboards=dashboards,connections=connections,postgres=NS(),console=console,model_catalogs=ModelCatalogs())
     request=NS(app=NS(state=NS(services=services,auth=auth)))
     return NS(request=request,services=services,model=model,dashboard=dashboard,grant=grant,
-              db_grant=db_grant,profiles=profiles,auth=auth,uses=uses,calls=calls)
+              db_grant=db_grant,auth=auth,uses=uses,calls=calls)
 
 
 def test_shared_report_keeps_viewer_as_execution_owner_and_uses_only_assigned_profile(shared):
@@ -84,7 +85,7 @@ def test_shared_report_keeps_viewer_as_execution_owner_and_uses_only_assigned_pr
     assert shared.services.models.get('admin',model.id).connection_owner_id=='admin'
     with scoped.connections.use('viewer',model.connection_id) as target:
         assert target.username=='east'
-    scoped.console.reserve_read_target('viewer',connection_id=model.connection_id)
+    scoped.console.reserve_read_target('viewer',connection_id=model.connection_id, database=model.database)
     scoped.console.run('viewer','execution')
     assert all(actor=='viewer' and kwargs['connection_access'] is scoped.report_access for actor,kwargs in shared.calls)
     assert permissions=={'edit':False,'export':False,'drill':False}
@@ -152,11 +153,11 @@ def test_role_change_while_fetching_discards_the_pending_page(shared, conflict, 
     blocked, release = Event(), Event()
     fetch = console.page
 
-    def page(*args):
+    def page(*args, **kwargs):
         if args[-1] is not None:
             blocked.set()
             assert release.wait(2)
-        return fetch(*args)
+        return fetch(*args, **kwargs)
 
     console.page = page
     console.run = lambda *args, **kwargs: None
@@ -190,7 +191,8 @@ def test_role_change_while_fetching_discards_the_pending_page(shared, conflict, 
 
 
 def test_mismatched_database_and_ambiguous_profiles_fail_closed(shared):
-    shared.profiles[shared.grant['connection_id']].database='other'
+    shared.services.connections.update_schemii_owned(shared.grant['connection_id'],
+        PostgresConnectionUpdate(expected_revision=1, database="other"))
     with pytest.raises(ApiProblem,match='must target'):
         prepare_dashboard(shared.request,'viewer',shared.dashboard.id)
     shared.auth.dashboard_grants=lambda actor:[shared.grant,{**shared.grant,'connection_id':shared.model.connection_id}]
@@ -227,9 +229,10 @@ def test_shared_report_rechecks_viewer_and_exact_source_after_wait(shared, monke
             elif change == "actor":
                 shared.auth.resolve = lambda token: {"id": "another-viewer"}
             elif change == "profile":
-                shared.profiles[key] = NS(**{**vars(target), "revision": 2})
+                shared.services.connections.update_schemii_owned(key,
+                    PostgresConnectionUpdate(expected_revision=1, name="Changed"))
             else:
-                target = NS(**{**vars(target), "owner_id": "another-owner"})
+                target = target.model_copy(update={"owner_id": "another-owner"})
             yield target
 
     monkeypatch.setattr(shared.services.connections, "use", delayed)
@@ -256,7 +259,6 @@ def test_author_session_is_checked_after_product_use_wait(shared, identity):
     shared.auth.capabilities = lambda actor: ["schemer:access", "schemer:author"]
     shared.auth.resolve = lambda token: {"id": "admin"}
     connections = shared.services.connections
-    connections.for_product = lambda product: connections
     use = connections.use
 
     @contextmanager
@@ -327,7 +329,6 @@ def report_api(shared):
     shared.readable = {("sales", c["name"]) for c in columns[:-1]}
     services.postgres = NS(introspect=lambda *args: live,
                            introspect_readable=lambda *args: (live, set(shared.readable)))
-    services.connections.for_product = lambda product: services.connections
     shared.actor = "viewer"
     shared.auth.resolve = lambda token: {"id": shared.actor}
     # Even authors of other reports get the viewer projection for this grant.
@@ -567,7 +568,9 @@ def test_viewer_plan_restores_hidden_saved_inputs_and_rejects_overrides(report_a
     regions = definition.scopes[0]
     regions.requirement = "optional"
     regions.alternatives[0].inputs.append(ParameterInput(id="legacy", label="private_legacy"))
-    catalog = report.services.model_catalogs.get(report.services, "admin", report.model.connection_id, "public")
+    scoped = NS(**vars(report.services))
+    scoped.connections = report.services.connections.for_product("schemoo")
+    catalog = scoped.model_catalogs.get(scoped, "admin", report.model.connection_id, "public")
     validate_model_definition(catalog, definition)
     report.services.models.update("admin", report.model.id, ModelUpdate(
         name="Sales", expected_revision=1, definition=definition))
@@ -605,7 +608,8 @@ def test_report_cancellation_keeps_failed_receipts_private_and_still_stops_work(
     from test_shared_query_executions import setup_target
 
     api, postgres, service, args = setup_target()
-    access = NS(resource_id="dashboard_test", get=service._connections.get, use=service._connections.use)
+    access = api.app.state.services.connections.for_product("schemer")
+    access.resource_id = "dashboard_test"
     complete = service.reserve_read_target(owner, connection_access=access, **args)
     service.run(owner, complete.id, connection_access=access)
     result = service.get_owned(owner, complete.id).results[0]
@@ -678,6 +682,5 @@ def test_stranger_cannot_read_shared_dashboard(shared):
 def test_legacy_person_owned_dashboard_grant_cannot_resolve(shared):
     shared.grant['connection_owner_id'] = 'admin'
     shared.db_grant['owner_id'] = 'admin'
-    shared.profiles[shared.grant['connection_id']].ownership = 'user'
     with pytest.raises(ApiProblem, match='Schemii-owned'):
         prepare_dashboard(shared.request,'viewer',shared.dashboard.id)

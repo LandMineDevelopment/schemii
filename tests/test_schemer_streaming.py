@@ -6,6 +6,7 @@ import pytest
 from types import SimpleNamespace as NS
 
 from schemii.schemer import streaming
+from schemii.schemer.access import owned_report_services
 from schemii.common.api.errors import ApiProblem
 from schemii.common.postgres.console.models import ConsoleResultColumn
 from schemii.common.query_executions.errors import ConsoleServiceError
@@ -27,7 +28,7 @@ class Console:
     def get_owned(self, *args):
         return self.execution
 
-    def page(self, *args):
+    def page(self, *args, connection_access=None):
         rows = self.pages.pop(0)
         return NS(rows=rows, columns=[ConsoleResultColumn(name="output_1", data_type="text")],
                   next_cursor="next" if self.pages else None, truncated=False)
@@ -632,8 +633,8 @@ def test_metadata_close_failure_retires_only_the_owned_live_result(monkeypatch):
     target_workspace(api)
     profile, = api.get("/api/v1/connections").json()["connections"]
     console = api.app.state.services.console
-    model = NS(connection_id=profile["id"], database="analytics", namespace="public")
     owner = "user_local_prototype"
+    model = NS(connection_id=profile["id"], connection_owner_id=owner, database="analytics", namespace="public")
     writes, closes = [], []
     failure = ConsoleStorageUnavailableError("metadata unavailable")
 
@@ -659,7 +660,8 @@ def test_metadata_close_failure_retires_only_the_owned_live_result(monkeypatch):
     monkeypatch.setattr(console._repository, "close_result", fail_write)
 
     async def run():
-        report = streaming.response(api.app.state.services, owner, model,
+        scoped = owned_report_services(NS(app=api.app), owner, "report")
+        report = streaming.response(scoped, owner, model,
             [{"tileId": "t", "plan": {"sql": "SELECT 1"}}])
 
         async def send(message):
@@ -698,8 +700,8 @@ def test_metadata_outage_before_first_read_retires_only_the_failed_execution(mon
 
     run = console.run
 
-    def run_then_disconnect(actor, execution_id):
-        run(actor, execution_id)
+    def run_then_disconnect(actor, execution_id, **kwargs):
+        run(actor, execution_id, **kwargs)
         assert execution_id in console._active_read_sessions
         # Lose every metadata operation before Schemer sees a single result ID.
         monkeypatch.setattr(console._repository, "get", unavailable)
@@ -709,7 +711,8 @@ def test_metadata_outage_before_first_read_retires_only_the_failed_execution(mon
     monkeypatch.setattr(console, "run", run_then_disconnect)
 
     async def consume():
-        report = streaming.response(api.app.state.services, owner, NS(**args),
+        scoped = owned_report_services(NS(app=api.app), owner, "report")
+        report = streaming.response(scoped, owner, NS(connection_owner_id=owner, **args),
             [{"tileId": "tile", "plan": {"sql": "SELECT 1"}}])
 
         async def send(message):

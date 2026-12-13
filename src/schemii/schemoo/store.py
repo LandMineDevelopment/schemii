@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from threading import RLock
@@ -12,8 +13,11 @@ import json
 from psycopg.types.json import Jsonb
 
 from schemii.common.connections.dependencies import ConnectionDependentResource
+from schemii.common.connections.operations import TargetBinding, TargetChangedError
+from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.store import ConnectionInUseError
 from schemii.common.errors import MetadataStorageUnavailableError
+from schemii.common.postgres.adapter import PostgresAdapter
 from .models import (ExploreUpdate, LayoutUpdate, ModelCreate, ModelDuplicate, ModelUpdate, SchemooModel,
                      ModelSummary, PreviewCreate, PreviewUpdate, SavedPreview)
 
@@ -90,7 +94,8 @@ class ModelRepository(Protocol):
     dependency_name: str
     def list(self, owner_id: str) -> list[ModelSummary]: ...
     def get(self, owner_id: str, model_id: str) -> SchemooModel: ...
-    def create(self, owner_id: str, request: ModelCreate, *, connection_owner_id: str | None = None) -> SchemooModel: ...
+    def create(self, owner_id: str, request: ModelCreate, *, connection_owner_id: str | None = None,
+               check_source: Callable[[], TargetBinding] | None = None) -> SchemooModel: ...
     def duplicate(self, owner_id: str, model_id: str, request: ModelDuplicate) -> SchemooModel: ...
     def update(self, owner_id: str, model_id: str, request: ModelUpdate) -> SchemooModel: ...
     def update_layout(self, owner_id: str, model_id: str, request: LayoutUpdate) -> SchemooModel: ...
@@ -171,10 +176,12 @@ class InMemoryModelRepository(_Dependencies):
             except KeyError as error:
                 raise ModelNotFoundError("Semantic model was not found") from error
 
-    def create(self, owner_id, request, *, connection_owner_id=None):
+    def create(self, owner_id, request, *, connection_owner_id=None, check_source=None):
         request = ModelCreate.model_validate(request)
         _check_documents(request.model_dump(mode="json"), self._maximum_document_bytes)
         with self._lock:
+            if check_source is not None:
+                check_source()
             if len(self.list(owner_id)) >= self._maximum:
                 raise ModelLimitError(self._maximum)
             now = datetime.now(timezone.utc)
@@ -297,7 +304,7 @@ class PostgresModelRepository(_Dependencies):
             with self._factory() as connection:
                 with connection.cursor() as cursor:
                     yield cursor
-        except (ModelNotFoundError, ModelConflictError, ModelInUseError, ModelLimitError, ModelDocumentLimitError, PreviewNameConflictError):
+        except (TargetChangedError, ModelNotFoundError, ModelConflictError, ModelInUseError, ModelLimitError, ModelDocumentLimitError, PreviewNameConflictError):
             raise
         except Exception as error:
             raise ModelStorageUnavailableError("Semantic model storage is temporarily unavailable") from error
@@ -343,20 +350,25 @@ class PostgresModelRepository(_Dependencies):
         if count:
             raise ConnectionInUseError({PostgresModelRepository.dependency_name: count})
 
-    def create(self, owner_id, request, *, connection_owner_id=None):
+    def create(self, owner_id, request, *, connection_owner_id=None, check_source=None):
         request = ModelCreate.model_validate(request)
         _check_documents(request.model_dump(mode="json"), self._maximum_document_bytes)
+        # Do not borrow a second metadata connection while holding a row lock.
+        binding = check_source() if check_source is not None else None
         with self._transaction() as cursor:
             connection_owner_id = connection_owner_id or owner_id
-            self._lock_creation(cursor, owner_id, request, connection_owner_id)
+            self._lock_creation(cursor, owner_id, request, connection_owner_id, binding)
             model_id = f"model_{secrets.token_hex(16)}"
             return self._insert_model(cursor, owner_id, model_id, request, connection_owner_id)
 
-    def _lock_creation(self, cursor, owner_id, request, connection_owner_id):
+    def _lock_creation(self, cursor, owner_id, request, connection_owner_id, binding=None):
         # Keep the same lock order for every creation, including duplication.
         cursor.execute("SELECT id FROM metadata.users WHERE id = %s FOR UPDATE", (owner_id,))
-        cursor.execute("SELECT database_name FROM metadata.postgres_connections WHERE owner_id = %s AND id = %s FOR UPDATE", (connection_owner_id, request.connection_id))
+        cursor.execute("SELECT * FROM metadata.postgres_connections WHERE owner_id = %s AND id = %s FOR UPDATE", (connection_owner_id, request.connection_id))
         connection = cursor.fetchone()
+        if binding is not None and connection is not None:
+            profile = PostgresConnectionRepository.profile_from_row(dict(connection, credential_stored=False))
+            binding.require_current(TargetBinding(owner_id, "schemoo", PostgresAdapter.identity_for(profile)))
         if connection is None or connection["database_name"] != request.database:
             raise ModelNotFoundError("The selected connection no longer exists or its database changed")
         cursor.execute("SELECT count(*) AS count FROM schemoo.models WHERE owner_id = %s", (owner_id,))

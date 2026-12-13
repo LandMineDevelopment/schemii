@@ -67,17 +67,14 @@ class DashboardPlanning:
     def check_current(self):
         if self.model is None:
             return
+        # load_model reauthorizes the report's pinned binding, including its
+        # resource and generation, before we reuse this compiled projection.
         current = load_model(self.services, self.owner, self.dashboard.model_id,
                              self.dashboard.model_revision)
         identity = lambda model: (model.connection_id, model.connection_owner_id,
                                   model.database, model.namespace)
         if identity(current) != identity(self.model):
             raise ApiProblem(409, "model_source_changed", "The model's source changed. Reload the report.")
-        if self.catalog is not None:
-            profile = self.services.connections.get(self.owner, current.connection_id)
-            if (profile.revision != self.catalog["connectionRevision"]
-                    or profile.database != self.catalog["database"]):
-                raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
 
 
 def tile_report_query(dashboard, tile, selections=None):

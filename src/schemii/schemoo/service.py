@@ -4,6 +4,8 @@ from copy import deepcopy
 from functools import cached_property
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.connections.operations import TargetOperation
+from schemii.common.connections.service import ProductConnectionAccess
 from pydantic import ValidationError
 from sqlglot import exp, parse_one
 from .catalog import catalog_contract, source_issues
@@ -15,6 +17,14 @@ from .domain import domain_table
 
 def document(value):
     return value.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+def model_access(services) -> ProductConnectionAccess:
+    """Schemoo model authoring must not run with a report or console grant."""
+    access = services.connections
+    if access.product != "schemoo":
+        raise ApiProblem(403, "model_source_forbidden", "This connection cannot be used to author a model.")
+    return access
 
 
 def _source_profile(services, owner, model):
@@ -41,8 +51,15 @@ def _check_database(model, database):
         raise ApiProblem(409, "model_source_changed", "The model's connection now targets a different database.")
 
 
-def model_catalog(services, owner, model, *, fresh=False):
-    catalog = services.model_catalogs.get(services, owner, model.connection_id, model.namespace, fresh=fresh)
+def model_catalog(services, owner, model, *, fresh=False, expected=None):
+    options = {}
+    if services.connections.product == "schemoo":
+        binding = model_access(services).check_operation(
+            owner, model.connection_id, TargetOperation.MODEL_READ, expected=expected)
+        if binding.identity.owner_id != (model.connection_owner_id or owner):
+            raise ApiProblem(409, "model_source_changed", "The model's database identity changed. Reload its source.")
+        options["expected"] = binding
+    catalog = services.model_catalogs.get(services, owner, model.connection_id, model.namespace, fresh=fresh, **options)
     _check_database(model, catalog["database"])
     return catalog
 
@@ -219,14 +236,15 @@ def plan_query(catalog, definition, explore, fingerprint="", *, _bounded=True,
     )
 
 
-def execute_query(services, owner, model, console_id, plan, tasks, *, row_page_size=None):
+def execute_query(services, owner, model, console_id, plan, tasks, *, expected,
+                  operation=TargetOperation.MODEL_READ, row_page_size=None):
     if services.console is None:
         raise ApiProblem(503, "console_unavailable", "Read preview execution is unavailable.")
     options = {} if row_page_size is None else {"row_page_size": row_page_size}
     receipt = services.console.reserve_read_target(
         owner, connection_id=model.connection_id, database=model.database,
         namespace=model.namespace, console_id=console_id, statements=[plan["sql"]],
-        connection_access=services.connections, **options)
+        connection_access=services.connections, operation=operation, expected=expected, **options)
     tasks.add_task(services.console.run, owner, receipt.id,
                    connection_access=services.connections)
     return {"plan": plan, "execution": document(receipt),

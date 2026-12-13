@@ -10,12 +10,15 @@ import pytest
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.store import AuthStore
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POOL
-from schemii.schemer.access import ReportAccess, report_grant
+from schemii.common.connections.service import ConnectionService
+from schemii.common.connections.store import InMemoryConnectionRepository
+from schemii.schemer.access import ReportAccess, _shared_source, report_grant
 
 
 def test_bound_grant_checks_one_row_and_all_matching_roles(postgres_metadata):
     actor, role, other, token = (uuid4().hex for _ in range(4))
     dashboard = "dashboard_" + uuid4().hex
+    model = "model_" + uuid4().hex
     with (
         postgres_metadata.connection_factory() as db,
         db.transaction(force_rollback=True),
@@ -42,7 +45,7 @@ def test_bound_grant_checks_one_row_and_all_matching_roles(postgres_metadata):
         db.execute(
             """INSERT INTO schemer.dashboards(id,owner_id,name,model_id,model_revision)
                    VALUES (%s,%s,'Sales',%s,1)""",
-            (dashboard, actor, "model_" + uuid4().hex),
+            (dashboard, actor, model),
         )
         store = AuthStore(lambda: nullcontext(db))
         auth = SimpleNamespace(store=store)
@@ -79,16 +82,24 @@ def test_bound_grant_checks_one_row_and_all_matching_roles(postgres_metadata):
                 ),
             )
             if index == 0:
-                grant = report_grant(auth, actor, token, dashboard, export=True)
+                db.execute(
+                    """INSERT INTO schemoo.models
+                    (id,owner_id,connection_owner_id,connection_id,database,namespace,name,definition,layout,explore)
+                    VALUES (%s,%s,%s,%s,'sales','public','Sales','{}','{}','{}')""",
+                    (model, actor, POOL, profile),
+                )
+                services = SimpleNamespace(
+                    connections=ConnectionService(InMemoryConnectionRepository(), ())
+                )
+                grant = report_grant(auth, actor, token, dashboard, export=True, opening=True)
                 access = ReportAccess(
-                    None,
+                    services,
                     auth,
                     actor,
                     grant,
-                    SimpleNamespace(id=dashboard, revision=1),
-                    None,
-                    SimpleNamespace(id=profile, revision=1),
+                    *_shared_source(services, auth, grant),
                     token,
+                    export=True,
                 )
             if index in (0, 24):
                 reads.clear()

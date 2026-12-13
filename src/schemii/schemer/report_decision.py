@@ -51,7 +51,9 @@ _PROFILE = """
         WHERE c.owner_id = p.owner_id AND c.connection_id = p.id
     ) AS credential_stored
 """
-_IDENTITY = "SELECT p.id, p.owner_id, p.ownership, p.database_name, p.revision"
+# Resolve the complete versioned profile even for delivery. No credential
+# lookup or additional metadata transaction is needed for identity checks.
+_IDENTITY = "SELECT p.*, false AS credential_stored"
 
 
 def read_author(store, actor, token, connection_id=None, *, identity_only=False):
@@ -98,7 +100,8 @@ _DECISION = """
     )
     SELECT flags.*,
            g.*, c.role_id IS NOT NULL AS connected,
-           p.ownership, p.revision AS profile_revision, d.revision AS dashboard_revision
+           d.revision AS dashboard_revision, m.id AS model_id, m.database AS model_database,
+           to_jsonb(p) AS profile, to_jsonb(source) AS source
            {opening_columns}
     FROM metadata.auth_accounts a
     JOIN metadata.auth_sessions s ON s.user_id = a.user_id
@@ -114,30 +117,25 @@ _DECISION = """
     LEFT JOIN metadata.postgres_connections p
       ON p.owner_id = g.connection_owner_id AND p.id = g.connection_id
     LEFT JOIN schemer.dashboards d ON d.owner_id = g.owner_id AND d.id = g.dashboard_id
-    {opening_joins}
+    LEFT JOIN schemoo.models m ON m.owner_id = d.owner_id AND m.id = d.model_id
+    LEFT JOIN metadata.postgres_connections source
+      ON source.owner_id = m.connection_owner_id AND source.id = m.connection_id
     WHERE a.user_id = %(actor)s AND NOT a.disabled
       AND s.token_hash = %(token)s AND s.expires_at > extract(epoch FROM now())
 """
 
 
-# Only opening needs the dashboard document and public connection metadata.
-# Bind the model's actual database endpoint in the same snapshot as the grant.
+# Only opening needs the dashboard document and credential presence. All checks
+# compare both physical identities in the same snapshot as the role decision.
 _OPEN = _DECISION.format(
     opening_columns="""
-        , to_jsonb(d) AS dashboard, m.id AS model_id,
-          source.host, source.port, source.database_name,
-          to_jsonb(p) AS profile, EXISTS (
+        , to_jsonb(d) AS dashboard, EXISTS (
               SELECT 1 FROM metadata.postgres_connection_credentials cred
               WHERE cred.owner_id = p.owner_id AND cred.connection_id = p.id
           ) AS credential_stored
     """,
-    opening_joins="""
-        LEFT JOIN schemoo.models m ON m.owner_id = d.owner_id AND m.id = d.model_id
-        LEFT JOIN metadata.postgres_connections source
-          ON source.owner_id = m.connection_owner_id AND source.id = m.connection_id
-    """,
 )
-_CHECK = _DECISION.format(opening_columns="", opening_joins="")
+_CHECK = _DECISION.format(opening_columns="")
 
 
 def read_decision(

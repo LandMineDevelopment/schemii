@@ -12,13 +12,19 @@ from .service import query_report, report_plan
 router = APIRouter(prefix="/api/v1/schemer", tags=["schemer"])
 
 
+def _deliver(access, result):
+    """Recheck the request's grant and binding after compiling the response."""
+    access.check()
+    return result
+
+
 @router.post("/plan")
 def plan_report(body: ReportQuery, request: Request,
                 principal: Principal = Depends(get_current_principal)) -> dict:
     with api_errors():
         services = owned_report_services(request, principal.user_id, body.model_id)
         _, plan = report_plan(services, principal.user_id, body)
-        return plan
+        return _deliver(services.report_access, plan)
 
 
 @router.post("/query")
@@ -72,7 +78,7 @@ def plan_tile(dashboard_id: str, tile_id: str, body: TileRequest, request: Reque
         with report_planning(permissions):
             _, plan = tile_plan(services, principal.user_id, dashboard, tile_id,
                                 selection=body.selection, planning=planning)
-        return plan if permissions["edit"] else viewer_plan(plan)
+        return _deliver(services.report_access, plan if permissions["edit"] else viewer_plan(plan))
 
 
 @router.post("/dashboards/{dashboard_id}/tiles/{tile_id}/executions")
@@ -177,7 +183,7 @@ async def export_report(body: ReportQuery, request: Request,
                         principal: Principal = Depends(get_current_principal)):
     from .streaming import response
     with api_errors():
-        services = await run_native(owned_report_services, request, principal.user_id, body.model_id)
+        services = await run_native(owned_report_services, request, principal.user_id, body.model_id, export=True)
         model, plan = await run_native(report_plan, services, principal.user_id, body,
                                       fresh=True, bounded=False)
         return response(services, principal.user_id, model,
@@ -208,7 +214,7 @@ def dashboard_context(dashboard_id: str, request: Request,
         context = {"model": source, "catalog": catalog, "permissions": permissions}
         if include_dashboard:
             context["dashboard"] = dashboard
-        return context
+        return _deliver(services.report_access, context)
 
 
 from schemii.schemoo.routes import ParameterValuesRequest
