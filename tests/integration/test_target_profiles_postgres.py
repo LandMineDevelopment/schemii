@@ -172,6 +172,8 @@ def _saved_state(connection):
             for row in rows:
                 row.pop("backend", None)
                 row.pop("profile_version", None)
+                for field in ("snapshot_id", "generation", "snapshot_sha256"):
+                    assert row.pop(field, None) is None
         state[table] = rows
     return state
 
@@ -202,14 +204,22 @@ def test_upgrade_preserves_saved_targets(upgrade_database, safety_first):
         before = _saved_state(connection)
         deployed = _ledger(connection)
 
+    tagged = MetadataMigrator(connect, migrations[:48])
+    assert tagged.migrate() == 48
+    with connect() as connection:
+        tagged_ledger = _ledger(connection)
+        assert tagged_ledger[:47] == deployed
+        assert _saved_state(connection) == before
+
     current = MetadataMigrator(connect, migrations)
     assert current.migrate() == len(migrations)
-    with pytest.raises(MetadataMigrationError, match="newer"):
-        previous.migrate()
+    for older in (previous, tagged):
+        with pytest.raises(MetadataMigrationError, match="newer"):
+            older.migrate()
     assert current.migrate() == len(migrations)
     with connect() as connection:
         ledger = _ledger(connection)
-        assert ledger[:47] == deployed
+        assert ledger[:48] == tagged_ledger
         assert [(r["version"], r["name"], r["checksum"]) for r in ledger[47:]] == [
             (item.version, item.name, item.checksum) for item in migrations[47:]
         ]
@@ -225,11 +235,18 @@ def test_upgrade_preserves_saved_targets(upgrade_database, safety_first):
             "backend = 'sqlite'",
             "profile_version = 2",
             "host = NULL",
+            "port = NULL",
             "port = 0",
+            "database_name = NULL",
             "database_name = ''",
             "username = NULL",
+            "ssl_mode = NULL",
             "ssl_mode = 'invalid'",
+            "connect_timeout = NULL",
             "connect_timeout = 31",
+            "snapshot_id = 'snapshot_' || repeat('a', 32)",
+            "generation = 1",
+            "snapshot_sha256 = repeat('b', 64)",
         ):
             with pytest.raises(psycopg.IntegrityError), connection.transaction():
                 connection.execute("UPDATE metadata.postgres_connections SET " + change)

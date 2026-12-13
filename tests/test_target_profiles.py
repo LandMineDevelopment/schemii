@@ -224,8 +224,19 @@ def test_repositories_reject_invalid_copies_before_persisting_or_encrypting():
 def test_row_reader_accepts_only_complete_network_profiles_and_legacy_private_rows():
     row = dict(RecordingConnection().cursor_instance.row, credential_stored=True)
     tagged = dict(row, backend="postgresql", profile_version=1)
+    migrated = dict(tagged, snapshot_id=None, generation=None, snapshot_sha256=None)
     read = PostgresConnectionRepository.profile_from_row
     assert read(tagged) == read(row)
+    assert read(migrated) == read(tagged)
+    for field, value in (
+        ("snapshot_id", _SNAPSHOT["snapshotId"]),
+        ("generation", 1),
+        ("snapshot_sha256", "a" * 64),
+    ):
+        with pytest.raises(ConnectionStorageUnavailableError):
+            read({**migrated, field: value})
+        with pytest.raises(ConnectionStorageUnavailableError):
+            read({key: val for key, val in migrated.items() if key != field})
     assert read(tagged) == read({k: v for k, v in row.items() if k != "ownership"})
     for field in (
         "owner_id",

@@ -14,10 +14,13 @@ from schemii.common.errors import MetadataStorageUnavailableError
 
 from .models import (
     SCHEMII_CONNECTION_OWNER_ID,
+    ManagedSnapshotMetadata,
+    ManagedSnapshotProfile,
     PostgresConnectionCreate,
     PostgresConnectionMetadata,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
+    ResolvedManagedSnapshot,
     ResolvedPostgresConnection,
     ownership_for_owner,
 )
@@ -130,6 +133,41 @@ class ConnectionRepository(Protocol):
     def resolve(self, owner_id: str, connection_id: str) -> ResolvedPostgresConnection: ...
 
 
+@runtime_checkable
+class ManagedSnapshotRepository(Protocol):
+    """Explicit opt-in capability. The owner is always the managed pool."""
+
+    def create_snapshot(
+        self, request: ManagedSnapshotMetadata, *, sha256: str
+    ) -> ManagedSnapshotProfile: ...
+
+    def list_snapshots(self) -> list[ManagedSnapshotProfile]: ...
+
+    def get_snapshot(self, connection_id: str) -> ManagedSnapshotProfile: ...
+
+    def resolve_snapshot(self, connection_id: str) -> ResolvedManagedSnapshot: ...
+
+    def delete_snapshot(self, connection_id: str, expected_revision: int) -> None: ...
+
+
+def new_snapshot(
+    request: ManagedSnapshotMetadata, *, sha256: str
+) -> ResolvedManagedSnapshot:
+    """Validate the entire binding before either repository can store it."""
+    metadata = ManagedSnapshotMetadata.model_validate(request)
+    now = datetime.now(timezone.utc)
+    return ResolvedManagedSnapshot(
+        **metadata.model_dump(),
+        id=f"sqlite_{secrets.token_hex(16)}",
+        owner_id=SCHEMII_CONNECTION_OWNER_ID,
+        ownership="schemii",
+        revision=1,
+        created_at=now,
+        updated_at=now,
+        sha256=sha256,
+    )
+
+
 class _ConnectionRecord:
     def __init__(
         self,
@@ -147,6 +185,7 @@ class InMemoryConnectionRepository:
         if max_connections_per_owner < 1:
             raise ValueError("max_connections_per_owner must be positive")
         self._records: dict[str, dict[str, _ConnectionRecord]] = {}
+        self._snapshots: dict[str, ResolvedManagedSnapshot] = {}
         self._lock = threading.RLock()
         self._max_connections_per_owner = max_connections_per_owner
 
@@ -178,14 +217,53 @@ class InMemoryConnectionRepository:
         with self._lock:
             return self._record(owner_id, connection_id).profile.model_copy(deep=True)
 
+    def _check_capacity(self, owner_id: str) -> None:
+        count = len(self._records.get(owner_id, {}))
+        if owner_id == SCHEMII_CONNECTION_OWNER_ID:
+            count += len(self._snapshots)
+        if count >= self._max_connections_per_owner:
+            raise ConnectionLimitError(self._max_connections_per_owner)
+
+    def create_snapshot(
+        self, request: ManagedSnapshotMetadata, *, sha256: str
+    ) -> ManagedSnapshotProfile:
+        snapshot = new_snapshot(request, sha256=sha256)
+        with self._lock:
+            self._check_capacity(snapshot.owner_id)
+            if snapshot.id in self._snapshots:
+                raise ConnectionStorageUnavailableError("Snapshot identity already exists")
+            self._snapshots[snapshot.id] = snapshot
+            return snapshot.public_profile()
+
+    def list_snapshots(self) -> builtins.list[ManagedSnapshotProfile]:
+        with self._lock:
+            profiles = [item.public_profile() for item in self._snapshots.values()]
+        return sorted(profiles, key=lambda profile: (profile.name.casefold(), profile.id))
+
+    def get_snapshot(self, connection_id: str) -> ManagedSnapshotProfile:
+        return self.resolve_snapshot(connection_id).public_profile()
+
+    def resolve_snapshot(self, connection_id: str) -> ResolvedManagedSnapshot:
+        with self._lock:
+            try:
+                return self._snapshots[connection_id].model_copy(deep=True)
+            except KeyError as error:
+                raise ConnectionNotFoundError("Managed snapshot was not found") from error
+
+    def delete_snapshot(self, connection_id: str, expected_revision: int) -> None:
+        with self._lock:
+            current = self.resolve_snapshot(connection_id)
+            if current.revision != expected_revision:
+                raise ConnectionConflictError(current.revision)
+            del self._snapshots[connection_id]
+
     def create(
         self, owner_id: str, request: PostgresConnectionCreate, *, authorize: WriteCheck | None = None,
     ) -> PostgresConnectionProfile:
         request = PostgresConnectionCreate.model_validate(request)
         with self._lock:
+            self._check_capacity(owner_id)
             owner_records = self._records.setdefault(owner_id, {})
-            if len(owner_records) >= self._max_connections_per_owner:
-                raise ConnectionLimitError(self._max_connections_per_owner)
             now = datetime.now(timezone.utc)
             connection_id = f"pg_{secrets.token_hex(16)}"
             profile = PostgresConnectionProfile(
