@@ -192,7 +192,9 @@ async function update(patch) {
 }
 function renderLibrary() {
   const host = $('dashboard-list');
-  const buttons = new Map([...host.children].map(button => [button.dataset.id, button]));
+  const previous = [...host.children];
+  const buttons = new Map(previous.map(button => [button.dataset.id, button]));
+  let reveal;
   const ids = new Set(library.map(item => item.id));
   for (const [id, button] of buttons) if (!ids.has(id)) button.remove();
   library.forEach(({ id, name, tileCount }, index) => {
@@ -204,14 +206,25 @@ function renderLibrary() {
     }
     const title = button.querySelector('strong'), count = button.querySelector('small');
     const text = `${tileCount} tile${tileCount === 1 ? '' : 's'}`;
-    if (title.textContent !== name) title.textContent = name;
+    const renamed = title.textContent !== name;
+    if (renamed) title.textContent = name;
     if (count.textContent !== text) count.textContent = text;
-    if (id === dashboard?.id) button.setAttribute('aria-current', 'page');
-    else button.removeAttribute('aria-current');
+    if (id === dashboard?.id) {
+      if (renamed || previous[index] !== button || !button.hasAttribute('aria-current')) reveal = button;
+      button.setAttribute('aria-current', 'page');
+    } else button.removeAttribute('aria-current');
     button.disabled = Date.now() < retryAt;
     if (host.children[index] !== button) host.insertBefore(button, host.children[index] || null);
   });
   if (!library.length) host.append(element('p', { className: 'hint', text: author ? 'Your saved dashboards appear here.' : 'No reports have been shared with you yet.' }));
+  // Move only the library. Refreshes must preserve manual browsing and page position.
+  if (reveal) {
+    const link = reveal.getBoundingClientRect(), list = host.getBoundingClientRect();
+    const inset = parseFloat(getComputedStyle(host).paddingLeft);
+    const offset = (start, end) => Math.min(0, link[start] - list[start] - inset)
+      || Math.max(0, link[end] - list[end] + inset);
+    host.scrollBy(offset('left', 'right'), offset('top', 'bottom'));
+  }
 }
 function renderHeading() {
   renderAccess();

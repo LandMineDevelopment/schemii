@@ -848,6 +848,53 @@ test('large dimension legends scroll while compact plots stay visible and result
 });
 
 
+test('dashboard strip reveals a created or renamed report and preserves manual scrolling on refresh', async ({ page }) => {
+  const { fixture } = await mock(page);
+  fixture.dashboard.name = 'Quarterly sales with detailed metrics';
+  const id = `dashboard_${'c'.repeat(32)}`;
+  const second = { ...fixture.dashboard, id, tiles: [] };
+  const save = route => {
+    second.name = route.request().postDataJSON().name;
+    return route.fulfill({ json: second });
+  };
+  await page.route('**/api/v1/schemer/dashboards', save);
+  await page.route(`**/api/v1/schemer/dashboards/${id}`, save);
+  await page.route(`**/api/v1/schemer/dashboards/${id}/context?*`, route => route.fulfill({
+    json: { dashboard: second, model: fixture.model, catalog: fixture.catalog, permissions: { edit: true } },
+  }));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/schemer');
+  const list = page.locator('#dashboard-list');
+  const selected = list.locator('[aria-current=page]');
+  await expect(selected).toHaveText(/Quarterly sales/);
+  await page.locator('#create-dashboard').click();
+  const create = page.getByRole('dialog', { name: 'Create dashboard' });
+  await create.getByRole('textbox', { name: 'Dashboard name' }).fill('Sales');
+  await create.getByRole('combobox', { name: 'Schemoo model' }).click();
+  await page.getByRole('option', { name: 'Workforce', exact: true }).click();
+  await create.getByRole('button', { name: 'Create dashboard' }).click();
+  await expect(selected.locator('strong')).toHaveText('Sales');
+  await expect(selected).toBeInViewport({ ratio: 0.98 });
+
+  await list.evaluate(node => { node.scrollLeft = 0; });
+  await page.locator('#refresh-dashboard').click();
+  await expect(page.locator('#refresh-dashboard')).toBeEnabled();
+  expect(await list.evaluate(node => node.scrollLeft)).toBe(0);
+  await page.locator('#rename-dashboard').click();
+  const rename = page.getByRole('dialog', { name: 'Rename dashboard' });
+  await rename.getByRole('textbox', { name: 'Dashboard name' }).fill('Sales trends by territory');
+  await rename.getByRole('button', { name: 'Save name' }).click();
+  await expect(selected.locator('strong')).toHaveText('Sales trends by territory');
+  await expect(selected).toBeInViewport({ ratio: 0.98 });
+  await list.getByRole('button', { name: /Quarterly sales/ }).press('Enter');
+  await expect(selected).toHaveText(/Quarterly sales/);
+  await expect(selected).toBeInViewport({ ratio: 0.98 });
+  await list.getByRole('button', { name: /Sales trends/ }).click();
+  await expect(selected).toHaveText(/Sales trends/);
+  await expect(selected).toBeInViewport({ ratio: 0.98 });
+  expect(await page.evaluate(() => window.scrollX)).toBe(0);
+});
+
 test('long dashboard and KPI titles leave the value and measure visible on phones and tablets', async ({ page }) => {
   const { fixture } = await mock(page, { chartTypes: true });
   fixture.dashboard.name = `Quarterly sales ${'0123456789abcdef'.repeat(2)}`;
