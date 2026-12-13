@@ -7,6 +7,8 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Iterator, Protocol, runtime_checkable
 
+from schemii.common.backends import BackendRegistry
+
 from .dependencies import ConnectionDeletionImpact, ConnectionDependentResource
 from .models import (
     PostgresConnectionCreate,
@@ -69,6 +71,10 @@ class ConnectionService:
         *,
         target_policy: ConnectionTargetPolicy | None = None,
     ) -> None:
+        # The gateway package itself imports connection models during startup.
+        from schemii.common.postgres.adapter import PostgresAdapter
+
+        self.backends = BackendRegistry({ResolvedPostgresConnection: PostgresAdapter})
         self._repository = repository
         self._dependency_providers = dependency_providers
         self._target_policy = target_policy or AllowAllConnectionTargetPolicy()
