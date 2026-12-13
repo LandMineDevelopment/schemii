@@ -34,6 +34,7 @@ class SnapshotReadError(RuntimeError):
 class Scope(Enum):
     PROBE = auto()
     CATALOG = auto()
+    INSPECT = auto()
     READ = auto()
 
 
@@ -59,6 +60,7 @@ _LIMITS = {
 _FUNCTIONS = {
     Scope.PROBE: {"sqlite_version"},
     Scope.CATALOG: {"glob"},
+    Scope.INSPECT: set(),
     Scope.READ: {
         "abs",
         "avg",
@@ -152,6 +154,22 @@ def install(connection: sqlite3.Connection, scope: Scope) -> None:
             return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_FUNCTION and detail in _FUNCTIONS[scope]:
             return sqlite3.SQLITE_OK
+        if scope is Scope.INSPECT and database == "main":
+            if (
+                action == sqlite3.SQLITE_READ
+                and name == "sqlite_master"
+                and detail in ("type", "name", "tbl_name", "sql", "rootpage", "ROWID")
+            ):
+                return sqlite3.SQLITE_OK
+            if action == sqlite3.SQLITE_PRAGMA and (
+                (name == "table_list" and detail is None)
+                or (
+                    name
+                    in ("table_xinfo", "foreign_key_list", "index_list", "index_xinfo")
+                    and detail is not None
+                )
+            ):
+                return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_READ and name:
             if (
                 scope is Scope.CATALOG
