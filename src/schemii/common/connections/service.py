@@ -16,6 +16,7 @@ from schemii.common.backends import (
     TargetIdentity,
 )
 from schemii.common.postgres.admission import admission_scope
+from schemii.common.sqlite import reader as snapshot_reads
 from schemii.common.sqlite.snapshots import SnapshotInfo, SnapshotRegistry
 
 from .dependencies import ConnectionDeletionImpact, ConnectionDependentResource
@@ -113,13 +114,12 @@ class ConnectionService:
         self._snapshot_reader = None
         if snapshot_registry is not None:
             from schemii.common.sqlite.adapter import SQLiteAdapter
-            from schemii.common.sqlite.reader import SnapshotReader
 
             if not isinstance(snapshot_registry, SnapshotRegistry) or not isinstance(
                 repository, ManagedSnapshotRepository
             ):
                 raise BackendUnavailableError()
-            self._snapshot_reader = SnapshotReader(snapshot_registry)
+            self._snapshot_reader = snapshot_reads.SnapshotReader(snapshot_registry)
             factories["sqlite"] = SQLiteAdapter
         self.backends = BackendRegistry(factories)
         self._repository = repository
@@ -237,16 +237,25 @@ class ConnectionService:
 
     def register_snapshot(
         self, actor_id: str, snapshot_id: str, generation: int,
+        *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
     ) -> ManagedSnapshotProfile:
+        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
         self._require_admin(actor_id)
         registry = self._registry()
-        info = registry.validate(snapshot_id, generation)
-        digest = registry.fingerprint(snapshot_id, generation)
+        with budget.admit(actor_id, snapshot_id):
+            info = registry.validate(
+                snapshot_id, generation, deadline=budget.deadline, check=budget.check,
+            )
+            budget.check()
+            digest = registry.fingerprint(
+                snapshot_id, generation, deadline=budget.deadline, check=budget.check,
+            )
         request = ManagedSnapshotMetadata(
             backend="sqlite", profile_version=1, name=info.label,
             snapshot_id=info.snapshot_id, generation=info.generation,
         )
         self._require_admin(actor_id)
+        budget.check()
         return self._snapshot_store().create_snapshot(request, sha256=digest)
 
     @contextmanager
@@ -357,14 +366,19 @@ class ConnectionService:
 
     def check_managed_operation(
         self, actor_id: str, connection_id: str, operation: TargetOperation,
+        *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
     ) -> TargetBinding:
         """Provisioners can grant or test a pool login without product access."""
         if is_snapshot_id(connection_id):
             if operation is TargetOperation.ASSIGN_ROLE:
-                with self._use_snapshot(actor_id, "admin", connection_id, operation) as snapshot:
+                with self._use_snapshot(
+                    actor_id, "admin", connection_id, operation, deadline=deadline, cancel=cancel,
+                ) as snapshot:
                     snapshot.backend.validate_grant()
                     return snapshot.binding
-            return self._check_snapshot(actor_id, "admin", connection_id, operation)
+            return self._check_snapshot(
+                actor_id, "admin", connection_id, operation, deadline=deadline, cancel=cancel,
+            )
         self._require_admin(actor_id)
         profile = self.get_schemii_owned(connection_id)
         if (
@@ -411,43 +425,64 @@ class ConnectionService:
     def _check_snapshot(
         self, actor_id: str, product: str, connection_id: str, operation: TargetOperation,
         expected: TargetBinding | None = None,
+        *, deadline: float | None, cancel: snapshot_reads.ReadCancellation | None,
     ) -> TargetBinding:
+        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
         self._authorize_snapshot(actor_id, product, connection_id)
+        budget.check()
         binding, target = self._select_snapshot(
             actor_id, product, connection_id, operation, expected,
         )
-        require_current_file(self._registry(), target)
+        require_current_file(self._registry(), target, actor_id, budget)
         self._authorize_snapshot(actor_id, product, connection_id)
+        budget.check()
         return binding
 
     @contextmanager
     def _use_snapshot(
         self, actor_id: str, product: str, connection_id: str, operation: TargetOperation,
         expected: TargetBinding | None = None,
+        *, deadline: float | None, cancel: snapshot_reads.ReadCancellation | None,
     ) -> Iterator[AuthorizedSnapshot]:
+        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
+
         def select() -> tuple[TargetBinding, ResolvedManagedSnapshot]:
+            budget.check()
             result = self._select_snapshot(actor_id, product, connection_id, operation, expected)
             # The metadata read itself can outlive a grant. Check it last,
             # including on the reader's final call immediately before delivery.
+            budget.check()
             self._authorize_snapshot(actor_id, product, connection_id)
+            budget.check()
             return result
 
-        with self._lock_for(SCHEMII_CONNECTION_OWNER_ID, connection_id):
-            self._authorize_snapshot(actor_id, product, connection_id)
+        self._authorize_snapshot(actor_id, product, connection_id)
+        budget.check()
+        lock = self._lock_for(SCHEMII_CONNECTION_OWNER_ID, connection_id)
+        # Another target on the same stripe can hold this lock indefinitely.
+        # Discovery must not queue behind it or outlive its worker budget.
+        if not lock.acquire(blocking=False):
+            raise snapshot_reads.SnapshotReadError("snapshot_busy")
+        try:
             if self._snapshot_reader is None:
                 raise BackendUnavailableError()
             with authorized_snapshot(
-                self.backends, self._registry(), self._snapshot_reader, operation, select,
+                self.backends, self._registry(), self._snapshot_reader, operation, select, budget,
             ) as snapshot:
                 yield snapshot
+        finally:
+            lock.release()
 
     @contextmanager
     def use_managed_test(
         self, actor_id: str, connection_id: str, gateway: PostgresGateway,
+        *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
     ) -> Iterator[AuthorizedTarget | AuthorizedSnapshot]:
         operation = TargetOperation.TEST_CONNECTION
         if is_snapshot_id(connection_id):
-            with self._use_snapshot(actor_id, "admin", connection_id, operation) as snapshot:
+            with self._use_snapshot(
+                actor_id, "admin", connection_id, operation, deadline=deadline, cancel=cancel,
+            ) as snapshot:
                 yield snapshot
             return
         with self.use_checked_operation(
@@ -661,6 +696,7 @@ class ProductConnectionAccess:
     def check_operation(
         self, actor_id: str, connection_id: str, operation: TargetOperation,
         *, expected: TargetBinding | None = None, locked: LockedConnection | None = None,
+        deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
     ) -> TargetBinding:
         """Recheck grants and identity, joining a PostgreSQL writer only for its own target."""
         if locked is not None:
@@ -679,6 +715,7 @@ class ProductConnectionAccess:
         elif is_snapshot_id(connection_id):
             return self._connections._check_snapshot(
                 actor_id, self.product, connection_id, operation, expected,
+                deadline=deadline, cancel=cancel,
             )
         else:
             profile = self.get(actor_id, connection_id)
@@ -690,6 +727,7 @@ class ProductConnectionAccess:
     def use_operation(
         self, actor_id: str, connection_id: str, operation: TargetOperation,
         gateway: PostgresGateway, *, expected: TargetBinding | None = None,
+        deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
         check_access: Callable[[], None] | None = None,
     ) -> Iterator[AuthorizedTarget | AuthorizedSnapshot]:
         """Bind one operation, including any extra authority needed after waits.
@@ -700,6 +738,7 @@ class ProductConnectionAccess:
         if is_snapshot_id(connection_id):
             with self._connections._use_snapshot(
                 actor_id, self.product, connection_id, operation, expected,
+                deadline=deadline, cancel=cancel,
             ) as snapshot:
                 yield snapshot
             return

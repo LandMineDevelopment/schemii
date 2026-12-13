@@ -8,6 +8,7 @@ import hashlib
 import json
 import sqlite3
 from threading import Event, get_ident
+from time import monotonic
 from typing import cast
 
 import pytest
@@ -511,19 +512,33 @@ def test_cancelled_client_unwinds_without_converting_cancellation(store):
 
 def test_deadline_interrupt_and_late_authorization_discard_results(store, monkeypatch):
     worker, digest = store
-    ticks = 0
-
-    def tick():
-        nonlocal ticks
-        ticks += 1
-        return 0.0 if ticks < 20 else 3.0
-
-    monkeypatch.setattr(reader, "monotonic", tick)
-    with _fails("snapshot_timeout"):
-        worker.read(_binding, _EXPENSIVE, expected_sha256=digest)
-    assert ticks >= 20
-    now = 0.0
+    now = monotonic()
     monkeypatch.setattr(reader, "monotonic", lambda: now)
+    connect = sqlite3.connect
+    interrupted = False
+
+    class TimedConnection(sqlite3.Connection):
+        def set_progress_handler(self, handler, interval):
+            def expire_during_query():
+                nonlocal now, interrupted
+                now += 3
+                interrupted = True
+                return handler()
+
+            if handler and interval == reader._PROGRESS_INTERVAL:
+                super().set_progress_handler(expire_during_query, interval)
+            else:
+                super().set_progress_handler(handler, interval)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            sqlite3,
+            "connect",
+            lambda *a, **kw: connect(*a, **kw, factory=TimedConnection),
+        )
+        with _fails("snapshot_timeout"):
+            worker.read(_binding, _EXPENSIVE, expected_sha256=digest)
+        assert interrupted
 
     def delayed():
         nonlocal now
@@ -532,6 +547,83 @@ def test_deadline_interrupt_and_late_authorization_discard_results(store, monkey
 
     with _fails("snapshot_timeout"):
         worker.probe(delayed, expected_sha256=digest)
+    assert worker.probe(_binding, expected_sha256=digest)
+
+
+@pytest.mark.parametrize("method", ["probe", "catalog", "read"])
+def test_inherited_deadline_includes_first_authorization(store, method, monkeypatch):
+    worker, digest = store
+    now = monotonic()
+    deadline = now + 1
+    monkeypatch.setattr(reader, "monotonic", lambda: now)
+    calls = 0
+
+    def slow_grant():
+        nonlocal now, calls
+        calls += 1
+        now = deadline
+        return _binding()
+
+    args = ("SELECT 1",) if method == "read" else ()
+    with _fails("snapshot_timeout"):
+        getattr(worker, method)(
+            slow_grant, *args, expected_sha256=digest, deadline=deadline
+        )
+    assert calls == 1
+    with _fails("snapshot_timeout"):
+        worker.probe(slow_grant, expected_sha256=digest, deadline=deadline)
+    assert calls == 1
+
+
+@pytest.mark.parametrize("stage", ["open", "close", "fingerprint"])
+@pytest.mark.parametrize("reason", ["snapshot_cancelled", "snapshot_timeout"])
+def test_registry_and_delivery_share_remaining_budget(
+    store, stage, reason, monkeypatch
+):
+    worker, digest = store
+    registry = worker._registry
+    cancel = ReadCancellation()
+    now = monotonic()
+    deadline = now + 1
+    monkeypatch.setattr(reader, "monotonic", lambda: now)
+    original_open = registry.open_readonly
+    original_fingerprint = registry.fingerprint
+    observed = []
+
+    def observe(name, options):
+        nonlocal now
+        observed.append((name, options["deadline"]))
+        assert reader._actors == {"person": 1}
+        assert reader._resources == {_ID: 1}
+        if name == stage:
+            if reason == "snapshot_cancelled":
+                cancel.cancel()
+            else:
+                now = deadline
+            options["check"]()
+            pytest.fail("registry used a fresh deadline or lost cancellation")
+
+    @contextmanager
+    def opening(*args, **kwargs):
+        observe("open", kwargs)
+        with original_open(*args, **kwargs) as connection:
+            yield connection
+            observe("close", kwargs)
+
+    def fingerprint(*args, **kwargs):
+        observe("fingerprint", kwargs)
+        return original_fingerprint(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "open_readonly", opening)
+        patch.setattr(registry, "fingerprint", fingerprint)
+        with _fails(reason):
+            worker.probe(
+                _binding, expected_sha256=digest, cancel=cancel, deadline=deadline
+            )
+    assert observed[-1] == (stage, deadline)
+    assert all(limit == deadline for _, limit in observed)
+    assert not reader._actors and not reader._resources
     assert worker.probe(_binding, expected_sha256=digest)
 
 

@@ -21,7 +21,7 @@ from .operations import AuthorizedSnapshot, TargetBinding, TargetChangedError
 from .store import ConnectionNotFoundError
 
 if TYPE_CHECKING:
-    from schemii.common.sqlite.reader import SnapshotReader
+    from schemii.common.sqlite.reader import ReadBudget, SnapshotReader
 
 
 def snapshot_registry_from_environment() -> SnapshotRegistry | None:
@@ -45,11 +45,21 @@ def require_postgres_id(connection_id: str) -> None:
 
 
 def require_current_file(
-    registry: SnapshotRegistry, target: ResolvedManagedSnapshot
+    registry: SnapshotRegistry,
+    target: ResolvedManagedSnapshot,
+    actor_id: str,
+    budget: ReadBudget,
 ) -> None:
     """Check persisted evidence even on the first lookup after a restart."""
-    if registry.fingerprint(target.snapshot_id, target.generation) != target.sha256:
-        raise SnapshotError("snapshot_stale")
+    with budget.admit(actor_id, target.snapshot_id):
+        digest = registry.fingerprint(
+            target.snapshot_id,
+            target.generation,
+            deadline=budget.deadline,
+            check=budget.check,
+        )
+        if digest != target.sha256:
+            raise SnapshotError("snapshot_stale")
 
 
 @contextmanager
@@ -59,12 +69,13 @@ def authorized_snapshot(
     reader: SnapshotReader,
     operation: TargetOperation,
     select: Callable[[], tuple[TargetBinding, ResolvedManagedSnapshot]],
+    budget: ReadBudget,
 ) -> Iterator[AuthorizedSnapshot]:
     """Bind only a discovery operation. The reader checks grants again at admission."""
     from schemii.common.sqlite.adapter import SQLiteAdapter, SnapshotRuntime
 
     selected, target = select()
-    require_current_file(registry, target)
+    require_current_file(registry, target, selected.actor_id, budget)
     active = True
 
     def check() -> TargetBinding:
@@ -77,15 +88,19 @@ def authorized_snapshot(
         return current
 
     check()
-    backend = backends.resolve(target, SnapshotRuntime(reader, operation, check))
+    backend = backends.resolve(
+        target, SnapshotRuntime(reader, operation, check, budget)
+    )
     if not isinstance(backend, SQLiteAdapter):
         raise BackendUnavailableError()
     if backend.identity != selected.identity:
         raise TargetChangedError()
     try:
+        budget.check()
         yield AuthorizedSnapshot(selected, operation, backend)
         # Hold delivery until both the file and the final grant still match.
-        require_current_file(registry, target)
+        require_current_file(registry, target, selected.actor_id, budget)
         check()
+        budget.check()
     finally:
         active = False

@@ -79,6 +79,45 @@ class ReadCancellation:
                 self._connection = None
 
 
+@dataclass(frozen=True)
+class ReadBudget:
+    """One absolute deadline and stop signal, including waits and delivery."""
+
+    deadline: float
+    cancel: ReadCancellation
+
+    @classmethod
+    def start(
+        cls, deadline: float | None = None, cancel: ReadCancellation | None = None
+    ) -> ReadBudget:
+        limit = monotonic() + _LIFETIME_SECONDS
+        budget = cls(
+            limit if deadline is None else min(limit, deadline),
+            cancel if cancel is not None else ReadCancellation(),
+        )
+        budget.check()
+        return budget
+
+    def check(self) -> None:
+        self.cancel._check(self.deadline)
+
+    @contextmanager
+    def admit(self, actor: str, snapshot: str) -> Iterator[None]:
+        """Every storage pass must have capacity, including metadata-only checks."""
+        self.check()
+        if type(snapshot) is not str:
+            raise SnapshotError("snapshot_invalid")
+        with _admit(actor, snapshot):
+            self.check()
+            try:
+                yield
+            except SnapshotError:
+                # Prefer the caller's stop reason to an expired storage budget.
+                self.check()
+                raise
+            self.check()
+
+
 # Process-wide across readers and profiles. Fail fast instead of building a
 # waiting queue. Count all generations of a snapshot against the same quota.
 _lock = Lock()
@@ -122,6 +161,8 @@ def _authorize(check: Check, selected: TargetBinding | None = None) -> TargetBin
             return current
     except TargetChangedError:
         raise SnapshotReadError("snapshot_stale") from None
+    except SnapshotReadError:
+        raise
     except Exception:
         raise SnapshotReadError("snapshot_denied") from None
     raise SnapshotReadError("snapshot_denied")
@@ -188,8 +229,9 @@ class SnapshotReader:
     """Each check must freshly authorize this exact use of the stored profile.
 
     Pass the digest from the approved binding, never one derived from the file
-    at request time. Registry and authorization waits must have their own
-    bounds. The worker checks its deadline on return from those calls.
+    at request time. A supplied absolute monotonic deadline can only shorten
+    the worker lifetime. The registry receives a non-blocking stop check,
+    while authorization callbacks must bound their own metadata queries.
     """
 
     def __init__(self, registry: SnapshotRegistry) -> None:
@@ -201,9 +243,15 @@ class SnapshotReader:
         *,
         expected_sha256: str,
         cancel: ReadCancellation | None = None,
+        deadline: float | None = None,
     ) -> str:
         result = self._run(
-            check, Scope.PROBE, "SELECT sqlite_version()", (), expected_sha256, cancel
+            check,
+            Scope.PROBE,
+            "SELECT sqlite_version()",
+            (),
+            expected_sha256,
+            ReadBudget.start(deadline, cancel),
         )
         version = result.rows[0][0]
         if not isinstance(version, str):
@@ -216,6 +264,7 @@ class SnapshotReader:
         *,
         expected_sha256: str,
         cancel: ReadCancellation | None = None,
+        deadline: float | None = None,
     ) -> ReadResult:
         return self._run(
             check,
@@ -224,7 +273,7 @@ class SnapshotReader:
             "WHERE type IN ('table', 'view') AND name NOT GLOB 'sqlite_*'",
             (),
             expected_sha256,
-            cancel,
+            ReadBudget.start(deadline, cancel),
         )
 
     def read(
@@ -235,8 +284,16 @@ class SnapshotReader:
         *,
         expected_sha256: str,
         cancel: ReadCancellation | None = None,
+        deadline: float | None = None,
     ) -> ReadResult:
-        return self._run(check, Scope.READ, sql, parameters, expected_sha256, cancel)
+        return self._run(
+            check,
+            Scope.READ,
+            sql,
+            parameters,
+            expected_sha256,
+            ReadBudget.start(deadline, cancel),
+        )
 
     def _run(
         self,
@@ -245,12 +302,10 @@ class SnapshotReader:
         sql: str,
         parameters: Row,
         expected_sha256: str,
-        cancel: ReadCancellation | None,
+        budget: ReadBudget,
     ) -> ReadResult:
-        stop = cancel if cancel is not None else ReadCancellation()
-        deadline = monotonic() + _LIFETIME_SECONDS
-        stop._check(deadline)
         selected = _authorize(check)
+        budget.check()
         resource = selected.identity.resource
         generation = resource.generation
         if (
@@ -264,33 +319,45 @@ class SnapshotReader:
         snapshot = resource.parts[0]
 
         def recheck() -> None:
-            stop._check(deadline)
+            budget.check()
             _authorize(check, selected)
-            stop._check(deadline)
+            budget.check()
 
         try:
             if scope is Scope.READ:
                 policy.validate_read(sql, parameters)
-            with _admit(selected.actor_id, snapshot):
+            with budget.admit(selected.actor_id, snapshot):
                 recheck()
                 # Pin the approved digest, even after a registry restart.
                 with self._registry.open_readonly(
-                    snapshot, generation, expected_sha256=expected_sha256
+                    snapshot,
+                    generation,
+                    expected_sha256=expected_sha256,
+                    deadline=budget.deadline,
+                    check=budget.check,
                 ) as connection:
                     recheck()
-                    with stop._attach(connection):
+                    with budget.cancel._attach(connection):
                         result = _execute(
                             connection,
                             scope,
                             sql,
                             parameters,
-                            stop,
-                            min(deadline, monotonic() + _QUERY_SECONDS),
+                            budget.cancel,
+                            min(budget.deadline, monotonic() + _QUERY_SECONDS),
                         )
                 # Context exit revalidated and closed the handle. Fence delivery
                 # against changes during either the close or the grant lookup.
                 recheck()
-                if self._registry.fingerprint(snapshot, generation) != expected_sha256:
+                if (
+                    self._registry.fingerprint(
+                        snapshot,
+                        generation,
+                        deadline=budget.deadline,
+                        check=budget.check,
+                    )
+                    != expected_sha256
+                ):
                     raise SnapshotReadError("snapshot_stale")
                 recheck()
                 return result

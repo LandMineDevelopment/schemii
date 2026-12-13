@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 import sqlite3
 from threading import Event
+from time import monotonic
 from unittest.mock import Mock
 
 import pytest
@@ -33,9 +34,10 @@ from schemii.common.connections.store import (
     ConnectionNotFoundError,
     InMemoryConnectionRepository,
 )
+from schemii.common.sqlite import reader
 from schemii.common.sqlite.adapter import SQLiteAdapter
 from schemii.common.sqlite.errors import SnapshotError
-from schemii.common.sqlite.reader import SnapshotReadError
+from schemii.common.sqlite.reader import ReadCancellation, SnapshotReadError
 from schemii.common.sqlite.snapshots import SnapshotRegistry
 from tests.test_sqlite_snapshots import _KEY, _database, _publish, root as root
 
@@ -686,3 +688,203 @@ def test_active_test_keeps_the_profile_until_delivery(service, monkeypatch):
             assert selected.backend.test_connection().ok
         deletion.result(timeout=2)
     assert not service.list_managed_snapshots("admin")
+
+
+def _probe(service, profile, **options):
+    with service.for_product("schemii").use_operation(
+        "reader", profile.id, Op.TEST_CONNECTION, Mock(), **options
+    ) as selected:
+        return selected.backend.test_connection()
+
+
+def test_held_profile_lock_rejects_discovery_before_storage(
+    service, profile, monkeypatch
+):
+    registry = service._snapshot_registry
+    fingerprint = Mock(wraps=registry.fingerprint)
+    monkeypatch.setattr(registry, "fingerprint", fingerprint)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with service._lock_for(POOL, profile.id):
+            job = pool.submit(_probe, service, profile)
+            with pytest.raises(SnapshotReadError) as error:
+                job.result(timeout=2)
+            assert error.value.code == "snapshot_busy"
+            fingerprint.assert_not_called()
+        assert pool.submit(_probe, service, profile).result(timeout=2).ok
+    assert not reader._actors and not reader._resources
+
+
+def test_quota_precedes_every_full_file_check(service, profile, monkeypatch):
+    registry = service._snapshot_registry
+    with monkeypatch.context() as patch:
+        for name in ("validate", "fingerprint", "open_readonly"):
+            patch.setattr(registry, name, Mock(side_effect=AssertionError))
+        patch.setattr(reader, "_GLOBAL_LIMIT", 0)
+        for action in (
+            lambda: _probe(service, profile),
+            lambda: service.check_managed_operation(
+                "admin", profile.id, Op.ASSIGN_ROLE
+            ),
+            lambda: service.register_snapshot("admin", _KEY, 1),
+            lambda: service.for_product("schemii").check_operation(
+                "reader", profile.id, Op.LIST_NAMESPACES
+            ),
+        ):
+            with pytest.raises(SnapshotReadError) as error:
+                action()
+            assert error.value.code == "snapshot_busy"
+    assert not reader._actors and not reader._resources
+    assert _probe(service, profile).ok
+
+
+@pytest.mark.parametrize("code", ["snapshot_timeout", "snapshot_cancelled"])
+def test_blocked_registry_observes_the_worker_budget(
+    service, profile, monkeypatch, code
+):
+    registry = service._snapshot_registry
+    entered = Event()
+    fingerprint = registry.fingerprint
+    token = ReadCancellation()
+
+    def checking(*args, **kwargs):
+        entered.set()
+        return fingerprint(*args, **kwargs)
+
+    monkeypatch.setattr(registry, "fingerprint", checking)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with registry._lock:
+            deadline = monotonic() + 0.5 if code == "snapshot_timeout" else None
+            job = pool.submit(_probe, service, profile, deadline=deadline, cancel=token)
+            assert entered.wait(2)
+            if code == "snapshot_cancelled":
+                token.cancel()
+            with pytest.raises(SnapshotReadError) as error:
+                job.result(timeout=2)
+            assert error.value.code == code
+            assert not reader._actors and not reader._resources
+        assert pool.submit(_probe, service, profile).result(timeout=2).ok
+
+
+def test_registration_reuses_one_budget_and_never_publishes_late_metadata(
+    service,
+    monkeypatch,
+):
+    registry = service._snapshot_registry
+    validate = registry.validate
+    fingerprint = registry.fingerprint
+    now = monotonic()
+    deadline = now + 2
+    calls = []
+
+    def inspect(*args, **kwargs):
+        nonlocal now
+        calls.append(kwargs["deadline"])
+        assert reader._actors == {"admin": 1}
+        info = validate(*args, **kwargs)
+        now += 1
+        return info
+
+    def delayed(*args, **kwargs):
+        nonlocal now
+        calls.append(kwargs["deadline"])
+        assert reader._resources == {_KEY: 1}
+        digest = fingerprint(*args, **kwargs)
+        now = deadline
+        return digest
+
+    monkeypatch.setattr(reader, "monotonic", lambda: now)
+    monkeypatch.setattr(registry, "validate", inspect)
+    monkeypatch.setattr(registry, "fingerprint", delayed)
+    with pytest.raises(SnapshotReadError) as error:
+        service.register_snapshot("admin", _KEY, 1, deadline=deadline)
+    assert error.value.code == "snapshot_timeout"
+    assert calls == [deadline, deadline]
+    assert not service.list_managed_snapshots("admin")
+    assert not reader._actors and not reader._resources
+
+
+def test_one_deadline_from_profile_lock_to_final_digest(service, profile, monkeypatch):
+    started = now = monotonic()
+    registry = service._snapshot_registry
+    original_lock = service._lock_for
+    calls = []
+
+    def delayed_lock(*args):
+        nonlocal now
+        now += 1
+        return original_lock(*args)
+
+    def observed(name, method):
+        def call(*args, **kwargs):
+            calls.append((name, kwargs["deadline"]))
+            assert reader._actors == {"reader": 1} and reader._resources == {_KEY: 1}
+            kwargs["check"]()
+            return method(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(reader, "monotonic", lambda: now)
+    monkeypatch.setattr(service, "_lock_for", delayed_lock)
+    for name in ("fingerprint", "open_readonly"):
+        monkeypatch.setattr(registry, name, observed(name, getattr(registry, name)))
+    assert _probe(service, profile).ok
+    assert calls[0][0] == calls[-1][0] == "fingerprint"
+    assert any(name == "open_readonly" for name, _ in calls)
+    assert {deadline for _, deadline in calls} == {started + reader._LIFETIME_SECONDS}
+    assert not reader._actors and not reader._resources
+
+
+@pytest.mark.parametrize(
+    "stage", ["initial", "retained", "reader", "delivery", "grant"]
+)
+@pytest.mark.parametrize("code", ["snapshot_cancelled", "snapshot_timeout"])
+def test_budget_expiry_and_cancellation_withhold_service_results(
+    service,
+    profile,
+    auth,
+    monkeypatch,
+    stage,
+    code,
+):
+    access = service.for_product("schemii")
+    binding = access.check_operation("reader", profile.id, Op.TEST_CONNECTION)
+    token = ReadCancellation()
+    now = monotonic()
+    deadline = now + 2
+    options = dict(expected=binding, cancel=token, deadline=deadline)
+
+    def stop():
+        nonlocal now
+        if code == "snapshot_cancelled":
+            token.cancel()
+        else:
+            now = deadline
+
+    with monkeypatch.context() as patch, pytest.raises(SnapshotReadError) as error:
+        patch.setattr(reader, "monotonic", lambda: now)
+        if stage == "initial":
+            stop()
+        if stage == "retained":
+            stop()
+            access.check_operation("reader", profile.id, Op.TEST_CONNECTION, **options)
+            pytest.fail("delivered stale metadata")
+        with access.use_operation(
+            "reader", profile.id, Op.TEST_CONNECTION, Mock(), **options
+        ) as selected:
+            if stage == "reader":
+                stop()
+            assert selected.backend.test_connection().ok
+            if stage == "delivery":
+                stop()
+            if stage == "grant":
+                original = auth.connection_access
+
+                def late_grant(*args):
+                    result = original(*args)
+                    stop()
+                    return result
+
+                patch.setattr(auth, "connection_access", late_grant)
+    assert error.value.code == code
+    assert not reader._actors and not reader._resources
+    assert _probe(service, profile).ok

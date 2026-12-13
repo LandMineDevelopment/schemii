@@ -22,7 +22,7 @@ from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 
 if TYPE_CHECKING:
-    from .reader import SnapshotReader
+    from .reader import ReadBudget, SnapshotReader
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,7 @@ class SnapshotRuntime:
     reader: SnapshotReader
     operation: TargetOperation
     check: Callable[[], TargetBinding]
+    budget: ReadBudget
 
 
 @dataclass(frozen=True)
@@ -99,7 +100,10 @@ class SQLiteAdapter:
                 code="target_operation_forbidden",
             )
         return self._runtime.reader.probe(
-            self._runtime.check, expected_sha256=self._target.sha256
+            self._runtime.check,
+            expected_sha256=self._target.sha256,
+            deadline=self._runtime.budget.deadline,
+            cancel=self._runtime.budget.cancel,
         )
 
     def test_connection(self) -> SnapshotTestResult:
