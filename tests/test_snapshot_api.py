@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from schemii import main
+from schemii.common.auth.middleware import default_trusted_origins
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.connections.store import ConnectionLimitError
 from schemii.common.sqlite.errors import SnapshotError
@@ -45,7 +46,7 @@ _PG = dict(
 
 
 def _client(app):
-    origin = "https://localhost:8001"
+    origin = default_trusted_origins().partition(",")[0]
     return TestClient(app, base_url=origin, headers={"Origin": origin})
 
 
