@@ -1,0 +1,470 @@
+"""A trusted, instance-local registry on a dedicated read-only mount.
+
+The operator supplies manifest.json and one <snapshot_id>.<generation>.sqlite3
+per entry. Publish offline, then explicitly refresh. Never reuse a generation.
+Persist the fingerprint with a binding to detect reuse across process restarts.
+Only the read worker may use open_readonly, after authorization and admission.
+It must install execution policy before reads and revalidate before delivery.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from threading import Lock
+from time import monotonic
+from typing import TYPE_CHECKING, BinaryIO, Literal
+import unicodedata
+
+from .errors import SnapshotError
+
+if TYPE_CHECKING:
+    import sqlite3
+
+_MANIFEST = "manifest.json"
+_MAX_MANIFEST = 64 * 1024
+_MAX_FILE = 64 * 1024 * 1024
+_MAX_ENTRIES = 128
+_ID = re.compile(r"snapshot_[0-9a-f]{32}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class SnapshotInfo:
+    snapshot_id: str
+    generation: int
+    label: str
+    refreshed_at: str
+    mode: Literal["read_only"] = "read_only"
+
+
+@dataclass(frozen=True)
+class _Stamp:
+    device: int
+    inode: int
+    owner: int
+    size: int
+    changed_ns: int
+    modified_ns: int
+
+    @classmethod
+    def of(cls, value: os.stat_result) -> _Stamp:
+        return cls(
+            value.st_dev,
+            value.st_ino,
+            value.st_uid,
+            value.st_size,
+            value.st_ctime_ns,
+            value.st_mtime_ns,
+        )
+
+
+@dataclass(frozen=True)
+class _Entry:
+    info: SnapshotInfo
+    digest: str = field(repr=False)
+    stamp: _Stamp
+
+
+def _filename(info: SnapshotInfo) -> str:
+    return f"{info.snapshot_id}.{info.generation}.sqlite3"
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise SnapshotError("snapshot_invalid")
+    return result
+
+
+def _reference(snapshot_id: str, generation: int) -> bool:
+    return (
+        type(snapshot_id) is str
+        and _ID.fullmatch(snapshot_id) is not None
+        and type(generation) is int
+        and 1 <= generation < 2**63
+    )
+
+
+def _parse(raw: bytes) -> list[tuple[SnapshotInfo, str]]:
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+        if (
+            not isinstance(data, dict)
+            or data.keys() != {"version", "snapshots"}
+            or type(data["version"]) is not int
+            or data["version"] != 1
+            or not isinstance(data["snapshots"], list)
+        ):
+            raise ValueError
+        if len(data["snapshots"]) > _MAX_ENTRIES:
+            raise SnapshotError("snapshot_limit")
+        labels: set[str] = set()
+        ids: set[str] = set()
+        results = []
+        for item in data["snapshots"]:
+            if not isinstance(item, dict) or item.keys() != {
+                "snapshot_id",
+                "generation",
+                "label",
+                "refreshed_at",
+                "sha256",
+            }:
+                raise ValueError
+            key, generation = item["snapshot_id"], item["generation"]
+            label, stamp, digest = item["label"], item["refreshed_at"], item["sha256"]
+            if (
+                not _reference(key, generation)
+                or key in ids
+                or not isinstance(label, str)
+                or not 1 <= len(label) <= 128
+                or not label.isprintable()
+                or label != label.strip()
+                or not isinstance(stamp, str)
+                or not re.fullmatch(
+                    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", stamp
+                )
+                or not isinstance(digest, str)
+                or not _SHA256.fullmatch(digest)
+            ):
+                raise ValueError
+            normalized = unicodedata.normalize("NFKC", label).casefold()
+            if (
+                normalized in {".", ".."}
+                or normalized in labels
+                or any(char in normalized for char in "/\\:")
+            ):
+                raise ValueError
+            datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+            ids.add(key)
+            labels.add(normalized)
+            results.append((SnapshotInfo(key, generation, label, stamp), digest))
+        return results
+    except (ValueError, RecursionError):
+        raise SnapshotError("snapshot_invalid") from None
+
+
+@contextmanager
+def _directory(root: Path) -> Iterator[tuple[int, _Stamp]]:
+    # Never resolve an operator path through a symlink, even in a parent.
+    try:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open("/", flags)
+        try:
+            for part in root.parts[1:]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            info = os.fstat(fd)
+            if stat.S_IMODE(info.st_mode) not in (0o500, 0o550):
+                raise SnapshotError("snapshot_unavailable")
+            stamp = _Stamp.of(info)
+            yield fd, stamp
+            if _Stamp.of(os.fstat(fd)) != stamp:
+                raise SnapshotError("snapshot_stale")
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        raise SnapshotError("snapshot_unavailable") from None
+
+
+@contextmanager
+def _file(fd: int, name: str, limit: int) -> Iterator[tuple[BinaryIO, _Stamp]]:
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or info.st_uid != os.fstat(fd).st_uid
+        or stat.S_IMODE(info.st_mode) not in (0o400, 0o440)
+    ):
+        raise SnapshotError("snapshot_unavailable")
+    if info.st_size > limit:
+        raise SnapshotError("snapshot_limit")
+    stamp = _Stamp.of(info)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+        if _Stamp.of(os.fstat(stream.fileno())) != stamp:
+            raise SnapshotError("snapshot_stale")
+        yield stream, stamp
+        if (
+            _Stamp.of(os.fstat(stream.fileno())) != stamp
+            or _Stamp.of(os.stat(name, dir_fd=fd, follow_symlinks=False)) != stamp
+        ):
+            raise SnapshotError("snapshot_stale")
+
+
+def _manifest(fd: int) -> tuple[bytes, _Stamp]:
+    with _file(fd, _MANIFEST, _MAX_MANIFEST) as (stream, stamp):
+        data = stream.read(stamp.size + 1)
+        if len(data) != stamp.size:
+            raise SnapshotError("snapshot_stale")
+        return data, stamp
+
+
+def _inventory(fd: int, names: set[str]) -> None:
+    # Stop on the first extra file, including journals, WAL, SHM and aliases.
+    with os.scandir(fd) as files:
+        for file in files:
+            if file.name not in names:
+                raise SnapshotError("snapshot_invalid")
+            names.remove(file.name)
+    if names:
+        raise SnapshotError("snapshot_unavailable")
+
+
+def _verify(fd: int, name: str, digest: str) -> _Stamp:
+    with _file(fd, name, _MAX_FILE) as (stream, stamp):
+        header = stream.read(100)
+        # A WAL-mode database with missing sidecars is still not an offline backup.
+        if (
+            len(header) != 100
+            or header[:16] != b"SQLite format 3\0"
+            or header[18:20] != b"\x01\x01"
+        ):
+            raise SnapshotError("snapshot_invalid")
+        actual = hashlib.sha256(header)
+        remaining = stamp.size - len(header)
+        while remaining > 0:
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise SnapshotError("snapshot_stale")
+            actual.update(chunk)
+            remaining -= len(chunk)
+        if actual.hexdigest() != digest:
+            raise SnapshotError("snapshot_stale")
+        return stamp
+
+
+def _configure(connection: sqlite3.Connection) -> None:
+    import sqlite3
+
+    # These controls arrived after Python 3.10. The probe requires them before
+    # a registry can be constructed. Limit values even during integrity checks.
+    set_limit = getattr(connection, "setlimit")
+    set_limit(getattr(sqlite3, "SQLITE_LIMIT_LENGTH"), _MAX_FILE)
+    set_limit(getattr(sqlite3, "SQLITE_LIMIT_ATTACHED"), 0)
+    disable = getattr(connection, "enable_load_extension", None)
+    if disable is not None:
+        disable(False)
+    elif not connection.execute(
+        "SELECT sqlite_compileoption_used('OMIT_LOAD_EXTENSION')"
+    ).fetchone()[0]:
+        raise SnapshotError("sqlite_unavailable")
+    connection.execute("PRAGMA trusted_schema=OFF")
+    connection.execute("PRAGMA query_only=ON")
+    trusted = connection.execute("PRAGMA trusted_schema").fetchone()
+    restricted = connection.execute("PRAGMA query_only").fetchone()
+    if trusted != (0,) or restricted != (1,):
+        raise SnapshotError("sqlite_unavailable")
+
+
+def probe_sqlite() -> str:
+    """Probe the installed engine without opening or creating an on-disk file."""
+    try:
+        import sqlite3
+    except ImportError:
+        raise SnapshotError("sqlite_unavailable") from None
+    required = (
+        "serialize",
+        "set_authorizer",
+        "set_progress_handler",
+        "interrupt",
+        "setlimit",
+        "getlimit",
+    )
+    if (
+        sqlite3.sqlite_version_info < (3, 31, 0)
+        or not sqlite3.threadsafety
+        or not all(
+            callable(getattr(sqlite3.Connection, name, None)) for name in required
+        )
+    ):
+        raise SnapshotError("sqlite_unavailable")
+    try:
+        with closing(sqlite3.connect(":memory:")) as connection:
+            _configure(connection)
+            return sqlite3.sqlite_version
+    except sqlite3.Error:
+        raise SnapshotError("sqlite_unavailable") from None
+
+
+def _connect(
+    root: Path, entry: _Entry, *, inspect: bool, deadline: float
+) -> sqlite3.Connection:
+    import sqlite3
+
+    connection = None
+    try:
+        uri = (root / _filename(entry.info)).as_uri() + "?mode=ro&cache=private"
+        connection = sqlite3.connect(
+            uri, uri=True, timeout=0, isolation_level=None, cached_statements=0
+        )
+        _configure(connection)
+        connection.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+        connection.execute("BEGIN")
+        pages = connection.execute("PRAGMA page_count").fetchone()
+        size = connection.execute("PRAGMA page_size").fetchone()
+        if not pages or not size or pages[0] * size[0] != entry.stamp.size:
+            raise SnapshotError("snapshot_invalid")
+        # sqlite3 opens a path independently of our file descriptor. Compare
+        # its actual pinned read transaction, even if a path swap was undone.
+        serialize = getattr(connection, "serialize")
+        if hashlib.sha256(serialize()).hexdigest() != entry.digest:
+            raise SnapshotError("snapshot_stale")
+        if inspect:
+            result = connection.execute("PRAGMA integrity_check(1)").fetchone()
+            if result != ("ok",):
+                raise SnapshotError("snapshot_invalid")
+        connection.set_progress_handler(None, 0)
+        if monotonic() >= deadline:
+            raise SnapshotError("snapshot_limit")
+        return connection
+    except BaseException as error:
+        if connection is not None:
+            connection.close()
+        if isinstance(error, MemoryError):
+            raise SnapshotError("snapshot_limit") from None
+        if isinstance(error, sqlite3.Error):
+            if connection is None:
+                raise SnapshotError("snapshot_unavailable") from None
+            code = "snapshot_limit" if monotonic() >= deadline else "snapshot_invalid"
+            raise SnapshotError(code) from None
+        raise
+
+
+class SnapshotRegistry:
+    """One registry per trusted installation, with explicit atomic publication."""
+
+    def __init__(self, root: Path) -> None:
+        if (
+            not isinstance(root, Path)
+            or root.anchor != "/"
+            or len(root.parts) < 2
+            or ".." in root.parts
+        ):
+            raise SnapshotError("snapshot_unavailable")
+        probe_sqlite()
+        self._root = root
+        self._lock = Lock()
+        self._directory_stamp: _Stamp | None = None
+        self._entries: dict[str, _Entry] = {}
+        self._generations: dict[str, int] = {}
+        self.refresh()
+
+    def _inspect(self, fd: int, raw: bytes) -> dict[str, _Entry]:
+        records = _parse(raw)
+        _inventory(fd, {_MANIFEST, *(_filename(info) for info, _ in records)})
+        entries = {}
+        identities = set()
+        deadline = monotonic() + 30
+        for info, digest in records:
+            key = info.snapshot_id
+            name = _filename(info)
+            stamp = _verify(fd, name, digest)
+            entry = _Entry(info, digest, stamp)
+            if (stamp.device, stamp.inode) in identities:
+                raise SnapshotError("snapshot_invalid")
+            identities.add((stamp.device, stamp.inode))
+            reused = info.generation <= self._generations.get(key, 0)
+            if reused and entry != self._entries.get(key):
+                raise SnapshotError("snapshot_stale")
+            with closing(_connect(self._root, entry, inspect=True, deadline=deadline)):
+                if _verify(fd, name, digest) != stamp:
+                    raise SnapshotError("snapshot_stale")
+            entries[key] = entry
+        return entries
+
+    def _check_inventory(
+        self,
+        directory: _Stamp,
+        manifest: tuple[bytes, _Stamp],
+        entries: dict[str, _Entry],
+    ) -> None:
+        # Reopen the configured root. A previously held directory descriptor
+        # alone would keep validating the old tree after a rename.
+        with _directory(self._root) as (fd, current):
+            if current != directory or _manifest(fd) != manifest:
+                raise SnapshotError("snapshot_stale")
+            _inventory(fd, {_MANIFEST, *(_filename(e.info) for e in entries.values())})
+            for entry in entries.values():
+                info = os.stat(_filename(entry.info), dir_fd=fd, follow_symlinks=False)
+                if _Stamp.of(info) != entry.stamp:
+                    raise SnapshotError("snapshot_stale")
+
+    def refresh(self) -> None:
+        """Validate all entries before replacing any. Retired generations stay retired."""
+        with self._lock:
+            with _directory(self._root) as (fd, directory):
+                previous = self._directory_stamp
+                if previous and (previous.device, previous.inode, previous.owner) != (
+                    directory.device,
+                    directory.inode,
+                    directory.owner,
+                ):
+                    raise SnapshotError("snapshot_stale")
+                manifest = _manifest(fd)
+                entries = self._inspect(fd, manifest[0])
+            self._check_inventory(directory, manifest, entries)
+            self._directory_stamp = directory
+            self._manifest = manifest
+            self._entries = entries
+            self._generations.update({k: e.info.generation for k, e in entries.items()})
+
+    def list_snapshots(self) -> tuple[SnapshotInfo, ...]:
+        with self._lock:
+            if self._directory_stamp is None:
+                raise SnapshotError("snapshot_unavailable")
+            self._check_inventory(self._directory_stamp, self._manifest, self._entries)
+            return tuple(entry.info for entry in self._entries.values())
+
+    def _checked(self, snapshot_id: str, generation: int) -> _Entry:
+        if not _reference(snapshot_id, generation):
+            raise SnapshotError("snapshot_invalid")
+        with self._lock, _directory(self._root) as (fd, directory):
+            entry = self._entries.get(snapshot_id)
+            if (
+                entry is None
+                or entry.info.generation != generation
+                or directory != self._directory_stamp
+                or _manifest(fd) != self._manifest
+            ):
+                raise SnapshotError("snapshot_stale")
+            _inventory(
+                fd, {_MANIFEST, *(_filename(e.info) for e in self._entries.values())}
+            )
+            if _verify(fd, _filename(entry.info), entry.digest) != entry.stamp:
+                raise SnapshotError("snapshot_stale")
+            return entry
+
+    def validate(self, snapshot_id: str, generation: int) -> SnapshotInfo:
+        return self._checked(snapshot_id, generation).info
+
+    def fingerprint(self, snapshot_id: str, generation: int) -> str:
+        """Server-only evidence for durable bindings. Never serialize to clients."""
+        return self._checked(snapshot_id, generation).digest
+
+    @contextmanager
+    def open_readonly(
+        self, snapshot_id: str, generation: int, *, expected_sha256: str | None = None
+    ) -> Iterator[sqlite3.Connection]:
+        """Internal worker scope. The connection and transaction never leave it."""
+        entry = self._checked(snapshot_id, generation)
+        if expected_sha256 is not None and (
+            type(expected_sha256) is not str or expected_sha256 != entry.digest
+        ):
+            raise SnapshotError("snapshot_stale")
+        with closing(
+            _connect(self._root, entry, inspect=False, deadline=monotonic() + 5)
+        ) as connection:
+            if self._checked(snapshot_id, generation) != entry:
+                raise SnapshotError("snapshot_stale")
+            yield connection
+            self.validate(snapshot_id, generation)

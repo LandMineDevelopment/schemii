@@ -1,0 +1,15 @@
+"""Fixed diagnostics for snapshot operators. Never include file or driver details."""
+
+
+class SnapshotError(RuntimeError):
+    _MESSAGES = {
+        "sqlite_unavailable": "Install a SQLite runtime with the required read controls.",
+        "snapshot_unavailable": "Check the snapshot mount, ownership and read permissions.",
+        "snapshot_invalid": "Check the manifest and provision a clean offline SQLite backup.",
+        "snapshot_limit": "Reduce the snapshot size, count or validation workload.",
+        "snapshot_stale": "The snapshot changed. Verify and bind a new generation.",
+    }
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(self._MESSAGES[code])
