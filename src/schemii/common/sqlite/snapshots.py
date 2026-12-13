@@ -10,7 +10,7 @@ It must install execution policy before reads and revalidate before delivery.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
@@ -21,7 +21,7 @@ import re
 import stat
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, BinaryIO, Literal
+from typing import TYPE_CHECKING, Literal
 import unicodedata
 
 from .errors import SnapshotError
@@ -176,8 +176,60 @@ def _directory(root: Path) -> Iterator[tuple[int, _Stamp]]:
         raise SnapshotError("snapshot_unavailable") from None
 
 
+@dataclass
+class _Descriptor:
+    fd: int
+    users: int = 0
+    deferred: list[int] = field(default_factory=list)
+
+
+# POSIX record locks belong to the process. Closing *any* descriptor for a
+# database can drop SQLite's locks, including those of another registry.
+# Share one verification descriptor per inode and use positional reads.
+_descriptors: dict[tuple[int, int], _Descriptor] = {}
+_descriptor_lock = Lock()
+
+
 @contextmanager
-def _file(fd: int, name: str, limit: int) -> Iterator[tuple[BinaryIO, _Stamp]]:
+def _descriptor(directory: int, name: str, stamp: _Stamp) -> Iterator[int]:
+    key = stamp.device, stamp.inode
+    with _descriptor_lock:
+        shared = _descriptors.get(key)
+        if shared is None:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            raw = os.open(name, flags, dir_fd=directory)
+            try:
+                actual = os.fstat(raw)
+            except BaseException:
+                os.close(raw)
+                raise
+            identity = actual.st_dev, actual.st_ino
+            if identity != key:
+                # A swap between stat and open may have selected a live peer.
+                peer = _descriptors.get(identity)
+                if peer is None:
+                    os.close(raw)
+                else:
+                    peer.deferred.append(raw)
+                raise SnapshotError("snapshot_stale")
+            shared = _descriptors[key] = _Descriptor(raw)
+        shared.users += 1
+    try:
+        yield shared.fd
+    finally:
+        with _descriptor_lock:
+            shared.users -= 1
+            if not shared.users:
+                del _descriptors[key]
+                os.close(shared.fd)
+                for raw in shared.deferred:
+                    os.close(raw)
+
+
+@contextmanager
+def _file(
+    fd: int, name: str, limit: int, lifetime: ExitStack | None = None
+) -> Iterator[tuple[int, _Stamp]]:
     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
     if (
         not stat.S_ISREG(info.st_mode)
@@ -189,21 +241,23 @@ def _file(fd: int, name: str, limit: int) -> Iterator[tuple[BinaryIO, _Stamp]]:
     if info.st_size > limit:
         raise SnapshotError("snapshot_limit")
     stamp = _Stamp.of(info)
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
-        if _Stamp.of(os.fstat(stream.fileno())) != stamp:
+    with ExitStack() as local:
+        # A reader retains its reference until after its SQLite connection
+        # closes. Standalone checks only need it for the duration of this read.
+        raw = (lifetime or local).enter_context(_descriptor(fd, name, stamp))
+        if _Stamp.of(os.fstat(raw)) != stamp:
             raise SnapshotError("snapshot_stale")
-        yield stream, stamp
+        yield raw, stamp
         if (
-            _Stamp.of(os.fstat(stream.fileno())) != stamp
+            _Stamp.of(os.fstat(raw)) != stamp
             or _Stamp.of(os.stat(name, dir_fd=fd, follow_symlinks=False)) != stamp
         ):
             raise SnapshotError("snapshot_stale")
 
 
 def _manifest(fd: int) -> tuple[bytes, _Stamp]:
-    with _file(fd, _MANIFEST, _MAX_MANIFEST) as (stream, stamp):
-        data = stream.read(stamp.size + 1)
+    with _file(fd, _MANIFEST, _MAX_MANIFEST) as (raw, stamp):
+        data = os.pread(raw, stamp.size + 1, 0)
         if len(data) != stamp.size:
             raise SnapshotError("snapshot_stale")
         return data, stamp
@@ -220,9 +274,11 @@ def _inventory(fd: int, names: set[str]) -> None:
         raise SnapshotError("snapshot_unavailable")
 
 
-def _verify(fd: int, name: str, digest: str) -> _Stamp:
-    with _file(fd, name, _MAX_FILE) as (stream, stamp):
-        header = stream.read(100)
+def _verify(
+    fd: int, name: str, digest: str, lifetime: ExitStack | None = None
+) -> _Stamp:
+    with _file(fd, name, _MAX_FILE, lifetime) as (raw, stamp):
+        header = os.pread(raw, 100, 0)
         # A WAL-mode database with missing sidecars is still not an offline backup.
         if (
             len(header) != 100
@@ -231,13 +287,13 @@ def _verify(fd: int, name: str, digest: str) -> _Stamp:
         ):
             raise SnapshotError("snapshot_invalid")
         actual = hashlib.sha256(header)
-        remaining = stamp.size - len(header)
-        while remaining > 0:
-            chunk = stream.read(min(remaining, 1024 * 1024))
+        offset = len(header)
+        while offset < stamp.size:
+            chunk = os.pread(raw, min(stamp.size - offset, 1024 * 1024), offset)
             if not chunk:
                 raise SnapshotError("snapshot_stale")
             actual.update(chunk)
-            remaining -= len(chunk)
+            offset += len(chunk)
         if actual.hexdigest() != digest:
             raise SnapshotError("snapshot_stale")
         return stamp
@@ -375,15 +431,18 @@ class SnapshotRegistry:
         for info, digest in records:
             key = info.snapshot_id
             name = _filename(info)
-            stamp = _verify(fd, name, digest)
-            entry = _Entry(info, digest, stamp)
-            if (stamp.device, stamp.inode) in identities:
-                raise SnapshotError("snapshot_invalid")
-            identities.add((stamp.device, stamp.inode))
-            reused = info.generation <= self._generations.get(key, 0)
-            if reused and entry != self._entries.get(key):
-                raise SnapshotError("snapshot_stale")
-            with closing(_connect(self._root, entry, inspect=True, deadline=deadline)):
+            with ExitStack() as lifetime:
+                stamp = _verify(fd, name, digest, lifetime)
+                entry = _Entry(info, digest, stamp)
+                if (stamp.device, stamp.inode) in identities:
+                    raise SnapshotError("snapshot_invalid")
+                identities.add((stamp.device, stamp.inode))
+                reused = info.generation <= self._generations.get(key, 0)
+                if reused and entry != self._entries.get(key):
+                    raise SnapshotError("snapshot_stale")
+                lifetime.callback(
+                    _connect(self._root, entry, inspect=True, deadline=deadline).close
+                )
                 if _verify(fd, name, digest) != stamp:
                     raise SnapshotError("snapshot_stale")
             entries[key] = entry
@@ -432,7 +491,9 @@ class SnapshotRegistry:
             self._check_inventory(self._directory_stamp, self._manifest, self._entries)
             return tuple(entry.info for entry in self._entries.values())
 
-    def _checked(self, snapshot_id: str, generation: int) -> _Entry:
+    def _checked(
+        self, snapshot_id: str, generation: int, lifetime: ExitStack | None = None
+    ) -> _Entry:
         if not _reference(snapshot_id, generation):
             raise SnapshotError("snapshot_invalid")
         with self._lock, _directory(self._root) as (fd, directory):
@@ -447,7 +508,10 @@ class SnapshotRegistry:
             _inventory(
                 fd, {_MANIFEST, *(_filename(e.info) for e in self._entries.values())}
             )
-            if _verify(fd, _filename(entry.info), entry.digest) != entry.stamp:
+            if (
+                _verify(fd, _filename(entry.info), entry.digest, lifetime)
+                != entry.stamp
+            ):
                 raise SnapshotError("snapshot_stale")
             return entry
 
@@ -463,14 +527,16 @@ class SnapshotRegistry:
         self, snapshot_id: str, generation: int, *, expected_sha256: str | None = None
     ) -> Iterator[sqlite3.Connection]:
         """Internal worker scope. The connection and transaction never leave it."""
-        entry = self._checked(snapshot_id, generation)
-        if expected_sha256 is not None and (
-            type(expected_sha256) is not str or expected_sha256 != entry.digest
-        ):
-            raise SnapshotError("snapshot_stale")
-        with closing(
-            _connect(self._root, entry, inspect=False, deadline=monotonic() + 5)
-        ) as connection:
+        with ExitStack() as lifetime:
+            entry = self._checked(snapshot_id, generation, lifetime)
+            if expected_sha256 is not None and (
+                type(expected_sha256) is not str or expected_sha256 != entry.digest
+            ):
+                raise SnapshotError("snapshot_stale")
+            connection = _connect(
+                self._root, entry, inspect=False, deadline=monotonic() + 5
+            )
+            lifetime.callback(connection.close)
             if self._checked(snapshot_id, generation) != entry:
                 raise SnapshotError("snapshot_stale")
             yield connection

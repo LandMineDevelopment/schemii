@@ -1,13 +1,16 @@
 """Only disposable, offline databases. No application wiring or live services."""
 
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import hashlib
 import json
+from multiprocessing import get_context
 import os
 from pathlib import Path
 import sqlite3
 import sys
+from threading import Event
 
 import pytest
 
@@ -149,6 +152,120 @@ def test_exclusive_lock_reports_busy_and_same_generation_recovers(root):
         writer.rollback()
     with registry.open_readonly(_KEY, 1, expected_sha256=item["sha256"]) as db:
         assert db.execute("SELECT * FROM items").fetchone() == ("A",)
+
+
+def _writer_process(path, channel):
+    with channel, closing(sqlite3.connect(path, timeout=0)) as db:
+        while channel.recv():
+            try:
+                db.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorname", None) != "SQLITE_BUSY":
+                    raise
+                channel.send(False)
+            else:
+                db.rollback()
+                channel.send(True)
+
+
+@pytest.fixture
+def can_write(root):
+    # Only a separate process tests the actual OS locks. Open the writer
+    # before sealing the file, and never change its contents or permissions again.
+    _publish(root)
+    path = _database(root)
+    path.chmod(0o600)
+    context = get_context("spawn")
+    parent, child = context.Pipe()
+    writer = context.Process(target=_writer_process, args=(path, child))
+    writer.start()
+    child.close()
+
+    def probe():
+        parent.send(True)
+        assert parent.poll(5)
+        return parent.recv()
+
+    try:
+        assert probe()
+        path.chmod(0o440)
+        yield probe
+    finally:
+        parent.send(False)
+        parent.close()
+        writer.join(5)
+        assert writer.exitcode == 0
+
+
+def test_shared_lock_lasts_until_the_final_reader_closes(root, can_write):
+    registry = SnapshotRegistry(root)
+    with registry.open_readonly(_KEY, 1) as first:
+        assert first.in_transaction
+        assert not can_write()
+        other = SnapshotRegistry(root)
+        with other.open_readonly(_KEY, 1) as second:
+            assert second.in_transaction
+            assert not can_write()
+            for active in (registry, other):
+                active.validate(_KEY, 1)
+                active.fingerprint(_KEY, 1)
+                active.list_snapshots()
+                active.refresh()
+                assert not can_write()
+        assert not can_write()
+    assert can_write()
+    assert not snapshots._descriptors
+
+
+def test_other_worker_keeps_lock_on_early_reader_failure(root, can_write):
+    registry = SnapshotRegistry(root)
+    opened, release = Event(), Event()
+
+    def worker():
+        other = SnapshotRegistry(root)
+        with other.open_readonly(_KEY, 1) as db:
+            opened.set()
+            assert release.wait(5)
+            assert db.execute("SELECT * FROM items").fetchone() == ("A",)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with pytest.raises(RuntimeError, match="interrupted"):
+                with registry.open_readonly(_KEY, 1):
+                    job = pool.submit(worker)
+                    assert opened.wait(5)
+                    raise RuntimeError("interrupted")
+            registry.validate(_KEY, 1)
+            assert not can_write()
+        finally:
+            release.set()
+        job.result(timeout=5)
+    assert can_write()
+    assert not snapshots._descriptors
+
+
+def test_file_substitution_cannot_unlock_an_active_peer(root, can_write, monkeypatch):
+    registry = SnapshotRegistry(root)
+    original = os.open
+    swapped = []
+
+    def substitute(name, flags, **options):
+        if name == "manifest.json":
+            raw = original(_database(root).name, flags, **options)
+            swapped.append(raw)
+            return raw
+        return original(name, flags, **options)
+
+    with registry.open_readonly(_KEY, 1):
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", substitute)
+            with pytest.raises(SnapshotError) as error:
+                registry.list_snapshots()
+            assert error.value.code == "snapshot_stale"
+        assert not can_write()
+    with pytest.raises(OSError):
+        os.fstat(swapped[0])
+    assert can_write()
 
 
 @pytest.mark.parametrize(
