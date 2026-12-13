@@ -49,7 +49,10 @@ def test_cancelled_startup_cannot_replace_the_new_turn_or_lose_its_stop(monkeypa
             resume.set()
             old.result(timeout=3)
             assert repo.external_session_id(owner, chat.id) == second.id
-            assert service.stream(owner, chat.id) == {"turnId": second.id, "text": "Replacement"}
+            assert service.stream(owner, chat.id) == {
+                "turnId": second.id,
+                "text": "Replacement",
+            }
             service.cancel_turn(owner, chat.id, second.id)
             assert cancelled == [(owner, second.id)]
             assert not service._streams and service._stream_bytes == 0
@@ -61,7 +64,9 @@ def test_cancelled_startup_cannot_replace_the_new_turn_or_lose_its_stop(monkeypa
 
 
 def test_terminal_snapshot_never_includes_a_successor_prompt(monkeypatch):
-    owner, repo, chat, first, service, _ = setup_flow(lambda *args, **kwargs: PiReply("Answer", ()))
+    owner, repo, chat, first, service, _ = setup_flow(
+        lambda *args, **kwargs: PiReply("Answer", ())
+    )
     service.run_turn(owner, chat.id, first.id)
     observed, resume = Event(), Event()
     progress = repo.progress
@@ -74,7 +79,9 @@ def test_terminal_snapshot_never_includes_a_successor_prompt(monkeypatch):
 
     monkeypatch.setattr(repo, "progress", pause_after_observation)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        read = pool.submit(service.progress, owner, chat.id, 0, chat.revision, False, None, 0)
+        read = pool.submit(
+            service.progress, owner, chat.id, 0, chat.revision, False, None, 0
+        )
         try:
             assert observed.wait(3)
             second, _ = repo.create_turn(owner, chat.id, "New prompt", None, 4, 2, 100)
@@ -83,7 +90,9 @@ def test_terminal_snapshot_never_includes_a_successor_prompt(monkeypatch):
         page = read.result(timeout=3)
     assert page.status == "idle" and page.turn_id == first.id
     assert [message.text for message in page.messages] == ["Question", "Answer"]
-    latest = service.progress(owner, chat.id, page.next_sequence, chat.revision, True, None, 0)
+    latest = service.progress(
+        owner, chat.id, page.next_sequence, chat.revision, True, None, 0
+    )
     assert latest.status == "working" and latest.turn_id == second.id
     assert latest.messages[-1].text == "New prompt"
 
@@ -96,12 +105,26 @@ def waiting_for_approval(count=1, *, expired=False):
     repo.claim_turn(owner, chat.id, turn.id)
     expires = datetime.now(timezone.utc) + timedelta(days=-1 if expired else 1)
     proposals = [
-        repo.create_proposal(owner, chat.id, turn.id, "raw_sql_read", "data_read",
-                             "Check stock", {"sql": f"SELECT {i}"}, str(i) * 64,
-                             1, 0, False, expires, chat.revision)
+        repo.create_proposal(
+            owner,
+            chat.id,
+            turn.id,
+            "raw_sql_read",
+            "data_read",
+            "Check stock",
+            {"sql": f"SELECT {i}"},
+            str(i) * 64,
+            1,
+            0,
+            False,
+            expires,
+            chat.revision,
+        )
         for i in range(count)
     ]
-    repo.save_continuation(owner, chat.id, turn.id, {"pendingProposalIds": [p.id for p in proposals]})
+    repo.save_continuation(
+        owner, chat.id, turn.id, {"pendingProposalIds": [p.id for p in proposals]}
+    )
     repo.pause_turn(owner, chat.id, turn.id)
     service.run_turn = Mock(wraps=service.run_turn)
     app = FastAPI()
@@ -109,18 +132,32 @@ def waiting_for_approval(count=1, *, expired=False):
     install_api_error_handlers(app)
     app.state.ai_service = service
     app.dependency_overrides[get_current_principal] = lambda: Principal(
-        user_id=owner, authentication_source="local_prototype")
+        user_id=owner, authentication_source="local_prototype"
+    )
     return TestClient(app), owner, repo, chat, turn, proposals, service.run_turn
 
 
 def submit_approval(client, chat, proposals):
     path = f"/ai/chats/{chat.id}"
-    items = [{"expectedChatRevision": chat.revision, "expectedProposalRevision": p.revision,
-              "proposalDigest": p.digest, "confirmed": True} for p in proposals]
+    items = [
+        {
+            "expectedChatRevision": chat.revision,
+            "expectedProposalRevision": p.revision,
+            "proposalDigest": p.digest,
+            "confirmed": True,
+        }
+        for p in proposals
+    ]
     if len(items) == 1:
-        return client.post(f"{path}/proposals/{proposals[0].id}/executions", json=items[0])
-    return client.post(f"{path}/proposal-batch/executions", json={
-        "items": [dict(item, proposalId=p.id) for item, p in zip(items, proposals)]})
+        return client.post(
+            f"{path}/proposals/{proposals[0].id}/executions", json=items[0]
+        )
+    return client.post(
+        f"{path}/proposal-batch/executions",
+        json={
+            "items": [dict(item, proposalId=p.id) for item, p in zip(items, proposals)]
+        },
+    )
 
 
 @pytest.mark.parametrize("count", [1, 2], ids=["before-resume", "between-actions"])
@@ -137,7 +174,9 @@ def test_approval_remains_in_flight_until_the_request_hands_off(count, monkeypat
         assert release.wait(3)
         return result
 
-    monkeypatch.setattr("schemii.schemii.ai.reads.execute_batch", lambda *args: {"results": []})
+    monkeypatch.setattr(
+        "schemii.schemii.ai.reads.execute_batch", lambda *args: {"results": []}
+    )
     monkeypatch.setattr(repo, "finish_operation", pause_after_commit)
     with client, ThreadPoolExecutor(max_workers=1) as pool:
         request = pool.submit(submit_approval, client, chat, proposals)
@@ -145,7 +184,9 @@ def test_approval_remains_in_flight_until_the_request_hands_off(count, monkeypat
             assert finished.wait(3)
             page = client.get(path).json()
             assert page["status"] == "waiting_approval" and page["approvalInFlight"]
-            assert [p["status"] for p in page["proposals"]] == ["succeeded"] + ["pending"] * (count - 1)
+            assert [p["status"] for p in page["proposals"]] == ["succeeded"] + [
+                "pending"
+            ] * (count - 1)
             runner.assert_not_called()
         finally:
             release.set()
@@ -159,7 +200,9 @@ def test_approval_remains_in_flight_until_the_request_hands_off(count, monkeypat
 
 @pytest.mark.parametrize("count", [1, 2], ids=["single", "batch"])
 def test_expired_approval_keeps_turn_retryable_without_dispatch_or_execution(count):
-    client, owner, repo, chat, turn, proposals, runner = waiting_for_approval(count, expired=True)
+    client, owner, repo, chat, turn, proposals, runner = waiting_for_approval(
+        count, expired=True
+    )
     path = f"/ai/chats/{chat.id}"
     with client:
         result = submit_approval(client, chat, proposals)
@@ -169,7 +212,9 @@ def test_expired_approval_keeps_turn_retryable_without_dispatch_or_execution(cou
         assert not page.get("approvalInFlight")
         assert page["status"] == page["turnStatus"] == "waiting_approval"
         assert [p["status"] for p in page["proposals"]] == ["expired"] * count
-        assert [p["revision"] for p in page["proposals"]] == [p.revision + 1 for p in proposals]
+        assert [p["revision"] for p in page["proposals"]] == [
+            p.revision + 1 for p in proposals
+        ]
         assert all(repo.get_proposal(owner, chat.id, p.id) == p for p in proposals)
         assert client.post(f"{path}/continue").json() == {"resumed": True}
         assert client.post(f"{path}/continue").json() == {"resumed": False}
@@ -183,23 +228,35 @@ def test_postgres_snapshot_reads_expiry_without_writing_or_locking_proposals():
     connection.__enter__.return_value = connection
     cursor = connection.cursor.return_value.__enter__.return_value
     cursor.fetchone.return_value = {
-        "status": "waiting_approval", "turn_status": "waiting_approval", "changed_chat": None,
-        "turn_id": "turn_" + "a" * 32, "events": [], "error_message": None,
+        "status": "waiting_approval",
+        "turn_status": "waiting_approval",
+        "changed_chat": None,
+        "turn_id": "turn_" + "a" * 32,
+        "events": [],
+        "error_message": None,
     }
     repo = PostgresAiRepository(lambda: connection)
     repo.progress("alice", "chat", 0, 1, True, 100)
     setup, *queries = [call.args[0].strip() for call in cursor.execute.call_args_list]
     assert "REPEATABLE READ" in setup and "READ ONLY" in setup
     assert any("ai_proposals" in query for query in queries)
-    assert all(query.startswith("SELECT") and "FOR UPDATE" not in query for query in queries)
+    assert all(
+        query.startswith("SELECT") and "FOR UPDATE" not in query for query in queries
+    )
 
 
 def test_execution_cursor_skips_only_the_same_running_action_and_returns_resumed_receipt():
     client, owner, repo, chat, turn, proposals, runner = waiting_for_approval()
-    proposal, = proposals
+    (proposal,) = proposals
     operation, _, _ = repo.begin_operation(
-        owner, chat.id, proposal.id, proposal.revision, proposal.digest, chat.revision,
-        proposal.capability, datetime.now(timezone.utc),
+        owner,
+        chat.id,
+        proposal.id,
+        proposal.revision,
+        proposal.digest,
+        chat.revision,
+        proposal.capability,
+        datetime.now(timezone.utc),
     )
     path = f"/ai/chats/{chat.id}/activity?view=snapshot&revision={chat.revision}"
     cursor = f"{path}&executingProposalId={proposal.id}"
@@ -210,20 +267,31 @@ def test_execution_cursor_skips_only_the_same_running_action_and_returns_resumed
         tick = client.get(cursor).json()
         assert tick["status"] == "waiting_approval" and tick["turnId"] == turn.id
         assert tick["approvalInFlight"]
-        assert not {"messages", "proposals", "operations", "responses"}.intersection(tick)
-        assert "proposals" in client.get(f"{path}&executingProposalId=prop_{'a' * 32}").json()
+        assert not {"messages", "proposals", "operations", "responses"}.intersection(
+            tick
+        )
+        assert (
+            "proposals"
+            in client.get(f"{path}&executingProposalId=prop_{'a' * 32}").json()
+        )
         repo.finish_operation(owner, chat.id, operation.id, status="succeeded")
         repo.resume_turn(owner, chat.id, turn.id)
         resumed = client.get(cursor).json()
         assert resumed["status"] == "working"
-        assert resumed["operations"][0]["status"] == resumed["proposals"][0]["status"] == "succeeded"
+        assert (
+            resumed["operations"][0]["status"]
+            == resumed["proposals"][0]["status"]
+            == "succeeded"
+        )
 
 
 def test_dismissal_at_capacity_keeps_continue_guidance_in_waiting_turn_snapshot():
     client, owner, repo, chat, turn, proposals, runner = waiting_for_approval()
     path = f"/ai/chats/{chat.id}"
     for _ in range(2):
-        other = repo.create_chat(owner, chat.workspace_id, "Busy", "provider", "model", AiCapabilities())
+        other = repo.create_chat(
+            owner, chat.workspace_id, "Busy", "provider", "model", AiCapabilities()
+        )
         active, _ = repo.create_turn(owner, other.id, "Working", None, 4, 2, 100)
     with client:
         assert client.delete(f"{path}/proposals/{proposals[0].id}").status_code == 200
@@ -232,11 +300,16 @@ def test_dismissal_at_capacity_keeps_continue_guidance_in_waiting_turn_snapshot(
         assert page["status"] == page["turnStatus"] == "waiting_approval"
         assert page["approvalInFlight"] is False
         assert page["events"] == client.get(f"{path}/activity").json()["events"]
-        notice, = page["events"]
+        (notice,) = page["events"]
         assert notice["payload"]["code"] == "ai_capacity_reached"
         assert notice["payload"]["turnId"] == turn.id
         assert "Use Continue" in notice["payload"]["message"]
-        assert client.get(f"{path}/activity?view=progress&after={page['nextSequence']}").json()["events"] == []
+        assert (
+            client.get(
+                f"{path}/activity?view=progress&after={page['nextSequence']}"
+            ).json()["events"]
+            == []
+        )
         assert client.post(f"{path}/continue").status_code == 429
         runner.assert_not_called()
         repo.cancel_turn(owner, other.id, active.id)
