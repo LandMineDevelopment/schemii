@@ -87,14 +87,14 @@ def test_developer_route_inspection_derives_flow_objects_and_bounded_source(
     ]
     call_names = set(ordered_call_names)
     assert "InMemoryWorkspaceRepository.get" in call_names
-    assert "ConnectionService.use" in call_names
+    assert "ProductConnectionAccess.use_operation" in call_names
     assert "PsycopgPostgresGateway.introspect" in call_names
     assert "InMemoryWorkspaceRepository.update_layout" in call_names
     assert ordered_call_names.index("_workspaces") < ordered_call_names.index(
         "InMemoryWorkspaceRepository.get"
     )
     assert ordered_call_names.index("_connections") < ordered_call_names.index(
-        "ConnectionService.use"
+        "ProductConnectionAccess.use_operation"
     )
     assert {
         objects[item]["qualname"] for item in layout["requestObjectIds"]

@@ -170,6 +170,7 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
     from schemii.common.auth.routes import AccountProvision, RoleAccess
     from schemii.common.auth.service import AuthService, password_matches
     from schemii.common.connections.models import PostgresConnectionCreate
+    from schemii.common.connections.operations import TargetChangedError, TargetOperation
     from schemii.schemii.workspaces.models import WorkspaceCreateRecord
 
     owned_services = services is None
@@ -263,7 +264,11 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
                     ),
                 )
             )
-        with services.connections.use(owner, connection.id) as resolved:
+        access = services.connections.for_product("schemii")
+        with access.use_operation(
+            owner, connection.id, TargetOperation.TEST_CONNECTION, services.postgres
+        ) as probe:
+            resolved = probe.connection
             if (
                 any(
                     getattr(resolved, key) != target[key]
@@ -281,12 +286,20 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
                 raise DemoError(
                     "The saved demo database credential changed; it was not replaced."
                 )
-            tested = services.postgres.test_connection(resolved)
+            binding = probe.binding
+            tested = probe.backend.test_connection()
             if not tested.ok or tested.database != target["database"]:
                 raise DemoError(
                     "The demo database connection did not pass its readiness check."
                 )
-            catalog = services.postgres.introspect(resolved, "bookstore")
+        with access.use_operation(
+            owner, connection.id, TargetOperation.INSPECT_CATALOG, services.postgres,
+            expected=binding,
+        ) as inspection:
+            catalog = inspection.backend.introspect("bookstore")
+            access.check_operation(
+                owner, connection.id, TargetOperation.INSPECT_CATALOG, expected=binding,
+            )
             if (
                 catalog.database != target["database"]
                 or catalog.namespace != "bookstore"
@@ -314,7 +327,7 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
                         database=target["database"],
                         namespace="bookstore",
                     ),
-                    resolved.revision,
+                    inspection.binding,
                     catalog,
                 )
             if (
@@ -335,6 +348,8 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
                 "namespace": "bookstore",
             }
         )
+    except TargetChangedError as error:
+        raise DemoError("The saved demo connection changed during setup; it was not replaced.") from error
     finally:
         if owned_services:
             services.metadata.close()

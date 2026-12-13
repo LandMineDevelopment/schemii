@@ -408,12 +408,12 @@ def test_system_inspection_joins_routes_services_repositories_and_gateway_calls(
     layout_targets = {
         objects[call["objectId"]]["qualname"]: call for call in layout_calls
     }
-    assert "ConnectionService.use" in layout_targets
+    assert "ProductConnectionAccess.use_operation" in layout_targets
     assert "PsycopgPostgresGateway.introspect" in layout_targets
     assert "InMemoryWorkspaceRepository.update_layout" in layout_targets
     assert "with" in {
         context["kind"]
-        for context in layout_targets["ConnectionService.use"]["contexts"]
+        for context in layout_targets["ProductConnectionAccess.use_operation"]["contexts"]
     }
     assert "finally" in {
         context["kind"]

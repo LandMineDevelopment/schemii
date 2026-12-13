@@ -13,10 +13,14 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
-from schemii.common.connections.service import ConnectionService
+from schemii.common.auth.service import AuthService
+from schemii.common.backends import BackendRegistry
+from schemii.common.connections.models import PostgresConnectionUpdate, SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.store import ConnectionNotFoundError, InMemoryConnectionRepository
 from schemii.common.metadata.factory import MetadataRepositories
 from schemii.common.metadata.models import Principal, get_current_principal
+from schemii.common.postgres.adapter import PostgresAdapter
 from schemii.common.postgres.errors import (
     PostgresCatalogValidationError,
     PostgresCommitUncertainError,
@@ -49,6 +53,8 @@ from schemii.schemii.migrations.models import (
     MigrationExecutionCreate,
     MigrationPlan,
     MigrationPlanCreate,
+    MigrationReconciliationRequest,
+    MigrationStep,
 )
 from schemii.schemii.migrations.repository import (
     ExecutionWork,
@@ -57,6 +63,7 @@ from schemii.schemii.migrations.repository import (
     MigrationNotFoundError,
     PlanAuthority,
     PlanRecord,
+    PostgresMigrationRepository,
 )
 from schemii.schemii.migrations.service import MigrationService, MigrationServiceError
 from schemii.schemii.migrations.worker import MigrationExecutionWorker
@@ -69,6 +76,8 @@ from schemii.schemii.workspaces.store import (
     WorkspaceMutationBlockedError,
     WorkspaceNotFoundError,
 )
+from tests.test_schemii_managed_background_connections import _revoke, _user
+from tests.test_workspace_operations import VersionedAdapter, workspace_connections
 
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -204,6 +213,7 @@ class _WorkspaceRepository:
     ) -> None:
         self.revision = revision
         self.connection_id = connection_id
+        self.connection_owner_id = OWNER_ID
         self.database = database
         self.namespace = namespace
 
@@ -212,6 +222,7 @@ class _WorkspaceRepository:
         return SimpleNamespace(
             revision=self.revision,
             connection_id=self.connection_id,
+            connection_owner_id=self.connection_owner_id,
             database=self.database,
             namespace=self.namespace,
             import_summary=SimpleNamespace(complete=True),
@@ -269,15 +280,8 @@ class _ConcurrentDesignRepository:
         raise AssertionError("a concurrent desired design must be preserved")
 
 
-class _Connections:
-    def for_product(self, product: str) -> "_Connections":
-        assert product == "schemii"
-        return self
-
-    @contextmanager
-    def use(self, owner_id: str, connection_id: str) -> Iterator[Any]:
-        assert (owner_id, connection_id) == (OWNER_ID, CONNECTION_ID)
-        yield SimpleNamespace(revision=1, database="analytics")
+def _connections():
+    return workspace_connections(OWNER_ID, CONNECTION_ID).for_product("schemii")
 
 
 class _UncertainGateway:
@@ -439,6 +443,7 @@ def _seed_baseline(
     repository: InMemoryMigrationRepository,
     *,
     workspace_id: str = WORKSPACE_ID,
+    connection_owner_id: str = OWNER_ID,
     catalog: Any | None = None,
     content: SchemiiDesignContent | None = None,
 ) -> Any:
@@ -449,6 +454,7 @@ def _seed_baseline(
         owner_id=OWNER_ID,
         workspace_id=workspace_id,
         connection_id=CONNECTION_ID,
+        connection_owner_id=connection_owner_id,
         connection_revision=1,
         database="analytics",
         namespace="public",
@@ -499,7 +505,7 @@ def _service(
         _store_plan(active_repository)
     service = MigrationService(
         repository=active_repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=gateway,
         workspaces=_WorkspaceRepository(),
         designs=designs,
@@ -566,7 +572,7 @@ def test_submission_only_reserves_and_duplicate_authorization_is_idempotent() ->
     gateway = _UncertainGateway()
     service = MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=gateway,
         workspaces=_WorkspaceRepository(),
         designs=designs,
@@ -629,7 +635,7 @@ def test_worker_service_error_before_target_start_is_durably_terminal() -> None:
     gateway = _UncertainGateway()
     service = MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=gateway,
         workspaces=_MissingWorkspaceRepository(),
         designs=designs,
@@ -657,7 +663,7 @@ def test_required_empty_table_is_rechecked_and_reported_before_ddl() -> None:
     gateway = _PreconditionGateway()
     service = MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=gateway,
         workspaces=_WorkspaceRepository(),
         designs=designs,
@@ -741,21 +747,23 @@ def _conversion_review(
 def test_review_reuses_conversion_connection_but_rechecks_authority_and_rolls_back(
     monkeypatch: pytest.MonkeyPatch, failure: str | None,
 ) -> None:
-    from tests.test_postgres_gateway import resolved_connection
+    access = _connections()
+    original_check = access.check_operation
+    checks_between_queries = []
 
-    target = resolved_connection().model_copy(update={"id": CONNECTION_ID, "owner_id": OWNER_ID})
+    def check(*args, **kwargs):
+        current = original_check(*args, **kwargs)
+        if cursor.execute.call_count == 1 and failure != "rollback":
+            checks_between_queries.append(args)
+            if failure == "revoked":
+                raise ConnectionNotFoundError()
+            if failure == "revision":
+                return replace(current, identity=replace(current.identity, revision=2))
+            if failure == "owner":
+                return replace(current, identity=replace(current.identity, owner_id="other"))
+        return current
 
-    @contextmanager
-    def use(*_args: Any) -> Iterator[Any]:
-        yield target
-
-    access = SimpleNamespace(use=use, get=MagicMock(return_value=target))
-    if failure == "revision":
-        access.get.return_value = target.model_copy(update={"revision": 2})
-    elif failure == "owner":
-        access.get.return_value = target.model_copy(update={"owner_id": "other"})
-    elif failure == "revoked":
-        access.get.side_effect = ConnectionNotFoundError()
+    monkeypatch.setattr(access, "check_operation", check)
     connect = MagicMock()
     gateway = PsycopgPostgresGateway(connect_factory=connect)
     database = connect.return_value
@@ -782,7 +790,7 @@ def test_review_reuses_conversion_connection_but_rechecks_authority_and_rolls_ba
         assert not plan.apply_capable and "private row" not in plan.model_dump_json()
     connect.assert_called_once()
     if failure != "rollback":
-        access.get.assert_called_once_with(OWNER_ID, CONNECTION_ID)
+        assert checks_between_queries == [(OWNER_ID, CONNECTION_ID, TargetOperation.MIGRATION_REVIEW)]
     assert cursor.execute.call_count == database.rollback.call_count == (1 if failure else 2)
     database.commit.assert_not_called()
     database.close.assert_called_once()
@@ -790,17 +798,14 @@ def test_review_reuses_conversion_connection_but_rechecks_authority_and_rolls_ba
 
 
 def test_conversion_batch_releases_capacity_before_handing_off_owner_lock(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tests.test_postgres_gateway import resolved_connection
-
-    target = resolved_connection().model_copy(update={"id": CONNECTION_ID, "owner_id": OWNER_ID})
-    profiles = SimpleNamespace(get=lambda *_: target, resolve=lambda *_: target)
-    access = ConnectionService(profiles, ()).for_product("schemii")
+    access = _connections()
+    target = access._connections._repository.resolve(OWNER_ID, CONNECTION_ID)
     full, cancelled, handoff, peer_acquired = Event(), Event(), Event(), Event()
-    use = access.use
+    use = access.use_operation
 
     @contextmanager
-    def ordered_use(*args: str) -> Iterator[Any]:
-        with use(*args) as connection:
+    def ordered_use(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        with use(*args, **kwargs) as connection:
             if handoff.is_set():
                 peer_acquired.set()
             yield connection
@@ -810,7 +815,7 @@ def test_conversion_batch_releases_capacity_before_handing_off_owner_lock(monkey
             handoff.set()
             assert peer_acquired.wait(1)
 
-    monkeypatch.setattr(access, "use", ordered_use)
+    monkeypatch.setattr(access, "use_operation", ordered_use)
 
     def connect(**_kwargs: Any) -> Any:
         db = MagicMock()
@@ -1094,7 +1099,7 @@ def test_committed_sync_advances_baseline_without_overwriting_newer_design() -> 
     )
     service = MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=_SuccessfulGateway(),
         workspaces=_WorkspaceRepository(),
         designs=designs,
@@ -1156,7 +1161,7 @@ def test_workspace_lifecycle_stays_blocked_until_committed_sync_is_resolved() ->
     plan = _store_plan(repository, workspace_id=workspace.id)
     MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=_SuccessfulGateway(),
         workspaces=workspaces,
         designs=designs,
@@ -1323,7 +1328,7 @@ def test_layout_save_after_reservation_does_not_invalidate_target_authority() ->
     gateway = _SuccessfulGateway()
     service = MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=gateway,
         workspaces=workspaces,
         designs=designs,
@@ -1361,7 +1366,7 @@ def test_target_change_after_reservation_fails_before_target_io() -> None:
     _store_plan(repository)
     service = MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=gateway,
         workspaces=workspaces,
         designs=designs,
@@ -1387,7 +1392,7 @@ def test_plan_creation_ignores_presentation_only_workspace_revision() -> None:
     _seed_baseline(repository)
     service = MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=gateway,
         workspaces=_WorkspaceRepository(revision=4),
         designs=designs,
@@ -1414,7 +1419,7 @@ def test_plan_creation_rejects_an_imported_workspace_without_its_atomic_baseline
     designs = _DesignRepository(design_fingerprint(design), content=design)
     service = MigrationService(
         repository=InMemoryMigrationRepository(designs),
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=gateway,
         workspaces=_WorkspaceRepository(),
         designs=designs,
@@ -1600,7 +1605,7 @@ def test_unsupported_object_transition_cannot_reserve_execution(
     gateway = Gateway()
     service = MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=gateway,
         workspaces=_WorkspaceRepository(),
         designs=designs,
@@ -1672,7 +1677,7 @@ def test_plan_creation_uses_exact_table_emptiness_for_required_columns(
     gateway = _PlanningEmptinessGateway(catalog, is_empty=is_empty)
     service = MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=gateway,
         workspaces=_WorkspaceRepository(),
         designs=designs,
@@ -1749,7 +1754,7 @@ def test_physical_column_reorder_is_optional_and_only_defaults_for_empty_tables(
     gateway = _PlanningEmptinessGateway(catalog, is_empty=is_empty)
     service = MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=gateway,
         workspaces=_WorkspaceRepository(),
         designs=designs,
@@ -1834,7 +1839,7 @@ def test_drift_reconciliation_is_blocked_by_unsettled_execution(
     repository.create_plan(drift_plan)
     MigrationService(
         repository=repository,
-        connection_access=_Connections(),
+        connection_access=_connections(),
         postgres=_SuccessfulGateway(),
         workspaces=workspaces,
         designs=designs,
@@ -1931,7 +1936,7 @@ def test_http_submission_returns_202_while_target_io_is_blocked() -> None:
     application = create_app(
         ApplicationServices(
             metadata=MetadataRepositories(connections=InMemoryConnectionRepository()),
-            connections=_Connections(),
+            connections=workspace_connections(OWNER_ID, CONNECTION_ID),
             postgres=gateway,
             workspaces=_WorkspaceRepository(),
             designs=service._designs,
@@ -1980,7 +1985,7 @@ def test_durable_composition_never_silently_uses_memory_migrations() -> None:
             storage="postgresql",
             durable=True,
         ),
-        connections=_Connections(),
+        connections=workspace_connections(OWNER_ID, CONNECTION_ID),
         postgres=_SuccessfulGateway(),
         workspaces=_WorkspaceRepository(),
         designs=designs,
@@ -1992,3 +1997,218 @@ def test_durable_composition_never_silently_uses_memory_migrations() -> None:
         match="Durable application services require an explicit durable migration repository",
     ):
         create_app(services)
+
+
+def _review(service):
+    return service.create_plan(
+        OWNER_ID, WORKSPACE_ID,
+        MigrationPlanCreate(expected_workspace_revision=1, expected_design_revision=1),
+    )
+
+
+def test_review_binding_survives_storage_and_rejects_replaced_generation(monkeypatch):
+    gateway = _SuccessfulGateway()
+    service, repository = _service(gateway)
+    connections = service._connections._connections
+    connections.backends = BackendRegistry({"postgresql": VersionedAdapter})
+    review = _review(service)
+    record = repository.get_plan(OWNER_ID, review.id)
+    durable = PostgresMigrationRepository(lambda: pytest.fail("unexpected metadata I/O"))
+    document = durable._authority_document(record.authority)
+    assert "fixture-only" not in durable._json_dump(document)
+    assert "targetBinding" not in review.model_dump_json(by_alias=True)
+    loaded = durable._plan({
+        "owner_id": OWNER_ID, "baseline_id": record.baseline_id, "status": review.status,
+        "review_document": review.model_dump_json(), "authority_document": durable._json_dump(document),
+    })
+    assert loaded.authority.target_binding == record.authority.target_binding
+    assert loaded.authority.target_binding.identity.resource.generation == 1
+    repository.create_plan(loaded)
+    service.create_execution(OWNER_ID, review.id, _request(review_digest=review.review_digest))
+    monkeypatch.setattr(VersionedAdapter, "generation", 2)
+    with pytest.raises(MigrationServiceError) as denied:
+        service.get_plan(OWNER_ID, review.id)
+    assert denied.value.code == "connection_changed"
+    work = service.execution_coordinator.claim_next(WORKER_ID)
+    assert work is not None
+    terminal = service.execution_coordinator.process(work)
+    assert (terminal.status, terminal.error_code) == ("failed", "connection_changed")
+    assert gateway.introspection_calls == 1 and gateway.execution_calls == 0
+
+
+@pytest.mark.parametrize("operation", [TargetOperation.MIGRATION_REVIEW, TargetOperation.MIGRATION_APPLY])
+def test_disabled_migration_operation_cannot_enter_gateway_or_queue(monkeypatch, operation):
+    gateway = _SuccessfulGateway()
+    service, repository = _service(gateway)
+    monkeypatch.setattr(PostgresAdapter, "operations", PostgresAdapter.operations - {operation})
+    with pytest.raises(MigrationServiceError) as denied:
+        if operation is TargetOperation.MIGRATION_REVIEW:
+            _review(service)
+        else:
+            service.create_execution(OWNER_ID, PLAN_ID, _request())
+    assert denied.value.code == "target_operation_unsupported"
+    assert gateway.introspection_calls == gateway.execution_calls == 0
+    assert not repository.list_executions(OWNER_ID, WORKSPACE_ID, 1)
+
+
+def _managed_review(gateway, *, clock=lambda: NOW):
+    connections = workspace_connections(SCHEMII_CONNECTION_OWNER_ID, CONNECTION_ID)
+    auth = AuthService(enabled=True, setup_token="unused")
+    connections.set_authority(auth)
+    with auth.store.transaction(write=True) as state:
+        state["users"][OWNER_ID] = _user(OWNER_ID)
+        state["roles"]["readers"] = dict(
+            id="readers", name="Readers", capabilities=["schemii:access"],
+            user_ids=[OWNER_ID], dashboards=[], connections=[dict(
+                owner_id=SCHEMII_CONNECTION_OWNER_ID,
+                connection_id=CONNECTION_ID, allow_authoring=True,
+            )],
+        )
+    designs = _DesignRepository(design_fingerprint(SchemiiDesignContent()))
+    repository = InMemoryMigrationRepository(designs)
+    _seed_baseline(repository, connection_owner_id=SCHEMII_CONNECTION_OWNER_ID)
+    workspaces = _WorkspaceRepository()
+    workspaces.connection_owner_id = SCHEMII_CONNECTION_OWNER_ID
+    service = MigrationService(
+        repository=repository, connection_access=connections.for_product("schemii"),
+        postgres=gateway, workspaces=workspaces, designs=designs, clock=clock,
+    )
+    review = _review(service)
+    return service, repository, auth, review
+
+
+@pytest.mark.parametrize("when", ["reservation", "queue", "writer_lock", "commit"])
+def test_managed_apply_reauthorizes_after_waits_and_rolls_back(monkeypatch, when):
+    from tests.test_postgres_gateway import FakeConnection, _migration_target
+
+    gateway, factory, _ = _migration_target()
+    monkeypatch.setattr(gateway, "_introspect_connection", lambda *_: _catalog())
+    service, repository, auth, review = _managed_review(gateway)
+    record = repository.get_plan(OWNER_ID, review.id)
+    step = MigrationStep(
+        index=1, object_kind="table", object_path="table", operation="check",
+        sql="/* reviewed */ SELECT 1", destructive=False, requires_lock=True,
+    )
+    repository.create_plan(replace(record, plan=review.model_copy(update={"steps": [step]})))
+    request = _request(review_digest=review.review_digest)
+    before = len(factory.connections)
+    if when == "reservation":
+        @contextmanager
+        def claim(*_):
+            _revoke(auth)
+            yield
+
+        repository.set_workspace_claim_guard(claim)
+        with pytest.raises(MigrationServiceError) as denied:
+            service.create_execution(OWNER_ID, review.id, request)
+        assert denied.value.code == "connection_not_found"
+        assert not repository.list_executions(OWNER_ID, WORKSPACE_ID, 1)
+        assert len(factory.connections) == before
+        return
+
+    service.create_execution(OWNER_ID, review.id, request)
+    if when == "queue":
+        _revoke(auth)
+    rows_for = FakeConnection.rows_for
+
+    def revoke_after_wait(connection, query):
+        if (when == "writer_lock" and "pg_advisory_xact_lock" in query) or (
+            when == "commit" and query == step.sql
+        ):
+            _revoke(auth)
+        return rows_for(connection, query)
+
+    monkeypatch.setattr(FakeConnection, "rows_for", revoke_after_wait)
+    work = service.execution_coordinator.claim_next(WORKER_ID)
+    assert work is not None
+    terminal = service.execution_coordinator.process(work)
+    assert (terminal.status, terminal.commit_outcome) == ("failed", "rolled_back")
+    assert terminal.error_code == "connection_not_found"
+    assert service.execution_coordinator.claim_next(WORKER_ID) is None
+    if when == "queue":
+        assert len(factory.connections) == before
+    else:
+        execution = factory.connections[-1]
+        assert execution.closed and execution.rollbacks == 1 and execution.commits == 0
+        assert any(query == step.sql for query, _ in execution.executed) == (when == "commit")
+    assert gateway.observation_snapshot()["ordinary"]["permits"] == 0
+
+
+@pytest.mark.parametrize("change", ["legacy_revision", "generation", "during_lookup", "workspace"])
+def test_expired_apply_preserves_uncertainty_when_recovery_loses_target(monkeypatch, change):
+    gateway = _SuccessfulGateway()
+    clock = _MutableClock()
+    service, repository = _service(gateway, clock=clock)
+    connections = service._connections._connections
+    if change != "legacy_revision":
+        connections.backends = BackendRegistry({"postgresql": VersionedAdapter})
+        record = repository.get_plan(OWNER_ID, PLAN_ID)
+        binding = service._connections.check_operation(OWNER_ID, CONNECTION_ID, TargetOperation.MIGRATION_REVIEW)
+        repository.create_plan(replace(record, authority=replace(record.authority, target_binding=binding)))
+    claimed = _reserve_and_claim(repository)
+    repository.transition_execution(
+        OWNER_ID, claimed.execution.id, expected_revision=claimed.execution.revision,
+        allowed_from={"reserved"}, status="applying", lease_owner=claimed.lease_owner,
+        lease_expires_at=NOW + timedelta(seconds=30), transaction_id="42",
+        target_identity=TARGET_IDENTITY, intended_result=_intended_result(),
+    )
+    if change == "legacy_revision":
+        connections.update(OWNER_ID, CONNECTION_ID, PostgresConnectionUpdate(expected_revision=1, name="Revised"))
+    elif change == "generation":
+        monkeypatch.setattr(VersionedAdapter, "generation", 2)
+    elif change == "workspace":
+        service._workspaces.database = "other"
+    else:
+        original = gateway.transaction_status
+
+        def replace_during_lookup(*args):
+            result = original(*args)
+            monkeypatch.setattr(VersionedAdapter, "generation", 2)
+            return result
+
+        monkeypatch.setattr(gateway, "transaction_status", replace_during_lookup)
+    clock.value = NOW + timedelta(seconds=31)
+    work = service.execution_coordinator.claim_next("mls_" + "7" * 32)
+    assert work is not None and work.kind == "reconcile"
+    terminal = service.execution_coordinator.process(work)
+    assert (terminal.status, terminal.commit_outcome) == ("reconciliation_required", "uncertain")
+    assert terminal.error_code == "connection_changed"
+    assert repository.get_execution(OWNER_ID, terminal.id).target_identity == TARGET_IDENTITY
+    with pytest.raises(MigrationServiceError) as denied:
+        service.reconcile_execution(
+            OWNER_ID, terminal.id, MigrationReconciliationRequest(expected_execution_revision=terminal.revision)
+        )
+    assert denied.value.code == "connection_changed"
+    assert gateway.status_calls == (1 if change == "during_lookup" else 0)
+    assert gateway.execution_calls == 0
+    assert service.execution_coordinator.claim_next(WORKER_ID) is None
+
+
+def test_revocation_after_commit_defers_sync_without_replaying_ddl(monkeypatch):
+    clock = _MutableClock()
+    gateway = _SuccessfulGateway()
+    service, repository, auth, review = _managed_review(gateway, clock=clock)
+    execute = gateway.execute_migration
+
+    def commit_then_revoke(*args, **kwargs):
+        result = execute(*args, **kwargs)
+        _revoke(auth)
+        return result
+
+    monkeypatch.setattr(gateway, "execute_migration", commit_then_revoke)
+    service.create_execution(OWNER_ID, review.id, _request(review_digest=review.review_digest))
+    coordinator = service.execution_coordinator
+    work = coordinator.claim_next(WORKER_ID)
+    receipt = coordinator.process(work)
+    assert (receipt.status, receipt.commit_outcome, receipt.sync_status) == ("succeeded", "committed", "failed")
+    assert receipt.error_code == "connection_not_found"
+    assert repository.get_execution(OWNER_ID, receipt.id).intended_result
+    with auth.store.transaction(write=True) as state:
+        state["roles"]["readers"]["connections"] = [dict(
+            owner_id=SCHEMII_CONNECTION_OWNER_ID, connection_id=CONNECTION_ID, allow_authoring=True,
+        )]
+    clock.value += coordinator.lease_ttl + timedelta(seconds=1)
+    resumed = coordinator.claim_next(WORKER_ID)
+    assert resumed is not None and resumed.kind == "sync"
+    assert coordinator.process(resumed).sync_status == "succeeded"
+    assert gateway.execution_calls == 1 and gateway.status_calls == 0

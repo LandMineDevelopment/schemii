@@ -6,11 +6,15 @@ import base64
 import binascii
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
-from schemii.common.connections.service import ConnectionService
+from schemii.common.connections.operations import (
+    AuthorizedTarget, TargetBinding, TargetChangedError, TargetOperation,
+)
+from schemii.common.connections.service import ConnectionService, ProductConnectionAccess
 from schemii.common.postgres import PostgresGateway
+from schemii.common.postgres.adapter import PostgresAdapter
 from schemii.common.postgres.models import (
     PostgresCatalog,
     PostgresMaterializedView,
@@ -36,6 +40,11 @@ from .models import (
 LiveRelation = PostgresTable | PostgresView | PostgresMaterializedView
 
 
+def _backend(target: AuthorizedTarget) -> PostgresAdapter:
+    """Expose the operation-bound adapter to source-derived route inspection."""
+    return target.backend
+
+
 class RelationBrowserError(ValueError):
     def __init__(self, status: int, code: str, message: str) -> None:
         self.status = status
@@ -57,11 +66,15 @@ class RelationBrowserService:
         self,
         *,
         workspaces: WorkspaceRepository,
-        connections: ConnectionService,
+        connections: ConnectionService | ProductConnectionAccess,
         postgres: PostgresGateway,
     ) -> None:
         self._workspaces = workspaces
-        self._connections = connections
+        self._connections = (
+            connections.for_product("schemii")
+            if isinstance(connections, ConnectionService)
+            else connections
+        )
         self._postgres = postgres
 
     @staticmethod
@@ -74,9 +87,9 @@ class RelationBrowserService:
         return cls._digest(relation.model_dump(mode="json"))
 
     @classmethod
-    def _ref(cls, workspace_id: str, catalog: PostgresCatalog, kind: str, name: str) -> str:
-        digest = cls._digest([workspace_id, catalog.fingerprint, kind, name])
-        return f"rel_{digest[:32]}"
+    def _ref(cls, scope: str, catalog: PostgresCatalog, kind: str, name: str) -> str:
+        digest = cls._digest([scope, catalog.fingerprint, kind, name])
+        return f"rel_{scope}_{digest[:32]}"
 
     @staticmethod
     def _kind(relation: LiveRelation) -> str:
@@ -87,7 +100,7 @@ class RelationBrowserService:
         return relation.kind
 
     @classmethod
-    def _relations(cls, workspace_id: str, catalog: PostgresCatalog) -> list[_ResolvedRelation]:
+    def _relations(cls, scope: str, catalog: PostgresCatalog) -> list[_ResolvedRelation]:
         values: list[LiveRelation] = [
             *catalog.tables,
             *catalog.views,
@@ -98,7 +111,7 @@ class RelationBrowserService:
             kind = cls._kind(value)
             resolved.append(
                 _ResolvedRelation(
-                    ref=cls._ref(workspace_id, catalog, kind, value.name),
+                    ref=cls._ref(scope, catalog, kind, value.name),
                     kind=kind,
                     value=value,
                 )
@@ -106,28 +119,66 @@ class RelationBrowserService:
         order = {"table": 0, "partitioned_table": 0, "view": 1, "materialized_view": 2}
         return sorted(resolved, key=lambda item: (order.get(item.kind, 9), item.value.name.casefold()))
 
-    def _catalog(self, owner_id: str, workspace_id: str) -> tuple[SchemiiWorkspace, PostgresCatalog]:
+    def _catalog(
+        self, owner_id: str, workspace_id: str, *,
+        relation_ref: str | None = None, cursor: str | None = None,
+        rows: bool = False,
+    ) -> tuple[SchemiiWorkspace, PostgresCatalog, TargetBinding, str]:
         workspace = self._workspaces.get(owner_id, workspace_id)
         if workspace.connection_id is None or workspace.database is None or workspace.namespace is None:
             raise RelationBrowserError(409, "workspace_target_required", "Relation browsing requires a PostgreSQL-backed workspace")
-        with self._connections.use(owner_id, workspace.connection_id) as connection:
-            if connection.database != workspace.database or (getattr(connection, "owner_id", None) or owner_id) != (getattr(workspace, "connection_owner_id", None) or owner_id):
+        expected = None
+        if rows:
+            # Refuse disabled row access before performing even a catalog query.
+            expected = self._connections.check_operation(
+                owner_id, workspace.connection_id, TargetOperation.BROWSE_ROWS,
+            )
+        with self._connections.use_operation(
+            owner_id, workspace.connection_id, TargetOperation.INSPECT_CATALOG,
+            self._postgres, expected=expected,
+        ) as target:
+            binding = target.binding
+            if (
+                target.connection.database != workspace.database
+                or binding.identity.owner_id != (workspace.connection_owner_id or owner_id)
+                or binding.product != "schemii"
+            ):
                 raise RelationBrowserError(409, "workspace_target_changed", "The workspace connection no longer targets its saved database")
-            return workspace, self._postgres.introspect(connection, workspace.namespace)
+            # Reject retained references before SQL even when schemas are identical.
+            scope = self._digest([workspace_id, workspace.namespace, asdict(binding)])[:32]
+            if relation_ref is not None and not relation_ref.startswith(f"rel_{scope}_"):
+                raise RelationBrowserError(
+                    404, "relation_not_found", "The relation was not found in the current PostgreSQL catalog",
+                )
+            if cursor is not None and not cursor.startswith(f"{scope}."):
+                raise RelationBrowserError(
+                    409, "relation_cursor_stale", "The relation page changed; restart browsing from the first page",
+                )
+            catalog = _backend(target).introspect(workspace.namespace)
+            if catalog.database != workspace.database or catalog.namespace != workspace.namespace:
+                raise TargetChangedError()
+        return workspace, catalog, binding, scope
 
-    @staticmethod
-    def _cursor(offset: int, fingerprint: str, search: str) -> str:
-        raw = json.dumps({"o": offset, "f": fingerprint, "q": search}, separators=(",", ":")).encode()
-        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    def _check(self, binding: TargetBinding, operation: TargetOperation) -> None:
+        self._connections.check_operation(
+            binding.actor_id, binding.identity.profile_id, operation, expected=binding,
+        )
 
-    @staticmethod
-    def _read_cursor(cursor: str | None, fingerprint: str, search: str) -> int:
+    @classmethod
+    def _cursor(cls, scope: str, offset: int, fingerprint: str, search: str) -> str:
+        digest = cls._digest([scope, fingerprint, search])
+        raw = json.dumps({"o": offset, "f": digest}, separators=(",", ":")).encode()
+        return scope + "." + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    @classmethod
+    def _read_cursor(cls, cursor: str | None, fingerprint: str, search: str) -> int:
         if cursor is None:
             return 0
         try:
+            scope, _, cursor = cursor.partition(".")
             padded = cursor + "=" * (-len(cursor) % 4)
             value = json.loads(base64.urlsafe_b64decode(padded).decode())
-            if value.get("f") != fingerprint or value.get("q") != search:
+            if not isinstance(value, dict) or value.get("f") != cls._digest([scope, fingerprint, search]):
                 raise ValueError
             offset = value["o"]
             if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or offset > 100_000:
@@ -137,15 +188,15 @@ class RelationBrowserService:
             raise RelationBrowserError(409, "relation_cursor_stale", "The relation page changed; restart browsing from the first page") from None
 
     def list(self, owner_id: str, workspace_id: str, *, cursor: str | None, page_size: int, search: str | None) -> RelationListResponse:
-        _, catalog = self._catalog(owner_id, workspace_id)
+        _, catalog, binding, scope = self._catalog(owner_id, workspace_id, cursor=cursor)
         normalized = (search or "").strip().casefold()
-        items = self._relations(workspace_id, catalog)
+        items = self._relations(scope, catalog)
         if normalized:
             items = [item for item in items if normalized in item.value.name.casefold() or normalized in item.kind.replace("_", " ")]
         offset = self._read_cursor(cursor, catalog.fingerprint, normalized)
         page = items[offset:offset + page_size]
         next_offset = offset + len(page)
-        return RelationListResponse(
+        result = RelationListResponse(
             workspace_id=workspace_id,
             catalog_fingerprint=catalog.fingerprint,
             relations=[
@@ -158,8 +209,13 @@ class RelationBrowserService:
                 )
                 for item in page
             ],
-            next_cursor=self._cursor(next_offset, catalog.fingerprint, normalized) if next_offset < len(items) else None,
+            next_cursor=(
+                self._cursor(scope, next_offset, catalog.fingerprint, normalized)
+                if next_offset < len(items) else None
+            ),
         )
+        self._check(binding, TargetOperation.INSPECT_CATALOG)
+        return result
 
     @staticmethod
     def _resolve(relations: list[_ResolvedRelation], relation_ref: str) -> _ResolvedRelation:
@@ -169,8 +225,9 @@ class RelationBrowserService:
         return relation
 
     def detail(self, owner_id: str, workspace_id: str, relation_ref: str) -> RelationDetailResponse:
-        _, catalog = self._catalog(owner_id, workspace_id)
-        relation = self._resolve(self._relations(workspace_id, catalog), relation_ref)
+        _, catalog, binding, scope = self._catalog(owner_id, workspace_id, relation_ref=relation_ref)
+        relation = self._resolve(self._relations(scope, catalog), relation_ref)
+        self._check(binding, TargetOperation.INSPECT_CATALOG)
         return RelationDetailResponse(workspace_id=workspace_id, catalog_fingerprint=catalog.fingerprint, relation_ref=relation.ref, relation=relation.value)
 
     @staticmethod
@@ -179,8 +236,8 @@ class RelationBrowserService:
         return [{"namespace": item.namespace, "name": item.name, "kind": RelationBrowserService._kind(item), "columns": [{"name": column.name, "data_type": column.data_type} for column in item.columns]} for item in values]
 
     def lineage(self, owner_id: str, workspace_id: str, relation_ref: str) -> RelationLineageResponse:
-        _, catalog = self._catalog(owner_id, workspace_id)
-        relations = self._relations(workspace_id, catalog)
+        _, catalog, binding, scope = self._catalog(owner_id, workspace_id, relation_ref=relation_ref)
+        relations = self._relations(scope, catalog)
         relation = self._resolve(relations, relation_ref)
         refs_by_name: dict[str, str] = {}
         for item in relations:
@@ -204,6 +261,7 @@ class RelationBrowserService:
                 nodes.append(RelationLineageNode(id=node_id, kind="relation", label=other, relation_ref=refs_by_name.get(other)))
                 source_id, target_id = ("selected", node_id) if fk.source_table == relation.value.name else (node_id, "selected")
                 edges.append(RelationLineageEdge(source_id=source_id, target_id=target_id, classification="dependency", verified=True))
+        self._check(binding, TargetOperation.INSPECT_CATALOG)
         return RelationLineageResponse(
             workspace_id=workspace_id,
             relation_ref=relation.ref,
@@ -216,34 +274,43 @@ class RelationBrowserService:
         )
 
     def rows(self, owner_id: str, workspace_id: str, relation_ref: str, *, cursor: str | None, page_size: int) -> RelationRowPage:
-        workspace, catalog = self._catalog(owner_id, workspace_id)
-        relation = self._resolve(self._relations(workspace_id, catalog), relation_ref)
+        workspace, catalog, binding, scope = self._catalog(
+            owner_id, workspace_id, relation_ref=relation_ref, cursor=cursor, rows=True,
+        )
+        relation = self._resolve(self._relations(scope, catalog), relation_ref)
         fingerprint = self._relation_fingerprint(relation.value)
-        offset = self._read_cursor(cursor, fingerprint, "rows")
+        offset = self._read_cursor(cursor, fingerprint, relation.ref)
         assert workspace.connection_id is not None and workspace.namespace is not None
 
-        def quote(value: str) -> str:
-            return '"' + value.replace('"', '""') + '"'
+        def authorize_read(_pid: int) -> bool:
+            self._check(binding, TargetOperation.BROWSE_ROWS)
+            return True
 
-        statement = f"SELECT * FROM {quote(workspace.namespace)}.{quote(relation.value.name)} OFFSET {offset} LIMIT {page_size + 1}"
-        with self._connections.use(owner_id, workspace.connection_id) as connection:
-            if connection.database != workspace.database or (getattr(connection, "owner_id", None) or owner_id) != (getattr(workspace, "connection_owner_id", None) or owner_id):
-                raise RelationBrowserError(409, "workspace_target_changed", "The workspace connection identity changed")
-            results = self._postgres.execute_console(
-                connection,
+        self._check(binding, TargetOperation.INSPECT_CATALOG)
+        with self._connections.use_operation(
+            owner_id, workspace.connection_id, TargetOperation.BROWSE_ROWS,
+            self._postgres, expected=binding,
+        ) as target:
+            quote = target.backend.quote_identifier
+            statement = (
+                f"SELECT * FROM {quote(workspace.namespace)}.{quote(relation.value.name)} "
+                f"OFFSET {offset} LIMIT {page_size + 1}"
+            )
+            results = _backend(target).execute_read(
                 workspace.namespace,
                 (statement,),
-                on_started=lambda _pid: True,
+                on_started=authorize_read,
             )
         result = results[0]
         rows = list(result.rows[:page_size])
         has_more = len(result.rows) > page_size or result.truncated
+        self._check(binding, TargetOperation.BROWSE_ROWS)
         return RelationRowPage(
             workspace_id=workspace_id,
             relation_ref=relation.ref,
             relation_fingerprint=fingerprint,
             columns=list(result.columns),
             rows=[list(row) for row in rows],
-            next_cursor=self._cursor(offset + len(rows), fingerprint, "rows") if has_more else None,
+            next_cursor=self._cursor(scope, offset + len(rows), fingerprint, relation.ref) if has_more else None,
             truncated=has_more,
         )

@@ -1,4 +1,3 @@
-from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -13,6 +12,7 @@ from schemii.schemii.migrations.models import MigrationDriftResolutionRequest, M
 from schemii.schemii.migrations.planner import reconcile_designs
 from schemii.schemii.migrations.repository import PlanAuthority, PlanRecord
 from schemii.schemii.migrations.service import MigrationService, MigrationServiceError
+from tests.test_workspace_operations import workspace_connections
 
 
 NOW = datetime(2026, 9, 5, tzinfo=timezone.utc)
@@ -64,17 +64,12 @@ class _Gateway:
         return self.catalog
 
 
-class _Connections:
-    @contextmanager
-    def use(self, owner_id, connection_id):
-        assert (owner_id, connection_id) == (OWNER, CONNECTION)
-        yield SimpleNamespace(revision=1)
-
-
 class _Workspaces:
     def get(self, owner_id, workspace_id):
         assert (owner_id, workspace_id) == (OWNER, WORKSPACE)
-        return SimpleNamespace(connection_id=CONNECTION, database="demo", namespace="public")
+        return SimpleNamespace(
+            connection_id=CONNECTION, connection_owner_id=OWNER, database="demo", namespace="public",
+        )
 
 
 @pytest.fixture
@@ -103,8 +98,11 @@ def drift():
     repository = _Repository(PlanRecord(owner_id=OWNER, baseline_id="mbl_" + "5" * 32,
                                       plan=plan, authority=authority))
     gateway = _Gateway(live)
-    service = MigrationService(repository=repository, connection_access=_Connections(), postgres=gateway,
-                               workspaces=_Workspaces(), designs=object(), clock=lambda: NOW)
+    service = MigrationService(
+        repository=repository, postgres=gateway, workspaces=_Workspaces(), designs=object(),
+        connection_access=workspace_connections(OWNER, CONNECTION, "demo").for_product("schemii"),
+        clock=lambda: NOW,
+    )
     request = MigrationDriftResolutionRequest(
         expected_design_revision=7, review_digest=DIGEST,
         resolutions=[{"conflict_id": item.id, "resolution": "pull_live"}

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
 from schemii.common.connections.service import ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.limit_events import LimitEventRecorder
@@ -39,6 +41,7 @@ from schemii.schemii.designs.store import (
 from schemii.schemii.workspaces.store import (
     WorkspaceDesignBootstrap,
     WorkspaceImportBaseline,
+    WorkspaceImportBaselineStore,
     WorkspaceImportTargetChangedError,
     WorkspaceNotFoundError,
     WorkspaceRepository,
@@ -46,7 +49,13 @@ from schemii.schemii.workspaces.store import (
 from schemii.schemii.workspaces.models import SchemiiWorkspace, WorkspaceCreateRecord
 
 from .errors import MigrationServiceError, migration_storage_error
-from .execution import MigrationExecutionCoordinator
+from .execution import (
+    TARGET_ERRORS,
+    MigrationExecutionCoordinator,
+    check_plan_target,
+    matches_plan_target,
+    migration_target_error,
+)
 from .models import (
     ColumnTypeAnalysis,
     ColumnTypeAnalysisRequest,
@@ -98,9 +107,25 @@ def _install_workspace_execution_guards(
         install_claim_guard(claim_guard)
 
 
+@dataclass(frozen=True)
+class _AuthorizedImport:
+    """Recheck after workspace locks, before committing the atomic baseline."""
+
+    connections: ProductConnectionAccess
+    repository: MigrationRepository
+    binding: TargetBinding
+
+    def create_import_baseline(self, **values: Any) -> None:
+        self.connections.check_operation(
+            values["owner_id"], values["connection_id"],
+            TargetOperation.INSPECT_CATALOG, expected=self.binding,
+        )
+        self.repository.create_import_baseline(**values)
+
+
 def _create_import_workspace(
     workspaces: WorkspaceRepository,
-    baselines: MigrationRepository,
+    baselines: WorkspaceImportBaselineStore,
     owner_id: str,
     request: WorkspaceCreateRecord,
     connection_revision: int,
@@ -141,7 +166,6 @@ def _create_import_workspace(
                 "expectedRevision": error.expected_revision,
                 "currentRevision": error.current_revision,
                 "expectedDatabase": error.expected_database,
-                "currentDatabase": error.current_database,
             },
         ) from error
     except MigrationStorageUnavailableError as error:
@@ -205,19 +229,34 @@ class MigrationService:
         self,
         owner_id: str,
         request: WorkspaceCreateRecord,
-        connection_revision: int,
+        binding: TargetBinding,
         catalog: PostgresCatalog,
     ) -> SchemiiWorkspace:
         """Atomically persist one inspected catalog as a targeted design baseline."""
 
-        return _create_import_workspace(
-            self._workspaces,
-            self._repository,
-            owner_id,
-            request,
-            connection_revision,
-            catalog,
-        )
+        try:
+            if (
+                request.connection_id is None
+                or (request.connection_owner_id or owner_id) != binding.identity.owner_id
+                or binding.product != "schemii"
+                or binding.identity.resource.backend != "postgresql"
+                or request.database != catalog.database
+                or request.namespace != catalog.namespace
+            ):
+                raise TargetChangedError()
+            self._connections.check_operation(
+                owner_id, request.connection_id, TargetOperation.INSPECT_CATALOG, expected=binding,
+            )
+            return _create_import_workspace(
+                self._workspaces,
+                _AuthorizedImport(self._connections, self._repository, binding),
+                owner_id,
+                request,
+                binding.identity.revision,
+                catalog,
+            )
+        except TARGET_ERRORS as error:
+            raise migration_target_error(error) from error
 
     def design_history_state(self, owner_id: str, workspace_id: str) -> DesignHistoryState:
         """Return the durable cursor relative to the server-owned sync point."""
@@ -394,21 +433,33 @@ class MigrationService:
             workspace.database,
             workspace.namespace,
         )
-        if (baseline.connection_owner_id or owner_id) != (getattr(workspace, "connection_owner_id", None) or owner_id):
+        if (baseline.connection_owner_id or owner_id) != (workspace.connection_owner_id or owner_id):
             raise MigrationServiceError(409, "workspace_target_changed", "The workspace PostgreSQL identity differs from its baseline")
 
+        operation = TargetOperation.MIGRATION_REVIEW
         try:
-            with self._connections.use(owner_id, workspace.connection_id) as connection:
-                if connection.database != workspace.database or (getattr(connection, "owner_id", None) or owner_id) != (getattr(workspace, "connection_owner_id", None) or owner_id):
+            with self._connections.use_operation(
+                owner_id, workspace.connection_id, operation, self._postgres,
+            ) as target:
+                binding = target.binding
+                if (
+                    target.connection.database != workspace.database
+                    or binding.identity.owner_id != (workspace.connection_owner_id or owner_id)
+                ):
                     raise MigrationServiceError(
                         409,
                         "workspace_target_changed",
                         "The connection no longer targets the workspace database",
                     )
-                catalog = self._postgres.introspect(connection, workspace.namespace)
-                connection_revision = connection.revision
-        except ConnectionNotFoundError as error:
-            raise MigrationServiceError(404, "connection_not_found", str(error)) from error
+                catalog = self._postgres.introspect(target.connection, workspace.namespace)
+                if catalog.database != workspace.database or catalog.namespace != workspace.namespace:
+                    raise TargetChangedError()
+                connection_revision = binding.identity.revision
+                self._connections.check_operation(
+                    owner_id, workspace.connection_id, operation, expected=binding,
+                )
+        except TARGET_ERRORS as error:
+            raise migration_target_error(error) from error
         except PostgresGatewayError as error:
             raise MigrationServiceError(502, "postgres_inspection_failed", str(error), retryable=True) from error
 
@@ -446,15 +497,11 @@ class MigrationService:
         rebuild_blockers: dict[str, tuple[str, ...]] = {}
         if inspected_table_names:
             try:
-                with self._connections.use(owner_id, workspace.connection_id) as connection:
-                    if connection.revision != connection_revision or (getattr(connection, "owner_id", None) or owner_id) != (getattr(workspace, "connection_owner_id", None) or owner_id):
-                        raise MigrationServiceError(
-                            409,
-                            "connection_changed",
-                            "The PostgreSQL connection changed during migration review",
-                        )
+                with self._connections.use_operation(
+                    owner_id, workspace.connection_id, operation, self._postgres, expected=binding,
+                ) as target:
                     emptiness = self._postgres.table_emptiness(
-                        connection,
+                        target.connection,
                         workspace.namespace,
                         tuple(inspected_table_names),
                     )
@@ -467,13 +514,16 @@ class MigrationService:
                         if not item.blocking_reasons
                     )
                     if rebuild_safety_names:
+                        self._connections.check_operation(
+                            owner_id, workspace.connection_id, operation, expected=binding,
+                        )
                         rebuild_blockers = self._postgres.table_column_rebuild_blockers(
-                            connection,
+                            target.connection,
                             workspace.namespace,
                             rebuild_safety_names,
                         )
-            except ConnectionNotFoundError as error:
-                raise MigrationServiceError(404, "connection_not_found", str(error)) from error
+            except TARGET_ERRORS as error:
+                raise migration_target_error(error) from error
             except PostgresGatewayError as error:
                 raise MigrationServiceError(
                     502,
@@ -571,14 +621,7 @@ class MigrationService:
         if choices:
             raise MigrationServiceError(409, "column_conversion_changed", "A selected column no longer requires conversion. Refresh the review.")
 
-        conversions = self._validate_conversions(
-            pending_conversions,
-            owner_id=owner_id,
-            connection_id=workspace.connection_id,
-            connection_owner_id=getattr(workspace, "connection_owner_id", None) or owner_id,
-            connection_revision=connection_revision,
-            database=workspace.database,
-        )
+        conversions = self._validate_conversions(pending_conversions, binding)
         conversion_blockers = [
             MigrationWarning(
                 code="column_type_conversion_invalid", message=review.validation_error,
@@ -649,7 +692,8 @@ class MigrationService:
         now = self._clock()
         plan_id = random_plan_id()
         digest_document = {
-            "version": 1,
+            "version": 2,
+            "targetBinding": asdict(binding),
             "planId": plan_id,
             "workspaceId": workspace_id,
             "workspaceRevision": workspace.revision,
@@ -719,8 +763,14 @@ class MigrationService:
             created_at=now,
             expires_at=now + self._plan_ttl,
         )
+
+        def authorize_review() -> None:
+            self._connections.check_operation(
+                owner_id, binding.identity.profile_id, operation, expected=binding,
+            )
+
         try:
-            return self._repository.create_plan(
+            stored = self._repository.create_plan(
                 PlanRecord(
                     owner_id=owner_id,
                     baseline_id=baseline.id,
@@ -733,15 +783,21 @@ class MigrationService:
                         live_catalog=catalog,
                         allow_destructive=request.allow_destructive,
                         connection_id=workspace.connection_id,
-                        connection_owner_id=getattr(workspace, "connection_owner_id", None) or owner_id,
+                        connection_owner_id=binding.identity.owner_id,
                         connection_revision=connection_revision,
+                        target_binding=binding,
                         database=workspace.database,
                         namespace=workspace.namespace,
                         required_empty_tables=tuple(sorted(required_empty_preconditions)),
                         rebuild_table_ids=tuple(sorted(eligible_rebuild_ids)),
                     ),
-                )
+                ),
+                authorize=authorize_review,
             )
+            authorize_review()
+            return stored
+        except TARGET_ERRORS as error:
+            raise migration_target_error(error) from error
         except MigrationConflictError as error:
             raise self._repository_conflict(error) from error
         except MigrationStorageUnavailableError as error:
@@ -750,47 +806,42 @@ class MigrationService:
     def _validate_conversions(
         self,
         pending: list[CompiledConversion],
-        *,
-        owner_id: str,
-        connection_id: str,
-        connection_owner_id: str,
-        connection_revision: int,
-        database: str,
+        binding: TargetBinding,
     ) -> dict[str, CompiledConversion]:
         if not pending:
             return {}
         validated = {}
+        owner_id = binding.actor_id
+        connection_id = binding.identity.profile_id
+        operation = TargetOperation.MIGRATION_REVIEW
         try:
-            # As in catalog inspection, bind the owner before taking capacity.
-            # Release the permit before another request can acquire this binding.
+            # Keep one bounded connection. Release it before the owner lock,
+            # and recheck grants between probes without acquiring another lock.
             with (
-                self._connections.use(owner_id, connection_id) as target,
+                self._connections.use_operation(
+                    owner_id, connection_id, operation, self._postgres, expected=binding,
+                ) as target,
                 ColumnConversionBatch() as batch,
             ):
                 for index, compiled in enumerate(pending):
-                    # use() authorized the first check under the owner's lock.
-                    # Recheck product access and the selected identity for each
-                    # further check without entering another owner's lock.
-                    current = target if index == 0 else self._connections.get(owner_id, connection_id)
-                    if (getattr(current, "owner_id", None) or owner_id) != connection_owner_id:
-                        raise MigrationServiceError(
-                            409, "workspace_target_changed", "The workspace PostgreSQL identity changed",
-                        )
-                    if (
-                        current.id != connection_id
-                        or current.revision != connection_revision
-                        or current.database != database
-                    ):
-                        raise MigrationServiceError(
-                            409, "connection_changed", "The PostgreSQL connection changed during migration review",
-                        )
+                    if index:
+                        current = self._connections.check_operation(owner_id, connection_id, operation)
+                        if current.identity.owner_id != binding.identity.owner_id:
+                            raise MigrationServiceError(
+                                409, "workspace_target_changed", "The workspace PostgreSQL identity changed",
+                            )
+                        binding.require_current(current)
                     compiled.review.validation_error = self._postgres.validate_column_conversion(
-                        target, compiled.validation_sql, batch=batch,
+                        target.connection, compiled.validation_sql, batch=batch,
                     )
                     if not compiled.review.validation_error:
                         validated[compiled.review.column_id] = compiled
+        except TargetChangedError as error:
+            raise migration_target_error(error) from error
         except (PostgresGatewayError, ConnectionNotFoundError) as error:
             raise MigrationServiceError(502, "conversion_validation_unavailable", str(error), retryable=True) from error
+        except TARGET_ERRORS as error:
+            raise migration_target_error(error) from error
         return validated
 
     def analyze_column_type(self, owner_id: str, workspace_id: str, request: ColumnTypeAnalysisRequest) -> ColumnTypeAnalysis:
@@ -807,6 +858,10 @@ class MigrationService:
 
     def get_plan(self, owner_id: str, plan_id: str) -> MigrationPlan:
         record = self._plan(owner_id, plan_id)
+        try:
+            check_plan_target(self._connections, record, TargetOperation.MIGRATION_REVIEW)
+        except TARGET_ERRORS as error:
+            raise migration_target_error(error) from error
         if record.plan.status in {"reviewable", "blocked"} and record.plan.expires_at <= self._clock():
             return record.plan.model_copy(update={"status": "expired", "apply_capable": False})
         return record.plan
@@ -818,6 +873,11 @@ class MigrationService:
         request: MigrationDriftResolutionRequest,
     ) -> MigrationDriftResolution:
         record = self._plan(owner_id, plan_id)
+        operation = TargetOperation.MIGRATION_REVIEW
+        try:
+            binding = check_plan_target(self._connections, record, operation)
+        except TARGET_ERRORS as error:
+            raise migration_target_error(error) from error
         plan = record.plan
         if plan.status != "blocked" or not plan.conflicts:
             raise MigrationServiceError(
@@ -858,27 +918,35 @@ class MigrationService:
                 )
 
         workspace = self._workspace(owner_id, plan.workspace_id)
-        if (
-            workspace.connection_id != record.authority.connection_id
-            or (getattr(workspace, "connection_owner_id", None) or owner_id) != (record.authority.connection_owner_id or owner_id)
-            or workspace.database != record.authority.database
-            or workspace.namespace != record.authority.namespace
-        ):
+        if not matches_plan_target(workspace, record):
             raise MigrationServiceError(
                 409,
                 "workspace_target_changed",
                 "Workspace target changed after review",
             )
+
+        def authorize_drift() -> None:
+            self._connections.check_operation(
+                owner_id, record.authority.connection_id, operation, expected=binding,
+            )
+
         try:
-            with self._connections.use(owner_id, record.authority.connection_id) as connection:
-                if connection.revision != record.authority.connection_revision or (getattr(connection, "owner_id", None) or owner_id) != (record.authority.connection_owner_id or owner_id):
-                    raise MigrationServiceError(409, "connection_changed", "Connection changed after review")
-                current_catalog = self._postgres.introspect(connection, record.authority.namespace)
-        except ConnectionNotFoundError as error:
-            raise MigrationServiceError(404, "connection_not_found", str(error)) from error
+            with self._connections.use_operation(
+                owner_id, record.authority.connection_id, operation, self._postgres, expected=binding,
+            ) as target:
+                if target.connection.database != record.authority.database:
+                    raise TargetChangedError()
+                current_catalog = self._postgres.introspect(target.connection, record.authority.namespace)
+                authorize_drift()
+        except TARGET_ERRORS as error:
+            raise migration_target_error(error) from error
         except PostgresGatewayError as error:
             raise MigrationServiceError(502, "postgres_inspection_failed", str(error), retryable=True) from error
-        if current_catalog.fingerprint != record.authority.live_catalog.fingerprint:
+        if (
+            current_catalog.database != record.authority.database
+            or current_catalog.namespace != record.authority.namespace
+            or current_catalog.fingerprint != record.authority.live_catalog.fingerprint
+        ):
             raise MigrationServiceError(
                 409,
                 "catalog_changed",
@@ -906,7 +974,10 @@ class MigrationService:
                 resolved_content=reconciliation.merged,
                 live_content=reconciliation.live,
                 resolutions=[item.model_dump(mode="json", by_alias=True) for item in request.resolutions],
+                authorize=authorize_drift,
             )
+        except TARGET_ERRORS as error:
+            raise migration_target_error(error) from error
         except DesignConflictError as error:
             raise MigrationServiceError(
                 409,

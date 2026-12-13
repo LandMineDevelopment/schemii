@@ -11,6 +11,7 @@ from typing import Any
 
 import psycopg
 
+from schemii.common.connections.operations import TargetOperation
 from schemii.common.metadata.config import MetadataConfig
 from schemii.common.metadata.crypto import CredentialCipher
 from schemii.common.metadata.factory import MetadataRepositories
@@ -473,10 +474,11 @@ def main() -> None:
         username=username,
         password=password,
     )
-    with services.connections.use(
-        LOCAL_PROTOTYPE_USER_ID, FIXTURE_CONNECTION_ID
+    with services.connections.for_product("schemii").use_operation(
+        LOCAL_PROTOTYPE_USER_ID, FIXTURE_CONNECTION_ID,
+        TargetOperation.INSPECT_CATALOG, services.postgres,
     ) as target:
-        catalog = services.postgres.introspect(target, "public")
+        catalog = services.postgres.introspect(target.connection, "public")
         workspace_request = WorkspaceCreateRecord(
             name=f"{database}.public",
             connection_id=FIXTURE_CONNECTION_ID,
@@ -487,7 +489,7 @@ def main() -> None:
         workspace = services.migrations.create_import_workspace(
             LOCAL_PROTOTYPE_USER_ID,
             workspace_request,
-            target.revision,
+            target.binding,
             catalog,
         )
     for alteration in manifest["designAlterations"]:

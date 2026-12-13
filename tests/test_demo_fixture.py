@@ -39,11 +39,12 @@ def test_demo_cleans_application_metadata_then_imports_the_inspected_catalog(
     }
     metadata_config = SimpleNamespace(password_file="/unused")
     application_metadata = object()
-    target = SimpleNamespace(revision=7)
+    target = SimpleNamespace(connection=object(), binding=object())
+    access = Mock(use_operation=Mock(return_value=nullcontext(target)))
     catalog = object()
     services = SimpleNamespace(
         metadata=application_metadata,
-        connections=Mock(use=Mock(return_value=nullcontext(target))),
+        connections=Mock(for_product=Mock(return_value=access)),
         postgres=Mock(introspect=Mock(return_value=catalog)),
         migrations=create_autospec(MigrationService, instance=True),
     )
@@ -84,10 +85,11 @@ def test_demo_cleans_application_metadata_then_imports_the_inspected_catalog(
 
     assert events == ["compose", "cleanup"]
     owner = fixture.LOCAL_PROTOTYPE_USER_ID
-    services.connections.use.assert_called_once_with(
-        owner, fixture.FIXTURE_CONNECTION_ID
+    services.connections.for_product.assert_called_once_with("schemii")
+    access.use_operation.assert_called_once_with(
+        owner, fixture.FIXTURE_CONNECTION_ID, fixture.TargetOperation.INSPECT_CATALOG, services.postgres,
     )
-    services.postgres.introspect.assert_called_once_with(target, "public")
+    services.postgres.introspect.assert_called_once_with(target.connection, "public")
     services.migrations.create_import_workspace.assert_called_once_with(
         owner,
         fixture.WorkspaceCreateRecord(
@@ -96,7 +98,7 @@ def test_demo_cleans_application_metadata_then_imports_the_inspected_catalog(
             database="fixture",
             namespace="public",
         ),
-        target.revision,
+        target.binding,
         catalog,
     )
 

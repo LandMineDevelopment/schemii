@@ -4,14 +4,11 @@ from fastapi import APIRouter, Depends, Query, Request, Response, status
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
-from schemii.common.api.postgres import postgres_api_problem
-from schemii.common.connections.service import ConnectionService
-from schemii.common.connections.store import (
-    ConnectionNotFoundError,
-)
+from schemii.common.connections.operations import TargetBinding, TargetOperation
+from schemii.common.connections.routes import discovery_errors
+from schemii.common.connections.service import ProductConnectionAccess
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
-from schemii.common.postgres.errors import PostgresGatewayError
 from schemii.common.postgres.models import PostgresCatalog
 from schemii.schemii.designs.models import SchemiiDesign, SchemiiDesignLayout
 from schemii.schemii.designs.store import DesignRepository
@@ -75,7 +72,7 @@ def _workspaces(request: Request) -> WorkspaceRepository:
     return request.app.state.services.workspaces
 
 
-def _connections(request: Request) -> ConnectionService:
+def _connections(request: Request) -> ProductConnectionAccess:
     return request.app.state.services.connections.for_product("schemii")
 
 
@@ -87,8 +84,17 @@ def _workspace_not_found(error: WorkspaceNotFoundError) -> ApiProblem:
     return ApiProblem(404, "workspace_not_found", str(error))
 
 
-def _connection_not_found(error: ConnectionNotFoundError) -> ApiProblem:
-    return ApiProblem(404, "connection_not_found", str(error))
+def _require_workspace_target(
+    workspace: SchemiiWorkspace, binding: TargetBinding, database: str, namespace: str | None = None,
+) -> None:
+    if (
+        workspace.connection_id != binding.identity.profile_id
+        or (workspace.connection_owner_id or binding.actor_id) != binding.identity.owner_id
+        or workspace.database != database
+        or workspace.namespace is None
+        or (namespace is not None and workspace.namespace != namespace)
+    ):
+        raise ApiProblem(409, "workspace_target_changed", "The workspace connection identity changed")
 
 
 def _workspace_limit(error: WorkspaceLimitError) -> ApiProblem:
@@ -186,59 +192,51 @@ def open_postgres_workspace(
 ) -> SchemiiPostgresWorkspaceResponse:
     """Open an existing personal target design or import it exactly once."""
 
+    actor = principal.user_id
+    access = _connections(request)
+    operation = TargetOperation.INSPECT_CATALOG
     try:
-        with _connections(request).use(
-            principal.user_id,
-            body.connection_id,
-        ) as connection:
-            existing = _workspaces(request).find_by_target(
-                principal.user_id,
-                connection.id,
-                connection.database,
-                body.namespace,
+        with discovery_errors(), access.use_operation(
+            actor, body.connection_id, operation, request.app.state.services.postgres
+        ) as target:
+            binding = target.binding
+            database = target.connection.database
+            workspace = _workspaces(request).find_by_target(
+                actor, body.connection_id, database, body.namespace
             )
-            if existing is not None:
-                if (existing.connection_owner_id or principal.user_id) != (getattr(connection, "owner_id", None) or principal.user_id):
-                    raise ApiProblem(409, "workspace_target_changed", "The saved workspace uses a different PostgreSQL identity")
-                workspace = existing
-                created = False
-            else:
+            created = False
+            if workspace is None:
+                access.check_operation(actor, body.connection_id, operation, expected=binding)
                 catalog = request.app.state.services.postgres.introspect(
-                    connection,
-                    body.namespace,
+                    target.connection, body.namespace
                 )
                 migrations = request.app.state.services.migrations
                 assert migrations is not None
                 try:
                     workspace = migrations.create_import_workspace(
-                        principal.user_id,
+                        actor,
                         WorkspaceCreateRecord(
-                            name=f"{connection.database}.{body.namespace}",
-                            connection_id=connection.id,
-                            connection_owner_id=getattr(connection, "owner_id", None) or principal.user_id,
-                            database=connection.database,
+                            name=f"{database}.{body.namespace}",
+                            connection_id=body.connection_id,
+                            connection_owner_id=binding.identity.owner_id,
+                            database=database,
                             namespace=body.namespace,
                         ),
-                        connection.revision,
+                        binding,
                         catalog,
                     )
                     created = True
                     response.status_code = status.HTTP_201_CREATED
                 except WorkspaceTargetExistsError as error:
                     workspace = error.workspace
-                    created = False
-        design = _designs(request).get(principal.user_id, workspace.id)
-        layout = _designs(request).get_layout(principal.user_id, workspace.id)
-        return SchemiiPostgresWorkspaceResponse(
-            created=created,
-            workspace=workspace,
-            design=design,
-            layout=layout,
-        )
-    except ConnectionNotFoundError as error:
-        raise _connection_not_found(error) from error
-    except PostgresGatewayError as error:
-        raise postgres_api_problem(error) from error
+            # A concurrent import must agree on the profile owner too.
+            _require_workspace_target(workspace, binding, database, body.namespace)
+            design = _designs(request).get(actor, workspace.id)
+            layout = _designs(request).get_layout(actor, workspace.id)
+            access.check_operation(actor, body.connection_id, operation, expected=binding)
+            return SchemiiPostgresWorkspaceResponse(
+                created=created, workspace=workspace, design=design, layout=layout
+            )
     except WorkspaceLimitError as error:
         raise _workspace_limit(error) from error
     except MigrationServiceError as error:
@@ -310,12 +308,14 @@ def update_workspace_layout(
             details={"capability": "schemii.local-layout", "status": "planned"},
         )
     try:
-        with _connections(request).use(
+        with discovery_errors(), _connections(request).use_operation(
             principal.user_id,
             workspace.connection_id,
-        ) as connection:
-            if (getattr(connection, "owner_id", None) or principal.user_id) != (getattr(workspace, "connection_owner_id", None) or principal.user_id):
-                raise ApiProblem(409, "workspace_target_changed", "The workspace connection identity changed")
+            TargetOperation.INSPECT_CATALOG,
+            request.app.state.services.postgres,
+        ) as target:
+            connection = target.connection
+            _require_workspace_target(workspace, target.binding, connection.database)
             if connection.revision != body.expected_connection_revision:
                 raise ApiProblem(
                     409,
@@ -323,16 +323,15 @@ def update_workspace_layout(
                     "The workspace connection changed before the layout could be saved",
                     details={"currentRevision": connection.revision},
                 )
-            if connection.database != workspace.database:
-                raise ApiProblem(
-                    409,
-                    "workspace_target_changed",
-                    "The workspace connection no longer targets its saved database",
-                )
             catalog = request.app.state.services.postgres.introspect(
                 connection,
                 workspace.namespace,
             )
+            _connections(request).check_operation(
+                principal.user_id, workspace.connection_id,
+                TargetOperation.INSPECT_CATALOG, expected=target.binding,
+            )
+            _require_workspace_target(workspace, target.binding, catalog.database, catalog.namespace)
             live_tables = {table.name for table in catalog.tables}
             unknown_tables = sorted(
                 table.name for table in body.tables if table.name not in live_tables
@@ -379,15 +378,14 @@ def update_workspace_layout(
                         "Custom display order must contain every live table column exactly once",
                         details={"tables": mismatches},
                     )
-            return _workspaces(request).update_layout(
-                principal.user_id,
-                workspace_id,
-                body,
+            saved = _workspaces(request).update_layout(
+                principal.user_id, workspace_id, body,
             )
-    except ConnectionNotFoundError as error:
-        raise _connection_not_found(error) from error
-    except PostgresGatewayError as error:
-        raise postgres_api_problem(error) from error
+            _connections(request).check_operation(
+                principal.user_id, workspace.connection_id,
+                TargetOperation.INSPECT_CATALOG, expected=target.binding,
+            )
+            return saved
     except WorkspaceNotFoundError as error:
         raise _workspace_not_found(error) from error
     except WorkspaceConflictError as error:
@@ -446,27 +444,20 @@ def get_workspace_catalog(
             "workspace_target_required",
             "Database catalogs are available only in PostgreSQL-backed workspaces",
         )
-    try:
-        with _connections(request).use(
-            principal.user_id,
-            workspace.connection_id,
-        ) as connection:
-            if (getattr(connection, "owner_id", None) or principal.user_id) != (getattr(workspace, "connection_owner_id", None) or principal.user_id):
-                raise ApiProblem(409, "workspace_target_changed", "The workspace connection identity changed")
-            if connection.database != workspace.database:
-                raise ApiProblem(
-                    409,
-                    "workspace_target_changed",
-                    "The workspace connection no longer targets its saved database",
-                )
-            catalog = request.app.state.services.postgres.introspect(
-                connection,
-                workspace.namespace,
-            )
-    except ConnectionNotFoundError as error:
-        raise _connection_not_found(error) from error
-    except PostgresGatewayError as error:
-        raise postgres_api_problem(error) from error
+    with discovery_errors(), _connections(request).use_operation(
+        principal.user_id,
+        workspace.connection_id,
+        TargetOperation.INSPECT_CATALOG,
+        request.app.state.services.postgres,
+    ) as target:
+        connection = target.connection
+        _require_workspace_target(workspace, target.binding, connection.database)
+        catalog = request.app.state.services.postgres.introspect(
+            connection,
+            workspace.namespace,
+        )
+        _require_workspace_target(workspace, target.binding, catalog.database, catalog.namespace)
+        binding = target.binding
     live_tables = {table.name for table in catalog.tables}
     positions = [
         position
@@ -477,6 +468,11 @@ def get_workspace_catalog(
         update={"column_orders": _reconcile_column_orders(workspace, catalog)},
         deep=True,
     )
+    with discovery_errors():
+        _connections(request).check_operation(
+            principal.user_id, workspace.connection_id,
+            TargetOperation.INSPECT_CATALOG, expected=binding,
+        )
     return WorkspaceCatalogResponse(
         workspace=workspace,
         catalog=catalog,

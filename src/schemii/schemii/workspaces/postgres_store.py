@@ -8,8 +8,10 @@ from collections import defaultdict
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Literal
 
+from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.dependencies import ConnectionDependentResource
-from schemii.common.connections.store import ConnectionInUseError
+from schemii.common.connections.policy import ConnectionTargetForbiddenError
+from schemii.common.connections.store import ConnectionInUseError, ConnectionNotFoundError
 from schemii.common.metadata.users import ensure_local_metadata_user
 from schemii.schemii.designs.store import (
     authored_content_document,
@@ -1029,7 +1031,12 @@ class PostgresWorkspaceRepository:
         try:
             yield connection
             connection.commit()
-        except WorkspaceRepositoryError:
+        except (
+            WorkspaceRepositoryError,
+            BackendUnavailableError,
+            ConnectionTargetForbiddenError,
+            ConnectionNotFoundError,
+        ):
             connection.rollback()
             raise
         except Exception as error:
