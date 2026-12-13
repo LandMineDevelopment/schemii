@@ -81,6 +81,50 @@ test('user detail shows source and stages role and direct permissions behind one
   await expect(page.getByText('No users match your search.')).toBeVisible();
 });
 
+test('narrow admin layouts keep status, database identity and selected grants readable', async ({ page }) => {
+  const state = await fixture(page);
+  state.role.capabilities.push('schemer:access');
+  const dashboards = [{ id: 'report', owner_id: 'owner', name: 'Weekly report' }];
+  await page.route('**/api/v1/admin/resources', route => route.fulfill({ json: { connections: [profile], dashboards } }));
+  const resize = width => page.setViewportSize({ width, height: 800 });
+  await resize(320);
+  await page.goto('/admin');
+  const status = page.getByRole('combobox', { name: 'Filter users' });
+  await status.selectOption('Disabled');
+  const search = await page.getByRole('searchbox', { name: 'Search users' }).boundingBox();
+  const filter = await status.boundingBox();
+  expect(filter.y).toBeGreaterThanOrEqual(search.y + search.height);
+  expect(filter.width).toBeCloseTo(search.width, 0);
+
+  await page.getByRole('link', { name: 'Databases', exact: true }).click();
+  const identity = page.getByText(`${profile.database} · ${profile.username}@${profile.host}`, { exact: true });
+  await expect(identity).toBeVisible();
+  for (const width of [320, 741, 981]) {
+    await resize(width);
+    const lines = await identity.evaluate(node => node.clientHeight / parseFloat(getComputedStyle(node).lineHeight));
+    expect(lines, `Database identity at ${width}px`).toBeLessThanOrEqual(2);
+  }
+
+  async function chooseDatabase(name, label) {
+    const select = page.getByRole('combobox', { name });
+    await select.selectOption({ label });
+    const value = page.locator('.admin-choice').filter({ has: select }).locator('span');
+    await expect(value).toHaveText(label);
+    await expect(value).toBeVisible();
+    expect(await value.evaluate(node => node.clientHeight > parseFloat(getComputedStyle(node).lineHeight)
+      && node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().right <= window.innerWidth)).toBe(true);
+  }
+  await resize(390);
+  await page.goto('/admin#roles/role_admin_fixture');
+  await page.getByRole('checkbox', { name: 'Weekly report' }).check();
+  await chooseDatabase('Database connection for Weekly report', 'Schemii-owned · Reporting database');
+  await resize(320);
+  await page.getByRole('tab', { name: 'AI', exact: true }).click();
+  await page.getByRole('button', { name: 'Add AI policy', exact: true }).click();
+  await chooseDatabase('App and database scope', 'Schemii · Reporting database');
+  expect(state.writes).toHaveLength(0);
+});
+
 test('dashboard search tracks only assigned connections and cannot save a role', async ({ page }) => {
   const state = await fixture(page);
   state.role.capabilities.push('schemer:access');

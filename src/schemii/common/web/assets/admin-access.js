@@ -16,6 +16,13 @@ const ACCESS_CAPABILITIES = [
 export function directAccess(user) {
   return user?.direct_access || { capabilities: [], connections: [], dashboards: [] };
 }
+// A collapsed native select cannot wrap a long database name.
+export function databaseField(caption, select) {
+  const value = el('span', { attrs: { 'aria-hidden': 'true' } });
+  const sync = () => { value.textContent = select.selectedOptions[0]?.text || ''; };
+  select.addEventListener('change', sync);
+  return { node: label(caption, el('span', { className: 'admin-choice' }, [select, value])), sync };
+}
 export function accessEditor(access, resources, { selectedConnection = null } = {}) {
   const current = access || { capabilities: [], connections: [], dashboards: [] };
   const capabilities = ACCESS_CAPABILITIES.map(([id, label]) => ({
@@ -54,6 +61,7 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
     const exp = check('Allow export', grant?.can_export),
       drill = check('Allow drill-through', grant?.can_drill);
     const select = el('select', { attrs: { 'aria-label': `Database connection for ${dashboard.name || dashboard.id}` } });
+    const connectionField = databaseField('Run using', select);
     // Unassigned dashboards do not need a hidden copy of the entire database list.
     function populate() {
       if (select.length) return;
@@ -64,10 +72,11 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
         })),
       );
       if (grant) select.value = String(index);
+      connectionField.sync();
     }
     if (grant) populate();
     const options = el('div', { className: 'account-editor', hidden: !grant }, [
-      label('Run using', select),
+      connectionField.node,
       exp.node,
       drill.node,
     ]);

@@ -31,13 +31,14 @@
 .admin-content > .admin-results, .admin-content > .admin-empty {
   border-radius: var(--radius-lg); background: var(--panel); border: 1px solid var(--line);
 }
+.admin-content > .admin-results { container: directory / inline-size; }
 .admin-record-list { display: grid; min-width: 0; }
 .admin-search { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
 .admin-search .account-field { width: min(100%, 380px); }
 .admin-search input { font-size: 14px; }
 .admin-search input::placeholder { color: var(--faint); }
 .admin-search > span { flex: none; margin-left: auto; font: 12px var(--font-mono); color: var(--muted); }
-.admin-filter { width: auto; max-width: 42%; }
+.admin-filter { width: auto; flex: none; }
 .admin-content > .admin-results > .admin-search { padding: 16px 20px; margin: 0; border-bottom: 1px solid var(--line); }
 .admin-directory-row {
   display: grid; align-items: center; gap: 18px; padding: 16px 20px;
@@ -98,6 +99,14 @@
 }
 .account-grant small { display: block; padding: 0 0 6px 27px; }
 .account-editor { display: grid; gap: 6px; padding: 10px 0 10px 27px; }
+/* The native picker covers the whole field, including a wrapped selection. */
+.admin-choice { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 12px; line-height: 1.4; }
+.account-field .admin-choice select { position: absolute; inset: 0; height: 100%; min-height: 0; opacity: 0; }
+.admin-choice::after {
+  content: ""; flex: none; width: 7px; height: 7px; border: solid currentColor;
+  border-width: 0 2px 2px 0; transform: translateY(-2px) rotate(45deg);
+}
+.admin-choice:has(select:disabled) { color: var(--muted); }
 .account-list { display: grid; gap: 8px; }
 .account-row {
   display: flex; gap: 12px; align-items: center; justify-content: space-between;
@@ -127,7 +136,7 @@
 .account-inline-status:empty { display: none; }
 .admin-ai-composer { padding: 18px; display: grid; gap: 14px; border-radius: var(--radius); background: var(--canvas); border: 1px solid var(--line-strong); }
 .admin-card:has(> .admin-ai-composer:not([hidden])) > button { display: none; }
-.admin-ai-composer :is(select, input) { background: var(--panel); }
+.admin-ai-composer :is(select, input, .admin-choice) { background: var(--panel); }
 .admin-ai-composer [role=status] { color: var(--muted); }
 
 /* Per-database access */
@@ -149,7 +158,6 @@
 @media (max-width: 1100px) {
   .admin-workspace { grid-template-columns: 190px minmax(0,1fr); gap: 26px; }
   .admin-sidebar h1 { font-size: 16px; }
-  .admin-directory-row { gap: 12px; }
   .admin-providers { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 980px) {
@@ -160,6 +168,24 @@
   .admin-nav a { flex: 1; gap: 8px; justify-content: center; font-size: 13px; padding-inline: 6px; }
   .admin-nav a:last-child { margin-top: 0; }
   .admin-nav a span { display: none; }
+}
+@container directory (max-width: 880px) {
+  .admin-directory-row { grid-template-columns: minmax(0, 1fr) auto; gap: 7px 10px; padding: 14px; }
+  .admin-directory-row > .ui-button { grid-column: 2; grid-row: 1; }
+  .admin-directory-row > .admin-detail { grid-column: 1 / -1; }
+  .admin-identity { gap: 9px; }
+  .admin-identity small { margin-top: 1px; }
+  .admin-directory-row :is(.admin-warning,.admin-state) { grid-row: 2; grid-column: 1 / -1; }
+  .admin-directory-row > :is(.admin-warning,.admin-state,.admin-detail) { font-size: 12px; }
+}
+@container directory (max-width: 440px) {
+  .admin-search:has(.admin-filter) { flex-direction: column; align-items: stretch; }
+  .admin-search:has(.admin-filter) .account-field { width: 100%; }
+  .admin-directory-row:has(.admin-identity > svg) { grid-template-columns: minmax(0, 1fr); }
+  .admin-directory-row:has(.admin-identity > svg) > .ui-button { grid-column: 1; grid-row: auto; }
+}
+@container directory (max-width: 340px) {
+  .admin-identity > svg { display: none; }
 }
 @media (max-width: 740px) {
   .admin-workspace { padding-inline: 14px; }
@@ -172,14 +198,6 @@
   .admin-search { gap: 8px; }
   .admin-content > .admin-results > .admin-search { padding: 12px; }
   .admin-search:has(.admin-filter) > span { position: absolute; clip-path: inset(50%); }
-  .admin-filter { width: 40%; }
-  .admin-directory-row { grid-template-columns: minmax(0, 1fr) auto; gap: 7px 10px; padding: 14px; }
-  .admin-directory-row > .ui-button { grid-column: 2; grid-row: 1; }
-  .admin-directory-row > .admin-detail { grid-column: 1 / -1; }
-  .admin-identity { gap: 9px; }
-  .admin-identity small { margin-top: 1px; }
-  .admin-directory-row :is(.admin-warning,.admin-state) { grid-row: 2; grid-column: 1 / -1; }
-  .admin-directory-row > :is(.admin-warning,.admin-state,.admin-detail) { font-size: 12px; }
   .admin-card, .admin-providers .account-panel { padding: 16px; gap: 12px; }
   .admin-detail-tabs { margin-bottom: 14px; }
   .admin-detail-tabs .ui-button { flex: 1; padding-inline: 8px; min-width: 0; }

@@ -16,13 +16,13 @@ body:not(.account-entry) #accounts-main:not([class]) { padding: 40px; display: g
 .account-form, .account-field { display: grid; min-width: 0; }
 .account-form { gap: 19px; }
 .account-field { gap: 7px; color: var(--text); font-weight: 550; }
-.account-field :is(input, select), .admin-filter {
+.account-field :is(input, select), .admin-filter, .admin-choice {
   width: 100%; min-width: 0; min-height: 40px; padding: 9px 12px;
   border: 1px solid var(--line-strong); border-radius: var(--radius-sm);
   color: var(--text); background: var(--canvas); font-weight: 400;
 }
-.account-field :is(input, select):hover, .admin-filter:hover { border-color: var(--faint); }
-.account-field :is(input, select):focus { border-color: var(--accent); box-shadow: var(--focus); outline: none; }
+.account-field :is(input, select):hover, .admin-filter:hover, .admin-choice:hover { border-color: var(--faint); }
+.account-field :is(input, select):focus, .admin-choice:focus-within { border-color: var(--accent); box-shadow: var(--focus); outline: none; }
 .account-input { display: flex; align-items: center; min-width: 0; position: relative; }
 .account-input svg { position: absolute; left: 13px; pointer-events: none; color: var(--faint); }
 .account-input:focus-within svg { color: var(--accent); }
@@ -106,6 +106,6 @@ body:not(.account-entry) #accounts-main:not([class]) { padding: 40px; display: g
   .account-security .account-actions { gap: 8px; }
 }
 @media (max-width: 740px), (pointer: coarse) {
-  .accounts-shell .ui-button, .account-dialog .ui-button, .account-field :is(input, select), .admin-filter { min-height: 44px; }
-  .account-field :is(input, select) { font-size: 16px; }
+  .accounts-shell .ui-button, .account-dialog .ui-button, .account-field :is(input, select), .admin-filter, .admin-choice { min-height: 44px; }
+  .account-field :is(input, select), .admin-choice { font-size: 16px; }
 }
