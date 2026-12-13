@@ -103,10 +103,13 @@
 .admin-choice { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 12px; line-height: 1.4; }
 .account-field .admin-choice select { position: absolute; inset: 0; height: 100%; min-height: 0; opacity: 0; }
 .admin-choice::after {
-  content: ""; flex: none; width: 7px; height: 7px; border: solid currentColor;
+  content: ""; pointer-events: none; flex: none; width: 7px; height: 7px; border: solid currentColor;
   border-width: 0 2px 2px 0; transform: translateY(-2px) rotate(45deg);
 }
 .admin-choice:has(select:disabled) { color: var(--muted); }
+@media (forced-colors: active) {
+  .admin-choice:focus-within { outline: 2px solid Highlight; outline-offset: 2px; }
+}
 .account-list { display: grid; gap: 8px; }
 .account-row {
   display: flex; gap: 12px; align-items: center; justify-content: space-between;

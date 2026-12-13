@@ -108,11 +108,22 @@ test('narrow admin layouts keep status, database identity and selected grants re
   async function chooseDatabase(name, label) {
     const select = page.getByRole('combobox', { name });
     await select.selectOption({ label });
-    const value = page.locator('.admin-choice').filter({ has: select }).locator('span');
+    const field = page.locator('.admin-choice').filter({ has: select });
+    const value = field.locator('span');
     await expect(value).toHaveText(label);
     await expect(value).toBeVisible();
     expect(await value.evaluate(node => node.clientHeight > parseFloat(getComputedStyle(node).lineHeight)
       && node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().right <= window.innerWidth)).toBe(true);
+    expect(await select.evaluate(node => {
+      node.scrollIntoView({ block: 'center' });
+      const box = node.getBoundingClientRect();
+      return document.elementFromPoint(box.right - 16, box.top + box.height / 2) === node;
+    }), 'Clicking the chevron should open the native picker').toBe(true);
+    await page.emulateMedia({ forcedColors: 'active' });
+    await select.focus();
+    await expect(field).toHaveCSS('outline-style', 'solid');
+    await expect(field).toHaveCSS('outline-width', '2px');
+    await page.emulateMedia({ forcedColors: 'none' });
   }
   await resize(390);
   await page.goto('/admin#roles/role_admin_fixture');
