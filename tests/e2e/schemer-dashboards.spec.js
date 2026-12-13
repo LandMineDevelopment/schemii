@@ -399,18 +399,38 @@ test('date dimensions offer inline grouping and retain saved year settings', asy
   const editor = page.getByRole('dialog', { name: 'Configure analytics tile' });
   await expect(editor.getByRole('tab', { name: 'Time analysis', exact: true })).toHaveCount(0);
   await expect(editor.getByRole('combobox', { name: 'Dimension 1 group by', exact: true })).toHaveCount(0);
+  const feedback = editor.locator('[role=alert]');
+  await editor.getByRole('combobox', { name: 'Add dimensions', exact: true }).fill('org');
+  await page.getByRole('option', { name: 'Personnel · org', exact: true }).click();
+  await expect(feedback).toContainText('That output is already selected.');
   await editor.getByRole('button', { name: 'Remove Dimensions 1', exact: true }).click();
   await editor.getByRole('combobox', { name: 'Add dimensions', exact: true }).fill('hired');
   await page.getByRole('option', { name: 'Personnel · hired_at', exact: true }).click();
   const grouping = editor.getByRole('combobox', { name: 'Dimension 1 group by', exact: true });
   await expect(grouping).toHaveValue('Exact date / time');
+  await expect(feedback).toBeEmpty();
+  const viewport = page.viewportSize();
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await grouping.evaluate(input => {
+      const row = input.closest('.field-output');
+      return input.scrollWidth <= input.clientWidth && row.scrollWidth <= row.clientWidth;
+    })).toBe(true);
+  }
+  await page.setViewportSize(viewport);
   await grouping.click();
   await page.getByRole('option', { name: 'Month', exact: true }).click();
   await expect(grouping).toHaveValue('Month');
   await grouping.click();
   await page.getByRole('option', { name: 'Year', exact: true }).click();
   await editor.getByText('Date grouping options', { exact: true }).click();
-  await expect(editor.getByRole('textbox', { name: 'Time zone', exact: true })).toHaveValue('UTC');
+  const timezone = editor.getByRole('textbox', { name: 'Time zone', exact: true });
+  await expect(timezone).toHaveValue('UTC');
+  await timezone.fill('Invalid/Zone');
+  await editor.getByRole('button', { name: 'Apply & run' }).click();
+  await expect(feedback).toContainText('Enter a valid time zone');
+  await timezone.fill('UTC');
+  await expect(feedback).toBeEmpty();
   await editor.getByRole('button', { name: 'Apply & run' }).click();
   await expect(editor).toHaveCount(0);
   expect(fixture.dashboard.tiles[0].dimensions).toEqual([field('hired_at')]);

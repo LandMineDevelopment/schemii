@@ -324,7 +324,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .tile-editor-body, .expanded-chart-body { padding: 12px; }
   .ui-dialog__actions .error-message { flex-basis: 100%; }
   .tile-editor .ui-dialog__actions > .ui-button { flex: 1; }
-  .field-output { grid-template-columns: minmax(0,1fr) minmax(115px,.6fr); }
+  .field-output { grid-template-columns: minmax(0,1fr) minmax(176px,.6fr); }
   .field-output > .actions { grid-column: 1/-1; justify-content: end; }
   .expanded-dialog { inset: 6px; width: calc(100vw - 12px); height: calc(100dvh - 12px); }
   .expanded-pane-header { padding: 10px; gap: 6px; }
