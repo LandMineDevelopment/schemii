@@ -32,8 +32,9 @@ async function mock(page, { permissions = { edit: true, export: true, drill: tru
     ...fixture.dashboard.tiles[0], id: kind, kind, title: `${kind} grouped`, dimensions: [field('org'), field('name')],
   }));
   if (manyBars) fixture.dashboard.tiles[0].limit = 20;
+  const salesReport = manyRows === 'sales' || manyRows === 'wide-sales';
   if (manyRows) {
-    fixture.dashboard.tiles[0].kind = manyRows === 'sales' ? 'detail' : 'aggregate';
+    fixture.dashboard.tiles[0].kind = salesReport ? 'detail' : 'aggregate';
     fixture.dashboard.tiles[0].limit = 20;
   }
   function framesFor(tiles, selection) {
@@ -54,8 +55,10 @@ async function mock(page, { permissions = { edit: true, export: true, drill: tru
     return frames.map(frame => JSON.stringify(frame)).join('\n') + '\n';
   }
   function dataFor(tile, drill) {
-    if (manyRows === 'sales') return {
-      rows: Array.from({ length: 500 }, (_, index) => [index + 1, 'east', 500 - index]),
+    if (salesReport) return {
+      rows: Array.from({ length: 500 }, (_, index) => manyRows === 'wide-sales'
+        ? [index + 1, index < 100 ? 'NorthwesternTerritory'.repeat(4) : 'east', index + 1]
+        : [index + 1, 'east', 500 - index]),
       columns: [{ name: 'Sales.id', dataType: 'integer' }, { name: 'Sales.region', dataType: 'text' }, { name: 'Sales.amount', dataType: 'integer' }],
     };
     if (jsonCells) return { rows: [[{ a: 1 }, [1, 2], 'A,"B"\nC']], columns: [{ name: 'payload', dataType: 'jsonb' }, { name: 'items', dataType: 'jsonb' }, { name: 'note', dataType: 'text' }], size: tile.limit };
@@ -595,6 +598,28 @@ test('sorting a narrow report keeps the active column visible and resets to the 
   await expect(grid.locator('tr[data-display-index="499"] td').last()).toBeFocused();
   await page.keyboard.press('Control+Home');
   await expect(grid.locator('tr[data-display-index="0"] td').first()).toBeFocused();
+});
+
+test('sorting keeps the active column in view when the newly visible rows are wider', async ({ page }) => {
+  await mock(page, { manyRows: 'wide-sales' });
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto('/schemer');
+  const grid = page.locator('.analytics-tile .virtual-result-grid');
+  const sort = grid.getByRole('button', { name: 'Sort by Sales.amount' });
+  await expect(sort).toBeVisible();
+  await grid.scrollIntoViewIfNeeded();
+  await grid.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  await expect(grid.locator('tr[data-display-index="499"]')).toBeVisible();
+  const left = await grid.evaluate(node => { node.scrollLeft = node.scrollWidth; return node.scrollLeft; });
+  await expect(sort).toBeInViewport({ ratio: 0.98 });
+  const pagePosition = await page.evaluate(() => [scrollX, scrollY]);
+  await sort.click();
+  await expect(sort.locator('..')).toHaveAttribute('aria-sort', 'ascending');
+  await expect(grid.locator('tr[data-display-index="0"] td').last()).toHaveText('1');
+  await expect(sort).toBeInViewport({ ratio: 0.98 });
+  expect(await grid.evaluate(node => node.scrollLeft)).toBeGreaterThan(left);
+  expect(await grid.evaluate(node => node.scrollTop)).toBe(0);
+  expect(await page.evaluate(() => [scrollX, scrollY])).toEqual(pagePosition);
 });
 
 test('row reports arrive without scrolling and reuse all cached rows when expanded', async ({ page }) => {

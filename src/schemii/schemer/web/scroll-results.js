@@ -32,6 +32,12 @@ export function createResultGrid(result, decorate = () => {}) {
         activeRow = 0;
         viewport.scrollTop = 0;
         draw({ reset: true });
+        // A different virtual window can change the widths of earlier columns.
+        // Reveal the sort control without moving the report or the page.
+        const button = sort.getBoundingClientRect();
+        const left = viewport.getBoundingClientRect().left, right = left + viewport.clientWidth;
+        if (button.right > right) viewport.scrollLeft += Math.ceil(button.right - right);
+        else if (button.left < left && button.width <= viewport.clientWidth) viewport.scrollLeft -= Math.ceil(left - button.left);
       };
     });
   }
