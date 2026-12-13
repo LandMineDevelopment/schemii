@@ -579,8 +579,11 @@ def test_real_layer_prerequisites_allow_earlier_feedback_but_block_acceptance(
     assert local_selection.execute(tmp_path, selected, feedback=True) == 0
     output = capsys.readouterr().out
     assert "full acceptance is not established" in output
-    assert "browser" in output
-    assert ("postgres" in output) == (profile == "full")
+    prefix = "Required pending acceptance layers:"
+    expected = "browser, postgres" if profile == "full" else "browser"
+    assert [line for line in output.splitlines() if line.startswith(prefix)] == [
+        f"{prefix} {expected}"
+    ]
 
 
 def test_local_failed_cheap_check_stops_before_real_prerequisites(
