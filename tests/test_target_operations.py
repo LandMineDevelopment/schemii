@@ -267,6 +267,31 @@ def test_managed_catalog_needs_readable_columns_and_same_role():
     assert not gateway.resolved_owners
 
 
+def test_checked_operation_rechecks_report_scope_and_rejects_product_mismatch():
+    connections = ConnectionService(InMemoryConnectionRepository(), ())
+    profile = connections.create_schemii_owned(_REQUEST)
+    operation = TargetOperation.REPORT_READ
+    gateway = Mock()
+    checked = []
+
+    def check():
+        checked.append(operation)
+        return connections.check_profile_operation(
+            "viewer", "schemer", connections.get_schemii_owned(profile.id), operation
+        )
+
+    with connections.use_checked_operation(check, operation, gateway) as target:
+        assert checked == [operation, operation]
+        assert target.binding.actor_id == "viewer"
+        assert target.connection.owner_id == SCHEMII_CONNECTION_OWNER_ID
+    with pytest.raises(ConnectionTargetForbiddenError):
+        with connections.use_checked_operation(
+            check, TargetOperation.RAW_SESSION, gateway
+        ):
+            pytest.fail("used a report binding for a console session")
+    assert not gateway.mock_calls
+
+
 @pytest.mark.parametrize("method", ["get", "resolve"])
 def test_managed_owner_must_be_explicit_on_both_profile_shapes(monkeypatch, method):
     app, _, profile, _, gateway = _application()

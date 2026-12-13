@@ -193,12 +193,18 @@ class ConnectionService:
         return binding
 
     @contextmanager
-    def _use_operation(
+    def use_checked_operation(
         self,
         check: Callable[[], TargetBinding],
         operation: TargetOperation,
         gateway: PostgresGateway,
     ) -> Iterator[AuthorizedTarget]:
+        """Bind work with a path-specific authorization check, e.g. a report.
+
+        Each check must freshly authorize this operation for the actor and
+        return the binding from check_profile_operation. A retained binding
+        alone cannot establish permission.
+        """
         selected = check()
         identity = selected.identity
         if not identity.owner_id:
@@ -207,6 +213,11 @@ class ConnectionService:
             # Waiting for the owner lock or resolving the credential can outlive
             # the grant. Recheck the original selection before binding a driver.
             selected.require_current(check())
+            adapter = self.backends.for_target(resolved)
+            require_operation(
+                selected.product, operation, adapter.operations,
+                managed=resolved.ownership == "schemii",
+            )
             backend = self.backends.resolve(resolved, gateway)
             if backend.identity != identity:
                 raise TargetChangedError()
@@ -239,7 +250,7 @@ class ConnectionService:
         self, actor_id: str, connection_id: str, gateway: PostgresGateway,
     ) -> Iterator[AuthorizedTarget]:
         operation = TargetOperation.TEST_CONNECTION
-        with self._use_operation(
+        with self.use_checked_operation(
             lambda: self.check_managed_operation(actor_id, connection_id, operation),
             operation,
             gateway,
@@ -420,7 +431,7 @@ class ProductConnectionAccess:
         gateway: PostgresGateway, *, expected: TargetBinding | None = None,
     ) -> Iterator[AuthorizedTarget]:
         """Bind one explicit operation. Recheck retained results via check_operation."""
-        with self._connections._use_operation(
+        with self._connections.use_checked_operation(
             lambda: self.check_operation(actor_id, connection_id, operation, expected=expected),
             operation,
             gateway,
