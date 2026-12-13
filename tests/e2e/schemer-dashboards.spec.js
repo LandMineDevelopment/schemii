@@ -217,13 +217,24 @@ test('dashboards without configured filters still expose filter configuration', 
 test('a failed model reload hides the previous applied filter summary', async ({ page }) => {
   const { errors } = await mock(page);
   await page.goto('/schemer');
-  await expect(page.locator('#filter-summary')).toContainText('Organization: HQ');
-  await page.route(`**/api/v1/schemer/dashboards/${dashboardId}/context?includeDashboard=true`, route => route.fulfill({ status: 503, json: { error: { message: 'Model unavailable' } } }));
+  const summary = page.locator('#filter-summary');
+  const panel = page.locator('#slicer-panel');
+  const toggle = page.locator('#toggle-dashboard-filters');
+  await expect(summary).toContainText('Organization: HQ');
+  await page.getByRole('button', { name: 'Filters', exact: true }).click();
+  await expect(panel).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+
+  await page.route(`**/api/v1/schemer/dashboards/${dashboardId}/context?includeDashboard=true`, route => route.fulfill({
+    status: 503, json: { error: { message: 'Model unavailable' } },
+  }));
   await page.locator('.dashboard-link').click();
-  await expect(page.locator('#notice')).toContainText('The source model could not be loaded');
-  await expect(page.locator('#filter-summary')).toBeHidden();
-  await expect(page.locator('#slicer-panel')).toBeHidden();
-  await expect(page.getByRole('button', { name: 'Filters', exact: true })).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('#notice')).toContainText('The source model could not be loaded. Model unavailable');
+  await expect(summary).toBeHidden();
+  await expect(summary).toBeEmpty();
+  await expect(panel).toBeHidden();
+  await expect(toggle).toBeHidden();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   expect(errors).toEqual([]);
 });
 
