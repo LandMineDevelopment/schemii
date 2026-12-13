@@ -155,7 +155,7 @@ export const guide = {
       scene: migrationScene,
       states: ["review", "refreshed", "expanded-table", "expanded", "confirm"],
       actions: [
-        { target: "review-migration", label: "Review migration", caption: "Choose Review migration in the toolbar. Use the arrows to reveal more tools on narrow screens.", state: "review" },
+        { target: "review-migration", label: "Review migration", caption: "Switch back to Tables, then choose Review migration. Use the arrows to reveal more tools on narrow screens.", state: "review" },
         { target: "refresh-review", label: "Refresh review", caption: "Recheck the current target before authorizing SQL.", state: "refreshed" },
         { target: "migration-table-change", label: "Create table change", caption: "Expand the table change to inspect its generated SQL.", state: "expanded-table" },
         { target: "migration-relationship-change", label: "Relationship change", caption: "Expand the relationship change to inspect its generated SQL.", state: "expanded" },

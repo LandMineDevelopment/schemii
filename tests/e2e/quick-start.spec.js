@@ -296,3 +296,43 @@ test("guides use one bookstore orders model and show the extra Schemer filter se
   await expect(schemer.locator(".quick-start-page:visible .qs-r-detail-rows .qs-r-chip"))
     .toHaveText("status: shipped");
 });
+
+test("Schemer guide keeps horizontal bars and the shipped drill-through target visible", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/schemer");
+  await page.locator("#quick-start-button").click();
+  const dialog = page.getByRole("dialog", { name: "Welcome to Schemer" });
+  const next = dialog.getByRole("button", { name: "Next" });
+  const scene = dialog.locator(".quick-start-page:visible .quick-start-scene");
+  const allStatuses = ["pending", "paid", "packed", "shipped", "cancelled"];
+
+  async function checkChart(chart, statuses) {
+    const rows = chart.locator(".qs-r-bar-row:visible");
+    await expect(rows.locator("span:first-child")).toHaveText(statuses);
+    await expect(chart).toBeInViewport({ ratio: 1 });
+    for (const row of await rows.all()) {
+      await expect(row).toBeInViewport({ ratio: 1 });
+      const [label, bar, count] = await row.evaluate(node =>
+        Array.from(node.children, child => child.getBoundingClientRect().toJSON()));
+      expect(label.right).toBeLessThan(bar.left);
+      expect(bar.width).toBeGreaterThan(bar.height);
+      expect(bar.right).toBeLessThan(count.left);
+    }
+  }
+
+  await next.click();
+  for (const viewport of [{ width: 320, height: 568 }, { width: 1280, height: 800 }]) {
+    await page.setViewportSize(viewport);
+    await checkChart(scene.locator(".qs-r-tile"), allStatuses);
+  }
+  await page.setViewportSize({ width: 320, height: 568 });
+  await next.click();
+  await checkChart(scene.locator(".qs-r-tile"), ["shipped"]);
+  await scene.locator(".qs-r-filters").evaluate(mock => mock.classList.remove("demo-applied"));
+  await checkChart(scene.locator(".qs-r-tile"), allStatuses);
+  await expect(scene.locator('[data-quick-start-target="apply-filters"]')).toBeInViewport({ ratio: 1 });
+  await next.click();
+  await scene.locator(".qs-r-details").evaluate(mock => mock.classList.remove("demo-detail"));
+  await checkChart(scene.locator(".qs-r-expanded-body"), ["shipped"]);
+  await expect(scene.locator('[data-quick-start-target="chart-mark"]')).toBeInViewport({ ratio: 1 });
+});

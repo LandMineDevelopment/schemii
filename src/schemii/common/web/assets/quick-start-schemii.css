@@ -10,7 +10,7 @@
 .qs-s-icon svg, .qs-s-layers svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .qs-s-icon[data-quick-start-target] { border-color: #4d5360; color: #d7dee7; }
 .qs-s-main { position: relative; display: flex; flex-direction: column; height: calc(100% - 35px); }
-.qs-s-canvas { position: relative; flex: 1; min-height: 0; overflow: hidden; background-color: var(--canvas); background-image: radial-gradient(var(--line) 1px, transparent 1px); background-size: 13px 13px; }
+.qs-s-canvas { position: relative; flex: 1; min-height: 0; overflow: hidden; background-color: var(--canvas); --grid-line: color-mix(in srgb, var(--line-strong) 7%, transparent); background-image: linear-gradient(var(--grid-line) 1px, transparent 1px), linear-gradient(90deg, var(--grid-line) 1px, transparent 1px); background-size: 13px 13px; }
 .qs-s-layers { display: flex; flex: none; justify-content: center; gap: 2px; padding: 3px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .qs-s-layers span { display: flex; min-width: 54px; height: 22px; align-items: center; justify-content: center; gap: 4px; border: 1px solid transparent; border-radius: 4px; color: #8792a2; }
 .qs-s-layers span.active.tables, .qs-s-layers span.tables { color: #e6c775; border-color: #5d4c25; background: #211b0f; }
