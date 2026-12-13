@@ -70,7 +70,7 @@ class InMemoryDashboardRepository:
                 return [self._summary(item) for item in items]
             return [SharedDashboardSummary.model_validate(item, from_attributes=True) for item in items]
 
-    def _record(self, owner, dashboard_id):
+    def _record(self, owner, dashboard_id) -> Dashboard:
         try:
             return self._records[owner, dashboard_id]
         except KeyError:
