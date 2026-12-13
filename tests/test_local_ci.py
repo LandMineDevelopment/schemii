@@ -174,6 +174,62 @@ def execute(root, plan=None, feedback=False):
     return code, path, json.loads(path.read_text())
 
 
+@pytest.mark.parametrize("empty", [None, "node", "python"])
+def test_offline_smoke_requires_execution_from_each_selected_file(
+    repository, monkeypatch, empty
+):
+    # Keep real unittest, Node discovery and telemetry in the loop without
+    # starting the application or needing a package installation.
+    for path in (
+        "scripts/ci/node-reporter.mjs",
+        "scripts/ci/timing.mjs",
+        "tests/test_json_delta.py",
+        "src/schemii/common/json_delta.py",
+    ):
+        (repository / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(runner.ROOT / path, repository / path)
+    (repository / ".gitignore").write_text(".schemii/\n__pycache__/\n")
+    (repository / "scripts/check_runtime_parity.py").write_text("pass\n")
+    for path in runner.SMOKE_NODE_TESTS:
+        (repository / path).parent.mkdir(parents=True, exist_ok=True)
+        (repository / path).write_text("require('node:test')('example', () => {});\n")
+    if empty == "node":
+        (repository / runner.SMOKE_NODE_TESTS[0]).write_text("")
+    if empty == "python":
+        (repository / "tests/test_json_delta.py").write_text("")
+    monkeypatch.setattr(runner, "ROOT", repository)
+    monkeypatch.setattr(sys, "argv", ["ci.sh"])
+    code = runner.main()
+    receipt = next((repository / ".schemii/local-ci").glob("run-*/receipt.json"))
+    result = json.loads(receipt.read_text())
+    assert (code == 0) == (empty is None)
+    assert result["profile"] == "smoke" and result["mode"] == "feedback"
+    assert result["acceptance"] is False
+    assert result["pending_layers"] == sorted(runner.layers("full"))
+    if empty is None:
+        assert result["status"] == "feedback-passed"
+        assert result["pending_commands"] == []
+
+
+def test_default_plan_separates_smoke_from_selected_and_full(
+    repository, monkeypatch, capsys
+):
+    monkeypatch.setattr(runner, "ROOT", repository)
+    monkeypatch.setattr(runner.planner, "plan", lambda root, base: selected(root))
+
+    def plan(*flags):
+        monkeypatch.setattr(sys, "argv", ["ci.sh", "--plan", "--base", "HEAD", *flags])
+        assert runner.main() == 0
+        return json.loads(capsys.readouterr().out)
+
+    default = plan()
+    assert default["commands"] == runner.smoke_plan(repository)["commands"]
+    assert default["selected"] == plan("--selected")
+    assert default["selected"]["commands"] == [["npm", "test"]]
+    assert plan("--full")["commands"] == runner.commands("full", "HEAD")
+    assert not (repository / ".schemii/local-ci").exists()
+
+
 def test_selected_acceptance_has_unique_private_bound_receipts(repository, monkeypatch):
     controlled(monkeypatch)
     code, first_path, receipt = execute(repository)
