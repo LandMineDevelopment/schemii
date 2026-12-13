@@ -60,10 +60,14 @@ test("short screens keep the routine list and view details reachable", async ({ 
   await expect(dialog).toBeVisible();
   for (const [width, height] of [[320, 568], [844, 390], [568, 320]]) {
     await page.setViewportSize({ width, height });
-    const list = await page.locator("#functions-list").boundingBox();
-    const shell = await dialog.boundingBox();
-    expect(list.height).toBeGreaterThan(48);
-    expect(list.y + list.height).toBeLessThanOrEqual(shell.y + shell.height + 1);
+    // The visual viewport resize handler can run after setViewportSize resolves.
+    await expect(page.locator("html")).toHaveCSS("--ui-visual-viewport-height", `${height}px`);
+    const { listHeight, listBottom, dialogBottom } = await dialog.evaluate(node => {
+      const list = node.querySelector("#functions-list").getBoundingClientRect();
+      return { listHeight: list.height, listBottom: list.bottom, dialogBottom: node.getBoundingClientRect().bottom };
+    });
+    expect(listHeight).toBeGreaterThan(48);
+    expect(listBottom).toBeLessThanOrEqual(dialogBottom + 1);
   }
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Views", exact: true }).click();
