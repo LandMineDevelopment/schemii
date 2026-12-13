@@ -304,6 +304,7 @@ test("Schemer guide keeps horizontal bars and the shipped drill-through target v
   const dialog = page.getByRole("dialog", { name: "Welcome to Schemer" });
   const next = dialog.getByRole("button", { name: "Next" });
   const scene = dialog.locator(".quick-start-page:visible .quick-start-scene");
+  const summary = scene.locator(".qs-r-filter-summary");
   const allStatuses = ["pending", "paid", "packed", "shipped", "cancelled"];
 
   async function checkChart(chart, statuses) {
@@ -321,6 +322,7 @@ test("Schemer guide keeps horizontal bars and the shipped drill-through target v
   }
 
   await next.click();
+  await expect(summary).toHaveText("No filters applied");
   for (const viewport of [{ width: 320, height: 568 }, { width: 1280, height: 800 }]) {
     await page.setViewportSize(viewport);
     await checkChart(scene.locator(".qs-r-tile"), allStatuses);
@@ -332,7 +334,12 @@ test("Schemer guide keeps horizontal bars and the shipped drill-through target v
   await checkChart(scene.locator(".qs-r-tile"), allStatuses);
   await expect(scene.locator('[data-quick-start-target="apply-filters"]')).toBeInViewport({ ratio: 1 });
   await next.click();
-  await scene.locator(".qs-r-details").evaluate(mock => mock.classList.remove("demo-detail"));
+  const details = scene.locator(".qs-r-details");
+  await details.evaluate(mock => mock.classList.remove("demo-expanded", "demo-detail"));
+  await expect(summary).toHaveText("Applied Order status: shipped");
+  await expect(summary).toBeInViewport({ ratio: 1 });
+  await checkChart(scene.locator(".qs-r-tile"), ["shipped"]);
+  await details.evaluate(mock => mock.classList.add("demo-expanded"));
   await checkChart(scene.locator(".qs-r-expanded-body"), ["shipped"]);
   await expect(scene.locator('[data-quick-start-target="chart-mark"]')).toBeInViewport({ ratio: 1 });
 });
