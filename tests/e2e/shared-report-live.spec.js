@@ -150,10 +150,10 @@ test('granted viewers retain deep links, isolate filters and rows, recover edits
       refresh.click(),
     ]);
     expect(recovered.status()).toBe(200);
-    await recovered.finished();
+    await expect(eastPage.locator('#stop-dashboard')).toHaveJSProperty('hidden', true);
     await expect(eastPage.locator('#notice')).toBeEmpty();
     await expect(eastPage.locator('.analytics-tile .bar-value-row')).toContainText('250');
-    await expect(eastPage.locator('.analytics-tile .tile-status')).toContainText('1 group');
+    await expect(eastPage.locator('.analytics-tile .tile-status')).toContainText(/^1 group cached · complete\b/);
     await expect(refresh).toBeEnabled();
 
     await checked(await request.delete(`/api/v1/admin/roles/${role.id}`), 204);
