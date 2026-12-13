@@ -1,8 +1,18 @@
 import { expect, test } from '@playwright/test';
 
+async function expectModeBesideTitle(page) {
+  const title = await page.locator('.sql-head h1').boundingBox();
+  const mode = await page.locator('.sql-mode-label').boundingBox();
+  expect(mode.x).toBeGreaterThan(title.x + title.width);
+  expect(Math.abs(mode.y + mode.height / 2 - (title.y + title.height / 2))).toBeLessThan(2);
+}
+
 test('console actions use shared icons in the Copy and Delete header row', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: 'SQL', exact: true }).click();
+  await expect(page.locator('#workspace-title')).toHaveText('No workspace open');
+  await expect(page.locator('#sql-target')).toBeHidden();
+  await expectModeBesideTitle(page);
   const header = page.locator('.sql-editor-panel .sql-pane-header');
   const actions = [
     ['Explain', 'explain'], ['Run & Analyze', 'analyze'],
@@ -30,10 +40,14 @@ test('write controls stay in one slim row on desktop and mobile', async ({ page,
   const { workspaces } = await (await request.get('/api/v1/schemii/workspaces')).json();
   const workspace = workspaces.find(item => item.database === 'schemii_test' && item.namespace === 'bookstore');
   await page.goto(`/?workspace=${workspace.id}&layer=sql`);
+  await expect(page.locator('#sql-target')).toBeVisible();
+  await expect(page.locator('#sql-target-database')).toHaveText(workspace.database);
+  await expect(page.locator('#sql-target-namespace')).toHaveText(workspace.namespace);
   await expect(page.locator('.sql-mode-label')).toHaveCSS('color', 'rgb(131, 186, 255)');
   await page.getByRole('button', { name: 'Write', exact: true }).click();
   await expect(page.locator('.sql-mode-label')).toHaveCSS('color', 'rgb(255, 157, 99)');
   await expect(page.locator('#write-mode-tool')).toHaveCSS('color', 'rgb(255, 157, 99)');
+  await expectModeBesideTitle(page);
   const bar = page.locator('#sql-transaction-bar');
   await expect(bar).toBeVisible();
   const bounds = await bar.boundingBox();

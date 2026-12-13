@@ -211,6 +211,7 @@ const elements = {
   sqlSaveDialog: byId("sql-save-dialog"),
   sqlSaveForm: byId("sql-save-form"),
   sqlSaveName: byId("sql-save-name"),
+  sqlTarget: byId("sql-target"),
   sqlTargetConnection: byId("sql-target-connection"),
   sqlTargetDatabase: byId("sql-target-database"),
   sqlTargetNamespace: byId("sql-target-namespace"),
@@ -2656,16 +2657,17 @@ function renderSqlTarget() {
   const workspace = state.activeWorkspace;
   sqlConsole.syncWorkspace(workspace);
   inspectorData.syncWorkspace(workspace);
-  if (workspace && !workspace.connectionId) {
+  elements.sqlTarget.hidden = !workspace;
+  if (!workspace) return;
+  if (!workspace.connectionId) {
     elements.sqlTargetConnection.textContent = "Local design · no database";
     elements.sqlTargetDatabase.textContent = workspace.name;
     elements.sqlTargetNamespace.textContent = "Desired schema";
     return;
   }
-  const connection = workspace ? connectionById(workspace.connectionId) : null;
-  elements.sqlTargetConnection.textContent = workspace ? (connection?.name || workspace.connectionId) : "No workspace open";
-  elements.sqlTargetDatabase.textContent = workspace?.database || "No workspace open";
-  elements.sqlTargetNamespace.textContent = workspace?.namespace || "No workspace open";
+  elements.sqlTargetConnection.textContent = connectionById(workspace.connectionId)?.name || workspace.connectionId;
+  elements.sqlTargetDatabase.textContent = workspace.database;
+  elements.sqlTargetNamespace.textContent = workspace.namespace;
 }
 
 function openDesignTableEditor(tableId = null) {

@@ -261,10 +261,10 @@
         <section class="sql-workspace layer-panel" id="sql-workspace" data-layer-panel="sql" data-change-scope="sql" aria-label="SQL workspace" hidden>
           <header class="sql-head">
             <h1 data-ui-icon-leading="sql">SQL Console</h1>
-            <dl aria-label="Current PostgreSQL target">
-              <div><dt>Connection</dt><dd id="sql-target-connection">No workspace open</dd></div>
-              <div><dt>Database</dt><dd id="sql-target-database">No workspace open</dd></div>
-              <div><dt>Namespace</dt><dd id="sql-target-namespace">No workspace open</dd></div>
+            <dl id="sql-target" aria-label="Current PostgreSQL target" hidden>
+              <div><dt>Connection</dt><dd id="sql-target-connection"></dd></div>
+              <div><dt>Database</dt><dd id="sql-target-database"></dd></div>
+              <div><dt>Namespace</dt><dd id="sql-target-namespace"></dd></div>
             </dl>
             <span class="sql-mode-label"><span>Read-only</span><span>Write mode</span></span>
           </header>
