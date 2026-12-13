@@ -19,7 +19,6 @@ from schemii.common.metadata.secrets import read_encryption_key, read_secret_fil
 from schemii.common.metadata.users import ensure_local_metadata_user
 from schemii.main import create_services
 from schemii.schemii.console.models import ConsoleSavedQueryCreate
-from schemii.schemii.designs.importer import import_postgres_catalog
 from schemii.schemii.designs.models import SchemiiDesignContent, SchemiiDesignReplace
 from schemii.schemii.workspaces.models import WorkspaceCreateRecord
 
@@ -484,12 +483,10 @@ def main() -> None:
             database=database,
             namespace="public",
         )
-        imported = import_postgres_catalog(catalog)
         assert services.migrations is not None
         workspace = services.migrations.create_import_workspace(
             LOCAL_PROTOTYPE_USER_ID,
             workspace_request,
-            imported,
             target.revision,
             catalog,
         )
