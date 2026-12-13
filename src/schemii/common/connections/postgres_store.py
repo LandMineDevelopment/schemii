@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from typing import Any, Callable, Iterator
 
 from cryptography.exceptions import InvalidTag
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from schemii.common.metadata.crypto import CredentialCipher, EncryptedCredential
 from schemii.common.metadata.users import ensure_local_metadata_user
@@ -20,7 +20,6 @@ from .models import (
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
     ResolvedPostgresConnection,
-    ownership_for_owner,
 )
 from .store import (
     MAX_CONNECTIONS_PER_OWNER,
@@ -34,12 +33,12 @@ from .store import (
 )
 
 _PROFILE_SELECT = """
-    SELECT connection.*,
-           (credential.connection_id IS NOT NULL) AS credential_stored
+    SELECT connection.*, EXISTS (
+        SELECT 1 FROM metadata.postgres_connection_credentials AS credential
+        WHERE credential.owner_id = connection.owner_id
+          AND credential.connection_id = connection.id
+    ) AS credential_stored
     FROM metadata.postgres_connections AS connection
-    LEFT JOIN metadata.postgres_connection_credentials AS credential
-      ON credential.owner_id = connection.owner_id
-     AND credential.connection_id = connection.id
 """
 
 
@@ -97,10 +96,7 @@ class PostgresConnectionRepository:
     def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                row = self._select_profile(cursor, owner_id, connection_id)
-                if row is None:
-                    raise ConnectionNotFoundError("PostgreSQL connection was not found")
-                return self.profile_from_row(row)
+                return self._select_profile(cursor, owner_id, connection_id)
 
     def list_for_owners(self, owner_ids: tuple[str, ...]) -> builtins.list[PostgresConnectionProfile]:
         """Read selected owners' metadata in one transaction, never credentials."""
@@ -122,11 +118,13 @@ class PostgresConnectionRepository:
         owner_id: str,
         request: PostgresConnectionCreate,
     ) -> PostgresConnectionProfile:
+        request = PostgresConnectionCreate.model_validate(request)
         connection_id = f"pg_{secrets.token_hex(16)}"
         encrypted = self._encrypt(owner_id, connection_id, request.password)
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                if owner_id == SCHEMII_CONNECTION_OWNER_ID:
+                managed = owner_id == SCHEMII_CONNECTION_OWNER_ID
+                if managed:
                     cursor.execute(
                         "SELECT id FROM metadata.users WHERE id = %s FOR UPDATE",
                         (owner_id,),
@@ -147,19 +145,20 @@ class PostgresConnectionRepository:
                 )
                 if int(cursor.fetchone()["connection_count"]) >= self._max_connections_per_owner:
                     raise ConnectionLimitError(self._max_connections_per_owner)
+                # Private writes also work against the common-only 0001 schema.
+                # 0042 defaults ownership to user, 0048 to PostgreSQL v1.
                 cursor.execute(
-                    """
+                    f"""
                     INSERT INTO metadata.postgres_connections (
-                        id, owner_id, ownership, name, host, port, database_name, username,
-                        ssl_mode, connect_timeout
+                        id, owner_id, name, host, port, database_name, username,
+                        ssl_mode, connect_timeout{", ownership" if managed else ""}
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s{", 'schemii'" if managed else ""})
                     RETURNING *
                     """,
                     (
                         connection_id,
                         owner_id,
-                        ownership_for_owner(owner_id),
                         request.name,
                         request.host,
                         request.port,
@@ -183,32 +182,19 @@ class PostgresConnectionRepository:
     ) -> PostgresConnectionProfile:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    SELECT *
-                    FROM metadata.postgres_connections
-                    WHERE owner_id = %s AND id = %s
-                    FOR UPDATE
-                    """,
-                    (owner_id, connection_id),
-                )
-                current = cursor.fetchone()
-                if current is None:
-                    raise ConnectionNotFoundError("PostgreSQL connection was not found")
-                if current["revision"] != request.expected_revision:
-                    raise ConnectionConflictError(current["revision"])
+                current = self._select_profile(cursor, owner_id, connection_id, lock=True)
+                if current.revision != request.expected_revision:
+                    raise ConnectionConflictError(current.revision)
                 changes = request.model_dump(
                     exclude_unset=True,
                     exclude={"expected_revision", "password"},
                 )
-                metadata = PostgresConnectionMetadata.model_validate(
-                    {**self._metadata_row(current), **changes}
-                )
+                settings = current.model_dump(include=set(PostgresConnectionMetadata.model_fields))
+                metadata = PostgresConnectionMetadata.model_validate({**settings, **changes})
                 changed_fields = frozenset(
                     field
                     for field in PostgresConnectionMetadata.model_fields
-                    if self._metadata_row(current)[field]
-                    != getattr(metadata, field)
+                    if getattr(current, field) != getattr(metadata, field)
                 )
                 if self._mutation_guard is not None:
                     self._mutation_guard(
@@ -284,20 +270,9 @@ class PostgresConnectionRepository:
     def delete(self, owner_id: str, connection_id: str, expected_revision: int) -> None:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    SELECT revision
-                    FROM metadata.postgres_connections
-                    WHERE owner_id = %s AND id = %s
-                    FOR UPDATE
-                    """,
-                    (owner_id, connection_id),
-                )
-                current = cursor.fetchone()
-                if current is None:
-                    raise ConnectionNotFoundError("PostgreSQL connection was not found")
-                if current["revision"] != expected_revision:
-                    raise ConnectionConflictError(current["revision"])
+                current = self._select_profile(cursor, owner_id, connection_id, lock=True)
+                if current.revision != expected_revision:
+                    raise ConnectionConflictError(current.revision)
                 if self._mutation_guard is not None:
                     self._mutation_guard(
                         cursor,
@@ -334,12 +309,19 @@ class PostgresConnectionRepository:
                 row = cursor.fetchone()
                 if row is None:
                     raise ConnectionNotFoundError("PostgreSQL connection was not found")
+                # Validate the complete non-secret profile before handling a
+                # credential. Unknown engines cannot inherit PostgreSQL defaults.
+                ciphertext = row.pop("ciphertext")
+                nonce = row.pop("nonce")
+                key_version = row.pop("key_version")
+                row["credential_stored"] = ciphertext is not None
+                profile = self.profile_from_row(row)
                 password = None
-                if row["ciphertext"] is not None:
+                if ciphertext is not None:
                     encrypted = EncryptedCredential(
-                        ciphertext=bytes(row["ciphertext"]),
-                        nonce=bytes(row["nonce"]),
-                        key_version=row["key_version"],
+                        ciphertext=bytes(ciphertext),
+                        nonce=bytes(nonce),
+                        key_version=key_version,
                     )
                     try:
                         password = SecretStr(
@@ -350,11 +332,7 @@ class PostgresConnectionRepository:
                             "The saved PostgreSQL password must be entered again"
                         ) from error
                 return ResolvedPostgresConnection(
-                    id=row["id"],
-                    owner_id=row["owner_id"],
-                    ownership=row["ownership"],
-                    revision=row["revision"],
-                    **self._metadata_row(row),
+                    **profile.model_dump(include=set(ResolvedPostgresConnection.model_fields)),
                     password=password,
                 )
 
@@ -363,14 +341,19 @@ class PostgresConnectionRepository:
         cursor: Any,
         owner_id: str,
         connection_id: str,
-    ) -> dict[str, Any] | None:
+        *,
+        lock: bool = False,
+    ) -> PostgresConnectionProfile:
         cursor.execute(
-            _PROFILE_SELECT + """
-            WHERE connection.owner_id = %s AND connection.id = %s
-            """,
+            _PROFILE_SELECT
+            + " WHERE connection.owner_id = %s AND connection.id = %s"
+            + (" FOR UPDATE" if lock else ""),
             (owner_id, connection_id),
         )
-        return cursor.fetchone()
+        row = cursor.fetchone()
+        if row is None:
+            raise ConnectionNotFoundError("PostgreSQL connection was not found")
+        return self.profile_from_row(row)
 
     def _store_credential(
         self,
@@ -438,25 +421,20 @@ class PostgresConnectionRepository:
 
     @staticmethod
     def profile_from_row(row: dict[str, Any]) -> PostgresConnectionProfile:
-        return PostgresConnectionProfile(
-            id=row["id"],
-            owner_id=row["owner_id"],
-            ownership=row["ownership"],
-            revision=row["revision"],
-            **PostgresConnectionRepository._metadata_row(row),
-            credential_stored=row["credential_stored"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-        )
-
-    @staticmethod
-    def _metadata_row(row: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "name": row["name"],
-            "host": row["host"],
-            "port": row["port"],
-            "database": row["database_name"],
-            "username": row["username"],
-            "ssl_mode": row["ssl_mode"],
-            "connect_timeout": row["connect_timeout"],
-        }
+        # Keep every option and discriminator for strict validation. Only
+        # untagged legacy rows may use the pre-0042 private ownership default.
+        if (
+            not row.get("owner_id")
+            or not {"database_name", "port", "connect_timeout", "ssl_mode"} <= row.keys()
+            or "database" in row
+            or ("backend" in row and "ownership" not in row)
+        ):
+            raise ConnectionStorageUnavailableError("Saved connection metadata is incomplete")
+        fields = dict(row)
+        fields["database"] = fields.pop("database_name")
+        try:
+            return PostgresConnectionProfile.model_validate(fields)
+        except ValidationError:
+            raise ConnectionStorageUnavailableError(
+                "Saved connection metadata is invalid or unsupported"
+            ) from None
