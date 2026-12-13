@@ -1,5 +1,6 @@
 """Raw SQL protocol, transaction policies and owner transaction review regressions."""
 from collections import OrderedDict
+from contextlib import closing
 from types import SimpleNamespace
 import threading
 
@@ -10,6 +11,7 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import TargetIdentity, TargetResource
 from schemii.common.connections.operations import TargetBinding, TargetOperation
 from schemii.common.postgres.console.raw import RawSession
+from schemii.common.postgres.errors import PostgresConsoleCancelledError
 from schemii.schemii.console.raw_session import RawSessionService, SqlCreate
 
 
@@ -154,6 +156,7 @@ def test_raw_secondary_operations_are_not_granted_by_session_access(managed_raw,
     from schemii.common.postgres.adapter import PostgresAdapter
 
     _, _, _, manager, session = managed_raw
+    session["raw"].transaction_status = "intrans"
     monkeypatch.setattr(PostgresAdapter, "operations", PostgresAdapter.operations - {operation})
     with pytest.raises(ApiProblem) as denied:
         if action == "plan":
@@ -163,7 +166,114 @@ def test_raw_secondary_operations_are_not_granted_by_session_access(managed_raw,
     assert denied.value.code == "target_operation_unsupported"
     assert not session["tickets"] and not session["executions"]
     assert not session["operation"].locked() and not session["raw"].sent
-    assert not session["raw"].closed
+    assert not session["raw"].closed and session["raw"].transaction_status == "intrans"
+
+
+@pytest.mark.parametrize("change", ["grant", "revision"])
+@pytest.mark.parametrize("running", [False, True])
+def test_secondary_check_retires_session_on_target_loss(managed_raw, monkeypatch, running, change):
+    from schemii.common.connections.models import PostgresConnectionUpdate
+
+    app, auth, profile, manager, session = managed_raw
+    raw = session["raw"]
+    raw.transaction_status = "intrans"
+    if running:
+        identifier = manager.ticket(session, SqlCreate(sql="COPY items TO STDOUT"), "download")["id"]
+        ticket = session["tickets"][identifier]
+        stream = manager.download(session, ticket)
+
+    check = manager.connections.check_operation
+
+    def lose_target(owner, identifier, operation, **kwargs):
+        if operation != TargetOperation.RAW_SESSION:
+            if change == "grant":
+                revoke_grant(auth)
+            else:
+                app.state.services.connections.update_schemii_owned(
+                    profile.id, PostgresConnectionUpdate(expected_revision=profile.revision, name="Changed"))
+        return check(owner, identifier, operation, **kwargs)
+
+    monkeypatch.setattr(manager.connections, "check_operation", lose_target)
+    with pytest.raises(ApiProblem) as denied:
+        if running:
+            next(stream)
+        else:
+            manager.reserve(session, SqlCreate(sql="EXPLAIN SELECT 1"))
+    assert denied.value.code == ("console_connection_revoked" if change == "grant" else "console_connection_changed")
+    assert raw.closed and not raw.sent and not manager.sessions
+    assert session["status"] == "closed" and not session["operation"].locked()
+    if running:
+        assert ticket["status"] == "failed"
+
+
+def test_copy_download_batches_small_blocks_and_splits_large_rows_without_losing_bytes():
+    manager, session = policy_fixture()
+    blocks = [bytes(range(32))] * 4097 + [bytes(range(256)) * 1025, b"tail"]
+    session["raw"].copy_download = lambda sql: (block for block in blocks)
+    identifier = manager.ticket(session, SqlCreate(sql="COPY items TO STDOUT"), "download")["id"]
+    ticket = session["tickets"][identifier]
+    checks = []
+    stream = manager.download(session, ticket, check_session=lambda: checks.append(True))
+    chunks = list(stream)
+    assert b"".join(chunks) == b"".join(blocks)
+    assert max(map(len, chunks)) <= 64 * 1024
+    assert len(checks) == 2 + 2 * len(chunks)  # BEGIN, dispatch, delivery and resume
+    assert len(checks) < 64
+    assert ticket["status"] == "succeeded" and not session["operation"].locked()
+    assert session["raw"].transaction_status == "intrans"
+
+
+def test_copy_download_rechecks_after_backpressure_before_reading_another_batch(managed_raw):
+    _, auth, _, manager, session = managed_raw
+    fetched = []
+
+    def download(sql):
+        for i in range(4097):
+            fetched.append(i)
+            yield b"x"
+
+    session["raw"].copy_download = download
+    identifier = manager.ticket(session, SqlCreate(sql="COPY items TO STDOUT"), "download")["id"]
+    ticket = session["tickets"][identifier]
+    with closing(manager.download(session, ticket)) as stream:
+        assert next(stream) == b"x"
+        batch = next(stream)
+        assert 1 < len(batch) <= 256
+        revoke_grant(auth)
+        with pytest.raises(ApiProblem) as denied:
+            next(stream)
+    assert denied.value.code == "console_connection_revoked"
+    assert len(fetched) == 1 + len(batch)
+    assert ticket["status"] == "failed" and session["raw"].closed
+    assert not session["operation"].locked() and not manager.sessions
+
+
+def test_copy_disconnect_stops_buffering_even_if_a_native_read_returns_late():
+    manager, session = policy_fixture()
+    events = []
+
+    def download(sql):
+        try:
+            yield b"first"
+            yield b"buffered"
+            stream.cancel()
+            yield b"late"
+            pytest.fail("read after cancellation")
+        finally:
+            events.append("closed")
+
+    raw = session["raw"]
+    raw.copy_download = download
+    raw.cancel = lambda: events.append("cancelled")
+    identifier = manager.ticket(session, SqlCreate(sql="COPY items TO STDOUT"), "download")["id"]
+    ticket = session["tickets"][identifier]
+    with closing(manager.download(session, ticket)) as stream:
+        assert next(stream) == b"first"
+        with pytest.raises(PostgresConsoleCancelledError):
+            next(stream)
+    assert events == ["cancelled", "closed"]
+    assert ticket["status"] == "failed" and session["status"] == "open"
+    assert not session["operation"].locked()
 
 
 def test_copy_download_rechecks_after_fetch_and_retires_revoked_session(managed_raw):

@@ -186,12 +186,6 @@ class _ActiveConsoleTransaction:
 
 
 @dataclass(slots=True)
-class _ProtectedRead:
-    owner_id: str
-    expires_at: datetime
-
-
-@dataclass(slots=True)
 class _TransientConsoleResult:
     owner_id: str
     workspace_id: str | None
@@ -381,7 +375,9 @@ class ConsoleService:
         self._result_cursors: dict[str, tuple[str, int, datetime]] = {}
         self._transient_results_lock = threading.RLock()
         self._execution_scopes: dict[str, tuple[_ExecutionScope, datetime | None]] = {}
-        self._protected_results: dict[str, _ProtectedRead] = {}
+        # Execution ID to owner. Protection shares the scope's expiry, including
+        # its dispatch pin and the fresh retention period at publication.
+        self._protected_results: dict[str, str] = {}
         self._active_read_sessions: OrderedDict[
             str, _ActiveConsoleReadSession
         ] = OrderedDict()
@@ -647,18 +643,13 @@ class ConsoleService:
                                getattr(profile, "owner_id", None) if getattr(profile, "owner_id", None) != owner_id else None)
         # Result leases can expire while their receipts still contain diagnostics.
         # Persist the report boundary atomically with the reservation.
-        receipt = self._reserve_read(owner_id, None, None, target, request, access, operation,
-                                     expected, row_page_size=row_page_size)
-        if protect_result:
-            with self._transient_results_lock:
-                self._purge_transient_results(self._clock())
-                self._protected_results[receipt.id] = _ProtectedRead(owner_id, self._clock() + self._result_ttl)
-        return receipt
+        return self._reserve_read(owner_id, None, None, target, request, access, operation,
+                                  expected, row_page_size=row_page_size, protect_result=protect_result)
 
     def _reserve_read(
         self, owner_id: str, workspace_id: str | None, workspace_revision: int | None,
         target: ConsoleTarget, request: ManagedReadCreate, access, operation: TargetOperation,
-        expected: TargetBinding | None, *, row_page_size: int | None = None,
+        expected: TargetBinding | None, *, row_page_size: int | None = None, protect_result: bool = False,
     ) -> ConsoleExecution:
         if row_page_size is not None and (type(row_page_size) is not int or not 1 <= row_page_size <= self._row_page_size):
             raise ConsoleServiceError(422, "console_page_size_limit",
@@ -705,7 +696,7 @@ class ConsoleService:
             )
         except ConsoleRepositoryError as error:
             raise self._repository_error(error) from error
-        self._remember_scope(record.execution.id, scope)
+        self._remember_scope(record.execution.id, scope, protect_result=protect_result)
         return record.execution
 
     @staticmethod
@@ -722,11 +713,13 @@ class ConsoleService:
             check_target(access, owner_id, target, TargetOperation.EXPLAIN, expected=binding)
         return _ExecutionScope(binding, operation, getattr(access, "resource_id", None), also_explain)
 
-    def _remember_scope(self, execution_id: str, scope: _ExecutionScope) -> None:
+    def _remember_scope(self, execution_id: str, scope: _ExecutionScope, *, protect_result: bool = False) -> None:
         with self._transient_results_lock:
             now = self._clock()
             self._purge_transient_results(now)
             self._execution_scopes[execution_id] = (scope, now + self._result_ttl)
+            if protect_result:
+                self._protected_results[execution_id] = scope.binding.actor_id
 
     def _scope(self, execution_id: str) -> _ExecutionScope:
         # The worker, transactions and cursors are process-bound. A restart
@@ -746,11 +739,12 @@ class ConsoleService:
             if export:
                 check_target(access, record.owner_id, record.target, TargetOperation.CSV_EXPORT,
                              expected=scope.binding)
+            # A peer can observe revocation while these metadata reads block.
+            return self._scope(record.execution.id)
         except (ConsoleServiceError, ApiProblem):
             self._retire_local_results(record.owner_id, record.execution.workspace_id, record.execution.id,
                                        invalidate=True)
             raise
-        return scope
 
     def authorize_managed_result(self, owner_id: str, execution_id: str, connection_access) -> None:
         """Recheck a product's database grant before serving retained data."""
@@ -1271,8 +1265,7 @@ class ConsoleService:
             # is down, the original owner can still interrupt its local fetch.
             if workspace_id is None:
                 with self._transient_results_lock:
-                    lease = self._protected_results.get(execution_id)
-                    if lease is not None and lease.owner_id == owner_id:
+                    if self._protected_results.get(execution_id) == owner_id:
                         self._protected_results.pop(execution_id)
                         active = self._active_read_sessions.get(execution_id)
                     else:
@@ -1527,10 +1520,12 @@ class ConsoleService:
             }
             if not retired and result_ids is not None:
                 return
-            if retired and invalidate:
-                # Concurrent exports may already hold leases. A subsequent
-                # regrant must never revive one that has observed revocation.
-                self._execution_scopes.pop(execution_id, None)
+            if invalidate:
+                # A receipt poll can observe revocation before the first result
+                # exists. Fence dispatch, publication and any leased exports.
+                entry = self._execution_scopes.get(execution_id)
+                if entry is not None and entry[0].binding.actor_id == owner_id:
+                    del self._execution_scopes[execution_id]
             for key in retired:
                 current = self._transient_results[key]
                 if current.active_exports:
@@ -1543,8 +1538,7 @@ class ConsoleService:
             }
             if any(item.execution_id == execution_id for item in self._transient_results.values()):
                 return
-            lease = self._protected_results.get(execution_id)
-            if workspace_id is None and lease is not None and lease.owner_id == owner_id:
+            if workspace_id is None and self._protected_results.get(execution_id) == owner_id:
                 del self._protected_results[execution_id]
             active = self._active_read_sessions.get(execution_id)
             if active is not None and active.owner_id == owner_id and active.workspace_id == workspace_id:
@@ -1684,8 +1678,6 @@ class ConsoleService:
         with self._transient_results_lock:
             self._execution_scopes[execution.id] = (self._scope(execution.id), expires_at)
             self._purge_transient_results(self._clock())
-            if execution.id in self._protected_results:
-                self._protected_results[execution.id].expires_at = expires_at
             if not summaries:
                 self._protected_results.pop(execution.id, None)
             for query in results:
@@ -1736,7 +1728,7 @@ class ConsoleService:
             key: entry for key, entry in self._execution_scopes.items() if entry[1] is None or entry[1] > now
         }
         self._protected_results = {
-            key: lease for key, lease in self._protected_results.items() if lease.expires_at > now
+            key: owner for key, owner in self._protected_results.items() if key in self._execution_scopes
         }
         with self._active_targets_lock:
             for key, value in list(self._activity.items()):
@@ -2200,8 +2192,7 @@ class ConsoleService:
 
     def _record_run_failure(self, owner_id: str, execution_id: str, error: Exception) -> None:
         with self._transient_results_lock:
-            lease = self._protected_results.get(execution_id)
-            if lease is not None and lease.owner_id == owner_id:
+            if self._protected_results.get(execution_id) == owner_id:
                 del self._protected_results[execution_id]
         try:
             current = self._repository.get(owner_id, execution_id)

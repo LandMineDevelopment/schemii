@@ -16,11 +16,13 @@ from schemii.common.postgres.console.models import (
 )
 from schemii.common.query_executions.errors import ConsoleServiceError
 from tests.test_console import (
+    RetainedReadGateway,
     console_client,
     execution_body,
     retained_export,
     target_workspace,
 )
+from tests.test_schemii_managed_background_connections import _application
 from tests.test_shared_query_executions import setup_target
 
 
@@ -280,6 +282,95 @@ def test_workspace_rebinding_after_queueing_stops_execution(monkeypatch):
     console.run(OWNER, receipt.id)
     assert console.get_owned(OWNER, receipt.id).error_code == "console_target_changed"
     assert not postgres.executed
+
+
+@pytest.mark.parametrize("stage", ["poll", "dispatch", "publication"])
+def test_denied_receipt_poll_fences_late_cursor_after_regrant(monkeypatch, stage):
+    app, auth, profile, _, _ = _application()
+    console = app.state.services.console
+    gateway = RetainedReadGateway()
+    console._postgres = gateway
+    receipt = console.reserve_read_target(
+        "reader",
+        connection_id=profile.id,
+        database="reports",
+        namespace="qa",
+        console_id="con_" + "a" * 32,
+        statements=["SELECT 1"],
+        protect_result=True,
+    )
+    # Observe denial while another poll is checking metadata, while the
+    # backend runs, or after the summary commits but before cursor publication.
+    access = app.state.services.connections.for_product("schemii")
+    obj, name = {
+        "poll": (access, "check_operation"),
+        "dispatch": (gateway, "open_console_read_session"),
+        "publication": (console._repository, "succeed"),
+    }[stage]
+    original = getattr(obj, name)
+    denials = []
+
+    def poll_then_regrant(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with auth.store.transaction(write=True) as state:
+            grants = state["roles"]["readers"]["connections"]
+            state["roles"]["readers"]["connections"] = []
+        with pytest.raises(ConsoleServiceError) as denied:
+            console.read_owned("reader", receipt.id, app.state.services.connections)
+        denials.append(denied.value.code)
+        with auth.store.transaction(write=True) as state:
+            state["roles"]["readers"]["connections"] = grants
+        return result
+
+    monkeypatch.setattr(obj, name, poll_then_regrant)
+    if stage == "poll":
+        with pytest.raises(ConsoleServiceError) as interrupted:
+            console.read_owned("reader", receipt.id, access)
+        assert interrupted.value.code == "console_result_replay_required"
+    console.run("reader", receipt.id)
+    assert denials == ["console_connection_revoked"]
+    with pytest.raises(ConsoleServiceError) as stale:
+        console.read_owned("reader", receipt.id, app.state.services.connections)
+    assert stale.value.code == "console_result_replay_required"
+    if stage == "poll":
+        assert not gateway.sessions
+    else:
+        assert gateway.sessions[0].closed
+    assert not console._active_read_sessions and not console._transient_results
+    assert not console._execution_scopes and not console._protected_results
+    if stage != "publication":
+        assert console.get_owned("reader", receipt.id).status == "failed"
+
+
+def test_protected_cursor_survives_expiry_sweep_during_dispatch(monkeypatch):
+    _, _, console, args = setup_target()
+    gateway = RetainedReadGateway()
+    console._postgres = gateway
+    started = console._clock()
+    open_session = gateway.open_console_read_session
+
+    def long_query(*args, **kwargs):
+        session = open_session(*args, **kwargs)
+        monkeypatch.setattr(
+            console, "_clock", lambda: started + 2 * console._result_ttl
+        )
+        with console._transient_results_lock:
+            console._purge_transient_results(console._clock())
+        return session
+
+    monkeypatch.setattr(gateway, "open_console_read_session", long_query)
+    receipt = console.reserve_read_target(OWNER, **args, protect_result=True)
+    console.run(OWNER, receipt.id)
+    result = console.get_owned(OWNER, receipt.id).results[0]
+    assert not console._reclaim_read_session(args["connection_id"], 1, True)
+    session = gateway.sessions[0]
+    assert not session.closed
+    session.page = lambda *args: ((42,),)
+    assert console.page(OWNER, None, receipt.id, result.id, None).rows == [[42]]
+    monkeypatch.setattr(console, "_clock", lambda: started + 4 * console._result_ttl)
+    with console._transient_results_lock:
+        console._purge_transient_results(console._clock())
+    assert session.closed and not console._protected_results
 
 
 def test_result_ttl_does_not_expire_the_binding_during_execution(monkeypatch):

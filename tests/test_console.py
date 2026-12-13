@@ -190,7 +190,10 @@ def execution_body(workspace: dict, sql: str) -> dict:
     }
 
 
-def test_managed_result_requires_the_reviewed_credential_identity() -> None:
+@pytest.mark.parametrize(("current_owner", "denial"), [
+    ("role-reader", "console_target_changed"), (None, "console_connection_revoked"),
+])
+def test_managed_result_requires_the_reviewed_credential_identity(current_owner, denial) -> None:
     from schemii.common.backends import TargetIdentity, TargetResource
     from schemii.common.connections.operations import TargetBinding, TargetOperation
 
@@ -205,6 +208,8 @@ def test_managed_result_requires_the_reviewed_credential_identity() -> None:
     def access(owner_id):
         def check(actor, connection, operation, *, expected=None):
             assert operation is TargetOperation.MODEL_READ
+            if owner_id is None:
+                raise ConnectionNotFoundError()
             binding = TargetBinding(actor, "schemoo", TargetIdentity(
                 TargetResource("postgresql", ("analytics",)), owner_id, connection, 2, "reader"))
             if expected is not None:
@@ -221,15 +226,12 @@ def test_managed_result_requires_the_reviewed_credential_identity() -> None:
     )
     assert not service.is_shared_report_execution(receipt.id)
     service.authorize_managed_result("friend", receipt.id, access("role-writer"))
-    with pytest.raises(ConsoleServiceError) as changed:
-        service.authorize_managed_result("friend", receipt.id, access("role-reader"))
-    assert changed.value.code == "console_target_changed"
-    with pytest.raises(ConsoleServiceError) as revoked:
-        service.authorize_managed_result(
-            "friend", receipt.id,
-            SimpleNamespace(check_operation=lambda *args, **kwargs: (_ for _ in ()).throw(ConnectionNotFoundError())),
-        )
-    assert revoked.value.code == "console_connection_revoked"
+    with pytest.raises(ConsoleServiceError) as denied:
+        service.authorize_managed_result("friend", receipt.id, access(current_owner))
+    assert denied.value.code == denial
+    with pytest.raises(ConsoleServiceError) as stale:
+        service.authorize_managed_result("friend", receipt.id, access("role-writer"))
+    assert stale.value.code == "console_result_replay_required"
 
 
 def test_console_preferences_are_durable_bounded_and_not_write_authority() -> None:

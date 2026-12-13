@@ -31,6 +31,8 @@ from .service import ConsoleServiceError, check_target, console_access_errors, m
 
 RAW_SESSION_IDLE_SECONDS = 1800
 RAW_SESSION_SWEEP_SECONDS = 30
+COPY_DOWNLOAD_BATCH_BYTES = 64 * 1024
+COPY_DOWNLOAD_BATCH_BLOCKS = 256
 
 class SessionCreate(ApiModel):
     console_id: str = Field(pattern=r"^con_[0-9a-f]{32}$")
@@ -75,6 +77,27 @@ def _raw_access_errors():
         raise ApiProblem(error.status, error.code, str(error)) from error
 
 
+def _copy_download_batches(source, cancelled):
+    """Send the first block promptly, then bound both bytes and native reads per batch."""
+    buffer = bytearray()
+    blocks = 0
+    for index, block in enumerate(source):
+        if cancelled.is_set():
+            raise PostgresConsoleCancelledError()
+        remaining = memoryview(block)
+        while remaining:
+            size = min(len(remaining), COPY_DOWNLOAD_BATCH_BYTES - len(buffer))
+            buffer.extend(remaining[:size])
+            remaining = remaining[size:]
+            blocks += 1
+            if index == 0 or blocks >= COPY_DOWNLOAD_BATCH_BLOCKS or len(buffer) == COPY_DOWNLOAD_BATCH_BYTES:
+                yield bytes(buffer)
+                buffer.clear()
+                blocks = 0
+    if buffer:
+        yield bytes(buffer)
+
+
 class CopyDownload:
     """Close COPY and release its lease even if iteration never starts."""
 
@@ -101,6 +124,8 @@ class CopyDownload:
     def cancel(self):
         with self.session["signalLock"]:
             if not self.released:
+                # The driver may still return buffered rows after the signal.
+                self.session["cancelled"].set()
                 self.session["raw"].cancel()
 
     def close(self):
@@ -122,7 +147,9 @@ class CopyDownload:
             dispatched = True
             source = self.session["raw"].copy_download(self.ticket["sql"])
             try:
-                for chunk in source:
+                for chunk in _copy_download_batches(source, self.session["cancelled"]):
+                    # Both PostgreSQL reads and client backpressure can outlive
+                    # a login, a transfer approval or a database grant.
                     authorize()
                     yield chunk
                     authorize()
@@ -283,12 +310,19 @@ class RawSessionService:
         except (ApiProblem, ConsoleServiceError):
             self._invalidate(session)
             raise
+        if operation is not None:
+            try:
+                with _raw_access_errors():
+                    check_target(self.connections, session["owner"], session["target"], operation,
+                                 expected=session["binding"])
+            except ApiProblem as error:
+                # An unsupported optional action leaves the raw transaction usable.
+                # A grant or target loss between the two checks retires its lease.
+                if error.code != "target_operation_unsupported":
+                    self._invalidate(session)
+                raise
         if session.get("invalidated"):
             raise ApiProblem(409, "console_target_changed", "Database session expired. Open a new session.")
-        if operation is not None:
-            with _raw_access_errors():
-                check_target(self.connections, session["owner"], session["target"], operation,
-                             expected=session["binding"])
 
     def _invalidate(self, session):
         # Do not close a connection underneath PostgreSQL or a COPY context.
