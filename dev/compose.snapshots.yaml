@@ -1,0 +1,17 @@
+# Only start.sh selects this overlay, after validating the instance's published set.
+services:
+  schemii:
+    labels:
+      org.schemii.sqlite-snapshots: "enabled"
+    environment:
+      SCHEMII_SQLITE_SNAPSHOT_ROOT: /run/schemii/snapshots
+      SQLITE_TMPDIR: /tmp
+    group_add:
+      - "${SCHEMII_SNAPSHOT_READER_GID:?missing snapshot group}"
+    volumes:
+      - type: bind
+        source: "${SCHEMII_SNAPSHOT_DIRECTORY:?missing snapshot set}"
+        target: /run/schemii/snapshots
+        read_only: true
+        bind:
+          create_host_path: false
