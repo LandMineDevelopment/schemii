@@ -61,24 +61,71 @@ test('same identity rejects overlap; owner-scoped cancel aborts actual SDK HTTP'
   assert.equal(events.at(-1).credential.key, 'fake-private-key');
 });
 
-test('credential removal aborts only the matching identity and releases capacity', async () => {
+test('credential removal aborts only the matching identity and revoked generation', async () => {
   const vault = new CredentialVault();
   const entered = Promise.withResolvers();
   const runner = { async run({ signal }) {
-    entered.resolve();
+    entered.resolve(signal);
     await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
     throw new Error('private');
   } };
   const service = new TurnService({ vault, runner, providerIds: ['openai'] });
   const events = [];
-  const running = service.run(input(), { emit: event => events.push(event) });
-  await entered.promise;
-  service.remove({ owner: 'bob', credentialId: 'personal' });
-  service.remove({ owner: 'alice', credentialId: 'personal' });
+  const running = service.run(input({ generation: 5 }), { emit: event => events.push(event) });
+  const signal = await entered.promise;
+  service.remove({ owner: 'bob', credentialId: 'personal', generation: 5 });
+  service.remove({ owner: 'alice', credentialId: 'personal', generation: 2 });
+  assert.equal(signal.aborted, false);
+  service.remove({ owner: 'alice', credentialId: 'personal', generation: 5 });
+  assert.equal(signal.aborted, true);
   await running;
+  assert.equal(events.at(-1).code, 'cancelled');
   assert.equal(await vault.read('alice', 'personal', 'openai'), undefined);
   assert.throws(() => service.cancel({ owner: 'alice', turnId: 'turn1' }), { code: 'not_found' });
 });
+
+test('credential removal requires an explicit valid generation', () => {
+  const service = new TurnService();
+  for (const generation of [undefined, null, true, '1', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => service.remove({ owner: 'alice', credentialId: 'personal', generation }),
+      { code: 'invalid_request' });
+  }
+});
+
+for (const operation of ['turn', 'refresh']) {
+  test(`removal before or during credential loading prevents stale ${operation} dispatch only`, async () => {
+    let dispatches = 0;
+    const service = new TurnService({
+      runner: { async run() { dispatches++; return { text: 'answer' }; } },
+      discover: async () => { dispatches++; return []; },
+    });
+    const request = async (generation, owner = 'alice') => {
+      const body = input({ generation, owner });
+      if (operation === 'refresh') return service.refreshModels(body);
+      const events = [];
+      await service.run(body, { emit: event => events.push(event) });
+      return events.at(-1);
+    };
+    // Both paths register the identity synchronously, then await the vault write.
+    const stale = request(2);
+    const revoked = { owner: 'alice', credentialId: 'personal', generation: 2 };
+    service.remove(revoked);
+    const result = await stale;
+    assert.equal(dispatches, 0);
+    assert.equal(result.code, 'cancelled');
+    assert.equal(await service.vault.read('alice', 'personal', 'openai'), undefined);
+    // A small removal can overtake an older request still uploading its body.
+    service.remove({ ...revoked, generation: 3 });
+    service.remove(revoked);
+    assert.equal((await request(3)).code, 'cancelled');
+    assert.equal(dispatches, 0);
+    assert.equal((await request(3, 'bob')).type, 'result');
+    const fresh = request(4);
+    service.remove(revoked);
+    assert.equal((await fresh).type, 'result');
+    assert.equal(dispatches, 2);
+  });
+}
 
 test('runtime capacity descriptor reaches the private terminal without query context', async () => {
   const limit = { name: 'maximum_concurrent_turns_per_user', configured: 2, observed: 2 };
@@ -220,7 +267,14 @@ test('provider HTTP limits and account failures have useful fixed messages witho
 test('private HTTP turns use authenticated NDJSON and return no credential in text events', async () => {
   const turns = { async run(_input, { emit }) {
     await emit({ type: 'text', text: 'Readable' });
-    await emit({ type: 'result', text: 'Readable', toolCalls: [], credential: { key: 'private' } });
+    await emit({ type: 'text', text: ' answer' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(chunks.length, 2);
+    const terminal = emit({ type: 'result', text: 'Readable answer', toolCalls: [], credential: { key: 'private' } });
+    await Promise.resolve();
+    assert.equal(chunks.length, 2);
+    output.emit('drain');
+    await terminal;
   } };
   const handler = createHandler({ secret: 'private-sidecar', turns });
   const request = Readable.from([Buffer.from(JSON.stringify(input()))]);
@@ -232,33 +286,37 @@ test('private HTTP turns use authenticated NDJSON and return no credential in te
     assert.equal(status, 200);
     assert.equal(headers['Content-Type'], 'application/x-ndjson');
   };
-  output.write = chunk => { chunks.push(chunk); return true; };
+  output.write = chunk => { chunks.push(chunk); return chunks.length !== 2; };
   output.end = () => {};
   await handler(request, output);
-  assert.equal(chunks.length, 2);
-  assert.doesNotMatch(chunks[0], /private/);
-  assert.equal(JSON.parse(chunks[1]).type, 'result');
+  assert.equal(chunks.length, 3);
+  assert.doesNotMatch(chunks.slice(0, 2).join(''), /private/);
+  assert.equal(JSON.parse(chunks[2]).type, 'result');
 });
 
-test('one-character NDJSON chunks do not spend the response budget on framing', async () => {
+test('one-character NDJSON bursts preserve first text, byte budget and terminal order', async () => {
   const turns = { async run(_input, { emit }) {
+    await emit({ type: 'text', text: '📊' });
+    assert.deepEqual(texts, ['📊']);
     for (let i = 0; i < 50000; i++) await emit({ type: 'text', text: 'x' });
-    await emit({ type: 'result', text: 'x'.repeat(50000), toolCalls: [] });
+    await emit({ type: 'result', text: '📊' + 'x'.repeat(50000), toolCalls: [] });
   } };
   const handler = createHandler({ secret: 'private-sidecar', turns });
   const request = Readable.from([Buffer.from(JSON.stringify(input({ limits: { responseBytes: 65536 } })))]);
   request.method = 'POST'; request.url = '/turns';
   request.headers = { authorization: 'Bearer private-sidecar', 'content-type': 'application/json' };
   const output = new EventEmitter();
-  let last, texts = 0;
+  let last;
+  const texts = [];
   output.writeHead = () => {};
   output.write = chunk => {
     last = JSON.parse(chunk);
-    if (last.type === 'text') texts++;
+    if (last.type === 'text') texts.push(last.text);
     return true;
   };
   output.end = () => {};
   await handler(request, output);
-  assert.equal(texts, 50000);
+  assert.equal(texts.join(''), '📊' + 'x'.repeat(50000));
+  assert.ok(texts.length < 50000);
   assert.equal(last.type, 'result');
 });

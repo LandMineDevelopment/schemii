@@ -56,7 +56,16 @@ test('granted viewers retain deep links, isolate filters and rows, recover edits
     expect((await east.request.get(`/api/v1/schemoo/models/${fixture.model.id}`)).status()).toBe(403);
     expect((await east.request.put(path, { data: { ...fixture.dashboardBody, expectedRevision: 1 } })).status()).toBe(403);
     const context = await checked(await east.request.get(`${path}/context`));
-    expect(JSON.stringify(context.catalog)).not.toContain('"secret"');
+    expect(JSON.stringify(context)).not.toContain('"secret"');
+    expect(context.model).not.toHaveProperty('explore');
+    expect(context.model.definition).not.toHaveProperty('sourceContract');
+    expect(context.model.definition.scopes[0].alternatives[0].inputs[0].label).toBe('Minimum amount');
+    const plan = await checked(await east.request.post(`${path}/tiles/sales/plan`, { data: body(0) }));
+    expect(plan.outputLabels).toHaveLength(2);
+    expect(plan).not.toHaveProperty('sql');
+    expect(plan).not.toHaveProperty('sourceIssues');
+    const owner = await checked(await request.get(`${path}/context`));
+    expect(owner.model.definition.sourceContract).toEqual(fixture.model.definition.sourceContract);
     expect((await east.request.post(`${path}/tiles/sales/export`, { data: body(0) })).status()).toBe(403);
     expect((await east.request.post(`${path}/tiles/sales/executions/stream`, { data: { ...body(0), selection } })).status()).toBe(403);
 
@@ -126,22 +135,35 @@ test('granted viewers retain deep links, isolate filters and rows, recover edits
     const temporaryFailure = route => route.fulfill({ status: 503, json: {
       error: { code: 'metadata_unavailable', message: 'Temporary report metadata outage' },
     } });
-    const dashboardURL = new URL(path, baseURL).href;
+    const dashboardURL = new URL(path + '/context?includeDashboard=true', baseURL).href;
     await eastPage.route(dashboardURL, temporaryFailure);
     await eastPage.getByRole('button', { name: 'Refresh dashboard', exact: true }).click();
     await expect(eastPage.locator('#notice')).toContainText('Temporary report metadata outage');
     await expect(eastPage.locator('.analytics-tile .bar-value-row')).toContainText('250');
     await expect(eastPage.locator('.analytics-tile .tile-status')).toContainText('1 group');
     await eastPage.unroute(dashboardURL, temporaryFailure);
-    await eastPage.getByRole('button', { name: 'Refresh dashboard', exact: true }).click();
-    await expect(eastPage.locator('#notice')).not.toContainText('Temporary report metadata outage');
-    await expect(eastPage.locator('.analytics-tile .tile-status')).toContainText('1 group');
-    await expect(eastPage.getByRole('button', { name: 'Refresh dashboard', exact: true })).toBeEnabled();
+    // Refresh is enabled when metadata arrives, before the new query completes.
+    // Revoking mid-stream can correctly clear the report before the next click.
+    const refresh = eastPage.getByRole('button', { name: 'Refresh dashboard', exact: true });
+    const [recovered] = await Promise.all([
+      eastPage.waitForResponse(new URL(`${path}/executions/stream`, baseURL).href),
+      refresh.click(),
+    ]);
+    expect(recovered.status()).toBe(200);
+    await expect(eastPage.locator('#stop-dashboard')).toHaveJSProperty('hidden', true);
+    await expect(eastPage.locator('#notice')).toBeEmpty();
+    await expect(eastPage.locator('.analytics-tile .bar-value-row')).toContainText('250');
+    await expect(eastPage.locator('.analytics-tile .tile-status')).toContainText(/^1 group cached · complete\b/);
+    await expect(refresh).toBeEnabled();
 
     await checked(await request.delete(`/api/v1/admin/roles/${role.id}`), 204);
     expect((await east.request.get(path)).status()).toBe(403);
     expect((await east.request.post(`${path}/tiles/sales/export`, { data: { ...body(0), expectedRevision: 2 } })).status()).toBe(403);
-    await eastPage.getByRole('button', { name: 'Refresh dashboard', exact: true }).click();
+    const [denied] = await Promise.all([eastPage.waitForResponse(dashboardURL), refresh.click()]);
+    expect(denied.status()).toBe(403);
+    await expect(eastPage.getByText('no longer available to your account')).toBeVisible();
+    await expect(eastPage.locator('#dashboard-list')).not.toContainText(fixture.dashboard.name);
+    await expect(refresh).toBeHidden();
     await expect(eastPage.locator('.analytics-tile')).toHaveCount(0);
     await expect(eastPage.getByRole('button', { name: 'Open dashboard assistant', exact: true })).toBeDisabled();
     // Revoking east must not disturb west's existing session or grant.

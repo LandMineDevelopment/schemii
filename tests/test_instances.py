@@ -45,6 +45,17 @@ def test_auto_skips_listener_and_running_port_but_reuses_stopped_port(port_launc
     assert "https://localhost:8102/" in result.stdout
 
 
+def test_only_automatic_port_selection_requires_working_ss(port_launcher):
+    primary, checkout, _, env = port_launcher
+    (primary.parent / "mock-bin/ss").write_text("#!/bin/sh\nexit 1\n")
+    args = ("--name", "review", "--port")
+    result = _run_mocked_launcher(checkout, env, *args, "auto")
+    assert result.returncode != 0 and "specify a numeric port" in result.stderr
+    result = _run_mocked_launcher(checkout, env, *args, "8123")
+    assert result.returncode == 0, result.stderr
+    assert (state_root(primary) / "review/last-port").read_text() == "8123\n"
+
+
 def test_concurrent_auto_starts_reserve_distinct_ports_until_publish(port_launcher):
     primary, checkout, _, env = port_launcher
     env["FAKE_RUNNING_FILE"] = str(primary.parent / "running")
@@ -406,7 +417,7 @@ def admin_launcher(port_launcher):
     curl = primary.parent / "mock-bin/curl"
     curl.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
+        "import json, os, subprocess, sys\n"
         "from pathlib import Path\n"
         "argv = sys.argv[1:]\n"
         "assert argv[0] == '-q' and '--noproxy' in argv and '*' in argv\n"
@@ -414,7 +425,17 @@ def admin_launcher(port_launcher):
         "body = json.load(sys.stdin) if '--data-binary' in argv else None\n"
         "with open(os.environ['CURL_LOG'], 'a') as log:\n"
         "    log.write(json.dumps({'argv': argv, 'body': body}) + '\\n')\n"
+        # Exercise the generated certificates against curl's trust inputs offline.
+        "if '--insecure' not in argv and '-k' not in argv:\n"
+        "    peer = os.getenv('FAKE_PEER_CERT', os.environ['SCHEMII_TEST_TLS_CERTIFICATE'])\n"
+        "    verified = subprocess.run([os.environ['REAL_OPENSSL'], 'verify',\n"
+        "        '-verify_hostname', 'localhost', '-purpose', 'sslserver',\n"
+        "        '-CAfile', argv[argv.index('--cacert') + 1],\n"
+        "        '-CApath', argv[argv.index('--capath') + 1], peer], capture_output=True)\n"
+        "    if verified.returncode:\n"
+        "        print('FAKE-PRIVATE-TLS-DIAGNOSTIC', file=sys.stderr); sys.exit(60)\n"
         "if os.getenv('FAKE_STATUS_FAILURE') and body is None:\n"
+        "    print(json.dumps({'enabled': True, 'setup_required': True}))\n"
         "    print('FAKE-SENSITIVE-RESPONSE', file=sys.stderr); sys.exit(22)\n"
         "if body is None:\n"
         "    print(json.dumps({'enabled': True, 'setup_required': not os.getenv('FAKE_ACCOUNTS') "
@@ -453,11 +474,21 @@ def test_admin_created_once_and_credentials_follow_name_on_port_move(admin_launc
     assert stat.S_IMODE(file.stat().st_mode) == 0o600
     assert str(file) in result.stdout and "--show-admin-credentials" in result.stdout
     status, setup = map(json.loads, log.read_text().splitlines())
-    assert status["argv"][-1].endswith("/api/v1/auth/status") and status["body"] is None
-    assert setup["argv"][-1].endswith("/api/v1/auth/setup")
-    assert "Origin: https://localhost:8123" in setup["argv"]
-    assert "--resolve" in setup["argv"] and "localhost:8123:127.0.0.1" in setup["argv"]
-    assert "@-" in setup["argv"]
+    origin = "https://localhost:8123"
+    assert status["argv"][-1] == f"{origin}/api/v1/auth/status" and status["body"] is None
+    assert setup["argv"][-1] == f"{origin}/api/v1/auth/setup"
+    assert f"Origin: {origin}" in setup["argv"]
+    assert "Content-Type: application/json" in setup["argv"]
+    tls = state_root(primary) / "review/tls"
+    for request in (status, setup):
+        argv = request["argv"]
+        assert argv[0] == "-q" and argv[argv.index("--noproxy") + 1] == "*"
+        assert argv[argv.index("--resolve") + 1] == "localhost:8123:127.0.0.1"
+        assert argv[argv.index("--proto") + 1] == "=https"
+        assert argv[argv.index("--cacert") + 1] == str(tls / "localhost.crt")
+        assert argv[argv.index("--capath") + 1] == str(tls)
+        assert not {"--insecure", "-k", "--location", "-L"}.intersection(argv)
+    assert setup["argv"][setup["argv"].index("--data-binary") + 1] == "@-"
     assert setup["body"] == {
         "username": "admin", "display_name": "Administrator",
         "password": password, "setup_token": setup_token_file(file.parent.parent).read_text().strip(),
@@ -477,12 +508,32 @@ def test_admin_created_once_and_credentials_follow_name_on_port_move(admin_launc
     assert result.returncode == 0 and "--show-admin-credentials" not in result.stdout
 
 
+def test_admin_rejects_peer_certificate_on_reused_port_before_setup(admin_launcher):
+    primary, checkout, env, log, json = admin_launcher
+    result = _run_mocked_launcher(
+        checkout, env, "--name", "peer", "--port", "8123", "--no-auto-admin"
+    )
+    assert result.returncode == 0, result.stderr
+    assert _run_mocked_launcher(checkout, env, "--name", "peer", "--stop").returncode == 0
+    peer_cert = state_root(primary) / "peer/tls/localhost.crt"
+    env.update(FAKE_PEER_CERT=str(peer_cert), SCHEMII_TEST_TLS_CERTIFICATE=str(peer_cert))
+    result = _run_mocked_launcher(checkout, env, "--name", "review", "--port", "8123", trace=True)
+    assert result.returncode == 0 and "Schemii is ready" in result.stdout
+    assert "Could not read first-admin setup status" in result.stderr
+    assert "FAKE-PRIVATE-TLS-DIAGNOSTIC" not in result.stderr + result.stdout
+    assert not admin_credentials_file(primary).exists()
+    (status,) = map(json.loads, log.read_text().splitlines())
+    argv = status["argv"]
+    assert argv[-1].endswith("/api/v1/auth/status") and status["body"] is None
+    assert argv[argv.index("--cacert") + 1] == str(state_root(primary) / "review/tls/localhost.crt")
+
+
 @pytest.mark.parametrize("failure", ["FAKE_SETUP_FAILURE", "FAKE_STATUS_FAILURE"])
 def test_admin_api_failure_leaves_instance_ready_without_response_output(admin_launcher, failure):
     primary, checkout, env, log, json = admin_launcher
-    result = _run_mocked_launcher(checkout, {**env, failure: "1"}, "--name", "review", "--port", "8123")
+    result = _run_mocked_launcher(checkout, {**env, failure: "1"}, "--name", "review", "--port", "8123", trace=True)
     assert result.returncode == 0 and "Schemii is ready" in result.stdout
-    assert "Warning:" in result.stderr and "FAKE-SENSITIVE-RESPONSE" not in result.stderr
+    assert "Warning:" in result.stderr and "FAKE-SENSITIVE-RESPONSE" not in result.stderr + result.stdout
     file = admin_credentials_file(primary)
     if failure == "FAKE_SETUP_FAILURE":
         saved = file.read_text()
@@ -493,6 +544,7 @@ def test_admin_api_failure_leaves_instance_ready_without_response_output(admin_l
         assert file.read_text() == saved
     else:
         assert not file.exists()
+        assert "/api/v1/auth/setup" not in log.read_text()
 
 
 @pytest.mark.parametrize(("overrides", "flags", "expects_status"), [

@@ -133,16 +133,34 @@ def test_request_projection_keeps_each_tiles_optional_inputs_independent(context
     assert dashboard.selections == {} and other.selections == {}
 
 
-def test_new_detail_branch_preserves_required_exists(context):
+def test_preparation_and_rendering_are_request_local(context):
+    from copy import deepcopy
+    from unittest.mock import patch
+    from schemii.schemoo import prototype, service
+
     dashboard, tile, model = context
-    from schemii.schemoo.models import ModelScope
-    model.definition.scopes = [ModelScope.model_validate({"id": "cert_filter", "label": "Certificate", "kind": "required", "alternatives": [
-        {"id": "choice", "label": "Choice", "conditions": [{"table": "cert", "column": "id", "operator": "eq", "value": "special"}]}]})]
-    tile.detail_fields.append(field("cert", "id"))
-    _, drill = queries.tile_plan(None, None, dashboard, tile.id, selection=selection())
-    assert 'EXISTS(SELECT 1 FROM "public"."cert"' in drill["sql"]
-    assert 'e0_1."id"' in drill["sql"]
-    assert 'LEFT JOIN "public"."cert"' in drill["sql"]
+    other = deepcopy(tile)
+    other.id, other.limit = "other", 3
+    dashboard.tiles.append(other)
+    model.definition.exposedFields = [*tile.dimensions, *tile.measures]
+    with (patch.object(prototype, "_Model", wraps=prototype._Model) as builds,
+          patch.object(service, "source_issues", wraps=service.source_issues) as checks,
+          patch.object(queries, "parse_one", wraps=queries.parse_one) as parses):
+        planning = queries.DashboardPlanning(None, "alice", dashboard)
+        _, first = queries.tile_plan(None, "alice", dashboard, tile.id, planning=planning)
+        first["outputLabels"].clear()
+        with pytest.raises(ApiProblem, match="not exposed"):
+            queries.tile_plan(None, "alice", dashboard, tile.id, planning=planning, selection=selection())
+        _, second = queries.tile_plan(None, "alice", dashboard, other.id, planning=planning)
+        assert second["sql"] == first["sql"] and second["outputLabels"]
+        assert (first["rowLimit"], second["rowLimit"]) == (100, 3)
+        assert builds.call_count == checks.call_count == parses.call_count == 1
+        with pytest.raises(ValueError, match="belong to this request"):
+            queries.tile_plan(None, "bob", dashboard, other.id, planning=planning)
+
+        fresh = queries.DashboardPlanning(None, "bob", dashboard)
+        queries.tile_plan(None, "bob", dashboard, other.id, planning=fresh)
+        assert builds.call_count == checks.call_count == parses.call_count == 2
 
 
 def execute(sql):
@@ -184,6 +202,9 @@ def test_required_scope_keeps_original_population_with_related_details(context):
     assert execute(chart["sql"]) == [("Engineering", 1)]
     tile.detail_fields.append(field("cert", "id"))
     _, drill = queries.tile_plan(None, None, dashboard, tile.id, selection=selection())
+    assert "cert_filter" in drill["activeScopes"]
+    assert 'EXISTS(SELECT 1 FROM "public"."cert"' in drill["sql"]
+    assert 'LEFT JOIN "public"."cert"' in drill["sql"]
     assert execute(drill["sql"]) == [("Alice", "other"), ("Alice", "special")]
 
 

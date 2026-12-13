@@ -97,8 +97,9 @@ def services():
     workspaces = InMemoryWorkspaceRepository(designs=designs)
     connections = ConnectionService(InMemoryConnectionRepository(), (workspaces,))
     postgres = Postgres()
+    baselines = InMemoryMigrationRepository(designs)
     migrations = MigrationService(
-        repository=InMemoryMigrationRepository(designs),
+        repository=baselines,
         connection_access=connections.for_product("schemii"),
         postgres=postgres,
         workspaces=workspaces,
@@ -111,6 +112,7 @@ def services():
         connections=connections,
         postgres=postgres,
         migrations=migrations,
+        baselines=baselines,
     )
 
 
@@ -139,6 +141,10 @@ def test_fresh_setup_and_repeat_preserve_account_workspace_and_desired_edits(
         ),
     )
     design = services.designs.get(owner, workspace_id)
+    baseline = services.baselines.current_baseline(owner, workspace_id)
+    assert baseline is not None and baseline.content == design.content
+    connection = services.connections.get(owner, first["connection_id"])
+    assert baseline.connection_revision == connection.revision
     content = design.content.model_copy(deep=True)
     content.tables[0].name = "my_desired_orders"
     edited = services.designs.replace(
@@ -147,10 +153,13 @@ def test_fresh_setup_and_repeat_preserve_account_workspace_and_desired_edits(
         SchemiiDesignReplace(expected_design_revision=design.revision, content=content),
     )
     password_hash = auth.store.state["users"][owner]["password_hash"]
+    # A previous start might have stopped before verification saved the IDs.
+    assert run(payload, services, auth) == first
     payload["resources"] = first
     assert run(payload, services, auth) == first
     assert services.workspaces.get(owner, workspace_id) == renamed
     assert services.designs.get(owner, workspace_id) == edited
+    assert services.baselines.current_baseline(owner, workspace_id) == baseline
     assert auth.store.state["users"][owner]["password_hash"] == password_hash
     assert len(services.connections.list(owner)) == 1
     assert len(services.workspaces.list(owner)) == 1
@@ -202,9 +211,9 @@ def test_revoked_product_permission_is_not_silently_restored(payload, services, 
     assert "schemoo:access" not in auth.capabilities(result["user_id"])
 
 
-@pytest.mark.parametrize("changed", ["host", "password"])
+@pytest.mark.parametrize("changed", ["host", "host-after-lookup", "password"])
 def test_existing_demo_connection_is_not_retargeted_or_recredentialed(
-    payload, services, auth, changed
+    payload, services, auth, changed, monkeypatch
 ):
     result = run(payload, services, auth)
     owner, connection_id = result["user_id"], result["connection_id"]
@@ -217,14 +226,17 @@ def test_existing_demo_connection_is_not_retargeted_or_recredentialed(
             expected_revision=profile.revision,
             **(
                 {"host": "other-db"}
-                if changed == "host"
+                if changed != "password"
                 else {"password": "changed-private-password"}
             ),
         ),
     )
     payload["resources"] = result
-    with pytest.raises(prepare.DemoError, match="not changed|not replaced"):
-        run(payload, services, auth)
+    with monkeypatch.context() as lookup:
+        if changed == "host-after-lookup":
+            lookup.setattr(services.connections, "get", lambda *_: profile)
+        with pytest.raises(prepare.DemoError, match="not changed|not replaced"):
+            run(payload, services, auth)
     assert len(services.connections.list(owner)) == 1
     assert services.connections.get(owner, connection_id).revision == 2
 

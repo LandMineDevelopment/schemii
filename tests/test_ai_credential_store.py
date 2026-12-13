@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
@@ -6,6 +7,44 @@ from cryptography.exceptions import InvalidTag
 
 from schemii.common.ai.credential_store import MemoryAiCredentialStore
 from schemii.common.metadata.crypto import CredentialCipher
+
+
+def check_personal_key_generations(store, owner):
+    """Run the same first-write, replacement and disconnect contract on both stores."""
+    def prepare():
+        return store.begin_login(owner, "openai", "openai", reuse_generation=True)
+
+    def save(attempt, key):
+        return store.save(owner, "openai", "openai", {"type": "api_key", "key": key},
+                          attempt["generation"], advance_generation=True)
+
+    assert store.delete(owner, "openai") is None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(prepare) for _ in range(2)]
+        first, second = (attempt.result() for attempt in attempts)
+    assert first == second and not first["connected"]
+    assert save(second, "winner")
+    assert not save(first, "late")
+    connected = prepare()
+    assert connected["connected"] and connected["generation"] == second["generation"] + 1
+    with pytest.raises(ValueError, match="maximum size"):
+        save(connected, "x" * 65536)
+    assert prepare() == connected
+    assert store.get(owner, "openai")["credential"]["key"] == "winner"
+    assert save(connected, "replacement")
+    assert not save(connected, "stale")
+    replacement = prepare()
+    assert store.delete(owner, "openai") == replacement["generation"]
+    assert store.get(owner, "openai") is None
+    reconnect = prepare()
+    assert not reconnect["connected"] and reconnect["generation"] > replacement["generation"]
+    assert save(reconnect, "reconnected")
+    assert not save(replacement, "late")
+    assert store.get(owner, "openai")["credential"]["key"] == "reconnected"
+
+
+def test_personal_key_generations():
+    check_personal_key_generations(MemoryAiCredentialStore(maximum_records=1), "alice")
 
 
 def test_credentials_are_owner_scoped_encrypted_and_listing_has_no_secrets():

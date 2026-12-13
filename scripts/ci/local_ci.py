@@ -1,4 +1,4 @@
-"""Run the existing change plan locally with private, source-bound evidence."""
+"""Run offline smoke checks by default, or request selected or full acceptance."""
 
 from __future__ import annotations
 
@@ -43,6 +43,11 @@ _spec.loader.exec_module(planner)
 CANONICAL_PORT = "8001"
 LOCAL_URL = f"https://localhost:{CANONICAL_PORT}"
 PREVIEW_URL = "https://omarchy.taile4f57f.ts.net"
+SMOKE_NODE_TESTS = (
+    "tests/frontend/workspace-state.test.js",
+    "tests/frontend/schemoo-model-state.test.js",
+    "tests/frontend/schemer-result-cache.test.js",
+)
 # Acceptance owns its inventory. Development filters belong in focused commands,
 # not in an apparently complete local CI run. Values are never serialized.
 SCOPE_ENV = (
@@ -99,6 +104,39 @@ def source_identity(root: Path) -> dict:
         "dirty": bool(
             git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
         ),
+    }
+
+
+def smoke_plan(root: Path) -> dict:
+    """No change classification, suite discovery or installed dependencies."""
+    return {
+        "classification": {
+            "valid": True,
+            "profile": "smoke",
+            "reason": "offline-smoke",
+        },
+        "source": source_identity(root),
+        "layers": ["node", "python"],
+        "commands": [
+            ["python", "scripts/check_runtime_parity.py"],
+            ["node", "--test", *SMOKE_NODE_TESTS],
+            [
+                "python",
+                "-I",
+                "-S",
+                "-c",
+                # Use only the checkout and stdlib. Older unittest versions exit
+                # successfully even if discovery found no tests or all skipped.
+                'import sys, unittest; sys.path[:0] = ["src", "."]; '
+                "r = unittest.main(module=None, exit=False).result; "
+                "sys.exit(not (r.testsRun and r.wasSuccessful() and not r.skipped and not r.expectedFailures))",
+                "-v",
+                "tests/test_json_delta.py",
+            ],
+            ["python", "-m", "compileall", "-q", "src"],
+        ],
+        "pending_layers": sorted(layers("full")),
+        "acceptance": False,
     }
 
 
@@ -183,11 +221,8 @@ def layer_for(argv: list[str]) -> str | None:
 
 
 def prerequisites(argv: list[str], environment: dict[str, str]) -> str | None:
-    if argv == planner.POSTGRES_COMMAND and not all(
-        environment.get(key)
-        for key in ("SCHEMII_TEST_METADATA_DSN", "SCHEMII_TEST_METADATA_PASSWORD")
-    ):
-        return "PostgreSQL acceptance needs both SCHEMII_TEST_METADATA_DSN and SCHEMII_TEST_METADATA_PASSWORD for an owned disposable database."
+    if argv == planner.POSTGRES_COMMAND:
+        return planner.postgres_prerequisite(environment)
     if argv == planner.BROWSER_BOUNDARY:
         if any(
             name in environment
@@ -199,7 +234,8 @@ def prerequisites(argv: list[str], environment: dict[str, str]) -> str | None:
             return "Browser acceptance needs both SCHEMII_E2E_USERNAME and SCHEMII_E2E_PASSWORD when either is explicitly supplied."
         if (
             environment.get("SCHEMII_E2E_BASE_URL", LOCAL_URL) != LOCAL_URL
-            or environment.get("SCHEMII_TEST_APP_PORT", CANONICAL_PORT) != CANONICAL_PORT
+            or environment.get("SCHEMII_TEST_APP_PORT", CANONICAL_PORT)
+            != CANONICAL_PORT
         ):
             return f"Browser acceptance requires {LOCAL_URL} and the canonical launcher port."
         if not (
@@ -407,6 +443,17 @@ def evidence(
     }
     if not valid_scope(profile, key, scope):
         raise ValueError("Invalid selected acceptance inventory")
+    if profile == "smoke":
+        passed = {
+            item["source_id"]
+            for item in scope["observed"]
+            if item["outcome"] == "passed"
+        }
+        expected = {
+            hashlib.sha256(path.encode()).hexdigest() for path in SMOKE_NODE_TESTS
+        }
+        if passed != expected or summary["attempt_outcomes"]["skipped"]:
+            raise ValueError("Incomplete Node smoke selection")
     return summary
 
 
@@ -424,6 +471,8 @@ def run_selected(
     )
     run.mkdir(mode=0o700)
     receipt_path = run / "receipt.json"
+    smoke = selected["classification"]["profile"] == "smoke"
+    feedback = feedback or smoke
     required = selected["commands"]
     executed = planner.feedback_commands(required) if feedback else required
     entries = [
@@ -441,7 +490,7 @@ def run_selected(
         "status": "running",
         "acceptance": False,
         "commands": entries,
-        "pending_layers": selected["layers"],
+        "pending_layers": selected["pending_layers"] if smoke else selected["layers"],
         "pending_commands": list(range(len(required))),
     }
     write_json(receipt_path, receipt)
@@ -461,6 +510,10 @@ def run_selected(
     try:
         receipt["source"] = identity = source_identity(root)
         write_json(receipt_path, receipt)
+        if not required or (smoke and not SMOKE_NODE_TESTS):
+            receipt.update(status="incomplete", reason="empty-selection")
+            print("Local CI has no required test selection.", file=sys.stderr)
+            return code, receipt_path
         if not selected["classification"]["valid"]:
             receipt.update(status="pending", reason="invalid-git-comparison")
             return code, receipt_path
@@ -586,7 +639,7 @@ def run_selected(
                 command[2] = selected["classification"]["base"]
             if command[0] == "./start.sh" and len(command) == 3:
                 command[2] = str(run / "recovery")
-            child_env = environment | {
+            child_env = planner.command_environment(argv, environment) | {
                 "CI_TELEMETRY_SHA": identity["commit"],
                 "CI_TELEMETRY_RUN_ID": str(run_id),
                 "CI_TELEMETRY_RUN_ATTEMPT": "1",
@@ -601,15 +654,6 @@ def run_selected(
                 }:
                     del child_env[key]
             key = lane_for(argv)
-            if key and key[0] == "python":
-                # Default discovery includes the opt-in integration family.
-                # Its real execution belongs exclusively to the PostgreSQL
-                # lane, even when the operator configured those prerequisites.
-                for name in (
-                    "SCHEMII_TEST_METADATA_DSN",
-                    "SCHEMII_TEST_METADATA_PASSWORD",
-                ):
-                    child_env.pop(name, None)
             telemetry = None
             if key:
                 command_dir = run / f"command-{index:02d}"
@@ -687,6 +731,11 @@ def run_selected(
                     )
                     write_json(telemetry.with_suffix(".summary.json"), summary)
                 except (OSError, ValueError):
+                    if smoke:
+                        print(
+                            "Each selected Node smoke file must run tests without skips.",
+                            file=sys.stderr,
+                        )
                     entry.update(
                         status="incomplete", reason="invalid-or-missing-evidence"
                     )
@@ -734,17 +783,25 @@ def run_selected(
                         if receipt["status"] == "cancelled"
                         else "incomplete"
                     )
-            receipt["pending_layers"] = sorted(
-                {
-                    layer
-                    for entry in entries
-                    if entry["status"] != "passed"
-                    if (layer := layer_for(entry["command"])) is not None
-                }
-            )
+            if not smoke:
+                receipt["pending_layers"] = sorted(
+                    {
+                        layer
+                        for entry in entries
+                        if entry["status"] != "passed"
+                        if (layer := layer_for(entry["command"])) is not None
+                    }
+                )
             receipt["duration_ms"] = round((time.perf_counter() - started) * 1000, 3)
             receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
             write_json(receipt_path, receipt)
+            if smoke:
+                print(
+                    "Offline smoke only. Acceptance pending for "
+                    + ", ".join(receipt["pending_layers"])
+                    + ".",
+                    flush=True,
+                )
             print(
                 f"Local CI: {receipt['status']}; acceptance={receipt['acceptance']}; receipt={receipt_path}",
                 flush=True,
@@ -761,21 +818,31 @@ def main() -> int:
     modes.add_argument(
         "--plan",
         action="store_true",
-        help="Print the selected checks without running them.",
+        help="Print checks without running them. The default also shows the change plan.",
     )
     modes.add_argument(
         "--feedback",
         action="store_true",
-        help="Run deterministic feedback; never establishes acceptance.",
+        help="Smoke by default. With --selected or --full, run deterministic checks only.",
     )
-    parser.add_argument(
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--selected",
+        action="store_true",
+        help="Run the change-specific acceptance plan.",
+    )
+    scope.add_argument(
         "--full", action="store_true", help="Require all existing acceptance layers."
     )
     args = parser.parse_args()
-    selected = selected_plan(ROOT, args.base, args.full)
+    smoke = not (args.selected or args.full)
+    selected = smoke_plan(ROOT) if smoke else selected_plan(ROOT, args.base, args.full)
     if args.plan:
+        if smoke:
+            selected["selected"] = selected_plan(ROOT, args.base)
         print(json.dumps(selected, indent=2))
-        return 0 if selected["classification"]["valid"] else 2
+        comparison = selected.get("selected", selected)
+        return 0 if comparison["classification"]["valid"] else 2
     code, _ = run_selected(
         ROOT, selected, feedback=args.feedback, base=args.base, full=args.full
     )

@@ -25,7 +25,7 @@ function catalog(source, { empty = false } = {}) {
   };
 }
 
-function fixture({ source = "design", empty = false, rightInset = 380, startupComplete = true } = {}) {
+function fixture({ source = "design", empty = false, insets = {}, startupComplete = true } = {}) {
   const host = new CanvasHost();
   const canvas = new CatalogCanvas({
     canvas: host,
@@ -35,7 +35,7 @@ function fixture({ source = "design", empty = false, rightInset = 380, startupCo
     onSelect() {},
     onPositionsChanged() {},
     onRelationshipVisibilityChanged() {},
-    getViewportInsets: () => ({ right: rightInset }),
+    getViewportInsets: () => insets,
     scheduleFrame: () => 0,
     cancelFrame() {},
   });
@@ -193,24 +193,34 @@ test("an empty loaded catalog identifies desired or live tables without persisti
 });
 
 test("ready desired and live canvases fit the same table geometry inside desktop inspector and mobile insets", () => {
-  for (const mobile of [false, true]) {
+  // Canvas client sizes and expanded inspector measurements at 1280×800, 390×844 and 2048×1152.
+  const layouts = [
+    { width: 1062, height: 649, insets: { right: 410, bottom: 0 }, minZoom: 0.85 },
+    { width: 390, height: 650, insets: { right: 0, bottom: 418 }, minZoom: 0.45 },
+    { width: 1768, height: 1001, insets: { right: 490, bottom: 0 }, minZoom: 1.25 },
+  ];
+  const cardWidth = 302;
+  const cardHeight = 42 + 3 * 32 + 2; // Header, three rows and borders.
+  for (const { width, height, insets, minZoom } of layouts) {
     const views = [];
     for (const source of ["design", "postgres"]) {
-      const f = fixture({ source });
-      f.canvas.canvas.clientWidth = mobile ? 390 : 1280;
-      f.canvas.canvas.clientHeight = mobile ? 844 : 800;
+      const f = fixture({ source, insets });
+      f.canvas.canvas.clientWidth = width;
+      f.canvas.canvas.clientHeight = height;
       f.click();
       const view = f.canvas.view;
       views.push(view);
-      // The two real three-column table cards span x=90..710, y=90..245.
-      const left = view.x + 90 * view.zoom;
-      const right = view.x + 710 * view.zoom;
-      const top = view.y + 90 * view.zoom;
-      const bottom = view.y + 245 * view.zoom;
-      assert.ok(left >= (mobile ? 18 : 75), `left edge clipped: ${left}`);
-      assert.ok(right <= (mobile ? 372 : 900), `right edge overlaps dock: ${right}`);
-      assert.ok(top >= 65, `top edge clipped: ${top}`);
-      assert.ok(bottom <= (mobile ? 769 : 765), `bottom edge clipped: ${bottom}`);
+      assert.equal(f.canvas.measuredCardWidth, cardWidth);
+      const [first, last] = f.canvas.getPositions();
+      const left = view.x + first.x * view.zoom;
+      const right = view.x + (last.x + cardWidth) * view.zoom;
+      const top = view.y + first.y * view.zoom;
+      const bottom = view.y + (last.y + cardHeight) * view.zoom;
+      assert.ok(left >= 24, `left edge clipped: ${left}`);
+      assert.ok(right <= width - Math.max(24, insets.right), `right edge overlaps dock: ${right}`);
+      assert.ok(top >= 24, `top edge clipped: ${top}`);
+      assert.ok(bottom <= height - 24 - insets.bottom, `bottom edge overlaps dock: ${bottom}`);
+      assert.ok(view.zoom >= minZoom, `tables unnecessarily small: ${view.zoom}`);
       assert.ok(view.zoom <= 1.25);
       assert.equal(f.persisted(), 1);
       assert.deepEqual(f.toasts, []);

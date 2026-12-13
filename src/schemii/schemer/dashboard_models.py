@@ -6,6 +6,27 @@ from pydantic import Field, model_validator
 from schemii.schemoo.models import Contract, SelectedField, ScopeSelection, ReportFilter
 
 
+class DashboardSummary(Contract):
+    id: str
+    name: str
+    tile_count: int
+
+
+class SharedTileSummary(Contract):
+    id: str
+    title: str
+    kind: str
+
+
+class SharedDashboardSummary(Contract):
+    """The original library contract for a report shared with the caller."""
+
+    id: str
+    name: str
+    revision: int
+    tiles: list[SharedTileSummary]
+
+
 class TimeAnalysis(Contract):
     table: str = Field(min_length=1, max_length=200)
     column: str = Field(min_length=1, max_length=200)

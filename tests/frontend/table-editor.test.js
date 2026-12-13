@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
+import { installSortableList } from "#common/sortable.js";
 import { updateDesignTable } from "../../src/schemii/schemii/web/assets/design.js";
 import { columnTypeKey, createColumnTypeAnalysis } from "../../src/schemii/schemii/web/assets/column-type-analysis.js";
 import { postgresTypeOptions, parsePostgresTypeModifier, composePostgresTypeModifier, postgresTypeModifierSummary } from "../../src/schemii/common/web/assets/postgres-types.js";
@@ -19,7 +20,13 @@ class Node {
   }
   get isConnected() { return this.connected || Boolean(this.parent?.isConnected); }
   get childElementCount() { return this.children.length; }
-  setAttribute() {} removeAttribute() {} toggleAttribute() {} setCustomValidity() {} focus() {}
+  get parentElement() { return this.parent; }
+  setAttribute(name, value) {
+    this[name] = value;
+    if (Object.hasOwn(this.dataset, "sortHandle")) this.labelWrites = (this.labelWrites || 0) + 1;
+  }
+  removeAttribute() {} toggleAttribute() {} setCustomValidity() {} focus() {}
+  closest(selector) { return this.classes.has(selector.slice(1)) ? this : this.parent?.closest(selector); }
   append(...nodes) { for (const n of nodes) { n.parent = this; this.children.push(n); } }
   before(node) { const at = this.parent.children.indexOf(this); node.parent = this.parent; this.parent.children.splice(at, 0, node); }
   remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; }
@@ -57,7 +64,7 @@ function fixture({ fingerprint = "baseline", analyze = async () => ({ sourceType
     setTimeout: fn => { timers.set(++sequence, fn); return sequence; }, clearTimeout: id => timers.delete(id),
     createColumnTypeAnalysis: options => createColumnTypeAnalysis({ ...options, setTimer: fn => { timers.set(++sequence, fn); return sequence; }, clearTimer: id => timers.delete(id) }),
     postgresTypeOptions, parsePostgresTypeModifier, composePostgresTypeModifier, postgresTypeModifierSummary,
-    createIconButton: () => element("button"), installSortableList: () => ({ refresh() {} }),
+    createIconButton: () => element("button"), installSortableList,
     createSearchableSelect: ({ value, dataset }) => { const input = element("input", { attrs: { value }, dataset }); const root = element("div", {}, [input]); return { input, root, setOptions() {}, setLabel() {}, setValue: value => { input.value = value; }, destroy() {} }; },
   });
   const editor = create({ elements, getContext: () => context, onDraftChange() {}, setSubmitting: value => { context.designSubmitting = value; },
@@ -78,6 +85,46 @@ function fixture({ fingerprint = "baseline", analyze = async () => ({ sourceType
     close() { editor.clearColumns(elements.inspectorDesignColumns); },
   };
 }
+
+test("bulk labeling is linear and edits track only the affected rows until order changes", async () => {
+  const f = fixture();
+  const handles = f.rows().map(row => row.querySelector("[data-sort-handle]"));
+  assert.deepEqual(handles.map(handle => handle.labelWrites), Array(11).fill(2));
+  const rename = async (index, value) => {
+    const input = f.rows()[index].querySelector("[data-design-column-name]");
+    input.value = value;
+    await input.emit("input");
+    await f.elements.inspectorTableForm.emit("input", input);
+  };
+  await rename(10, "changed");
+  assert.match(handles[10]["aria-label"], /Reorder changed, position 11 of 11/);
+  assert.equal(handles[0].labelWrites, 2);
+  await rename(0, "also_changed");
+  await rename(10, "c10");
+  assert.equal(f.editor.hasDraft, true);
+  await rename(0, "c0");
+  assert.equal(f.editor.hasDraft, false);
+  await f.elements.addInspectorColumnButton.emit("click");
+  assert.equal(f.editor.hasDraft, true);
+  assert.match(handles[0].title, /position 1 of 12/);
+  f.close();
+});
+
+test("correcting an invalid draft replaces the stale validation error before the next save", async () => {
+  const f = fixture();
+  const { inspectorTableForm: form, inspectorTableStatus: status } = f.elements;
+  const input = f.rows()[0].querySelector("[data-design-column-name]");
+  input.value = "c1";
+  await form.emit("input", input);
+  await form.emit("submit");
+  assert.match(status.children[0].textContent, /must be unique/);
+  input.value = "corrected";
+  await form.emit("input", input);
+  assert.match(status.children[0].textContent, /Unsaved changes/);
+  await form.emit("submit");
+  assert.equal(f.saves[0].columns[0].name, "corrected");
+  f.close();
+});
 
 test("rendering eleven unchanged UUID columns leaves no warning, dirty state or analysis fanout", async () => {
   const f = fixture({ analyze: () => assert.fail("unnecessary request") });

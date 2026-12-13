@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from schemii.common.auth.service import AuthService
 from schemii.common.connections.models import (
     SCHEMII_CONNECTION_OWNER_ID,
     PostgresConnectionCreate,
@@ -191,6 +192,48 @@ def test_postgres_empty_bulk_metadata_does_not_open_a_connection() -> None:
 
     repository = PostgresConnectionRepository(forbidden_factory, CredentialCipher(bytes(range(32))))
     assert repository.list_for_owners(()) == []
+
+
+@pytest.mark.parametrize("count", [0, 1, 25])
+def test_postgres_picker_batches_only_authorized_metadata(monkeypatch, count):
+    connection = RecordingConnection()
+    cursor = connection.cursor_instance
+    auth = AuthService(lambda: connection, enabled=True, setup_token="unused")
+    connections = ConnectionService(postgres_repository(connection), ())
+    connections.set_authority(auth)
+    ids = {f"pg_{index:032x}" for index in range(count)}
+    reads = []
+
+    def query(sql, parameters):
+        reads.append((sql, parameters))
+        if "SELECT r.capabilities" in sql:
+            return [dict(capabilities=["schemer:access", "schemer:author"])]
+        return [dict(connection_id=key) for key in ids]
+
+    def execute(sql, parameters):
+        reads.append((sql, parameters))
+
+    rows = [{**cursor.row, "credential_stored": False}] + [
+        {**cursor.row, "id": key, "owner_id": SCHEMII_CONNECTION_OWNER_ID,
+         "ownership": "schemii", "credential_stored": True} for key in ids
+    ]
+    monkeypatch.setattr(auth.store, "query", query)
+    monkeypatch.setattr(cursor, "execute", execute)
+    monkeypatch.setattr(cursor, "fetchall", lambda: rows, raising=False)
+    result = connections.for_product("schemer").list("owner")
+    assert {item.id for item in result} == {cursor.row["id"], *ids}
+    assert len(reads) == 3
+    (_, actor), (grants, scope), (profiles, selection) = reads
+    assert actor == ("owner",)
+    assert scope == ("owner", SCHEMII_CONNECTION_OWNER_ID, "schemer:access", "schemer:author")
+    assert "SELECT DISTINCT g.connection_id" in grants
+    assert "NOT a.disabled" in grants and "g.allow_authoring" in grants
+    assert "credential_stored" in profiles and "ciphertext" not in profiles and "nonce" not in profiles
+    if count:
+        assert selection[:2] == ("owner", SCHEMII_CONNECTION_OWNER_ID)
+        assert set(selection[2]) == ids and "connection.id = ANY(%s)" in profiles
+    else:
+        assert selection == ("owner",)
 
 
 def test_schemii_owned_profiles_are_explicit_and_separate_from_personal_profiles() -> None:

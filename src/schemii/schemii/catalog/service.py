@@ -46,7 +46,6 @@ class RelationBrowserError(ValueError):
 @dataclass(frozen=True, slots=True)
 class _ResolvedRelation:
     ref: str
-    fingerprint: str
     kind: str
     value: LiveRelation
 
@@ -100,7 +99,6 @@ class RelationBrowserService:
             resolved.append(
                 _ResolvedRelation(
                     ref=cls._ref(workspace_id, catalog, kind, value.name),
-                    fingerprint=cls._relation_fingerprint(value),
                     kind=kind,
                     value=value,
                 )
@@ -150,19 +148,29 @@ class RelationBrowserService:
         return RelationListResponse(
             workspace_id=workspace_id,
             catalog_fingerprint=catalog.fingerprint,
-            relations=[RelationSummary(ref=item.ref, name=item.value.name, kind=item.kind, column_count=len(item.value.columns), fingerprint=item.fingerprint) for item in page],
+            relations=[
+                RelationSummary(
+                    ref=item.ref,
+                    name=item.value.name,
+                    kind=item.kind,
+                    column_count=len(item.value.columns),
+                    fingerprint=self._relation_fingerprint(item.value),
+                )
+                for item in page
+            ],
             next_cursor=self._cursor(next_offset, catalog.fingerprint, normalized) if next_offset < len(items) else None,
         )
 
-    def _resolve(self, owner_id: str, workspace_id: str, relation_ref: str) -> tuple[SchemiiWorkspace, PostgresCatalog, _ResolvedRelation]:
-        workspace, catalog = self._catalog(owner_id, workspace_id)
-        relation = next((item for item in self._relations(workspace_id, catalog) if item.ref == relation_ref), None)
+    @staticmethod
+    def _resolve(relations: list[_ResolvedRelation], relation_ref: str) -> _ResolvedRelation:
+        relation = next((item for item in relations if item.ref == relation_ref), None)
         if relation is None:
             raise RelationBrowserError(404, "relation_not_found", "The relation was not found in the current PostgreSQL catalog")
-        return workspace, catalog, relation
+        return relation
 
     def detail(self, owner_id: str, workspace_id: str, relation_ref: str) -> RelationDetailResponse:
-        _, catalog, relation = self._resolve(owner_id, workspace_id, relation_ref)
+        _, catalog = self._catalog(owner_id, workspace_id)
+        relation = self._resolve(self._relations(workspace_id, catalog), relation_ref)
         return RelationDetailResponse(workspace_id=workspace_id, catalog_fingerprint=catalog.fingerprint, relation_ref=relation.ref, relation=relation.value)
 
     @staticmethod
@@ -171,7 +179,12 @@ class RelationBrowserService:
         return [{"namespace": item.namespace, "name": item.name, "kind": RelationBrowserService._kind(item), "columns": [{"name": column.name, "data_type": column.data_type} for column in item.columns]} for item in values]
 
     def lineage(self, owner_id: str, workspace_id: str, relation_ref: str) -> RelationLineageResponse:
-        _, catalog, relation = self._resolve(owner_id, workspace_id, relation_ref)
+        _, catalog = self._catalog(owner_id, workspace_id)
+        relations = self._relations(workspace_id, catalog)
+        relation = self._resolve(relations, relation_ref)
+        refs_by_name: dict[str, str] = {}
+        for item in relations:
+            refs_by_name.setdefault(item.value.name, item.ref)
         nodes = [RelationLineageNode(id="selected", kind="relation", label=relation.value.name, relation_ref=relation.ref)]
         edges: list[RelationLineageEdge] = []
         analysis = None
@@ -181,25 +194,37 @@ class RelationBrowserService:
             warnings.extend(analysis.warnings)
             for index, source in enumerate(analysis.sources):
                 node_id = f"source-{index}"
-                match = next((item for item in self._relations(workspace_id, catalog) if item.value.name == source.name), None)
-                nodes.append(RelationLineageNode(id=node_id, kind="relation", label=source.name, relation_ref=match.ref if match else None))
+                nodes.append(RelationLineageNode(id=node_id, kind="relation", label=source.name, relation_ref=refs_by_name.get(source.name)))
                 edges.append(RelationLineageEdge(source_id=node_id, target_id="selected", classification="dependency", verified=source.resolved))
         elif isinstance(relation.value, PostgresTable):
             relevant = [fk for fk in catalog.relationships if fk.source_table == relation.value.name or fk.target_table == relation.value.name]
             for index, fk in enumerate(relevant):
                 other = fk.target_table if fk.source_table == relation.value.name else fk.source_table
-                match = next((item for item in self._relations(workspace_id, catalog) if item.value.name == other), None)
                 node_id = f"relation-{index}"
-                nodes.append(RelationLineageNode(id=node_id, kind="relation", label=other, relation_ref=match.ref if match else None))
+                nodes.append(RelationLineageNode(id=node_id, kind="relation", label=other, relation_ref=refs_by_name.get(other)))
                 source_id, target_id = ("selected", node_id) if fk.source_table == relation.value.name else (node_id, "selected")
                 edges.append(RelationLineageEdge(source_id=source_id, target_id=target_id, classification="dependency", verified=True))
-        return RelationLineageResponse(workspace_id=workspace_id, relation_ref=relation.ref, relation_fingerprint=relation.fingerprint, complete=not warnings, warnings=warnings, nodes=nodes, edges=edges, analysis=analysis)
+        return RelationLineageResponse(
+            workspace_id=workspace_id,
+            relation_ref=relation.ref,
+            relation_fingerprint=self._relation_fingerprint(relation.value),
+            complete=not warnings,
+            warnings=warnings,
+            nodes=nodes,
+            edges=edges,
+            analysis=analysis,
+        )
 
     def rows(self, owner_id: str, workspace_id: str, relation_ref: str, *, cursor: str | None, page_size: int) -> RelationRowPage:
-        workspace, _, relation = self._resolve(owner_id, workspace_id, relation_ref)
-        offset = self._read_cursor(cursor, relation.fingerprint, "rows")
+        workspace, catalog = self._catalog(owner_id, workspace_id)
+        relation = self._resolve(self._relations(workspace_id, catalog), relation_ref)
+        fingerprint = self._relation_fingerprint(relation.value)
+        offset = self._read_cursor(cursor, fingerprint, "rows")
         assert workspace.connection_id is not None and workspace.namespace is not None
-        quote = lambda value: '"' + value.replace('"', '""') + '"'
+
+        def quote(value: str) -> str:
+            return '"' + value.replace('"', '""') + '"'
+
         statement = f"SELECT * FROM {quote(workspace.namespace)}.{quote(relation.value.name)} OFFSET {offset} LIMIT {page_size + 1}"
         with self._connections.use(owner_id, workspace.connection_id) as connection:
             if connection.database != workspace.database or (getattr(connection, "owner_id", None) or owner_id) != (getattr(workspace, "connection_owner_id", None) or owner_id):
@@ -213,4 +238,12 @@ class RelationBrowserService:
         result = results[0]
         rows = list(result.rows[:page_size])
         has_more = len(result.rows) > page_size or result.truncated
-        return RelationRowPage(workspace_id=workspace_id, relation_ref=relation.ref, relation_fingerprint=relation.fingerprint, columns=list(result.columns), rows=[list(row) for row in rows], next_cursor=self._cursor(offset + len(rows), relation.fingerprint, "rows") if has_more else None, truncated=has_more)
+        return RelationRowPage(
+            workspace_id=workspace_id,
+            relation_ref=relation.ref,
+            relation_fingerprint=fingerprint,
+            columns=list(result.columns),
+            rows=[list(row) for row in rows],
+            next_cursor=self._cursor(offset + len(rows), fingerprint, "rows") if has_more else None,
+            truncated=has_more,
+        )

@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from schemii.common.ai.credential_store import MemoryAiCredentialStore
+from schemii.common.ai.pi import PiRuntime
 from schemii.common.ai.prototype import router
 from schemii.common.api.errors import ApiProblem, install_api_error_handlers
 from schemii.common.metadata.models import Principal, get_current_principal
@@ -15,10 +16,14 @@ from schemii.common.metadata.models import Principal, get_current_principal
 class Sidecar:
     def __init__(self):
         self.entries = {}
+        self.removals = []
 
     def call(self, path, body=None):
         if path == '/health':
             return {'status': 'ok'}
+        if path == '/credentials/remove':
+            self.removals.append(body)
+            return {'status': 'cancelled'}
         if path == '/logins':
             key = str(len(self.entries))
             self.entries[key] = {**body, 'id': key, 'status': 'succeeded',
@@ -34,14 +39,6 @@ class Sidecar:
         return entry
 
 
-class PiRuntimeStub:
-    def __init__(self):
-        self.disconnected = []
-
-    def disconnect(self, owner, credential_id):
-        self.disconnected.append((owner, credential_id))
-
-
 @pytest.fixture
 def setup():
     app = FastAPI()
@@ -50,7 +47,7 @@ def setup():
     store = MemoryAiCredentialStore()
     app.state.services = SimpleNamespace(metadata=SimpleNamespace(ai_credentials=store))
     app.state.pi_client = Sidecar()
-    app.state.ai_service = SimpleNamespace(runtime=PiRuntimeStub())
+    app.state.ai_service = SimpleNamespace(runtime=PiRuntime(app.state.pi_client, store, None))
     app.dependency_overrides[get_current_principal] = lambda: Principal(user_id='alice', authentication_source='local_prototype')
     return app, TestClient(app), store
 
@@ -80,7 +77,9 @@ def test_disconnect_fences_late_completion(setup):
     assert client.delete('/api/v1/ai/prototype/credentials').status_code == 200
     assert client.get('/api/v1/ai/prototype/logins/' + start['id']).status_code == 409
     assert store.get('alice', 'codex-prototype') is None
-    assert app.state.ai_service.runtime.disconnected == [('alice', 'codex-prototype')]
+    assert app.state.pi_client.removals == [
+        {'owner': 'alice', 'credentialId': 'codex-prototype',
+         'generation': app.state.pi_client.entries[start['id']]['generation']}]
 
 
 def test_new_login_supersedes_old_and_repeated_poll_cannot_restore_old_tokens(setup):

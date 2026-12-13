@@ -8,15 +8,24 @@ export function dimensionName(tile, index) {
   const name = humanize(field.column);
   return tile.dimensions.some((other, i) => i !== index && other.column === field.column) ? `${humanize(field.table)} · ${name}` : name;
 }
+// Only three calendar label formats, independent of the number of groups.
+const dateFormats = new Map();
+function dateFormat(granularity) {
+  const unit = granularity === 'year' || granularity === 'month' ? granularity : 'day';
+  if (!dateFormats.has(unit)) {
+    const options = { year: 'numeric', timeZone: 'UTC' };
+    if (unit !== 'year') options.month = 'short';
+    if (unit === 'day') options.day = 'numeric';
+    dateFormats.set(unit, new Intl.DateTimeFormat(undefined, options));
+  }
+  return dateFormats.get(unit);
+}
 export function barDimensionValue(tile, index, value) {
   if (value === null) return 'NULL';
   const field = tile.dimensions[index], time = tile.timeAnalysis;
   if (time && time.table === field.table && time.column === field.column && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
     const date = new Date(`${value}T00:00:00Z`);
-    if (Number.isFinite(date.getTime())) {
-      const options = time.granularity === 'year' ? { year: 'numeric' } : time.granularity === 'month' ? { month: 'short', year: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' };
-      return new Intl.DateTimeFormat(undefined, { ...options, timeZone: 'UTC' }).format(date);
-    }
+    if (Number.isFinite(date.getTime())) return dateFormat(time.granularity).format(date);
   }
   if (typeof value === 'object') return JSON.stringify(value);
   // Keep NULL and literal "NULL", and numeric and text categories distinguishable.
@@ -43,16 +52,18 @@ export function barMeasureName(tile, column) {
 export function barGroups(tile, result, measures, groupIndex = 0) {
   const seriesDimensions = tile.dimensions.map((_, index) => index).filter(index => index !== groupIndex);
   const groups = new Map(), series = new Map();
+  const names = new Map(measures.map(({ column }) => [column, barMeasureName(tile, column)]));
   for (const row of result.rows) {
     const key = dimensionKey([row[groupIndex]]);
     if (!groups.has(key)) groups.set(key, { key, label: barDimensionValue(tile, groupIndex, row[groupIndex]), bars: [] });
     const tuple = seriesDimensions.map(index => row[index]);
-    const tupleLabel = seriesDimensions.map(index => barDimensionValue(tile, index, row[index])).join(' · ');
+    let tupleLabel;
     for (const measure of measures) {
       const seriesKey = dimensionKey([tuple, measure.column]);
       if (!series.has(seriesKey)) {
-        const name = barMeasureName(tile, measure.column);
-        series.set(seriesKey, { key: seriesKey, color: barColor(series.size), label: tupleLabel ? `${tupleLabel}${measures.length > 1 ? ` · ${name}` : ''}` : name, ...measure });
+        tupleLabel ??= seriesDimensions.map(index => barDimensionValue(tile, index, row[index])).join(' · ');
+        const name = names.get(measure.column);
+        series.set(seriesKey, { key: seriesKey, color: barColor(series.size), name, label: tupleLabel ? `${tupleLabel}${measures.length > 1 ? ` · ${name}` : ''}` : name, ...measure });
       }
       groups.get(key).bars.push({ row, series: series.get(seriesKey) });
     }

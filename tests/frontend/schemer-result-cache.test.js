@@ -33,6 +33,27 @@ test('byte budget accounts for decoded values and rejects oversized rows', async
   const budget = new CacheBudget({ bytes: 120 }); const cache = new ResultCache({ budget, start: async emit => { emit(startFrame); emit(rows(['x'.repeat(300)])); emit(complete); } });
   await cache.loadMore(); assert.equal(cache.rows.length, 0); assert.equal(cache.reason, 'browser_budget'); assert.equal(cache.error, '');
 });
+test('a row crossing the result byte limit is never charged to the shared budget', async () => {
+  const budget = new CacheBudget(), limit = 24 * 1024 * 1024;
+  // A single string cell has 96 bytes of overhead plus four JSON delimiters.
+  const value = 'x'.repeat((limit - 104) / 2 - 1);
+  const cache = new ResultCache({ budget, start: async emit => {
+    emit(startFrame); emit(rows([value, 1])); emit(complete);
+  } });
+  const result = await cache.loadMore();
+  assert.equal(result.rows.length, 1);
+  assert.equal(result.limitReached, true);
+  assert.equal(result.reason, 'browser_budget');
+  assert.equal(cache.controller.signal.aborted, true);
+  assert.equal(cache.bytes, limit - 2);
+  assert.equal(budget.bytes, cache.bytes);
+  assert.equal(budget.rows, 1);
+  cache.dispose(); cache.dispose();
+  assert.equal(budget.bytes, 0);
+  assert.equal(budget.rows, 0);
+  assert.equal(result.rows.length, 0);
+});
+
 test('dashboard fans batches to all tiles while sharing only one request', async () => {
   let starts = 0; const group = new DashboardResultGroup({ start: async emit => { starts++; emit({ type: 'start', tiles: ['A', 'B', 'C'].map(tileId => ({ tileId, plan: {} })) }); for (const tileId of ['C', 'A', 'B']) { emit({ ...rows([tileId]), tileId }); emit({ ...complete, tileId }); } } });
   const caches = ['A', 'B', 'C'].map(id => new ResultCache({ start: emit => group.tile(id, emit) })); await Promise.all(caches.map(cache => cache.loadMore()));
@@ -63,4 +84,27 @@ test('chart mark budget bounds multi-series DOM without discarding cached groups
   assert.equal(result.rows.length, 10000);
   assert.equal(chartPreview({ kind: 'detail' }, result), result);
   assert.equal(chartPreview({ kind: 'donut', measures: [{}] }, result).rows.length, 2000);
+});
+
+test('only a typed pre-admission response carries the report cooldown', async () => {
+  for (const [status, code, busy] of [[503, 'report_capacity_exceeded', true], [503, 'server_failure', false], [422, 'invalid_dashboard', false]]) {
+    const start = (emit, signal) => readResultStream('/stream', {}, emit, signal, async () =>
+      Response.json({ error: { message: 'Unable to start', code } }, { status, headers: { 'Retry-After': '2' } }));
+    const result = await new ResultCache({ start }).loadMore();
+    assert.equal(result.failure.status, status);
+    assert.equal(result.failure.busy, busy);
+    assert.equal(result.failure.retryAfterMs, busy ? 2000 : 0);
+    assert.equal(result.error, 'Unable to start');
+  }
+});
+
+test('revoked streams immediately release partial rows and their plans', async () => {
+  const budget = new CacheBudget();
+  const result = await new ResultCache({ budget, start: async emit => {
+    emit(startFrame); emit(rows([1])); emit({ type: 'error', code: 'report_access_revoked', message: 'Access removed.' });
+  } }).loadMore();
+  assert.equal(result.error, 'Access removed.');
+  assert.equal(result.plan, null);
+  assert.equal(result.rows.length, 0);
+  assert.equal(budget.bytes, 0);
 });

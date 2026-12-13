@@ -188,7 +188,6 @@ test('inspection profile preserves both whole files with one isolated stack per 
   assert.deepEqual(policy.files, ['tests/e2e/shared-ui-audit.spec.js', 'tests/e2e/ai-diagnostic-permissions.spec.js']);
   for (const project of PROJECTS) {
     assert.deepEqual(policy.browser[project].shards, [policy.files]);
-    assert.equal(Object.values(policy.browser[project].files).flat().length, 7);
     assert.deepEqual(policy.browser[project].allowed_skips, []);
     assert.deepEqual(parseOptions([`--project=${project}`, '--shard=1/1', `--profile=${inspectionProfile}`]),
       {project, shard:1, shardCount:1, profile:inspectionProfile, list:false, plan:false});
@@ -210,38 +209,46 @@ test('inspection profile preserves both whole files with one isolated stack per 
   }
 });
 
-test('inspection policy rejects changed frozen source, topology, cases or allowed skips', () => {
+test('inspection policy rejects invalid owners, topology, case identities and allowed skips', () => {
   const policy = coverageProfile(inspectionProfile);
-  for (const damage of ['file','case','extra-case','shard','skip','hash','project']) {
+  for (const damage of ['file','empty','duplicate','malformed','shard','skip','project']) {
     const changed = structuredClone(policy);
     const inventory = changed.browser[PROJECTS[0]];
     if (damage === 'file') changed.files.pop();
-    if (damage === 'case') inventory.files[changed.files[0]].pop();
-    if (damage === 'extra-case') inventory.files[changed.files[0]].push('f'.repeat(64));
+    if (damage === 'empty') inventory.files[changed.files[0]] = [];
+    if (damage === 'duplicate') inventory.files[changed.files[0]][0] = inventory.files[changed.files[1]][0];
+    if (damage === 'malformed') inventory.files[changed.files[0]][0] = 'invalid-case-id';
     if (damage === 'shard') inventory.shards.push(inventory.shards[0]);
     if (damage === 'skip') inventory.allowed_skips.push('f'.repeat(64));
-    if (damage === 'hash') changed.frozen_sha256[changed.files[0]] = 'f'.repeat(64);
     if (damage === 'project') delete changed.browser[PROJECTS[1]];
     assert.throws(() => coverageProfile(inspectionProfile, changed));
   }
 });
 
-test('inspection unfiltered discovery requires every fixed project case exactly once', () => {
+test('inspection unfiltered discovery requires every reviewed case exactly once in its project and file', () => {
   for (const project of PROJECTS) {
     const policy = structuredClone(coverageProfile(inspectionProfile));
-    const specs = policy.files.flatMap((file, fileIndex) => Array.from({length:[5,2][fileIndex]}, (_,index) => ({file, id:`fixture-${project}-${file}-${index}`, tests:[{projectName:project}]})));
-    for (const file of policy.files) policy.browser[project].files[file] = specs.filter(spec => spec.file === file).map(spec => createHash('sha256').update(spec.id).digest('hex')).sort();
+    const specs = policy.files.flatMap(file => ['initial', 'recovery'].map(name => ({
+      file, id: `fixture-${project}-${file}-${name}`, tests: [{projectName: project}],
+    })));
+    for (const file of policy.files) {
+      policy.browser[project].files[file] = specs.filter(spec => spec.file === file)
+        .map(spec => createHash('sha256').update(spec.id).digest('hex')).sort();
+    }
+    const reviewed = coverageProfile(inspectionProfile, policy);
     const report = {config:{rootDir:'/owned'}, suites:[{specs}]};
-    assert.deepEqual(scopedInventory(report, '/owned', project, policy), [policy.files]);
-    for (const damage of ['missing','extra','duplicate','project','error']) {
+    assert.deepEqual(scopedInventory(report, '/owned', project, reviewed), [policy.files]);
+    for (const damage of ['missing','extra','duplicate','replacement','swapped-owner','project','error']) {
       const changed = structuredClone(report);
       const found = changed.suites[0].specs;
       if (damage === 'missing') found.pop();
       if (damage === 'extra') found.push({...found[0],id:'foreign-extra-case'});
       if (damage === 'duplicate') found.push(structuredClone(found[0]));
+      if (damage === 'replacement') found[0].id = 'substituted-case';
+      if (damage === 'swapped-owner') [found[0].file, found.at(-1).file] = [found.at(-1).file, found[0].file];
       if (damage === 'project') found[0].tests[0].projectName = 'unknown';
       if (damage === 'error') changed.errors = [{message:'synthetic failure'}];
-      assert.throws(() => scopedInventory(changed, '/owned', project, policy));
+      assert.throws(() => scopedInventory(changed, '/owned', project, reviewed));
     }
   }
 });

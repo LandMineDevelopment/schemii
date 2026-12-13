@@ -11,23 +11,6 @@ const statuses = { invalid_request: 400, unauthorized: 401, not_found: 404,
   busy: 429, body_too_large: 413, internal_error: 500 };
 const digest = value => createHash('sha256').update(value).digest();
 
-export function listenerPort(environment = process.env) {
-  if (environment.SCHEMII_PI_PORT === undefined) return 4097;
-  const value = environment.SCHEMII_PI_PORT;
-  if (typeof value !== 'string' || !/^[1-9][0-9]{0,4}$/.test(value) || Number(value) > 65535) {
-    throw new Error('SCHEMII_PI_PORT must be a TCP port from 1 to 65535');
-  }
-  return Number(value);
-}
-
-export function listenerHost(environment = process.env) {
-  const host = environment.SCHEMII_PI_HOST ?? '0.0.0.0';
-  if (!['127.0.0.1', '0.0.0.0'].includes(host)) {
-    throw new Error('SCHEMII_PI_HOST must be 127.0.0.1 or 0.0.0.0');
-  }
-  return host;
-}
-
 export function createHandler({ secret, service = createLoginService(), turns = new TurnService() }) {
   if (typeof secret !== 'string' || !secret.trim()) throw new Error('A sidecar password is required');
   const expected = digest(`Bearer ${secret.trim()}`);
@@ -80,7 +63,7 @@ export function createHandler({ secret, service = createLoginService(), turns = 
         // JSON escaping without lowering the actual text budget for fine streams.
         const wireBudget = 32 * (Number.isSafeInteger(configuredBytes) && configuredBytes > 0
           ? Math.min(configuredBytes, 8 * 1024 * 1024) : 256 * 1024) + 65536;
-        const emit = async event => {
+        const write = async event => {
           if (response.destroyed) return;
           const line = JSON.stringify(event) + '\n';
           if (event.type === 'text') {
@@ -93,12 +76,43 @@ export function createHandler({ secret, service = createLoginService(), turns = 
             ]) });
           }
         };
+        // Send first text immediately. Fold only bursts already available in
+        // this event-loop turn, flushing before a terminal event or backpressure.
+        let pending = '', pendingBytes = 0, scheduled, draining;
+        const flush = () => {
+          clearImmediate(scheduled);
+          scheduled = undefined;
+          const text = pending;
+          pending = '';
+          pendingBytes = 0;
+          if (text) return write({ type: 'text', text });
+        };
+        const emit = async event => {
+          if (draining) {
+            const ready = draining;
+            draining = undefined;
+            await ready;
+          }
+          if (event.type !== 'text' || !textWireBytes) {
+            if (pending) await flush();
+            return write(event);
+          }
+          pending += event.text;
+          pendingBytes += Buffer.byteLength(event.text);
+          if (pendingBytes >= 4096) return flush();
+          scheduled ??= setImmediate(() => {
+            draining = flush();
+            // A disconnected or stalled reader must also stop a quiet provider.
+            draining?.catch(() => controller.abort());
+          });
+        };
         try {
           await turns.run(input, { signal: controller.signal, emit });
         } catch (error) {
           const safe = error instanceof TurnError ? error : new TurnError('provider_failed');
           await emit({ type: 'error', code: safe.code, message: safe.message, limit: safe.limit });
         } finally {
+          clearImmediate(scheduled);
           response.off('close', disconnected);
           response.end();
         }
@@ -119,7 +133,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     server.requestTimeout = 15_000;
     server.headersTimeout = 10_000;
     server.on('error', () => { process.stderr.write('Pi sidecar failed to start.\n'); process.exitCode = 1; });
-    server.listen(listenerPort(), listenerHost());
+    server.listen(4097, '0.0.0.0');
   } catch {
     process.stderr.write('Pi sidecar configuration could not be loaded.\n');
     process.exitCode = 1;

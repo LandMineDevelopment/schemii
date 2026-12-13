@@ -29,8 +29,6 @@ class Console:
 
     def _validate_settings_revision(self, owner, revision):
         assert revision == 1
-
-    def settings(self, owner):
         return SimpleNamespace(statement_limit=100)
 
 
@@ -95,6 +93,73 @@ def setup_job(count=2):
                      expected_settings_revision=1, name="Import", batches=[{"sql": f"INSERT INTO facts VALUES ({i})"} for i in range(count)])
     job = service.create(OWNER, WORKSPACE, body)
     return service, repo, gateway, job, body
+
+
+@pytest.mark.parametrize(("stage", "dispatched"), [
+    ("admission", 0), ("between", 1), ("commit", 2), ("replacement", 2), ("unchanged", 2),
+])
+def test_bulk_rechecks_each_dispatch_and_commit_without_losing_checkpoints(monkeypatch, stage, dispatched):
+    from schemii.common.connections.models import PostgresConnectionUpdate
+    from tests.test_schemii_managed_background_connections import _application
+
+    app, auth, profile, workspace, _ = _application()
+    service = app.state.bulk_jobs
+    gateway = service.postgres = Gateway()
+    first, second, third = [f"UPDATE items SET id = {i}" for i in range(3)]
+    body = JobCreate(console_id="con_" + "1" * 32, expected_workspace_revision=workspace.revision,
+                     expected_settings_revision=1, name="Checkpoints",
+                     batches=[{"sql": first}, {"sql": f"{second}; {third}"}])
+    job = service.create("reader", workspace.id, body)
+    key = ("reader", workspace.id, job["id"])
+
+    def revoke():
+        with auth.store.transaction(write=True) as state:
+            state["roles"]["readers"]["connections"] = []
+
+    open_transaction = gateway.open_console_transaction
+
+    def admit(*args):
+        transaction = open_transaction(*args)
+        if len(gateway.transactions) == 2:
+            if stage == "admission":
+                revoke()
+            elif stage == "between":
+                gateway.execute_hook = revoke
+        return transaction
+
+    change = service.repository.change
+
+    def checkpoint(*args, **kwargs):
+        value = change(*args, **kwargs)
+        if value["batches"][1]["status"] == "committing":
+            # Revoke after the durable pre-commit write, before native COMMIT.
+            if stage == "commit":
+                revoke()
+            elif stage == "replacement":
+                app.state.services.connections.update_schemii_owned(profile.id,
+                    PostgresConnectionUpdate(expected_revision=profile.revision, name="Replaced"))
+        return value
+
+    monkeypatch.setattr(gateway, "open_console_transaction", admit)
+    monkeypatch.setattr(service.repository, "change", checkpoint)
+    service.run(*key)
+    result = service.get(*key)
+    assert [sql for group in gateway.executed for sql in group] == [first, second, third][:1 + dispatched]
+    assert len(gateway.transactions) == 2 and all(tx.closed for tx in gateway.transactions)
+    assert not service.active and not service.active_owners
+    assert not gateway.transactions[0].rollback_called
+    assert result["batches"][0]["status"] == "committed" and result["batches"][0]["committedAt"]
+    if stage == "unchanged":
+        assert result["status"] == "completed" and result["completedBatches"] == gateway.commits == 2
+        assert not gateway.transactions[1].rollback_called
+    else:
+        assert result["status"] == "failed" and result["completedBatches"] == gateway.commits == 1
+        assert result["currentBatchIndex"] == 1 and gateway.transactions[1].rollback_called
+        assert result["batches"][1]["status"] == "failed" and "committedAt" not in result["batches"][1]
+        reason = "target changed" if stage == "replacement" else "access was revoked"
+        assert reason in result["errorMessage"]
+        assert result["errorMessage"] == result["batches"][1]["errorMessage"]
+    service.close()
 
 
 def test_committed_batches_are_never_repeated_on_resume():
@@ -172,6 +237,28 @@ def test_cancel_rolls_back_current_batch_and_blocks_resume_while_running():
     assert gateway.transactions[0].rollback_called
 
 
+@pytest.mark.parametrize("dispatched", [0, 1])
+def test_bulk_cancellation_during_target_recheck_fences_dispatch_and_commit(monkeypatch, dispatched):
+    service, _, gateway, job, _ = setup_job(count=1)
+    key = (OWNER, WORKSPACE, job["id"])
+    resolve = service.console._workspace_target
+
+    def cancel_before_return(*args):
+        target = resolve(*args)
+        if gateway.transactions and len(gateway.executed) == dispatched:
+            service.command(*key, service.get(*key)["revision"], "cancel")
+        return target
+
+    monkeypatch.setattr(service.console, "_workspace_target", cancel_before_return)
+    service.run(*key)
+    result = service.get(*key)
+    assert result["status"] == "paused" and result["completedBatches"] == gateway.commits == 0
+    assert len(gateway.executed) == dispatched
+    assert gateway.transactions[0].rollback_called and gateway.transactions[0].closed
+    assert not service.active and not service.active_owners
+    service.close()
+
+
 @pytest.mark.parametrize("sql", ["BEGIN; INSERT INTO t VALUES(1)", "INSERT INTO t VALUES(1); COMMIT", "SAVEPOINT x", "ROLLBACK", "COPY t FROM STDIN"])
 def test_batch_rejects_transaction_control_and_copy(sql):
     with pytest.raises(ApiProblem):
@@ -185,7 +272,7 @@ def test_bounds_ownership_revision_and_delete():
     with pytest.raises(ApiProblem):
         service.get("other", WORKSPACE, job["id"])
     with pytest.raises(ApiProblem):
-        repo.change("other", WORKSPACE, job["id"])
+        repo.get("other", WORKSPACE, job["id"])
     with pytest.raises(ApiProblem, match="changed"):
         service.command(OWNER, WORKSPACE, job["id"], 99, "cancel")
     with pytest.raises(ApiProblem):
@@ -220,6 +307,7 @@ def test_resume_requires_reviewed_current_settings_and_workspace():
     def current_settings(owner, revision):
         if revision != 2:
             raise ApiProblem(409, "settings_changed", "Settings changed")
+        return SimpleNamespace(statement_limit=100)
     service.console._validate_settings_revision = current_settings
     with pytest.raises(ApiProblem, match="Settings changed"):
         service.command(OWNER, WORKSPACE, job["id"], paused["revision"], "resume", workspace_revision=1, settings_revision=1)
@@ -245,7 +333,10 @@ def test_global_worker_admission_precedes_persistence():
 def test_list_omits_sql_but_detail_retains_reviewed_batches():
     service, repo, gateway, job, body = setup_job()
     assert "sql" not in service.list(OWNER, WORKSPACE)["jobs"][0]["batches"][0]
+    original = repo.memory[job["id"]]
+    service.get(OWNER, WORKSPACE, job["id"])["batches"][0]["sql"] = "modified"
     assert service.get(OWNER, WORKSPACE, job["id"])["batches"][0]["sql"] == body.batches[0].sql
+    assert repo.memory[job["id"]] is original
 
 
 def test_workspace_deletion_is_blocked_until_queued_job_stops():

@@ -15,12 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_hosted_workflow_is_archived_without_executable_actions_workflows() -> None:
-    archive = ROOT / "testing/ci/hosted-workflow.yml"
-    assert archive.is_file() and not archive.is_symlink()
-    assert not archive.is_relative_to(ROOT / ".github/workflows")
-    workflow = archive.read_text(encoding="utf-8")
-    assert "jobs:\n" in workflow and "  required-gate:\n" in workflow
+def test_no_executable_actions_workflows() -> None:
     assert not [
         path
         for path in (ROOT / ".github/workflows").rglob("*")
@@ -40,6 +35,23 @@ def _service(compose: str, name: str) -> str:
         len(lines),
     )
     return "\n".join(lines[start:end])
+
+
+@pytest.mark.parametrize(
+    ("path", "service", "user", "database"),
+    [
+        ("compose.test.yaml", "metadata-postgres", "$$POSTGRES_USER", "$$POSTGRES_DB"),
+        ("compose.test.yaml", "demo-postgres", "schemii_demo_admin", "postgres"),
+        ("testing/compose.yaml", "qa-postgres", "qa_admin", "schemii_qa"),
+        ("dev/recovery/compose.yaml", "database", "verifier", "schemii_verify"),
+    ],
+)
+def test_postgres_health_requires_tcp(path, service, user, database) -> None:
+    # A temporary init server can accept Unix socket connections before TCP is ready.
+    postgres = _service((ROOT / path).read_text(encoding="utf-8"), service)
+    probe = f"pg_isready -h 127.0.0.1 -p 5432 -U {user} -d {database}"
+    assert f'    healthcheck:\n      test: ["CMD-SHELL", "{probe}"]\n' in postgres
+    assert "ports:" not in postgres
 
 
 def test_compose_keeps_postgres_private_and_never_mounts_docker_socket() -> None:
@@ -156,6 +168,31 @@ def test_containerized_application_is_non_root_and_read_only() -> None:
     assert "no-new-privileges:true" in demo_bootstrap
 
 
+def test_both_pi_services_build_from_current_sources_without_archive_exceptions() -> None:
+    compose = (ROOT / "compose.test.yaml").read_text(encoding="utf-8")
+    for service in ("ai-prototype", "ai-prototype-runtime"):
+        assert "      context: .\n      dockerfile: ai/prototype/Dockerfile" in _service(
+            compose, service
+        )
+    dockerfile = (ROOT / "ai/prototype/Dockerfile").read_text(encoding="utf-8")
+    sources = {
+        source
+        for line in dockerfile.splitlines()
+        if line.startswith("COPY ")
+        for source in shlex.split(line)[1:-1]
+    }
+    assert sources == {
+        "ai/prototype/package.json",
+        "ai/prototype/package-lock.json",
+        "ai/prototype/*.js",
+        "ai/prototype/test/",
+    }
+    assert all(any(ROOT.glob(pattern)) for pattern in sources)
+    rules = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    assert "archive" in rules
+    assert not any(rule.startswith("!archive") for rule in rules)
+
+
 def test_pi_sidecar_is_default_and_has_no_chat_data_volume() -> None:
     compose = (ROOT / "compose.test.yaml").read_text(encoding="utf-8")
     runtime = _service(compose, "ai-prototype-runtime")
@@ -168,7 +205,15 @@ def test_pi_sidecar_is_default_and_has_no_chat_data_volume() -> None:
     assert "/opencode/data" not in runtime
     assert "/var/run/docker.sock" not in compose
     assert "SCHEMII_PI_PROTOTYPE_URL: http://ai-prototype-runtime:4097" in app
-    assert "ai-prototype-runtime:" in app
+    assert "ai-prototype-runtime:\n        condition: service_healthy" in app
+    assert 'command: ["node", "server.js"]' in runtime
+    assert "SCHEMII_PI_PASSWORD_FILE: /run/secrets/opencode_password" in runtime
+    assert ":/run/secrets/opencode_password:ro" in runtime
+    probe = runtime.split("    healthcheck:", 1)[1]
+    assert "readFileSync('/run/secrets/opencode_password','utf8').trim()" in probe
+    assert "fetch('http://127.0.0.1:4097/health'" in probe
+    assert "Authorization:'Bearer '+secret" in probe
+    assert "process.exit(r.ok?0:1)" in probe
 
 
 def test_database_roles_are_split_by_control_plane_and_demo_responsibility() -> None:
@@ -362,32 +407,20 @@ def test_demo_scenarios_are_saved_and_runtime_provenanced() -> None:
     assert "CREATE MATERIALIZED VIEW public.priority_queue" in live_browser_sql
 
 
-def _named_step(job: str, name: str) -> str:
-    return job.split(f"      - name: {name}\n", 1)[1].split("\n      - ", 1)[0]
-
-
-def _step_run(step: str) -> str:
-    value = re.search(r"^        run: (.+)$", step, re.MULTILINE)
-    assert value is not None, "The required CI step must execute a command"
-    if value[1] == "|":
-        return "\n".join(
-            line[10:]
-            for line in step[value.end() :].splitlines()
-            if line.startswith("          ")
-        )
-    return value[1]
-
-
-def _node_flag_checkout(tmp_path: Path) -> tuple[list[str], dict[str, str]]:
+def _node_flag_checkout(
+    tmp_path: Path, *, include_load: bool = True
+) -> tuple[list[str], dict[str, str]]:
     package = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
     (tmp_path / "package.json").write_text(
         json.dumps({"type": "module", "scripts": package["scripts"]})
     )
     files = []
     for family in ("tests/frontend", "testing/harness", "scripts/ci", "testing/load"):
+        if family == "testing/load" and not include_load:
+            continue
         target = tmp_path / family
         target.mkdir(parents=True)
-        filename = "flags.test.mjs"
+        filename = "flags.test.js" if family == "tests/frontend" else "flags.test.mjs"
         files.append(f"{family}/{filename}")
         (target / filename).write_text(
             "import { test } from 'node:test';\n"
@@ -407,6 +440,50 @@ def _node_flag_checkout(tmp_path: Path) -> tuple[list[str], dict[str, str]]:
         CI_TELEMETRY_RUN_ATTEMPT="1",
     )
     return files, env
+
+
+@pytest.mark.parametrize("include_load", [False, True])
+def test_npm_discovery_matches_instrumented_sources(
+    tmp_path: Path, include_load: bool
+) -> None:
+    from scripts.ci.summary import load, summarize
+
+    files, env = _node_flag_checkout(tmp_path, include_load=include_load)
+    for filename in files:
+        (tmp_path / filename).write_text(
+            f"import {{ test }} from 'node:test'; test('{filename}', () => {{}});\n"
+        )
+    excluded = tmp_path / "tests/e2e/should-not-run.spec.js"
+    excluded.parent.mkdir()
+    excluded.write_text("throw new Error('Browser acceptance must remain opt-in');\n")
+    if include_load:
+        (tmp_path / "testing/load/stress.mjs").write_text(
+            "throw new Error('Load execution must remain opt-in');\n"
+        )
+
+    output = tmp_path / "artifacts/node.jsonl"
+    for instrumented in (False, True):
+        if instrumented:
+            env["CI_TELEMETRY_FILE"] = str(output)
+        result = subprocess.run(
+            ["npm", "test"], cwd=tmp_path, env=env, capture_output=True, text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert output.exists() == instrumented
+        assert all(filename in result.stdout for filename in files)
+        assert re.findall(r"^(?:#|ℹ) tests (\d+)\s*$", result.stdout, re.MULTILINE) == [
+            str(len(files))
+        ]
+
+    records = load(output)
+    assert {item["source_id"] for item in records if item["kind"] == "attempt"} == {
+        hashlib.sha256(filename.encode()).hexdigest() for filename in files
+    }
+    summary = summarize(records)
+    assert summary["complete"] is True
+    assert summary["collected"] == summary["attempts"] == len(files)
+    assert summary["attempt_outcomes"]["passed"] == len(files)
 
 
 @pytest.mark.parametrize("instrumented", [False, True])
@@ -641,230 +718,3 @@ def test_node_runner_cancellation_stops_owned_child_and_keeps_incomplete_evidenc
         ):
             os.killpg(process.pid, signal.SIGKILL)
         process.communicate(timeout=5)
-
-
-@pytest.mark.parametrize("include_load", [False, True])
-@pytest.mark.parametrize(
-    "profile", ["full", "schemer-result-cache", "developer-inspection"]
-)
-def test_ci_executes_unit_browser_and_real_postgres_behavior(
-    tmp_path: Path, include_load: bool, profile: str
-) -> None:
-    workflow = (ROOT / "testing/ci/hosted-workflow.yml").read_text(encoding="utf-8")
-
-    unit = _service(workflow, "test")
-    node_step = _named_step(unit, "Fast frontend and harness feedback")
-    output_value = re.search(
-        r"^          CI_TELEMETRY_FILE: (.+)$", node_step, re.MULTILINE
-    )
-    assert output_value is not None, "CI must instrument the canonical Node command"
-    output = tmp_path / output_value[1]
-
-    # Execute the actual CI command in a tiny checkout containing one test from
-    # each intended family. Product/E2E and load-execution files deliberately
-    # fail if discovered. This catches a reduced CI alias or lost load glob,
-    # rather than accepting an arbitrary mention of `npm test` in the workflow.
-    package = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    (tmp_path / "package.json").write_text(
-        json.dumps({"type": "module", "scripts": package["scripts"]})
-    )
-    families = {
-        "tests/frontend": "frontend",
-        "testing/harness": "harness",
-        "scripts/ci": "telemetry",
-    }
-    if include_load:
-        families["testing/load"] = "load"
-    expected_sources = set()
-    for directory, name in families.items():
-        target = tmp_path / directory
-        target.mkdir(parents=True)
-        filename = "sentinel.test.js" if name == "frontend" else "sentinel.test.mjs"
-        source = f"{directory}/{filename}"
-        expected_sources.add(hashlib.sha256(source.encode()).hexdigest())
-        (target / filename).write_text(
-            f"import {{ test }} from 'node:test'; test('{name}', () => {{}});\n"
-        )
-    for filename in ("node-tests.mjs", "node-reporter.mjs", "timing.mjs"):
-        shutil.copyfile(
-            ROOT / "scripts/ci" / filename, tmp_path / "scripts/ci" / filename
-        )
-    excluded = tmp_path / "tests/e2e/should-not-run.spec.js"
-    excluded.parent.mkdir(parents=True)
-    excluded.write_text("throw new Error('Browser acceptance must remain opt-in');\n")
-    if include_load:
-        (tmp_path / "testing/load/stress.mjs").write_text(
-            "throw new Error('Load execution must remain opt-in');\n"
-        )
-    env = {
-        **os.environ,
-        "CI_TELEMETRY_SHA": "a" * 40,
-        "CI_TELEMETRY_RUN_ID": "1",
-        "CI_TELEMETRY_RUN_ATTEMPT": "1",
-        "CI_TELEMETRY_FILE": output_value[1],
-    }
-    ordinary_env = {
-        key: value for key, value in env.items() if key != "CI_TELEMETRY_FILE"
-    }
-    ordinary = subprocess.run(
-        ["npm", "test"],
-        cwd=tmp_path,
-        env=ordinary_env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert ordinary.returncode == 0 and not output.exists()
-    assert re.findall(r"^(?:#|ℹ) tests (\d+)\s*$", ordinary.stdout, re.MULTILINE) == [
-        str(len(families))
-    ]
-    instrumented = subprocess.run(
-        ["bash", "-e", "-c", _step_run(node_step)],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert instrumented.returncode == 0
-    from scripts.ci.summary import load, summarize
-
-    records = load(output)
-    summary = summarize(records)
-    attempts = [record for record in records if record["kind"] == "attempt"]
-    assert {record["source_id"] for record in attempts} == expected_sources
-    assert (
-        summary["collected"]
-        == summary["attempts"]
-        == summary["attempt_outcomes"]["passed"]
-        == len(families)
-    )
-    assert summary["complete"] is True
-    for name in families.values():
-        assert name in ordinary.stdout and name in instrumented.stdout
-
-    (tmp_path / "tests/frontend/sentinel.test.js").write_text(
-        "import { test } from 'node:test'; test('frontend', () => { throw new Error('planted failure'); });\n"
-    )
-    failed = subprocess.run(
-        ["bash", "-e", "-c", _step_run(node_step)],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert failed.returncode == 1
-    failed_summary = summarize(load(output))
-    assert failed_summary["outcome"] == "failed" and failed_summary["complete"] is True
-    assert failed_summary["attempt_outcomes"]["failed"] == 1
-
-    python_step = _named_step(unit, "Deterministic Python behavior")
-    python_args = shlex.split(_step_run(python_step))
-    assert python_args == [
-        "python",
-        "scripts/ci/python-tests.py",
-        "${{",
-        "needs.classify.outputs.python_paths",
-        "}}",
-    ]
-    # Empty paths mean complete discovery; fixed tooling arguments are selected by classifier.
-    assert not any(
-        argument.split("=", 1)[0]
-        in {"-k", "-m", "--collect-only", "--ignore", "--deselect"}
-        for argument in python_args[3:]
-    )
-
-    postgres = _service(workflow, "postgres-integration")
-    postgres_step = _named_step(
-        postgres,
-        "Exercise metadata migrations, credentials, isolation, and atomic imports",
-    )
-    postgres_args = shlex.split(_step_run(postgres_step))
-    assert postgres_args[:3] == ["python", "-m", "pytest"]
-    assert "tests/integration" in postgres_args[3:]
-    assert not any(
-        argument.split("=", 1)[0]
-        in {"-k", "-m", "--collect-only", "--ignore", "--deselect"}
-        for argument in postgres_args[3:]
-    )
-    assert (
-        "postgres:17-alpine@sha256:" in postgres
-        and "SCHEMII_TEST_METADATA_DSN:" in postgres_step
-    )
-    browser = _service(workflow, "browser-smoke")
-    startup = _named_step(browser, "Start the canonical application stack")
-    command_log = tmp_path / "startup-commands.log"
-    command_bin = tmp_path / "startup-bin"
-    command_bin.mkdir()
-    for command in [command_bin / "node", tmp_path / "start.sh"]:
-        command.write_text(
-            '#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$SCHEMII_COMMAND_LOG"\n'
-            'exit "${SCHEMII_COMMAND_STATUS:-0}"\n'
-        )
-        command.chmod(0o700)
-    for project, shard, status in [
-        ("desktop-chromium", "1", "0"),
-        ("desktop-chromium", "2", "0"),
-        ("android-chromium", "1", "0"),
-        ("desktop-chromium", "1", "1"),
-    ]:
-        command_log.unlink(missing_ok=True)
-        script = (
-            _step_run(startup)
-            .replace("${{ matrix.project }}", project)
-            .replace("${{ matrix.shard }}", shard)
-        )
-        invoked = subprocess.run(
-            ["bash", "-e", "-c", script],
-            cwd=tmp_path,
-            env={
-                **os.environ,
-                "PATH": f"{command_bin}:{os.environ['PATH']}",
-                "SCHEMII_COMMAND_LOG": str(command_log),
-                "SCHEMII_COMMAND_STATUS": status,
-            },
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        assert invoked.returncode == int(status)
-        expected = (
-            f"{command_bin / 'node'} scripts/ci/prepare-browser-stack.mjs --discovery"
-            if project == "desktop-chromium" and shard == "1"
-            else "./start.sh "
-        )
-        assert command_log.read_text().splitlines() == [expected]
-    browser_command = _step_run(_named_step(browser, "Exercise browser flows"))
-    browser_command = (
-        browser_command.replace("${{ matrix.project }}", "desktop-chromium")
-        .replace("${{ matrix.shard }}", "1")
-        .replace(
-            "${{ matrix.total }}",
-            "3"
-            if profile == "schemer-result-cache"
-            else "1"
-            if profile == "developer-inspection"
-            else "6",
-        )
-        .replace("${{ needs.classify.outputs.profile }}", profile)
-    )
-    assert shlex.split(browser_command) == [
-        "node",
-        "scripts/ci/run-browser-shard.mjs",
-        "--project=desktop-chromium",
-        "--shard=1/3"
-        if profile == "schemer-result-cache"
-        else "--shard=1/1"
-        if profile == "developer-inspection"
-        else "--shard=1/6",
-        f"--profile={profile}",
-        "--parallel=2",
-    ]
-    assert "Verify browser discovery and shard coverage" not in browser
-    assert browser.index("run: npm ci") < browser.index(
-        "name: Start the canonical application stack"
-    )
-    assert "tests/browser-infrastructure" not in unit
-    assert "run: npm ci" not in unit
-    assert shlex.split(package["scripts"]["test:e2e"]) == ["playwright", "test"]

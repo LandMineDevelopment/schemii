@@ -111,15 +111,22 @@ export function installSortableList(container, {
     active.item.dataset.sortPosition = `Position ${items().indexOf(active.item) + 1} of ${items().length}`;
   }
 
+  const positions = new WeakMap();
+  function refreshLabel(item) {
+    const position = positions.get(item);
+    if (!position || item.parentElement !== container) return;
+    const handle = handleFor(item);
+    if (!handle) return;
+    const instruction = `Reorder ${itemLabel(item)}, position ${position}. Drag or use the arrow keys.`;
+    handle.setAttribute("aria-label", instruction);
+    handle.setAttribute("title", instruction);
+  }
+
   function refresh() {
     const current = items();
     current.forEach((item, index) => {
-      const handle = handleFor(item);
-      if (!handle) return;
-      const label = itemLabel(item);
-      const instruction = `Reorder ${label}, position ${index + 1} of ${current.length}. Drag or use the arrow keys.`;
-      handle.setAttribute("aria-label", instruction);
-      handle.setAttribute("title", instruction);
+      positions.set(item, `${index + 1} of ${current.length}`);
+      refreshLabel(item);
     });
   }
 
@@ -238,6 +245,7 @@ export function installSortableList(container, {
 
   return {
     refresh,
+    refreshLabel,
     destroy() {
       finish({ cancelled: true });
       container.removeEventListener("pointerdown", onPointerDown);

@@ -6,7 +6,9 @@ import hashlib
 import secrets
 import time
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from schemii.common.frontend import COMMON_IMPORT_MAP
 from schemii.schemer.frontend import SCHEMER_IMPORT_MAP
@@ -49,8 +51,19 @@ def install_api_middleware(application: FastAPI) -> None:
         www_redirect=False,
     )
 
-    @application.middleware("http")
-    async def request_context(request: Request, call_next) -> Response:
+    application.add_middleware(RequestContextMiddleware)
+
+
+class RequestContextMiddleware:
+    """Decorate headers only. The response producer owns the final body frame."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        request = Request(scope)
         incoming_request_id = request.headers.get("X-Request-ID", "")
         request_id = (
             incoming_request_id
@@ -59,49 +72,54 @@ def install_api_middleware(application: FastAPI) -> None:
         )
         request.state.request_id = request_id
         started = time.perf_counter()
+        status_code = 500
+
+        async def send_response(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                self._set_headers(request, status_code, MutableHeaders(scope=message))
+            await send(message)
+
         try:
-            response = await call_next(request)
+            await self.app(scope, receive, send_response)
         except Exception as error:
             log_safe_exception(
                 LOGGER,
                 request,
                 error,
-                status_code=500,
+                status_code=status_code,
                 error_code="unhandled_request_error",
             )
+            raise
+        finally:
             emit_event(
                 LOGGER,
-                logging.INFO,
+                logging.DEBUG if request.url.path == "/api/v1/readiness" else logging.INFO,
                 "request_complete",
                 **request_log_fields(request),
-                status_code=500,
+                status_code=status_code,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
             )
-            raise
+
+    @staticmethod
+    def _set_headers(request: Request, status_code: int, headers: MutableHeaders) -> None:
         path = request.url.path
-        if path.startswith(("/assets/", "/schemoo-assets/")):
-            response.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
+        is_asset = path.startswith(("/assets/", "/schemoo-assets/", "/schemer-assets/"))
+        if is_asset and status_code in (200, 206, 304):
+            headers["Cache-Control"] = "public, max-age=0, must-revalidate"
         elif path in FRONTEND_DOCUMENT_PATHS:
-            response.headers["Cache-Control"] = "no-store" if getattr(getattr(request.app.state, "auth", None), "enabled", False) else "no-cache"
+            headers["Cache-Control"] = "no-store" if getattr(getattr(request.app.state, "auth", None), "enabled", False) else "no-cache"
         else:
-            response.headers["Cache-Control"] = "no-store"
-        response.headers["Permissions-Policy"] = (
+            headers["Cache-Control"] = "no-store"
+        headers["Permissions-Policy"] = (
             "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
         )
         # Keep cross-origin referrers private while preserving a verifiable Origin
         # on same-origin POST forms (including streamed CSV downloads).
-        response.headers["Referrer-Policy"] = "same-origin"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        if path in FRONTEND_DOCUMENT_PATHS or path.startswith(("/assets/", "/schemoo-assets/")):
-            response.headers["Content-Security-Policy"] = FRONTEND_CONTENT_SECURITY_POLICY
-        response.headers["X-Request-ID"] = request_id
-        emit_event(
-            LOGGER,
-            logging.DEBUG if path == "/api/v1/readiness" else logging.INFO,
-            "request_complete",
-            **request_log_fields(request),
-            status_code=response.status_code,
-            duration_ms=round((time.perf_counter() - started) * 1000, 3),
-        )
-        return response
+        headers["Referrer-Policy"] = "same-origin"
+        headers["X-Content-Type-Options"] = "nosniff"
+        headers["X-Frame-Options"] = "DENY"
+        if path in FRONTEND_DOCUMENT_PATHS or is_asset:
+            headers["Content-Security-Policy"] = FRONTEND_CONTENT_SECURITY_POLICY
+        headers["X-Request-ID"] = request.state.request_id

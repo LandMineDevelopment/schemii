@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from schemii.common.postgres.gateway import PostgresGateway
 from schemii.common.route_contexts import public_route_contexts
 from schemii.common.source_inspection import (
+    SourceAnalysis,
     SourceInspectionLimits,
     SourceControlContext,
     SourceRegistry,
@@ -42,7 +43,7 @@ _MAX_CALLS_PER_CALLABLE = 128
 _MAX_BINDINGS = 128
 # Keep the whole registered application visible as implemented route families grow.
 # This remains a hard bound; it is not a pagination or runtime discovery setting.
-_MAX_OBJECTS = 1792
+MAX_OBJECTS = 1792
 _MAX_BINDING_DEPTH = 5
 _MAX_MODELS_PER_ROUTE_ROLE = 32
 _MAX_JOURNEY_NODES = 768
@@ -433,6 +434,14 @@ class RuntimeBindingIndex:
                 candidates = [item for item in candidates if item is not None]
                 if len(candidates) == 1:
                     return ResolvedCall(candidates[0], "runtime-field")
+                # Per-request objects aren't installed, but a declared field
+                # can refer back to an exact installed service type.
+                if owner_type not in self.instances_by_type:
+                    field = _type_hints(owner_type).get(parts[1])
+                    if inspect.isclass(field) and field in self.instances_by_type:
+                        method = inspect.getattr_static(field, parts[2], None)
+                        if inspect.isfunction(method):
+                            return ResolvedCall(method, "field-contract")
 
         candidates = self._runtime_types(node.value, callable_subject=callable_subject)
         methods = list(dict.fromkeys(
@@ -485,6 +494,17 @@ class RuntimeBindingIndex:
                     if method is not None:
                         return ResolvedCall(method, "literal-return")
                 return_annotation = _type_hints(provider).get("return")
+                if (return_annotation is None and isinstance(returned, ast.Call)
+                        and isinstance(returned.func, ast.Attribute)):
+                    # A helper may forward the result of one installed service
+                    # method. Follow only an unambiguous, concrete return type.
+                    receivers = self._runtime_types(returned.func.value, callable_subject=provider)
+                    if len(receivers) == 1 and receivers[0] in self.instances_by_type:
+                        target = inspect.getattr_static(receivers[0], returned.func.attr, None)
+                        if inspect.isfunction(target):
+                            result = _type_hints(target).get("return")
+                            if inspect.isclass(result) and is_first_party(result):
+                                return_annotation = result
                 if return_annotation is None:
                     # A proven installed implementation can inherit its return
                     # shape from the protocol on that exact runtime binding.
@@ -878,15 +898,18 @@ def _build_route_journey(
     }
 
 
-def build_developer_system_document(application: FastAPI) -> dict[str, Any]:
+def build_developer_system_document(
+    application: FastAPI, *, analysis: SourceAnalysis | None = None,
+) -> dict[str, Any]:
     """Describe route-rooted and internal calls without executing application work."""
 
     registry = SourceRegistry(
         SourceInspectionLimits(
-            object_limit=_MAX_OBJECTS,
+            object_limit=MAX_OBJECTS,
             source_limit=128_000,
             total_source_limit=2_560_000,
-        )
+        ),
+        analysis=analysis,
     )
     runtime = RuntimeBindingIndex(
         application.state.services, registry, application_state=application.state._state,

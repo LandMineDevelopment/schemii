@@ -7,13 +7,32 @@ export function boundFilterSources(scope) {
 }
 
 /** Exact authored bindings only; aliases and calculated outputs are not interchangeable. */
+export function indexColumnBindings(draft) {
+  const sources = new Map();
+  for (const node of draft.nodes) if (!node.derivation) sources.set(node.id, new Map());
+  for (const scope of draft.scopes || []) {
+    for (const alternative of scope.alternatives || []) {
+      for (const [index, condition] of (alternative.conditions || []).entries()) {
+        const columns = sources.get(condition.table);
+        if (!columns) continue;
+        const column = condition.column;
+        if (!columns.has(column)) columns.set(column, []);
+        const bindings = columns.get(column);
+        let binding = bindings.at(-1);
+        if (binding?.alternative !== alternative || binding.scope !== scope) {
+          binding = { scope, alternative, conditionIndexes: [], conditions: [] };
+          bindings.push(binding);
+        }
+        binding.conditionIndexes.push(index);
+        binding.conditions.push(condition);
+      }
+    }
+  }
+  return (nodeId, column) => sources.get(nodeId)?.get(column) || [];
+}
+
 export function columnFilterBindings(draft, nodeId, column) {
-  const node = draft.nodes.find(candidate => candidate.id === nodeId);
-  if (!node || node.derivation) return [];
-  return (draft.scopes || []).flatMap(scope => (scope.alternatives || []).flatMap(alternative => {
-    const conditionIndexes = (alternative.conditions || []).flatMap((condition, index) => condition.table === nodeId && condition.column === column ? [index] : []);
-    return conditionIndexes.length ? [{scope, alternative, conditionIndexes, conditions: conditionIndexes.map(index => alternative.conditions[index])}] : [];
-  }));
+  return indexColumnBindings(draft)(nodeId, column);
 }
 
 /** Plain text only; callers render this with textContent, never as SQL or markup. */

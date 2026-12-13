@@ -6,14 +6,35 @@ from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemoo.models import ExploreState
 from schemii.schemoo.derived import type_family
 from schemii.schemoo.routes import api_errors
-from schemii.schemoo.service import load_model, model_catalog, plan_query
+from schemii.schemoo.service import QueryPlanner, load_model, model_catalog
 from .time_analysis import validate_time_analysis
+from .viewer import viewer_dashboard
 from .access import available_dashboards, owned_report_services, prepare_dashboard
 from .dashboard_models import Dashboard, DashboardCreate, DashboardUpdate
 from .dashboard_store import (DashboardNotFoundError, DashboardConflictError,
                               DashboardLimitError, DashboardStorageUnavailableError)
 
 router = APIRouter(prefix="/api/v1/schemer/dashboards", tags=["schemer"])
+
+
+@contextmanager
+def report_planning(permissions):
+    """Keep author diagnostics, including source drift and bindings, out of viewer errors."""
+    try:
+        yield
+    except ValueError as error:
+        if permissions["edit"]:
+            raise
+        raise ApiProblem(422, "invalid_dashboard", "Ask the report owner to review this tile.") from error
+    except ApiProblem as error:
+        if permissions["edit"] or error.code not in {
+            "model_source_drift", "field_not_exposed", "invalid_model_query", "parameter_unbound",
+        }:
+            raise
+        message = ("Check the report filters and try again. If the problem persists, contact the report owner."
+                   if error.code == "invalid_model_query" else
+                   "This report uses unavailable fields. Ask the report owner to review it.")
+        raise ApiProblem(error.status_code, error.code, message) from error
 
 
 @contextmanager
@@ -61,6 +82,7 @@ def validate_dashboard(services, owner, body):
     # Saving is independent of runtime slicer values. The real query keeps every
     # model scope; this validation copy only checks authored fields and filters.
     definition = model.definition.model_copy(update={"scopes": []})
+    planner = QueryPlanner(catalog, definition, model.catalog_fingerprint)
     nodes = {node.id: node for node in model.definition.nodes}
     tables = {table["name"]: table for table in catalog["tables"]}
 
@@ -86,8 +108,8 @@ def validate_dashboard(services, owner, body):
             raise ValueError("Tile selections may only override required source-conditional model filters")
         for fields in (tile.dimensions + tile.measures, tile.detail_fields):
             if fields:
-                plan_query(catalog, definition, ExploreState(root=definition.root, fields=fields,
-                    reportFilters=tile.report_filters, limit=tile.limit), model.catalog_fingerprint)
+                planner.plan(ExploreState(root=definition.root, fields=fields,
+                                          reportFilters=tile.report_filters, limit=tile.limit))
         validate_time_analysis(tile, catalog, definition)
         for field in tile.measures:
             if tile.kind in {"bar", "line", "donut"} and field.aggregate not in {"count", "count_distinct"} and not numeric(field.table, field.column):
@@ -102,10 +124,11 @@ def validate_dashboard(services, owner, body):
 
 
 @router.get("")
-def list_dashboards(request: Request, principal: Principal = Depends(get_current_principal)):
+def list_dashboards(request: Request, principal: Principal = Depends(get_current_principal),
+                    summary: bool = False) -> dict:
+    """With summary=true, return only id, name and tileCount for every entry."""
     with dashboard_errors():
-        return {"dashboards": [d.model_dump(mode="json", by_alias=True) for d in
-                               available_dashboards(request, principal.user_id)]}
+        return {"dashboards": available_dashboards(request, principal.user_id, summary=summary)}
 
 
 @router.post("", response_model=Dashboard, status_code=201)
@@ -121,7 +144,11 @@ def create_dashboard(body: DashboardCreate, request: Request,
 def get_dashboard(dashboard_id: str, request: Request,
                   principal: Principal = Depends(get_current_principal)):
     with dashboard_errors():
-        return prepare_dashboard(request, principal.user_id, dashboard_id)[0]
+        dashboard, services, permissions = prepare_dashboard(request, principal.user_id, dashboard_id)
+        if permissions["edit"]:
+            return dashboard
+        visible, _ = viewer_dashboard(services, principal.user_id, dashboard)
+        return visible
 
 
 @router.put("/{dashboard_id}", response_model=Dashboard)

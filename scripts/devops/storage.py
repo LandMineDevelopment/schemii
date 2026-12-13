@@ -10,10 +10,11 @@ from pathlib import Path
 import re
 import stat
 import sys
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 import uuid
 
-import psycopg
+if TYPE_CHECKING:
+    import psycopg
 
 MIGRATIONS = Path(__file__).with_name("migrations")
 ROLES = ("owner", "migrator", "collector", "reader", "maintenance")
@@ -375,6 +376,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.json_errors = "--json" in (sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
+    import psycopg
+
     result: dict[str, Any] = {"schema": 1, "ok": False, "action": args.action}
     code = 2
     connection_attempted = False

@@ -1,44 +1,23 @@
-[data-change-cue-tone="amber"] {
-  --change-cue-rgb: 244, 185, 66;
-}
-
-[data-change-cue-tone="purple"] {
-  --change-cue-rgb: 155, 130, 244;
-}
-
-[data-change-cue-tone="blue"] {
-  --change-cue-rgb: 101, 169, 255;
-}
+[data-change-cue-tone="amber"] { --change-cue-rgb: var(--warning-rgb); }
+[data-change-cue-tone="purple"] { --change-cue-rgb: var(--purple-rgb); }
+[data-change-cue-tone="blue"] { --change-cue-rgb: var(--blue-rgb); }
 
 .change-cue-active {
+  --cue-shadow: inset 0 0 0 999px rgba(var(--change-cue-rgb), .14),
+    0 0 0 2px rgba(var(--change-cue-rgb), 1), 0 0 0 5px rgba(var(--change-cue-rgb), .2);
   border-radius: var(--change-cue-radius, 5px);
-  outline: 0;
-  box-shadow: inset 0 0 0 999px rgba(var(--change-cue-rgb), .17), 0 0 0 2px rgba(var(--change-cue-rgb), 1), 0 0 0 5px rgba(var(--change-cue-rgb), .26), 0 0 20px rgba(var(--change-cue-rgb), .28);
+  box-shadow: var(--cue-shadow);
   animation: change-cue-pulse .85s ease-out forwards;
 }
 
-svg .change-cue-active {
-  outline: 0;
-  filter: drop-shadow(0 0 8px rgba(var(--change-cue-rgb), 1));
-}
-
-svg .change-cue-active .relationship-line,
-svg .change-cue-active .relationship-end {
-  stroke: rgb(var(--change-cue-rgb));
-}
+svg .change-cue-active { filter: drop-shadow(0 0 5px rgb(var(--change-cue-rgb))); }
+svg .change-cue-active :is(.relationship-line, .relationship-end) { stroke: rgb(var(--change-cue-rgb)); }
 
 @keyframes change-cue-pulse {
-  0%, 24% {
-    box-shadow: inset 0 0 0 999px rgba(var(--change-cue-rgb), .17), 0 0 0 2px rgba(var(--change-cue-rgb), 1), 0 0 0 5px rgba(var(--change-cue-rgb), .26), 0 0 20px rgba(var(--change-cue-rgb), .28);
-  }
-  100% {
-    box-shadow: inset 0 0 0 999px rgba(var(--change-cue-rgb), 0), 0 0 0 2px rgba(var(--change-cue-rgb), 0), 0 0 0 5px rgba(var(--change-cue-rgb), 0), 0 0 0 rgba(var(--change-cue-rgb), 0);
-  }
+  0%, 24% { box-shadow: var(--cue-shadow); }
+  100% { box-shadow: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .change-cue-active {
-    animation: none !important;
-    box-shadow: inset 0 0 0 999px rgba(var(--change-cue-rgb), .16), 0 0 0 2px rgba(var(--change-cue-rgb), 1), 0 0 0 5px rgba(var(--change-cue-rgb), .3), 0 0 20px rgba(var(--change-cue-rgb), .25);
-  }
+  .change-cue-active { animation: none !important; }
 }

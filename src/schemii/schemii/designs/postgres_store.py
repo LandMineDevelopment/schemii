@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any, Callable, Iterator
 
 from .deletion_impact import validate_design_transition
@@ -40,14 +39,10 @@ from .store import (
 
 
 @dataclass(frozen=True, slots=True)
-class _PostgresHistoryEntry:
+class _HistoryRef:
     id: int
-    parent_id: int | None
     source_design_revision: int
-    operation_kind: str
     operation_group_id: str | None
-    content: SchemiiDesignContent
-    created_at: datetime
 
 
 class PostgresDesignRepository:
@@ -116,7 +111,8 @@ class PostgresDesignRepository:
                     (self._layout_json(layout), owner_id, workspace_id),
                 )
                 layout_row = cursor.fetchone()
-                self._remember_positions(cursor, owner_id, workspace_id, layout.objects)
+                if layout.objects:
+                    self._remember_positions(cursor, owner_id, workspace_id)
                 design = SchemiiDesign(
                     workspace_id=workspace_id,
                     revision=1,
@@ -234,19 +230,8 @@ class PostgresDesignRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 self._ensure_rows(cursor, owner_id, workspace_id)
-                design = self._select_design(cursor, owner_id, workspace_id)
-                self._ensure_history(
-                    cursor,
-                    owner_id,
-                    workspace_id,
-                    {
-                        "revision": design.revision,
-                        "content": authored_content_document(design.content),
-                        "fingerprint": design.fingerprint,
-                    },
-                )
-                entries, cursor_index = self._active_chain(cursor, owner_id, workspace_id)
-                return _history_state(design, entries, cursor_index, baseline)
+                design = self._locked_history_design(cursor, owner_id, workspace_id)
+                return self._read_history(cursor, owner_id, design, baseline)
 
     def snapshot(
         self,
@@ -259,17 +244,7 @@ class PostgresDesignRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 self._ensure_rows(cursor, owner_id, workspace_id)
-                design_row = self._locked_design_row(cursor, owner_id, workspace_id)
-                content = SchemiiDesignContent.model_validate(
-                    self._json(design_row["content"])
-                )
-                design = SchemiiDesign(
-                    workspace_id=workspace_id,
-                    revision=int(design_row["revision"]),
-                    content=content,
-                    fingerprint=design_fingerprint(content),
-                )
-                self._ensure_history(cursor, owner_id, workspace_id, design_row)
+                design = self._locked_history_design(cursor, owner_id, workspace_id)
                 cursor.execute(
                     """
                     SELECT revision, design_revision, objects
@@ -279,20 +254,10 @@ class PostgresDesignRepository:
                     (owner_id, workspace_id),
                 )
                 layout = self._layout(workspace_id, cursor.fetchone())
-                entries, cursor_index = self._active_chain(
-                    cursor,
-                    owner_id,
-                    workspace_id,
-                )
                 return DesignWorkspaceSnapshot(
                     design=design,
                     layout=layout,
-                    history=_history_state(
-                        design,
-                        entries,
-                        cursor_index,
-                        baseline,
-                    ),
+                    history=self._read_history(cursor, owner_id, design, baseline),
                 )
 
     def undo(
@@ -311,11 +276,21 @@ class PostgresDesignRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 self._ensure_rows(cursor, owner_id, workspace_id)
-                row = self._locked_design_row(cursor, owner_id, workspace_id)
-                self._ensure_history(cursor, owner_id, workspace_id, row)
-                entries, _ = self._active_chain(cursor, owner_id, workspace_id)
-                root = entries[0]
-                return root.source_design_revision, root.content.model_copy(deep=True)
+                self._locked_design_revision(cursor, owner_id, workspace_id)
+                self._ensure_history(cursor, owner_id, workspace_id)
+                # Retention preserves the initial root across every branch and prune.
+                cursor.execute(
+                    """
+                    SELECT source_design_revision, content
+                    FROM schemii.workspace_design_history_entries
+                    WHERE owner_id = %s AND workspace_id = %s
+                      AND parent_id IS NULL AND operation_kind = 'initial'
+                    """,
+                    (owner_id, workspace_id),
+                )
+                root = cursor.fetchone()
+                content = SchemiiDesignContent.model_validate(self._json(root["content"]))
+                return int(root["source_design_revision"]), content
 
     def get_layout(self, owner_id: str, workspace_id: str) -> SchemiiDesignLayout:
         with self._transaction() as connection:
@@ -371,7 +346,8 @@ class PostgresDesignRepository:
                     ),
                 )
                 row = cursor.fetchone()
-                self._remember_positions(cursor, owner_id, workspace_id, request.content.objects)
+                if request.content.objects:
+                    self._remember_positions(cursor, owner_id, workspace_id)
                 return self._layout(workspace_id, row)
 
     def _move_history(
@@ -384,20 +360,22 @@ class PostgresDesignRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 self._ensure_rows(cursor, owner_id, workspace_id)
-                current_row = self._locked_design_row(cursor, owner_id, workspace_id)
-                current_revision = int(current_row["revision"])
+                current_revision = self._locked_design_revision(cursor, owner_id, workspace_id)
                 if current_revision != expected_design_revision:
                     raise DesignConflictError(current_revision)
                 self._guard_mutation(cursor, owner_id, workspace_id, "edit")
-                self._ensure_history(cursor, owner_id, workspace_id, current_row)
+                self._ensure_history(cursor, owner_id, workspace_id)
                 entries, cursor_index = self._active_chain(cursor, owner_id, workspace_id)
                 target_index = history_target_index(entries, cursor_index, action)
                 if target_index is None:
                     raise DesignHistoryBoundaryError(action)
-                target = entries[target_index]
-                validate_design_content(target.content)
+                target_id = entries[target_index].id
+                content = self._history_contents(
+                    cursor, owner_id, workspace_id, [target_id]
+                )[target_id]
+                validate_design_content(content)
                 next_revision = current_revision + 1
-                fingerprint = design_fingerprint(target.content)
+                fingerprint = design_fingerprint(content)
                 cursor.execute(
                     """
                     UPDATE schemii.workspace_designs
@@ -406,7 +384,7 @@ class PostgresDesignRepository:
                     WHERE owner_id = %s AND workspace_id = %s
                     """,
                     (
-                        next_revision, self._content_json(target.content), fingerprint,
+                        next_revision, self._content_json(content), fingerprint,
                         owner_id, workspace_id,
                     ),
                 )
@@ -417,7 +395,7 @@ class PostgresDesignRepository:
                     SET cursor_id = %s, updated_at = clock_timestamp()
                     WHERE owner_id = %s AND workspace_id = %s
                     """,
-                    (target.id, owner_id, workspace_id),
+                    (target_id, owner_id, workspace_id),
                 )
                 cursor.execute(
                     """
@@ -426,7 +404,7 @@ class PostgresDesignRepository:
                         design_revision
                     ) VALUES (%s, %s, %s, %s, %s, %s)
                     """,
-                    (workspace_id, owner_id, action, from_id, target.id, next_revision),
+                    (workspace_id, owner_id, action, from_id, target_id, next_revision),
                 )
                 prune_postgres_history(
                     cursor, owner_id, workspace_id, self._history_action_limit
@@ -434,50 +412,96 @@ class PostgresDesignRepository:
                 design = SchemiiDesign(
                     workspace_id=workspace_id,
                     revision=next_revision,
-                    content=target.content.model_copy(deep=True),
+                    content=content,
                     fingerprint=fingerprint,
                 )
                 self._advance_layout(cursor, owner_id, workspace_id, design)
                 return design
 
-    def _active_chain(
+    def _locked_history_design(
         self, cursor: Any, owner_id: str, workspace_id: str
-    ) -> tuple[list[_PostgresHistoryEntry], int]:
+    ) -> SchemiiDesign:
+        row = self._locked_design_row(cursor, owner_id, workspace_id)
+        self._ensure_history(cursor, owner_id, workspace_id, row)
+        return self._design(workspace_id, row)
+
+    def _read_history(
+        self,
+        cursor: Any,
+        owner_id: str,
+        design: SchemiiDesign,
+        baseline: DesignHistoryBaseline,
+    ) -> DesignHistoryState:
+        entries, cursor_index = self._active_chain(cursor, owner_id, design.workspace_id)
+        return _history_state(
+            design,
+            entries,
+            cursor_index,
+            baseline,
+            load_targets=lambda ids: self._history_contents(
+                cursor, owner_id, design.workspace_id, ids
+            ),
+        )
+
+    @staticmethod
+    def _active_chain(
+        cursor: Any, owner_id: str, workspace_id: str
+    ) -> tuple[list[_HistoryRef], int]:
         cursor.execute(
             """
             WITH RECURSIVE chain AS (
-                SELECT entry.*
+                SELECT entry.id, entry.parent_id, entry.source_design_revision,
+                       entry.operation_group_id, state.cursor_id, 0 AS depth
                 FROM schemii.workspace_design_history_entries AS entry
                 JOIN schemii.workspace_design_history_state AS state
                   ON state.active_tip_id = entry.id
+                 AND state.owner_id = entry.owner_id AND state.workspace_id = entry.workspace_id
                 WHERE state.owner_id = %s AND state.workspace_id = %s
                 UNION ALL
-                SELECT parent.*
+                SELECT parent.id, parent.parent_id, parent.source_design_revision,
+                       parent.operation_group_id, chain.cursor_id, chain.depth + 1
                 FROM schemii.workspace_design_history_entries AS parent
                 JOIN chain ON chain.parent_id = parent.id
+                WHERE parent.owner_id = %s AND parent.workspace_id = %s
             )
-            SELECT chain.*, state.cursor_id
-            FROM chain
-            CROSS JOIN schemii.workspace_design_history_state AS state
-            WHERE state.owner_id = %s AND state.workspace_id = %s
+            SELECT id, source_design_revision, operation_group_id, cursor_id
+            FROM chain ORDER BY depth DESC
             """,
             (owner_id, workspace_id, owner_id, workspace_id),
         )
         rows = cursor.fetchall()
-        by_id = {int(row["id"]): self._history_entry(row) for row in rows}
-        parent_ids = {entry.parent_id for entry in by_id.values() if entry.parent_id is not None}
-        tip = next(entry for entry in by_id.values() if entry.id not in parent_ids)
-        entries: list[_PostgresHistoryEntry] = []
-        current: _PostgresHistoryEntry | None = tip
-        while current is not None:
-            entries.append(current)
-            current = by_id.get(current.parent_id) if current.parent_id is not None else None
-        entries.reverse()
+        entries = [
+            _HistoryRef(
+                id=int(row["id"]),
+                source_design_revision=int(row["source_design_revision"]),
+                operation_group_id=row["operation_group_id"],
+            )
+            for row in rows
+        ]
         cursor_id = int(rows[0]["cursor_id"])
         return entries, next(index for index, entry in enumerate(entries) if entry.id == cursor_id)
 
+    def _history_contents(
+        self, cursor: Any, owner_id: str, workspace_id: str, entry_ids: list[int]
+    ) -> dict[int, SchemiiDesignContent]:
+        cursor.execute(
+            """
+            SELECT id, content FROM schemii.workspace_design_history_entries
+            WHERE owner_id = %s AND workspace_id = %s AND id = ANY(%s)
+            """,
+            (owner_id, workspace_id, entry_ids),
+        )
+        return {
+            int(row["id"]): SchemiiDesignContent.model_validate(self._json(row["content"]))
+            for row in cursor.fetchall()
+        }
+
     def _ensure_history(
-        self, cursor: Any, owner_id: str, workspace_id: str, design_row: dict[str, Any]
+        self,
+        cursor: Any,
+        owner_id: str,
+        workspace_id: str,
+        design_row: dict[str, Any] | None = None,
     ) -> None:
         cursor.execute(
             """
@@ -488,6 +512,8 @@ class PostgresDesignRepository:
         )
         if cursor.fetchone() is not None:
             return
+        if design_row is None:
+            design_row = self._locked_design_row(cursor, owner_id, workspace_id)
         content = SchemiiDesignContent.model_validate(self._json(design_row["content"]))
         fingerprint = design_fingerprint(content)
         cursor.execute(
@@ -525,26 +551,31 @@ class PostgresDesignRepository:
         )
         row = cursor.fetchone()
         current = SchemiiDesignLayoutContent(objects=self._json(row["objects"]))
-        self._remember_positions(cursor, owner_id, workspace_id, current.objects)
+        # An imported layout can predate its first memory rows. Capture it
+        # before the edit drops objects that undo could bring back.
+        if current.objects:
+            self._remember_positions(cursor, owner_id, workspace_id)
         allowed = design_object_ids(design.content)
         positions = {
             item.object_id: item
             for item in current.objects
             if allowed.get(item.object_id) == item.layer
         }
-        cursor.execute(
-            """
-            SELECT object_id, layer, x, y
-            FROM schemii.workspace_design_position_memory
-            WHERE owner_id = %s AND workspace_id = %s
-            ORDER BY updated_at, object_id
-            """,
-            (owner_id, workspace_id),
-        )
-        for memory in cursor.fetchall():
-            object_id = memory["object_id"]
-            if object_id not in positions and allowed.get(object_id) == memory["layer"]:
-                positions[object_id] = DesignObjectPosition.model_validate(memory)
+        missing = allowed.keys() - positions.keys()
+        if missing:
+            cursor.execute(
+                """
+                SELECT object_id, layer, x, y
+                FROM schemii.workspace_design_position_memory
+                WHERE owner_id = %s AND workspace_id = %s AND object_id = ANY(%s)
+                ORDER BY updated_at, object_id
+                """,
+                (owner_id, workspace_id, list(missing)),
+            )
+            for memory in cursor.fetchall():
+                object_id = memory["object_id"]
+                if allowed[object_id] == memory["layer"]:
+                    positions[object_id] = DesignObjectPosition.model_validate(memory)
         content = SchemiiDesignLayoutContent(objects=list(positions.values()))
         cursor.execute(
             """
@@ -564,23 +595,34 @@ class PostgresDesignRepository:
         cursor: Any,
         owner_id: str,
         workspace_id: str,
-        positions: list[DesignObjectPosition],
     ) -> None:
-        for position in positions:
-            cursor.execute(
-                """
-                INSERT INTO schemii.workspace_design_position_memory (
-                    workspace_id, owner_id, object_id, layer, x, y
-                ) VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (owner_id, workspace_id, object_id) DO UPDATE
-                SET layer = EXCLUDED.layer, x = EXCLUDED.x, y = EXCLUDED.y,
-                    updated_at = clock_timestamp()
-                """,
-                (
-                    workspace_id, owner_id, position.object_id, position.layer,
-                    position.x, position.y,
-                ),
+        """Read the locked layout in place and avoid locking unchanged memory rows."""
+
+        cursor.execute(
+            """
+            INSERT INTO schemii.workspace_design_position_memory (
+                workspace_id, owner_id, object_id, layer, x, y
             )
+            SELECT layout.workspace_id, layout.owner_id,
+                   COALESCE(pos.object_id, pos."objectId"), pos.layer, pos.x, pos.y
+            FROM schemii.workspace_design_layouts AS layout
+            CROSS JOIN LATERAL ROWS FROM (
+                jsonb_to_recordset(layout.objects) AS (
+                    object_id text, "objectId" text, layer text, x double precision, y double precision
+                )
+            ) WITH ORDINALITY AS pos
+            LEFT JOIN schemii.workspace_design_position_memory AS saved
+              ON saved.owner_id = layout.owner_id AND saved.workspace_id = layout.workspace_id
+             AND saved.object_id = COALESCE(pos.object_id, pos."objectId")
+            WHERE layout.owner_id = %s AND layout.workspace_id = %s
+              AND (saved.layer, saved.x, saved.y) IS DISTINCT FROM (pos.layer, pos.x, pos.y)
+            ORDER BY pos.ordinality
+            ON CONFLICT (owner_id, workspace_id, object_id) DO UPDATE
+            SET layer = EXCLUDED.layer, x = EXCLUDED.x, y = EXCLUDED.y,
+                updated_at = clock_timestamp()
+            """,
+            (owner_id, workspace_id),
+        )
 
     @staticmethod
     def _guard_mutation(
@@ -667,6 +709,17 @@ class PostgresDesignRepository:
             raise DesignWorkspaceNotFoundError("Schemii workspace was not found")
 
     @staticmethod
+    def _locked_design_revision(cursor: Any, owner_id: str, workspace_id: str) -> int:
+        cursor.execute(
+            """
+            SELECT revision FROM schemii.workspace_designs
+            WHERE owner_id = %s AND workspace_id = %s FOR UPDATE
+            """,
+            (owner_id, workspace_id),
+        )
+        return int(cursor.fetchone()["revision"])
+
+    @staticmethod
     def _locked_design_row(cursor: Any, owner_id: str, workspace_id: str) -> dict[str, Any]:
         cursor.execute(
             """
@@ -685,25 +738,15 @@ class PostgresDesignRepository:
             """,
             (owner_id, workspace_id),
         )
-        row = cursor.fetchone()
+        return self._design(workspace_id, cursor.fetchone())
+
+    def _design(self, workspace_id: str, row: dict[str, Any]) -> SchemiiDesign:
         content = SchemiiDesignContent.model_validate(self._json(row["content"]))
         return SchemiiDesign(
             workspace_id=workspace_id,
             revision=int(row["revision"]),
             content=content,
             fingerprint=design_fingerprint(content),
-        )
-
-    @staticmethod
-    def _history_entry(row: dict[str, Any]) -> _PostgresHistoryEntry:
-        return _PostgresHistoryEntry(
-            id=int(row["id"]),
-            parent_id=int(row["parent_id"]) if row["parent_id"] is not None else None,
-            source_design_revision=int(row["source_design_revision"]),
-            operation_kind=row["operation_kind"],
-            operation_group_id=row["operation_group_id"],
-            content=SchemiiDesignContent.model_validate(PostgresDesignRepository._json(row["content"])),
-            created_at=row["created_at"],
         )
 
     @staticmethod

@@ -21,7 +21,7 @@ async function createWorkspace(request) {
   }), "Create editor lifecycle workspace");
 }
 
-async function seedWorkspace(request, workspaceId) {
+async function seedWorkspace(request, workspaceId, referenceType = "text") {
   const current = await responseJson(await request.get(`${API_ROOT}/${workspaceId}/design`), "Read empty design");
   const tableId = designId("table");
   await responseJson(await request.put(`${API_ROOT}/${workspaceId}/design`, {
@@ -32,7 +32,10 @@ async function seedWorkspace(request, workspaceId) {
         tables: [{
           id: tableId,
           name: "draft_analysis_orders",
-          columns: [{ id: designId("column"), name: "id", dataType: "bigint", nullable: false }],
+          columns: [
+            { id: designId("column"), name: "id", dataType: "bigint", nullable: false },
+            { id: designId("column"), name: "reference", dataType: referenceType, nullable: false },
+          ],
           keys: [],
           checks: [],
           indexes: [],
@@ -494,6 +497,107 @@ for (const loadingPhase of ["initial snapshot", "readiness"]) {
   });
 }
 
+test("Inspector keeps column names and character varying lengths visible", async ({ page, request }) => {
+  const workspace = await createWorkspace(request);
+  try {
+    const type = "character varying(255)";
+    await seedWorkspace(request, workspace.id, type);
+    await page.setViewportSize({ width: 836, height: 853 });
+    await page.goto(`/?workspace=${workspace.id}&layer=tables`);
+    await page.locator('.table-card[data-table-name="draft_analysis_orders"] header').click();
+    const row = page.locator("#inspector-design-columns .design-column-row").last();
+    const picker = row.getByRole("combobox", { name: "PostgreSQL type for reference" });
+    const name = row.getByRole("textbox", { name: "Column name", exact: true });
+    await expect(picker).toHaveValue(type);
+    await expect(name).toHaveValue("reference");
+    for (const field of [name, picker]) {
+      await expect(field).toBeVisible();
+      expect(await field.evaluate(input => input.scrollWidth - input.clientWidth)).toBeLessThanOrEqual(1);
+    }
+    await expect(row.locator("[data-sort-handle]")).toBeVisible();
+    await expect(row.getByRole("button", { name: "Remove reference" })).toBeVisible();
+  } finally {
+    await deleteWorkspace(request, workspace.id);
+  }
+});
+
+test("Small design dialogs keep ordered columns, routine source and view lineage reachable", async ({ page, request }) => {
+  const workspace = await createWorkspace(request);
+  try {
+    await seedWorkspace(request, workspace.id);
+    const url = `/?workspace=${workspace.id}&layer=tables`;
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(url);
+    await page.locator("#create-index-button").click();
+    await page.locator('.table-column[data-column-name="id"]').click();
+    await page.locator('.table-column[data-column-name="reference"]').click();
+    await page.locator("#review-key-authoring").click();
+    const rows = page.locator("#design-index-columns .design-key-column");
+    await expect(rows).toHaveCount(2);
+    for (const size of [{ width: 390, height: 844 }, { width: 320, height: 568 }]) {
+      await page.setViewportSize(size);
+      await rows.last().scrollIntoViewIfNeeded();
+      await expect(rows.last()).toBeInViewport({ ratio: 0.99 });
+      const ordered = page.locator("#design-index-dialog .design-key-columns");
+      expect(await ordered.evaluate(node => node.scrollHeight - node.clientHeight)).toBeLessThanOrEqual(1);
+    }
+    await rows.last().locator("[data-sort-handle]").press("ArrowUp");
+    await expect(rows.first().locator("strong")).toHaveText("reference");
+
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.goto(url);
+    await page.locator("#functions-button").click();
+    await page.locator("#create-function-button").click();
+    await expect(page.locator("#design-routine-definition")).toBeInViewport({ ratio: 0.99 });
+    await expect(page.locator("#design-routine-preview-title")).toBeInViewport({ ratio: 0.99 });
+
+    await page.setViewportSize({ width: 690, height: 640 });
+    await page.goto(`/?workspace=${workspace.id}&layer=views`);
+    await page.locator("#create-view-tool").click();
+    await page.locator("#design-view-name").fill("order_references");
+    await page.locator("#design-view-definition").fill("SELECT id, reference FROM draft_analysis_orders");
+    const body = page.locator(".design-view-body");
+    const output = body.locator(".query-step-output strong").last();
+    await expect(output).toHaveText("reference");
+    for (const width of [690, 320]) {
+      await page.setViewportSize({ width, height: 640 });
+      await output.scrollIntoViewIfNeeded();
+      await expect(output).toBeInViewport({ ratio: 0.99 });
+      expect(await body.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+      expect(await output.evaluate(node => parseFloat(getComputedStyle(node).fontSize))).toBeGreaterThanOrEqual(12);
+    }
+  } finally {
+    await deleteWorkspace(request, workspace.id);
+  }
+});
+
+test("Explorer handles Escape before a pending key selection", async ({ page, request }) => {
+  const workspace = await createWorkspace(request);
+  try {
+    await seedWorkspace(request, workspace.id);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`/?workspace=${workspace.id}&layer=tables`);
+    const key = page.locator("#create-key-button");
+    await key.click();
+    await page.locator('.table-column[data-column-name="id"]').click();
+    await page.locator("#toggle-table-browser").click();
+    const search = page.locator("#table-search");
+    await search.fill("orders");
+    await search.press("Escape");
+    await expect(search).toHaveValue("");
+    await expect(search).toBeFocused();
+    await expect(key).toHaveAttribute("aria-pressed", "true");
+    await search.press("Escape");
+    await expect(search).toBeHidden();
+    await expect(page.locator("#review-key-authoring")).toHaveText("Review key (1)");
+    await expect(page.locator("#review-key-authoring")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(key).toHaveAttribute("aria-pressed", "false");
+  } finally {
+    await deleteWorkspace(request, workspace.id);
+  }
+});
+
 test("Fit rejects pointer and callback actions while a real saved-design response is held, then fits the ready viewport", async ({ page, request }, testInfo) => {
   let workspaceId = null;
   let routeStarted = false;
@@ -525,17 +629,17 @@ test("Fit rejects pointer and callback actions while a real saved-design respons
     body: await page.screenshot(), contentType: "image/png",
   });
   const expectFittedGeometry = async mobile => {
-    const geometry = await page.evaluate(isMobile => {
-      const rect = selector => {
-        const { left, right, top, bottom } = document.querySelector(selector).getBoundingClientRect();
-        return { left, right, top, bottom };
-      };
-      const canvas = rect("#canvas");
+    await expect(tableCard).toBeVisible();
+    const geometry = await tableCard.evaluate((card, isMobile) => {
+      const bounds = card.getBoundingClientRect();
+      const canvas = document.querySelector("#canvas").getBoundingClientRect();
+      const right = isMobile ? canvas.right : document.querySelector("#inspector").getBoundingClientRect().left;
       return {
-        card: rect('.table-card[data-table-name="qa_pilot_items"]'),
+        card: bounds.toJSON(),
+        scale: bounds.width / card.offsetWidth,
         usable: {
           left: canvas.left + (isMobile ? 18 : 75),
-          right: isMobile ? canvas.right - 18 : Math.min(canvas.right - 20, rect("#inspector").left - 20),
+          right: Math.min(canvas.right, right) - (isMobile ? 18 : 20),
           top: canvas.top + 65,
           bottom: canvas.bottom - (isMobile ? 75 : 35),
         },
@@ -545,7 +649,10 @@ test("Fit rejects pointer and callback actions while a real saved-design respons
     expect(geometry.card.right).toBeLessThanOrEqual(geometry.usable.right + 1);
     expect(geometry.card.top).toBeGreaterThanOrEqual(geometry.usable.top - 1);
     expect(geometry.card.bottom).toBeLessThanOrEqual(geometry.usable.bottom + 1);
-    await expect(page.locator("#zoom-output")).toHaveText("125%");
+    // This single card fits at natural size on both viewports. Check the rendered
+    // scale against the readout without tying Fit to a particular card width.
+    expect(geometry.scale).toBeGreaterThanOrEqual(1);
+    await expect(page.locator("#zoom-output")).toHaveText(`${Math.round(geometry.scale * 100)}%`);
     await expectNoEmptyToast();
     return geometry;
   };

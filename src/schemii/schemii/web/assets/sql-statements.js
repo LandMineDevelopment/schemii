@@ -4,18 +4,56 @@
  * parsing and execution policy remain server-authoritative.
  */
 
+// PostgreSQL accepts high-bit bytes in names. Scan UTF-16 code units so
+// offsets still match textarea selections, including after a surrogate pair.
+const nameStart = /[a-zA-Z_\u0080-\uffff]/;
+const space = /[ \t\r\n\f\v]/;
+
+function nameEnd(sql, start, allowDollar) {
+  if (start >= sql.length || !nameStart.test(sql[start])) return start;
+  let end = start + 1;
+  while (end < sql.length) {
+    const character = sql[end];
+    if (!nameStart.test(character) && !/[0-9]/.test(character) && !(allowDollar && character === "$")) break;
+    end += 1;
+  }
+  return end;
+}
+
+function lineCommentEnd(sql, start) {
+  let end = start + 2;
+  while (end < sql.length && sql[end] !== "\r" && sql[end] !== "\n") end += 1;
+  return end;
+}
+
+// E'...' keeps its escape mode across newline-separated string fragments.
+function escapeContinuation(sql, start) {
+  let newline = false;
+  let index = start;
+  while (index < sql.length) {
+    if (sql.startsWith("--", index)) index = lineCommentEnd(sql, index);
+    else if (space.test(sql[index])) {
+      if (sql[index] === "\r" || sql[index] === "\n") newline = true;
+      index += 1;
+    } else break;
+  }
+  return newline && sql[index] === "'" ? index : -1;
+}
+
 function trimmedRange(source, start, end) {
   let first = start;
   let last = end;
-  while (first < last && /\s/.test(source[first])) first += 1;
-  while (last > first && /\s/.test(source[last - 1])) last -= 1;
-  return first < last ? { start: first, end: last, sql: source.slice(first, last) } : null;
+  while (first < last && space.test(source[first])) first += 1;
+  while (last > first && space.test(source[last - 1])) last -= 1;
+  return first < last ? { start: first, end: last } : null;
 }
 
 export function sqlStatementRanges(source) {
   const sql = String(source ?? "");
-  const ranges = [];
-  let start = 0;
+  return scan(sql, 0, []).map(({ start, end }) => ({ start, end, sql: sql.slice(start, end) }));
+}
+
+function scan(sql, start, ranges) {
   let quote = null;
   let escapeString = false;
   let dollarQuote = null;
@@ -26,7 +64,7 @@ export function sqlStatementRanges(source) {
     if (range) ranges.push(range);
   };
 
-  for (let index = 0; index < sql.length; index += 1) {
+  for (let index = start; index < sql.length; index += 1) {
     const character = sql[index];
     const next = sql[index + 1] || "";
     if (dollarQuote) {
@@ -40,6 +78,11 @@ export function sqlStatementRanges(source) {
       if (character === quote) {
         if (next === quote) index += 1;
         else {
+          const continuation = escapeString ? escapeContinuation(sql, index + 1) : -1;
+          if (continuation !== -1) {
+            index = continuation;
+            continue;
+          }
           quote = null;
           escapeString = false;
         }
@@ -59,8 +102,7 @@ export function sqlStatementRanges(source) {
       continue;
     }
     if (character === "-" && next === "-") {
-      const newline = sql.indexOf("\n", index + 2);
-      index = newline === -1 ? sql.length : newline;
+      index = lineCommentEnd(sql, index);
       continue;
     }
     if (character === "/" && next === "*") {
@@ -68,19 +110,27 @@ export function sqlStatementRanges(source) {
       index += 1;
       continue;
     }
+    if ((character === "e" || character === "E") && next === "'") {
+      quote = "'";
+      escapeString = true;
+      index += 1;
+      continue;
+    }
+    // Consume the whole identifier before checking for a dollar delimiter
+    // or an E prefix. Tags follow the same name rules except for embedded $.
+    if (nameStart.test(character)) {
+      index = nameEnd(sql, index, true) - 1;
+      continue;
+    }
     if (character === "'" || character === '"') {
       quote = character;
-      escapeString = character === "'"
-        && index > 0
-        && /[eE]/.test(sql[index - 1])
-        && (index < 2 || !/[\w$]/.test(sql[index - 2]));
       continue;
     }
     if (character === "$") {
-      const match = sql.slice(index).match(/^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/);
-      if (match) {
-        dollarQuote = match[0];
-        index += dollarQuote.length - 1;
+      const end = nameEnd(sql, index + 1, false);
+      if (sql[end] === "$") {
+        dollarQuote = sql.slice(index, end + 1);
+        index = end;
         continue;
       }
     }
@@ -93,18 +143,48 @@ export function sqlStatementRanges(source) {
   return ranges;
 }
 
-export function sqlForRun(source, selectionStart, selectionEnd, { all = false } = {}) {
+// A caret in whitespace belongs to the preceding statement, except before
+// the first statement. Offsets and selections use native textarea code units.
+function precedingIndex(ranges, cursor) {
+  let low = 0, high = ranges.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (ranges[middle].start <= cursor) low = middle + 1;
+    else high = middle;
+  }
+  return low - 1;
+}
+
+// Cache offsets only so slices cannot retain earlier versions of a large
+// draft. Resume only after a previously parsed delimiter
+// whose entire prefix is unchanged. An edit can change quoting to EOF.
+export function createStatementIndex() {
+  const ranges = [];
+  let previous = "";
+  return (source, cursor) => {
+    if (source === previous) return ranges;
+    let keep = precedingIndex(ranges, cursor) + 1;
+    // When appending to an unterminated statement the new caret is past
+    // its old end. Restart at the preceding delimiter in that case too.
+    if (keep && ranges[keep - 1].end >= Math.min(cursor, previous.length)) keep--;
+    const end = keep ? previous.indexOf(";", ranges[keep - 1].end) : -1;
+    if (end < 0 || !source.startsWith(previous.slice(0, end + 1))) keep = 0;
+    ranges.length = keep;
+    previous = source;
+    return scan(source, keep ? end + 1 : 0, ranges);
+  };
+}
+
+export function sqlForRun(source, selectionStart, selectionEnd, { all = false, index } = {}) {
   const sql = String(source ?? "");
   if (all) return sql.trim();
   const start = Number.isInteger(selectionStart) ? selectionStart : 0;
   const end = Number.isInteger(selectionEnd) ? selectionEnd : start;
   if (start !== end) return sql.slice(Math.min(start, end), Math.max(start, end)).trim();
 
-  const ranges = sqlStatementRanges(sql);
-  const containing = ranges.find(range => start >= range.start && start <= range.end);
-  if (containing) return containing.sql;
-  const preceding = ranges.filter(range => range.end <= start).at(-1);
-  return (preceding ?? ranges.find(range => range.start >= start))?.sql ?? "";
+  const ranges = index ? index(sql, start) : scan(sql, 0, []);
+  const range = ranges[Math.max(0, precedingIndex(ranges, start))];
+  return range ? sql.slice(range.start, range.end) : "";
 }
 
 export function transactionTerminalAction(source) {

@@ -18,6 +18,14 @@ test.afterEach(async ({request})=>{
   modelId=null;
 });
 
+async function inspectSummary(page, label) {
+  await page.getByRole("button", { name: "Edit model", exact: true }).click();
+  await page.getByRole("button", { name: `Locate ${label} on canvas`, exact: true }).click();
+  const header = page.locator('[data-node-id="summary"] .sc-node-header');
+  await expect(header).toBeFocused();
+  await header.click();
+}
+
 test("summary field explains safe, source-only and multiplying lookup paths",async({page,request},testInfo)=>{
   const model=await(await request.get(`/api/v1/schemoo/models/${modelId}`)).json();
   const catalog=await(await request.get(`/api/v1/schemoo/catalog?connection_id=${model.connectionId}&namespace=public`)).json();
@@ -28,8 +36,7 @@ test("summary field explains safe, source-only and multiplying lookup paths",asy
   const response=await request.put(`/api/v1/schemoo/models/${modelId}`,{data:{expectedRevision:model.revision,name:model.name,definition:{root:person,nodes,edges,scopes:[],exposedFields:null}}});
   expect(response.ok(),await response.text()).toBeTruthy();
   await page.goto(`/schemoo?model=${modelId}`);
-  if(await page.locator("#inspector").isVisible())await page.getByRole("button",{name:"Close inspector",exact:true}).click();
-  await page.locator('[data-node-id="summary"] .sc-node-header').click();
+  await inspectSummary(page, "Summary");
   await page.getByRole("button",{name:"Edit calculated source",exact:true}).click();
   const dialog=page.getByRole("dialog",{name:"Edit calculated source",exact:true});
   const status=dialog.getByRole("status",{name:"Field 1 lookup",exact:true});
@@ -165,8 +172,7 @@ test("date conditions distinguish today from fixed values and survive cancel and
   expect(updated.ok(),await updated.text()).toBeTruthy();
   await request.put(`/api/v1/schemoo/models/${modelId}/explore`,{data:{expectedRevision:model.exploreRevision,explore:{root:source,fields:[{table:source,column:"id",aggregate:"none"},{table:"summary",column:"total",aggregate:"none"},{table:"summary",column:"current",aggregate:"none"}],limit:100}}});
   await page.goto(`/schemoo?model=${modelId}`);
-  if(await page.locator("#inspector").isVisible())await page.getByRole("button",{name:"Close inspector",exact:true}).click();
-  await page.locator('[data-node-id="summary"] .sc-node-header').click();
+  await inspectSummary(page, "Validity");
   await page.getByRole("button",{name:"Edit calculated source",exact:true}).click();
   const dialog=page.getByRole("dialog",{name:"Edit calculated source",exact:true});
   await dialog.getByRole("button",{name:"Add Field 2 condition",exact:true}).click();

@@ -1,3 +1,5 @@
+from unittest.mock import MagicMock
+
 import pytest
 
 from schemii.schemii.designs.models import (
@@ -8,6 +10,7 @@ from schemii.schemii.designs.models import (
     SchemiiDesignReplace,
 )
 from schemii.schemii.designs.history_retention import MAX_RETAINED_HISTORY_ACTIONS
+from schemii.schemii.designs.postgres_store import PostgresDesignRepository
 from schemii.schemii.designs.store import (
     DesignHistoryBoundaryError,
     InMemoryDesignRepository,
@@ -166,6 +169,72 @@ def test_snapshot_returns_design_layout_and_history_from_one_revision() -> None:
     assert snapshot.layout.design_revision == saved.revision
     assert snapshot.history.design_revision == saved.revision
     assert snapshot.history.can_undo is True
+
+
+def test_postgres_snapshot_reads_only_root_and_grouped_targets() -> None:
+    def document(name: str) -> SchemiiDesignContent:
+        value = content("orders")
+        value.tables[0].columns[0].name = name
+        return value
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    repository = PostgresDesignRepository(lambda: connection)
+    start = document("initial")
+    current = document("current")
+    cursor.fetchone.side_effect = [
+        {"workspace_exists": True},
+        {"revision": 150},
+        {"cursor_id": 51},
+        {"source_design_revision": 0, "content": start.model_dump()},
+        {"workspace_exists": True},
+        {"revision": 150, "content": current.model_dump()},
+        {"cursor_id": 51},
+        {"revision": 151, "design_revision": 150, "objects": []},
+    ]
+    # Cursor at revision 50, with a baseline inside the next logical action.
+    redo_group = "dgrp_" + "3" * 32
+    groups = {49: GROUP_ID, 50: GROUP_ID, 51: redo_group, 52: redo_group}
+    cursor.fetchall.side_effect = [
+        [
+            {
+                "id": revision + 1,
+                "source_design_revision": revision,
+                "operation_group_id": groups.get(revision),
+                "cursor_id": 51,
+            }
+            for revision in range(101)
+        ],
+        [
+            {"id": 53, "content": document("after").model_dump()},
+            {"id": 49, "content": document("before").model_dump()},
+        ],
+    ]
+
+    assert repository.initial_content("owner", WORKSPACE_ID) == (0, start)
+    checkpoint = DesignHistoryBaseline(
+        kind="postgresql",
+        id="checkpoint",
+        revision=1,
+        design_revision=51,
+        label="PostgreSQL baseline",
+        fingerprint=design_fingerprint(document("checkpoint")),
+    )
+    snapshot = repository.snapshot("owner", WORKSPACE_ID, checkpoint)
+
+    walks = [
+        call.args[0] for call in cursor.execute.call_args_list if "WITH RECURSIVE" in call.args[0]
+    ]
+    assert len(walks) == 1
+    assert "content" not in walks[0] and ".*" not in walks[0]
+    assert cursor.execute.call_args.args[1] == ("owner", WORKSPACE_ID, [49, 53])
+    undo, redo = snapshot.history.undo, snapshot.history.redo
+    assert undo and redo
+    assert not undo.crosses_baseline and redo.crosses_baseline
+    assert undo.delta[0].value == "before"
+    assert redo.delta[0].value == "after"
+    assert undo.title == "Rename column orders.before to orders.current"
+    assert redo.title == "Rename column orders.current to orders.after"
 
 
 def test_history_physically_retains_only_the_latest_one_hundred_actions() -> None:

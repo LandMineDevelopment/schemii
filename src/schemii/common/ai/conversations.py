@@ -6,6 +6,7 @@ contains user messages, non-row responses, reviewable actions and small receipts
 from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
+from io import StringIO
 import json
 import secrets
 from threading import RLock
@@ -74,8 +75,14 @@ class Conversations:
     def list(self, owner, subject=None, scope=None):
         if subject is not None:
             self._scope(owner, subject, scope)
-        return [chat for chat in self.store.list(owner, subject)
-                if self._can_access(owner, chat[self.subject_key], scope)]
+            return [chat for chat in self.store.list(owner, subject) if chat[self.subject_key] == subject]
+        chats = self.store.list(owner)
+        if not hasattr(self.adapter, "authorize"):
+            return chats
+        # Include denials, for this response only. Preserve the store's ordering.
+        subjects = dict.fromkeys(chat[self.subject_key] for chat in chats)
+        allowed = {key for key in subjects if self._can_access(owner, key, scope)}
+        return [chat for chat in chats if chat[self.subject_key] in allowed]
 
     def _can_access(self, owner, subject, scope):
         try:
@@ -116,14 +123,19 @@ class Conversations:
                 self._require_reasoning(owner, value.get("providerId"), value.get("aiModelId"), value["reasoningEffort"])
             value = {**value,"modes":self.modes(value.get("modes",{}))}
         saved=self.store.settings(owner,value)
-        return {"providerId":None,"aiModelId":None,"reasoningEffort":"default",**saved,"modes":self.modes(saved.get("modes",{})),"actions":list(self.adapter.ACTIONS.values())}
+        if value is None:
+            saved["modes"] = self.modes(saved.get("modes", {}))
+        return {"providerId":None,"aiModelId":None,"reasoningEffort":"default",**saved,"actions":list(self.adapter.ACTIONS.values())}
 
     def create(self, owner, body, scope=None):
         # Ownership checked before any conversation gets stored.
         self._require_product_access(owner)
         subject = body.get(self.subject_key, "")
         scoped = self._scope(owner, subject, scope)
-        self.adapter.context(scoped or self.services,owner,subject)
+        if hasattr(self.adapter, "check_subject"):
+            self.adapter.check_subject(self.services, owner, subject)
+        elif scoped is None:
+            self.adapter.context(self.services, owner, subject)
         effort = body.get("reasoningEffort") or "default"
         self._require_reasoning(owner, body["providerId"], body["aiModelId"], effort)
         source_connection_id = body.get("sourceConnectionId") if not subject else None
@@ -145,63 +157,76 @@ class Conversations:
         return self.store.create(owner,value)
 
     def snapshot(self, owner, chat_id, scope=None):
-        value=self._get(owner,chat_id,scope)
+        value = self.store.get(owner, chat_id)
         value.setdefault("reasoningEffort", "default")
         value["modes"]=self.modes(value["modes"])
         with self.lock:
             self._prune_transient()
             state=self.active.get((owner,chat_id))
-            value["stream"]=state.get("stream","") if state else ""
+            value["stream"] = state["stream"].getvalue() if state else ""
             cached_progress=self.transient.get((owner,chat_id,"progress"))
             value["progress"] = deepcopy(state.get("progress")) if state else (
                 json.loads(cached_progress[1]) if cached_progress else None)
             for message in value["messages"]:
                 cached=self.transient.get((owner,chat_id,message["id"]))
                 if cached: message["text"]=cached[1]
-        if hasattr(self.adapter, "available_actions"):
-            value["availableActions"] = self.adapter.available_actions(self.services, owner, value[self.subject_key], scope)
-            value["permissions"] = self.adapter.permissions(self.services, owner, value[self.subject_key], scope)
+        scoped = self._scope(owner, value[self.subject_key], scope)
+        if scoped is not None:
+            value["permissions"] = scoped.permissions
+            value["availableActions"] = self.adapter.actions_for_permissions(scoped.permissions)
         return value
 
     def _start_progress(self, owner, chat_id, turn_id, scope=None):
-        self.active[owner,chat_id]={"turnId":turn_id,"scope":scope,"stream":"", "progress":{
+        self.active[owner,chat_id]={"turnId":turn_id,"scope":scope,"stream":StringIO(), "progress":{
             "turnId":turn_id,"startedAt":now(),"state":"working","stages":[]}}
         self.transient.pop((owner,chat_id,"progress"),None)
 
-    def _progress(self, owner, chat_id, turn_id, stage_id, label):
-        """Bounded execution facts only; never provider reasoning or tool data."""
-        with self.lock:
-            if not self._authorized(owner,chat_id,turn_id): return
-            progress=self.active[owner,chat_id]["progress"]
-            for stage in progress["stages"]:
-                if stage["state"] == "running": stage["state"]="completed"
-            stage=next((s for s in progress["stages"] if s["id"] == stage_id),None)
-            if stage is None:
-                stage={"id":stage_id}
-                progress["stages"].append(stage)
-            stage.update(label=label,state="running")
+    @staticmethod
+    def _progress(state, stage_id, label):
+        """Update bounded facts under the lock with the caller's current turn check."""
+        stages = state["progress"]["stages"]
+        for stage in stages:
+            if stage["state"] == "running":
+                stage["state"] = "completed"
+        stage = next((s for s in stages if s["id"] == stage_id), None)
+        if stage is None:
+            stage = {"id": stage_id}
+            stages.append(stage)
+        stage.update(label=label, state="running")
 
-    def _finish_progress(self, owner, chat_id, state):
-        active=self.active.get((owner,chat_id))
-        if not active or not active.get("progress"): return
+    def _release_turn(self, owner, chat_id, turn_id, state):
+        """Release the matching slot under self.lock before caching final progress."""
+        active = self.active.get((owner, chat_id))
+        if not active or active["turnId"] != turn_id:
+            return
+        del self.active[owner, chat_id]
+        if not active.get("progress"): return
         progress=deepcopy(active["progress"])
         progress.update(state=state,finishedAt=now())
         for stage in progress["stages"]:
             if stage["state"] == "running":
                 stage["state"]=state if state in {"failed","cancelled"} else "completed"
         self.transient[owner,chat_id,"progress"]=(time.monotonic(),json.dumps(progress))
-        self._prune_transient()
+        self._prune_transient(added=True)
 
-    def _prune_transient(self):
+    def _prune_transient(self, *, added=False):
         cutoff=time.monotonic()-self.policy.transient_response_ttl_seconds
-        for key,(created,_) in list(self.transient.items()):
-            if created < cutoff: del self.transient[key]
-        while sum(len(v[1].encode()) for v in self.transient.values()) > self.policy.transient_response_memory_bytes:
-            self.transient.popitem(last=False)
-        for key,(created,_) in list(self.continuations.items()):
-            if created < cutoff: del self.continuations[key]
-        while sum(size(v[1]) for v in self.continuations.values())+sum(len(v[1].encode()) for v in self.transient.values()) > self.policy.transient_response_memory_bytes and self.continuations:
-            self.continuations.popitem(last=False)
+        for entries in (self.transient, self.continuations):
+            while entries and next(iter(entries.values()))[0] < cutoff:
+                entries.popitem(last=False)
+        if not added:
+            return
+        # Reads only expire entries. Budget on writes, retaining responses
+        # ahead of native tool continuations as before.
+        limit = self.policy.transient_response_memory_bytes
+        total = sum(len(v[1].encode()) for v in self.transient.values())
+        while total > limit:
+            _, (_, text) = self.transient.popitem(last=False)
+            total -= len(text.encode())
+        total += sum(v[2] for v in self.continuations.values())
+        while total > limit:
+            _, (_, _, length) = self.continuations.popitem(last=False)
+            total -= length
 
     def _message(self, value, role, text, sensitive=False, owner=None):
         message={"id":uid("msg"),"role":role,"text":text,"createdAt":now()}
@@ -209,7 +234,7 @@ class Conversations:
             message["transient"]=True
             with self.lock:
                 self.transient[owner,value["id"],message["id"]]=(time.monotonic(),text)
-                self._prune_transient()
+                self._prune_transient(added=True)
             message["text"]="This response analyzed live query data and was not stored. Ask again to rerun the query; the data may have changed."
         value["messages"].append(message)
 
@@ -275,8 +300,7 @@ class Conversations:
                     current.update(status="idle",pending=None,error="Permissions or model changed. Send a message to continue with the new settings.")
                 self._message(current,"system","Assistant model or permissions changed. Current permissions apply immediately.")
             updated=self.store.update(owner,chat_id,change,body["expectedRevision"])
-            self._finish_progress(owner,chat_id,"cancelled")
-            self.active.pop((owner,chat_id),None)
+            self._release_turn(owner, chat_id, value.get("turnId"), "cancelled")
             self.continuations.pop((owner,chat_id),None)
         self._query_cancellation.cancel(owner, chat_id, value.get("turnId"))
         if value["status"] == "working" and self.runtime: self.runtime.cancel(owner,value.get("turnId"))
@@ -286,8 +310,7 @@ class Conversations:
         self._get(owner,chat_id,scope)
         with self.lock:
             value=self.store.update(owner,chat_id,lambda v:v.update(status="idle",pending=None,error=None))
-            self._finish_progress(owner,chat_id,"cancelled")
-            self.active.pop((owner,chat_id),None)
+            self._release_turn(owner, chat_id, value.get("turnId"), "cancelled")
             self.continuations.pop((owner,chat_id),None)
         self._query_cancellation.cancel(owner, chat_id, value.get("turnId"))
         if self.runtime and value.get("turnId"): self.runtime.cancel(owner,value["turnId"])
@@ -304,24 +327,30 @@ class Conversations:
         # Pending reviews survive a restart. Reject before claiming the batch if
         # AI was disabled, disconnected or its selected model became unavailable.
         # A failed preflight must leave the user's review intact and execute nothing.
-        self._require_available(owner,self._get(owner,chat_id,scope),scope)
+        previous = self._get(owner, chat_id, scope)
+        if previous["revision"] != body["expectedRevision"]:
+            raise ApiProblem(409, "ai_chat_revision_conflict", "This chat changed. Refresh before trying again.")
+        self._require_available(owner, previous, scope)
         with self.lock:
             self._require_capacity(owner)
+            scoped = self._scope(owner, previous[self.subject_key], scope)
+            actions = []
             def change(value):
                 pending=value["pending"]
                 if value["status"] != "waiting_approval" or not pending or pending["id"] != body["pendingId"]:
                     raise ApiProblem(409,"ai_approval_stale","This approval is no longer pending.")
                 if (datetime.now(timezone.utc)-datetime.fromisoformat(pending["createdAt"])).total_seconds() > self.policy.proposal_ttl_seconds:
                     raise ApiProblem(409,"ai_approval_expired","This action batch expired. Cancel it and request a fresh proposal.")
+                if body["approved"]:
+                    actions.extend(pending["actions"])
+                    if scoped is not None:
+                        available = self.adapter.actions_for_permissions(scoped.permissions)
+                        if any(action["operation"] not in available for action in actions):
+                            raise ApiProblem(403,"ai_action_forbidden","Dashboard permissions changed. The pending action cannot be approved.")
                 value.update(status="working",pending=None,turnId=uid("turn"),error=None)
-            previous=self._get(owner,chat_id,scope)
-            if body["approved"] and hasattr(self.adapter, "available_actions") and previous.get("pending"):
-                available=set(self.adapter.available_actions(self.services,owner,previous[self.subject_key],scope))
-                if any(action["operation"] not in available for action in previous["pending"]["actions"]):
-                    raise ApiProblem(403,"ai_action_forbidden","Dashboard permissions changed. The pending action cannot be approved.")
             value=self.store.update(owner,chat_id,change,body["expectedRevision"])
             self._start_progress(owner,chat_id,value["turnId"],scope)
-        return value, previous["pending"]["actions"] if body["approved"] else [], not body["approved"]
+        return value, actions, not body["approved"]
 
     def _authorized(self, owner, chat_id, turn_id):
         with self.lock:
@@ -330,11 +359,20 @@ class Conversations:
             try:
                 self._require_product_access(owner)
                 if hasattr(self.adapter, "authorize"):
-                    chat = self.store.get(owner,chat_id)
-                    self._scope(owner,chat[self.subject_key],state.get("scope"))
+                    self._scope(owner, self.store.subject(owner, chat_id), state.get("scope"))
             except Exception:
                 return False
             return True
+
+    def _turn_chat(self, owner, chat_id, turn_id):
+        """Under self.lock, get the chat and fresh resource decision for one step."""
+        state = self.active.get((owner, chat_id))
+        if not state or state["turnId"] != turn_id:
+            raise PiError("permission_changed")
+        self._require_product_access(owner)
+        chat = self.store.get(owner, chat_id)
+        scoped = self._scope(owner, chat[self.subject_key], state.get("scope"))
+        return state, chat, scoped
 
     def _execute(self, owner, chat_id, turn_id, actions, approved=False):
         results=[]; sensitive=False
@@ -344,21 +382,21 @@ class Conversations:
             # polling during a database read. Already-running actions may finish;
             # revocation prevents subsequent actions and provider disclosure.
             with self.lock:
-                if not self._authorized(owner,chat_id,turn_id): raise PiError("permission_changed")
-                chat=self._get(owner,chat_id,self.active[owner,chat_id].get("scope"))
+                state, chat, scoped = self._turn_chat(owner, chat_id, turn_id)
                 mode=self.modes(chat["modes"]).get(operation,"disabled")
                 if mode == "disabled" or mode == "ask" and not approved:
                     results.append({"operation":operation,"error":"permission_denied","requiredPermission":operation,"message":f"Enable {self.adapter.ACTIONS[operation]['label']} in Assistant settings, using Ask or Automatic. No action was taken."}); continue
+                self._progress(state, "tools", f"{self.adapter.ACTIONS[operation]['label']} · {index+1}/{len(actions)}")
             sensitive |= self.adapter.ACTIONS[operation].get("readsRows",False)
-            self._progress(owner,chat_id,turn_id,"tools",f"{self.adapter.ACTIONS[operation]['label']} · {index+1}/{len(actions)}")
             page_reference = None
             try:
-                if (self.product == "schemoo" and not chat[self.subject_key] and operation == "create_model"
-                        and chat.get("sourceConnectionId")
-                        and action.get("args", {}).get("connectionId") != chat["sourceConnectionId"]):
-                    raise ApiProblem(403, "ai_source_mismatch", "Create the first model on the selected source connection.")
-                scope=self.active[owner,chat_id].get("scope")
-                scoped=self._scope(owner,chat[self.subject_key],scope)
+                if self.product == "schemoo" and not chat[self.subject_key]:
+                    selected = chat.get("sourceConnectionId")
+                    if operation in {"list_namespaces", "catalog"} and not selected:
+                        raise ApiProblem(422, "ai_source_required", "Choose a source in a new conversation before inspecting schemas.")
+                    if (selected and operation in {"create_model", "list_namespaces", "catalog"}
+                            and action["args"].get("connectionId") != selected):
+                        raise ApiProblem(403, "ai_source_mismatch", "Use the selected source connection.")
                 result=self.adapter.execute_action(scoped or self.services,owner,chat[self.subject_key],action)
                 if self.product == "schemoo" and operation == "get_result_page" and isinstance(result, dict):
                     args = action.get("args", {})
@@ -368,9 +406,10 @@ class Conversations:
                             and (cursor is None or isinstance(cursor, str) and 1 <= len(cursor) <= 512)):
                         page_reference = {"executionId": result["executionId"],
                                           "resultId": result["resultId"], "nextCursor": cursor}
-                if size(result) > self.policy.context_bytes:
+                result_bytes = size(result)
+                if result_bytes > self.policy.context_bytes:
                     error = ApiProblem(413, "ai_tool_context_limit", "The tool result exceeds the configured context budget.",
-                        limit_event=LimitEventNotice(f"{self.product}_ai", "ai.context_bytes", self.policy.context_bytes, size(result)))
+                        limit_event=LimitEventNotice(f"{self.product}_ai", "ai.context_bytes", self.policy.context_bytes, result_bytes))
                     record_ai_limit(self.services.metadata.limit_events, error, self.policy, owner, f"{self.product}_ai")
                     result={"message":"Result exceeded context budget. Request fewer fields or a narrower inspection.","operationSucceeded":True}
                 results.append({"operation":operation,"result":result})
@@ -426,36 +465,46 @@ class Conversations:
         return results,sensitive
 
     def run(self, owner, chat_id, turn_id, approved_actions=None, rejected=False):
+        state = "failed"
         try:
-            with self._query_cancellation.scope(owner, chat_id, turn_id,
-                    is_authorized=lambda: self._authorized(owner, chat_id, turn_id)):
-                return self._run(owner, chat_id, turn_id, approved_actions, rejected)
-        except PostgresConsoleCancelledError:
-            self._close_turn(owner,chat_id,turn_id)
-            return
+            try:
+                with self._query_cancellation.scope(owner, chat_id, turn_id,
+                        is_authorized=lambda: self._authorized(owner, chat_id, turn_id)):
+                    self._run(owner, chat_id, turn_id, approved_actions, rejected)
+            except PostgresConsoleCancelledError:
+                # Authority can be revoked before the query scope even opens.
+                pass
+            state = self._terminal_state(owner, chat_id, turn_id)
+        finally:
+            # No storage access here: a failed terminal write must keep its
+            # original exception and leave durable recovery to cancel/restart.
+            with self.lock:
+                self._release_turn(owner, chat_id, turn_id, state)
 
-    def _close_turn(self, owner, chat_id, turn_id):
+    def _terminal_state(self, owner, chat_id, turn_id):
         with self.lock:
             if self.active.get((owner,chat_id),{}).get("turnId") != turn_id:
-                return
+                return "cancelled"
             current=self.store.get(owner,chat_id)
-            if not self._authorized(owner,chat_id,turn_id) and current["status"] in {"working","waiting_approval"}:
+            if current.get("turnId") != turn_id:
+                return "cancelled"
+            if current["status"] in {"working","waiting_approval"} and not self._authorized(owner,chat_id,turn_id):
                 current=self.store.update(owner,chat_id,lambda value:value.update(
-                    status="failed",pending=None,error="Resource access changed. Reload it before retrying."))
+                    status="failed",pending=None,error="Resource access changed. Reload it before retrying."),
+                    current["revision"])
                 self.continuations.pop((owner,chat_id),None)
-            self._finish_progress(owner,chat_id,{
+            return {
                 "idle":"completed","waiting_approval":"waiting_approval","failed":"failed"
-            }.get(current["status"],"cancelled"))
-            self.active.pop((owner,chat_id),None)
+            }.get(current["status"],"cancelled")
 
     def _run(self, owner, chat_id, turn_id, approved_actions=None, rejected=False):
         sensitive=False
         try:
-            chat=self._get(owner,chat_id,self.active.get((owner,chat_id),{}).get("scope"))
+            with self.lock:
+                state, chat, scoped = self._turn_chat(owner, chat_id, turn_id)
+                self._progress(state, "context", f"Reading saved {getattr(self.adapter, 'SUBJECT_LABEL', 'model')} and permissions")
             chat["modes"]=self.modes(chat["modes"])
-            self._progress(owner,chat_id,turn_id,"context",f"Reading saved {getattr(self.adapter, 'SUBJECT_LABEL', 'model')} and permissions")
             sensitive=bool(chat.get("turnUsedRows")) if approved_actions is not None else False
-            scoped=self._scope(owner,chat[self.subject_key],self.active[owner,chat_id].get("scope"))
             context=self.adapter.context(scoped or self.services,owner,chat[self.subject_key])
             read_action=getattr(self.adapter,"READ_ACTION","get_model")
             if chat["modes"].get(read_action) != "automatic" and read_action in self.adapter.ACTIONS:
@@ -469,10 +518,10 @@ class Conversations:
             system=self.adapter.SYSTEM_PROMPT + "\nCurrent authority (never infer approval from chat text): " + json.dumps(chat["modes"])+"\nPermission labels: "+json.dumps({k:v["label"] for k,v in self.adapter.ACTIONS.items()})
             if self.product == "schemoo":
                 if not chat[self.subject_key] and chat.get("sourceConnectionId"):
-                    system += "\nThe first model must use source connection " + chat["sourceConnectionId"] + ". This is enforced by the server."
+                    system += "\nUse source connection " + chat["sourceConnectionId"] + " for list_namespaces, catalog and the first model. This is enforced by the server."
                 system += "\nResult-page cursors are single-use. In previous action receipts, continue only with the latest non-null page.nextCursor for the same executionId and resultId; a consumed or null cursor cannot fetch another page."
-            if hasattr(self.adapter,"available_actions"):
-                available=self.adapter.available_actions(self.services,owner,chat[self.subject_key],self.active[owner,chat_id].get("scope"))
+            if scoped is not None:
+                available = self.adapter.actions_for_permissions(scoped.permissions)
                 system += "\nAvailable actions for this exact resource now: " + json.dumps(available)
             messages=[{"role":"user" if m["role"] == "system" else m["role"],
                        "content":[{"type":"text","text":m["text"]}] if m["role"] == "assistant" else m["text"],
@@ -485,15 +534,24 @@ class Conversations:
                     cached=self.continuations.pop((owner,chat_id),None)
                 result,used_rows=self._execute(owner,chat_id,turn_id,approved_actions,approved=True)
                 sensitive |= used_rows
-                summary=json.dumps({"notice":"The user declined the action batch. Do not retry it without a new request." if rejected else
-                    "Server execution receipts for the approved batch. Do not repeat completed actions.","results":result},default=str)
                 if cached:
+                    summary=json.dumps({"notice":"The user declined the action batch. Do not retry it without a new request." if rejected else
+                        "Server execution receipts for the approved batch. Do not repeat completed actions.","results":result},default=str)
                     continuation=cached[1]
                     messages=continuation["messages"]
                     for call in continuation["calls"]:
                         messages.append({"role":"toolResult","toolCallId":call["id"],"toolName":call["name"],"content":[{"type":"text","text":summary if call["index"] == continuation["index"] else "This additional call was not executed. Resubmit it if still necessary."}],"isError":rejected,"timestamp":int(time.time()*1000)})
                 else:
-                    summary = json.dumps(bounded_tool_receipt({"results":result}),default=str)
+                    receipt = bounded_tool_receipt({"results": result})
+                    if self.product == "schemoo" and not rejected:
+                        # Only this approval's fresh, bounded schema metadata belongs
+                        # in the resumed request. Keep other results compacted.
+                        for item in result:
+                            listing = item.get("result")
+                            if item["operation"] == "list_namespaces" and isinstance(listing, dict) and "namespaces" in listing:
+                                receipt.setdefault("list_namespaces", []).append({key: listing[key] for key in (
+                                    "connectionId", "connectionRevision", "namespaces", "truncated")})
+                    summary = json.dumps(receipt, default=str)
                     summary += " These are server receipts for the reviewed batch; do not repeat completed actions. Earlier transient results were discarded. Rerun reads if needed and tell the user data may have changed."
                     if rejected: summary += " The user declined this batch. Do not retry without a new user request."
                     messages.append({"role":"user","content":summary+" Answer the user's original question; fetch result pages if needed.","timestamp":int(time.time()*1000)})
@@ -501,24 +559,31 @@ class Conversations:
             # Reserve a tools-disabled synthesis round, as Schemii does. Reaching
             # the action budget must not hide the result of already completed work.
             for round_index in range(self.policy.maximum_tool_rounds + 1):
-                if not self._authorized(owner,chat_id,turn_id): return
+                finalizing=round_index == self.policy.maximum_tool_rounds
+                with self.lock:
+                    if not self._authorized(owner,chat_id,turn_id): return
+                    state = self.active[owner,chat_id]
+                    state["stream"] = StringIO()
+                    self._progress(state, "provider", "Summarizing completed work" if finalizing else "Waiting for model response")
                 if time.monotonic()-started > self.policy.tool_timeout_seconds:
                     self._limit(owner,"ai_tool_timeout","ai.tool_timeout_seconds",self.policy.tool_timeout_seconds,"The assistant reached its workflow time limit. Ask a narrower question.")
                 def on_text(text):
                     with self.lock:
                         state=self.active.get((owner,chat_id))
-                        if state and state["turnId"] == turn_id:
-                            if not state["stream"]:
-                                self._progress(owner,chat_id,turn_id,"response","Writing response")
-                            state["stream"]=(state["stream"]+text)[-self.policy.response_bytes:]
-                with self.lock:
-                    if self._authorized(owner,chat_id,turn_id): self.active[owner,chat_id]["stream"]=""
-                self._progress(owner,chat_id,turn_id,"provider","Waiting for model response")
-                finalizing=round_index == self.policy.maximum_tool_rounds
+                        if state and state["turnId"] == turn_id and text:
+                            stream = state["stream"]
+                            if not stream.tell():
+                                if not self._authorized(owner, chat_id, turn_id): return
+                                self._progress(state, "response", "Writing response")
+                            # Pi enforces the byte budget before delivering each delta.
+                            stream.write(text)
+                            if stream.tell() > self.policy.response_bytes:
+                                tail = stream.getvalue()[-self.policy.response_bytes:]
+                                state["stream"] = StringIO()
+                                state["stream"].write(tail)
                 request_system=system
                 tools=[] if finalizing else self.adapter.tool_definitions()
                 if finalizing:
-                    self._progress(owner,chat_id,turn_id,"provider","Summarizing completed work")
                     request_system=final_response_system(system)
                     limit=ApiProblem(429,"ai_tool_round_limit","Tool-step budget reached; finishing with collected evidence.",
                         limit_event=LimitEventNotice(f"{self.product}_ai","ai.maximum_tool_rounds",self.policy.maximum_tool_rounds,round_index))
@@ -569,8 +634,10 @@ class Conversations:
                                 def pause(value):
                                     value.update(status="waiting_approval",turnUsedRows=sensitive,pending={"id":uid("approval"),"actions":actions,"createdAt":now()})
                                 self.store.update(owner,chat_id,pause)
-                                self.continuations[owner,chat_id]=(time.monotonic(),{"messages":deepcopy(messages),"index":i,"calls":[{"id":reply.tool_call_ids[j],"name":call[0],"index":j} for j,call in enumerate(reply.tool_calls) if j >= i]})
-                                self._prune_transient()
+                                continuation = {"messages":deepcopy(messages),"index":i,"calls":[{"id":reply.tool_call_ids[j],"name":call[0],"index":j} for j,call in enumerate(reply.tool_calls) if j >= i]}
+                                self.continuations[owner,chat_id] = (time.monotonic(), continuation, size(continuation))
+                                self.continuations.move_to_end((owner, chat_id))
+                                self._prune_transient(added=True)
                             return
                         else:
                             result,used_rows=self._execute(owner,chat_id,turn_id,actions)
@@ -585,8 +652,6 @@ class Conversations:
             with self.lock:
                 if self._authorized(owner,chat_id,turn_id):
                     self.store.update(owner,chat_id,lambda v:v.update(status="failed",pending=None,error=message))
-        finally:
-            self._close_turn(owner,chat_id,turn_id)
 
     def maintain(self):
         self.store.prune()

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { reportDraft, reportExplore, availableFields, aggregateChoices, csvContent } from '../../src/schemii/schemer/web/report-state.js';
+import { rowOrder } from '../../src/schemii/schemer/web/row-order.js';
 import { ICONS } from '../../src/schemii/common/web/assets/ui.js';
 const model = { definition: {root:'person',nodes:[{id:'person',table:'people',label:'Personnel'}, {id:'manager',table:'people',label:'Manager'},
   {id:'calc',table:'people',label:'Calculated',derivation:{kind:'scalar',source:'person',outputs:[{id:'double',label:'Double salary',operation:'multiply',column:'salary'}]}}],edges:[],scopes:[]}, explore:{root:'manager',fields:[{table:'manager',column:'name',aggregate:'none'}],selections:{},reportFilters:[],limit:50} };
@@ -35,4 +36,10 @@ test('cached result CSV preserves JSON values and quotes multiline text', () => 
 test('Schemer controls use registered shared icons', () => {
   const html=readFileSync(new URL('../../src/schemii/schemer/web/index.html',import.meta.url),'utf8');
   for(const [,icon] of html.matchAll(/data-ui-icon(?:-leading)?="([^"]+)"/g)) assert.ok(ICONS[icon],`Unsupported ${icon}`);
+});
+
+test('local numeric sort keeps signed decimals and large exact values in order', () => {
+  const rows = ['-3.00', '-20.00', '1.5', '1.25', '9007199254740993', '9007199254740992', null].map(value => [value]);
+  assert.deepEqual(rowOrder(rows, 0, 'numeric(25,2)', true), [1, 0, 3, 2, 5, 4, 6]);
+  assert.deepEqual(rowOrder(rows, 0, 'decimal', false), [4, 5, 2, 3, 0, 1, 6]);
 });

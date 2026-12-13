@@ -1,10 +1,13 @@
 """Schemii policy routes for bounded SQL Console execution."""
 
+from collections.abc import Callable
+
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.api.errors import ApiProblem
+from schemii.common.auth.service import COOKIE
 from schemii.common.postgres.console import (
     ConsoleExecution,
     ConsoleExecutionCreate,
@@ -37,6 +40,21 @@ def _service(request: Request) -> ConsoleService:
     service = request.app.state.services.console
     assert service is not None
     return service
+
+
+def worker_session_check(request: Request, owner_id: str) -> Callable[[], None] | None:
+    """Bind only this request's work to its login, never a retained receipt."""
+    auth = request.app.state.auth
+    if not auth.enabled:
+        return None
+    token = request.cookies.get(COOKIE)
+
+    def check():
+        user = auth.resolve(token)
+        if not user or user.get("disabled") or user.get("id") != owner_id:
+            raise ConsoleServiceError(403, "console_session_revoked", "Your sign-in session ended. Sign in again.")
+
+    return check
 
 
 def _problem(error: ConsoleServiceError) -> ApiProblem:
@@ -215,6 +233,7 @@ def create_console_execution(
         _service(request).run,
         principal.user_id,
         execution.id,
+        check_session=worker_session_check(request, principal.user_id),
     )
     return execution
 
@@ -251,7 +270,8 @@ def explain_console_query(
         raise ApiProblem(422, error.code, str(error)) from error
     except ConsoleServiceError as error:
         raise _problem(error) from error
-    background_tasks.add_task(_service(request).run, principal.user_id, execution.id)
+    background_tasks.add_task(_service(request).run, principal.user_id, execution.id,
+                              check_session=worker_session_check(request, principal.user_id))
     return execution
 
 
@@ -430,6 +450,7 @@ def execute_console_transaction_statements(
         _service(request).run_transaction,
         principal.user_id,
         execution.id,
+        check_session=worker_session_check(request, principal.user_id),
     )
     return execution
 
@@ -452,6 +473,7 @@ def commit_console_transaction(
             workspace_id,
             transaction_id,
             body,
+            check_session=worker_session_check(request, principal.user_id),
         )
     except ConsoleServiceError as error:
         raise _problem(error) from error

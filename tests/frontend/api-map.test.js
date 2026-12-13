@@ -4,13 +4,13 @@ import test from "node:test";
 import {
   buildApiMapModel,
   buildSchemaContract,
-  collaboratorStageId,
   collectSchemaNames,
   contractJsonShape,
-  pythonSourceExcerpt,
-  routeStageInitiallyOpen,
   schemaReferenceName,
 } from "../../src/schemii/schemii/web/assets/api-map.js";
+
+import { pythonSourceExcerpt } from "../../src/schemii/schemii/web/assets/source-inspection.js";
+import { inspectionRoutes } from "../../src/schemii/schemii/web/assets/inspection-map.js";
 
 const contract = {
   openapi: "3.1.0",
@@ -96,8 +96,9 @@ const contract = {
   },
   components: {
     schemas: {
-      Widget: { type: "object" },
-      WidgetUpdate: { type: "object" },
+      Widget: { type: "object", properties: { owner: { $ref: "#/components/schemas/Owner" } } },
+      WidgetUpdate: { type: "object", properties: { owner: { $ref: "#/components/schemas/Owner" } } },
+      Owner: { type: "object" },
       ApiError: { type: "object" },
     },
   },
@@ -109,7 +110,7 @@ test("buildApiMapModel derives groups, operations, and contracts from OpenAPI", 
   assert.equal(model.title, "Example API");
   assert.equal(model.version, "2.4.0");
   assert.equal(model.pathCount, 2);
-  assert.equal(model.schemaCount, 3);
+  assert.equal(model.schemaCount, 4);
   assert.equal(model.operations.length, 3);
   assert.deepEqual(model.groups.map(group => group.name), ["ungrouped", "widgets"]);
   assert.equal(model.groups[1].description, "Widget operations");
@@ -121,6 +122,7 @@ test("buildApiMapModel derives groups, operations, and contracts from OpenAPI", 
   assert.deepEqual(update.request.schemas, ["WidgetUpdate"]);
   assert.equal(update.request.content[0].mediaType, "application/json");
   assert.equal(update.request.content[0].contract.reference, "WidgetUpdate");
+  assert.equal(update.request.content[0].contract.properties[0].contract.reference, "Owner");
   assert.deepEqual(update.parameters.map(({ contract: parameterContract, ...parameter }) => parameter), [{
     name: "widget_id",
     location: "path",
@@ -135,6 +137,7 @@ test("buildApiMapModel derives groups, operations, and contracts from OpenAPI", 
     schemas: ["Widget"],
   }]);
   assert.equal(update.responses[0].content[0].contract.reference, "Widget");
+  assert.equal(update.responses[0].content[0].contract.properties[0].contract.reference, "Owner");
 });
 
 test("schema references are decoded and duplicate references are collapsed", () => {
@@ -427,7 +430,7 @@ test("schema contract expansion has a global node budget", () => {
 
 test("route inspection is joined by method and path without entering the OpenAPI graph", () => {
   const endpointId = "python:example.routes:get_widget";
-  const model = buildApiMapModel(contract, {
+  const model = buildApiMapModel(contract, inspectionRoutes({
     schemaVersion: 1,
     routes: [{
       id: "get:/widgets/{widget_id}",
@@ -448,14 +451,14 @@ test("route inspection is joined by method and path without entering the OpenAPI
       location: { path: "example/routes.py", sourceStartLine: 10, definitionLine: 11, endLine: 14 },
       source: { available: true, sha256: "abc123", text: "def get_widget():\n    pass\n", truncated: false },
     }],
-  });
+  }));
 
   const operation = model.operations.find(item => item.operationId === "get_widget");
   assert.equal(model.implementationInspectionAvailable, true);
   assert.equal(operation.inspectionAvailable, true);
   assert.equal(operation.story.endpoint.docstring, "Return one widget.");
   assert.equal(operation.story.implementationDigest, "abc123");
-  assert.deepEqual(operation.graph.responseSchemas, ["Widget", "ApiError"]);
+  assert.deepEqual(operation.responses.flatMap(response => response.schemas), ["Widget", "ApiError"]);
 });
 
 test("Python call-site excerpts preserve syntax token boundaries", () => {
@@ -493,22 +496,4 @@ test("Python call-site excerpts preserve syntax token boundaries", () => {
   assert.match(fullCall.text, /item_id/);
   assert.match(fullCall.text, /\)\n$/);
   assert.doesNotMatch(fullCall.text, /def route|return value/);
-});
-
-test("route drill-downs start closed unless a stage is explicitly deep-linked", () => {
-  assert.equal(routeStageInitiallyOpen("operation-stage-handler"), false);
-  assert.equal(routeStageInitiallyOpen("operation-stage-handler", "#operation-stage-request"), false);
-  assert.equal(routeStageInitiallyOpen("operation-stage-handler", "#operation-stage-handler"), true);
-});
-
-test("collaborator stage links use stable call identities instead of list positions", () => {
-  const call = {
-    object: { id: "python:example.services:WidgetService.get", name: "get" },
-    expression: "service.get(widget_id)",
-    line: 42,
-  };
-
-  assert.equal(collaboratorStageId({ ...call }), collaboratorStageId(call));
-  assert.match(collaboratorStageId(call), /^operation-stage-collaborator-get-[a-z0-9]+$/);
-  assert.notEqual(collaboratorStageId({ ...call, line: 43 }), collaboratorStageId(call));
 });

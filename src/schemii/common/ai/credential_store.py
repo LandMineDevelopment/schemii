@@ -97,11 +97,15 @@ class MemoryAiCredentialStore(_Encryption):
                 self._expire_owner(owner)
             return before - sum(row["ciphertext"] is not None for row in self._rows.values())
 
-    def begin_login(self, owner: str, credential_id: str, provider_id: str) -> dict[str, Any]:
+    def begin_login(self, owner: str, credential_id: str, provider_id: str,
+                    *, reuse_generation: bool = False) -> dict[str, Any]:
+        """API key saves share one generation until commit. OAuth reserves a fresh one."""
         _validate(owner, credential_id, provider_id)
         with self._lock:
             self.touch_activity(owner)
             previous = self._rows.get((owner, credential_id))
+            if previous is not None and reuse_generation:
+                return _metadata(previous)
             if previous is None and sum(key[0] == owner for key in self._rows) >= self._maximum_records:
                 raise ValueError("Maximum AI credential records reached")
             row = {"credential_id": credential_id, "provider_id": provider_id,
@@ -141,13 +145,17 @@ class MemoryAiCredentialStore(_Encryption):
             return [_metadata(row) for key, row in sorted(self._rows.items())
                     if key[0] == owner and row["ciphertext"] is not None]
 
-    def delete(self, owner: str, credential_id: str) -> None:
+    def delete(self, owner: str, credential_id: str) -> int | None:
+        """Clear the credential and return the last generation revoked by this delete."""
         _validate(owner, credential_id)
         with self._lock:
+            self._expire_owner(owner)
             row = self._rows.get((owner, credential_id))
-            if row:
-                row.update(generation=row["generation"] + 1, ciphertext=None,
-                           nonce=None, key_version=None)
+            if row is None:
+                return None
+            revoked = row["generation"]
+            row.update(generation=revoked + 1, ciphertext=None, nonce=None, key_version=None)
+            return revoked
 
     def fence_login(self, owner: str, credential_id: str, expected_generation: int) -> bool:
         """Cancel one login generation without removing a working credential."""
@@ -244,13 +252,19 @@ class PostgresAiCredentialStore(_Encryption):
             if connection is not None:
                 connection.close()
 
-    def begin_login(self, owner: str, credential_id: str, provider_id: str) -> dict[str, Any]:
+    def begin_login(self, owner: str, credential_id: str, provider_id: str,
+                    *, reuse_generation: bool = False) -> dict[str, Any]:
         _validate(owner, credential_id, provider_id)
         with self._transaction() as cursor:
             self._owner_activity(cursor, owner, touch=True)
-            cursor.execute("SELECT credential_id FROM metadata.ai_credentials WHERE owner_id = %s AND credential_id = %s",
-                           (owner, credential_id))
-            if cursor.fetchone() is None:
+            # Holding the activity lock across observation and first reservation
+            # prevents a delayed missing-key lookup from superseding a new key.
+            cursor.execute("""SELECT credential_id, provider_id, generation, ciphertext IS NOT NULL AS connected
+                FROM metadata.ai_credentials WHERE owner_id = %s AND credential_id = %s""", (owner, credential_id))
+            previous = cursor.fetchone()
+            if previous is not None and reuse_generation:
+                return dict(previous)
+            if previous is None:
                 cursor.execute("SELECT count(*) AS count FROM metadata.ai_credentials WHERE owner_id = %s", (owner,))
                 if cursor.fetchone()["count"] >= self._maximum_records:
                     raise ValueError("Maximum AI credential records reached")
@@ -306,7 +320,7 @@ class PostgresAiCredentialStore(_Encryption):
                 ORDER BY credential_id""", (owner,))
             return [dict(row) for row in cursor.fetchall()]
 
-    def delete(self, owner: str, credential_id: str) -> None:
+    def delete(self, owner: str, credential_id: str) -> int | None:
         _validate(owner, credential_id)
         with self._transaction() as cursor:
             # Serialize with first-time login creation so an uncommitted insert
@@ -314,7 +328,10 @@ class PostgresAiCredentialStore(_Encryption):
             self._owner_activity(cursor, owner)
             cursor.execute("""UPDATE metadata.ai_credentials SET generation = generation + 1,
                 ciphertext = NULL, nonce = NULL, key_version = NULL, updated_at = clock_timestamp()
-                WHERE owner_id = %s AND credential_id = %s""", (owner, credential_id))
+                WHERE owner_id = %s AND credential_id = %s
+                RETURNING generation - 1 AS revoked""", (owner, credential_id))
+            row = cursor.fetchone()
+            return row["revoked"] if row is not None else None
 
     def fence_login(self, owner: str, credential_id: str, expected_generation: int) -> bool:
         """Cancel one login generation without removing a working credential."""

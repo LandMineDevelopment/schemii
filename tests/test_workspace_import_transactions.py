@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 
 from schemii.common.connections.store import ConnectionInUseError
 from schemii.common.postgres.models import build_postgres_catalog
+from schemii.schemii.designs import importer
 from schemii.schemii.designs.importer import import_postgres_catalog
 from schemii.schemii.designs.store import InMemoryDesignRepository
+from schemii.schemii.migrations.planner import new_baseline_content
 from schemii.schemii.migrations.repository import InMemoryMigrationRepository
 from schemii.schemii.migrations.service import MigrationService
 from schemii.schemii.workspaces.models import WorkspaceCreateRecord
@@ -74,6 +79,49 @@ def _request() -> WorkspaceCreateRecord:
     )
 
 
+def test_postgres_import_reads_legacy_and_typed_issues_without_inferring_safety() -> None:
+    legacy = {"category": "view", "object_name": "sales", "reason": "Unsupported view"}
+    identity = {"kind": "relation", "namespace": "public", "name": "sales", "signature": ""}
+    retained = {
+        **legacy,
+        "feature_code": "view",
+        "identity": identity,
+        "protected_scope": [identity],
+        "dependency_complete": False,
+        "unknown_reasons": ["Untracked dependencies"],
+    }
+    row = {
+        "catalog_fingerprint": "a" * 64,
+        "catalog_captured_at": NOW,
+        "complete": False,
+        "imported_objects": {"tables": 1},
+        "issues": [legacy, retained],
+        "safety_evidence_version": 2,
+        "migration_guidance": "Review dependencies before migrating.",
+    }
+    summary = PostgresWorkspaceRepository._import_summary(row)
+    assert summary.safety_evidence_version == 2
+    assert summary.migration_guidance == row["migration_guidance"]
+    assert summary.issues[0].identity is None
+    assert summary.issues[0].dependency_complete is False
+    assert summary.issues[1].model_dump(mode="json") == retained
+    # The 4 MiB JSONB limit applies to the whole array. Keep legacy entries
+    # compact but retain explicit false values and empty arrays.
+    bootstrap, _ = _import_records()
+    connection = _MetadataConnection(_MetadataState())
+    PostgresWorkspaceRepository(lambda: connection).create(
+        OWNER_ID,
+        _request(),
+        bootstrap=WorkspaceDesignBootstrap(bootstrap.content, bootstrap.layout, summary),
+        expected_connection_revision=1,
+    )
+    assert connection.cursor_instance.saved_issues == [legacy, retained]
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        PostgresWorkspaceRepository._import_summary(
+            dict(row, issues=[dict(retained, unexpected=True)])
+        )
+
+
 def test_in_memory_import_commits_workspace_design_layout_and_baseline_together() -> None:
     designs = InMemoryDesignRepository()
     workspaces = InMemoryWorkspaceRepository(designs=designs)
@@ -95,6 +143,39 @@ def test_in_memory_import_commits_workspace_design_layout_and_baseline_together(
     assert saved_baseline is not None
     assert saved_baseline.content == baseline.content
     assert saved_baseline.connection_revision == baseline.connection_revision
+
+
+def test_first_baseline_uses_one_import_and_preserves_source_warnings() -> None:
+    from tests.test_design_import import catalog
+
+    source = catalog()
+    source = build_postgres_catalog(
+        **source.model_dump(exclude={"fingerprint", "relationships"}),
+        relationships=(source.relationships[0].model_copy(update={"validated": False}),),
+    )
+    designs = InMemoryDesignRepository()
+    migrations = InMemoryMigrationRepository(designs)
+    service = MigrationService(
+        repository=migrations,
+        connection_access=SimpleNamespace(),  # type: ignore[arg-type]
+        postgres=SimpleNamespace(),  # type: ignore[arg-type]
+        workspaces=InMemoryWorkspaceRepository(designs=designs),
+        designs=designs,
+    )
+    with patch.object(
+        importer, "validate_design_content", wraps=importer.validate_design_content
+    ) as validate:
+        workspace = service.create_import_workspace(OWNER_ID, _request(), 1, source)
+        validate.assert_called_once()
+
+    saved = migrations.current_baseline(OWNER_ID, workspace.id)
+    assert saved is not None and saved.catalog == source
+    desired = designs.get(OWNER_ID, workspace.id).content
+    refreshed, warnings, complete = new_baseline_content(source, desired)
+    assert saved.content == refreshed == desired
+    assert saved.complete is complete is False
+    assert saved.issues == [warning.model_dump(mode="json", by_alias=True) for warning in warnings]
+    assert saved.issues[0]["objectPath"] == "relationship.public.orders.orders_customer_id_fkey"
 
 
 def test_in_memory_import_rolls_back_workspace_and_design_when_baseline_fails() -> None:
@@ -196,6 +277,7 @@ class _MetadataCursor:
     def __init__(self, connection: "_MetadataConnection") -> None:
         self.connection = connection
         self._row: dict[str, Any] | None = None
+        self.saved_issues: list[dict[str, Any]] = []
 
     def __enter__(self) -> "_MetadataCursor":
         return self
@@ -241,6 +323,7 @@ class _MetadataCursor:
         elif statement.startswith("INSERT INTO schemii.workspace_design_layouts"):
             self.connection.state.pending.append("layout")
         elif statement.startswith("INSERT INTO schemii.workspace_design_imports"):
+            self.saved_issues = json.loads(parameters[6])
             self.connection.state.pending.append("provenance")
         elif statement.startswith("DELETE FROM schemii.workspaces"):
             self.connection.state.pending.append("workspace_delete")

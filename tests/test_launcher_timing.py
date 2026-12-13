@@ -67,7 +67,18 @@ def launcher_fixture():
             'printf \'%s:%s\\n\' "$tag" "$count" >> "$COMMAND_LOG"\n'
             'if [ "$tag" = build ]; then\n'
             '  if [ -n "$SCHEMII_START_TIMING_FILE" ]; then cp "$SCHEMII_START_TIMING_FILE" "$FAKE_TIMING_SNAPSHOT"; fi\n'
-            '  if [ "$FAKE_BLOCK_BUILD" = 1 ]; then touch "$FAKE_BLOCK_MARKER"; sleep 30; fi\n'
+            # Announce readiness from the blocking process itself. A separate
+            # touch can consume the group interrupt before sleep has started.
+            '  if [ "$FAKE_BLOCK_BUILD" = 1 ]; then\n'
+            "    exec python3 - \"$FAKE_BLOCK_MARKER\" <<'PY'\n"
+            "from pathlib import Path\n"
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+            "Path(sys.argv[1]).touch()\n"
+            "time.sleep(30)\n"
+            "PY\n"
+            "  fi\n"
             '  if [ "$FAKE_FAIL_BUILD" = 1 ]; then echo PRIVATE_FAILURE_SENTINEL >&2; exit 23; fi\n'
             '  if [ "$FAKE_BREAK_RECEIPT" = 1 ]; then chmod 400 "$SCHEMII_START_TIMING_FILE"; fi\n'
             "fi\n"
@@ -346,7 +357,7 @@ def test_signal_behavior_matches_disabled_launcher_and_retains_partial_attempt(s
                 assert value["outcome"] in (None, "cancelled")
                 assert value["phases"][0]["outcome"] == "passed"
                 assert value["phases"][1]["outcome"] in (None, "cancelled")
-    assert outcomes[0] == outcomes[1]
+    assert outcomes == [-signum, -signum]
 
 
 def test_partial_checkpoints_have_explicit_unknown_phases_and_terminal():

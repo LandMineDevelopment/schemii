@@ -33,6 +33,15 @@ from .store import (
     ConnectionStorageUnavailableError,
 )
 
+_PROFILE_SELECT = """
+    SELECT connection.*,
+           (credential.connection_id IS NOT NULL) AS credential_stored
+    FROM metadata.postgres_connections AS connection
+    LEFT JOIN metadata.postgres_connection_credentials AS credential
+      ON credential.owner_id = connection.owner_id
+     AND credential.connection_id = connection.id
+"""
+
 
 class PostgresConnectionRepository:
     """Store profiles and authenticated-encrypted passwords in metadata PostgreSQL."""
@@ -62,19 +71,28 @@ class PostgresConnectionRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    """
-                    SELECT connection.*,
-                           (credential.connection_id IS NOT NULL) AS credential_stored
-                    FROM metadata.postgres_connections AS connection
-                    LEFT JOIN metadata.postgres_connection_credentials AS credential
-                      ON credential.owner_id = connection.owner_id
-                     AND credential.connection_id = connection.id
+                    _PROFILE_SELECT + """
                     WHERE connection.owner_id = %s
                     ORDER BY lower(connection.name), connection.id
                     """,
                     (owner_id,),
                 )
-                return [self._profile(row) for row in cursor.fetchall()]
+                return [self.profile_from_row(row) for row in cursor.fetchall()]
+
+    def list_for_picker(
+        self, actor_id: str, managed_ids: set[str],
+    ) -> builtins.list[PostgresConnectionProfile]:
+        """Fetch the actor's own profiles and only the granted pool metadata."""
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    _PROFILE_SELECT + """
+                    WHERE connection.owner_id = %s
+                       OR (connection.owner_id = %s AND connection.id = ANY(%s))
+                    """,
+                    (actor_id, SCHEMII_CONNECTION_OWNER_ID, list(managed_ids)),
+                )
+                return [self.profile_from_row(row) for row in cursor.fetchall()]
 
     def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile:
         with self._transaction() as connection:
@@ -82,7 +100,7 @@ class PostgresConnectionRepository:
                 row = self._select_profile(cursor, owner_id, connection_id)
                 if row is None:
                     raise ConnectionNotFoundError("PostgreSQL connection was not found")
-                return self._profile(row)
+                return self.profile_from_row(row)
 
     def list_for_owners(self, owner_ids: tuple[str, ...]) -> builtins.list[PostgresConnectionProfile]:
         """Read selected owners' metadata in one transaction, never credentials."""
@@ -91,19 +109,13 @@ class PostgresConnectionRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    """
-                    SELECT connection.*,
-                           (credential.connection_id IS NOT NULL) AS credential_stored
-                    FROM metadata.postgres_connections AS connection
-                    LEFT JOIN metadata.postgres_connection_credentials AS credential
-                      ON credential.owner_id = connection.owner_id
-                     AND credential.connection_id = connection.id
+                    _PROFILE_SELECT + """
                     WHERE connection.owner_id = ANY(%s)
                     ORDER BY connection.owner_id, lower(connection.name), connection.id
                     """,
                     (list(dict.fromkeys(owner_ids)),),
                 )
-                return [self._profile(row) for row in cursor.fetchall()]
+                return [self.profile_from_row(row) for row in cursor.fetchall()]
 
     def create(
         self,
@@ -161,7 +173,7 @@ class PostgresConnectionRepository:
                 if encrypted is not None:
                     self._store_credential(cursor, owner_id, connection_id, encrypted)
                 row["credential_stored"] = encrypted is not None
-                return self._profile(row)
+                return self.profile_from_row(row)
 
     def update(
         self,
@@ -267,7 +279,7 @@ class PostgresConnectionRepository:
                     (owner_id, connection_id),
                 )
                 row["credential_stored"] = cursor.fetchone()["credential_stored"]
-                return self._profile(row)
+                return self.profile_from_row(row)
 
     def delete(self, owner_id: str, connection_id: str, expected_revision: int) -> None:
         with self._transaction() as connection:
@@ -353,13 +365,7 @@ class PostgresConnectionRepository:
         connection_id: str,
     ) -> dict[str, Any] | None:
         cursor.execute(
-            """
-            SELECT connection.*,
-                   (credential.connection_id IS NOT NULL) AS credential_stored
-            FROM metadata.postgres_connections AS connection
-            LEFT JOIN metadata.postgres_connection_credentials AS credential
-              ON credential.owner_id = connection.owner_id
-             AND credential.connection_id = connection.id
+            _PROFILE_SELECT + """
             WHERE connection.owner_id = %s AND connection.id = %s
             """,
             (owner_id, connection_id),
@@ -431,7 +437,7 @@ class PostgresConnectionRepository:
             connection.close()
 
     @staticmethod
-    def _profile(row: dict[str, Any]) -> PostgresConnectionProfile:
+    def profile_from_row(row: dict[str, Any]) -> PostgresConnectionProfile:
         return PostgresConnectionProfile(
             id=row["id"],
             owner_id=row["owner_id"],

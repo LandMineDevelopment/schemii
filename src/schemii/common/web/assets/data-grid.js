@@ -12,7 +12,11 @@ function createDataRow(row, rowNumber) {
   tableRow.append(element("th", { text: rowNumber, attrs: { scope: "row" } }));
   row.forEach(value => {
     const text = formatDataCell(value);
-    tableRow.append(element("td", { text, title: text, className: value === null ? "is-null" : "" }));
+    const cell = document.createElement("td");
+    cell.textContent = text;
+    if (text) cell.title = text;
+    if (value === null) cell.className = "is-null";
+    tableRow.append(cell);
   });
   return tableRow;
 }
@@ -76,7 +80,8 @@ export function installAutoPageLoader({
     } finally {
       loading = false;
       container.removeAttribute("aria-busy");
-      if (canLoad() && isNearScrollEnd(container, threshold)) queueCheck();
+      // Measure once on the next frame, after the appended rows can lay out.
+      queueCheck();
     }
   };
   const queueCheck = () => {

@@ -4,17 +4,17 @@ import hmac
 import os
 from pathlib import Path
 import secrets
-import time
 from uuid import uuid4
 
 from fastapi import HTTPException
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from . import sessions
+from .sessions import public_user, SESSION_SECONDS as SESSION_SECONDS
 from .store import AuthStore
 
 COOKIE = 'schemii_session'
-SESSION_SECONDS = 12 * 60 * 60
 PROVISIONER_ROLE_ID = 'role_application_provisioners'
 BOOTSTRAP_PRODUCTS_ROLE_ID = 'role_bootstrap_products'
 DIRECT_ROLE_PREFIX = 'role_personal_'
@@ -33,10 +33,6 @@ def password_matches(password, stored):
     salt, expected = stored.split(':')
     actual = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1)
     return hmac.compare_digest(actual.hex(), expected)
-
-
-def public_user(user):
-    return {key: user[key] for key in ('id','username','display_name','is_admin','disabled')}
 
 
 def direct_role_id(user_id):
@@ -91,7 +87,8 @@ class AuthService:
     def setup_required(self):
         if self.store.factory:
             return not self.store.query("SELECT 1 FROM metadata.auth_accounts LIMIT 1")
-        with self.store.transaction() as state: return not state['users']
+        with self.store.lock:
+            return not self.store.state["users"]
 
     def read_snapshot(self):
         """Read current account authority once for a bounded inventory request.
@@ -106,8 +103,9 @@ class AuthService:
         if self.store.factory:
             rows=self.store.query("SELECT a.user_id AS id,a.username,a.is_admin,a.disabled,u.display_name FROM metadata.auth_accounts a JOIN metadata.users u ON u.id=a.user_id WHERE a.user_id=%s AND NOT a.disabled",(user_id,))
             return public_user(rows[0]) if rows else None
-        with self.store.transaction() as state:
-            return _AuthReadSnapshot(self.enabled, state).user(user_id)
+        with self.store.lock:
+            user = self.store.state["users"].get(user_id)
+            return public_user(user) if user and not user["disabled"] else None
 
     def is_admin(self, user_id):
         if not self.enabled: return True
@@ -118,8 +116,7 @@ class AuthService:
         if self.store.factory:
             rows=self.store.query('SELECT r.capabilities FROM metadata.auth_roles r JOIN metadata.auth_user_roles ur ON ur.role_id=r.id JOIN metadata.auth_accounts a ON a.user_id=ur.user_id WHERE ur.user_id=%s AND NOT a.disabled',(user_id,))
             return sorted({c for row in rows for c in row['capabilities']})
-        with self.store.transaction() as state:
-            return _AuthReadSnapshot(self.enabled, state).capabilities(user_id)
+        return self.store.memory_capabilities(user_id)
 
     def connection_access(self, user_id, connection_id, product):
         """Resolve one managed profile whose grant and product rights belong to the same role.
@@ -127,26 +124,49 @@ class AuthService:
         Private profiles belong to the caller and are resolved by ConnectionService.
         Different matching database identities are ambiguous and must fail closed.
         """
-        capability = f'{product}:access'
-        if capability not in PRODUCT_CAPABILITIES: raise ValueError('Unknown product')
         if self.store.factory:
+            query, parameters = self._authoring_grant_query(user_id, product)
             rows = self.store.query(
-                'SELECT g.role_id,g.owner_id,g.connection_id FROM metadata.auth_role_connections g '
-                'JOIN metadata.auth_roles r ON r.id=g.role_id '
-                'JOIN metadata.auth_user_roles ur ON ur.role_id=r.id '
-                'JOIN metadata.auth_accounts a ON a.user_id=ur.user_id '
-                'WHERE ur.user_id=%s AND NOT a.disabled AND g.connection_id=%s AND g.owner_id=%s '
-                'AND g.allow_authoring AND r.capabilities ? %s '
-                + ('AND r.capabilities ? %s' if product == 'schemer' else ''),
-                (user_id, connection_id, SCHEMII_CONNECTION_OWNER_ID, capability, SCHEMER_AUTHOR) if product == 'schemer'
-                else (user_id, connection_id, SCHEMII_CONNECTION_OWNER_ID, capability),
+                'SELECT g.role_id,g.owner_id,g.connection_id' + query + ' AND g.connection_id=%s',
+                (*parameters, connection_id),
             )
         else:
-            with self.store.transaction() as state:
-                return _AuthReadSnapshot(self.enabled, state).connection_access(user_id, connection_id, product)
+            rows = [
+                dict(role_id=role_id, owner_id=grant['owner_id'], connection_id=connection_id)
+                for role_id, grant in self.read_snapshot().authoring_grants(user_id, product)
+                if grant['connection_id'] == connection_id
+            ]
         owners = {row['owner_id'] for row in rows}
         if len(owners) > 1: raise HTTPException(409, 'Conflicting database identities are assigned by roles')
         return sorted(rows, key=lambda row: row['role_id'])[0] if rows else None
+
+    def authorized_connection_ids(self, user_id, product):
+        """Managed picker IDs only. Execution always rechecks the individual grant."""
+        if not self.store.factory:
+            return self.read_snapshot().authorized_connection_ids(user_id, product)
+        query, parameters = self._authoring_grant_query(user_id, product)
+        rows = self.store.query('SELECT DISTINCT g.connection_id' + query, parameters)
+        return {row['connection_id'] for row in rows}
+
+    @staticmethod
+    def _authoring_grant_query(user_id, product):
+        """Require the grant and every product right on the same role."""
+        capability = f'{product}:access'
+        if capability not in PRODUCT_CAPABILITIES:
+            raise ValueError('Unknown product')
+        parameters = [user_id, SCHEMII_CONNECTION_OWNER_ID, capability]
+        query = """
+            FROM metadata.auth_role_connections g
+            JOIN metadata.auth_roles r ON r.id=g.role_id
+            JOIN metadata.auth_user_roles ur ON ur.role_id=r.id
+            JOIN metadata.auth_accounts a ON a.user_id=ur.user_id
+            WHERE ur.user_id=%s AND NOT a.disabled AND g.owner_id=%s
+              AND g.allow_authoring AND r.capabilities ? %s
+        """
+        if product == 'schemer':
+            query += ' AND r.capabilities ? %s'
+            parameters.append(SCHEMER_AUTHOR)
+        return query, tuple(parameters)
 
     def _grants(self, user_id, key):
         if self.store.factory:
@@ -160,15 +180,17 @@ class AuthService:
     def dashboard_grants(self, user_id): return self._grants(user_id, 'dashboards')
 
     def resolve(self, token):
-        if not token: return None
-        if self.store.factory:
-            rows=self.store.query('SELECT a.user_id AS id,a.username,a.is_admin,a.disabled,u.display_name FROM metadata.auth_sessions s JOIN metadata.auth_accounts a ON a.user_id=s.user_id JOIN metadata.users u ON u.id=a.user_id WHERE s.token_hash=%s AND s.expires_at > extract(epoch from now()) AND NOT a.disabled',(hashlib.sha256(token.encode()).hexdigest(),))
-            return public_user(rows[0]) if rows else None
-        with self.store.transaction() as state:
-            session = state['sessions'].get(hashlib.sha256(token.encode()).hexdigest())
-            if not session or session['expires_at'] <= time.time(): return None
-            user = state['users'].get(session['user_id'])
-            return public_user(user) if user and not user['disabled'] else None
+        return sessions.resolve_session(self.store, token, with_capabilities=False)
+
+    def authorize_session(self, token):
+        return sessions.resolve_session(self.store, token, with_capabilities=True)
+
+    def status(self, token):
+        if not self.enabled:
+            return dict(enabled=False, setup_required=False, authenticated=True)
+        if not token:
+            return dict(enabled=True, setup_required=self.setup_required(), authenticated=False)
+        return dict(enabled=True, **sessions.session_status(self.store, token))
 
     def create_user(self, data, actor=None, setup_token=None):
         hashed = password_hash(data.password)
@@ -200,35 +222,25 @@ class AuthService:
         return public_user(user)
 
     def login(self, username, password):
+        token, identity = self.login_session(username, password)
+        return token, identity.user
+
+    def login_session(self, username, password):
         username = username.casefold()
-        with self.store.transaction(write=True) as state:
-            now = time.time()
-            state['attempts'] = {k:v for k,v in state['attempts'].items() if v['expires_at'] > now}
-            attempt = state['attempts'].setdefault(username, {'attempts':0,'expires_at':now+900})
-            if attempt['attempts'] >= 10:
-                raise ApiProblem(429, 'sign_in_rate_limited', 'Too many sign-in attempts. Try again in 15 minutes.')
-            attempt['attempts'] += 1
-            state['audit'].append((None,'session.attempt',None))
-        # Hash outside the write transaction so expensive password work does not hold DB locks.
-        with self.store.transaction() as state:
-            candidate = next((u for u in state['users'].values() if u['username'] == username.casefold()), None)
-            stored = candidate['password_hash'] if candidate else self._dummy_hash
-        matches = password_matches(password, stored)
-        with self.store.transaction(write=True) as state:
-            user = state['users'].get(candidate['id']) if candidate else None
-            if not matches or not user or user['disabled'] or user['password_hash'] != stored:
-                raise ApiProblem(401, 'invalid_credentials', 'Incorrect username or password. Check both fields and try again.')
-            state['attempts'].pop(username, None)
+        candidate = sessions.begin_login(self.store, username)
+        # Always do password work, including for missing and disabled accounts,
+        # without holding a connection, admission permit or identity lock.
+        stored = candidate["password_hash"] if candidate else self._dummy_hash
+        if password_matches(password, stored) and candidate:
             token = secrets.token_urlsafe(32)
-            now = time.time()
-            state['sessions'] = {key:s for key,s in state['sessions'].items() if s['expires_at'] > now}
-            state['sessions'][hashlib.sha256(token.encode()).hexdigest()] = dict(user_id=user['id'],expires_at=now+SESSION_SECONDS)
-            state['audit'].append((user['id'],'session.login',user['id']))
-        return token, public_user(user)
+            identity = sessions.finish_login(self.store, username, candidate, token)
+            if identity:
+                return token, identity
+        raise ApiProblem(401, "invalid_credentials",
+                         "Incorrect username or password. Check both fields and try again.")
 
     def logout(self, token):
-        with self.store.transaction(write=True) as state:
-            state['sessions'].pop(hashlib.sha256((token or '').encode()).hexdigest(), None)
+        sessions.logout(self.store, token)
 
     def update_user(self, user_id, data, actor):
         updates = data.model_dump(exclude_unset=True)
@@ -316,21 +328,23 @@ class _AuthReadSnapshot:
         return sorted({capability for role in self._user_roles.get(user_id, ())
                        for capability in role['capabilities']})
 
-    def connection_access(self, user_id, connection_id, product):
+    def authorized_connection_ids(self, user_id, product):
+        return {grant['connection_id'] for _, grant in self.authoring_grants(user_id, product)}
+
+    def authoring_grants(self, user_id, product):
         capability = f'{product}:access'
         if capability not in PRODUCT_CAPABILITIES:
             raise ValueError('Unknown product')
         if not self.user(user_id):
-            return None
-        rows = [dict(role_id=role['id'], owner_id=grant['owner_id'], connection_id=grant['connection_id'])
-                for role in self._user_roles.get(user_id, ()) if capability in role['capabilities']
-                and (product != 'schemer' or SCHEMER_AUTHOR in role['capabilities'])
-                for grant in role['connections'] if grant['connection_id'] == connection_id
-                and grant['owner_id'] == SCHEMII_CONNECTION_OWNER_ID and grant['allow_authoring']]
-        owners = {row['owner_id'] for row in rows}
-        if len(owners) > 1:
-            raise HTTPException(409, 'Conflicting database identities are assigned by roles')
-        return sorted(rows, key=lambda row: row['role_id'])[0] if rows else None
+            return
+        for role in self._user_roles.get(user_id, ()):
+            if capability not in role['capabilities']:
+                continue
+            if product == 'schemer' and SCHEMER_AUTHOR not in role['capabilities']:
+                continue
+            for grant in role['connections']:
+                if grant['owner_id'] == SCHEMII_CONNECTION_OWNER_ID and grant['allow_authoring']:
+                    yield role['id'], grant
 
     def _grants(self, user_id, key):
         if not self.user(user_id):

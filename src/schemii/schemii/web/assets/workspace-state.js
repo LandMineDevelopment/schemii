@@ -33,7 +33,11 @@ export function selectedCatalogTable(catalog, selectionId) {
 
 export function selectedCatalogView(catalog, selectionId) {
   if (!catalog || !selectionId) return null;
-  return catalogViews(catalog).find(view => catalogViewId(view) === selectionId) || null;
+  for (const [views, catalogKind] of [[catalog.views, "view"], [catalog.materializedViews, "materialized_view"]]) {
+    const match = views?.find(view => (view.designId || catalogViewId({ ...view, catalogKind })) === selectionId);
+    if (match) return { ...match, catalogKind };
+  }
+  return null;
 }
 
 export function navigatedCatalogTable(catalog, navigation) {
@@ -76,12 +80,10 @@ export function transitionWorkspaceState(current, patch, { projectDesign }) {
   const requestedViewId = owns(patch, "selectedViewId")
     ? patch.selectedViewId
     : current.selectedViewId;
-  const selectedTableId = selectedCatalogTable(catalog, requestedTableId)
-    ? requestedTableId
-    : null;
-  const selectedViewId = selectedCatalogView(catalog, requestedViewId)
-    ? requestedViewId
-    : null;
+  const selectedTableId = catalog === current.catalog && requestedTableId === current.selectedTableId
+    ? current.selectedTableId : catalogTableId(selectedCatalogTable(catalog, requestedTableId));
+  const selectedViewId = catalog === current.catalog && requestedViewId === current.selectedViewId
+    ? current.selectedViewId : catalogViewId(selectedCatalogView(catalog, requestedViewId));
 
   const snapshot = {
     activeWorkspace,

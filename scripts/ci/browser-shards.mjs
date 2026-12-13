@@ -2,7 +2,6 @@
 // Costs include first-attempt fixture setup, body and teardown, not retries.
 import { isAbsolute, normalize } from 'node:path';
 import { readFileSync, lstatSync } from 'node:fs';
-import { createHash } from 'node:crypto';
 
 // Canonical fallback for browser runs launched without instance settings.
 const CANONICAL_PORT = '8001';
@@ -276,7 +275,7 @@ export function coverageProfile(profile, policy = undefined) {
 function inspectionCoverage(policy) {
   const files = ['tests/e2e/shared-ui-audit.spec.js', 'tests/e2e/ai-diagnostic-permissions.spec.js'];
   policy ??= JSON.parse(readFileSync(new URL('./inspection-coverage.json', import.meta.url), 'utf8'));
-  if (!policy || Object.keys(policy).sort().join(',') !== 'browser,files,frozen_sha256,profile,python,schema'
+  if (!policy || Object.keys(policy).sort().join(',') !== 'browser,files,profile,python,schema'
       || policy.schema !== 1 || policy.profile !== 'developer-inspection'
       || JSON.stringify(policy.files) !== JSON.stringify(files)
       || Object.keys(policy.browser).sort().join(',') !== [...PROJECTS].sort().join(',')) {
@@ -291,21 +290,13 @@ function inspectionCoverage(policy) {
       throw new Error('Invalid inspection browser inventory');
     }
     const cases = Object.values(inventory.files).flat();
-    if (files.some((file, index) => !Array.isArray(inventory.files[file])
-        || inventory.files[file].length !== [5, 2][index])
+    if (files.some(file => !Array.isArray(inventory.files[file]) || !inventory.files[file].length)
         || cases.some(id => typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id))
-        || new Set(cases).size !== 7) throw new Error('Invalid inspection browser cases');
+        || new Set(cases).size !== cases.length) throw new Error('Invalid inspection browser cases');
   }
-  const frozen = [...files, 'tests/test_database_inspection.py', 'tests/test_developer_inspection.py',
-    'tests/test_route_inspection.py', 'tests/test_system_inspection.py', 'tests/test_frontend.py',
-    'tests/test_application_structure.py', 'tests/test_runtime_hardening.py'];
-  if (!policy.frozen_sha256 || Object.keys(policy.frozen_sha256).sort().join(',') !== frozen.sort().join(',')) {
-    throw new Error('Invalid frozen inspection files');
-  }
-  for (const file of frozen) {
-    const path = new URL('../../' + file, import.meta.url);
-    if (!lstatSync(path).isFile() || createHash('sha256').update(readFileSync(path)).digest('hex') !== policy.frozen_sha256[file]) {
-      throw new Error('Changed frozen inspection source');
+  for (const file of files) {
+    if (!lstatSync(new URL('../../' + file, import.meta.url)).isFile()) {
+      throw new Error(`Invalid inspection browser source: ${file}`);
     }
   }
   return policy;

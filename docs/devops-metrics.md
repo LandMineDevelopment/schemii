@@ -307,7 +307,7 @@ python -m mypy --explicit-package-bases scripts/devops/storage.py tests/devops
 ```
 
 Keep first failures, source/command/scope fingerprints and restore evidence private.
-The local `./ci.sh --plan --base BASE` currently selects full acceptance for new
+The local `./ci.sh --selected --plan --base BASE` selects full acceptance for new
 unknown leaves. This focused storage campaign does not replace that plan;
 coordinator-scheduled applicable acceptance and new independent current-head review
 remain required. No application rebuild, shared fixture, browser run, deployment,

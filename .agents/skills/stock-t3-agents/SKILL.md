@@ -51,10 +51,11 @@ report the discovery limit.
   owns acceptance scheduling: assign focused checks, record source-bound evidence
   and inspect existing local receipts against the current PR head. Reviewers
   inspect that evidence and reproduce material gaps; handoffs and merges do not justify another full
-  local suite. GitHub Actions is disabled: use `./ci.sh --plan` for the shared
-  change planner, `./ci.sh --feedback` for deterministic feedback with acceptance
-  pending, and coordinator-scheduled `./ci.sh` for the complete selected local
-  plan. Keep receipts and browser evidence private; never require hosted checks
+  local suite. GitHub Actions is disabled. Use `./ci.sh` for offline smoke,
+  `./ci.sh --selected --plan` for change planning, `./ci.sh --selected --feedback`
+  for deterministic feedback with acceptance pending, and coordinator-scheduled
+  `./ci.sh --selected` for the complete selected local plan.
+  Keep receipts and browser evidence private; never require hosted checks
   or dispatch Actions to manufacture evidence.
 - For coordinated UI acceptance, follow the existing harness runbook to prepare
   `./test.sh --controller t3`. Dispatch ready isolated lanes, claim each to the

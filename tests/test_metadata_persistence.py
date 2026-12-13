@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 
 import pytest
 from cryptography.exceptions import InvalidTag
@@ -195,54 +196,7 @@ def test_composed_metadata_history_preserves_deployed_names_and_checksums() -> N
         )
     )
 
-    assert [migration.version for migration in migrations] == [
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-        32,
-        33,
-        34,
-        35,
-        36,
-        37,
-        38,
-        39,
-        40,
-        41,
-        42,
-        43,
-        44,
-        45,
-    ]
-    assert {migration.name: migration.checksum for migration in migrations} == {
+    expected_checksums = {
         "0001_connections.sql": "c00ad440b1237618dab9515c9113bcde5ef63721d642f0764e6eb9ae1bdadc65",
         "0002_schemii_workspaces.sql": "06e20fb4ff4624a7246616307dc1d81db53ca2bffe8f9a261b53b097d1725c91",
         "0003_schemii_designs.sql": "2a92c8fceaf2c1edd7793f4205b5fc65f7c283bdae6ec778af1f9845dc20650e",
@@ -287,71 +241,53 @@ def test_composed_metadata_history_preserves_deployed_names_and_checksums() -> N
         "0043_ai_zen_credentials.sql": "4178342000f173ca17e8054fb0a63cdab576da41a07ff5f77cecf90859159e95",
         "0044_ai_shared_codex.sql": "ee350801467bb5fbf250010d5291da6ca1b814e2b0d72b2ca1edb06ee87e8b4a",
         "0045_ai_instance_role_grants.sql": "75040d3a40204826854676e4805a73d556cd637a9888476dcbe71f51bbbdcaa0",
+        "0046_console_report_origin.sql": "195a4c2a5af4b5eb1fc0a5c45070964a787368b72e8a9098e4c5439afda5c5c5",
+        "0047_workspace_import_safety.sql": "0f164c4990be15053bfd6b55509a4403a963a0e8e25222470bd5ff07b0a98349",
         "0034_ai_console_app_actions.sql": "507abfedba95dbfcede1f994af7823a7b596edd9a2973cbfd4927c50cbd0eff0",
     }
-    assert migrations[1].name == "0002_schemii_workspaces.sql"
-    assert "CREATE TABLE schemii.workspaces" in migrations[1].sql
-    assert "CREATE TABLE schemii.workspace_targets" in migrations[1].sql
-    assert "CREATE TABLE schemii.workspace_table_positions" in migrations[1].sql
-    assert "ON DELETE RESTRICT" in migrations[1].sql
-    privacy_migration = next(
-        migration.sql
-        for migration in migrations
-        if migration.name == "0017_console_result_privacy_and_history.sql"
+    assert [migration.version for migration in migrations] == list(range(1, 48))
+    assert [(migration.name, migration.checksum) for migration in migrations] == sorted(
+        expected_checksums.items()
     )
-    assert "DROP COLUMN IF EXISTS rows_document" in privacy_migration
-    assert "CREATE TABLE schemii.console_query_history" in privacy_migration
-    assert "error_message" not in privacy_migration
-    limit_events_migration = next(
-        migration.sql
-        for migration in migrations
-        if migration.name == "0018_limit_events.sql"
-    )
-    assert "CREATE TABLE metadata.limit_events" in limit_events_migration
-    assert "query_text" not in limit_events_migration
-    assert "row_data" not in limit_events_migration
-    assert migrations[2].name == "0003_schemii_designs.sql"
-    assert "CREATE TABLE schemii.workspace_designs" in migrations[2].sql
-    assert "CREATE TABLE schemii.workspace_design_layouts" in migrations[2].sql
-    assert "camera and inspector state remain browser-owned" in migrations[2].sql
-    assert migrations[3].name == "0004_workspace_column_display_orders.sql"
-    assert "CREATE TABLE schemii.workspace_table_column_orders" in migrations[3].sql
-    assert "PostgreSQL attnum remains authoritative" in migrations[3].sql
-    assert "CREATE TABLE schemii.workspace_design_history_entries" in migrations[6].sql
-    assert "CREATE TABLE schemii.workspace_design_position_memory" in migrations[6].sql
-    assert migrations[7].name == "0008_migration_execution_leases.sql"
-    assert "lease_expires_at" in migrations[7].sql
-    assert migrations[8].name == "0009_async_migration_execution.sql"
-    assert "durable queued work" in migrations[8].sql
-    assert migrations[9].name == "0010_metadata_retention_indexes.sql"
-    assert "migration_plans_retention_idx" in migrations[9].sql
-    assert "workspace_design_history_transitions_retention_idx" in migrations[9].sql
-    assert migrations[10].name == "0011_console_executions.sql"
-    assert "UNIQUE (owner_id, connection_id, database_name, namespace)" in migrations[12].sql
-    assert "CREATE TABLE schemii.console_executions" in migrations[10].sql
-    assert "CREATE TABLE schemii.console_saved_queries" in migrations[14].sql
-    assert "ADD COLUMN starter" in migrations[15].sql
-    migrator = MetadataMigrator(lambda: None, migrations)
-    assert migrator._validate_applied(
-        [
-            {
-                "version": 1,
-                "name": migrations[0].name,
-                "checksum": migrations[0].checksum,
-            }
-        ]
-    ) == {1}
 
-    with pytest.raises(MetadataMigrationError, match="does not match"):
-        migrator._validate_applied(
-            [
-                {
-                    "version": 1,
-                    "name": migrations[0].name,
-                    "checksum": "0" * 64,
-                }
-            ]
-        )
+
+def test_metadata_migration_accepts_only_matching_deployed_prefixes() -> None:
+    migrations = packaged_migrations((
+        COMMON_MIGRATION_PACKAGE, SCHEMII_MIGRATION_PACKAGE,
+        SCHEMOO_MIGRATION_PACKAGE, SCHEMER_MIGRATION_PACKAGE,
+    ))
+    migrator = MetadataMigrator(lambda: None, migrations)
+    rows = [
+        {"version": item.version, "name": item.name, "checksum": item.checksum}
+        for item in migrations
+    ]
+    safety_first = dict(rows[46], version=46, name="0046_workspace_import_safety.sql")
+    report_last = dict(rows[45], version=47, name="0047_console_report_origin.sql")
+    alternate = [*rows[:45], safety_first, report_last, *rows[47:]]
+    assert migrator._pending_migrations(alternate[:46]) == (
+        replace(migrations[45], version=47, name=report_last["name"]),
+        *migrations[47:],
+    )
+    assert migrator._pending_migrations(alternate) == ()
+    # A reused migrator must still select the normal order for another database.
+    assert migrator._pending_migrations([]) == migrations
+    assert migrator._pending_migrations(rows[:45]) == migrations[45:]
+    assert migrator._pending_migrations(rows[:46]) == migrations[46:]
+    assert migrator._pending_migrations(rows) == ()
+
+    for invalid in (
+        [dict(rows[0], checksum="0" * 64), *alternate[1:]],
+        [*rows[:45], dict(rows[45], checksum=safety_first["checksum"])],
+        [*rows[:45], dict(safety_first, checksum=rows[45]["checksum"])],
+        [*rows[:45], dict(safety_first, name="0046_unknown.sql")],
+        [*rows[:46], report_last],
+        [*alternate[:46], rows[46]],
+        [*alternate[:46], dict(report_last, checksum="0" * 64)],
+        [*rows[:45], rows[46]],
+        [*alternate, dict(report_last, version=len(rows) + 1)],
+    ):
+        with pytest.raises(MetadataMigrationError):
+            migrator._pending_migrations(invalid)
 
 
 def test_migration_composition_rejects_duplicate_and_gapped_versions() -> None:

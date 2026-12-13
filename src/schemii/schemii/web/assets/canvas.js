@@ -2,9 +2,9 @@ import { element, replace } from "#common/dom.js";
 import { GraphViewport } from "#common/graph-viewport.js";
 import { catalogTableId } from "./workspace-state.js";
 
-const CARD_WIDTH = 270;
-const HEADER_HEIGHT = 48;
-const COLUMN_HEIGHT = 35;
+const CARD_WIDTH = 302;
+const HEADER_HEIGHT = 42;
+const COLUMN_HEIGHT = 32;
 const MAX_CARD_COLUMNS = 40;
 const MAX_DIAGRAM_RELATIONSHIPS = 1000;
 const MAX_COORDINATE = 1_000_000;
@@ -18,7 +18,18 @@ function namesLabel(singular, plural, names) {
   return `${names.length} ${plural}: ${names.join(", ")}`;
 }
 
-export function columnBadgeDescriptors(table, foreignKeys, columnName) {
+function uniqueKeysByColumn(table) {
+  const columns = new Map();
+  for (const key of table.uniqueConstraints || []) {
+    for (const column of key.columns) {
+      if (!columns.has(column)) columns.set(column, []);
+      columns.get(column).push(key);
+    }
+  }
+  return columns;
+}
+
+export function columnBadgeDescriptors(table, foreignKeys, columnName, keys = uniqueKeysByColumn(table)) {
   const descriptors = [];
   if (table.primaryKey?.columns?.includes(columnName)) {
     descriptors.push({
@@ -27,7 +38,7 @@ export function columnBadgeDescriptors(table, foreignKeys, columnName) {
       count: 1,
     });
   }
-  const unique = (table.uniqueConstraints || []).filter(key => key.columns.includes(columnName));
+  const unique = keys.get(columnName) || [];
   const singleUnique = unique.filter(key => key.columns.length === 1).map(key => key.name || "Unnamed unique key");
   const compositeUnique = unique.filter(key => key.columns.length > 1).map(key => key.name || "Unnamed unique key");
   if (singleUnique.length) descriptors.push({
@@ -76,6 +87,14 @@ function keySymbol({ composite = false } = {}) {
   return svg;
 }
 
+function foreignSymbol() {
+  const svg = svgElement("svg", { viewBox: "0 0 20 20", "aria-hidden": "true" });
+  svg.append(svgElement("circle", { cx: 5, cy: 6, r: 2.5 }),
+    svgElement("circle", { cx: 15, cy: 14, r: 2.5 }),
+    svgElement("path", { d: "M7.5 6H10q2 0 2 2v4q0 2 1 2" }));
+  return svg;
+}
+
 function uniqueSymbol({ composite = false } = {}) {
   const svg = svgElement("svg", { viewBox: "0 0 12 12", "aria-hidden": "true" });
   svg.append(svgElement("path", composite
@@ -90,15 +109,15 @@ function badgeSymbol(descriptor) {
     attrs: { "aria-hidden": "true" },
     dataset: { uiTooltip: descriptor.label, uiTooltipTouch: "" },
   });
-  badge.append(descriptor.kind.includes("unique")
-    ? uniqueSymbol({ composite: descriptor.kind === "composite-unique" })
-    : keySymbol({ composite: descriptor.kind === "composite-foreign" }));
+  if (descriptor.kind.includes("unique")) badge.append(uniqueSymbol({ composite: descriptor.kind === "composite-unique" }));
+  else if (descriptor.kind === "foreign") badge.append(foreignSymbol());
+  else badge.append(keySymbol({ composite: descriptor.kind === "composite-foreign" }));
   if (descriptor.count > 1) badge.append(element("span", { className: "column-symbol-count", text: descriptor.count }));
   return badge;
 }
 
-function columnBadges(table, foreignKeys, columnName) {
-  const descriptors = columnBadgeDescriptors(table, foreignKeys, columnName);
+function columnBadges(table, foreignKeys, columnName, keys) {
+  const descriptors = columnBadgeDescriptors(table, foreignKeys, columnName, keys);
   const badges = element("span", {
     className: "column-badges",
     attrs: { role: "img", "aria-label": descriptors.map(descriptor => descriptor.label).join("; ") || "No key constraints" },
@@ -120,6 +139,30 @@ function foreignKeysByColumn(relationships) {
     }
   }
   return result;
+}
+
+function relationshipKey(relationship) {
+  return `${relationship.sourceNamespace}\u0000${relationship.sourceTable}\u0000${relationship.name}`;
+}
+
+function indexRelationships(relationships) {
+  const byTable = new Map();
+  const add = (name, relationship) => {
+    if (!byTable.has(name)) byTable.set(name, []);
+    byTable.get(name).push(relationship);
+  };
+  for (const relationship of relationships) {
+    add(relationship.sourceTable, relationship);
+    if (relationship.targetTable !== relationship.sourceTable) add(relationship.targetTable, relationship);
+  }
+  return byTable;
+}
+
+function displayType(type) {
+  // PostgreSQL aliases keep typemods readable. The tooltip retains the full spelling.
+  return type.replace(/^character varying(?=\(|\[|$)/, "varchar")
+    .replace(/^timestamp with time zone$/, "timestamptz")
+    .replace(/^timestamp without time zone$/, "timestamp");
 }
 
 function initialPositions(tables) {
@@ -180,7 +223,9 @@ export class CatalogCanvas {
     this.tableByName = new Map();
     this.columnIndexes = new Map();
     this.columnRows = new Map();
+    this.uniqueKeys = new Map();
     this.relationshipElements = new Map();
+    this.overflow = null;
     this.diagramRelationships = [];
     this.relationshipsByTable = new Map();
     this.measuredCardWidth = CARD_WIDTH;
@@ -219,7 +264,7 @@ export class CatalogCanvas {
   }
 
   clear() {
-    this.discardDrag();
+    this.viewport.cancelInteractions();
     this.catalog = null;
     this.positions.clear();
     this.cards.clear();
@@ -228,7 +273,9 @@ export class CatalogCanvas {
     this.tableByName.clear();
     this.columnIndexes.clear();
     this.columnRows.clear();
+    this.uniqueKeys.clear();
     this.relationshipElements.clear();
+    this.overflow = null;
     this.diagramRelationships = [];
     this.relationshipsByTable.clear();
     this.onRelationshipVisibilityChanged(0, 0);
@@ -262,24 +309,34 @@ export class CatalogCanvas {
   setPositions(serverPositions = []) {
     if (!this.catalog) return;
     const saved = new Map(serverPositions.map(position => [position.name, { x: position.x, y: position.y }]));
+    const changed = new Set();
     for (const table of this.catalog.tables) {
       const position = saved.get(table.name);
       if (!position) continue;
       const tableId = catalogTableId(table);
+      const previous = this.positions.get(tableId);
+      if (previous?.x === position.x && previous.y === position.y) continue;
       this.positions.set(tableId, position);
+      for (const edge of this.relationshipsByTable.get(table.name) || []) changed.add(edge);
       const card = this.cards.get(tableId);
       if (card) {
         card.style.left = `${position.x}px`;
         card.style.top = `${position.y}px`;
       }
     }
-    this.drawRelationships();
+    if (changed.size) this.drawRelationships(null, { edges: changed });
+  }
+
+  keysFor(table) {
+    if (!this.uniqueKeys.has(table)) this.uniqueKeys.set(table, uniqueKeysByColumn(table));
+    return this.uniqueKeys.get(table);
   }
 
   render() {
     replace(this.layer);
     this.cards.clear();
     this.columnRows.clear();
+    this.uniqueKeys.clear();
     if (!this.catalog) return;
     const foreignKeys = foreignKeysByColumn(this.catalog.relationships);
     for (const table of this.catalog.tables) {
@@ -299,12 +356,19 @@ export class CatalogCanvas {
       card.style.left = `${position.x}px`;
       card.style.top = `${position.y}px`;
 
+      // Geometry comes from the same constants used to place relationship endpoints.
+      card.style.setProperty("--table-header", `${HEADER_HEIGHT}px`);
+      card.style.setProperty("--table-row", `${COLUMN_HEIGHT}px`);
+      const keys = this.keysFor(table);
       const head = element("header", { className: "table-head" });
+      const glyph = svgElement("svg", { viewBox: "0 0 20 20", "aria-hidden": "true" });
+      glyph.append(svgElement("rect", { x: 2, y: 3, width: 16, height: 14, rx: 2 }),
+        svgElement("path", { d: "M2 8h16M2 12.5h16M8 8v9" }));
       head.append(
-        element("span", { className: "table-accent", attrs: { "aria-hidden": "true" } }),
+        glyph,
         element("strong", {
           text: table.name,
-          dataset: { changeObjectId: table.designId || "", changeField: "name" },
+          dataset: { changeObjectId: table.designId || "", changeField: "name", uiTooltipOverflow: table.name },
         }),
         element("small", { text: `${table.columns.length} ${table.columns.length === 1 ? "column" : "columns"}` }),
       );
@@ -322,18 +386,19 @@ export class CatalogCanvas {
             changeField: "order nullable defaultExpression identity generatedExpression check index",
           },
         });
-        const badges = columnBadges(table, foreignKeys.get(`${table.name}\u0000${column.name}`), column.name);
+        const badges = columnBadges(table, foreignKeys.get(`${table.name}\u0000${column.name}`), column.name, keys);
         badges.dataset.changeObjectId = column.designId || "";
         badges.dataset.changeField = "primary unique relationship";
         row.append(
           badges,
           element("span", {
             text: column.name,
-            dataset: { changeObjectId: column.designId || "", changeField: "name" },
+            dataset: { changeObjectId: column.designId || "", changeField: "name", uiTooltipOverflow: column.name, uiTooltipTouch: "" },
           }),
           element("code", {
-            text: column.dataType,
-            dataset: { changeObjectId: column.designId || "", changeField: "dataType" },
+            text: displayType(column.dataType),
+            attrs: { "aria-label": column.dataType },
+            dataset: { changeObjectId: column.designId || "", changeField: "dataType", uiTooltip: column.dataType, uiTooltipTouch: "" },
           }),
         );
         row.addEventListener("click", event => {
@@ -372,7 +437,7 @@ export class CatalogCanvas {
     }
     this.measureCardWidth();
     this.drawRelationships();
-    this.applyColumnAuthoringMode();
+    if (this.relationshipMode.enabled || this.keyMode.enabled || this.indexMode.enabled) this.applyColumnAuthoringMode();
   }
 
   setRelationshipMode({ enabled, source = null }) {
@@ -407,11 +472,9 @@ export class CatalogCanvas {
     this.canvas.classList.toggle("index-mode", indexEnabled);
     for (const { row, table, column } of this.columnRows.values()) {
       const selected = Boolean(source && source.tableName === table.name && source.columnName === column.name);
-      const targetColumns = new Set([
-        ...(table.primaryKey?.columns || []),
-        ...(table.uniqueConstraints || []).flatMap(key => key.columns),
-      ]);
-      const target = Boolean(source && targetColumns.has(column.name) && !selected);
+      const target = Boolean(source && !selected && (
+        table.primaryKey?.columns?.includes(column.name) || this.keysFor(table).has(column.name)
+      ));
       const keySelected = Boolean(keyEnabled && this.keyMode.tableName === table.name && keyColumns.has(column.name));
       const keyInvalid = Boolean(keyEnabled && this.keyMode.tableName && this.keyMode.tableName !== table.name);
       const indexSelected = Boolean(indexEnabled && this.indexMode.tableName === table.name && indexColumns.has(column.name));
@@ -495,6 +558,8 @@ export class CatalogCanvas {
     }
     const previousId = this.selectedId;
     this.selectedId = tableId;
+    this.highlightRelationships(previousId, false);
+    this.highlightRelationships(tableId, true);
     for (const candidateId of [previousId, tableId]) {
       if (!candidateId) continue;
       const card = this.cards.get(candidateId);
@@ -504,10 +569,7 @@ export class CatalogCanvas {
       card.setAttribute("aria-pressed", selected ? "true" : "false");
     }
     if (focus) this.cards.get(tableId)?.focus();
-    if (selectionChanged && this.catalog.relationships.length > MAX_DIAGRAM_RELATIONSHIPS) {
-      this.updateDiagramRelationships();
-      this.drawRelationships();
-    }
+    if (this.overflow) this.prioritizeRelationships();
     this.onSelect(this.tableById.get(tableId));
   }
 
@@ -515,18 +577,25 @@ export class CatalogCanvas {
     if (!this.selectedId) return false;
     const previousId = this.selectedId;
     this.selectedId = null;
+    this.highlightRelationships(previousId, false);
     const previous = this.cards.get(previousId);
     previous?.classList.toggle("selected", false);
     previous?.setAttribute("aria-pressed", "false");
-    if (this.catalog?.relationships.length > MAX_DIAGRAM_RELATIONSHIPS) {
-      this.updateDiagramRelationships();
-      this.drawRelationships();
-    }
+    if (this.overflow) this.prioritizeRelationships();
     if (notify) this.onSelect(null);
     return true;
   }
 
+  highlightRelationships(id, active) {
+    const table = this.tableById.get(id);
+    if (!table) return;
+    for (const relationship of this.relationshipsByTable.get(table.name) || []) {
+      this.relationshipElements.get(relationshipKey(relationship))?.group.setAttribute("class", active ? "incident" : "");
+    }
+  }
+
   updateDiagramRelationships() {
+    this.overflow = null;
     if (!this.catalog) {
       this.diagramRelationships = [];
       this.relationshipsByTable.clear();
@@ -536,28 +605,69 @@ export class CatalogCanvas {
     const namespace = this.catalog.namespace;
     const eligible = this.catalog.relationships.filter(relationship =>
       relationship.sourceNamespace === namespace && relationship.targetNamespace === namespace);
-    if (eligible.length <= MAX_DIAGRAM_RELATIONSHIPS) this.diagramRelationships = eligible;
-    else {
-      const connected = [];
-      const remaining = [];
-      const selectedName = this.selectedTable()?.name || null;
-      for (const relationship of eligible) {
-        if (relationship.sourceTable === selectedName || relationship.targetTable === selectedName) connected.push(relationship);
-        else remaining.push(relationship);
-      }
-      this.diagramRelationships = connected.concat(remaining).slice(0, MAX_DIAGRAM_RELATIONSHIPS);
-    }
-    this.relationshipsByTable = new Map();
-    for (const relationship of this.diagramRelationships) {
-      const source = this.relationshipsByTable.get(relationship.sourceTable) || [];
-      source.push(relationship);
-      this.relationshipsByTable.set(relationship.sourceTable, source);
-      if (relationship.targetTable === relationship.sourceTable) continue;
-      const target = this.relationshipsByTable.get(relationship.targetTable) || [];
-      target.push(relationship);
-      this.relationshipsByTable.set(relationship.targetTable, target);
+    if (eligible.length > MAX_DIAGRAM_RELATIONSHIPS) {
+      this.overflow = { eligible, byTable: indexRelationships(eligible) };
+      this.prioritizeRelationships({ draw: false });
+    } else {
+      this.diagramRelationships = eligible;
+      this.relationshipsByTable = indexRelationships(eligible);
     }
     this.onRelationshipVisibilityChanged(this.diagramRelationships.length, eligible.length);
+  }
+
+  prioritizeRelationships({ draw = true } = {}) {
+    const { eligible, byTable } = this.overflow;
+    const connected = byTable.get(this.selectedTable()?.name) || [];
+    const visible = new Set(connected.slice(0, MAX_DIAGRAM_RELATIONSHIPS));
+    for (const edge of eligible) {
+      if (visible.size === MAX_DIAGRAM_RELATIONSHIPS) break;
+      visible.add(edge);
+    }
+    this.diagramRelationships = [...visible];
+    this.relationshipsByTable = indexRelationships(visible);
+    // Selection already toggled existing highlights. Only new lines need routing.
+    if (draw) this.drawRelationships(null, { selectionOnly: true });
+  }
+
+  // Keyboard navigation must pan the stage, never the clipped host. Only read
+  // geometry on focus or activation, outside the incremental drag frame.
+  revealElement(element) {
+    if (this.drag || !element) return false;
+    this.viewport.flushView();
+    const { right = 0, bottom = 0 } = this.getViewportInsets();
+    const viewport = this.canvas.getBoundingClientRect();
+    const bounds = element.getBoundingClientRect();
+    const offset = (start, end, low, high) => {
+      if (start < low || end - start > high - low) return low - start;
+      return Math.min(0, high - end);
+    };
+    const dx = offset(bounds.left, bounds.right, viewport.left + 12, viewport.right - right - 12);
+    const dy = offset(bounds.top, bounds.bottom, viewport.top + 12, viewport.bottom - bottom - 12);
+    if (!dx && !dy) return false;
+    this.view = { ...this.view, x: this.view.x + dx, y: this.view.y + dy };
+    return true;
+  }
+
+  locateTable(id, { preserveView = false } = {}) {
+    const position = this.positions.get(id);
+    const table = this.tableById.get(id);
+    if (!position || !table) return;
+    const { right = 0, bottom = 0 } = this.getViewportInsets();
+    const width = this.canvas.clientWidth - right;
+    const height = this.canvas.clientHeight - bottom;
+    const card = this.cards.get(id);
+    const fitZoom = (width - 24) / this.measuredCardWidth;
+    if (preserveView && this.view.zoom <= fitZoom) {
+      this.revealElement(card);
+    } else {
+      const zoom = Math.min(1, fitZoom);
+      this.view = {
+        x: (width - this.measuredCardWidth * zoom) / 2 - position.x * zoom,
+        y: Math.max(16, (height - cardHeight(table) * zoom) / 2) - position.y * zoom,
+        zoom,
+      };
+    }
+    card?.focus({ preventScroll: true });
   }
 
   focusTable(table) {
@@ -580,6 +690,7 @@ export class CatalogCanvas {
       }),
       onStart: () => this.select(tableId),
       onFrame: () => this.drawRelationships(table.name),
+      onCancel: () => this.drawRelationships(table.name),
       onCommit: next => {
         this.positions.set(tableId, next);
         this.onPositionsChanged();
@@ -652,8 +763,9 @@ export class CatalogCanvas {
   }
 
   refreshGeometry() {
+    const previous = this.measuredCardWidth;
     this.measureCardWidth();
-    this.drawRelationships();
+    if (this.measuredCardWidth !== previous) this.drawRelationships();
   }
 
   positionFor(value) {
@@ -661,19 +773,20 @@ export class CatalogCanvas {
     return tableId ? this.viewport.dragPosition(tableId) || this.positions.get(tableId) : null;
   }
 
-  drawRelationships(changedTable = null) {
+  drawRelationships(changedTable = null, { edges = null, selectionOnly = false } = {}) {
     if (!this.catalog) {
       replace(this.lines);
       this.relationshipElements.clear();
       return;
     }
-    const relationships = changedTable
+    const relationships = edges || (changedTable
       ? (this.relationshipsByTable.get(changedTable) || [])
-      : this.diagramRelationships;
-    const activeKeys = changedTable ? null : new Set();
+      : this.diagramRelationships);
+    const activeKeys = changedTable || edges ? null : new Set();
     for (const relationship of relationships) {
-      const key = `${relationship.sourceNamespace}\u0000${relationship.sourceTable}\u0000${relationship.name}`;
+      const key = relationshipKey(relationship);
       activeKeys?.add(key);
+      if (selectionOnly && this.relationshipElements.has(key)) continue;
       const source = this.positionFor(relationship.sourceTable);
       const target = this.positionFor(relationship.targetTable);
       if (!source || !target) {
@@ -683,21 +796,22 @@ export class CatalogCanvas {
       }
       const sourceIndex = this.columnIndexes.get(relationship.sourceTable)?.get(relationship.sourceColumns[0]) ?? 0;
       const targetIndex = this.columnIndexes.get(relationship.targetTable)?.get(relationship.targetColumns[0]) ?? 0;
-      const sourceIsLeft = source.x <= target.x;
-      const x1 = source.x + (sourceIsLeft ? this.measuredCardWidth : 0);
-      const x2 = target.x + (sourceIsLeft ? 0 : this.measuredCardWidth);
-      const y1 = source.y + HEADER_HEIGHT + sourceIndex * COLUMN_HEIGHT + COLUMN_HEIGHT / 2;
-      const y2 = target.y + HEADER_HEIGHT + targetIndex * COLUMN_HEIGHT + COLUMN_HEIGHT / 2;
-      const bend = Math.max(70, Math.abs(x2 - x1) * 0.45);
-      const direction = sourceIsLeft ? 1 : -1;
-      const data = `M ${x1} ${y1} C ${x1 + bend * direction} ${y1}, ${x2 - bend * direction} ${y2}, ${x2} ${y2}`;
+      // Stacked tables and self references need a route outside the cards.
+      const stacked = Math.abs(source.x - target.x) < this.measuredCardWidth;
+      const direction = stacked || source.x < target.x ? 1 : -1;
+      const x1 = source.x + (direction === 1 ? this.measuredCardWidth : 0);
+      const x2 = target.x + (stacked || direction === -1 ? this.measuredCardWidth : 0);
+      const y1 = source.y + 1 + HEADER_HEIGHT + (sourceIndex + .5) * COLUMN_HEIGHT;
+      const y2 = target.y + 1 + HEADER_HEIGHT + (targetIndex + .5) * COLUMN_HEIGHT;
+      const bend = Math.max(20, Math.abs(x2 - x1) * .48);
+      const outside = Math.max(x1, x2) + 46;
+      const c1 = stacked ? outside : x1 + bend * direction;
+      const c2 = stacked ? outside : x2 - bend * direction;
+      const loop = stacked && y1 === y2 ? 32 : 0;
+      const data = `M ${x1} ${y1} C ${c1} ${y1 - loop}, ${c2} ${y2 + loop}, ${x2} ${y2}`;
       let entry = this.relationshipElements.get(key);
       if (!entry) {
         const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
-        if (relationship.designId) {
-          group.setAttribute("data-change-object-id", relationship.designId);
-          group.setAttribute("data-change-root", "");
-        }
         const shadow = document.createElementNS("http://www.w3.org/2000/svg", "path");
         shadow.setAttribute("class", "relationship-shadow");
         const line = document.createElementNS("http://www.w3.org/2000/svg", "path");
@@ -706,20 +820,27 @@ export class CatalogCanvas {
         sourceEnd.setAttribute("class", "relationship-end");
         sourceEnd.setAttribute("r", "4");
         const targetEnd = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-        targetEnd.setAttribute("class", "relationship-end");
+        targetEnd.setAttribute("class", "relationship-end target");
         targetEnd.setAttribute("r", "4");
         group.append(shadow, line, sourceEnd, targetEnd);
         this.lines.append(group);
         entry = { group, shadow, line, sourceEnd, targetEnd };
         this.relationshipElements.set(key, entry);
       }
-      if (relationship.designId) {
-        entry.group.setAttribute("data-change-object-id", relationship.designId);
-        entry.group.setAttribute("data-change-root", "");
-      } else {
-        entry.group.removeAttribute?.("data-change-object-id");
-        entry.group.removeAttribute?.("data-change-root");
+      if (activeKeys) {
+        const selected = this.selectedTable()?.name;
+        const incident = selected === relationship.sourceTable || selected === relationship.targetTable;
+        entry.group.setAttribute("class", incident ? "incident" : "");
+        if (relationship.designId) {
+          entry.group.setAttribute("data-change-object-id", relationship.designId);
+          entry.group.setAttribute("data-change-root", "");
+        } else {
+          entry.group.removeAttribute?.("data-change-object-id");
+          entry.group.removeAttribute?.("data-change-root");
+        }
       }
+      if (entry.data === data) continue;
+      entry.data = data;
       const { shadow, line, sourceEnd, targetEnd } = entry;
       shadow.setAttribute("d", data);
       line.setAttribute("d", data);
@@ -728,7 +849,7 @@ export class CatalogCanvas {
       targetEnd.setAttribute("cx", String(x2));
       targetEnd.setAttribute("cy", String(y2));
     }
-    if (!changedTable) {
+    if (activeKeys) {
       for (const [key, entry] of this.relationshipElements) {
         if (activeKeys.has(key)) continue;
         entry.group.remove();
@@ -742,10 +863,10 @@ export class CatalogCanvas {
   }
 
   setInteractive(interactive) {
+    if (this.interactive === interactive) return;
     this.interactive = interactive;
     this.canvas.classList.toggle("is-loading", !interactive);
     for (const card of this.cards.values()) card.setAttribute("aria-disabled", interactive ? "false" : "true");
-    this.applyColumnAuthoringMode();
   }
 
   startPan(event) {
@@ -788,11 +909,11 @@ export class CatalogCanvas {
     const minY = Math.min(...entries.map(item => item.y));
     const maxX = Math.max(...entries.map(item => item.x + item.width));
     const maxY = Math.max(...entries.map(item => item.y + item.height));
-    const mobile = window.matchMedia("(max-width: 680px)").matches;
-    const left = mobile ? 18 : 75;
-    const top = 65;
-    const right = mobile ? 18 : Math.max(20, Number(this.getViewportInsets().right) || 20);
-    const bottom = mobile ? 75 : 35;
+    const insets = this.getViewportInsets();
+    const left = 24;
+    const top = 24;
+    const right = Math.max(24, Number(insets.right) || 0);
+    const bottom = 24 + (insets.bottom || 0);
     return this.viewport.fitBounds({ minX, minY, maxX, maxY }, {
       left,
       top,

@@ -22,6 +22,16 @@ async function bookstoreWorkspace(request) {
   return workspace;
 }
 
+async function selectTableOnCanvas(page, tableName) {
+  // A saved camera position can put the target outside the clipped canvas.
+  await page.getByRole("button", { name: "Fit tables", exact: true }).click();
+  const card = page.locator(`.table-card[data-table-name="${tableName}"]`);
+  const header = card.locator(".table-head");
+  await expect(header).toBeInViewport();
+  await header.click();
+  await expect(card).toHaveAttribute("aria-pressed", "true");
+}
+
 async function expectTableConsoleGeometry(page) {
   // Wait for pane/viewport transitions, then measure the actual runtime children:
   // createSqlConsole inserts Explain/Analyze before the native textarea.
@@ -103,7 +113,7 @@ test("inspector ports database rows and the console workflow while migration sta
   const workspace = await databaseDesignWorkspace(request);
   await page.goto(`/?workspace=${workspace.id}&layer=tables`);
 
-  await page.locator(".table-card").filter({ hasText: "tasks" }).first().click({ force: true });
+  await selectTableOnCanvas(page, "tasks");
   await page.getByRole("button", { name: "Open table rows and console" }).click();
 
   await expect(page.locator("#inspector-data-workspace")).toBeVisible();
@@ -130,14 +140,23 @@ test("inspector ports database rows and the console workflow while migration sta
   await expect(page.locator("#inspector-sql-results tbody tr")).toHaveCount(5);
 
   if (desktop) {
-    for (const [hoverTarget, header] of [
-      ["#table-inspector-toggle", "#inspector > .ui-dock-pane__header"],
-      ["#show-inspector-rows", "#inspector-rows-header"],
-      ["#show-inspector-console", "#show-inspector-console"],
+    const dockHover = await page.locator("#table-inspector-toggle").evaluate(toggle => {
+      const style = document.createElement("span").style;
+      style.backgroundColor = getComputedStyle(toggle).getPropertyValue("--panel-3").trim();
+      return style.backgroundColor;
+    });
+    const dataHover = "rgb(23, 29, 37)";
+    for (const [hoverTarget, surface, highlight] of [
+      ["#table-inspector-toggle", "#table-inspector-toggle", dockHover],
+      ["#show-inspector-rows", "#inspector-rows-header", dataHover],
+      ["#show-inspector-console", "#show-inspector-console", dataHover],
     ]) {
-      await page.locator(hoverTarget).hover();
-      await expect.poll(() => page.locator(header).evaluate(element => getComputedStyle(element).backgroundColor))
-        .toBe("rgb(23, 29, 37)");
+      const button = page.locator(hoverTarget);
+      const painted = page.locator(surface);
+      await expect(button).toBeVisible();
+      await expect(painted).not.toHaveCSS("background-color", highlight);
+      await button.hover();
+      await expect(painted).toHaveCSS("background-color", highlight);
     }
   }
 
@@ -168,7 +187,7 @@ test("inspector and full previews append rows automatically from the shared curs
   const workspace = await bookstoreWorkspace(request);
   await page.goto(`/?workspace=${workspace.id}&layer=tables`);
 
-  await page.locator('.table-card[data-table-name="orders"]').click({ force: true });
+  await selectTableOnCanvas(page, "orders");
   await page.getByRole("button", { name: "Open table rows and console" }).click();
   const inspectorRows = page.locator("#inspector-rows-body tbody tr");
   await expect(inspectorRows).toHaveCount(100);
@@ -206,8 +225,7 @@ test("changing tables resets the inspector query and results without breaking pa
 
   await page.locator("#minimize-inspector-data").click();
   await page.locator("#table-inspector-close").click();
-  await page.locator("#fit-button").click();
-  await page.locator('.table-card[data-table-name="books"] .table-head').click();
+  await selectTableOnCanvas(page, "books");
   await page.getByRole("button", { name: "Open table rows and console" }).click();
   await expect(page.locator("#inspector-rows-title")).toHaveText("books rows");
   await expect(page.locator("#inspector-rows-body .data-grid")).toBeVisible();
@@ -250,8 +268,7 @@ test("late rows from the previous table cannot replace the newly selected table"
     await expect(page.locator("#inspector-rows-status")).toContainText("Loading");
     await page.locator("#minimize-inspector-data").click();
     await page.locator("#table-inspector-close").click();
-    await page.locator("#fit-button").click();
-    await page.locator('.table-card[data-table-name="books"] .table-head').click();
+    await selectTableOnCanvas(page, "books");
     await page.getByRole("button", { name: "Open table rows and console" }).click();
     const grid = page.locator("#inspector-rows-body .data-grid");
     await expect(grid).toBeVisible();

@@ -119,21 +119,38 @@ def summarize(records):
         any(record[key] != value for key, value in meta.items()) for record in records
     ):
         raise ValueError("Mixed timing lane identities")
-    starts = [record for record in records if record["kind"] == "start"]
-    ends = [record for record in records if record["kind"] == "end"]
-    plans = [record["test_id"] for record in records if record["kind"] == "plan"]
-    if len(starts) != 1 or len(ends) > 1 or len(plans) != len(set(plans)):
-        raise ValueError("Duplicate timing lifecycle records")
+    start = records[0]
+    if start["kind"] != "start":
+        raise ValueError("Timing must begin with a start record")
+    end = None
+    plans = set()
     attempts = defaultdict(list)
-    for record in records:
-        if record["kind"] == "attempt":
-            attempts[record["test_id"]].append(record)
-    if set(attempts) - set(plans):
-        raise ValueError("Unplanned timing attempt")
-    for values in attempts.values():
-        indices = [record["attempt"] for record in values]
-        if indices != list(range(len(indices))):
+    for record in records[1:]:
+        kind = record["kind"]
+        if end is not None or kind == "start":
+            raise ValueError("Out-of-order timing lifecycle record")
+        if kind == "end":
+            end = record
+            continue
+        test = record["test_id"]
+        if kind == "plan":
+            # Node discovers new cases while earlier tests are already finishing.
+            if test in plans or (attempts and meta["lane"] != "node"):
+                raise ValueError("Duplicate or late timing plan")
+            plans.add(test)
+            continue
+        if test not in plans:
+            raise ValueError("Unplanned timing attempt")
+        values = attempts[test]
+        if record["attempt"] != len(values):
             raise ValueError("Duplicate or missing timing attempt")
+        if values and (
+            values[-1]["outcome"] not in {"failed", "timed-out"}
+            or values[-1]["source_id"] != record["source_id"]
+            or values[-1]["source_line"] != record["source_line"]
+        ):
+            raise ValueError("Invalid timing attempt after previous result")
+        values.append(record)
     counts = dict.fromkeys(sorted(OUTCOMES), 0)
     first_passes = first_failures = recovered = executed = 0
     phase_totals = dict.fromkeys(("setup_ms", "execution_ms", "teardown_ms"), 0)
@@ -150,19 +167,19 @@ def summarize(records):
         recovered += (
             first in {"failed", "timed-out"} and values[-1]["outcome"] == "passed"
         )
-    missing = len(set(plans) - set(attempts))
+    missing = len(plans) - len(attempts)
     # Individual test receipts do not establish completion of their enclosing
     # lifecycle. Cancellation/timeout/collection failure can happen after every
     # observed test passed, and zero collected tests provide no executed inventory.
     complete = (
         bool(plans)
-        and bool(ends)
-        and ends[0]["outcome"] in {"passed", "failed"}
+        and end is not None
+        and end["outcome"] in {"passed", "failed"}
         and not missing
         and not counts["cancelled"]
         and not counts["not-run"]
     )
-    if starts[0]["planned"] is not None and starts[0]["planned"] != len(plans):
+    if start["planned"] is not None and start["planned"] != len(plans):
         complete = False
     return {
         **meta,
@@ -177,8 +194,8 @@ def summarize(records):
         "first_attempt_pass_rate": first_passes / executed if executed else None,
         "complete": complete,
         "missing": missing,
-        "outcome": ends[0]["outcome"] if ends else "not-run",
-        "wall_ms": ends[0]["wall_ms"] if ends else None,
+        "outcome": end["outcome"] if end else "not-run",
+        "wall_ms": end["wall_ms"] if end else None,
         "phase_totals_ms": {
             key: round(value, 3) for key, value in phase_totals.items()
         },

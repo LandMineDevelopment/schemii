@@ -71,10 +71,11 @@ test("ordered preview measures are independent of exposure and persist without a
   await addOutput(page, "name", "Count distinct");
   await expect(page.getByRole("button", { name: "Add preview output", exact: true })).toBeDisabled();
   await addOutput(page, "pay_band_class_id");
+  await page.keyboard.press("Escape"); // Adding an output reopens the source picker over the drag handles.
+  await expect(page.getByRole("listbox", { name: "Preview source field options", exact: true })).toBeHidden();
   const handles = page.locator("#fields [data-sort-handle]");
-  await handles.nth(2).scrollIntoViewIfNeeded();
-  const from = await handles.nth(2).boundingBox();
-  const to = await handles.nth(1).boundingBox();
+  await handles.nth(2).click({ trial: true });
+  const [from, to] = await Promise.all([handles.nth(2).boundingBox(), handles.nth(1).boundingBox()]);
   const x = from.x + from.width / 2;
   if (testInfo.project.name === "android-chromium") {
     const session = await page.context().newCDPSession(page);
@@ -91,8 +92,7 @@ test("ordered preview measures are independent of exposure and persist without a
   await expect(page.locator("#fields .preview-output .field-name")).toHaveText([
     "personnel_dim · name", "personnel_dim · pay_band_class_id", "personnel_dim · name",
   ]);
-  await handles.nth(1).focus();
-  await page.keyboard.press("ArrowUp");
+  await handles.nth(1).press("ArrowUp");
   await expect(handles.nth(0)).toBeFocused();
   await expect(page.getByRole("button", { name: "Run preview", exact: true })).toBeEnabled();
   await page.getByRole("combobox", { name: "Preview source field", exact: true }).scrollIntoViewIfNeeded();

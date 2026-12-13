@@ -153,12 +153,6 @@ if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]]; then
   SCHEMII_STACK_TRUSTED_ORIGINS+=",$CANONICAL_PREVIEW_ORIGIN"
 fi
 
-# Android is an explicit launcher backend, not a fallback when Docker fails.
-# Dispatch before Compose configuration and access checks.
-if [[ "${1-}" == "--android" ]]; then
-  shift
-  exec bash "${ROOT_DIR}/dev/android/termux.sh" "$@"
-fi
 export SCHEMII_STACK_PROJECT SCHEMII_STACK_TRUSTED_ORIGINS
 COMPOSE_FILE="${ROOT_DIR}/compose.test.yaml"
 
@@ -185,7 +179,7 @@ SCHEMII_RUNTIME_RECEIPT="${SCHEMII_RUNTIME_RECEIPT-}"
 SCHEMII_PI_PROTOTYPE_URL=http://ai-prototype-runtime:4097
 
 usage() {
-  printf 'Usage: %s [--port N] [--android ACTION [ARGS] | --demo | --prepare-testing | --reset-testing SPACE | --check-testing-reset SPACE | --verify-testing [SPACE] | --prepare-testing-writable ACCOUNT | --reset-testing-writable ACCOUNT | --verify-testing-writable ACCOUNT | --backup [NEW_DIRECTORY] | --verify-backup DIRECTORY | --restore-backup-new DIRECTORY | --ai-prototype | --reset-demo [SCENARIO] | --reset-migration-demo | --list-demo-scenarios | --logs SERVICE | --test-ai-prototype | --test-ai-metadata | --remove-legacy-ai-data]\n' "$0"
+  printf 'Usage: %s [--port N] [--demo | --prepare-testing | --reset-testing SPACE | --check-testing-reset SPACE | --verify-testing [SPACE] | --prepare-testing-writable ACCOUNT | --reset-testing-writable ACCOUNT | --verify-testing-writable ACCOUNT | --backup [NEW_DIRECTORY] | --verify-backup DIRECTORY | --restore-backup-new DIRECTORY | --ai-prototype | --reset-demo [SCENARIO] | --reset-migration-demo | --list-demo-scenarios | --logs SERVICE | --test-ai-prototype | --test-ai-metadata | --remove-legacy-ai-data]\n' "$0"
   printf '  Isolated start: [--port N|auto] [--name NAME] [--no-auto-admin]\n'
   printf '  Manage: --name NAME [--logs SERVICE | --stop [--destroy-data --yes]]\n'
   printf '  Token: --name NAME [--show-setup-token | --rotate-setup-token | --show-admin-credentials]\n'

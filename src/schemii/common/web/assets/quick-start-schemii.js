@@ -4,9 +4,9 @@ const target = name => name ? ` data-quick-start-target="${name}"` : "";
 const icon = (name, label, action = "") => `<span class="qs-s-icon" data-qs-icon="${name}" title="${label}"${target(action)}>${ICONS[name]}</span>`;
 const field = (label, value, action = "", className = "") => `<span class="qs-s-field ${className}"${target(action)}><small>${label}</small><b>${value}</b></span>`;
 const button = (label, action = "", primary = false) => `<span class="qs-s-button${primary ? " primary" : ""}"${target(action)}>${label}</span>`;
-const top = (workspace, action = "") => `<header class="qs-s-top"><span class="qs-s-brand"><span class="qs-s-brand-mark"><i></i><i></i><i></i></span><strong>Schemii</strong></span><span class="qs-s-workspace">${workspace}</span><span class="qs-s-top-actions">${icon("add", "New workspace", action === "workspace" ? "new-workspace" : "")}${icon("database", "PostgreSQL connections", action === "connection" ? "connections" : "")}${icon("workspaces", "Workspaces")}${icon("refresh", "Refresh live catalog")}${icon("save", "Save layout")}</span></header>`;
+const top = (workspace, action = "") => `<header class="qs-s-top"><span class="qs-s-brand"><span class="qs-s-brand-mark"><i></i><i></i><i></i></span><strong>Schemii</strong></span><span class="qs-s-workspace">${workspace}</span><span class="qs-s-top-actions">${icon("database", "PostgreSQL connections", action === "connection" ? "connections" : "")}${icon("workspaces", "Workspaces", action === "workspace" ? "workspaces" : "")}${icon("add", "New workspace")}${icon("refresh", "Refresh live catalog")}${icon("save", "Save layout")}</span></header>`;
 const layers = (active = "Tables", actions = []) => `<nav class="qs-s-layers">${["Tables", "Views", "SQL"].map((label, index) => `<span class="${active === label ? "active " + label.toLowerCase() : ""}"${target(actions[index])}>${ICONS[label === "Tables" ? "tables" : label === "Views" ? "views" : "sql"]}${label}</span>`).join("")}</nav>`;
-const rail = items => `<aside class="qs-s-rail">${items.map(([iconName, label, action]) => icon(iconName, label, action)).join("")}</aside>`;
+const rail = items => items.length ? `<aside class="qs-s-rail">${items.map(([iconName, label, action]) => icon(iconName, label, action)).join("")}</aside>` : "";
 const shell = ({ workspace = "No workspace open", action, layer = "Tables", layerActions, tools = [], body = "", overlay = "", className = "" }) => `<div class="qs-s-app ${className}">${top(workspace, action)}<div class="qs-s-main">${layers(layer, layerActions)}${rail(tools)}<div class="qs-s-canvas">${body}</div>${overlay}</div></div>`;
 const miniDialog = (eyebrow, title, content, footer = "", extra = "") => `<section class="qs-s-dialog ${extra}"><header><small>${eyebrow}</small><strong>${title}</strong></header><div class="qs-s-dialog-body">${content}</div>${footer ? `<footer>${footer}</footer>` : ""}</section>`;
 const table = (name, rows, action = "", extra = "") => `<div class="qs-s-table ${extra}"${target(action)}><strong>${name}</strong>${rows.map(row => `<span>${row}</span>`).join("")}</div>`;
@@ -81,12 +81,12 @@ export const guide = {
     },
     {
       title: "Create the right workspace",
-      text: "New workspace starts with Local design · no database. Choose PostgreSQL-backed design, select Bookstore DB and the bookstore namespace, then Open database schema. The database comes from the connection and is read-only in the form.",
+      text: "Open Workspaces with the folder button in the top bar. Change the workspace type from Local design to PostgreSQL-backed design. Select Bookstore DB and the bookstore namespace, then choose Open database schema.",
       tip: "The included bookstore namespace already has customers, books, and book_catalog. Those existing objects make the next steps followable.",
       scene: workspaceScene,
       states: ["library", "postgres", "connection", "namespace", "opened"],
       actions: [
-        { target: "new-workspace", label: "New workspace", caption: "Open Workspaces from the top-bar plus button.", state: "library" },
+        { target: "workspaces", label: "Workspaces", caption: "Open the Workspaces folder to create a workspace.", state: "library" },
         { target: "workspace-type", label: "Workspace type", caption: "Choose PostgreSQL-backed design instead of the local default.", state: "postgres" },
         { target: "workspace-connection", label: "Connection", caption: "Select the saved connection; its database is shown automatically.", state: "connection" },
         { target: "workspace-namespace", label: "Namespace", caption: "Choose a namespace visible to that PostgreSQL role.", state: "namespace" },
@@ -98,12 +98,12 @@ export const guide = {
     },
     {
       title: "Create and inspect a table",
-      text: "Use Create table on the left rail to add wishlists alongside the existing customers table. Keep the initial id and name columns; add customer_id with type bigint, then Create table. Select wishlists to inspect the saved design.",
+      text: "In Tables, choose New table from the toolbar. Name it wishlists and keep the id and name columns. Add customer_id with type bigint, then select Create table. Select wishlists to inspect the saved design.",
       tip: "Wishlists exists only in the desired design until a migration is applied. Moving table cards saves their layout automatically.",
       scene: tableScene,
       states: ["form", "named", "column", "created", "inspector"],
       actions: [
-        { target: "create-table", label: "Create table", caption: "Open the Create table editor from the left tool rail.", state: "form" },
+        { target: "create-table", label: "New table", caption: "Choose the table icon in the toolbar. On phones, the toolbar is at the bottom.", state: "form" },
         { target: "table-name", label: "Table name", caption: "Name the new table wishlists.", state: "named" },
         { target: "add-column", label: "Add column", caption: "Add customer_id as bigint beside the initial id and name.", state: "column" },
         { target: "submit-table", label: "Create table", caption: "Save the desired table in this workspace.", state: "created" },
@@ -115,12 +115,12 @@ export const guide = {
     },
     {
       title: "Link wishlists and inspect existing rows",
-      text: "Choose Create relationship, select wishlists.customer_id, then the existing customers.id key. Review the mapping and actions, then Create relationship. Select customers to open its live rows; wishlists itself is still only a design.",
+      text: "Choose Relationship in Tables. Select wishlists.customer_id, then the existing customers.id key. Review the mapping and actions, then Create relationship. Select customers to open its live rows; wishlists itself is still only a design.",
       tip: "The banner tells you which column to select next. Live rows for wishlists require the migration in the last step.",
       scene: relationshipScene,
       states: ["tool", "foreign", "confirm", "linked", "inspector", "rows"],
       actions: [
-        { target: "relationship-tool", label: "Create relationship", caption: "Start relationship authoring from the left tool rail.", state: "tool" },
+        { target: "relationship-tool", label: "Relationship", caption: "Choose the relationship tool in Tables.", state: "tool" },
         { target: "foreign-key", label: "wishlists.customer_id", caption: "Choose the new table's foreign key column first.", state: "foreign" },
         { target: "referenced-key", label: "customers.id", caption: "Choose the referenced key to open the confirmation form.", state: "confirm" },
         { target: "save-relationship", label: "Create relationship", caption: "Review the column mapping and actions, then create the relationship.", state: "linked" },
@@ -133,13 +133,13 @@ export const guide = {
     },
     {
       title: "Browse views, then run SQL",
-      text: "The Tables, Views, and SQL selector is centered above the workspace. In Views, Browse views focuses the search field beside the already visible view list; choose book_catalog to inspect its definition. In SQL, write a query and use Run current statement for results.",
+      text: "Switch to Views. Choose Browse views to focus the search field, then select book_catalog to inspect its definition. Switch to SQL, write a query and choose Run to see the results.",
       tip: "SQL runs against the open PostgreSQL-backed workspace, so check its connection and query mode first.",
       scene: sqlScene,
       states: ["views", "browse", "definition", "sql", "results"],
       actions: [
         { target: "views-layer", label: "Views", caption: "Switch from Tables to the Views workspace.", state: "views" },
-        { target: "browse-views", label: "Browse views", caption: "Focus the search field in the visible view list.", state: "browse" },
+        { target: "browse-views", label: "Browse views", caption: "Jump to the view search field.", state: "browse" },
         { target: "view-item", label: "book_catalog", caption: "Select a view to read its definition.", state: "definition" },
         { target: "sql-layer", label: "SQL", caption: "Switch to the SQL workspace for the same target.", state: "sql" },
         { target: "run-statement", label: "Run current statement", caption: "Run the current query and inspect its retained result.", state: "results" },
@@ -155,7 +155,7 @@ export const guide = {
       scene: migrationScene,
       states: ["review", "refreshed", "expanded-table", "expanded", "confirm"],
       actions: [
-        { target: "review-migration", label: "Review migration", caption: "Open the review from the left tool rail.", state: "review" },
+        { target: "review-migration", label: "Review migration", caption: "Switch back to Tables, then choose Review migration. Use the arrows to reveal more tools on narrow screens.", state: "review" },
         { target: "refresh-review", label: "Refresh review", caption: "Recheck the current target before authorizing SQL.", state: "refreshed" },
         { target: "migration-table-change", label: "Create table change", caption: "Expand the table change to inspect its generated SQL.", state: "expanded-table" },
         { target: "migration-relationship-change", label: "Relationship change", caption: "Expand the relationship change to inspect its generated SQL.", state: "expanded" },

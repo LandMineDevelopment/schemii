@@ -14,6 +14,8 @@ const COLLECTION_KINDS = Object.freeze({
 const ENTITY_COLLECTIONS = new Set(Object.keys(COLLECTION_KINDS));
 
 function sameValue(left, right) {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") return false;
   return JSON.stringify(left) === JSON.stringify(right);
 }
 

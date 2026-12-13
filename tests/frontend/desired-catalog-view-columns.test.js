@@ -113,6 +113,7 @@ function appHarness(load, design = fixture()) {
   const container = new Element("div");
   const stories = [];
   const calls = [];
+  let signatures = 0;
   let harness;
   function render() {
     const result = renderObjects(container, state.catalog, elements.objectsSearch.value, () => {}, {
@@ -129,7 +130,8 @@ function appHarness(load, design = fixture()) {
     syncViewAnalysisSelection, desiredViewAnalysisContext, viewAnalysis, renderSelectedViewDetail,
     setObjectViewAnalysisUpdater: value => { updateObjectViewAnalysis = value; },
   })`, {
-    state, elements, allViews, createViewAnalysisCollection, viewAnalysisContextSignature,
+    state, elements, allViews, createViewAnalysisCollection,
+    viewAnalysisContextSignature(content) { signatures++; return viewAnalysisContextSignature(content); },
     isDesignWorkspace: () => Boolean(state.activeWorkspace),
     currentCatalogView: () => allViews(state.catalog).find(view => view.designId === state.selectedViewId) || null,
     api: {
@@ -149,7 +151,7 @@ function appHarness(load, design = fixture()) {
     render();
   }
   void harness.syncViewAnalysisSelection();
-  return { ...harness, state, elements, container, stories, calls, render, commit };
+  return { ...harness, state, elements, container, stories, calls, render, commit, signatures: () => signatures };
 }
 
 function row(harness, id) { return harness.container.children.find(node => node.dataset.changeObjectId === id); }
@@ -174,7 +176,7 @@ function historyPreviewHarness() {
     designChangeRevealTarget: targets => targets[0],
     focusChangedViewState: () => ({ designId: "view_totals" }),
     syncViewAnalysisSelection: () => analysis.promise,
-    cancelColumnAuthoring: () => {},
+    authoring: { cancelColumnAuthoring() {} },
     renderCatalogSurfaces: () => events.push("surface"),
     renderCatalogState: () => {},
     designChangePresentation: () => ({}),
@@ -231,6 +233,7 @@ test("ordinary and materialized browser summaries use the inspector's shared out
 
   harness.state.selectedViewId = "view_totals";
   await harness.syncViewAnalysisSelection();
+  assert.equal(harness.signatures(), 1, "selecting a view reuses the projected catalog context");
   harness.renderSelectedViewDetail();
   assert.equal(storyOutputs(harness), outputs);
   assert.equal(harness.calls.length, 2);

@@ -8,9 +8,9 @@ function fixtures() {
     definition: { root: 'person', nodes: [{ id: 'person', table: 'personnel', label: 'Personnel' }], edges: [], scopes: [{ id: 'organization', label: 'Organization', kind: 'required', alternatives: [{ id: 'choose', label: 'Choose organization', inputs: [{ id: 'org', label: 'Root organization', type: 'text' }], conditions: [{ table: 'person', column: 'org', operator: 'eq', parameterId: 'org' }] }] }] }, explore: { fields: [], selections: {} } };
   const tile = { id: 'positions', title: 'Positions by org', kind: 'bar', dimensions: [field('org')], measures: [field('id', 'count')], detailFields: [field('id'), field('name')], reportFilters: [], selections: {}, limit: 2 };
   const dashboard = { id: dashboardId, revision: 1, modelId, modelRevision: 1, name: 'Workforce overview', optionalFilters: [], selections: { organization: { alternativeId: 'choose', values: { org: 'HQ' } } }, tiles: [tile] };
-  return { model, dashboard, catalog: { tables: [{ name: 'personnel', columns: [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }, { name: 'org', dataType: 'text' }, { name: 'hired_at', dataType: 'date' }] }], relationships: [] } };
+  return { model, dashboard, catalog: { connectionId: model.connectionId, connectionRevision: 1, tables: [{ name: 'personnel', columns: [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }, { name: 'org', dataType: 'text' }, { name: 'hired_at', dataType: 'date' }] }], relationships: [] } };
 }
-async function mock(page, { emptySlicers = false, chartTypes = false, manyBars = false, aggregationWarning = false, manyRows = false, modelRevision = 1, optionalFilter = false, capped = false, streamError = false, emptyRows = false, multidimensional = false, jsonCells = false } = {}) {
+async function mock(page, { permissions = { edit: true, export: true, drill: true }, emptySlicers = false, chartTypes = false, manyBars = false, aggregationWarning = false, manyRows = false, modelRevision = 1, optionalFilter = false, capped = false, streamError = false, emptyRows = false, multidimensional = false, jsonCells = false } = {}) {
   const fixture = fixtures();
   fixture.model.revision = modelRevision;
   if (jsonCells) {
@@ -32,8 +32,9 @@ async function mock(page, { emptySlicers = false, chartTypes = false, manyBars =
     ...fixture.dashboard.tiles[0], id: kind, kind, title: `${kind} grouped`, dimensions: [field('org'), field('name')],
   }));
   if (manyBars) fixture.dashboard.tiles[0].limit = 20;
+  const salesReport = manyRows === 'sales' || manyRows === 'wide-sales';
   if (manyRows) {
-    fixture.dashboard.tiles[0].kind = 'aggregate';
+    fixture.dashboard.tiles[0].kind = salesReport ? 'detail' : 'aggregate';
     fixture.dashboard.tiles[0].limit = 20;
   }
   function framesFor(tiles, selection) {
@@ -54,6 +55,12 @@ async function mock(page, { emptySlicers = false, chartTypes = false, manyBars =
     return frames.map(frame => JSON.stringify(frame)).join('\n') + '\n';
   }
   function dataFor(tile, drill) {
+    if (salesReport) return {
+      rows: Array.from({ length: 500 }, (_, index) => manyRows === 'wide-sales'
+        ? [index + 1, index < 100 ? 'NorthwesternTerritory'.repeat(4) : 'east', index + 1]
+        : [index + 1, 'east', 500 - index]),
+      columns: [{ name: 'Sales.id', dataType: 'integer' }, { name: 'Sales.region', dataType: 'text' }, { name: 'Sales.amount', dataType: 'integer' }],
+    };
     if (jsonCells) return { rows: [[{ a: 1 }, [1, 2], 'A,"B"\nC']], columns: [{ name: 'payload', dataType: 'jsonb' }, { name: 'items', dataType: 'jsonb' }, { name: 'note', dataType: 'text' }], size: tile.limit };
     return drill || tile.kind === 'detail' ? { rows: [[1, 'Alex'], [2, 'Blake'], [3, 'Casey']], columns: [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }], size: tile.limit }
       : multidimensional ? { rows: multidimensional === 'wide' ? Array.from({ length: 150 }, (_, index) => [index, 'Group', index + 1]) : multidimensional === 'many' ? Array.from({ length: 150 }, (_, index) => ['HQ', `Person ${index}`, index + 1]) : [['Branch', 'Alex', 2], ['Branch', 'Blake', 3], ['HQ', 'Alex', 4], ['Remote', 'Alex', 1], ['Remote', 'Blake', 5]], columns: [{ name: 'org', dataType: 'text' }, { name: 'name', dataType: 'text' }, { name: 'COUNT id', dataType: 'bigint' }] }
@@ -65,7 +72,7 @@ async function mock(page, { emptySlicers = false, chartTypes = false, manyBars =
     const request = route.request(), url = new URL(request.url()), body = request.headers()['content-type']?.includes('application/x-www-form-urlencoded') ? JSON.parse(new URLSearchParams(request.postData()).get('payload')) : request.postDataJSON();
     let response;
     if (url.pathname.startsWith('/api/v1/auth/')) { await route.fallback(); return; }
-    if (url.pathname === `/api/v1/schemer/dashboards/${dashboardId}/context`) response = { model: fixture.model, catalog: fixture.catalog, permissions: { edit: true, export: true, drill: true } };
+    if (url.pathname === `/api/v1/schemer/dashboards/${dashboardId}/context`) response = { dashboard: fixture.dashboard, model: fixture.model, catalog: fixture.catalog, permissions };
     else if (url.pathname === '/api/v1/schemoo/models') response = { models: [fixture.model] };
     else if (url.pathname === `/api/v1/schemoo/models/${modelId}`) response = fixture.model;
     else if (url.pathname === '/api/v1/schemoo/catalog') response = fixture.catalog;
@@ -87,6 +94,9 @@ async function mock(page, { emptySlicers = false, chartTypes = false, manyBars =
         await route.fulfill({ status: 200, contentType: 'application/x-ndjson', body: framesFor([tile], body.selection) }); return;
       }
     } else response = {};
+    if (url.searchParams.get('summary') === 'true') {
+      response.dashboards = response.dashboards.map(({ id, name, tiles }) => ({ id, name, tileCount: tiles.length }));
+    }
     await route.fulfill({ status: 200, json: response });
   });
   return { fixture, requests, errors };
@@ -148,6 +158,32 @@ test('searchable tile fields and footer stay connected and reachable at phone an
   }
 });
 
+test('short landscape editors keep fields and validation actions reachable', async ({ page }) => {
+  await mock(page);
+  await page.goto('/schemer');
+  await expect(page.locator('.tile-status')).toContainText('2 groups');
+  for (const [width, height] of [[667, 375], [568, 320]]) {
+    await page.setViewportSize({ width, height });
+    for (const trigger of ['#add-tile', '#create-dashboard']) {
+      await page.locator(trigger).click();
+      const dialog = page.getByRole('dialog');
+      const submit = dialog.locator('footer .primary');
+      await submit.click();
+      await expect(dialog.getByRole('alert')).not.toBeEmpty();
+      // Browser automation can scroll overflow:hidden, even when touch users cannot.
+      expect(await dialog.evaluate(node => node.scrollHeight <= node.clientHeight
+        || ['auto', 'scroll'].includes(getComputedStyle(node).overflowY))).toBe(true);
+      for (const control of await dialog.locator('input, [role=alert], footer button').all()) {
+        await control.scrollIntoViewIfNeeded();
+        await expect(control).toBeInViewport({ ratio: 0.98 });
+      }
+      if (trigger === '#add-tile') page.once('dialog', confirmation => confirmation.accept());
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+    }
+  }
+});
+
 test('refresh checks for a Schemoo model update before it reruns dashboard queries', async ({ page }) => {
   const { fixture, requests, errors } = await mock(page);
   await page.goto('/schemer');
@@ -181,13 +217,24 @@ test('dashboards without configured filters still expose filter configuration', 
 test('a failed model reload hides the previous applied filter summary', async ({ page }) => {
   const { errors } = await mock(page);
   await page.goto('/schemer');
-  await expect(page.locator('#filter-summary')).toContainText('Organization: HQ');
-  await page.route(`**/api/v1/schemer/dashboards/${dashboardId}/context`, route => route.fulfill({ status: 503, json: { error: { message: 'Model unavailable' } } }));
+  const summary = page.locator('#filter-summary');
+  const panel = page.locator('#slicer-panel');
+  const toggle = page.locator('#toggle-dashboard-filters');
+  await expect(summary).toContainText('Organization: HQ');
+  await page.getByRole('button', { name: 'Filters', exact: true }).click();
+  await expect(panel).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+
+  await page.route(`**/api/v1/schemer/dashboards/${dashboardId}/context?includeDashboard=true`, route => route.fulfill({
+    status: 503, json: { error: { message: 'Model unavailable' } },
+  }));
   await page.locator('.dashboard-link').click();
-  await expect(page.locator('#tile-grid')).toContainText('The source model could not be loaded');
-  await expect(page.locator('#filter-summary')).toBeHidden();
-  await expect(page.locator('#slicer-panel')).toBeHidden();
-  await expect(page.getByRole('button', { name: 'Filters', exact: true })).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('#notice')).toContainText('The source model could not be loaded. Model unavailable');
+  await expect(summary).toBeHidden();
+  await expect(summary).toBeEmpty();
+  await expect(panel).toBeHidden();
+  await expect(toggle).toBeHidden();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   expect(errors).toEqual([]);
 });
 
@@ -252,12 +299,14 @@ test('dashboard creators expose optional model filters and viewers explicitly ac
   expect(errors).toEqual([]);
 });
 
-test('square tiles expand into chart, SQL, and correctly filtered paged detail rows', async ({ page }) => {
+test('report tiles expand into chart, SQL, and correctly filtered paged detail rows', async ({ page }) => {
   const { requests, errors } = await mock(page);
   await page.goto('/schemer');
   const tile = page.locator('.analytics-tile');
   await expect(tile).toContainText('2 groups');
-  const box = await tile.boundingBox(); expect(Math.abs(box.width - box.height)).toBeLessThan(2);
+  const box = await tile.boundingBox();
+  expect(box.width).toBeGreaterThan(280);
+  expect((await tile.locator('.tile-body').boundingBox()).height).toBeGreaterThan(120);
   await tile.getByRole('heading', { name: 'Positions by org' }).click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true }); await expect(expanded).toBeVisible();
   await expanded.getByRole('button', { name: 'HQ: 3. View records', exact: true }).click();
@@ -282,6 +331,63 @@ test('square tiles expand into chart, SQL, and correctly filtered paged detail r
   expect(errors).toEqual([]);
 });
 
+test('dashboard dialogs update local validation without hiding save failures and label duplication correctly', async ({ page }) => {
+  const { errors } = await mock(page);
+  await page.goto('/schemer');
+  await expect(page.locator('.tile-status')).toContainText('2 groups');
+  await page.locator('#create-dashboard').click();
+  const create = page.getByRole('dialog', { name: 'Create dashboard' });
+  const submit = create.getByRole('button', { name: 'Create dashboard' });
+  const name = create.getByRole('textbox', { name: 'Dashboard name' });
+  const feedback = create.locator('[role=alert]');
+  await submit.click();
+  await expect(feedback).toHaveText('Enter a name and choose a model.');
+  await name.fill('New dashboard');
+  await expect(feedback).toHaveText('Choose a model.');
+  await create.getByRole('combobox', { name: 'Schemoo model' }).click();
+  await page.getByRole('option', { name: 'Workforce', exact: true }).click();
+  await expect(feedback).toBeEmpty();
+
+  await page.route('**/api/v1/schemer/dashboards', route => route.fulfill({
+    status: 409, json: { error: { message: 'The model changed. Try again.' } },
+  }));
+  await submit.click();
+  await expect(feedback).toHaveText('The model changed. Try again.');
+  await name.fill('Edited draft');
+  await expect(feedback).toHaveText('The model changed. Try again.');
+  await page.keyboard.press('Escape');
+
+  await page.locator('#duplicate-dashboard').click();
+  const duplicate = page.getByRole('dialog', { name: 'Duplicate dashboard' });
+  await expect(duplicate.getByRole('heading')).toHaveText('Duplicate dashboard');
+  await expect(duplicate.getByRole('button', { name: 'Duplicate dashboard' })).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+test('tile editor replaces chart requirements when switching to a detail report', async ({ page, isMobile }) => {
+  const { errors } = await mock(page);
+  await page.goto('/schemer');
+  await page.locator('#add-tile').click();
+  const editor = page.getByRole('dialog', { name: 'Configure analytics tile' });
+  const feedback = editor.locator('[role=alert]');
+  await editor.getByRole('button', { name: 'Apply & run' }).click();
+  await expect(feedback).toContainText('Choose at least one dimension');
+  if (isMobile) {
+    const message = await feedback.boundingBox();
+    const cancel = await editor.getByRole('button', { name: 'Cancel' }).boundingBox();
+    expect(message.y + message.height).toBeLessThanOrEqual(cancel.y);
+  }
+  await editor.getByRole('combobox', { name: 'Analytics view', exact: true }).click();
+  await page.getByRole('option', { name: 'Detail report', exact: true }).click();
+  await expect(feedback).toHaveText('Name this tile. Choose at least one detail column.');
+  await editor.getByRole('textbox', { name: 'Tile title' }).fill('Personnel details');
+  await expect(feedback).toHaveText('Choose at least one detail column.');
+  await editor.getByRole('combobox', { name: 'Add detail columns' }).fill('org');
+  await page.getByRole('option', { name: 'Personnel · org', exact: true }).click();
+  await expect(feedback).toBeEmpty();
+  expect(errors).toEqual([]);
+});
+
 test('required slicers gate every tile and tile editor validates dimensions before saving', async ({ page }) => {
   const { requests, errors } = await mock(page, { emptySlicers: true });
   await page.goto('/schemer'); await expect(page.locator('.analytics-tile')).toBeVisible();
@@ -296,6 +402,7 @@ test('required slicers gate every tile and tile editor validates dimensions befo
   await expect(editor.getByRole('alert')).toContainText('Choose at least one dimension');
   await editor.getByRole('combobox', { name: 'Add dimensions', exact: true }).fill('org');
   await page.getByRole('option', { name: 'Personnel · org', exact: true }).click();
+  await expect(editor.locator('[role=alert]')).toBeEmpty();
   await editor.getByRole('textbox', { name: 'Tile title', exact: true }).fill('Manager positions');
   await editor.getByRole('button', { name: 'Apply & run' }).click();
   await expect(editor).toHaveCount(0); await expect(page.locator('.analytics-tile')).toContainText('Manager positions');
@@ -310,18 +417,38 @@ test('date dimensions offer inline grouping and retain saved year settings', asy
   const editor = page.getByRole('dialog', { name: 'Configure analytics tile' });
   await expect(editor.getByRole('tab', { name: 'Time analysis', exact: true })).toHaveCount(0);
   await expect(editor.getByRole('combobox', { name: 'Dimension 1 group by', exact: true })).toHaveCount(0);
+  const feedback = editor.locator('[role=alert]');
+  await editor.getByRole('combobox', { name: 'Add dimensions', exact: true }).fill('org');
+  await page.getByRole('option', { name: 'Personnel · org', exact: true }).click();
+  await expect(feedback).toContainText('That output is already selected.');
   await editor.getByRole('button', { name: 'Remove Dimensions 1', exact: true }).click();
   await editor.getByRole('combobox', { name: 'Add dimensions', exact: true }).fill('hired');
   await page.getByRole('option', { name: 'Personnel · hired_at', exact: true }).click();
   const grouping = editor.getByRole('combobox', { name: 'Dimension 1 group by', exact: true });
   await expect(grouping).toHaveValue('Exact date / time');
+  await expect(feedback).toBeEmpty();
+  const viewport = page.viewportSize();
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await grouping.evaluate(input => {
+      const row = input.closest('.field-output');
+      return input.scrollWidth <= input.clientWidth && row.scrollWidth <= row.clientWidth;
+    })).toBe(true);
+  }
+  await page.setViewportSize(viewport);
   await grouping.click();
   await page.getByRole('option', { name: 'Month', exact: true }).click();
   await expect(grouping).toHaveValue('Month');
   await grouping.click();
   await page.getByRole('option', { name: 'Year', exact: true }).click();
   await editor.getByText('Date grouping options', { exact: true }).click();
-  await expect(editor.getByRole('textbox', { name: 'Time zone', exact: true })).toHaveValue('UTC');
+  const timezone = editor.getByRole('textbox', { name: 'Time zone', exact: true });
+  await expect(timezone).toHaveValue('UTC');
+  await timezone.fill('Invalid/Zone');
+  await editor.getByRole('button', { name: 'Apply & run' }).click();
+  await expect(feedback).toContainText('Enter a valid time zone');
+  await timezone.fill('UTC');
+  await expect(feedback).toBeEmpty();
   await editor.getByRole('button', { name: 'Apply & run' }).click();
   await expect(editor).toHaveCount(0);
   expect(fixture.dashboard.tiles[0].dimensions).toEqual([field('hired_at')]);
@@ -357,10 +484,12 @@ test('removing a grouped date clears its time settings', async ({ page }) => {
 });
 
 test('every tile editor explains bounded streaming without an ineffective batch control', async ({ page }) => {
-  const { fixture, errors } = await mock(page, { chartTypes: true });
+  const { fixture, errors, requests } = await mock(page, { chartTypes: true });
   await page.goto('/schemer');
   await expect(page.locator('.analytics-tile')).toHaveCount(6);
 
+  await expect(page.locator('.tile-status').filter({ hasText: 'complete' })).toHaveCount(6);
+  const initial = requests.length;
   for (const tile of [...fixture.dashboard.tiles]) {
     await page.getByRole('button', { name: `Edit ${tile.title}`, exact: true }).click();
     const editor = page.getByRole('dialog', { name: 'Configure analytics tile' });
@@ -377,11 +506,12 @@ test('every tile editor explains bounded streaming without an ineffective batch 
     const saved = fixture.dashboard.tiles.find(saved => saved.id === tile.id);
     expect(saved.title).toBe(`${tile.title} updated`);
     expect(saved.limit).toBe(tile.limit);
+    expect(requests).toHaveLength(initial);
   }
   expect(errors).toEqual([]);
 });
 
-test('all supported tile views render in a responsive square grid', async ({ page }, testInfo) => {
+test('all supported tile views render in a responsive report grid', async ({ page }, testInfo) => {
   const { errors } = await mock(page, { chartTypes: true });
   await page.goto('/schemer');
   await expect(page.locator('.analytics-tile')).toHaveCount(6);
@@ -389,12 +519,32 @@ test('all supported tile views render in a responsive square grid', async ({ pag
   await expect(page.locator('.tile-status').filter({ hasText: 'Running' })).toHaveCount(0);
   await expect(page.locator('.tile-error')).toHaveCount(0);
   await expect(page.locator('.line-chart')).toHaveCount(1); await expect(page.locator('.donut-chart')).toHaveCount(1);
-  for (const tile of await page.locator('.analytics-tile').all()) { const box = await tile.boundingBox(); expect(Math.abs(box.width - box.height)).toBeLessThan(2); }
+  for (const tile of await page.locator('.analytics-tile').all()) {
+    expect((await tile.boundingBox()).width).toBeGreaterThan(220);
+    expect((await tile.locator('.tile-body').boundingBox()).height).toBeGreaterThan(120);
+  }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath('dashboard.png'), fullPage: true });
   expect(errors).toEqual([]);
 });
 
+
+test('read-only charts keep a keyboard scroll stop between Close and the pane title', async ({ page }) => {
+  await mock(page, { manyBars: true, permissions: { edit: false, export: false, drill: false } });
+  await page.goto('/schemer');
+  await expect(page.locator('.tile-status')).toContainText('500 groups');
+  await page.locator('.analytics-tile').getByRole('heading').click();
+  const dialog = page.locator('.expanded-dialog');
+  const chart = dialog.getByRole('region', { name: 'Positions by org results' });
+  await dialog.getByRole('button', { name: 'Close expanded tile' }).press('Tab');
+  await expect(chart).toBeFocused();
+  await page.keyboard.press('PageDown');
+  await expect.poll(() => chart.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+  await page.keyboard.press('Tab');
+  await expect(dialog.locator('.pane-title').first()).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(chart).toBeFocused();
+});
 
 test('500-bar chart arrives eagerly and expanded views reuse every cached group', async ({ page }) => {
   const { requests, errors } = await mock(page, { manyBars: true });
@@ -406,7 +556,12 @@ test('500-bar chart arrives eagerly and expanded views reuse every cached group'
   await tile.getByRole('heading').click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
   await expect(expanded.locator('.viewer-status').first()).toContainText('500 groups');
-  await expanded.locator('.expanded-chart-body').evaluate(node => { node.scrollTop = node.scrollHeight; });
+  const marks = expanded.locator('.drill-mark');
+  await expect(expanded.locator('.expanded-chart-body[tabindex="0"], .drill-mark[tabindex="0"]')).toHaveCount(1);
+  await marks.first().press('End');
+  await expect(marks.last()).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await expect(marks.nth(498)).toBeFocused();
   await expanded.getByRole('button', { name: 'Close expanded tile' }).click();
   await expect(tile.locator('.tile-status')).toContainText('500 groups');
   expect(requests).toHaveLength(1);
@@ -429,6 +584,55 @@ test('aggregation warnings leave results usable without acknowledgement', async 
   expect(errors).toEqual([]);
 });
 
+test('sorting a narrow report keeps the active column visible and resets to the first row', async ({ page }) => {
+  await mock(page, { manyRows: 'sales' });
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto('/schemer');
+  const grid = page.locator('.analytics-tile .virtual-result-grid');
+  const sort = grid.getByRole('button', { name: 'Sort by Sales.amount' });
+  await expect(sort).toBeVisible();
+  for (const heading of await grid.locator('.sort-column strong').all()) {
+    expect(await heading.evaluate(node => node.clientHeight <= Math.ceil(parseFloat(getComputedStyle(node).lineHeight)))).toBe(true);
+  }
+  for (const [direction, first] of [['ascending', '1'], ['descending', '500']]) {
+    await grid.evaluate(node => { node.scrollTop = node.scrollHeight; node.scrollLeft = node.scrollWidth; });
+    await expect(grid.locator('tr[data-display-index="499"]')).toBeVisible();
+    const left = await grid.evaluate(node => node.scrollLeft);
+    expect(left).toBeGreaterThan(0);
+    await sort.click();
+    await expect(sort.locator('..')).toHaveAttribute('aria-sort', direction);
+    await expect(sort).toBeInViewport({ ratio: 0.98 });
+    expect(await grid.evaluate(node => [node.scrollLeft, node.scrollTop])).toEqual([left, 0]);
+    await expect(grid.locator('tr[data-display-index="0"] td').last()).toHaveText(first);
+  }
+  await grid.locator('tr[data-display-index="0"] td').last().press('Control+End');
+  await expect(grid.locator('tr[data-display-index="499"] td').last()).toBeFocused();
+  await page.keyboard.press('Control+Home');
+  await expect(grid.locator('tr[data-display-index="0"] td').first()).toBeFocused();
+});
+
+test('sorting keeps the active column in view when the newly visible rows are wider', async ({ page }) => {
+  await mock(page, { manyRows: 'wide-sales' });
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto('/schemer');
+  const grid = page.locator('.analytics-tile .virtual-result-grid');
+  const sort = grid.getByRole('button', { name: 'Sort by Sales.amount' });
+  await expect(sort).toBeVisible();
+  await grid.scrollIntoViewIfNeeded();
+  await grid.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  await expect(grid.locator('tr[data-display-index="499"]')).toBeVisible();
+  const left = await grid.evaluate(node => { node.scrollLeft = node.scrollWidth; return node.scrollLeft; });
+  await expect(sort).toBeInViewport({ ratio: 0.98 });
+  const pagePosition = await page.evaluate(() => [scrollX, scrollY]);
+  await sort.click();
+  await expect(sort.locator('..')).toHaveAttribute('aria-sort', 'ascending');
+  await expect(grid.locator('tr[data-display-index="0"] td').last()).toHaveText('1');
+  await expect(sort).toBeInViewport({ ratio: 0.98 });
+  expect(await grid.evaluate(node => node.scrollLeft)).toBeGreaterThan(left);
+  expect(await grid.evaluate(node => node.scrollTop)).toBe(0);
+  expect(await page.evaluate(() => [scrollX, scrollY])).toEqual(pagePosition);
+});
+
 test('row reports arrive without scrolling and reuse all cached rows when expanded', async ({ page }) => {
   const { requests, errors } = await mock(page, { manyRows: true });
   await page.goto('/schemer');
@@ -436,11 +640,20 @@ test('row reports arrive without scrolling and reuse all cached rows when expand
   const grid = tile.locator('.data-grid-viewport');
   await expect(tile.locator('.tile-status')).toContainText('500 groups');
   await expect(grid.locator('tr[data-result-index]').first()).toContainText('Organization 1');
+  const retained = await grid.evaluate(node => {
+    const row = node.querySelector('[data-display-index="42"]');
+    row.cells[1].focus({ preventScroll: true });
+    node.scrollTop = 34 * 24;
+    node.dispatchEvent(new Event('scroll'));
+    return row.isConnected && document.activeElement === row.cells[1]
+      && row.getAttribute('aria-rowindex') === '44' && node.querySelectorAll('td[tabindex="0"]').length === 1;
+  });
+  expect(retained).toBe(true);
   await grid.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
   await expect(grid.locator('tr[data-result-index]').last()).toContainText('Organization 500');
   await tile.getByRole('heading', { name: 'Positions by org' }).click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
-  await expect(expanded.locator('.viewer-status').first()).toContainText('500 rows');
+  await expect(expanded.locator('.viewer-status').first()).toContainText('500 groups');
   expect(requests).toHaveLength(1);
   await expect(expanded.getByRole('button', { name: 'Next', exact: true })).toHaveCount(0);
   expect(errors).toEqual([]);
@@ -481,11 +694,16 @@ test('incoming rows show a bottom loading indicator and keep arriving without sc
   await expect(tile.locator('.stream-progress.is-loading')).toBeVisible();
   await tile.getByRole('heading').click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
-  await expect(expanded.locator('.viewer-status').first()).toContainText('20 rows');
+  await expect(expanded.locator('.viewer-status').first()).toContainText('20 groups cached · Loading');
   await expect(expanded.locator('.stream-progress.is-loading')).toBeVisible();
   expect(requests).toHaveLength(1);
+  const first = expanded.locator('tr[data-result-index="0"] td').first();
+  await first.focus();
+  await expect(expanded.locator('.sort-column')).toHaveCount(0);
   await page.evaluate(() => window.finishReportStream());
-  await expect(expanded.locator('.viewer-status').first()).toContainText('500 rows');
+  await expect(expanded.locator('.viewer-status').first()).toContainText('500 groups');
+  await expect(first).toBeFocused();
+  await expect(expanded.locator('.sort-column')).toHaveCount(2);
   expect(await expanded.locator('tr[data-result-index]').count()).toBeLessThanOrEqual(100);
   await expect(expanded.locator('.stream-progress.is-loading')).toHaveCount(0);
   await expanded.getByRole('button', { name: 'Close expanded tile' }).click();
@@ -502,7 +720,7 @@ test('capped previews explain the limit and offer a full-result file download', 
   await expect(tile.locator('.tile-status')).toContainText('40 groups');
   await tile.getByRole('heading').click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
-  await expect(expanded).toContainText('Preview limit reached');
+  await expect(expanded.locator('.viewer-status').first()).toContainText('Preview limit reached');
   const downloadEvent = new Promise(resolve => {
     page.once('download', resolve);
     page.context().once('page', popup => popup.once('download', resolve));
@@ -518,7 +736,7 @@ test('cached CSV browser download preserves JSON object and array cells', async 
   const { errors } = await mock(page, { jsonCells: true });
   await page.goto('/schemer');
   const tile = page.locator('.analytics-tile');
-  await expect(tile.locator('.tile-status')).toContainText('1 rows cached');
+  await expect(tile.locator('.tile-status')).toContainText('1 row cached');
   await tile.getByRole('heading', { name: 'Positions by org' }).click();
   const expanded = page.getByRole('dialog', { name: 'Positions by org', exact: true });
   await expect(expanded.getByRole('button', { name: 'Export cached rows as CSV' })).toBeVisible();
@@ -689,13 +907,129 @@ test('large dimension legends scroll while compact plots stay visible and result
     if (kind === 'donut') {
       await tile.locator('.tile-body').evaluate(node => { node.scrollTop = node.scrollHeight; });
       const legend = await tile.locator('.donut-legend').boundingBox();
-      const status = await tile.locator('.stream-progress').boundingBox();
+      const status = await tile.locator('.tile-footer').boundingBox();
       expect(status.y).toBeGreaterThanOrEqual(legend.y + legend.height);
     }
   }
   expect(errors).toEqual([]);
 });
 
+
+test('dashboard strip reveals a created or renamed report and preserves manual scrolling on refresh', async ({ page }) => {
+  const { fixture } = await mock(page);
+  fixture.dashboard.name = 'Quarterly sales with detailed metrics';
+  const id = `dashboard_${'c'.repeat(32)}`;
+  const second = { ...fixture.dashboard, id, tiles: [] };
+  const save = route => {
+    second.name = route.request().postDataJSON().name;
+    return route.fulfill({ json: second });
+  };
+  await page.route('**/api/v1/schemer/dashboards', save);
+  await page.route(`**/api/v1/schemer/dashboards/${id}`, save);
+  await page.route(`**/api/v1/schemer/dashboards/${id}/context?*`, route => route.fulfill({
+    json: { dashboard: second, model: fixture.model, catalog: fixture.catalog, permissions: { edit: true } },
+  }));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/schemer');
+  const list = page.locator('#dashboard-list');
+  const selected = list.locator('[aria-current=page]');
+  await expect(selected).toHaveText(/Quarterly sales/);
+  await page.locator('#create-dashboard').click();
+  const create = page.getByRole('dialog', { name: 'Create dashboard' });
+  await create.getByRole('textbox', { name: 'Dashboard name' }).fill('Sales');
+  await create.getByRole('combobox', { name: 'Schemoo model' }).click();
+  await page.getByRole('option', { name: 'Workforce', exact: true }).click();
+  await create.getByRole('button', { name: 'Create dashboard' }).click();
+  await expect(selected.locator('strong')).toHaveText('Sales');
+  await expect(selected).toBeInViewport({ ratio: 0.98 });
+
+  await list.evaluate(node => { node.scrollLeft = 0; });
+  await page.locator('#refresh-dashboard').click();
+  await expect(page.locator('#refresh-dashboard')).toBeEnabled();
+  expect(await list.evaluate(node => node.scrollLeft)).toBe(0);
+  await page.locator('#rename-dashboard').click();
+  const rename = page.getByRole('dialog', { name: 'Rename dashboard' });
+  await rename.getByRole('textbox', { name: 'Dashboard name' }).fill('Sales trends by territory');
+  await rename.getByRole('button', { name: 'Save name' }).click();
+  await expect(selected.locator('strong')).toHaveText('Sales trends by territory');
+  await expect(selected).toBeInViewport({ ratio: 0.98 });
+  await list.getByRole('button', { name: /Quarterly sales/ }).press('Enter');
+  await expect(selected).toHaveText(/Quarterly sales/);
+  await expect(selected).toBeInViewport({ ratio: 0.98 });
+  await list.getByRole('button', { name: /Sales trends/ }).click();
+  await expect(selected).toHaveText(/Sales trends/);
+  await expect(selected).toBeInViewport({ ratio: 0.98 });
+  expect(await page.evaluate(() => window.scrollX)).toBe(0);
+});
+
+test('long dashboard and KPI titles leave the value and measure visible on phones and tablets', async ({ page }) => {
+  const { fixture } = await mock(page, { chartTypes: true });
+  fixture.dashboard.name = `Quarterly sales ${'0123456789abcdef'.repeat(2)}`;
+  fixture.dashboard.tiles.find(tile => tile.kind === 'kpi').title = 'UninterruptedTitle'.repeat(6);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto('/schemer');
+  const kpi = page.locator('.analytics-tile .kpi-value');
+  await expect(kpi.locator('strong')).toHaveText('3');
+  await expect(kpi.locator('span')).toHaveText('COUNT id');
+  const library = page.locator('#dashboard-list');
+  await expect(library.locator('.dashboard-link')).toHaveCount(1);
+  expect(await library.evaluate(list => list.scrollWidth <= list.clientWidth)).toBe(true);
+  const tile = page.locator('.analytics-tile[data-kind=kpi]');
+  for (const width of [320, 768, 836, 844]) {
+    await page.setViewportSize({ width, height: 568 });
+    if (width >= 768) {
+      const heading = await page.locator('.dashboard-heading').evaluate(header => {
+        const title = header.querySelector('h1');
+        const tools = header.querySelector('.dashboard-tools').getBoundingClientRect();
+        return {
+          lines: Math.round(title.getBoundingClientRect().height / parseFloat(getComputedStyle(title).lineHeight)),
+          actionsBelow: tools.top >= title.getBoundingClientRect().bottom,
+          overflow: header.scrollWidth - header.clientWidth,
+        };
+      });
+      expect(heading).toEqual({ lines: 1, actionsBelow: true, overflow: 0 });
+    }
+    const body = await tile.locator('.tile-body').boundingBox();
+    for (const text of await kpi.locator('strong, span').all()) {
+      const box = await text.boundingBox();
+      expect(box.y).toBeGreaterThanOrEqual(body.y);
+      expect(box.y + box.height).toBeLessThanOrEqual(body.y + body.height);
+    }
+    const footer = await tile.locator('.tile-footer').boundingBox();
+    const card = await tile.boundingBox();
+    expect(footer.y + footer.height).toBeLessThanOrEqual(card.y + card.height);
+  }
+});
+
+test('sparse line charts fit both endpoints and keep round markers and unscaled text on resize', async ({ page }) => {
+  await mock(page, { chartTypes: true });
+  await page.goto('/schemer');
+  const tile = page.locator('.analytics-tile[data-kind=line]');
+  await expect(tile.locator('.line-chart circle')).toHaveCount(2);
+  await tile.getByRole('heading').click();
+  const chart = page.locator('.expanded-chart-body .line-chart');
+  await expect(chart.locator('circle')).toHaveCount(2);
+  for (const width of [2048, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const bounds = await chart.evaluate(svg => {
+      const body = svg.closest('.expanded-chart-body');
+      const { a, d } = svg.querySelector('text').getScreenCTM();
+      return {
+        overflow: body.scrollWidth - body.clientWidth,
+        textScale: [a, d],
+        circles: [...svg.querySelectorAll('circle')].map(point => point.getBoundingClientRect().toJSON()),
+        pane: body.getBoundingClientRect().toJSON(),
+      };
+    });
+    expect(bounds.overflow).toBe(0);
+    expect(bounds.textScale).toEqual([1, 1]);
+    for (const point of bounds.circles) {
+      expect(point.width).toBeCloseTo(point.height);
+      expect(point.left).toBeGreaterThanOrEqual(bounds.pane.left);
+      expect(point.right).toBeLessThanOrEqual(bounds.pane.right);
+    }
+  }
+});
 
 test('wide line axes keep their first points visible before horizontal scrolling', async ({ page }) => {
   await mock(page, { multidimensional: 'wide' });
@@ -723,7 +1057,7 @@ test('bars cluster under one dimension with consistent colors and regroup withou
     if (byKey.has(key)) expect(color).toBe(byKey.get(key));
     else byKey.set(key, color);
   }
-  expect(new Set(byKey.values()).size).toBe(2);
+  expect([...byKey.values()]).toEqual(['rgb(101, 169, 255)', 'rgb(244, 185, 66)']);
   await tile.getByRole('heading').click();
   const expanded = page.getByRole('dialog', { name: 'bar grouped', exact: true });
   const before = requests.length;

@@ -421,7 +421,7 @@ def test_system_inspection_joins_routes_services_repositories_and_gateway_calls(
             next(
                 object_id
                 for object_id, item in objects.items()
-                if item["qualname"] == "PsycopgPostgresGateway.introspect"
+                if item["qualname"] == "PsycopgPostgresGateway._catalog_snapshot"
             )
         ]["calls"]
         for context in call["contexts"]
@@ -449,6 +449,21 @@ def test_system_inspection_joins_routes_services_repositories_and_gateway_calls(
     model_route = next(route for route in document["routes"] if route["id"] == "get:/api/v1/schemoo/models")
     assert any(objects[call["objectId"]]["qualname"] == "InMemoryModelRepository.list"
         for call in callables[model_route["endpointObjectId"]]["calls"])
+
+    # A request-scoped read must lead to the actual installed service operation.
+    prefix = "get:/api/v1/common/query-executions/{execution_id}"
+    for suffix, operation, implementation in (
+        ("/activity", "activity", "_activity_for"),
+        ("/results/{result_id}", "page", "_page"),
+        ("/results/{result_id}/export.csv", "export_csv", "_export_csv"),
+    ):
+        route = next(route for route in document["routes"] if route["id"] == prefix + suffix)
+        targets = {objects[node["objectId"]]["qualname"] for node in route["journey"]["nodes"]}
+        assert {
+            "ConsoleService.read_owned",
+            f"_ExecutionRead.{operation}",
+            f"ConsoleService.{implementation}",
+        } <= targets
 
 
 def test_system_inspection_derives_runtime_protocol_bindings_without_values() -> None:
@@ -699,5 +714,17 @@ def test_raw_console_api_map_exposes_routes_and_deferred_execution(inspection_ba
     endpoint = next(item for item in document["callables"] if item["objectId"] == execution["endpointObjectId"])
     deferred = next(call for call in endpoint["calls"] if call["objectId"] == worker)
     assert deferred["resolution"] == "background-task"
-    assert [argument["expression"] for argument in deferred["arguments"]] == ["session", "execution", "body"]
+    assert any(
+        parameter["name"] == "check_session" and parameter["kind"] == "keyword_only"
+        for parameter in deferred["targetSignature"]["parameters"]
+    )
+    assert [
+        (argument["parameter"], argument["kind"], argument["expression"])
+        for argument in deferred["arguments"]
+    ] == [
+        ("session", "positional", "session"),
+        ("execution", "positional", "execution"),
+        ("body", "positional", "body"),
+        ("check_session", "keyword", "worker_session_check(request, principal.user_id)"),
+    ]
     assert not any(document["analysis"]["truncated"].values())

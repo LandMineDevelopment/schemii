@@ -2,15 +2,16 @@
 
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi import FastAPI, Request, Response
+
+from schemii.common.frontend import PackagedAssets
 
 
 def install_schemoo_frontend(application: FastAPI) -> None:
     web = Path(__file__).resolve().parent / "web"
-    application.mount("/schemoo-assets", StaticFiles(directory=web), name="schemoo-assets")
+    packaged = PackagedAssets(web)
+    application.mount("/schemoo-assets", packaged, name="schemoo-assets")
 
-    @application.api_route("/schemoo", methods=("GET", "HEAD"), include_in_schema=False)
-    async def model_page() -> FileResponse:
-        return FileResponse(web / "index.html", media_type="text/html")
+    @application.api_route("/schemoo", methods=["GET", "HEAD"], include_in_schema=False)
+    async def model_page(request: Request) -> Response:
+        return await packaged.get_response("index.html", request.scope)

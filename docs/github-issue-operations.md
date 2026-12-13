@@ -85,7 +85,7 @@ partial or related delivery. Keep titles and descriptions aligned with the final
 scope. Draft PRs clearly identify missing work. Subagent completion and process
 exit zero are not acceptance.
 
-The coordinator inspects `./ci.sh --plan --base origin/main` and schedules only
+The coordinator inspects `./ci.sh --selected --plan --base origin/main` and schedules only
 missing applicable checks. Follow the local evidence reuse policy: reconcile
 original source, base, policy, inventory and receipts to the current PR head.
 Keep failed attempts and blocked or pending layers visible. Feedback with pending

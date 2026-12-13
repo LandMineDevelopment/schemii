@@ -45,8 +45,8 @@ export async function performDesignHistoryMove({
         return { error };
       }
     }
-    const previewMatches = previewApplied
-      && JSON.stringify(state.design.content) === JSON.stringify(mutation.design.content);
+    const previewMatches = previewApplied && (state.design.content === mutation.design.content
+      || JSON.stringify(state.design.content) === JSON.stringify(mutation.design.content));
     applyMutation(mutation, { cue: !previewMatches, render: !previewMatches });
     return { presentation, action };
   } catch (error) {

@@ -47,7 +47,7 @@ transition with unchanged camera/toast/persistence before admission and one
 successful Fit afterward. Adjacent navigation tests retain the actual request
 ownership checks; these deterministic seams do not exercise mounted app wiring.
 
-The coordinator inspects `./ci.sh --plan --base origin/main` and source-bound
+The coordinator inspects `./ci.sh --selected --plan --base origin/main` and source-bound
 local evidence to schedule remaining selected acceptance. GitHub Actions stays
 disabled. Current focused command receipts remain private under the task's
 `.schemii/issue-reconciliation/` directory; their scope does not replace complete

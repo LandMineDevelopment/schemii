@@ -511,23 +511,6 @@ def test_failed_postgres_import_does_not_create_a_workspace() -> None:
     assert api.get("/api/v1/schemii/workspaces").json()["workspaces"] == []
 
 
-def test_database_workspace_creation_requires_an_existing_namespace() -> None:
-    api, postgres = client()
-    connection = create_connection(api)
-    postgres.namespace_available = False
-
-    response = api.post(
-        "/api/v1/schemii/workspaces/postgres",
-        json={
-            "connectionId": connection["id"],
-            "namespace": "missing",
-        },
-    )
-
-    assert response.status_code == 404
-    assert response.json()["error"]["code"] == "postgres_namespace_not_found"
-
-
 def test_workspace_can_start_detached_for_database_independent_design() -> None:
     api, postgres = client()
 

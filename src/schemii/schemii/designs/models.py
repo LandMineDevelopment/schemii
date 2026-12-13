@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from schemii.common.api.models import ApiModel
+from schemii.common.postgres.models import PostgresIdentifier
 from schemii.common.postgres.query_models import QueryAnalysis
 from schemii.common.postgres.routine_analysis import analyze_routine_definition
 from schemii.common.postgres.trigger_analysis import analyze_trigger_definition
@@ -125,6 +126,7 @@ class DesignColumn(ApiModel):
     name: DesignIdentifier
     data_type: Annotated[str, Field(min_length=1, max_length=512)]
     nullable: bool = True
+    not_null_constraint_name: PostgresIdentifier | None = None
     default_expression: DesignExpression | None = None
     identity: Literal["always", "by_default"] | None = None
     generated_expression: DesignExpression | None = None
@@ -132,6 +134,21 @@ class DesignColumn(ApiModel):
         default_factory=list,
         max_length=1600,
     )
+
+    @model_validator(mode="after")
+    def require_non_nullable_column(self) -> "DesignColumn":
+        if self.nullable and self.not_null_constraint_name is not None:
+            raise ValueError("a named NOT NULL constraint requires a non-nullable column")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_column(self, handler: SerializerFunctionWrapHandler):
+        # Unnamed columns must retain their original authored document and hash.
+        document = handler(self)
+        if self.not_null_constraint_name is None:
+            document.pop("not_null_constraint_name", None)
+            document.pop("notNullConstraintName", None)
+        return document
 
 
 class DesignKeyConstraint(ApiModel):

@@ -170,7 +170,6 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
     from schemii.common.auth.routes import AccountProvision, RoleAccess
     from schemii.common.auth.service import AuthService, password_matches
     from schemii.common.connections.models import PostgresConnectionCreate
-    from schemii.schemii.designs.importer import import_postgres_catalog
     from schemii.schemii.workspaces.models import WorkspaceCreateRecord
 
     owned_services = services is None
@@ -264,18 +263,18 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
                     ),
                 )
             )
-        if (
-            any(
-                getattr(connection, key) != target[key]
-                for key in ("host", "port", "database", "username")
-            )
-            or connection.ssl_mode != "disable"
-            or (connection.owner_id or owner) != owner
-        ):
-            raise DemoError(
-                "The saved demo connection targets a different database; it was not changed."
-            )
         with services.connections.use(owner, connection.id) as resolved:
+            if (
+                any(
+                    getattr(resolved, key) != target[key]
+                    for key in ("host", "port", "database", "username")
+                )
+                or resolved.ssl_mode != "disable"
+                or (resolved.owner_id or owner) != owner
+            ):
+                raise DemoError(
+                    "The saved demo connection targets a different database; it was not changed."
+                )
             if resolved.password is None or not hmac.compare_digest(
                 resolved.password.get_secret_value(), target["password"]
             ):
@@ -315,8 +314,7 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
                         database=target["database"],
                         namespace="bookstore",
                     ),
-                    import_postgres_catalog(catalog),
-                    connection.revision,
+                    resolved.revision,
                     catalog,
                 )
             if (

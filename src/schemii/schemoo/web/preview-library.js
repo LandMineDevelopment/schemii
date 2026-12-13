@@ -4,11 +4,12 @@ import { createIconButton } from "#common/ui.js";
 import { confirmAction } from "#common/confirmation.js";
 import { namedAction } from "#common/named-action.js";
 import { modelSelect, disposeSelects } from "./select.js";
+import { draftExplore } from "./model-state.js";
 import { previewState, reconcilePreview, samePreview } from "./preview-state.js";
 
-function icon(name, label, callback, disabled = false) {
+function icon(name, label, callback) {
   const button = createIconButton({ icon: name, label, className: "ui-button" });
-  button.onclick = callback; button.disabled = disabled; return button;
+  button.onclick = callback; return button;
 }
 
 function nameDialog({ title, initial, onSave }) {
@@ -26,9 +27,15 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     onPendingChange(value);
   }
   const path = () => `/api/v1/schemoo/models/${encodeURIComponent(modelId)}/previews`;
-  const current = () => getContext().draft ? previewState(getContext().draft) : null;
+  const current = () => {
+    const { draft } = getContext();
+    return draft ? previewState(draft) : null;
+  };
   const active = () => records.find(preview => preview.id === activeId);
-  const modified = () => baseline != null && current() != null && !samePreview(current(), baseline);
+  const modified = () => {
+    const { draft } = getContext();
+    return baseline != null && draft != null && !samePreview(draftExplore(draft), baseline);
+  };
   const blocked = () => pending || isBlocked() || !loaded;
   function checkSave() {
     if (blocked()) throw new Error("Wait for the current operation to finish.");
@@ -42,7 +49,7 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     const selected = id ? records.find(preview => preview.id === id)?.explore : working;
     if (!selected) { render(); return; }
     const reconciled = reconcilePreview(selected, getContext().draft, getContext().catalog);
-    activeId = id; baseline = structuredClone(selected); error = "";
+    activeId = id; baseline = selected; error = "";
     notice = reconciled.changed ? `${reconciled.removedOutputs} unavailable output${reconciled.removedOutputs === 1 ? "" : "s"} removed. Review and save this updated preview. Filters are kept for repair.` : "";
     applyExplore(reconciled.explore); render();
   }
@@ -54,19 +61,19 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     for (let n = 2; names.has(initial.toLocaleLowerCase()); n++) initial = `Preview ${n}`;
     await nameDialog({ title: "Save preview as", initial, onSave: async name => {
       checkSave(); if (modelId !== origin) throw new Error("The selected model changed. Close this dialog and try again.");
-      setPending(true); render();
+      setPending(true); update();
       try {
         const saved = await requestJson(path(), { method: "POST", body: { name, explore } });
-        records.push(saved); activeId = saved.id; baseline = structuredClone(saved.explore); error = ""; notice = "Preview saved";
+        records.push(saved); activeId = saved.id; baseline = saved.explore; error = ""; notice = "Preview saved";
       } finally { setPending(false); render(); }
     } });
   }
   async function saveSelected() {
     try {
       checkSave(); const selected = active(); if (!selected) return;
-      setPending(true); render();
+      setPending(true); update();
       const saved = await requestJson(`${path()}/${selected.id}`, { method: "PUT", body: { expectedRevision: selected.revision, name: selected.name, explore: current() } });
-      records = records.map(record => record.id === saved.id ? saved : record); baseline = structuredClone(saved.explore); notice = "Preview saved"; error = "";
+      records = records.map(record => record.id === saved.id ? saved : record); baseline = saved.explore; notice = "Preview saved"; error = "";
     } catch (failure) { error = `${failure.message} Your preview edits are kept. Refresh the saved preview list to review newer changes before retrying.`; }
     finally { setPending(false); render(); }
   }
@@ -77,45 +84,63 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
       details: "Only this saved query setup is removed. The model, other previews, and PostgreSQL data remain unchanged. Your current choices stay available as a working preview.",
       confirmLabel: "Delete preview", busyLabel: "Deleting…", onConfirm: async () => {
         if (modelId !== origin || blocked()) throw new Error("The model changed or is busy. Close this dialog and try again.");
-        setPending(true); render();
+        setPending(true); update();
         try { await requestJson(`${path()}/${selected.id}?expected_revision=${selected.revision}`, { method: "DELETE" }); }
         finally { setPending(false); render(); }
       } });
-    if (deleted) { records = records.filter(record => record.id !== selected.id); activeId = ""; working = current(); baseline = current(); notice = "Saved preview deleted; current choices kept"; error = ""; render(); }
+    if (deleted) { records = records.filter(record => record.id !== selected.id); activeId = ""; working = baseline = current(); notice = "Saved preview deleted; current choices kept"; error = ""; render(); }
   }
+  let loading;
   async function load(id, reset = true) {
+    loading?.abort();
+    loading = new AbortController();
     const version = ++ticket;
     modelId = id; setPending(true); loaded = false; error = "";
-    if (reset) { records = []; activeId = ""; baseline = current(); working = current(); notice = ""; }
+    if (reset) { records = []; activeId = ""; working = baseline = current(); notice = ""; }
     render();
     if (!id) { setPending(false); render(); return; }
     try {
-      const response = await requestJson(path());
+      const response = await requestJson(path(), { signal: loading.signal });
       if (version !== ticket) return;
       records = response.previews; loaded = true;
       // Never silently adopt a new revision as permission to overwrite it.
       if (!reset) {
-        activeId = ""; working = current(); baseline = current();
+        activeId = ""; working = baseline = current();
         notice = "List refreshed. Current choices kept as a working preview; open a saved preview to review its latest version.";
       }
     } catch (failure) { if (version === ticket) error = failure.message; }
     finally { if (version === ticket) { setPending(false); render(); } }
   }
-  function render() {
-    disposeSelects(host); host.replaceChildren();
-    host.append(element("h3", { text: "Saved previews" }));
-    const controls = element("div", { className: "saved-preview-controls" }, [
-      modelSelect("Saved preview", [["", "Working preview"], ...records.map(p => [p.id, p.name])], activeId, id => void choose(id)),
-      element("div", { className: "actions" }, [
-        icon("save", "Save changes to selected preview", () => void saveSelected(), blocked() || !active() || !modified()),
-        icon("add", "Save preview as", () => void saveAs(), blocked()),
-        icon("delete", "Delete selected preview", () => void removeSelected(), blocked() || !active()),
-        icon("refresh", "Refresh saved preview list", () => void load(modelId, false), pending || isBlocked()),
-      ]),
-    ]);
-    controls.querySelector(".ui-searchable-select").inert = blocked();
-    const status = notice === "Preview saved" && modified() ? "" : notice;
-    host.append(controls, element("p", { className: error ? "warning" : "hint", text: error || (pending ? "Loading or saving previews…" : status || (modified() ? "Modified preview · save changes or save as a new preview" : "Query choices only · uses current model rules")), attrs: { role: error ? "alert" : "status" } }));
+  // Draft edits only change the action states and status, never the options.
+  let controls;
+  function update() {
+    if (!controls) return;
+    const { select, save, add, remove, refresh, message } = controls;
+    const dirty = modified();
+    select.inert = blocked();
+    save.disabled = blocked() || !active() || !dirty;
+    add.disabled = blocked();
+    remove.disabled = blocked() || !active();
+    refresh.disabled = pending || isBlocked();
+    const status = notice === "Preview saved" && dirty ? "" : notice;
+    message.className = error ? "warning" : "hint";
+    message.setAttribute("role", error ? "alert" : "status");
+    message.textContent = error || (pending ? "Loading or saving previews…" : status || (dirty ? "Modified preview · save or save as a copy" : ""));
   }
-  return { load, render, isPending: () => pending };
+
+  function render() {
+    disposeSelects(host);
+    const select = modelSelect("Saved preview", [["", "Working preview"], ...records.map(p => [p.id, p.name])], activeId, id => void choose(id));
+    const save = icon("save", "Save changes to selected preview", () => void saveSelected());
+    const add = icon("add", "Save preview as", () => void saveAs());
+    const remove = icon("delete", "Delete selected preview", () => void removeSelected());
+    const refresh = icon("refresh", "Refresh saved preview list", () => void load(modelId, false));
+    const message = element("p");
+    controls = { select, save, add, remove, refresh, message };
+    host.replaceChildren(element("div", { className: "saved-preview-controls" }, [
+      select, element("div", { className: "actions" }, [save, add, remove, refresh]),
+    ]), message);
+    update();
+  }
+  return { load, update, isPending: () => pending };
 }

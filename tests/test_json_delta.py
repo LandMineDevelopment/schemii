@@ -1,3 +1,5 @@
+import unittest
+
 from schemii.common.json_delta import json_delta
 
 
@@ -26,63 +28,66 @@ def apply_delta(value, operations):
     return result
 
 
-def test_json_delta_keeps_stable_object_edits_compact() -> None:
-    before = {
-        "tables": [
-            {
-                "id": "table_1",
-                "name": "projects",
-                "columns": [
-                    {"id": "column_1", "name": "name", "dataType": "text"},
-                ],
-            }
-        ]
-    }
-    after = {
-        "tables": [
-            {
-                "id": "table_1",
-                "name": "projects",
-                "columns": [
-                    {
-                        "id": "column_1",
-                        "name": "name",
-                        "dataType": "character varying(200)",
-                    },
-                ],
-            }
-        ]
-    }
-
-    operations = json_delta(before, after)
-
-    assert operations == [
-        {
-            "operation": "replace",
-            "path": ["tables", 0, "columns", 0, "dataType"],
-            "value": "character varying(200)",
+class JsonDeltaTests(unittest.TestCase):
+    def test_json_delta_keeps_stable_object_edits_compact(self) -> None:
+        before = {
+            "tables": [
+                {
+                    "id": "table_1",
+                    "name": "projects",
+                    "columns": [
+                        {"id": "column_1", "name": "name", "dataType": "text"},
+                    ],
+                }
+            ]
         }
-    ]
-    assert apply_delta(before, operations) == after
+        after = {
+            "tables": [
+                {
+                    "id": "table_1",
+                    "name": "projects",
+                    "columns": [
+                        {
+                            "id": "column_1",
+                            "name": "name",
+                            "dataType": "character varying(200)",
+                        },
+                    ],
+                }
+            ]
+        }
 
+        operations = json_delta(before, after)
 
-def test_json_delta_reconciles_stable_id_add_remove_and_reorder() -> None:
-    before = {
-        "tables": [
-            {"id": "a", "name": "accounts"},
-            {"id": "b", "name": "billing"},
-            {"id": "c", "name": "customers"},
-        ]
-    }
-    after = {
-        "tables": [
-            {"id": "c", "name": "clients"},
-            {"id": "a", "name": "accounts"},
-            {"id": "d", "name": "deliveries"},
-        ]
-    }
+        self.assertEqual(
+            operations,
+            [
+                {
+                    "operation": "replace",
+                    "path": ["tables", 0, "columns", 0, "dataType"],
+                    "value": "character varying(200)",
+                }
+            ],
+        )
+        self.assertEqual(apply_delta(before, operations), after)
 
-    operations = json_delta(before, after)
+    def test_json_delta_reconciles_stable_id_add_remove_and_reorder(self) -> None:
+        before = {
+            "tables": [
+                {"id": "a", "name": "accounts"},
+                {"id": "b", "name": "billing"},
+                {"id": "c", "name": "customers"},
+            ]
+        }
+        after = {
+            "tables": [
+                {"id": "c", "name": "clients"},
+                {"id": "a", "name": "accounts"},
+                {"id": "d", "name": "deliveries"},
+            ]
+        }
 
-    assert apply_delta(before, operations) == after
-    assert len(operations) == 4
+        operations = json_delta(before, after)
+
+        self.assertEqual(apply_delta(before, operations), after)
+        self.assertEqual(len(operations), 4)

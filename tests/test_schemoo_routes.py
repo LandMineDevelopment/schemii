@@ -23,10 +23,11 @@ def setup():
     services = create_services()
     catalog = deepcopy(CATALOG)
     calls = []
-    def get(services, owner, connection_id, namespace, fresh=False):
+    def get(services, owner, connection_id, namespace, fresh=False, expected_profile=None):
         profile = services.connections.get(owner, connection_id)
         calls.append(fresh)
-        return {**deepcopy(catalog), "connectionId": connection_id, "database": profile.database}
+        return {**deepcopy(catalog), "connectionId": connection_id, "database": profile.database,
+                "connectionRevision": profile.revision}
     services = replace(services, model_catalogs=SimpleNamespace(get=get))
     api = TestClient(create_app(services=services), base_url="http://localhost")
     connection = api.post("/api/v1/connections", json={"name": "Warehouse", "host": "localhost", "database": "warehouse", "username": "reader"}).json()
@@ -49,16 +50,38 @@ def test_explicit_source_and_multiple_models_without_workspace(setup):
 
 
 def test_save_revision_conflict_and_independent_layout_explore(setup):
-    api, model, _, _ = setup
+    api, model, _, calls = setup
     url = f"/api/v1/schemoo/models/{model['id']}"
-    body = {"expectedRevision": 1, "name": "Updated", "definition": DEFINITION}
+    calls.clear()
+    body = {"expectedRevision": 1, "name": "Updated", "definition": model["definition"]}
     assert api.put(url, json=body).json()["revision"] == 2
-    assert api.put(url, json=body).status_code == 409
+    assert api.put(url, json={**body, "definition": DEFINITION}).status_code == 409
+    assert calls == []
     moved = api.put(url + "/layout", json={"expectedRevision": 1, "layout": {"positions": [{"id": "people", "x": 12, "y": 34}]}}).json()
     assert moved["revision"] == 2 and moved["layoutRevision"] == 2
     assert api.put(url + "/explore", json={"expectedRevision": 1, "explore": EXPLORE}).status_code == 200
     assert api.delete(url, params={"expected_revision": 1}).status_code == 409
     assert api.delete(url, params={"expected_revision": 2}).status_code == 204
+
+
+def test_save_rechecks_connection_revision_after_introspection(setup, monkeypatch):
+    from schemii.common.connections.models import PostgresConnectionUpdate
+
+    api, model, _, _ = setup
+    services = api.app.state.services
+    get = services.model_catalogs.get
+
+    def change_during_read(*args, **kwargs):
+        snapshot = get(*args, **kwargs)
+        services.connections.update(model["ownerId"], model["connectionId"], PostgresConnectionUpdate(
+            expected_revision=snapshot["connectionRevision"], name="Changed"))
+        return snapshot
+
+    monkeypatch.setattr(services.model_catalogs, "get", change_during_read)
+    url = f"/api/v1/schemoo/models/{model['id']}"
+    response = api.put(url, json={"expectedRevision": 1, "name": "Stale source", "definition": DEFINITION})
+    assert response.status_code == 409 and response.json()["error"]["code"] == "model_source_changed"
+    assert api.get(url).json() == model
 
 
 def test_duplicate_saved_model_without_catalog_access_and_with_owner_fencing(setup):
@@ -336,7 +359,7 @@ def test_execution_recompiles_fresh_and_uses_direct_shared_read(setup):
 
 def test_catalog_cache_is_identity_bound_and_refreshes_execution():
     counts = []
-    profile = SimpleNamespace(revision=1, database="warehouse")
+    profile = SimpleNamespace(id="connection", owner_id=None, ownership="user", revision=1, database="warehouse")
     @contextmanager
     def use(owner, connection):
         yield profile
@@ -347,7 +370,7 @@ def test_catalog_cache_is_identity_bound_and_refreshes_execution():
             views=[SimpleNamespace(name="personnel_summary", columns=[], query_definition="SELECT 1")],
             materialized_views=[SimpleNamespace(name="personnel_summary_reporting_mv", columns=[], query_definition="SELECT 1", populated=True)],
             relationships=[],
-            fingerprint="one",
+            fingerprint=str(len(counts)),
         )
     services = SimpleNamespace(connections=SimpleNamespace(get=lambda *args: profile, use=use), postgres=SimpleNamespace(introspect=introspect))
     cache = ModelCatalogs(maximum_entries=2)
@@ -363,6 +386,10 @@ def test_catalog_cache_is_identity_bound_and_refreshes_execution():
         "personnel_summary",
         "personnel_summary_reporting_mv",
     ]
+    # Update snapshots bypass the editor cache and invalidate a changed baseline.
+    saved = cache.get(services, "one", "connection", "public", fresh=True, expected_profile=profile)
+    preview = cache.get(services, "one", "connection", "public")
+    assert (saved["fingerprint"], preview["fingerprint"]) == ("5", "6")
 
 
 def test_document_limits_are_actionable_logged_and_do_not_save(setup):
@@ -416,16 +443,21 @@ def test_logical_connection_types_checked_before_save_and_on_execute(setup):
             'sourceColumn': 'id', 'targetColumn': 'name'}
     definition['edges'] = [edge]
     body = {'expectedRevision': 1, 'name': model['name'], 'definition': definition}
+    calls.clear()
     rejected = api.put(url, json=body)
     assert rejected.status_code == 422, rejected.text
+    assert calls == [True]
     assert 'comparable types' in rejected.text
-    assert api.get(url).json()['revision'] == 1
+    assert api.get(url).json() == model
     create = api.post('/api/v1/schemoo/models', json={'name': 'Invalid', 'connectionId': model['connectionId'],
                      'namespace': 'public', 'definition': definition})
     assert create.status_code == 422, create.text
     edge['targetColumn'] = 'id'
+    calls.clear()
     saved = api.put(url, json=body)
     assert saved.status_code == 200, saved.text
+    assert calls == [True]
+    assert saved.json()["definition"]["sourceContract"] == model["definition"]["sourceContract"]
     planned = api.post(url + '/plan', json={'expectedRevision': 2, 'explore': {
         'root': 'other', 'fields': [{'table': 'people', 'column': 'name'}]}})
     assert planned.status_code == 200, planned.text

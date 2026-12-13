@@ -18,8 +18,6 @@ from typing import NoReturn
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import psycopg
-
 from scripts.devops import importer as core
 from scripts.devops import storage
 
@@ -189,9 +187,9 @@ def safe_attempt(event):
     return dict(state=state or "unstarted", at=core.stamp(event.get("at")))
 
 
-def columns():
+def columns(migrations):
     result = {}
-    for _, _, body in storage.migration_files():
+    for _, _, body in migrations:
         for name, definition in re.findall(
             r"CREATE TABLE (devops(?:_control)?\.[a-z_]+) \((.*?)\n\);", body, re.S
         ):
@@ -204,6 +202,7 @@ def columns():
 
 def execute(args) -> dict:
     if args.action in {"schema", "metrics"}:
+        migrations = storage.migration_files()
         return result(
             "discovered",
             "offline",
@@ -232,8 +231,8 @@ def execute(args) -> dict:
                 "O01-O02": "Collection status/counts; source gaps and unknown freshness.",
             },
             unknown_fields=["base_sha", "policy_sha256", "cohort_key"],
-            columns=columns() if args.action == "schema" else None,
-            migration_checksums={str(v): c for v, c, _ in storage.migration_files()},
+            columns=columns(migrations) if args.action == "schema" else None,
+            migration_checksums={str(v): c for v, c, _ in migrations},
         )
     core.require(args.database_name and args.database_id, "explicit-target-required")
     core.identifier(args.database_id)
@@ -311,6 +310,8 @@ def execute(args) -> dict:
             **detail,
         )
     core.require(args.expect_plan == selected["plan_id"], "changed-plan")
+    import psycopg
+
     with journal(
         args.state_dir, args.operation_id, expected, resume=args.action == "resume"
     ) as (fd, records):
@@ -371,12 +372,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--" + name)
     parser.json_errors = "--json" in (sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
+    # Offline discovery and planning do not need the driver or libpq.
+    uncertain: tuple[type[BaseException], ...] = (KeyboardInterrupt,)
+    if args.action in {"doctor", "status", "import", "resume"}:
+        import psycopg
+
+        uncertain += (psycopg.Error,)
     try:
         value = execute(args)
     except storage.Refusal as error:
         value = result("refused", error.reason, 2)
         value["next_action"] = error.next_action
-    except (psycopg.Error, KeyboardInterrupt):
+    except uncertain:
         value = result(
             "uncertain", "database-or-interruption", 3, commit_state="unknown"
         )

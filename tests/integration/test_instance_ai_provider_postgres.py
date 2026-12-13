@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from pydantic import SecretStr
 
+from schemii.common.ai.authorization import read_instance_grants
 from schemii.common.auth.routes import AccountCreate
 from schemii.common.auth.service import AuthService
 from schemii.common.connections.models import PostgresConnectionCreate
@@ -90,11 +91,25 @@ def test_instance_codex_credential_policy_and_revision_are_durable(postgres_meta
         assert store.list_grants("openai-codex") == [first]
         assert second["revision"] > first["revision"]
         with factory() as connection:
-            connection.execute("INSERT INTO metadata.auth_roles (id, name) VALUES (%s, %s)",
-                               (role_id, role_id))
+            connection.execute("INSERT INTO metadata.auth_roles (id, name, capabilities) VALUES (%s, %s, %s)",
+                               (role_id, role_id, '["schemii:access"]'))
+            connection.execute("INSERT INTO metadata.auth_user_roles (user_id, role_id) VALUES (%s, %s)",
+                               (user_id, role_id))
         role_grant = store.upsert_role_grant(role_id, "schemii", provider_id="openai-codex",
                                              model_id="gpt-6-sol", reasoning_effort="high")
         assert store.list_role_grants("openai-codex") == [role_grant]
+
+        def grants(actor=user_id, scope=("schemii", None, None), generation=None):
+            return read_instance_grants(store, auth, actor, ["openai-codex"], scope, generation=generation)
+
+        assert grants(generation=store.generation("openai-codex")) == {"openai-codex": [
+            {**first, "source": "user"}, {**role_grant, "source": "role"}]}
+        assert not grants(generation=0)
+        assert not grants(actor=postgres_metadata.owner_id)
+        assert not grants(scope=("schemii", user_id, "pg_" + "1" * 32))
+        with factory() as connection:
+            connection.execute("UPDATE metadata.auth_accounts SET disabled = true WHERE user_id = %s", (user_id,))
+        assert not grants()
         assert store.delete_role_grant(role_id, "schemii", provider_id="openai-codex",
                                        model_id="gpt-6-sol", reasoning_effort="high")
 

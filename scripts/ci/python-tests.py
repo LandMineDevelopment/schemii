@@ -30,7 +30,6 @@ INSPECTION = (
     "tests/test_system_inspection.py",
 )
 CONTROLS = (
-    "tests/test_ci_reuse.py",
     "tests/test_test_selection.py",
     "tests/test_ci_change_classification.py",
     "tests/test_test_deployment.py",

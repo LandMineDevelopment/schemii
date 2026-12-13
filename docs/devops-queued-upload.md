@@ -63,13 +63,12 @@ Provision `$GATE` as a stable owned 0600 regular file in its private directory.
 Use the same gate for all drains and maintenance for that target. Before
 maintenance, the operator takes an exclusive `flock` on that file and creates
 `$GATE.hold` under the lock. Keep the marker through maintenance, reboots,
-first unlock, and uncertain readiness. Remove it under the same lock only
+and periods of uncertain readiness. Remove it under the same lock only
 after the owner has verified that maintenance has ended and the approved
 transport and target are ready. Preserve the lock file's inode. Missing or
 unsafe lock files block a drain, as does a held lock or any hold marker.
-The local hold coordinates participating operators. Follow the
-[Android operations guide](android-agent-operations.md) for the separate
-phone-side operation marker and readiness requirements.
+The local hold coordinates participating operators. Check the target's own
+maintenance state and readiness separately.
 
 ```bash
 python -m scripts.devops.receipt_queue --spool "$SPOOL" drain \
@@ -96,6 +95,5 @@ UUID or edit a checkpoint to move the queue past the oldest entry.
 
 This is an explicit collector-side command. Existing automation remains
 read-only pending independent review, coordinator rollout approval, and
-physical reboot and private-transport recovery acceptance. See
-[#307](https://github.com/LandMineDevelopment/schemii/issues/307) and
-[#254](https://github.com/LandMineDevelopment/schemii/issues/254).
+verification of target and private transport recovery. See
+[#307](https://github.com/LandMineDevelopment/schemii/issues/307).

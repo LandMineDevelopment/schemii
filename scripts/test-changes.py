@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
@@ -13,19 +14,55 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "ci"))
 from classify_changes import classify, git  # noqa: E402
-from test_selection import NATIVE_MARKDOWN, commands, layers, select_paths  # noqa: E402
+from test_selection import (  # noqa: E402
+    NATIVE_MARKDOWN,
+    POSTGRES_COMMAND,
+    commands,
+    layers,
+    select_paths,
+)
 
 
-POSTGRES_COMMAND = [
-    "python",
-    "-m",
-    "pytest",
-    "-q",
-    "-p",
-    "scripts.ci.pytest_timing",
-    "tests/integration",
-]
+POSTGRES_INPUTS = (
+    "SCHEMII_TEST_METADATA_DSN",
+    "SCHEMII_TEST_METADATA_PASSWORD",
+    "SCHEMII_TEST_SOURCE_DSN",
+    "SCHEMII_TEST_SOURCE_PASSWORD",
+)
+DEVOPS_POSTGRES_OPT_INS = (
+    "SCHEMII_DEVOPS278_FIXTURE",
+    "SCHEMII_DEVOPS279_FIXTURE",
+    "SCHEMII_DEVOPS280_DASHBOARD_TARGET",
+    "SCHEMII_DEVOPS280_POSTGRES",
+    "SCHEMII_DEVOPS307_FIXTURE",
+)
 BROWSER_BOUNDARY = ["npm", "ci"]
+
+
+def command_environment(
+    argv: list[str], environment: Mapping[str, str]
+) -> dict[str, str]:
+    """Default discovery includes opt-in suites. Only integration owns DB inputs."""
+    child = dict(environment)
+    for name in DEVOPS_POSTGRES_OPT_INS:
+        child.pop(name, None)
+    if argv != POSTGRES_COMMAND:
+        for name in POSTGRES_INPUTS:
+            child.pop(name, None)
+    return child
+
+
+def postgres_prerequisite(environment: Mapping[str, str]) -> str | None:
+    missing = [
+        name for name in POSTGRES_INPUTS if not environment.get(name, "").strip()
+    ]
+    if missing:
+        return (
+            f"PostgreSQL acceptance pending: missing {', '.join(missing)}. "
+            "Provide separate disposable metadata and source endpoints. "
+            "The source role needs CREATEDB."
+        )
+    return None
 
 
 def local_changes(root: Path, *arguments: str) -> tuple[list, bool]:
@@ -253,14 +290,8 @@ def execute(root: Path, selected: dict, *, feedback: bool = False) -> int:
         )
         selected_commands = feedback_commands(selected_commands)
     for argv in selected_commands:
-        if argv == POSTGRES_COMMAND and not all(
-            os.environ.get(name)
-            for name in ("SCHEMII_TEST_METADATA_DSN", "SCHEMII_TEST_METADATA_PASSWORD")
-        ):
-            print(
-                "PostgreSQL acceptance pending: SCHEMII_TEST_METADATA_DSN and SCHEMII_TEST_METADATA_PASSWORD are required; remaining checks have not run.",
-                file=sys.stderr,
-            )
+        if argv == POSTGRES_COMMAND and (missing := postgres_prerequisite(os.environ)):
+            print(missing, file=sys.stderr)
             return 2
         if argv == BROWSER_BOUNDARY and not (
             os.environ.get("SCHEMII_E2E_BOOTSTRAP") == "1"
@@ -273,11 +304,12 @@ def execute(root: Path, selected: dict, *, feedback: bool = False) -> int:
                 file=sys.stderr,
             )
             return 2
-        # Keep the planner environment even when invoked without activating PATH.
+        child_env = command_environment(argv, os.environ)
+        # Keep the planner interpreter even when invoked without activating PATH.
         if argv[0] in {"python", "python3"}:
             argv = [sys.executable, *argv[1:]]
         print("+ " + shlex.join(argv), flush=True)
-        result = subprocess.run(argv, cwd=root, check=False)
+        result = subprocess.run(argv, cwd=root, env=child_env, check=False)
         if result.returncode:
             return result.returncode
     return 0

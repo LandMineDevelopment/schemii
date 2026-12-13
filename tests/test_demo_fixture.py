@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, create_autospec
 
 import pytest
+
+from schemii.schemii.migrations.service import MigrationService
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,7 +25,7 @@ def _load_demo_fixture():
     return module
 
 
-def test_demo_cleanup_uses_the_application_metadata_composition(
+def test_demo_cleans_application_metadata_then_imports_the_inspected_catalog(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -35,10 +39,18 @@ def test_demo_cleanup_uses_the_application_metadata_composition(
     }
     metadata_config = SimpleNamespace(password_file="/unused")
     application_metadata = object()
-    services = SimpleNamespace(metadata=application_metadata)
+    target = SimpleNamespace(revision=7)
+    catalog = object()
+    services = SimpleNamespace(
+        metadata=application_metadata,
+        connections=Mock(use=Mock(return_value=nullcontext(target))),
+        postgres=Mock(introspect=Mock(return_value=catalog)),
+        migrations=create_autospec(MigrationService, instance=True),
+    )
     events: list[str] = []
 
     monkeypatch.setattr(fixture, "_scenario", lambda: (scenario_directory, manifest))
+    monkeypatch.setenv("SCHEMII_DEMO_POSTGRES_DATABASE", "fixture")
     monkeypatch.setattr(
         fixture,
         "_required_environment",
@@ -55,22 +67,38 @@ def test_demo_cleanup_uses_the_application_metadata_composition(
         events.append("compose")
         return services
 
-    class CleanupReached(RuntimeError):
+    class ImportReached(RuntimeError):
         pass
 
     def cleanup(config, repositories, **_kwargs):
         assert config is metadata_config
         assert repositories is application_metadata
         events.append("cleanup")
-        raise CleanupReached
 
     monkeypatch.setattr(fixture, "create_services", create_services)
     monkeypatch.setattr(fixture, "_cleanup_and_create_connection", cleanup)
+    services.migrations.create_import_workspace.side_effect = ImportReached
 
-    with pytest.raises(CleanupReached):
+    with pytest.raises(ImportReached):
         fixture.main()
 
     assert events == ["compose", "cleanup"]
+    owner = fixture.LOCAL_PROTOTYPE_USER_ID
+    services.connections.use.assert_called_once_with(
+        owner, fixture.FIXTURE_CONNECTION_ID
+    )
+    services.postgres.introspect.assert_called_once_with(target, "public")
+    services.migrations.create_import_workspace.assert_called_once_with(
+        owner,
+        fixture.WorkspaceCreateRecord(
+            name="fixture.public",
+            connection_id=fixture.FIXTURE_CONNECTION_ID,
+            database="fixture",
+            namespace="public",
+        ),
+        target.revision,
+        catalog,
+    )
 
 
 def test_demo_console_queries_are_seeded_as_first_visit_starters(

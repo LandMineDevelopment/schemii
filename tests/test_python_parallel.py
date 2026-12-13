@@ -23,6 +23,9 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC is not None and SPEC.loader is not None
 RUNNER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUNNER)
+# The tiny checkout creates one test per inspection file plus two ordinary tests.
+TINY_CASES = len(RUNNER.INSPECTION) + 2
+CASES_WITH_CONTROLS = TINY_CASES + len(RUNNER.CONTROLS)
 META = {
     "schema": 1,
     "source_sha": "a" * 40,
@@ -123,8 +126,8 @@ def test_real_default_union_matches_original_discovery_with_isolated_resources(
     records = load(Path(environment["CI_TELEMETRY_FILE"]))
     actual = summarize(records)
     expected = summarize(load(serial))
-    assert actual["complete"] and actual["collected"] == expected["collected"] == 13
-    assert actual["attempts"] == 13
+    assert actual["complete"] and actual["collected"] == expected["collected"]
+    assert actual["attempts"] == expected["attempts"] == CASES_WITH_CONTROLS
     assert {item["test_id"] for item in records if item["kind"] == "plan"} == {
         item["test_id"] for item in load(serial) if item["kind"] == "plan"
     }
@@ -141,42 +144,14 @@ def test_real_default_union_matches_original_discovery_with_isolated_resources(
     assert not list(temporary.glob("schemii-python-*"))
 
 
-def test_actual_partitions_execute_concurrently_without_duplicate_fixture_setup(tiny):
-    root, environment, temporary = tiny
-    (root / "conftest.py").write_text(
-        "import os, pathlib, pytest\n"
-        "@pytest.fixture(scope='session')\n"
-        "def inspection_baseline():\n"
-        "    with open('inspection-builds', 'a') as stream: stream.write(str(os.getpid()) + '\\n')\n"
-        "    return True\n"
-    )
-    for item in RUNNER.INSPECTION:
-        (root / item).write_text(
-            "def test_owned_inspection(inspection_baseline):\n    assert inspection_baseline\n"
-        )
-    barrier = (
-        "import os, pathlib, time\n"
-        "def test_concurrent{fixture}:\n"
-        "    pathlib.Path('barrier-' + str(os.getpid())).touch()\n"
-        "    deadline = time.monotonic() + 5\n"
-        "    while len(list(pathlib.Path('.').glob('barrier-*'))) < 2:\n"
-        "        assert time.monotonic() < deadline, 'peer was not running concurrently'\n"
-        "        time.sleep(0.01)\n"
-    )
-    (root / RUNNER.INSPECTION[0]).write_text(
-        barrier.format(fixture="(inspection_baseline)")
-    )
-    (root / "tests/test_other.py").write_text(barrier.format(fixture="()"))
-    assert (
-        RUNNER.run(root=root, environment=environment, temporary_parent=temporary) == 0
-    )
-    assert len((root / "inspection-builds").read_text().splitlines()) == 1
-    assert len(list(root.glob("barrier-*"))) == 2
-    assert summarize(load(Path(environment["CI_TELEMETRY_FILE"])))["collected"] == 6
-
-
-def test_three_groups_overlap_without_rebuilding_installed_fixture(three_group_tiny):
+@pytest.mark.parametrize("capacity,groups", [(2, 2), (4, 3)])
+def test_partitions_overlap_without_rebuilding_installed_fixture(
+    three_group_tiny, monkeypatch, capacity, groups
+):
     root, environment, temporary = three_group_tiny
+    monkeypatch.setattr(
+        RUNNER.os, "sched_getaffinity", lambda _pid: set(range(capacity))
+    )
     (root / "conftest.py").write_text(
         "import os, pytest\n"
         "@pytest.fixture(scope='session')\n"
@@ -193,8 +168,8 @@ def test_three_groups_overlap_without_rebuilding_installed_fixture(three_group_t
         "def test_concurrent{fixture}:\n"
         "    pathlib.Path('barrier-' + str(os.getpid())).touch()\n"
         "    deadline = time.monotonic() + 5\n"
-        "    while len(list(pathlib.Path('.').glob('barrier-*'))) < 3:\n"
-        "        assert time.monotonic() < deadline, 'three groups did not overlap'\n"
+        f"    while len(list(pathlib.Path('.').glob('barrier-*'))) < {groups}:\n"
+        "        assert time.monotonic() < deadline, 'groups did not overlap'\n"
         "        time.sleep(0.01)\n"
     )
     (root / RUNNER.INSPECTION[0]).write_text(
@@ -202,11 +177,14 @@ def test_three_groups_overlap_without_rebuilding_installed_fixture(three_group_t
     )
     for file in (RUNNER.CONTROLS[0], "tests/test_other.py"):
         (root / file).write_text(barrier.format(fixture="()"))
-    assert RUNNER.run(root=root, environment=environment, temporary_parent=temporary) == 0
+    assert (
+        RUNNER.run(root=root, environment=environment, temporary_parent=temporary) == 0
+    )
     assert len((root / "inspection-builds").read_text().splitlines()) == 1
-    assert len(list(root.glob("barrier-*"))) == 3
+    assert len(list(root.glob("barrier-*"))) == groups
     result = summarize(load(Path(environment["CI_TELEMETRY_FILE"])))
-    assert result["complete"] and result["collected"] == result["attempts"] == 13
+    assert result["complete"]
+    assert result["collected"] == result["attempts"] == CASES_WITH_CONTROLS
     assert not list(temporary.iterdir())
 
 
@@ -240,6 +218,7 @@ def test_unknown_affinity_preserves_two_group_fallback(
     if unavailable == "missing":
         monkeypatch.delattr(RUNNER.os, "sched_getaffinity")
     else:
+
         def failed(_pid):
             raise OSError("affinity is unavailable")
 
@@ -254,10 +233,12 @@ def test_four_cpu_focused_selection_keeps_existing_groups(three_group_tiny):
         [RUNNER.CONTROLS[0], *ignored]
     ]
     assert RUNNER.partitions(root, ["tests"]) == [
-        list(RUNNER.INSPECTION), ["tests", *ignored]
+        list(RUNNER.INSPECTION),
+        ["tests", *ignored],
     ]
     assert RUNNER.partitions(root, [RUNNER.INSPECTION[0], RUNNER.CONTROLS[0]]) == [
-        [RUNNER.INSPECTION[0]], [RUNNER.CONTROLS[0], *ignored]
+        [RUNNER.INSPECTION[0]],
+        [RUNNER.CONTROLS[0], *ignored],
     ]
 
 
@@ -266,12 +247,15 @@ def test_third_group_failure_keeps_all_original_peer_attempts(three_group_tiny):
     (root / RUNNER.CONTROLS[0]).write_text(
         "def test_original_control_failure():\n    assert False\n"
     )
-    assert RUNNER.run(root=root, environment=environment, temporary_parent=temporary) == 1
+    assert (
+        RUNNER.run(root=root, environment=environment, temporary_parent=temporary) == 1
+    )
     result = summarize(load(Path(environment["CI_TELEMETRY_FILE"])))
     assert result["complete"] and result["outcome"] == "failed"
-    assert result["collected"] == result["attempts"] == 13
+    assert result["collected"] == result["attempts"] == CASES_WITH_CONTROLS
     assert result["first_attempt_failures"] == 1
-    assert result["first_attempt_passes"] == 12 and result["retry_recovered"] == 0
+    assert result["first_attempt_passes"] == CASES_WITH_CONTROLS - 1
+    assert result["retry_recovered"] == 0
     assert not list(temporary.iterdir())
 
 
@@ -283,9 +267,9 @@ def test_invalid_third_group_cannot_admit_complete_peers(three_group_tiny, defec
         path.unlink()
     else:
         path.write_text("raise ValueError('original control collection error')\n")
-    assert RUNNER.run(root=root, environment=environment, temporary_parent=temporary) == (
-        4 if defect == "missing-file" else 2
-    )
+    assert RUNNER.run(
+        root=root, environment=environment, temporary_parent=temporary
+    ) == (4 if defect == "missing-file" else 2)
     output = Path(environment["CI_TELEMETRY_FILE"])
     assert not output.exists() or not summarize(load(output))["complete"]
     assert not list(temporary.iterdir())
@@ -301,8 +285,9 @@ def test_real_partition_failure_stays_visible_while_peer_completes(tiny):
     )
     result = summarize(load(Path(environment["CI_TELEMETRY_FILE"])))
     assert result["complete"] and result["outcome"] == "failed"
-    assert result["first_attempt_failures"] == 1 and result["first_attempt_passes"] == 5
-    assert result["retry_recovered"] == 0 and result["attempts"] == 6
+    assert result["first_attempt_failures"] == 1
+    assert result["first_attempt_passes"] == TINY_CASES - 1
+    assert result["retry_recovered"] == 0 and result["attempts"] == TINY_CASES
     assert not list(temporary.iterdir())
 
 
@@ -342,7 +327,7 @@ def test_real_invalid_collection_cannot_publish_complete_peer_subset(tiny, case)
     assert status == (2 if case == "collection-error" else 5)
     result = summarize(load(Path(environment["CI_TELEMETRY_FILE"])))
     assert not result["complete"] and result["outcome"] in {"error", "collection-error"}
-    assert result["collected"] == 4
+    assert result["collected"] == len(RUNNER.INSPECTION)
     assert not list(temporary.iterdir())
 
 

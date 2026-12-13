@@ -154,10 +154,10 @@ test("icon controls have a text fallback before hydration and inherit tooltip pl
   const css = await readFile(new URL("../../src/schemii/common/web/assets/ui.css", import.meta.url), "utf8");
   const html = await readFile(new URL("../../src/schemii/schemii/web/index.html", import.meta.url), "utf8");
   assert.match(css, /\[data-ui-icon\]:not\(\.ui-icon-hydrated\)::before[^}]*content:\s*attr\(aria-label\)/);
-  assert.match(html, /class="tool-rail"[^>]*data-ui-tooltip-placement="right"/);
+  assert.match(html, /class="tool-rail"[^>]*data-ui-tooltip-placement="bottom"/);
 
   const documentRef = uiDocument();
-  const group = { dataset: { uiTooltipPlacement: "right" } };
+  const group = { dataset: { uiTooltipPlacement: "bottom" } };
   const inherited = new ElementTarget(documentRef, "button");
   inherited.dataset.uiIcon = "refresh";
   inherited.setAttribute("aria-label", "Refresh catalog");
@@ -176,7 +176,7 @@ test("icon controls have a text fallback before hydration and inherit tooltip pl
 
   hydrateIconControls(root);
 
-  assert.equal(inherited.dataset.uiTooltipPlacement, "right");
+  assert.equal(inherited.dataset.uiTooltipPlacement, "bottom");
   assert.equal(explicit.dataset.uiTooltipPlacement, "left");
   assert.equal(inherited.classList.contains("ui-icon-hydrated"), true);
   assert.equal(inherited.childNodes[0].tagName, "SVG");
@@ -371,13 +371,20 @@ test("shared menu lifecycle closes siblings and restores focus from hidden conte
     if (name === "open" && first.contains(documentRef.activeElement)) documentRef.activeElement = documentRef;
   };
   const controller = installDetailsMenu(first);
+  assert.equal(installDetailsMenu(first), controller);
   for (const callback of first.listeners.get("toggle")) callback({ target: first });
   assert.equal(second.getAttribute("open"), null);
-  documentRef.activeElement = action;
+  first.querySelectorAll = () => [action];
+  action.getClientRects = () => [{}];
+  documentRef.dispatch("keydown", { key: "ArrowDown", target: summary, preventDefault() {} });
+  assert.equal(documentRef.activeElement, action);
+  first.dispatch("click", { target: action, defaultPrevented: true });
+  assert.equal(first.getAttribute("open"), "");
   for (const callback of first.listeners.get("click")) callback({ target: action });
   await Promise.resolve();
   assert.equal(summary.focused, true);
   controller.destroy();
+  assert.equal(documentRef.listeners.get("keydown").size, 0);
 });
 
 test("dock panes expose expanded and minimized state without discarding content", () => {

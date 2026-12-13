@@ -196,9 +196,9 @@ and records their source, command, scope, outcome and evidence. Developers use t
 inspect actual existing evidence independently and reproduce material gaps instead
 of repeating a complete suite by default. New threads, handoffs and merge delivery
 do not justify duplicate local suites. GitHub Actions is disabled; inspect the
-private source-bound receipts from `./ci.sh` against the current PR head instead
-of waiting for hosted checks. Successful `./ci.sh --feedback` may leave required
-acceptance pending. Manual scenario/fixture ownership gates still apply.
+private acceptance receipts from `./ci.sh --selected` or `./ci.sh --full`
+against the current PR head. Bare `./ci.sh` and `./ci.sh --feedback` run offline
+smoke checks with acceptance pending. Manual scenario/fixture ownership gates still apply.
 
 Prepare a developer's linked Git worktree and task branch before dispatch. Read
 the existing changes and assign narrow files; never switch another chat's checkout

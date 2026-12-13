@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import uuid
 from typing import Any
+from unittest.mock import Mock
 
 import psycopg
 import pytest
@@ -136,6 +137,8 @@ def selected(root):
     [
         ("passed", ("passed",), "passed", 1),
         ("failed", ("failed",), "failed", 1),
+        ("incomplete", ("passed",), None, 1),
+        ("incomplete", ("skipped",), "passed", 1),
         ("incomplete", ("failed", "passed"), "passed", 2),
         ("feedback-passed", ("passed",), "passed", 1),
         ("cancelled", ("cancelled",), "cancelled", 0),
@@ -155,10 +158,52 @@ def test_original_states(tmp_path, status, attempts, terminal, count):
     run = p["body"]["rows"]["ci_runs"][0]
     assert run["outcome"] == status and run["dirty"] is True
     assert run["base_sha"] is run["policy_sha256"] is run["cohort_key"] is None
-    assert len(p["body"]["rows"]["test_attempts"]) == count
+    observed = p["body"]["rows"]["test_attempts"]
+    assert len(observed) == count
+    assert sorted((a["attempt_number"], a["outcome"]) for a in observed) == list(
+        enumerate(attempts[:count])
+    )
     assert run["acceptance"] is (status == "passed")
     if status == "feedback-passed":
         assert run["completeness"] == "complete" and not run["acceptance"]
+    if not terminal:
+        assert "missing-terminal-or-cases" in p["body"]["gaps"]
+
+
+@pytest.mark.parametrize("status", ["passed", "failed", "incomplete"])
+@pytest.mark.parametrize("damage", ["early-footer", "after-pass", "late-plan"])
+def test_import_rejects_impossible_order_without_a_saved_summary(
+    tmp_path, status, damage
+):
+    _, _, records = fixture_input(tmp_path, status=status, saved_summary=False)
+    start, plan, first, end = records
+    if damage == "early-footer":
+        records = [start, plan, end, first]
+    elif damage == "after-pass":
+        records.insert(-1, dict(first, attempt=1, outcome="failed"))
+    else:
+        records = [start, first, plan, end]
+    (tmp_path / "run/command-00/timing.jsonl").write_text(
+        "".join(json.dumps(v) + "\n" for v in records)
+    )
+    with pytest.raises(ValueError, match="timing"):
+        selected(tmp_path)
+
+
+def test_import_preserves_interleaved_node_success_and_skip(tmp_path):
+    _, _, records = fixture_input(tmp_path, saved_summary=False)
+    records[0]["planned"] = None
+    second = {"test_id": "c" * 64}
+    records[-1:-1] = [
+        records[1] | second,
+        dict(records[2], **second, outcome="skipped", skip="declared-or-runtime"),
+    ]
+    (tmp_path / "run/command-00/timing.jsonl").write_text(
+        "".join(json.dumps(v) + "\n" for v in records)
+    )
+    rows = selected(tmp_path)["body"]["rows"]
+    assert rows["ci_runs"][0]["acceptance"] is True
+    assert sorted(a["outcome"] for a in rows["test_attempts"]) == ["passed", "skipped"]
 
 
 def test_missing_summary_and_original_unstarted(tmp_path):
@@ -473,6 +518,29 @@ def test_pg_collector_membership_requires_effective_access(real):
             )
 
 
+def test_fact_batches_match_exact_revisions_and_preserve_column_order(monkeypatch):
+    monkeypatch.setattr(importer, "FACT_BATCH_SIZE", 2)
+    common = dict(repository_id=str(uuid.uuid4()), installation_id=str(uuid.uuid4()))
+    rows = [
+        dict(common, id=str(uuid.uuid4()), revision=1, evidence_sha256=digit * 64)
+        for digit in "abc"
+    ]
+    rows[1].update(id=rows[0]["id"], revision=2)
+    rows[2] = dict(reversed(rows[2].items()))
+    conn = Mock()
+    conn.execute.side_effect = [[rows[0]], [], Mock(rowcount=2)]
+    new = importer.new_facts(conn, "ci_runs", rows)
+    assert new == rows[1:]
+    assert importer.insert_rows(conn, "ci_runs", new) == 2
+    first, second, write_rows = conn.execute.call_args_list
+    assert first.args[1][1] == [1, 2] and second.args[1][1] == [1]
+    assert write_rows.args[1] == [row[key] for row in new for key in new[0]]
+    conn.execute.side_effect = [[], [rows[2] | {"evidence_sha256": "d" * 64}]]
+    with pytest.raises(storage.Refusal) as error:
+        importer.new_facts(conn, "ci_runs", rows)
+    assert error.value.reason == "immutable-digest-mismatch"
+
+
 def test_pg_import_replay_conflict_and_revision(real, tmp_path):
     m, r, _ = fixture_input(tmp_path)
     p = selected(tmp_path)
@@ -611,7 +679,12 @@ def test_same_lane_different_commands_and_invalid_donor(tmp_path):
 
 def test_pg_reuse_and_registry_collision(real, tmp_path):
     test_identity_and_reuse_without_attempts(tmp_path)
+    # The selected reused slot precedes its donor in the manifest.
+    m = json.loads((tmp_path / "manifest.json").read_text())
+    m["runs"].reverse()
+    write(tmp_path / "manifest.json", m)
     p = selected(tmp_path)
+    assert p["body"]["rows"]["commands"][0]["disposition"] == "reused"
     with target(real) as conn:
         importer.apply(conn, p, str(uuid.uuid4()), WHEN)
         assert (
@@ -628,7 +701,6 @@ def test_pg_reuse_and_registry_collision(real, tmp_path):
             ).fetchone()["n"]
             == 1
         )
-    m = json.loads((tmp_path / "manifest.json").read_text())
     m["repository"]["display_name"] = "changed-registry"
     write(tmp_path / "manifest.json", m)
     with target(real) as conn, pytest.raises(psycopg.errors.UniqueViolation):
@@ -805,7 +877,7 @@ def test_versioned_recipes_preserve_original_slots_and_unknowns(
 ):
     historical_fixture(tmp_path, current=current)
     monkeypatch.setattr(
-        importer.psycopg, "connect", lambda **kw: pytest.fail("offline connected")
+        psycopg, "connect", lambda **kw: pytest.fail("offline connected")
     )
     p = selected(tmp_path)
     body = p["body"]

@@ -60,7 +60,7 @@ test("query preview maximizes and restores without losing its contents", async (
   await expect(page.locator("#model-shell")).toBeVisible();
 });
 
-test("opening Preview while the catalog loads preserves the user's panel choice", async ({ page }) => {
+test("opening Explore while the catalog loads preserves the user's panel choice", async ({ page }) => {
   let releaseCatalog, markIntercepted;
   const release = new Promise(resolve => { releaseCatalog = resolve; });
   const intercepted = new Promise(resolve => { markIntercepted = resolve; });
@@ -74,6 +74,8 @@ test("opening Preview while the catalog loads preserves the user's panel choice"
   try {
     await page.getByRole("button", { name: "Explore model", exact: true }).click();
     await expect(page.locator("#inspector")).toBeVisible();
+    await expect(page.locator("#explore-tab")).toHaveAccessibleName("Explore");
+    await expect(page.locator("#explore-tab")).toHaveText("Explore");
     await expect(page.locator("#explore-pane")).toBeVisible();
   } finally {
     releaseCatalog();

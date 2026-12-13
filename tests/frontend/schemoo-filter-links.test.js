@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { boundFilterSources, filtersAffectingNode, modelFilterIssue, modelFilterIssues, columnFilterBindings, describeFilterCondition } from "../../src/schemii/schemoo/web/model-filter-links.js";
+import { boundFilterSources, filtersAffectingNode, modelFilterIssue, modelFilterIssues, indexColumnBindings, columnFilterBindings, describeFilterCondition } from "../../src/schemii/schemoo/web/model-filter-links.js";
 
 function rule(id, table, kind = "conditional") {
   return {id, label: id, kind, alternatives: [{id: "default", label: "Default", inputs: [], conditions: [{table, column: "id", operator: "not_null"}]}]};
@@ -129,4 +129,16 @@ test("condition text clearly distinguishes list membership, null checks, literal
   assert.equal(describe({operator: "is_null"}), "certs.id IS NULL");
   assert.equal(describe({operator: "eq", value: false}), "certs.id equals false");
   assert.equal(describe({operator: "gt", valueSource: "today"}), "certs.id > Today (UTC)");
+});
+
+test("a render reads each predicate once and retains the authored condition indexes", () => {
+  let reads = 0;
+  const { draft } = fixture();
+  const option = draft.scopes[0].alternatives[0];
+  option.conditions = ["id", "name", "id"].map(column => ({ get table() { reads++; return "people"; }, column }));
+  const bindings = indexColumnBindings(draft);
+  assert.deepEqual(bindings("people", "id")[0].conditionIndexes, [0, 2]);
+  assert.deepEqual(bindings("people", "name")[0].conditionIndexes, [1]);
+  assert.deepEqual(bindings("people", "missing"), []);
+  assert.equal(reads, 3);
 });

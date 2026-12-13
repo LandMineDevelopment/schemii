@@ -60,7 +60,26 @@ class JobRepository:
         if any(v["ownerId"] == owner and v["id"] != identifier and v["status"] in {"queued", "running", "cancelling"} for v in self.memory.values()):
             raise ApiProblem(409, "bulk_job_already_active", "Wait for your current bulk job to stop before starting another.")
 
-    def change(self, owner, workspace, identifier, update=lambda value: None, revision=None):
+    def get(self, owner, workspace, identifier):
+        """Observe the last committed checkpoint without competing with its writer."""
+        if self.factory:
+            with self._cursor() as cursor:
+                cursor.execute(
+                    "SELECT document FROM schemii.bulk_jobs WHERE id=%s AND owner_id=%s AND workspace_id=%s",
+                    (identifier, owner, workspace),
+                )
+                row = cursor.fetchone()
+                value = row["document"] if row else None
+                self._validate(value, None)
+                return value
+        with self.lock:
+            value = self.memory.get(identifier)
+            if value and (value["ownerId"] != owner or value["workspaceId"] != workspace):
+                value = None
+            self._validate(value, None)
+            return copy.deepcopy(value)
+
+    def change(self, owner, workspace, identifier, update, revision=None):
         if self.factory:
             with self._cursor() as cursor:
                 cursor.execute("SELECT id FROM schemii.workspaces WHERE owner_id=%s AND id=%s FOR KEY SHARE", (owner, workspace))
@@ -75,9 +94,7 @@ class JobRepository:
                 cursor.execute("UPDATE schemii.bulk_jobs SET document=%s::jsonb,updated_at=clock_timestamp() WHERE id=%s", (json.dumps(value), identifier))
                 return value
         with self.lock:
-            value = copy.deepcopy(self.memory.get(identifier))
-            if value and (value["ownerId"] != owner or value["workspaceId"] != workspace):
-                value = None
+            value = self.get(owner, workspace, identifier)
             self._validate(value, revision)
             update(value)
             if value["status"] == "queued":

@@ -114,7 +114,7 @@ test('repetition inspection and optional summary preserve intentional joined rep
     let releaseRefresh, observeRefresh;
     const refreshGate = new Promise(resolve => { releaseRefresh = resolve; });
     const refreshRequested = new Promise(resolve => { observeRefresh = resolve; });
-    const contextUrl = `**/api/v1/schemer/dashboards/${dashboardId}/context`;
+    const contextUrl = `**/api/v1/schemer/dashboards/${dashboardId}/context?includeDashboard=true`;
     await page.route(contextUrl, async route => {
       observeRefresh();
       await refreshGate;

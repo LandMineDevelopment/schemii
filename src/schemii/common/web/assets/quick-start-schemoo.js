@@ -16,15 +16,14 @@ const topbar = (name = 'Choose a model', target = 'Choose a saved model or creat
   </div></header>`;
 const toolbar = (status = 'Choose a model', runTarget = '', queryTarget = '') => `
   <footer class="smq-toolbar"><div class="smq-tools">
-    ${iconButton('fit', 'Fit model')}${iconButton('zoom-in', 'Zoom in')}${iconButton('zoom-out', 'Zoom out')}
-    <i></i>${iconButton('schemas', 'Edit model')}${iconButton('relationship', 'Draw connection')}${iconButton('rows', 'Explore model')}${iconButton('sql', 'Show query preview', queryTarget)}
+    ${tab('Model')}${tab('Filters')}${tab('Explore')}${tab('SQL', queryTarget)}
   </div><span class="smq-draft-status">${status}</span>
   <button class="smq-primary smq-run" type="button"${runTarget ? ` data-quick-start-target="${runTarget}"` : ''}>${icon('run')} Run preview</button></footer>`;
 const graph = (nodeTarget = '') => `<div class="smq-canvas"><span class="smq-graph-status">2 model objects · 1 connection</span>
   <div class="smq-graph-line"></div><div class="smq-node smq-node-orders"${nodeTarget ? ` data-quick-start-target="${nodeTarget}"` : ''}><b>orders</b><span>id <em>bigint</em></span><span>customer_id <em>bigint</em></span><span>status <em>text</em></span></div>
   <div class="smq-node smq-node-customers"><b>customers</b><span>id <em>bigint</em></span><span>full_name <em>text</em></span></div>
   <small class="smq-canvas-help">Drag background to pan · click a connection to edit</small></div>`;
-const inspectorTabs = target => `<header class="smq-inspector-header"><nav>${tab('Model', target === 'model' ? 'model-tab' : '')}${tab('Filters', target === 'filters' ? 'filters-tab' : '')}${tab('Preview', target === 'preview' ? 'preview-tab' : '')}</nav>${iconButton('close', 'Close inspector')}</header>`;
+const inspectorTabs = target => `<header class="smq-inspector-header"><nav>${tab('Model', target === 'model' ? 'model-tab' : '')}${tab('Filters', target === 'filters' ? 'filters-tab' : '')}${tab('Explore', target === 'preview' ? 'preview-tab' : '')}</nav>${iconButton('close', 'Close inspector')}</header>`;
 
 const createScene = `<div class="smq-stage smq-stage-create">
   ${topbar()}<div class="smq-workbench smq-empty"><div class="smq-empty-note">Choose a saved model or create one</div><div class="smq-created-graph">${graph()}</div></div>${toolbar()}
@@ -56,7 +55,7 @@ const filterScene = `<div class="smq-stage smq-stage-filter">
   <div class="smq-workbench">${graph()}
     <aside class="smq-inspector">${inspectorTabs('filters')}
       <div class="smq-pane smq-pane-model"><p>Choose the starting table and relationship paths here.</p><section><strong>Connections · 1</strong></section></div>
-      <div class="smq-pane smq-pane-filters"><p>Author reusable model rules here. Supply parameter values in Preview.</p><h3>Model filters</h3><p class="smq-no-filter">No model filters yet. Add a fixed rule or a report parameter.</p><div class="smq-filter-card"><strong>Active orders</strong><small>Required · orders.status is not null</small></div><button class="smq-primary" type="button" data-quick-start-target="add-filter">Add model filter</button></div>
+      <div class="smq-pane smq-pane-filters"><p>Author reusable model rules here. Supply parameter values in Explore.</p><h3>Model filters</h3><p class="smq-no-filter">No model filters yet. Add a fixed rule or a report parameter.</p><div class="smq-filter-card"><strong>Active orders</strong><small>Required · orders.status is not null</small></div><button class="smq-primary" type="button" data-quick-start-target="add-filter">Add model filter</button></div>
     </aside>
   </div>${toolbar('All changes saved')}
   <div class="smq-filter-shade"></div><section class="smq-filter-dialog"><header><small>MODEL RULES</small><strong>Add model filter</strong><p>Configure a fixed rule or a report parameter and its source bindings.</p></header>
@@ -72,7 +71,7 @@ const previewScene = `<div class="smq-stage smq-stage-preview">
       <div class="smq-pane smq-pane-model"><p>Choose the starting table and relationship paths here.</p><section><strong>Connections · 1</strong></section></div>
       <div class="smq-pane smq-pane-preview"><div class="smq-preview-scroll"><div class="smq-preview-context"><strong>Working preview</strong><small>Query choices only</small></div><span class="smq-input smq-select smq-preview-root">orders</span>
         <h3>Preview outputs <em class="smq-output-count">1</em></h3><p>Imported previews keep their initial output until you remove it.</p>
-        <label>Add by table<span class="smq-add-by-table"><span class="smq-input smq-select">orders · 4 exposed columns</span><button class="smq-icon smq-output-add" type="button" title="Add table columns to preview" data-quick-start-target="add-outputs">${icon('add')}</button></span></label>
+        <label>Preview table<span class="smq-add-by-table"><span class="smq-input smq-select">orders · 4 exposed</span><button class="smq-icon smq-output-add" type="button" title="Add table columns to preview" data-quick-start-target="add-outputs">${icon('add')}</button></span></label>
         <div class="smq-output-list"><div>authors · name <small>Plain field</small></div><div class="smq-new-output">orders · id <small>Plain field</small></div><div class="smq-new-output">orders · status <small>Plain field</small></div><div class="smq-new-output">orders · ordered_at <small>Plain field</small></div><div class="smq-new-output">orders · shipped_at <small>Plain field</small></div></div></div>
       </div>
     </aside>
@@ -103,7 +102,7 @@ export const guide = {
     },
     {
       title: 'Set the starting object and usable paths',
-      text: 'The model opens on the Model tab. Choose Start from under Starting object. Disable paths you do not need; keep the path to any table you want in Preview. Select a table to control which columns Schemer users can use.',
+      text: 'The model opens on the Model tab. Choose Start from under Starting object. Disable paths you do not need; keep the path to any table you want in Explore. Select a table to control which columns Schemer users can use.',
       tip: 'Imported columns start exposed. Disabled connections appear dashed; cycles are highlighted red.',
       scene: modelScene,
       states: ['starting', 'path-disabled', 'path-restored', 'table', 'restricted'],
@@ -138,19 +137,19 @@ export const guide = {
     },
     {
       title: 'Build and run a preview',
-      text: 'Open Preview to build the working query from the model’s starting object. The imported preview may already contain an output. Open Show query preview, then scroll to Add by table; Generated SQL updates as you choose outputs. Run preview executes the saved model and opens Results.',
+      text: 'Open Explore to build a query from the model’s starting object. Choose SQL to see Generated SQL. Under Preview outputs, choose the orders table and use the plus button beside it to add its exposed columns. Run preview opens Results.',
       tip: 'Remove the imported output if you do not need it. Preview choices do not change exposed model columns.',
       scene: previewScene,
       states: ['preview', 'query', 'outputs', 'run', 'results'],
       actions: [
-        { target: 'preview-tab', caption: 'Open Preview', state: 'preview' },
-        { target: 'show-query', caption: 'Open Show query preview to see Generated SQL', state: 'query' },
+        { target: 'preview-tab', caption: 'Open Explore to choose preview outputs', state: 'preview' },
+        { target: 'show-query', caption: 'Choose SQL to see the generated query', state: 'query' },
         { target: 'add-outputs', caption: 'Add exposed columns to the preview', state: 'outputs' },
         { target: 'run-preview', caption: 'Run the saved model', state: 'run' },
         { target: 'results-tab', caption: 'Inspect the Results tab', state: 'results' },
       ],
       idleText: 'Watch a saved model produce a read-only preview.',
-      staticText: 'Preview → Show query preview → Add by table → Run preview → Results.',
+      staticText: 'Explore → SQL → Add table columns → Run preview → Results.',
       completeText: 'Preview rows are available in Results.',
     },
   ],
@@ -160,7 +159,7 @@ const labels = [
   ['Open models', 'Model name', 'Source connection', 'Source schema', 'Create model'],
   ['Start from', 'Connection checkbox', 'Connection checkbox', 'orders', 'Hide customer_id'],
   ['Filters', 'Add model filter', 'Fixed rule', 'Source column', 'Apply to model', 'Save model'],
-  ['Preview', 'Show query preview', 'Add table columns', 'Run preview', 'Results'],
+  ['Explore', 'SQL', 'Add table columns', 'Run preview', 'Results'],
 ];
 guide.steps.forEach((step, stepIndex) => step.actions.forEach((action, actionIndex) => {
   action.label = labels[stepIndex][actionIndex];

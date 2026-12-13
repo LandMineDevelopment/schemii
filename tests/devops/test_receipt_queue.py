@@ -134,7 +134,7 @@ def test_offline_enqueue_restart_duplicate_and_original_manifest(tmp_path, monke
     assert recorded["state"] == "queued" and not recorded["published"]
     assert run(work, "backlog", process=True)["pending"] == 1
     monkeypatch.setattr(
-        importer.psycopg, "connect", lambda **kw: pytest.fail("offline connected")
+        psycopg, "connect", lambda **kw: pytest.fail("offline connected")
     )
     manifest = private_file(
         tmp_path / "external.json", (first / "manifest.json").read_text()

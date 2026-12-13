@@ -63,6 +63,7 @@ test("changed keys and types are labeled, reviewed, and changed foreign keys bec
   await expect(page.locator("#graph-status")).toContainText("3 source changes need review");
   const changedNode=page.locator(".sc-node.sc-source-changed").first();
   await expect(changedNode.getByText("SOURCE CHANGED",{exact:true})).toBeVisible();
+  await page.getByRole("button", { name: "Fit model", exact: true }).click();
   await changedNode.locator(".sc-node-header").click();
   const sourcePanel=page.locator("#object-source-issues");
   await expect(sourcePanel).toContainText("Primary key changed");

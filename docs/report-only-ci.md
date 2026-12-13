@@ -1,9 +1,11 @@
 # Report-only CI
 
-[Issue #127](https://github.com/LandMineDevelopment/schemii/issues/127) gives
-verified report changes a cheap feedback path. CI still triggers for every pull
-request and main push. Its always-run classifier selects the report path only
-when every changed file meets the policy below; unknowns use full source checks.
+GitHub Actions is disabled. Use `./ci.sh --selected --plan` to inspect the
+local change plan and `./ci.sh --selected` to run it. Bare `./ci.sh` runs
+offline smoke checks. See the [local testing policy](testing-feedback.md).
+
+The following sections document the original report classifier and archived
+hosted workflow from [issue #127](https://github.com/LandMineDevelopment/schemii/issues/127).
 
 ## Selected report paths
 
@@ -87,27 +89,18 @@ Measured job minutes include classification and report validation; the rollup's
 own job and the final gate run afterward and are outside that subtotal. Runner
 dispatch/scheduling, setup and execution remain separate observations.
 
-The **Run workflow** action on CI, or
-`gh workflow run ci.yml --ref BRANCH`, explicitly selects full validation even
-for a report branch. Main updates and ordinary source PRs retain all application
+Manual dispatch selected full hosted validation even for a report branch.
+Main updates and ordinary source PRs retained all application
 layers. Full stress, paid-provider and native manual acceptance keep their
 separate prerequisite and ownership contracts.
 
 ## Verification and measurement
 
-Focused regressions exercise real temporary Git histories for PR/main semantics,
-earlier source commits, rename/delete/mixed/mode changes and README index proof.
-The checkout regression creates a PR predating the classifier, advances its base
-with the real controls and creates a two-parent prospective merge. It derives the
-checkout choice from the actual workflow, proves old-head execution cannot find
-the classifier and checks source/report classification from the merge. Missing
-event base/head objects still produce a failing full-path receipt.
-They inject classifier/link errors, cancelled or missing matrix jobs and
-incomplete timing. Production classifier/validator commands are also executed
-with Python's `-S` option to demonstrate that application packages are unnecessary:
+The retained local regressions exercise temporary Git histories, mixed changes,
+renames, deletions, file modes, README index changes and Markdown link handling.
 
 ```bash
-.venv/bin/python -m pytest -q tests/test_ci_change_classification.py tests/test_ci_docs_validation.py tests/test_ci_timing.py tests/test_test_deployment.py
+.venv/bin/python -m pytest -q tests/test_ci_change_classification.py tests/test_ci_docs_validation.py
 ```
 
 The cited pre-change report run took **10m47s** overall and **37m57s** summed job

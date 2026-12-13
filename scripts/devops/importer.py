@@ -15,16 +15,15 @@ import stat
 from typing import Any
 import uuid
 
-import psycopg
-from psycopg import sql
-from psycopg.rows import dict_row
-
 from scripts.ci import summary, test_selection
 from scripts.devops import storage
 
 MAX_FILE = 20 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
 TABLES = ("ci_runs", "commands", "test_attempts")
+# Bound both the materialized lookup set and the multi-row INSERT parameter
+# count (even the widest v1 fact stays well below PostgreSQL's 65535 limit).
+FACT_BATCH_SIZE = 512
 STATES = {
     "running": "pending",
     "pending": "pending",
@@ -866,6 +865,9 @@ def plan(root: Path, manifest: str, database_name: str, database_id: str) -> dic
 
 @contextmanager
 def connect(config):
+    import psycopg
+    from psycopg.rows import dict_row
+
     ambient = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("PG")}
     try:
         conn = psycopg.connect(**config, autocommit=True, row_factory=dict_row)
@@ -879,6 +881,8 @@ def connect(config):
 
 @contextmanager
 def target(profile: Path, collector_profile: Path, name: str, identity: str):
+    from psycopg.rows import tuple_row
+
     validation = storage.connection_config(profile)
     collector = storage.connection_config(collector_profile)
     require(validation["dbname"] == collector["dbname"] == name, "wrong-target")
@@ -892,7 +896,7 @@ def target(profile: Path, collector_profile: Path, name: str, identity: str):
     # The authority connection never writes facts; writes use only collector.
     with connect(validation) as guard:
         with guard.transaction():
-            guard.row_factory = psycopg.rows.tuple_row
+            guard.row_factory = tuple_row
             checked = storage.operate(guard, "status", name, uuid.UUID(identity))
             require(not checked["pending_versions"], "migration-pending")
             with connect(collector) as conn:
@@ -924,21 +928,58 @@ def target(profile: Path, collector_profile: Path, name: str, identity: str):
 
 
 def insert(conn, table: str, row: dict) -> int:
-    query = sql.SQL("INSERT INTO devops.{} ({}) VALUES ({})").format(
-        sql.Identifier(table),
-        sql.SQL(",").join(map(sql.Identifier, row)),
-        sql.SQL(",").join(sql.Placeholder() for _ in row),
+    return insert_rows(conn, table, [row])
+
+
+def insert_rows(conn, table: str, rows: list[dict]) -> int:
+    from psycopg import sql
+
+    columns = tuple(rows[0])
+    placeholders = sql.SQL("({})").format(
+        sql.SQL(",").join(sql.Placeholder() for _ in columns)
     )
-    return conn.execute(query, list(row.values())).rowcount
+    query = sql.SQL("INSERT INTO devops.{} ({}) VALUES {}").format(
+        sql.Identifier(table),
+        sql.SQL(",").join(map(sql.Identifier, columns)),
+        sql.SQL(",").join([placeholders] * len(rows)),
+    )
+    return conn.execute(query, [row[key] for row in rows for key in columns]).rowcount
 
 
-def existing(conn, table, row):
-    return conn.execute(
-        sql.SQL(
-            "SELECT * FROM devops.{} WHERE repository_id=%s AND installation_id=%s AND id=%s AND revision=%s"
-        ).format(sql.Identifier(table)),
-        [row[k] for k in ("repository_id", "installation_id", "id", "revision")],
-    ).fetchone()
+def fact_batches(rows: list[dict]):
+    for start in range(0, len(rows), FACT_BATCH_SIZE):
+        yield rows[start : start + FACT_BATCH_SIZE]
+
+
+def new_facts(conn, table: str, rows: list[dict]) -> list[dict]:
+    """Compare exact revisions within the plan's single repository/installation."""
+    from psycopg import sql
+
+    query = sql.SQL(
+        "SELECT f.id::text AS id, f.revision, f.evidence_sha256 "
+        "FROM devops.{} AS f "
+        "JOIN unnest(%s::uuid[], %s::integer[]) AS wanted(id, revision) "
+        "USING (id, revision) WHERE f.repository_id=%s AND f.installation_id=%s"
+    ).format(sql.Identifier(table))
+    new = []
+    for batch in fact_batches(rows):
+        prior = conn.execute(
+            query,
+            (
+                [row["id"] for row in batch],
+                [row["revision"] for row in batch],
+                batch[0]["repository_id"],
+                batch[0]["installation_id"],
+            ),
+        )
+        digests = {(r["id"], r["revision"]): r["evidence_sha256"] for r in prior}
+        for row in batch:
+            old = digests.get((row["id"], row["revision"]))
+            if old is None:
+                new.append(row)
+            else:
+                require(old == row["evidence_sha256"], "immutable-digest-mismatch")
+    return new
 
 
 def apply(conn, selected: dict, operation_id: str, started_at: str) -> dict:
@@ -968,17 +1009,8 @@ def apply(conn, selected: dict, operation_id: str, started_at: str) -> dict:
             )
         insert(conn, "repositories", repo)
         # Count and compare immutable normalized facts before batch publication.
-        new = []
-        for table in TABLES:
-            for row in body["rows"][table]:
-                old = existing(conn, table, row)
-                if old:
-                    require(
-                        old["evidence_sha256"] == row["evidence_sha256"],
-                        "immutable-digest-mismatch",
-                    )
-                else:
-                    new.append((table, row))
+        new = {table: new_facts(conn, table, body["rows"][table]) for table in TABLES}
+        accepted = sum(map(len, new.values()))
         finish = datetime.now(timezone.utc).isoformat()
         insert(
             conn,
@@ -997,23 +1029,22 @@ def apply(conn, selected: dict, operation_id: str, started_at: str) -> dict:
                 started_at=started_at,
                 finished_at=finish,
                 status="partial" if body["gaps"] else "complete",
-                accepted_count=len(new),
+                accepted_count=accepted,
                 rejected_count=0,
                 reason_code="incomplete-source" if body["gaps"] else "none",
             ),
         )
-        # All executed donors precede reused slots. No attempts minted for reuse.
-        new.sort(
-            key=lambda pair: (
-                TABLES.index(pair[0]),
-                pair[1].get("disposition") == "reused",
-            )
-        )
-        for table, row in new:
-            insert(
-                conn,
-                table,
-                row | dict(import_batch_id=batch_id, import_batch_revision=1),
-            )
+        # Parent triggers must see all donors before any reused command.
+        commands = new["commands"]
+        publication = dict(import_batch_id=batch_id, import_batch_revision=1)
+        for table, rows in (
+            ("ci_runs", new["ci_runs"]),
+            ("commands", [r for r in commands if r["disposition"] != "reused"]),
+            ("commands", [r for r in commands if r["disposition"] == "reused"]),
+            ("test_attempts", new["test_attempts"]),
+        ):
+            for batch in fact_batches(rows):
+                written = insert_rows(conn, table, [row | publication for row in batch])
+                require(written == len(batch), "identity-conflict")
         selected["inputs"].revalidate()
-    return dict(state="committed", accepted_count=len(new), commit_state="acknowledged")
+    return dict(state="committed", accepted_count=accepted, commit_state="acknowledged")

@@ -44,18 +44,6 @@ def receipt(meta):
 
 
 @pytest.mark.parametrize("project", PROJECTS)
-@pytest.mark.parametrize("shard", range(7))
-def test_browser_raw_receipt_supports_six_indices_and_existing_unsharded_zero(
-    project, shard
-):
-    evidence = receipt({**META, "project": project, "shard": shard})
-    assert all(valid(record) for record in evidence)
-    result = summarize(evidence)
-    assert result["project"] == project and result["shard"] == shard
-    assert result["complete"] and result["collected"] == 1
-
-
-@pytest.mark.parametrize("project", PROJECTS)
 @pytest.mark.parametrize("shard", [-1, 7, 1.5, "6", True, None])
 def test_browser_raw_receipt_rejects_unknown_or_coerced_indices(project, shard):
     evidence = receipt({**META, "project": project, "shard": shard})
@@ -89,12 +77,16 @@ def test_node_writer_and_python_validator_agree_on_all_browser_indices():
         check=True,
     )
     identities = [json.loads(line) for line in result.stdout.splitlines()]
-    assert {(meta["project"], meta["shard"]) for meta in identities} == {
+    assert sorted((meta["project"], meta["shard"]) for meta in identities) == sorted(
         (project, shard) for project in PROJECTS for shard in range(7)
-    }
-    assert len(identities) == 14
+    )
     for meta in identities:
-        assert summarize(receipt(meta))["complete"]
+        evidence = receipt(meta)
+        assert all(valid(record) for record in evidence)
+        summary = summarize(evidence)
+        assert summary["project"] == meta["project"]
+        assert summary["shard"] == meta["shard"]
+        assert summary["complete"] and summary["collected"] == 1
 
 
 def test_raw_receipt_cannot_mix_sixth_shard_into_another_lane():

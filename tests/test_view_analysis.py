@@ -277,6 +277,16 @@ def test_analysis_accepts_only_one_select_query_body(definition: str, code: str)
     assert invalid.value.code == code
 
 
+def test_invalid_query_includes_plain_text_location_and_sql() -> None:
+    with pytest.raises(QueryDefinitionError) as invalid:
+        analyze_query_definition("SELECT FROM")
+    assert invalid.value.code == "invalid_sql"
+    message = str(invalid.value)
+    assert "Line 1" in message
+    assert "SELECT FROM" in message
+    assert "\x1b" not in message
+
+
 def test_analysis_reports_each_set_operation_once_and_preserves_all() -> None:
     analysis = analyze_query_definition(
         "SELECT 1 AS value UNION ALL SELECT 2 INTERSECT SELECT 3"

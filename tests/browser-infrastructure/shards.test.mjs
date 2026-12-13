@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { balanceFiles, balanceParallelFiles, parallelFiles, coverageProfile, OBSERVATION, OBSERVED_COSTS, PROJECTS } from '../../scripts/ci/browser-shards.mjs';
-import { inventoryFiles, invocation, scopedInventory } from '../../scripts/ci/run-browser-shard.mjs';
+import { inventoryCases, inventoryFiles, invocation, scopedInventory } from '../../scripts/ci/run-browser-shard.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -177,10 +177,12 @@ function specs(report) {
 }
 
 // Actual collection only: no browser, global setup or application is launched.
-test('cache profile actual whole-file discovery equals the frozen both-device three-shard union', () => {
+test('inspection and cache inventories match whole-file discovery on both devices', () => {
   const policy = coverageProfile(cacheProfile);
+  const inspection = coverageProfile('developer-inspection');
   for (const project of PROJECTS) {
     const baseline = discovery(project);
+    assert.deepEqual(scopedInventory(baseline, root, project, inspection), [inspection.files]);
     const shards = scopedInventory(baseline, root, project, policy);
     assert.equal(shards.length, 3);
     const actual = [];
@@ -195,13 +197,13 @@ test('cache profile actual whole-file discovery equals the frozen both-device th
       assert.equal(report.config.fullyParallel, false);
       assert.equal(report.config.shard, null);
       assert.deepEqual(inventoryFiles(report, root), [...files].sort());
-      const cases = specs(report);
-      assert.ok(cases.every(spec => spec.tests.length === 1 && spec.tests[0].projectName === project));
-      const ids = cases.map(spec => createHash('sha256').update(spec.id).digest('hex')).sort();
-      assert.deepEqual(ids, files.flatMap(file => policy.browser[project].files[file]).sort());
-      actual.push(...ids);
+      const cases = inventoryCases(report, root, project, files);
+      for (const file of files) {
+        const ids = cases.filter(item => item.file === file).map(item => item.test_id).sort();
+        assert.deepEqual(ids, policy.browser[project].files[file]);
+        actual.push(...ids);
+      }
     }
-    assert.equal(actual.length, 65);
     assert.equal(new Set(actual).size, actual.length);
     assert.deepEqual(actual.sort(), Object.values(policy.browser[project].files).flat().sort());
     assert.equal(policy.browser[project].allowed_skips.length, 1);

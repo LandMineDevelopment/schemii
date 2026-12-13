@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Authenticated API smoke for an explicitly disposable Linux or Android fixture."""
+"""Authenticated API smoke for an explicitly disposable HTTPS fixture."""
 
 from __future__ import annotations
 
@@ -288,7 +288,7 @@ def smoke(client, fixture):
         "scope": "authenticated-runtime-api",
         "families": ["auth", "common", "schemii", "schemoo", "schemer"],
         "session_cleanup": "verified",
-        "device_lifecycle_acceptance": "pending",
+        "lifecycle_acceptance": "pending",
     }
 
 

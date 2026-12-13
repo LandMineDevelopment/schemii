@@ -1,3 +1,5 @@
+import { decorateIconControl } from "./ui.js";
+
 const WORKSPACE_LAYERS = new Set(["tables", "views", "sql"]);
 
 function controlLayers(control) {
@@ -14,4 +16,59 @@ export function syncWorkspaceToolbar(root, layer) {
     control.toggleAttribute("data-tool-active", controlLayers(control).has(layer));
   }
   return layer;
+}
+
+// Keep one control per command, including its enabled state and shortcut bindings.
+export function adaptWorkspaceActions(actions, fileMenu) {
+  const compact = window.matchMedia("(max-width: 970px)");
+  const secondary = actions.querySelectorAll(
+    "#new-workspace-button, #refresh-catalog-button, #save-layout-button, [data-unavailable='sql-upload']",
+  );
+  const anchor = fileMenu.closest("details");
+  const trigger = anchor.querySelector("summary");
+  function layout() {
+    decorateIconControl(trigger, {
+      icon: compact.matches ? "more" : "download",
+      label: compact.matches ? "Workspace actions" : "Download",
+      placement: "bottom",
+    });
+    if (compact.matches) fileMenu.prepend(...secondary);
+    else anchor.before(...secondary);
+  }
+  layout();
+  compact.addEventListener("change", layout);
+  return () => compact.removeEventListener("change", layout);
+}
+
+export function bindToolScrolling(rail, previous, next) {
+  const bindings = new AbortController();
+  const options = { signal: bindings.signal };
+  const shell = rail.parentElement;
+  function update() {
+    // Compare against the full row, excluding the cost of the scroll buttons.
+    const overflow = rail.scrollWidth > shell.clientWidth + 1;
+    previous.hidden = next.hidden = !overflow;
+    previous.disabled = rail.scrollLeft <= 1;
+    next.disabled = rail.scrollLeft + rail.clientWidth >= rail.scrollWidth - 1;
+  }
+  function scroll(direction) {
+    // Keep one tool in common between pages so no partially visible tool is skipped.
+    rail.scrollBy({ left: direction * Math.max(40, rail.clientWidth - 64) });
+  }
+  previous.addEventListener("click", () => scroll(-1), options);
+  next.addEventListener("click", () => scroll(1), options);
+  rail.addEventListener("scroll", update, options);
+  const size = new ResizeObserver(update);
+  size.observe(shell);
+  const tools = new MutationObserver(changes => {
+    if (changes.some(change => change.attributeName === "data-workspace")) rail.scrollLeft = 0;
+    update();
+  });
+  tools.observe(rail, { subtree: true, attributes: true, attributeFilter: ["data-workspace", "hidden"] });
+  update();
+  return () => {
+    bindings.abort();
+    size.disconnect();
+    tools.disconnect();
+  };
 }

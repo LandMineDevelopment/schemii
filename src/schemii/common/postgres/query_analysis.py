@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -46,9 +47,11 @@ def parse_query_definition(definition: str) -> exp.Expression:
             if statement is not None
         ]
     except SqlglotError as error:
+        # SQLGlot underlines the offending token for terminals. API errors are plain text.
+        detail = re.sub(r"\x1b\[[0-9;]*m", "", str(error))
         raise QueryDefinitionError(
             "invalid_sql",
-            f"PostgreSQL query could not be parsed: {error}",
+            f"PostgreSQL query could not be parsed: {detail}",
         ) from error
     if len(statements) != 1:
         raise QueryDefinitionError(

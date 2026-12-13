@@ -22,14 +22,6 @@ These requirements are mandatory for every agent and every session in this repos
 
 The launcher may use Docker on the host as an implementation detail. Application containers must never receive the Docker socket.
 
-## Android phone server
-
-- Direct SSH access to the existing phone backend is configured privately on this workstation. Before phone work, read [the Android agent operations guide](docs/android-agent-operations.md) and discover the connection through `$HOME/.local/state/schemii/android-phone/access.json`. Do not repeat installation, request credentials already configured there, or copy connection details into Git.
-- Verify local access-file permissions, the pinned SSH host key and the phone's active-operation marker before acting. An active migration or other operation requires coordination with its owner before any lifecycle, upgrade or database mutation. A missing or unreadable marker is not proof that the phone is idle.
-- On the phone, `schemii start`, `stop`, `restart` and `status` delegate to the active release's `./start.sh --android` and manage both PostgreSQL clusters, the application, Pi sidecar and HTTPS ingress together. Use this launcher boundary for application lifecycle operations; the desktop preview route above is a separate deployment.
-- Keep installed releases immutable and preserve private database state and keys. Direct phone access authorizes work only within the user's current task; it does not authorize unrelated account resets, redeployment or data replacement. Do not interrupt the frozen demo.
-- SSH access is working, but recovery after Termux force-stop, Android reboot, Doze or VPN interruption remains unverified. Report observed availability rather than promising unattended access.
-
 ## Published interview demo
 
 - The published demo snapshot is `demo-v0.1.0`: <https://github.com/LandMineDevelopment/schemii/releases/tag/demo-v0.1.0>.
@@ -43,13 +35,14 @@ The launcher may use Docker on the host as an implementation detail. Application
 
 Read [the testing feedback policy](docs/testing-feedback.md) before choosing checks.
 Inspect the current PR head and retained local evidence before running tests.
-Use `./ci.sh --plan --base origin/main` for the complete change plan; choose the
-cheapest faithful regression for the edit during development.
+Use `./ci.sh --selected --plan --base origin/main` for the complete change plan.
+Choose the cheapest faithful regression for the edit during development.
 The planner includes committed, staged and unstaged changes. Proven modifications
 to existing owned leaves retain their profile before commit; unknown, untracked,
-mixed or unsafe changes conservatively select full acceptance. Use `./ci.sh --feedback`
-for deterministic feedback with real database/browser acceptance explicitly pending;
-that does not require repeating every acceptance layer after each edit.
+mixed or unsafe changes conservatively select full acceptance. `./ci.sh` and
+`./ci.sh --feedback` run offline smoke checks. Add `--feedback` to `--selected`
+or `--full` for that plan's deterministic checks with acceptance pending.
+This does not require repeating every acceptance layer after each edit.
 
 The coordinator owns acceptance scheduling. Assign developers focused checks and
 reviewers evidence inspection, with reproduction only for a material gap or finding.
@@ -60,8 +53,8 @@ suite. Broaden or repeat checks only for relevant source changes, failures,
 missing evidence or an explicit acceptance requirement. Preserve failed attempts;
 do not retry them away.
 
-GitHub Actions is disabled for this repository. `./ci.sh` runs the complete selected
-local acceptance plan; `./ci.sh --full` deliberately selects every layer. Inspect
+GitHub Actions is disabled for this repository. `./ci.sh --selected` runs the
+complete change-specific plan. `./ci.sh --full` selects every layer. Inspect
 the private source-bound receipts and required layer statuses before claiming
 acceptance or merging. Successful feedback with pending layers is incomplete.
 Provision an explicitly disposable external PostgreSQL database and password for

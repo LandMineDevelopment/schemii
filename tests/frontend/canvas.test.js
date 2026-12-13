@@ -314,6 +314,37 @@ test("many pointer events produce one frame and mutate only incident relationshi
   assert.equal(connectedEntry.line.writes.length, 1);
 });
 
+test("revealing a card in the same frame as wheel movement uses the latest transform", () => {
+  const { canvas, card, frames } = fixture();
+  canvas.canvas.getBoundingClientRect = () => ({ top: 0, left: 0, right: 800, bottom: 600 });
+  card.getBoundingClientRect = () => {
+    const top = Number(canvas.stage.style.transform.match(/, (-?[\d.]+)px/)[1]);
+    return { top, bottom: top + 100, left: 75, right: 377 };
+  };
+  canvas.canvas.dispatch("wheel", { deltaX: 0, deltaY: 200 });
+  canvas.revealElement(card);
+  frames.flush();
+  assert.equal(card.getBoundingClientRect().top, 12);
+});
+
+test("unchanged geometry does no graph work and cancelling a rendered drag restores its edges", () => {
+  const { canvas, handle, card, frames, savedPositionCount } = fixture();
+  const routes = [];
+  canvas.drawRelationships = name => routes.push([name, canvas.positionFor("orders").x]);
+  card.offsetWidth = 302;
+  canvas.refreshGeometry();
+  canvas.setPositions(canvas.getPositions());
+  assert.deepEqual(routes, []);
+  card.offsetWidth = 280;
+  canvas.refreshGeometry();
+  handle.dispatch("pointerdown");
+  handle.dispatch("pointermove", { clientX: 20 });
+  frames.flush();
+  canvas.discardDrag();
+  assert.deepEqual(routes, [[undefined, 100], ["orders", 120], ["orders", 100]]);
+  assert.equal(savedPositionCount(), 0);
+});
+
 test("returning to the origin redraws but does not save a layout revision", () => {
   const { canvas, card, frames, handle, savedPositionCount } = fixture();
 
@@ -504,26 +535,30 @@ test("relationship mode exposes graphical source and eligible target columns", (
     primaryKey: null,
     uniqueConstraints: [],
   };
+  let scans = 0;
   const targetTable = {
     name: "customers",
-    columns: [{ name: "id" }, { name: "email" }],
+    columns: [{ name: "id" }, { name: "email" }, { name: "name" }],
     primaryKey: { columns: ["id"] },
-    uniqueConstraints: [],
+    get uniqueConstraints() { scans++; return [{ columns: ["email"] }]; },
   };
   const sourceRow = new PointerTarget();
   const targetRow = new PointerTarget();
+  const uniqueRow = new PointerTarget();
   const invalidRow = new PointerTarget();
   canvas.catalog.tables = [sourceTable, targetTable];
   canvas.tableByName = new Map([[sourceTable.name, sourceTable], [targetTable.name, targetTable]]);
   canvas.columnRows.set("orders\u0000customer_id", { row: sourceRow, table: sourceTable, column: sourceTable.columns[0] });
   canvas.columnRows.set("customers\u0000id", { row: targetRow, table: targetTable, column: targetTable.columns[0] });
-  canvas.columnRows.set("customers\u0000email", { row: invalidRow, table: targetTable, column: targetTable.columns[1] });
+  canvas.columnRows.set("customers\u0000email", { row: uniqueRow, table: targetTable, column: targetTable.columns[1] });
+  canvas.columnRows.set("customers\u0000name", { row: invalidRow, table: targetTable, column: targetTable.columns[2] });
 
   canvas.setRelationshipMode({ enabled: true, source: { tableName: "orders", columnName: "customer_id" } });
 
   assert.equal(canvas.canvas.classList.contains("relationship-mode"), true);
   assert.equal(sourceRow.classList.contains("relationship-source"), true);
   assert.equal(targetRow.classList.contains("relationship-target"), true);
+  assert.equal(uniqueRow.classList.contains("relationship-target"), true);
   assert.equal(invalidRow.classList.contains("relationship-invalid"), true);
   assert.equal(targetRow.attributes.get("role"), "button");
   assert.equal(canvas.selectRelationshipColumn("customers", "id"), true);
@@ -532,6 +567,7 @@ test("relationship mode exposes graphical source and eligible target columns", (
   canvas.setRelationshipMode({ enabled: false });
   assert.equal(canvas.canvas.classList.contains("relationship-mode"), false);
   assert.equal(targetRow.attributes.has("role"), false);
+  assert.equal(scans, 1, "relationship targets share one unique key index per table");
 });
 
 test("key mode preserves ordered same-table graphical column selection", () => {

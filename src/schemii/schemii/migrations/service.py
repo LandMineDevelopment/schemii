@@ -12,8 +12,9 @@ from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.limit_events import LimitEventRecorder
 from schemii.common.postgres import PostgresGateway
 from schemii.common.postgres.errors import PostgresGatewayError
+from schemii.common.postgres.gateway import ColumnConversionBatch
 from schemii.common.postgres.models import PostgresCatalog
-from schemii.schemii.designs.importer import ImportedDesign
+from schemii.schemii.designs.importer import import_postgres_catalog
 from schemii.schemii.designs.history import design_change_summary
 from schemii.schemii.designs.models import (
     DesignBaselineResetPreview,
@@ -60,13 +61,13 @@ from .models import (
     MigrationReconciliationRequest,
     MigrationWarning,
 )
-from .conversions import compile_conversion, conversion_candidates, quote
+from .conversions import CompiledConversion, compile_conversion, conversion_candidates, quote
 from .type_changes import classify_type_change
 from .planner import (
     column_order_differences,
     compile_migration_steps,
     content_fingerprint,
-    new_baseline_content,
+    import_warnings,
     random_plan_id,
     reconcile_designs,
     tables_requiring_empty_for_required_columns,
@@ -102,16 +103,14 @@ def _create_import_workspace(
     baselines: MigrationRepository,
     owner_id: str,
     request: WorkspaceCreateRecord,
-    imported: ImportedDesign,
     connection_revision: int,
     catalog: PostgresCatalog,
 ) -> SchemiiWorkspace:
     """Build and persist one imported design through its atomic repository boundary."""
 
-    baseline_content, warnings, complete = new_baseline_content(
-        catalog,
-        imported.content,
-    )
+    # The initial desired design and baseline share source identities. Only
+    # subsequent inspections need to align new IDs against an existing design.
+    imported = import_postgres_catalog(catalog)
     try:
         return workspaces.create_import(
             owner_id,
@@ -123,12 +122,12 @@ def _create_import_workspace(
             ),
             baseline=WorkspaceImportBaseline(
                 connection_revision=connection_revision,
-                content=baseline_content,
+                content=imported.content,
                 catalog=catalog,
-                complete=complete,
+                complete=imported.summary.complete,
                 issues=[
                     warning.model_dump(mode="json", by_alias=True)
-                    for warning in warnings
+                    for warning in import_warnings(imported)
                 ],
             ),
             baselines=baselines,
@@ -206,7 +205,6 @@ class MigrationService:
         self,
         owner_id: str,
         request: WorkspaceCreateRecord,
-        imported: ImportedDesign,
         connection_revision: int,
         catalog: PostgresCatalog,
     ) -> SchemiiWorkspace:
@@ -217,7 +215,6 @@ class MigrationService:
             self._repository,
             owner_id,
             request,
-            imported,
             connection_revision,
             catalog,
         )
@@ -548,41 +545,47 @@ class MigrationService:
             *selected_empty_rebuild_names,
         })
         conversion_reviews = []
-        conversions = {}
-        conversion_blockers = []
+        pending_conversions = []
         choices = {choice.column_id: choice for choice in request.column_type_conversions}
         for before, after, old, new in conversion_candidates(reconciliation.live, merged):
             choice = choices.pop(new.id, None)
-            review = ColumnTypeConversion(
+            validation_error = None
+            if choice:
+                try:
+                    compiled = compile_conversion(workspace.namespace, before, after, old, new, choice)
+                except ValueError as error:
+                    validation_error = str(error)
+                else:
+                    pending_conversions.append(compiled)
+                    conversion_reviews.append(compiled.review)
+                    continue
+            conversion_reviews.append(ColumnTypeConversion(
                 column_id=new.id, table_id=after.id, table_name=after.name,
                 column_name=new.name, source_type=old.data_type, target_type=new.data_type,
                 reason=classify_type_change(old.data_type, new.data_type).reason,
                 default_expression=f"{quote(new.name)}::{new.data_type}",
                 strategy=choice.strategy if choice else None,
                 expression=choice.expression if choice else None,
-            )
-            if choice:
-                try:
-                    compiled = compile_conversion(workspace.namespace, before, after, old, new, choice)
-                    review = compiled.review
-                    with self._connections.use(owner_id, workspace.connection_id) as connection:
-                        if (getattr(connection, "owner_id", None) or owner_id) != (getattr(workspace, "connection_owner_id", None) or owner_id):
-                            raise MigrationServiceError(409, "workspace_target_changed", "The workspace PostgreSQL identity changed")
-                        review.validation_error = self._postgres.validate_column_conversion(connection, compiled.validation_sql)
-                    if not review.validation_error:
-                        conversions[new.id] = compiled
-                except ValueError as error:
-                    review.validation_error = str(error)
-                except (PostgresGatewayError, ConnectionNotFoundError) as error:
-                    raise MigrationServiceError(502, "conversion_validation_unavailable", str(error), retryable=True) from error
-                if review.validation_error:
-                    conversion_blockers.append(MigrationWarning(
-                        code="column_type_conversion_invalid", message=review.validation_error,
-                        object_path=f"tables.{after.name}.columns.{new.name}",
-                    ))
-            conversion_reviews.append(review)
+                validation_error=validation_error,
+            ))
         if choices:
             raise MigrationServiceError(409, "column_conversion_changed", "A selected column no longer requires conversion. Refresh the review.")
+
+        conversions = self._validate_conversions(
+            pending_conversions,
+            owner_id=owner_id,
+            connection_id=workspace.connection_id,
+            connection_owner_id=getattr(workspace, "connection_owner_id", None) or owner_id,
+            connection_revision=connection_revision,
+            database=workspace.database,
+        )
+        conversion_blockers = [
+            MigrationWarning(
+                code="column_type_conversion_invalid", message=review.validation_error,
+                object_path=f"tables.{review.table_name}.columns.{review.column_name}",
+            )
+            for review in conversion_reviews if review.validation_error
+        ]
         steps, compiler_blockers = compile_migration_steps(
             workspace.namespace,
             reconciliation.live,
@@ -591,6 +594,7 @@ class MigrationService:
             rebuild_table_ids=eligible_rebuild_ids,
             populated_rebuild_table_ids=populated_rebuild_ids,
             column_type_conversions=conversions,
+            order_differences=order_differences,
         )
         compiler_blockers.extend(conversion_blockers)
         warnings = list(reconciliation.warnings)
@@ -607,7 +611,8 @@ class MigrationService:
                 ),
             )
         blocking = [*compiler_blockers, *selected_rebuild_blockers]
-        if any(step.destructive for step in steps) and not request.allow_destructive:
+        destructive = any(step.destructive for step in steps)
+        if destructive and not request.allow_destructive:
             blocking.append(
                 MigrationWarning(
                     code="destructive_review_required",
@@ -639,7 +644,7 @@ class MigrationService:
             and not compiler_blockers
             and not selected_rebuild_blockers
         )
-        destructive = any(step.destructive for step in steps)
+        merged_fingerprint = content_fingerprint(merged)
         apply_capable = complete and (request.allow_destructive or not destructive)
         now = self._clock()
         plan_id = random_plan_id()
@@ -653,7 +658,7 @@ class MigrationService:
             "baselineId": baseline.id,
             "baselineRevision": baseline.revision,
             "catalogFingerprint": catalog.fingerprint,
-            "mergedDesignFingerprint": content_fingerprint(merged),
+            "mergedDesignFingerprint": merged_fingerprint,
             "connectionId": workspace.connection_id,
             "connectionRevision": connection_revision,
             "database": workspace.database,
@@ -697,7 +702,7 @@ class MigrationService:
             design_fingerprint=design.fingerprint,
             baseline_revision=baseline.revision,
             catalog_fingerprint=catalog.fingerprint,
-            merged_design_fingerprint=content_fingerprint(merged),
+            merged_design_fingerprint=merged_fingerprint,
             review_digest=review_digest,
             drift_status=drift_status,
             complete=complete,
@@ -741,6 +746,52 @@ class MigrationService:
             raise self._repository_conflict(error) from error
         except MigrationStorageUnavailableError as error:
             raise self._storage_error(error) from error
+
+    def _validate_conversions(
+        self,
+        pending: list[CompiledConversion],
+        *,
+        owner_id: str,
+        connection_id: str,
+        connection_owner_id: str,
+        connection_revision: int,
+        database: str,
+    ) -> dict[str, CompiledConversion]:
+        if not pending:
+            return {}
+        validated = {}
+        try:
+            # As in catalog inspection, bind the owner before taking capacity.
+            # Release the permit before another request can acquire this binding.
+            with (
+                self._connections.use(owner_id, connection_id) as target,
+                ColumnConversionBatch() as batch,
+            ):
+                for index, compiled in enumerate(pending):
+                    # use() authorized the first check under the owner's lock.
+                    # Recheck product access and the selected identity for each
+                    # further check without entering another owner's lock.
+                    current = target if index == 0 else self._connections.get(owner_id, connection_id)
+                    if (getattr(current, "owner_id", None) or owner_id) != connection_owner_id:
+                        raise MigrationServiceError(
+                            409, "workspace_target_changed", "The workspace PostgreSQL identity changed",
+                        )
+                    if (
+                        current.id != connection_id
+                        or current.revision != connection_revision
+                        or current.database != database
+                    ):
+                        raise MigrationServiceError(
+                            409, "connection_changed", "The PostgreSQL connection changed during migration review",
+                        )
+                    compiled.review.validation_error = self._postgres.validate_column_conversion(
+                        target, compiled.validation_sql, batch=batch,
+                    )
+                    if not compiled.review.validation_error:
+                        validated[compiled.review.column_id] = compiled
+        except (PostgresGatewayError, ConnectionNotFoundError) as error:
+            raise MigrationServiceError(502, "conversion_validation_unavailable", str(error), retryable=True) from error
+        return validated
 
     def analyze_column_type(self, owner_id: str, workspace_id: str, request: ColumnTypeAnalysisRequest) -> ColumnTypeAnalysis:
         workspace = self._workspace(owner_id, workspace_id)

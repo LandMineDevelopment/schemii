@@ -3,7 +3,7 @@ import { importedDraft } from "../../src/schemii/schemoo/web/model-draft.js";
 import { splitDraft } from "../../src/schemii/schemoo/web/model-state.js";
 import { chooseModelOption } from "./helpers/schemoo-select.js";
 
-test("enabled historical connections become purple only when Preview uses them, with mobile-accessible color help", async ({ page }) => {
+test("enabled historical connections become teal only when Preview uses them, with mobile-accessible color help", async ({ page }) => {
   const catalog = {
     database: "fixture", namespace: "public", fingerprint: "colors-v1", notice: "Isolated color fixture",
     tables: [
@@ -38,12 +38,14 @@ test("enabled historical connections become purple only when Preview uses them, 
   await expect(historical).toHaveAttribute("aria-label", /enabled · not in current preview$/);
   await expect(historical).not.toHaveClass(/sc-disabled|sc-used/);
   await expect(page.locator('[data-edge-id="current_path"]')).toHaveClass(/sc-disabled/);
+  await expect(page.locator(".sc-root .sc-node-flags")).toHaveCSS("color", "rgb(180, 154, 255)");
   const help = page.getByRole("button", { name: "About Connection colors", exact: true });
   await expect(help).toBeVisible();
   await help.click();
   const dialog = page.getByRole("dialog", { name: "Connection colors" });
   await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText("exposing a field on the canvas alone does not select it for Preview");
+  await expect(dialog.getByRole("heading", { name: "Teal · current preview" })).toBeVisible();
+  await expect(dialog).toContainText("Exposing a field on the canvas alone leaves it out of the preview.");
   await page.screenshot({ path: `artifacts/schemoo-connection-help-${test.info().project.name}.png` });
   await dialog.getByRole("button", { name: "Close information", exact: true }).click();
   await page.getByRole("button", { name: "Explore model", exact: true }).click();
@@ -51,6 +53,19 @@ test("enabled historical connections become purple only when Preview uses them, 
   await page.getByRole("button", { name: "Add preview output", exact: true }).click();
   await expect(historical).toHaveClass(/sc-used/);
   await expect(historical).toHaveAttribute("aria-label", /current preview path$/);
-  await expect(historical).toHaveCSS("color", "rgb(173, 141, 239)");
+  await expect(historical).toHaveCSS("color", "rgb(69, 224, 194)");
+  await expect(page.locator(".legend i").first()).toHaveCSS("border-top-color", "rgb(69, 224, 194)");
+  await expect(page.locator('[data-node-id="history"] .sc-output .sc-column-name')).toHaveCSS("color", "rgb(69, 224, 194)");
+  await page.setViewportSize({ width: 320, height: 568 });
+  const save = page.locator("#save-model");
+  await expect(save).toHaveText("Save");
+  const bounds = await save.evaluate(button => {
+    const row = button.closest(".top-actions");
+    const rect = button.getBoundingClientRect();
+    return { right: rect.right, height: rect.height, overflow: row.scrollWidth - row.clientWidth };
+  });
+  expect(bounds.overflow).toBe(0);
+  expect(bounds.right).toBeLessThanOrEqual(320);
+  expect(bounds.height).toBeGreaterThanOrEqual(40);
   expect(writes).toEqual([]);
 });

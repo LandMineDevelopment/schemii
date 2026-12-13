@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildDbGraphModel } from "../../src/schemii/schemii/web/assets/db-graph.js";
+import { inspectionRoutes } from "../../src/schemii/schemii/web/assets/inspection-map.js";
 import { CatalogCanvas } from "../../src/schemii/schemii/web/assets/canvas.js";
 import { buildDbMapModel } from "../../src/schemii/schemii/web/assets/db-map.js";
+import { buildEntryCatalog, entriesForLens } from "../../src/schemii/schemii/web/assets/system-graph.js";
 
 function sourceObject(id, name, kind = "helper") {
   return {
@@ -105,7 +106,7 @@ const routeDocument = {
 };
 
 test("DB map joins runtime gateway operations to API callers and reachable SQL", () => {
-  const model = buildDbMapModel(databaseDocument, routeDocument);
+  const model = buildDbMapModel(databaseDocument, inspectionRoutes(routeDocument));
 
   assert.equal(model.serviceName, "postgres");
   assert.equal(model.contract.name, "ExampleGateway");
@@ -121,20 +122,19 @@ test("DB map joins runtime gateway operations to API callers and reachable SQL",
   assert.match(operation.searchText, /pg_catalog\.pg_class/);
 });
 
-test("DB graph derives callable, SQL, and catalog relationships from the inspection model", () => {
-  const model = buildDbMapModel(databaseDocument, routeDocument);
-  const graph = buildDbGraphModel(model);
-
-  assert.deepEqual(
-    new Set(graph.nodes.map(node => node.kind)),
-    new Set(["operation", "callable", "query", "catalog"]),
-  );
-  assert.deepEqual(
-    new Set(graph.edges.map(edge => edge.kind)),
-    new Set(["call", "query", "catalog"]),
-  );
-  const reachable = graph.operationReachable.get("read");
-  assert.equal(reachable.size, 4);
+test("operation search includes named SQL and only reachable inline SQL", () => {
+  const document = structuredClone(databaseDocument);
+  document.callables[1].inlineStatements = [
+    { expression: "SELECT set_config('statement_timeout', '0', true)" },
+    { expression: "BEGIN TRANSACTION READ ONLY" },
+  ];
+  document.objects.push(sourceObject("unrelated", "other"));
+  document.callables.push({ objectId: "unrelated", inlineStatements: [{ expression: "SET LOCAL work_mem" }] });
+  const entries = entriesForLens({ database: buildDbMapModel(document) }, "database");
+  for (const query of ["SELECT set_config", "BEGIN TRANSACTION", "where relnamespace"]) {
+    assert.equal(buildEntryCatalog(entries, { query }).visibleCount, 1, query);
+  }
+  assert.equal(buildEntryCatalog(entries, { query: "SET LOCAL work_mem" }).visibleCount, 0);
 });
 
 test("DB map rejects non-versioned inspection data instead of guessing", () => {

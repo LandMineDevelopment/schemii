@@ -138,6 +138,47 @@ test("detached design never loads Console data in the background", async ({ page
   expect(consoleRequests.filter(url => url.includes(`/workspaces/${workspaceId}/console/`))).toEqual([]);
 });
 
+test("layout conflict recovery stays reachable with the table inspector open", async ({ page, request, isMobile }) => {
+  workspaceNameToCleanup = `E2E layout conflict ${randomUUID().slice(0, 8)}`;
+  const workspaceId = await createDetachedWorkspace(page, workspaceNameToCleanup);
+  await seedDesign(request, workspaceId, designFixture("orders", "order_totals"));
+  await page.reload();
+  const table = page.locator(".table-card");
+  await table.press("Enter");
+  const inspector = page.locator("#inspector");
+  await expect(inspector).toHaveAttribute("data-ui-dock-state", "expanded");
+  await page.route(`**${API_ROOT}/${workspaceId}/design/layout`, route => route.fulfill({
+    status: 409,
+    json: { error: { code: "design_layout_conflict", message: "The saved schema layout changed in another request" } },
+  }), { times: 1 });
+  await table.press("ArrowRight");
+  const reload = page.getByRole("button", { name: "Reload server layout" });
+  await expect(reload).toBeVisible();
+  const banner = page.locator("#conflict-banner");
+  if (!isMobile) {
+    await page.setViewportSize({ width: 681, height: 320 });
+    await banner.hover();
+    const stage = page.locator("#canvas-stage");
+    const transform = await stage.evaluate(node => node.style.transform);
+    await page.mouse.wheel(0, 120);
+    await expect.poll(() => banner.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+    expect(await stage.evaluate(node => node.style.transform)).toBe(transform);
+  }
+  const sizes = isMobile ? [[390, 844], [320, 640]] : [[2048, 1152], [836, 853]];
+  for (const [width, height] of sizes) {
+    await page.setViewportSize({ width, height });
+    await expect(inspector).toBeVisible();
+    await reload.click({ trial: true });
+    if (!isMobile) {
+      const bounds = await banner.boundingBox();
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual((await inspector.boundingBox()).x);
+    }
+  }
+  await reload.click();
+  await expect(banner).toBeHidden();
+  await expect(table).toBeVisible();
+});
+
 test("detached workspace survives navigation and keeps its table/view surfaces assembled", async ({ page, request }, testInfo) => {
   const suffix = randomUUID().slice(0, 8);
   const workspaceName = `E2E ${testInfo.project.name} ${suffix}`;

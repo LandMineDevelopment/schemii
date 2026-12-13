@@ -7,7 +7,12 @@ for (const product of [
 ]) {
   test(`${product.name} quick start can be completed and reopened`, async ({ page }) => {
     const errors = [];
+    const assets = [];
     page.on("pageerror", error => errors.push(error.message));
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (path.startsWith("/assets/common/quick-start")) assets.push(path.split("/").pop());
+    });
     await page.goto(product.path);
     if (product.name === "Schemoo") await page.getByRole("button", { name: "Close model library" }).click();
     const trigger = product.name === "Schemii"
@@ -15,6 +20,8 @@ for (const product of [
       : page.locator("#quick-start-button");
     const helpMenu = page.locator('summary[aria-label="Help"]');
     if (product.name === "Schemii") await helpMenu.click();
+    expect(assets).toEqual(["quick-start-entry.js"]);
+    await expect(page.locator(".quick-start-dialog")).toHaveCount(0);
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: `Welcome to ${product.name}` });
     await expect(dialog).toBeVisible();
@@ -49,6 +56,10 @@ for (const product of [
     await expect(dialog.locator(".quick-start-count")).toHaveText(`1 of ${product.steps}`);
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
+    expect(assets.sort()).toEqual([
+      "quick-start-entry.js", "quick-start.js", "quick-start.css",
+      `quick-start-${product.slug}.js`, `quick-start-${product.slug}.css`,
+    ].sort());
     expect(errors).toEqual([]);
   });
 
@@ -82,8 +93,8 @@ for (const product of [
       : page.locator("#quick-start-button")).click();
     const dialog = page.getByRole("dialog", { name: `Welcome to ${product.name}` });
     const steps = await page.evaluate(async slug => {
-      const { QUICK_STARTS } = await import("/assets/common/quick-start.js");
-      return QUICK_STARTS[slug].steps.map(step => step.actions.map(action => ({ target: action.target, state: action.state })));
+      const { guide } = await import(`/assets/common/quick-start-${slug}.js`);
+      return guide.steps.map(step => step.actions.map(action => ({ target: action.target, state: action.state })));
     }, product.slug);
     for (const [stepIndex, actions] of steps.entries()) {
       if (stepIndex) await dialog.getByRole("button", { name: "Next" }).click();
@@ -105,6 +116,18 @@ for (const product of [
     }
   });
 }
+
+test("a failed walkthrough can be retried without leaving the workspace", async ({ page }) => {
+  await page.goto("/schemer");
+  await page.route("**/quick-start-schemer.js*", route => route.abort(), { times: 1 });
+  await page.locator("#quick-start-button").press("Enter");
+  const retry = page.getByRole("button", { name: "Try again" });
+  await expect(retry).toBeFocused();
+  await retry.press("Enter");
+  const guide = page.getByRole("dialog", { name: "Welcome to Schemer" });
+  await expect(guide.getByRole("button", { name: "Next" })).toBeFocused();
+  await expect(page.locator('link[href*="quick-start"]')).toHaveCount(2);
+});
 
 test("animated cursor follows its control when the guide is resized", async ({ page }) => {
   await page.goto("/");
@@ -130,10 +153,15 @@ test("Schemoo teaches the model starting object before preview outputs", async (
   await page.getByRole("button", { name: "Close model library" }).click();
   await page.locator("#quick-start-button").click();
   const dialog = page.getByRole("dialog", { name: "Welcome to Schemoo" });
-  await dialog.getByRole("button", { name: "Next" }).click();
+  const next = dialog.getByRole("button", { name: "Next" });
+  const primary = await next.evaluate(button => getComputedStyle(button).backgroundColor);
+  await expect(dialog.locator(".smq-create")).toHaveCSS("background-color", primary);
+  await next.click();
   await expect(dialog.locator(".quick-start-page:visible .smq-pane-model [data-quick-start-target='model-start']")).toBeVisible();
-  await dialog.getByRole("button", { name: "Next" }).click();
-  await dialog.getByRole("button", { name: "Next" }).click();
+  await next.click();
+  await expect(dialog.locator(".smq-apply")).toHaveCSS("background-color", primary);
+  await next.click();
+  await expect(dialog.locator(".smq-run")).toHaveCSS("background-color", primary);
   await expect(dialog.locator(".quick-start-page:visible .smq-pane-preview")).toContainText("Preview outputs");
   await expect(dialog.locator(".quick-start-page:visible .smq-pane-preview")).not.toContainText("Start from");
 });
@@ -151,8 +179,8 @@ for (const product of [
       await page.goto(`/${product.slug}`);
       if (product.name === "Schemoo") await page.getByRole("button", { name: "Close model library" }).click();
       actions = await page.evaluate(async slug => {
-        const { QUICK_STARTS } = await import("/assets/common/quick-start.js");
-        return QUICK_STARTS[slug].steps[0].actions.map(action => ({
+        const { guide } = await import(`/assets/common/quick-start-${slug}.js`);
+        return guide.steps[0].actions.map(action => ({
           target: action.target, delay: action.delay ?? 900,
         }));
       }, product.slug);
@@ -216,9 +244,14 @@ test("mobile and reduced-motion guides expose a readable action list", async ({ 
     if (index < 3) await dialog.getByRole("button", { name: "Next" }).click();
   }
   await expect(dialog.locator(".quick-start-page:visible .quick-start-action-summary"))
-    .toContainText("Show query preview");
+    .toContainText("Choose SQL to see the generated query");
   const previewStage = dialog.locator(".quick-start-page:visible .smq-stage-preview");
+  await expect(previewStage.locator('[data-quick-start-target="preview-tab"]')).toHaveText(await page.locator("#explore-tab").textContent());
+  await expect(previewStage.locator('[data-quick-start-target="show-query"]')).toHaveText(await page.locator("#show-query").textContent());
   await previewStage.evaluate(stage => stage.classList.add("demo-preview", "demo-query", "demo-results"));
+  const orders = await previewStage.locator(".smq-node-orders").boundingBox();
+  const customers = await previewStage.locator(".smq-node-customers").boundingBox();
+  expect(orders.x + orders.width).toBeLessThan(customers.x);
   const results = previewStage.locator(".smq-results");
   await expect(results).toBeVisible();
   expect(await results.evaluate(element => getComputedStyle(element).animationName)).toBe("none");
@@ -246,10 +279,10 @@ test("guides use one bookstore orders model and show the extra Schemer filter se
   await expect(schemoo.locator(".quick-start-page:visible .smq-output-list"))
     .toContainText("authors · name");
   await expect(schemoo.locator(".quick-start-page:visible .smq-add-by-table"))
-    .toContainText("4 exposed columns");
+    .toContainText("orders · 4 exposed");
   await expect(schemoo.locator(".quick-start-page:visible .smq-new-output")).toHaveCount(4);
   await expect(schemoo.locator(".quick-start-page:visible .quick-start-action-summary"))
-    .toContainText("Show query preview");
+    .toContainText("Choose SQL to see the generated query");
 
   await page.goto("/schemer");
   await page.locator("#quick-start-button").click();
@@ -267,4 +300,51 @@ test("guides use one bookstore orders model and show the extra Schemer filter se
     .toHaveText(["orders.id"]);
   await expect(schemer.locator(".quick-start-page:visible .qs-r-detail-rows .qs-r-chip"))
     .toHaveText("status: shipped");
+});
+
+test("Schemer guide keeps horizontal bars and the shipped drill-through target visible", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/schemer");
+  await page.locator("#quick-start-button").click();
+  const dialog = page.getByRole("dialog", { name: "Welcome to Schemer" });
+  const next = dialog.getByRole("button", { name: "Next" });
+  const scene = dialog.locator(".quick-start-page:visible .quick-start-scene");
+  const summary = scene.locator(".qs-r-filter-summary");
+  const allStatuses = ["pending", "paid", "packed", "shipped", "cancelled"];
+
+  async function checkChart(chart, statuses) {
+    const rows = chart.locator(".qs-r-bar-row:visible");
+    await expect(rows.locator("span:first-child")).toHaveText(statuses);
+    await expect(chart).toBeInViewport({ ratio: 1 });
+    for (const row of await rows.all()) {
+      await expect(row).toBeInViewport({ ratio: 1 });
+      const [label, bar, count] = await row.evaluate(node =>
+        Array.from(node.children, child => child.getBoundingClientRect().toJSON()));
+      expect(label.right).toBeLessThan(bar.left);
+      expect(bar.width).toBeGreaterThan(bar.height);
+      expect(bar.right).toBeLessThan(count.left);
+    }
+  }
+
+  await next.click();
+  await expect(summary).toHaveText("No filters applied");
+  for (const viewport of [{ width: 320, height: 568 }, { width: 1280, height: 800 }]) {
+    await page.setViewportSize(viewport);
+    await checkChart(scene.locator(".qs-r-tile"), allStatuses);
+  }
+  await page.setViewportSize({ width: 320, height: 568 });
+  await next.click();
+  await checkChart(scene.locator(".qs-r-tile"), ["shipped"]);
+  await scene.locator(".qs-r-filters").evaluate(mock => mock.classList.remove("demo-applied"));
+  await checkChart(scene.locator(".qs-r-tile"), allStatuses);
+  await expect(scene.locator('[data-quick-start-target="apply-filters"]')).toBeInViewport({ ratio: 1 });
+  await next.click();
+  const details = scene.locator(".qs-r-details");
+  await details.evaluate(mock => mock.classList.remove("demo-expanded", "demo-detail"));
+  await expect(summary).toHaveText("Applied Order status: shipped");
+  await expect(summary).toBeInViewport({ ratio: 1 });
+  await checkChart(scene.locator(".qs-r-tile"), ["shipped"]);
+  await details.evaluate(mock => mock.classList.add("demo-expanded"));
+  await checkChart(scene.locator(".qs-r-expanded-body"), ["shipped"]);
+  await expect(scene.locator('[data-quick-start-target="chart-mark"]')).toBeInViewport({ ratio: 1 });
 });

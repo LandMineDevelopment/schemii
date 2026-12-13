@@ -41,6 +41,7 @@ from .store import (
     WorkspaceNotFoundError,
     WorkspaceRepositoryError,
     WorkspaceStorageUnavailableError,
+    WorkspaceTarget,
     WorkspaceTargetExistsError,
     WorkspaceDesignBootstrap,
 )
@@ -120,6 +121,20 @@ class PostgresWorkspaceRepository:
                     self._workspace_positions(cursor, owner_id, workspace_id),
                     self._workspace_column_orders(cursor, owner_id, workspace_id),
                     self._workspace_import_summary(cursor, owner_id, workspace_id),
+                )
+
+    def get_target(self, owner_id: str, workspace_id: str) -> WorkspaceTarget:
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                row = self._select_workspace(cursor, owner_id, workspace_id)
+                if row is None:
+                    raise WorkspaceNotFoundError("Schemii workspace was not found")
+                return WorkspaceTarget(
+                    revision=row["revision"],
+                    connection_id=row["connection_id"],
+                    connection_owner_id=row["connection_owner_id"],
+                    database=row["database_name"],
+                    namespace=row["namespace"],
                 )
 
     def find_by_target(
@@ -374,9 +389,10 @@ class PostgresWorkspaceRepository:
                 """
                 INSERT INTO schemii.workspace_design_imports (
                     workspace_id, owner_id, catalog_fingerprint,
-                    catalog_captured_at, complete, imported_objects, issues
+                    catalog_captured_at, complete, imported_objects, issues,
+                    safety_evidence_version, migration_guidance
                 )
-                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s)
                 """,
                 (
                     workspace_id,
@@ -390,11 +406,16 @@ class PostgresWorkspaceRepository:
                         sort_keys=True,
                     ),
                     json.dumps(
-                        [issue.model_dump(mode="json") for issue in summary.issues],
+                        [
+                            issue.model_dump(mode="json", exclude_unset=True)
+                            for issue in summary.issues
+                        ],
                         ensure_ascii=False,
                         separators=(",", ":"),
                         sort_keys=True,
                     ),
+                    summary.safety_evidence_version,
+                    summary.migration_guidance,
                 ),
             )
         row.update(
@@ -965,7 +986,8 @@ class PostgresWorkspaceRepository:
         cursor.execute(
             """
             SELECT workspace_id, catalog_fingerprint, catalog_captured_at,
-                   complete, imported_objects, issues
+                   complete, imported_objects, issues,
+                   safety_evidence_version, migration_guidance
             FROM schemii.workspace_design_imports
             WHERE owner_id = %s
             ORDER BY workspace_id
@@ -986,7 +1008,8 @@ class PostgresWorkspaceRepository:
         cursor.execute(
             """
             SELECT catalog_fingerprint, catalog_captured_at,
-                   complete, imported_objects, issues
+                   complete, imported_objects, issues,
+                   safety_evidence_version, migration_guidance
             FROM schemii.workspace_design_imports
             WHERE owner_id = %s AND workspace_id = %s
             """,
@@ -1061,4 +1084,6 @@ class PostgresWorkspaceRepository:
             complete=row["complete"],
             imported_objects=imported_objects,
             issues=[WorkspaceImportIssue.model_validate(issue) for issue in issues],
+            safety_evidence_version=row["safety_evidence_version"],
+            migration_guidance=row["migration_guidance"],
         )

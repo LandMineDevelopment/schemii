@@ -21,12 +21,28 @@ export function migrationStepRisk(step) {
   return "standard";
 }
 
+// Mirror the repository's _blocks_workspace_lifecycle for every entry into
+// review. A committed transaction can still block planning until metadata sync.
+function executionRecovery(execution) {
+  if (!execution) return null;
+  if (RUNNING_EXECUTION_STATUSES.has(execution.status)) return "poll";
+  if (RECOVERABLE_EXECUTION_STATUSES.has(execution.status)) {
+    return execution.commitOutcome === "committed" ? "sync" : "check";
+  }
+  if (execution.status === "succeeded" && execution.commitOutcome === "committed"
+    && ["pending", "failed"].includes(execution.syncStatus)) {
+    return Date.parse(execution.recoveryAvailableAt) > Date.now() ? "poll" : "sync";
+  }
+  return null;
+}
+
 export function migrationExecutionNeedsPolling(execution) {
-  return Boolean(execution && RUNNING_EXECUTION_STATUSES.has(execution.status));
+  return executionRecovery(execution) === "poll";
 }
 
 export function migrationExecutionNeedsReconciliation(execution) {
-  return Boolean(execution && RECOVERABLE_EXECUTION_STATUSES.has(execution.status));
+  const action = executionRecovery(execution);
+  return action === "check" || action === "sync";
 }
 
 export function migrationConflictsResolved(plan, resolutions) {
@@ -48,8 +64,7 @@ export function migrationCanApply({
       && plan.status === "reviewable"
       && plan.applyCapable
       && plan.steps.length
-      && !migrationExecutionNeedsPolling(execution)
-      && !migrationExecutionNeedsReconciliation(execution)
+      && !executionRecovery(execution)
       && !busy
       && !unreviewedConversions
       && (!plan.destructive || allowDestructive)
@@ -62,6 +77,7 @@ export function clearAppliedMigrationReview(state) {
   state.rebuildTableIds = null;
   state.columnTypeConversions?.clear();
   state.conversionDrafts?.clear();
+  state.conversionSources = null;
   state.allowDestructive = false;
   state.confirmExternalChanges = false;
   state.resolutions.clear();
@@ -72,21 +88,45 @@ export function retainedConversionChoices(conversions, choices) {
   return new Map([...choices].filter(([columnId]) => available.has(columnId)));
 }
 
+function retainedConversionDrafts(previous, current, drafts) {
+  if (!drafts.size) return drafts;
+  // A reused ID, rename, or changed cast can give the same SQL a different
+  // meaning. Only carry text across a unique match in both reviews.
+  function index(conversions) {
+    const byId = new Map();
+    for (const item of conversions || []) {
+      if (!drafts.has(item.columnId)) continue;
+      byId.set(item.columnId, byId.has(item.columnId) ? null : item);
+    }
+    return byId;
+  }
+  const before = index(previous);
+  const after = index(current);
+  const fields = ["tableId", "tableName", "columnName", "sourceType", "targetType"];
+  return new Map([...drafts].filter(([id]) => {
+    const old = before.get(id);
+    const next = after.get(id);
+    return old && next && fields.every(field => old[field] && old[field] === next[field]);
+  }));
+}
+
 export function hasUnreviewedConversions(choices, drafts) {
-  return [...drafts].some(([id, expression]) => {
+  for (const [id, expression] of drafts) {
     const choice = choices.get(id);
-    return choice?.strategy !== "custom" || expression.trim() !== choice.expression;
-  });
+    if (choice?.strategy !== "custom" || expression.trim() !== choice.expression) return true;
+  }
+  return false;
 }
 
 function renderColumnTypeConversions(plan, state, refresh, updateActions) {
   if (!plan.columnTypeConversions?.length) return null;
+  const infoButton = createIconButton({ icon: "info", label: "About column type conversion", className: "compact" });
+  infoButton.setAttribute("aria-expanded", "false");
   const cards = plan.columnTypeConversions.map(conversion => {
     const busy = state.loading || state.submitting;
     const card = element("article", { className: "migration-conversion" });
     const help = element("div", { className: "migration-conversion-help", hidden: true, text: "Strict conversion checks that every existing value can be converted and converted back without changing its value. If any value fails, PostgreSQL rolls back the migration. A custom USING expression defines your intended transformation and may change values. Checks run again while the table is locked before applying. Large tables can take longer to scan and rewrite." });
-    const info = createIconButton({ icon: "info", label: "About column type conversion", className: "compact" });
-    info.setAttribute("aria-expanded", "false");
+    const info = infoButton.cloneNode(true);
     info.addEventListener("click", () => {
       help.hidden = !help.hidden;
       info.setAttribute("aria-expanded", String(!help.hidden));
@@ -197,29 +237,34 @@ function renderSteps(plan) {
       element("p", { className: "migration-section-copy", text: copy }),
     ]);
   }
-  const steps = plan.steps.map(step => {
-    const risk = migrationStepRisk(step);
-    const details = element("details", { className: `migration-step ${risk}` });
-    const summary = element("summary");
-    const identity = element("span", { className: "migration-step-identity" });
-    identity.append(
-      element("b", { text: String(step.index).padStart(2, "0") }),
-      element("span", {}, [
-        element("strong", { text: sentence(step.operation) }),
-        element("code", { text: step.objectPath }),
+  // Clone the repeated structure. All plan text, including the complete
+  // ordered SQL, is installed as text before the review becomes actionable.
+  const template = element("details", {}, [
+    element("summary", {}, [
+      element("span", { className: "migration-step-identity" }, [
+        element("b"), element("span", {}, [element("strong"), element("code")]),
       ]),
-    );
-    const risks = element("span", { className: "migration-step-risks" });
+      element("span", { className: "migration-step-risks" }),
+      element("span", { className: "migration-step-disclosure" }, [
+        element("span", { className: "migration-step-show", text: "Show SQL" }),
+        element("span", { className: "migration-step-hide", text: "Hide SQL" }),
+      ]),
+    ]),
+    element("pre", {}, [element("code")]),
+  ]);
+  const steps = plan.steps.map(step => {
+    const details = template.cloneNode(true);
+    details.className = `migration-step ${migrationStepRisk(step)}`;
+    const identity = details.querySelector(".migration-step-identity");
+    identity.querySelector("b").textContent = String(step.index).padStart(2, "0");
+    identity.querySelector("strong").textContent = sentence(step.operation);
+    identity.querySelector("code").textContent = step.objectPath;
+    details.querySelector("pre code").textContent = step.sql;
+    const risks = details.querySelector(".migration-step-risks");
     if (step.destructive) risks.append(badge("Data loss", "danger"));
     if (step.dataMovement) risks.append(badge("Data movement", "warning"));
     if (step.requiresLock) risks.append(badge("Lock", "warning"));
     if (!risks.childElementCount) risks.append(badge(step.objectKind));
-    const disclosure = element("span", { className: "migration-step-disclosure" }, [
-      element("span", { className: "migration-step-show", text: "Show SQL" }),
-      element("span", { className: "migration-step-hide", text: "Hide SQL" }),
-    ]);
-    summary.append(identity, risks, disclosure);
-    details.append(summary, element("pre", {}, [element("code", { text: step.sql })]));
     return details;
   });
   return reviewSection("Ordered PostgreSQL changes", String(steps.length), steps);
@@ -392,14 +437,12 @@ function renderConflicts(plan, state, updateActions) {
 }
 
 function renderExecution(execution) {
-  const status = sentence(execution.status);
-  const tone = execution.status === "succeeded"
-    ? "success"
-    : execution.status === "failed"
-      ? "danger"
-      : migrationExecutionNeedsReconciliation(execution)
-        ? "warning"
-        : "active";
+  const syncing = execution.status === "succeeded" && Boolean(executionRecovery(execution));
+  const status = syncing ? `Workspace sync ${execution.syncStatus}` : sentence(execution.status);
+  const tone = syncing || migrationExecutionNeedsReconciliation(execution)
+    ? "warning"
+    : execution.status === "succeeded" ? "success"
+      : execution.status === "failed" ? "danger" : "active";
   const section = reviewSection("Migration execution", null, [], `execution ${tone}`);
   const summary = element("div", { className: "migration-execution-summary" });
   summary.append(
@@ -433,6 +476,7 @@ export function createMigrationReviewController({
     execution: null,
     error: null,
     loading: false,
+    needsExecutionLookup: true,
     submitting: false,
     allowDestructive: false,
     confirmExternalChanges: false,
@@ -440,10 +484,12 @@ export function createMigrationReviewController({
     rebuildTableIds: null,
     columnTypeConversions: new Map(),
     conversionDrafts: new Map(),
+    conversionSources: null,
     version: 0,
     controller: null,
     pollTimer: null,
     handledExecutionId: null,
+    minimumExecutionRevision: null,
     rebuildHelp: elements.rebuildHelp,
     rebuildHelpInvoker: null,
     openRebuildHelp: null,
@@ -518,13 +564,23 @@ export function createMigrationReviewController({
 
   function updateActions() {
     const plan = state.plan;
-    const busy = state.loading || state.submitting || migrationExecutionNeedsPolling(state.execution);
-    elements.refresh.disabled = busy || migrationExecutionNeedsReconciliation(state.execution);
+    const action = executionRecovery(state.execution);
+    const busy = state.loading || state.submitting;
+    const locked = busy || Boolean(action);
+    elements.refresh.disabled = locked;
+    elements.body.inert = Boolean(plan && state.loading) || !state.rebuildHelp.hidden;
+    if (plan && !state.loading) {
+      for (const section of elements.body.children) {
+        if (section !== executionSection && section.inert !== locked) section.inert = locked;
+      }
+    }
     elements.resolve.hidden = !plan?.conflicts?.length;
-    elements.resolve.disabled = busy || !migrationConflictsResolved(plan, state.resolutions);
-    if (migrationExecutionNeedsReconciliation(state.execution)) {
-      elements.apply.disabled = state.submitting;
-      elements.apply.textContent = "Check transaction outcome";
+    elements.resolve.disabled = locked || !migrationConflictsResolved(plan, state.resolutions);
+    if (action) {
+      elements.apply.disabled = busy || Boolean(state.error) || action === "poll";
+      elements.apply.textContent = action === "sync" ? "Sync workspace"
+        : action === "check" ? "Check transaction outcome"
+          : state.execution.commitOutcome === "committed" ? "Syncing workspace…" : "Applying…";
       return;
     }
     elements.apply.disabled = !migrationCanApply({
@@ -535,7 +591,7 @@ export function createMigrationReviewController({
       confirmExternalChanges: state.confirmExternalChanges,
       unreviewedConversions: hasUnreviewedConversions(state.columnTypeConversions, state.conversionDrafts),
     });
-    elements.apply.textContent = migrationExecutionNeedsPolling(state.execution) ? "Applying…" : "Apply migration";
+    elements.apply.textContent = "Apply migration";
   }
 
   function renderOverview(plan) {
@@ -598,109 +654,165 @@ export function createMigrationReviewController({
     return rows.length ? reviewSection("Required confirmations", null, rows, "confirmations") : null;
   }
 
+  let renderedPlan = null;
+  let executionSection = null;
+
   function render() {
-    replace(elements.body);
-    setStatus(state.error ? errorPanel(state.error, { retryLabel: "Try again", onRetry: retry }) : null);
-    if (state.loading && !state.plan && !state.execution) {
-      elements.body.append(element("div", { className: "migration-loading" }, [
-        element("span", { text: "…" }),
-        element("strong", { text: "Comparing design, baseline, and live PostgreSQL" }),
-        element("p", { text: "The server is deriving an immutable migration review." }),
-      ]));
-      updateActions();
-      return;
-    }
-    if (state.execution) elements.body.append(renderExecution(state.execution));
-    if (state.plan) {
-      const plan = state.plan;
-      elements.body.append(renderOverview(plan));
-      const blockers = renderMessages("Blocking differences", plan.blockingDifferences, "blocking");
-      const warnings = renderMessages("Review notes", plan.warnings);
-      const external = renderExternalChanges(plan);
-      const conflicts = renderConflicts(plan, state, updateActions);
-      const columnOrder = renderColumnOrderRebuilds(plan, state, refresh);
-      const conversions = renderColumnTypeConversions(plan, state, refresh, updateActions);
-      const confirmations = renderConfirmations(plan);
-      for (const section of [conversions, blockers, external, conflicts, columnOrder, renderSteps(plan), warnings, confirmations]) {
-        if (section) elements.body.append(section);
+    const plan = state.plan;
+    setStatus(state.error ? errorPanel(state.error, { retryLabel: "Try again", onRetry: refresh }) : null);
+    // Polling and pending refreshes change status, not the immutable review.
+    // Keep its disclosures and scroll position until a new plan arrives.
+    if (!plan || renderedPlan !== plan) {
+      const content = document.createDocumentFragment();
+      if (state.loading && !plan && !state.execution) {
+        content.append(element("div", { className: "migration-loading" }, [
+          element("span", { text: "…" }),
+          element("strong", { text: "Comparing design, baseline, and live PostgreSQL" }),
+          element("p", { text: "The server is deriving an immutable migration review." }),
+        ]));
       }
+      if (plan) {
+        content.append(renderOverview(plan));
+        for (const section of [
+          renderColumnTypeConversions(plan, state, refresh, updateActions),
+          renderMessages("Blocking differences", plan.blockingDifferences, "blocking"),
+          renderExternalChanges(plan),
+          renderConflicts(plan, state, updateActions),
+          renderColumnOrderRebuilds(plan, state, refresh),
+          renderSteps(plan),
+          renderMessages("Review notes", plan.warnings),
+          renderConfirmations(plan),
+        ]) {
+          if (section) content.append(section);
+        }
+      }
+      replace(elements.body, content);
+      renderedPlan = plan;
     }
+    executionSection?.remove();
+    executionSection = state.execution ? renderExecution(state.execution) : null;
+    if (executionSection) elements.body.prepend(executionSection);
+    if (state.loading && plan) setStatus(element("span", { text: "Refreshing review…" }));
     updateActions();
   }
 
-  async function finishExecution(version, workspaceId) {
-    if (!current(version, workspaceId) || state.handledExecutionId === state.execution?.id) return;
-    if (!state.execution || !["succeeded", "failed"].includes(state.execution.status)) return;
-    state.handledExecutionId = state.execution.id;
+  async function acceptExecution(version, workspaceId, execution) {
+    if (!current(version, workspaceId)) return;
+    state.submitting = false;
+    state.error = null;
+    state.execution = execution;
+    if (state.plan && execution.commitOutcome === "committed") clearAppliedMigrationReview(state);
+    const action = executionRecovery(execution);
+    if (action) {
+      if (action === "poll") schedulePoll(version, workspaceId, execution.id);
+      render();
+      return;
+    }
+    // Never make the consumed plan actionable between the terminal result
+    // and the replacement review, even when reloading the workspace fails.
+    state.plan = null;
     try {
-      if (state.execution.status === "succeeded") {
-        // The immutable plan is consumed as soon as PostgreSQL reports a
-        // successful execution. Clear it before the workspace reload so even
-        // a refresh failure cannot leave an applied plan actionable.
-        clearAppliedMigrationReview(state);
+      if (execution.status === "succeeded") {
+        state.loading = true;
+        render();
         await reloadWorkspace();
         if (!current(version, workspaceId)) return;
-        notify("Migration committed and the workspace baseline was refreshed.");
+        state.loading = false;
+        notify(execution.syncStatus === "conflict"
+          ? "Migration committed. Review the workspace synchronization conflict."
+          : "Migration committed and the workspace baseline was refreshed.");
       } else {
         notify("Migration rolled back. A fresh review is ready to retry.");
       }
+      state.handledExecutionId = execution.id;
       await refresh({ preserveExecution: true });
-      return;
     } catch (error) {
       if (!current(version, workspaceId)) return;
+      state.loading = false;
       state.error = error;
       notifyError(error);
+      render();
     }
-    render();
   }
 
   function schedulePoll(version, workspaceId, executionId) {
     clearTimeout(state.pollTimer);
-    state.pollTimer = setTimeout(async () => {
-      if (!current(version, workspaceId)) return;
-      try {
-        const execution = await api.getMigrationExecution(executionId, { signal: beginRequest() });
-        if (!current(version, workspaceId)) return;
-        state.execution = execution;
-        state.error = null;
-        render();
-        if (migrationExecutionNeedsPolling(execution)) schedulePoll(version, workspaceId, executionId);
-        else await finishExecution(version, workspaceId);
-      } catch (error) {
-        if (!current(version, workspaceId) || error?.code === "request_cancelled") return;
-        state.error = error;
-        render();
-      }
-    }, 700);
+    state.pollTimer = setTimeout(() => readExecution(version, workspaceId, executionId), 700);
   }
 
-  function retry() {
-    if (migrationExecutionNeedsPolling(state.execution)) {
-      state.error = null;
+  async function readExecution(version, workspaceId, executionId) {
+    if (!current(version, workspaceId)) return;
+    try {
+      const execution = await api.getMigrationExecution(executionId, { signal: beginRequest() });
+      if (!current(version, workspaceId)) return;
+      const minimum = state.minimumExecutionRevision ?? state.execution.revision;
+      if (execution.id !== executionId || !Number.isInteger(execution.revision) || execution.revision < minimum) {
+        throw new Error("The latest migration execution is not available yet.");
+      }
+      state.minimumExecutionRevision = null;
+      await acceptExecution(version, workspaceId, execution);
+    } catch (error) {
+      if (!current(version, workspaceId) || error?.code === "request_cancelled") return;
+      state.submitting = false;
+      state.error = error;
       render();
-      schedulePoll(state.version, context().workspace.id, state.execution.id);
-      return;
     }
-    if (!state.plan && !state.execution) {
-      void open();
-      return;
+  }
+
+  function handleReviewError(error) {
+    state.error = error;
+    if (error?.code === "migration_execution_active") state.needsExecutionLookup = true;
+    if (error?.code !== "column_conversion_changed" && error?.code !== "migration_execution_active") return;
+
+    // Ask for current candidates on retry. A previously submitted expression
+    // can survive as editable text, but never as an approved choice.
+    for (const [id, choice] of state.columnTypeConversions) {
+      if (choice.strategy === "custom" && !state.conversionDrafts.has(id)) {
+        state.conversionDrafts.set(id, choice.expression);
+      }
     }
-    void refresh();
+    state.columnTypeConversions.clear();
+    state.allowDestructive = false;
+    state.confirmExternalChanges = false;
+    state.plan = null;
   }
 
   async function refresh({ preserveExecution = false } = {}) {
-    const value = context();
-    if (!value) return;
-    const execution = preserveExecution ? state.execution : null;
+    const workspaceId = context()?.workspace.id;
+    if (!workspaceId || state.submitting) return;
     invalidate();
     const version = state.version;
-    const workspaceId = value.workspace.id;
-    state.loading = true;
     state.error = null;
-    state.execution = execution;
+    // Retry is a read, even if a preceding reconciliation failed. Only an
+    // explicit recovery action may submit the newly observed revision.
+    if (state.execution && state.handledExecutionId !== state.execution.id) {
+      state.submitting = true;
+      render();
+      return readExecution(version, workspaceId, state.execution.id);
+    }
+    state.loading = true;
+    if (!preserveExecution) state.execution = null;
     state.resolutions.clear();
     render();
     try {
+      if (state.needsExecutionLookup) {
+        const executions = await api.listMigrationExecutions(workspaceId, {
+          limit: 25,
+          signal: beginRequest(),
+        });
+        if (!current(version, workspaceId)) return;
+        const active = executions.find(executionRecovery);
+        state.needsExecutionLookup = false;
+        if (active) {
+          state.plan = null;
+          state.execution = active;
+          if (migrationExecutionNeedsPolling(active)) schedulePoll(version, workspaceId, active.id);
+          return;
+        }
+      }
+      // The saved design can advance while the execution lookup is in flight.
+      const value = context();
+      if (value?.workspace.id !== workspaceId) return;
       const plan = await api.createMigrationPlan(workspaceId, {
         expectedWorkspaceRevision: value.workspace.revision,
         expectedDesignRevision: value.design.revision,
@@ -714,7 +826,10 @@ export function createMigrationReviewController({
       if (!current(version, workspaceId)) return;
       state.plan = plan;
       state.columnTypeConversions = retainedConversionChoices(plan.columnTypeConversions, state.columnTypeConversions);
-      state.conversionDrafts = retainedConversionChoices(plan.columnTypeConversions, state.conversionDrafts);
+      state.conversionDrafts = retainedConversionDrafts(
+        state.conversionSources, plan.columnTypeConversions, state.conversionDrafts,
+      );
+      state.conversionSources = plan.columnTypeConversions;
       state.rebuildTableIds = new Set(
         plan.columnOrderRebuilds
           .filter(rebuild => rebuild.selected)
@@ -722,8 +837,10 @@ export function createMigrationReviewController({
       );
       state.confirmExternalChanges = false;
     } catch (error) {
-      if (!current(version, workspaceId) || error?.code === "request_cancelled") return;
-      state.error = error;
+      if (!current(version, workspaceId)) return;
+      // A failed replacement must never re-enable the superseded review.
+      state.plan = null;
+      handleReviewError(error);
     } finally {
       if (current(version, workspaceId)) {
         state.loading = false;
@@ -735,49 +852,14 @@ export function createMigrationReviewController({
   async function open() {
     const value = context();
     if (!value) return false;
-    invalidate();
-    state.plan = null;
+    clearAppliedMigrationReview(state);
     state.execution = null;
-    state.error = null;
-    state.loading = true;
+    state.needsExecutionLookup = true;
     state.submitting = false;
-    state.allowDestructive = false;
-    state.confirmExternalChanges = false;
-    state.resolutions.clear();
-    state.rebuildTableIds = null;
-    state.columnTypeConversions.clear();
-    state.conversionDrafts.clear();
     state.handledExecutionId = null;
+    state.minimumExecutionRevision = null;
     closeRebuildHelp();
     if (!elements.dialog.open) elements.dialog.showModal();
-    render();
-    const version = state.version;
-    const workspaceId = value.workspace.id;
-    try {
-      const executions = await api.listMigrationExecutions(workspaceId, {
-        limit: 25,
-        signal: beginRequest(),
-      });
-      if (!current(version, workspaceId)) return true;
-      const active = executions.find(execution => (
-        migrationExecutionNeedsPolling(execution)
-          || migrationExecutionNeedsReconciliation(execution)
-      ));
-      if (active) {
-        state.execution = active;
-        state.loading = false;
-        render();
-        if (migrationExecutionNeedsPolling(active)) schedulePoll(version, workspaceId, active.id);
-        return true;
-      }
-    } catch (error) {
-      if (!current(version, workspaceId) || error?.code === "request_cancelled") return true;
-      state.error = error;
-      state.loading = false;
-      render();
-      return true;
-    }
-    state.loading = false;
     await refresh();
     return true;
   }
@@ -785,7 +867,8 @@ export function createMigrationReviewController({
   async function resolve() {
     const value = context();
     const plan = state.plan;
-    if (!value || !migrationConflictsResolved(plan, state.resolutions) || state.submitting) return;
+    if (!value || !migrationConflictsResolved(plan, state.resolutions)
+      || state.loading || state.submitting || executionRecovery(state.execution)) return;
     invalidate();
     const version = state.version;
     const workspaceId = value.workspace.id;
@@ -813,7 +896,7 @@ export function createMigrationReviewController({
       await refresh();
     } catch (error) {
       if (!current(version, workspaceId) || error?.code === "request_cancelled") return;
-      state.error = error;
+      handleReviewError(error);
       state.submitting = false;
       render();
     }
@@ -843,15 +926,10 @@ export function createMigrationReviewController({
         confirmDestructive: plan.destructive && state.allowDestructive,
         confirmExternalChanges: plan.requiresExternalChangeAcknowledgement && state.confirmExternalChanges,
       }, { signal: beginRequest() });
-      if (!current(version, workspaceId)) return;
-      state.execution = execution;
-      state.submitting = false;
-      render();
-      if (migrationExecutionNeedsPolling(execution)) schedulePoll(version, workspaceId, execution.id);
-      else await finishExecution(version, workspaceId);
+      await acceptExecution(version, workspaceId, execution);
     } catch (error) {
       if (!current(version, workspaceId) || error?.code === "request_cancelled") return;
-      state.error = error;
+      handleReviewError(error);
       state.submitting = false;
       render();
     }
@@ -878,7 +956,8 @@ export function createMigrationReviewController({
   async function reconcile() {
     const value = context();
     const execution = state.execution;
-    if (!value || !migrationExecutionNeedsReconciliation(execution) || state.submitting) return;
+    if (!value || !migrationExecutionNeedsReconciliation(execution)
+      || state.loading || state.submitting || state.error) return;
     invalidate();
     const version = state.version;
     const workspaceId = value.workspace.id;
@@ -886,16 +965,23 @@ export function createMigrationReviewController({
     state.error = null;
     render();
     try {
-      state.execution = await api.reconcileMigrationExecution(execution.id, {
+      const reconciled = await api.reconcileMigrationExecution(execution.id, {
         expectedExecutionRevision: execution.revision,
       }, { signal: beginRequest() });
-      if (!current(version, workspaceId)) return;
-      state.submitting = false;
-      render();
-      if (migrationExecutionNeedsPolling(state.execution)) schedulePoll(version, workspaceId, state.execution.id);
-      else await finishExecution(version, workspaceId);
+      await acceptExecution(version, workspaceId, reconciled);
     } catch (error) {
       if (!current(version, workspaceId) || error?.code === "request_cancelled") return;
+      if (error?.code === "migration_execution_changed") {
+        // The conflict only supplies a lower bound. Require a full execution
+        // read at least that recent, even after a failed read and Try again.
+        state.minimumExecutionRevision = Math.max(
+          execution.revision + 1, error.details?.currentExecutionRevision ?? 0,
+        );
+        return readExecution(version, workspaceId, execution.id);
+      }
+      if (error?.code === "migration_execution_lease_active") {
+        return readExecution(version, workspaceId, execution.id);
+      }
       state.error = error;
       state.submitting = false;
       render();
@@ -914,6 +1000,9 @@ export function createMigrationReviewController({
     close: () => {
       closeRebuildHelp({ restoreFocus: false });
       invalidate();
+      clearAppliedMigrationReview(state);
+      renderedPlan = executionSection = null;
+      replace(elements.body);
     },
     refresh,
     render,

@@ -274,28 +274,31 @@ class ProductConnectionAccess:
             raise ConnectionNotFoundError("PostgreSQL connection was not found")
         return auth
 
-    def _owner(self, actor_id: str, connection_id: str) -> str:
+    def get(self, actor_id: str, connection_id: str) -> PostgresConnectionProfile:
         auth = self._authority(actor_id)
         try:
-            personal = self._connections.get(actor_id, connection_id)
+            profile = self._connections.get(actor_id, connection_id)
         except ConnectionNotFoundError:
             if auth is None:
                 raise
-        else:
-            if personal.ownership != "user":
+            grant = auth.connection_access(actor_id, connection_id, self.product)
+            if grant is None:
+                raise
+            owner_id = grant["owner_id"]
+            profile = self._connections.get(owner_id, connection_id)
+            if profile.ownership != "schemii":
                 raise ConnectionNotFoundError("PostgreSQL connection was not found")
-            return actor_id
-        grant = auth.connection_access(actor_id, connection_id, self.product)
-        if grant is None:
+        else:
+            owner_id = actor_id
+            if profile.ownership != "user":
+                raise ConnectionNotFoundError("PostgreSQL connection was not found")
+        if profile.id != connection_id or (profile.owner_id or owner_id) != owner_id:
             raise ConnectionNotFoundError("PostgreSQL connection was not found")
-        shared = self._connections.get(grant["owner_id"], connection_id)
-        if shared.ownership != "schemii":
-            raise ConnectionNotFoundError("PostgreSQL connection was not found")
-        return grant["owner_id"]
+        return profile.model_copy(update={"owner_id": owner_id})
 
     def list(self, actor_id: str) -> list[PostgresConnectionProfile]:
         auth = self._authority(actor_id)
-        return self._listed_profiles(actor_id, auth, self._connections)
+        return self._listed_profiles(actor_id, auth, self._connections._repository)
 
     def list_from_snapshot(
         self, actor_id: str, authority: Any, metadata: ConnectionMetadataSnapshot,
@@ -303,40 +306,43 @@ class ProductConnectionAccess:
         """Use the same product visibility policy with fresh detached metadata."""
         return self._listed_profiles(actor_id, self._authority(actor_id, authority), metadata)
 
-    def _listed_profiles(self, actor_id: str, auth: Any, metadata: Any) -> builtins.list[PostgresConnectionProfile]:
-        profiles = {
-            profile.id: profile.model_copy(update={"owner_id": actor_id})
-            for profile in metadata.list(actor_id)
-            if profile.ownership == "user"
-        }
-        if auth is not None:
-            for grant in auth.connection_grants(actor_id):
-                connection_id = grant["connection_id"]
-                if connection_id in profiles:
-                    continue
-                if auth.connection_access(actor_id, connection_id, self.product) is None:
-                    continue
-                owner_id = grant["owner_id"]
-                try:
-                    profile = metadata.get(owner_id, connection_id)
-                except ConnectionNotFoundError:
-                    continue
-                if profile.ownership != "schemii":
-                    continue
-                profiles[connection_id] = profile.model_copy(update={"owner_id": owner_id})
+    def _listed_profiles(
+        self, actor_id: str, auth: Any, metadata: ConnectionRepository | ConnectionMetadataSnapshot,
+    ) -> builtins.list[PostgresConnectionProfile]:
+        managed_ids = auth.authorized_connection_ids(actor_id, self.product) if auth is not None else set()
+        rows = metadata.list_for_picker(actor_id, managed_ids) if managed_ids else metadata.list(actor_id)
+        profiles: dict[str, PostgresConnectionProfile] = {}
+        for profile in rows:
+            if profile.ownership == "user" and profile.owner_id in (None, actor_id):
+                # Match get(): the actor's private profile wins regardless of row order.
+                profiles[profile.id] = profile.model_copy(update={"owner_id": actor_id})
+            elif (
+                profile.ownership == "schemii"
+                and profile.owner_id == SCHEMII_CONNECTION_OWNER_ID
+                and profile.id in managed_ids
+            ):
+                profiles.setdefault(profile.id, profile)
         return sorted(profiles.values(), key=lambda item: (item.name.casefold(), item.id))
-
-    def get(self, actor_id: str, connection_id: str) -> PostgresConnectionProfile:
-        owner_id = self._owner(actor_id, connection_id)
-        profile = self._connections.get(owner_id, connection_id)
-        return profile.model_copy(update={"owner_id": owner_id})
 
     @contextmanager
     def use(
         self, actor_id: str, connection_id: str
     ) -> Iterator[ResolvedPostgresConnection]:
-        owner_id = self._owner(actor_id, connection_id)
+        selected = self.get(actor_id, connection_id)
+        owner_id = selected.owner_id or actor_id
         with self._connections.use(owner_id, connection_id) as resolved:
+            # The wait for this owner's lock can outlive the grant or profile.
+            # Re-read metadata only. Never acquire a second owner's use lock.
+            current = self.get(actor_id, connection_id)
+            if (
+                current.owner_id != owner_id
+                or current.revision != selected.revision
+                or resolved.id != connection_id
+                or (resolved.owner_id or actor_id) != owner_id
+                or resolved.ownership != selected.ownership
+                or resolved.revision != selected.revision
+            ):
+                raise ConnectionNotFoundError("PostgreSQL connection was not found")
             yield resolved.model_copy(update={"owner_id": owner_id})
 
 
@@ -350,6 +356,12 @@ class ConnectionMetadataSnapshot:
 
     def list(self, owner_id: str) -> list[PostgresConnectionProfile]:
         return list(self._owners.get(owner_id, {}).values())
+
+    def list_for_picker(
+        self, actor_id: str, managed_ids: set[str],
+    ) -> builtins.list[PostgresConnectionProfile]:
+        pool = self._owners.get(SCHEMII_CONNECTION_OWNER_ID, {})
+        return self.list(actor_id) + [pool[key].model_copy() for key in managed_ids if key in pool]
 
     def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile:
         try:
