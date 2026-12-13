@@ -154,18 +154,28 @@ test("layout conflict recovery stays reachable with the table inspector open", a
   await table.press("ArrowRight");
   const reload = page.getByRole("button", { name: "Reload server layout" });
   await expect(reload).toBeVisible();
+  const banner = page.locator("#conflict-banner");
+  if (!isMobile) {
+    await page.setViewportSize({ width: 681, height: 320 });
+    await banner.hover();
+    const stage = page.locator("#canvas-stage");
+    const transform = await stage.evaluate(node => node.style.transform);
+    await page.mouse.wheel(0, 120);
+    await expect.poll(() => banner.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+    expect(await stage.evaluate(node => node.style.transform)).toBe(transform);
+  }
   const sizes = isMobile ? [[390, 844], [320, 640]] : [[2048, 1152], [836, 853]];
   for (const [width, height] of sizes) {
     await page.setViewportSize({ width, height });
     await expect(inspector).toBeVisible();
     await reload.click({ trial: true });
     if (!isMobile) {
-      const banner = await page.locator("#conflict-banner").boundingBox();
-      expect(banner.x + banner.width).toBeLessThanOrEqual((await inspector.boundingBox()).x);
+      const bounds = await banner.boundingBox();
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual((await inspector.boundingBox()).x);
     }
   }
   await reload.click();
-  await expect(page.locator("#conflict-banner")).toBeHidden();
+  await expect(banner).toBeHidden();
   await expect(table).toBeVisible();
 });
 
