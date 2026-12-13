@@ -5,6 +5,8 @@ import threading
 import time
 import pytest
 from schemii.common.api.errors import ApiProblem
+from schemii.common.backends import TargetIdentity, TargetResource
+from schemii.common.connections.operations import TargetBinding, TargetOperation
 from schemii.common.postgres.errors import PostgresCommitUncertainError
 from schemii.common.query_executions.cancellation import check_query_authority
 from schemii.schemii.console.repository import ConsoleTarget
@@ -33,9 +35,21 @@ class Console:
 
 
 class Connections:
+    generation = None
+
+    def check_operation(self, owner, identifier, operation, *, expected=None):
+        assert operation is TargetOperation.BULK_IMPORT
+        binding = TargetBinding(owner, "schemii", TargetIdentity(
+            TargetResource("postgresql", ("host", "database"), self.generation),
+            owner, identifier, 1, "writer"))
+        if expected is not None:
+            expected.require_current(binding)
+        return binding
+
     @contextmanager
-    def use(self, owner, identifier):
-        yield SimpleNamespace(revision=1, database="database")
+    def use_operation(self, owner, identifier, operation, gateway, *, expected):
+        binding = self.check_operation(owner, identifier, operation, expected=expected)
+        yield SimpleNamespace(binding=binding, connection=SimpleNamespace(revision=1, database="database"))
 
 
 class Transaction:
@@ -159,6 +173,61 @@ def test_bulk_rechecks_each_dispatch_and_commit_without_losing_checkpoints(monke
         reason = "target changed" if stage == "replacement" else "access was revoked"
         assert reason in result["errorMessage"]
         assert result["errorMessage"] == result["batches"][1]["errorMessage"]
+    service.close()
+
+
+def test_bulk_rejects_generation_change_before_dispatch_and_on_resume():
+    service, repo, gateway, job, _ = setup_job()
+    key = (OWNER, WORKSPACE, job["id"])
+    assert "binding" not in job and "target" not in job
+    assert "host" not in str(repo.get(*key)["target"])
+    service.connections.generation = 2
+    service.run(*key)
+    failed = service.get(*key)
+    assert failed["status"] == "failed" and not gateway.transactions
+    assert not service.active and not service.active_owners
+    with pytest.raises(ApiProblem, match="target changed"):
+        service.command(*key, failed["revision"], "resume", workspace_revision=1, settings_revision=1)
+    service.close()
+
+
+@pytest.mark.parametrize("change", ["unchanged", "owner", "revision", "generation", "missing_digest"])
+def test_bulk_legacy_upgrade_requires_reviewed_exact_postgres_target(change):
+    service, repo, gateway, job, _ = setup_job()
+    key = (OWNER, WORKSPACE, job["id"])
+
+    def legacy(value):
+        value["batches"][0]["status"] = "committed"
+        if change == "missing_digest":
+            del value["target"]["binding"]
+        else:
+            value["target"] = value["target"]["profile"]
+            if change == "owner":
+                value["target"]["connection_owner_id"] = "other"
+            if change == "revision":
+                value["target"]["connection_revision"] += 1
+
+    repo.change(*key, legacy)
+    repo.recover()
+    service.run(*key)
+    paused = service.get(*key)
+    assert paused["status"] == "paused" and not gateway.transactions
+    if change == "generation":
+        service.connections.generation = 1
+
+    def resume():
+        service.command(*key, paused["revision"], "resume", workspace_revision=1, settings_revision=1)
+
+    if change == "unchanged":
+        resume()
+        assert repo.get(*key)["target"]["binding"]
+        service.run(*key)
+        assert gateway.executed == [("INSERT INTO facts VALUES (1)",)]
+        assert service.get(*key)["status"] == "completed"
+    else:
+        with pytest.raises(ApiProblem, match="remaining batches"):
+            resume()
+        assert service.get(*key)["status"] == "paused" and not gateway.transactions
     service.close()
 
 

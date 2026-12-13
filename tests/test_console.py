@@ -191,6 +191,9 @@ def execution_body(workspace: dict, sql: str) -> dict:
 
 
 def test_managed_result_requires_the_reviewed_credential_identity() -> None:
+    from schemii.common.backends import TargetIdentity, TargetResource
+    from schemii.common.connections.operations import TargetBinding, TargetOperation
+
     repository = InMemoryConsoleRepository()
     service = ConsoleService(
         repository=repository,
@@ -200,7 +203,15 @@ def test_managed_result_requires_the_reviewed_credential_identity() -> None:
     )
 
     def access(owner_id):
-        return SimpleNamespace(product="schemoo", get=lambda actor, connection: SimpleNamespace(
+        def check(actor, connection, operation, *, expected=None):
+            assert operation is TargetOperation.MODEL_READ
+            binding = TargetBinding(actor, "schemoo", TargetIdentity(
+                TargetResource("postgresql", ("analytics",)), owner_id, connection, 2, "reader"))
+            if expected is not None:
+                expected.require_current(binding)
+            return binding
+
+        return SimpleNamespace(product="schemoo", check_operation=check, get=lambda actor, connection: SimpleNamespace(
             id=connection, owner_id=owner_id, revision=2, database="analytics",
         ))
 
@@ -216,7 +227,7 @@ def test_managed_result_requires_the_reviewed_credential_identity() -> None:
     with pytest.raises(ConsoleServiceError) as revoked:
         service.authorize_managed_result(
             "friend", receipt.id,
-            SimpleNamespace(get=lambda actor, connection: (_ for _ in ()).throw(ConnectionNotFoundError())),
+            SimpleNamespace(check_operation=lambda *args, **kwargs: (_ for _ in ()).throw(ConnectionNotFoundError())),
         )
     assert revoked.value.code == "console_connection_revoked"
 

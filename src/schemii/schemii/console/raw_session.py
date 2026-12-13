@@ -4,6 +4,7 @@ from __future__ import annotations
 import anyio
 import asyncio
 from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import secrets
 import logging
@@ -19,12 +20,13 @@ from psycopg import InterfaceError, OperationalError
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
-from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.connections.operations import TargetBinding, TargetOperation
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres.console.raw import RawSession
 from schemii.common.postgres.errors import PostgresConsoleCancelledError, PostgresGatewayError
+from schemii.common.postgres.query_plans import query_authorities
 from .routes import worker_session_check
-from .service import ConsoleServiceError, matches_target
+from .service import ConsoleServiceError, check_target, console_access_errors, matches_target
 
 
 RAW_SESSION_IDLE_SECONDS = 1800
@@ -56,6 +58,21 @@ def copy_policy(ticket):
     # COPY is a single protocol operation, including in whole-run mode.
     mode = "each_statement" if ticket["commitMode"] == "whole_run" else ticket["commitMode"]
     return SqlCreate(sql=ticket["sql"], commit_mode=mode)
+
+
+def _copy_operation(direction):
+    return {"upload": TargetOperation.BULK_IMPORT, "download": TargetOperation.CSV_EXPORT}[direction]
+
+
+@contextmanager
+def _raw_access_errors():
+    try:
+        with console_access_errors():
+            yield
+    except ConsoleServiceError as error:
+        if error.code == "console_target_changed":
+            raise ApiProblem(409, "console_connection_changed", "Connection changed; open a new session") from error
+        raise ApiProblem(error.status, error.code, str(error)) from error
 
 
 class CopyDownload:
@@ -103,9 +120,14 @@ class CopyDownload:
             self.manager.prepare_policy(self.session, copy_policy(self.ticket), authorize)
             authorize()
             dispatched = True
-            for chunk in self.session["raw"].copy_download(self.ticket["sql"]):
-                self.manager.authorize_ticket(self.ticket)
-                yield chunk
+            source = self.session["raw"].copy_download(self.ticket["sql"])
+            try:
+                for chunk in source:
+                    authorize()
+                    yield chunk
+                    authorize()
+            finally:
+                source.close()
             self.ticket["status"] = "succeeded"
         except BaseException as error:
             self.ticket.update(status="failed", errorMessage=str(error)[:2048] or "COPY download interrupted")
@@ -175,8 +197,11 @@ class RawSessionService:
                 connection.close()
             raise ApiProblem(503, "console_service_closed", "Database sessions are shutting down")
 
-    def create(self, owner, workspace, body, *, check_session=None):
+    def create(self, owner, workspace, body, *, check_session=None, expected: TargetBinding | None = None):
         _, target = self.console._workspace_target(owner, workspace, body.expected_workspace_revision)
+        with _raw_access_errors():
+            binding = check_target(self.connections, owner, target, TargetOperation.RAW_SESSION,
+                                   expected=expected)
         self.console._validate_settings_revision(owner, body.expected_settings_revision)
         self.reap()
         key = (owner, body.console_id)
@@ -191,7 +216,10 @@ class RawSessionService:
                 raise ApiProblem(409, "console_session_exists", "Close the existing database session before opening another for this console")
             self.opening.add(key)
         try:
-            with self.connections.use(owner, target.connection_id) as resolved:
+            with _raw_access_errors(), self.connections.use_operation(
+                owner, target.connection_id, TargetOperation.RAW_SESSION, self.postgres, expected=binding,
+            ) as authorized:
+                resolved = authorized.connection
                 if not matches_target(owner, target, resolved):
                     raise ApiProblem(409, "console_target_changed", "The PostgreSQL connection changed")
                 connection = self.postgres._connect(resolved, retained=True)
@@ -201,17 +229,18 @@ class RawSessionService:
                     # Admission can block. Recheck before RawSession sends setup SQL,
                     # without holding the registry lock across metadata reads.
                     row_limit = self.console.settings(owner).row_page_size
-                    self._validate_target(owner, workspace, target)
                     if check_session is not None:
                         check_session()
+                    self._validate_target(owner, workspace, target, binding)
                     raw = RawSession(connection, target.namespace, autocommit=True,
                                      row_limit=row_limit,
                                      byte_limit=self.console._page_memory_bytes)
+                    self._validate_target(owner, workspace, target, binding)
                 except Exception:
                     connection.close()
                     raise
                 session = dict(id="raw_" + secrets.token_hex(16), owner=owner, workspaceId=workspace,
-                               consoleId=body.console_id, target=target, raw=raw, status="open",
+                               consoleId=body.console_id, target=target, binding=binding, raw=raw, status="open",
                                createdAt=now(), lastUsedAt=now(), used=self._clock(),
                                executions=OrderedDict(), tickets=OrderedDict(), currentExecutionId=None,
                                revision=1, pendingStatements=[], pendingStatementsTruncated=False, transactionStartedAt=None,
@@ -220,8 +249,6 @@ class RawSessionService:
                     self._check_opening(raw)
                     self.sessions[session["id"]] = session
             return self.view(session)
-        except ConnectionNotFoundError as error:
-            raise ApiProblem(403, "console_connection_revoked", "Access to the PostgreSQL connection was revoked") from error
         finally:
             with self.opening_finished:
                 self.opening.discard(key)
@@ -234,10 +261,10 @@ class RawSessionService:
                 or self._expire_idle(session)):
             raise ApiProblem(404, "console_session_not_found", "Database session closed or expired; uncommitted work was rolled back. Open a new session.")
         if validate_target:
-            self._validate_target(owner, workspace, session["target"])
+            self._check_access(session)
         return session
 
-    def _validate_target(self, owner, workspace, target):
+    def _validate_target(self, owner, workspace, target, binding):
         current = self.console._workspace(owner, workspace)
         if (
             current.connection_id != target.connection_id
@@ -246,23 +273,44 @@ class RawSessionService:
             or current.namespace != target.namespace
         ):
             raise ApiProblem(409, "console_target_changed", "Workspace target changed; close this database session and reconnect")
-        try:
-            profile = self.connections.get(owner, target.connection_id)
-        except ConnectionNotFoundError as error:
-            raise ApiProblem(403, "console_connection_revoked", "Access to the PostgreSQL connection was revoked") from error
-        if not matches_target(owner, target, profile):
-            raise ApiProblem(409, "console_connection_changed", "Connection changed; close this session and reconnect")
+        with _raw_access_errors():
+            check_target(self.connections, owner, target, TargetOperation.RAW_SESSION, expected=binding)
 
-    def check_dispatch(self, session, check_session, *, is_authorized=None, ticket=None):
+    def _check_access(self, session, operation=None):
+        try:
+            self._validate_target(session["owner"], session["workspaceId"], session["target"],
+                                  session["binding"])
+        except (ApiProblem, ConsoleServiceError):
+            self._invalidate(session)
+            raise
+        if session.get("invalidated"):
+            raise ApiProblem(409, "console_target_changed", "Database session expired. Open a new session.")
+        if operation is not None:
+            with _raw_access_errors():
+                check_target(self.connections, session["owner"], session["target"], operation,
+                             expected=session["binding"])
+
+    def _invalidate(self, session):
+        # Do not close a connection underneath PostgreSQL or a COPY context.
+        # Its lease owner will retire it on release.
+        with session["signalLock"]:
+            session["invalidated"] = True
+            if session["status"] == "open":
+                self._close_claimed(session)
+
+    def check_dispatch(self, session, check_session, *, is_authorized=None, ticket=None, operation=None):
         # The operation lease protects the retained connection. Do not reap or
         # take registry/signal locks while reading live authority.
-        self._validate_target(session["owner"], session["workspaceId"], session["target"])
         if check_session is not None:
             check_session()
         if ticket is not None:
             self.authorize_ticket(ticket)
+            operation = _copy_operation(ticket["direction"])
         # Approval checks can block too. Read the operation flag last.
-        if (is_authorized and not is_authorized()) or session["cancelled"].is_set():
+        if is_authorized and not is_authorized():
+            raise PostgresConsoleCancelledError()
+        self._check_access(session, operation)
+        if session["cancelled"].is_set():
             raise PostgresConsoleCancelledError()
 
     @staticmethod
@@ -302,8 +350,13 @@ class RawSessionService:
         with session["signalLock"]:
             if session["status"] == "closed":
                 return
-            session.update(status="open", used=self._clock(), lastUsedAt=now(), currentExecutionId=None, revision=session["revision"] + 1)
-            session["operation"].release()
+            try:
+                if session.get("invalidated"):
+                    self._close_claimed(session)
+                else:
+                    session.update(status="open", used=self._clock(), lastUsedAt=now(), currentExecutionId=None, revision=session["revision"] + 1)
+            finally:
+                session["operation"].release()
 
     def start_reserved(self, session):
         """Fence dispatch against shutdown retiring an unstarted reservation."""
@@ -359,13 +412,19 @@ class RawSessionService:
 
     def reserve(self, session, body):
         self.validate_policy(session, body)
+        plan = any(kind != "read" for kind in query_authorities(body.sql))
+        self._check_access(session, TargetOperation.EXPLAIN if plan else None)
         self.claim(session, body.expected_revision, reserved=True)
         execution = dict(id="rex_" + secrets.token_hex(16), sessionId=session["id"], status="reserved",
                          results=[], errorMessage=None, sqlstate=None, elapsedMs=0,
                          transactionStatus=session["raw"].transaction_status, notices=[],
                          completedStatements=0, createdAt=now())
+        plans = session.setdefault("plans", set())
         while len(session["executions"]) >= 20:
-            session["executions"].popitem(last=False)
+            expired, _ = session["executions"].popitem(last=False)
+            plans.discard(expired)
+        if plan:
+            plans.add(execution["id"])
         session["executions"][execution["id"]] = execution
         session["currentExecutionId"] = execution["id"]
         return execution
@@ -387,7 +446,8 @@ class RawSessionService:
         dispatched = 0
 
         def authorize():
-            self.check_dispatch(session, check_session, is_authorized=is_authorized)
+            operation = TargetOperation.EXPLAIN if execution["id"] in session["plans"] else None
+            self.check_dispatch(session, check_session, is_authorized=is_authorized, operation=operation)
 
         attached = False
         try:
@@ -498,24 +558,31 @@ class RawSessionService:
             if self._expire_idle(session):
                 continue
             try:
+                self._check_access(session)
                 sessions.append(self.view(session))
             except ApiProblem as error:
-                if error.code != "console_session_not_found":
+                if error.code != "console_session_not_found" and not session.get("invalidated"):
                     raise
         return {"sessions": sessions}
 
     def activity(self, session):
         data = self.view(session)
         try:
-            with self.connections.use(session["owner"], session["target"].connection_id) as resolved:
+            with _raw_access_errors(), self.connections.use_operation(
+                session["owner"], session["target"].connection_id, TargetOperation.RAW_SESSION,
+                self.postgres, expected=session["binding"],
+            ) as authorized:
+                resolved = authorized.connection
                 if not matches_target(session["owner"], session["target"], resolved):
                     raise ApiProblem(409, "console_target_changed", "The PostgreSQL connection changed")
                 data.update(self.postgres.console_activity(resolved, data["backendPid"],
                                                           started_before=datetime.fromisoformat(session["createdAt"])))
-        except ConnectionNotFoundError as error:
-            raise ApiProblem(403, "console_connection_revoked", "Access to the PostgreSQL connection was revoked") from error
+        except ApiProblem:
+            self._invalidate(session)
+            raise
         except PostgresGatewayError:
             data.update(monitoringAvailable=False, monitoringMessage="Database activity is temporarily unavailable")
+        self._check_access(session)
         return data
 
     def ticket(self, session, body, direction):
@@ -528,6 +595,7 @@ class RawSessionService:
             valid = False
         if not valid:
             raise ApiProblem(422, "console_copy_direction", "Enter exactly one COPY FROM STDIN command for upload or COPY TO STDOUT command for download")
+        self._check_access(session, _copy_operation(direction))
         self.validate_policy(session, body)
         while len(session["tickets"]) >= 20:
             session["tickets"].popitem(last=False)
@@ -552,6 +620,7 @@ class RawSessionService:
         return ticket
 
     def download(self, session, ticket, *, check_session=None):
+        self._check_access(session, TargetOperation.CSV_EXPORT)
         with session["signalLock"]:
             if ticket["status"] != "ready":
                 raise ApiProblem(409, "console_copy_used", "COPY transfer has already started; create another to run it again")
@@ -712,6 +781,8 @@ def get_execution(workspace_id: str, session_id: str, execution_id: str, request
     execution = session["executions"].get(execution_id)
     if execution is None:
         raise ApiProblem(404, "console_execution_not_found", "Execution receipt expired")
+    if execution_id in session["plans"]:
+        service(request)._check_access(session, TargetOperation.EXPLAIN)
     return execution.copy()
 
 
@@ -771,13 +842,16 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
         entered = False
         context.__exit__(None, None, None)
 
+    def write_chunk(chunk):
+        authorize()
+        copy.write(chunk)
+
     try:
         copy = await anyio.to_thread.run_sync(start_copy)
         entered = True
         async for chunk in request.stream():
             # Cancellation must wait for this worker before COPY cleanup/release.
-            manager.authorize_ticket(ticket)
-            await anyio.to_thread.run_sync(copy.write, chunk)
+            await anyio.to_thread.run_sync(write_chunk, chunk)
         await anyio.to_thread.run_sync(finish_copy)
         ticket["status"] = "succeeded"
         return manager.ticket_view(ticket) | {"command": cursor.statusmessage, "transactionStatus": session["raw"].transaction_status}
@@ -791,6 +865,8 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
                     # The failed COPY must never leave its protocol attached to
                     # a connection that another request can reuse.
                     await anyio.to_thread.run_sync(session["raw"].close)
+        if isinstance(error, ApiProblem):
+            raise
         if isinstance(error, Exception):
             raise ApiProblem(422, "console_copy_failed", ticket["errorMessage"]) from error
         raise

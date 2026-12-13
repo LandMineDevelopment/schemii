@@ -1,16 +1,45 @@
 """One explicit transaction per batch, with a durable pre-commit uncertainty fence."""
 from dataclasses import asdict
 from datetime import datetime, timezone
+import hashlib
+import json
 import secrets
 import threading
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from pglast import parse_sql
 from schemii.common.api.errors import ApiProblem
+from schemii.common.connections.operations import TargetOperation
 from schemii.common.postgres.console.execution import validate_transaction_statements, ConsoleStatementValidationError
+from schemii.common.postgres.errors import PostgresGatewayError
 from schemii.common.query_executions.cancellation import QueryCancellationRegistry, check_query_authority
 from schemii.common.query_executions.errors import ConsoleServiceError
-from schemii.schemii.console.service import matches_target
+from schemii.schemii.console.service import check_target, console_access_errors, matches_target
+
+
+def _reviewed_target(target, binding):
+    """Keep the durable comparison JSON-safe without persisting endpoint or role details."""
+    evidence = json.dumps(asdict(binding), sort_keys=True, separators=(",", ":")).encode()
+    # The envelope deliberately differs from the legacy flat target even if
+    # the digest is lost. A damaged new job must never qualify for an upgrade.
+    return {"version": 2, "profile": asdict(target), "binding": hashlib.sha256(evidence).hexdigest()}
+
+
+def _review_resume(value, target, binding):
+    reviewed = _reviewed_target(target, binding)
+    original = value.get("target")
+    if original == reviewed:
+        return
+    # Only explicit human review can upgrade an exact legacy PostgreSQL job.
+    # It has no generation evidence, so a versioned resource cannot qualify.
+    if (binding.identity.resource.backend == "postgresql"
+            and binding.identity.resource.generation is None
+            and original == reviewed["profile"]
+            and type(original["connection_revision"]) is int):
+        value["target"] = reviewed
+        return
+    raise ApiProblem(409, "bulk_target_changed",
+                     "The saved database target changed or cannot be verified. Review the remaining batches in a new job.")
 
 
 def now():
@@ -91,32 +120,34 @@ class BulkJobService:
         self.console._require_workspace(owner, workspace)
 
     def _target(self, owner, workspace, revision):
-        return self.console._workspace_target(owner, workspace, revision)[1]
+        target = self.console._workspace_target(owner, workspace, revision)[1]
+        binding = check_target(self.connections, owner, target, TargetOperation.BULK_IMPORT)
+        return target, binding
 
     def _batch_target(self, owner, workspace, job):
         """Re-resolve live product access and compare the exact reviewed target."""
         try:
-            target = self._target(owner, workspace, job["workspaceRevision"])
+            target, binding = self._target(owner, workspace, job["workspaceRevision"])
         except ConsoleServiceError as error:
-            if error.code != "console_connection_missing":
+            if error.code not in {"console_connection_missing", "console_connection_revoked"}:
                 raise
             raise ApiProblem(403, "bulk_connection_revoked",
                              "The saved database connection was removed or access was revoked.") from error
-        if asdict(target) != job["target"]:
+        if _reviewed_target(target, binding) != job["target"]:
             raise ApiProblem(409, "bulk_target_changed", "The saved database target changed.")
         check_query_authority()
-        return target
+        return target, binding
 
     def create(self, owner, workspace, body):
         settings = self.console._validate_settings_revision(owner, body.expected_settings_revision)
-        target = self._target(owner, workspace, body.expected_workspace_revision)
+        target, binding = self._target(owner, workspace, body.expected_workspace_revision)
         # Validate the entire plan before any SQL is submitted.
         for batch in body.batches:
             self.validate_batch(batch.sql, settings.statement_limit)
         timestamp = now()
         value = dict(id="bjob_" + secrets.token_hex(16), ownerId=owner, workspaceId=workspace,
                      consoleId=body.console_id, workspaceRevision=body.expected_workspace_revision,
-                     settingsRevision=body.expected_settings_revision, target=asdict(target),
+                     settingsRevision=body.expected_settings_revision, target=_reviewed_target(target, binding),
                      name=body.name.strip(), revision=1, status="queued", createdAt=timestamp,
                      updatedAt=timestamp, elapsedMs=0, activeSince=None, errorMessage=None,
                      batches=[dict(sql=b.sql, status="pending", errorMessage=None, executionId=None) for b in body.batches])
@@ -175,8 +206,7 @@ class BulkJobService:
                             raise ApiProblem(409, "bulk_job_not_resumable", "Resolve any uncertain batch before resuming.")
                         if workspace_revision is None or settings_revision is None:
                             raise ApiProblem(422, "bulk_resume_review_required", "Review current workspace and settings revisions before resuming.")
-                        if asdict(reviewed_target) != value["target"]:
-                            raise ApiProblem(409, "bulk_target_changed", "The saved database target changed. Create a newly reviewed job.")
+                        _review_resume(value, *reviewed_target)
                         value["workspaceRevision"] = workspace_revision
                         value["settingsRevision"] = settings_revision
                         for batch in value["batches"]:
@@ -280,12 +310,16 @@ class BulkJobService:
                         touch(value)
                     self.repository.change(owner, workspace, identifier, finish)
                     return
-                target = self._batch_target(owner, workspace, value)
+                target, binding = self._batch_target(owner, workspace, value)
                 settings = self.console._validate_settings_revision(owner, value["settingsRevision"])
                 statements = self.validate_batch(value["batches"][index]["sql"], settings.statement_limit)
-                with self.connections.use(owner, target.connection_id) as resolved:
+                with console_access_errors(), self.connections.use_operation(
+                    owner, target.connection_id, TargetOperation.BULK_IMPORT, self.postgres, expected=binding,
+                ) as authorized:
+                    resolved = authorized.connection
                     if not matches_target(owner, target, resolved):
                         raise ApiProblem(409, "bulk_target_changed", "The saved database target changed.")
+                    check_query_authority()
                     transaction = self.postgres.open_console_transaction(resolved, target.namespace)
                     def started(value):
                         value["batches"][index]["status"] = "running"
@@ -324,7 +358,10 @@ class BulkJobService:
                     except Exception:
                         transaction.close()
                 uncertain = committing or not rollback_ok
-                failure_message = str(error)[:2048]
+                failure_message = (
+                    str(error)[:2048] if isinstance(error, (ApiProblem, ConsoleServiceError, PostgresGatewayError))
+                    else "The database batch failed. Review the batch before resuming."
+                )
                 def failed(value):
                     if uncertain:
                         value["status"] = "reconciliation_required"
