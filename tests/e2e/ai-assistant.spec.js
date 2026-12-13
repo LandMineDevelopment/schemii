@@ -231,7 +231,8 @@ test("assistant keeps proposals and outcomes with the turn that created them", a
   await expect(turns.nth(1)).toContainText("PROPOSED design change");
   await expect(turns.nth(1)).not.toContainText("SUCCEEDED");
   await expect(turns.nth(0).getByRole("button", { name: /Review pending batch/ })).toHaveCount(0);
-  await turns.nth(1).getByRole("button", { name: "Review pending batch (2)" }).click();
+  const reviewBatch = turns.nth(1).getByRole("button", { name: "Review pending batch (2)" });
+  await reviewBatch.click();
   await expect(draftReview).toContainText("Separate service actions are not one transaction");
   await expect(draftReview).toContainText("Delete the temporary table");
   await expect(draftReview).toContainText("Prepare follow-up SQL");
@@ -240,8 +241,10 @@ test("assistant keeps proposals and outcomes with the turn that created them", a
   expect(batchRequest.items.map(item => item.proposalId)).toEqual([secondProposal, "prop_batch_draft"]);
   expect(batchRequest.items.map(item => item.proposalDigest)).toEqual(["9".repeat(64), "7".repeat(64)]);
   expect(batchRequest.items.every(item => item.confirmed)).toBe(true);
+  await expect(page.getByText("Fixture batch stopped before execution.", { exact: true })).toBeVisible();
+  // Closing the dialog starts a refresh. Only the new transcript offers this batch again.
+  await expect(reviewBatch).toBeVisible();
   const showRows = turns.nth(0).getByRole("button", { name: "Show rows" });
-  await showRows.scrollIntoViewIfNeeded();
   await showRows.click();
   await expect(turns.nth(0).locator(".ai-query-result")).toHaveCount(2);
   await expect(turns.nth(0)).toContainText("Earlier query rerun; data may have changed.");
