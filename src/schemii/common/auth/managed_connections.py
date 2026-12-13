@@ -3,22 +3,20 @@
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.api.postgres import postgres_api_problem
 from schemii.common.connections.models import (
     Password,
     PostgresConnectionCreate,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
-    SCHEMII_CONNECTION_OWNER_ID,
 )
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
+from schemii.common.connections.routes import connection_test_result, discovery_errors
 from schemii.common.connections.store import (
     ConnectionConflictError,
     ConnectionInUseError,
     ConnectionLimitError,
     ConnectionNotFoundError,
 )
-from schemii.common.postgres.errors import PostgresGatewayError
 
 from .routes import admin
 
@@ -96,15 +94,10 @@ def update_schemii_connection(
 def test_schemii_connection(
     connection_id: str, request: Request, actor: str = Depends(admin),
 ):
-    _profile(request, connection_id)
-    try:
-        with _connections(request).use(SCHEMII_CONNECTION_OWNER_ID, connection_id) as resolved:
-            result = request.app.state.services.postgres.test_connection(resolved)
-    except ConnectionTargetForbiddenError as error:
-        raise ApiProblem(403, error.code, str(error)) from error
-    except PostgresGatewayError as error:
-        raise postgres_api_problem(error) from error
-    return result
+    with discovery_errors(), _connections(request).use_managed_test(
+        actor, connection_id, request.app.state.services.postgres,
+    ) as target:
+        return connection_test_result(target)
 
 
 @router.delete("/{connection_id}", status_code=status.HTTP_204_NO_CONTENT)
