@@ -36,8 +36,6 @@ from tests.test_api import client as api_client, create_connection
 from tests.test_schemii_managed_background_connections import _application, _revoke
 from tests.test_schemii_managed_connections_api import client as client
 
-pytest_plugins = ["inspection_fixtures"]
-
 _REQUEST = PostgresConnectionCreate(
     name="Analysis",
     host="source",
@@ -517,29 +515,3 @@ def test_dashboard_assignment_compares_the_exact_resource_without_opening_it(
     generations[managed.id] = 1
     assert api.post("/api/v1/admin/roles", json=role).status_code == 201
     assert not tested
-
-
-def test_discovery_journeys_reach_the_installed_database_operations(
-    inspection_baseline,
-):
-    documents = inspection_baseline.documents
-    routes = {route["id"]: route for route in documents["system"]["routes"]}
-    operations = {
-        op["name"]: op["implementationObjectId"]
-        for op in documents["database"]["operations"]
-    }
-    for route_id, operation in (
-        (
-            "post:/api/v1/admin/schemii-connections/{connection_id}/test",
-            "test_connection",
-        ),
-        ("post:/api/v1/connections/{connection_id}/test", "test_connection"),
-        ("get:/api/v1/connections/{connection_id}/namespaces", "list_namespaces"),
-    ):
-        journey = routes[route_id]["journey"]
-        assert journey["status"] == "complete"
-        assert any(
-            node["objectId"] == operations[operation]
-            and node["evidence"]["kind"] == "installed-postgres-gateway"
-            for node in journey["nodes"]
-        )

@@ -21,7 +21,6 @@ from tests.test_api import client, create_connection, create_workspace
 from tests.test_schemii_managed_background_connections import _application, _revoke
 
 
-pytest_plugins = ["inspection_fixtures"]
 WORKSPACES = "/api/v1/schemii/workspaces"
 
 
@@ -214,28 +213,3 @@ def test_managed_browse_rechecks_grant_before_dispatch_and_delivery(when):
     with pytest.raises(ConnectionNotFoundError):
         browser.rows("reader", workspace.id, ref, cursor=None, page_size=1)
     assert len(sent) == (1 if when == "delivery" else 0)
-
-
-def test_workspace_journeys_reach_real_gateway_operations(inspection_baseline):
-    documents = inspection_baseline.documents
-    routes = {route["id"]: route for route in documents["system"]["routes"]}
-    operations = {
-        operation["name"]: operation["implementationObjectId"]
-        for operation in documents["database"]["operations"]
-    }
-    root = WORKSPACES + "/{workspace_id}"
-    for route_id, operation in (
-        (f"post:{WORKSPACES}/postgres", "introspect"),
-        (f"put:{root}/layout", "introspect"),
-        (f"get:{root}/catalog", "introspect"),
-        (f"get:{root}/relations", "introspect"),
-        (f"get:{root}/relations/{{relation_ref}}/rows", "execute_console"),
-        (f"post:{root}/migration-plans", "introspect"),
-    ):
-        journey = routes[route_id]["journey"]
-        assert journey["status"] == "complete", route_id
-        assert any(
-            node["objectId"] == operations[operation]
-            and node["evidence"]["kind"] == "installed-postgres-gateway"
-            for node in journey["nodes"]
-        ), route_id

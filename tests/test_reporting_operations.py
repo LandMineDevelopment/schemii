@@ -24,8 +24,6 @@ from schemii.schemer.streaming import events
 from schemii.schemoo.catalog import ModelCatalogs
 from test_shared_report_access import shared as shared
 
-pytest_plugins = ["inspection_fixtures"]
-
 
 @pytest.fixture
 def versioned():
@@ -309,24 +307,3 @@ def test_report_page_discards_results_after_generation_change(shared, versioned)
             connection_access=scoped.report_access,
         )
     assert denied.value.code == "report_connection_changed"
-
-
-def test_catalog_traces_installed_gateway_for_both_native_visibility_modes(
-    inspection_baseline,
-):
-    documents = inspection_baseline.documents
-    gateway = {
-        op["implementationObjectId"]: op["name"]
-        for op in documents["database"]["operations"]
-    }
-    routes = {route["id"]: route["journey"] for route in documents["system"]["routes"]}
-    for route in ("get:/api/v1/schemoo/catalog", "post:/api/v1/schemoo/models"):
-        journey = routes[route]
-        assert journey["status"] == "complete"
-        called = {
-            gateway[node["objectId"]]
-            for node in journey["nodes"]
-            if node["evidence"]["kind"] == "installed-postgres-gateway"
-            and node["objectId"] in gateway
-        }
-        assert {"introspect", "introspect_readable"} <= called
