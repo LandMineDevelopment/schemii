@@ -287,6 +287,63 @@ test('report tiles expand into chart, SQL, and correctly filtered paged detail r
   expect(errors).toEqual([]);
 });
 
+test('dashboard dialogs update local validation without hiding save failures and label duplication correctly', async ({ page }) => {
+  const { errors } = await mock(page);
+  await page.goto('/schemer');
+  await expect(page.locator('.tile-status')).toContainText('2 groups');
+  await page.locator('#create-dashboard').click();
+  const create = page.getByRole('dialog', { name: 'Create dashboard' });
+  const submit = create.getByRole('button', { name: 'Create dashboard' });
+  const name = create.getByRole('textbox', { name: 'Dashboard name' });
+  const feedback = create.locator('[role=alert]');
+  await submit.click();
+  await expect(feedback).toHaveText('Enter a name and choose a model.');
+  await name.fill('New dashboard');
+  await expect(feedback).toHaveText('Choose a model.');
+  await create.getByRole('combobox', { name: 'Schemoo model' }).click();
+  await page.getByRole('option', { name: 'Workforce', exact: true }).click();
+  await expect(feedback).toBeEmpty();
+
+  await page.route('**/api/v1/schemer/dashboards', route => route.fulfill({
+    status: 409, json: { error: { message: 'The model changed. Try again.' } },
+  }));
+  await submit.click();
+  await expect(feedback).toHaveText('The model changed. Try again.');
+  await name.fill('Edited draft');
+  await expect(feedback).toHaveText('The model changed. Try again.');
+  await page.keyboard.press('Escape');
+
+  await page.locator('#duplicate-dashboard').click();
+  const duplicate = page.getByRole('dialog', { name: 'Duplicate dashboard' });
+  await expect(duplicate.getByRole('heading')).toHaveText('Duplicate dashboard');
+  await expect(duplicate.getByRole('button', { name: 'Duplicate dashboard' })).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+test('tile editor replaces chart requirements when switching to a detail report', async ({ page, isMobile }) => {
+  const { errors } = await mock(page);
+  await page.goto('/schemer');
+  await page.locator('#add-tile').click();
+  const editor = page.getByRole('dialog', { name: 'Configure analytics tile' });
+  const feedback = editor.locator('[role=alert]');
+  await editor.getByRole('button', { name: 'Apply & run' }).click();
+  await expect(feedback).toContainText('Choose at least one dimension');
+  if (isMobile) {
+    const message = await feedback.boundingBox();
+    const cancel = await editor.getByRole('button', { name: 'Cancel' }).boundingBox();
+    expect(message.y + message.height).toBeLessThanOrEqual(cancel.y);
+  }
+  await editor.getByRole('combobox', { name: 'Analytics view', exact: true }).click();
+  await page.getByRole('option', { name: 'Detail report', exact: true }).click();
+  await expect(feedback).toHaveText('Name this tile. Choose at least one detail column.');
+  await editor.getByRole('textbox', { name: 'Tile title' }).fill('Personnel details');
+  await expect(feedback).toHaveText('Choose at least one detail column.');
+  await editor.getByRole('combobox', { name: 'Add detail columns' }).fill('org');
+  await page.getByRole('option', { name: 'Personnel · org', exact: true }).click();
+  await expect(feedback).toBeEmpty();
+  expect(errors).toEqual([]);
+});
+
 test('required slicers gate every tile and tile editor validates dimensions before saving', async ({ page }) => {
   const { requests, errors } = await mock(page, { emptySlicers: true });
   await page.goto('/schemer'); await expect(page.locator('.analytics-tile')).toBeVisible();
@@ -301,6 +358,7 @@ test('required slicers gate every tile and tile editor validates dimensions befo
   await expect(editor.getByRole('alert')).toContainText('Choose at least one dimension');
   await editor.getByRole('combobox', { name: 'Add dimensions', exact: true }).fill('org');
   await page.getByRole('option', { name: 'Personnel · org', exact: true }).click();
+  await expect(editor.locator('[role=alert]')).toBeEmpty();
   await editor.getByRole('textbox', { name: 'Tile title', exact: true }).fill('Manager positions');
   await editor.getByRole('button', { name: 'Apply & run' }).click();
   await expect(editor).toHaveCount(0); await expect(page.locator('.analytics-tile')).toContainText('Manager positions');
@@ -744,6 +802,63 @@ test('large dimension legends scroll while compact plots stay visible and result
 });
 
 
+test('long dashboard and KPI titles leave the value and measure visible on phones and tablets', async ({ page }) => {
+  const { fixture } = await mock(page, { chartTypes: true });
+  fixture.dashboard.name = 'Quarterly sales by territory and reporting period';
+  fixture.dashboard.tiles.find(tile => tile.kind === 'kpi').title = 'UninterruptedTitle'.repeat(6);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto('/schemer');
+  const kpi = page.locator('.analytics-tile .kpi-value');
+  await expect(kpi.locator('strong')).toHaveText('3');
+  await expect(kpi.locator('span')).toHaveText('COUNT id');
+  const library = page.locator('#dashboard-list');
+  await expect(library.locator('.dashboard-link')).toHaveCount(1);
+  expect(await library.evaluate(list => list.scrollWidth <= list.clientWidth)).toBe(true);
+  const tile = page.locator('.analytics-tile[data-kind=kpi]');
+  for (const width of [320, 768, 844]) {
+    await page.setViewportSize({ width, height: 568 });
+    const body = await tile.locator('.tile-body').boundingBox();
+    for (const text of await kpi.locator('strong, span').all()) {
+      const box = await text.boundingBox();
+      expect(box.y).toBeGreaterThanOrEqual(body.y);
+      expect(box.y + box.height).toBeLessThanOrEqual(body.y + body.height);
+    }
+    const footer = await tile.locator('.tile-footer').boundingBox();
+    const card = await tile.boundingBox();
+    expect(footer.y + footer.height).toBeLessThanOrEqual(card.y + card.height);
+  }
+});
+
+test('sparse line charts fit both endpoints and keep round markers and unscaled text on resize', async ({ page }) => {
+  await mock(page, { chartTypes: true });
+  await page.goto('/schemer');
+  const tile = page.locator('.analytics-tile[data-kind=line]');
+  await expect(tile.locator('.line-chart circle')).toHaveCount(2);
+  await tile.getByRole('heading').click();
+  const chart = page.locator('.expanded-chart-body .line-chart');
+  await expect(chart.locator('circle')).toHaveCount(2);
+  for (const width of [2048, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const bounds = await chart.evaluate(svg => {
+      const body = svg.closest('.expanded-chart-body');
+      const { a, d } = svg.querySelector('text').getScreenCTM();
+      return {
+        overflow: body.scrollWidth - body.clientWidth,
+        textScale: [a, d],
+        circles: [...svg.querySelectorAll('circle')].map(point => point.getBoundingClientRect().toJSON()),
+        pane: body.getBoundingClientRect().toJSON(),
+      };
+    });
+    expect(bounds.overflow).toBe(0);
+    expect(bounds.textScale).toEqual([1, 1]);
+    for (const point of bounds.circles) {
+      expect(point.width).toBeCloseTo(point.height);
+      expect(point.left).toBeGreaterThanOrEqual(bounds.pane.left);
+      expect(point.right).toBeLessThanOrEqual(bounds.pane.right);
+    }
+  }
+});
+
 test('wide line axes keep their first points visible before horizontal scrolling', async ({ page }) => {
   await mock(page, { multidimensional: 'wide' });
   await page.goto('/schemer');
@@ -770,7 +885,7 @@ test('bars cluster under one dimension with consistent colors and regroup withou
     if (byKey.has(key)) expect(color).toBe(byKey.get(key));
     else byKey.set(key, color);
   }
-  expect(new Set(byKey.values()).size).toBe(2);
+  expect([...byKey.values()]).toEqual(['rgb(101, 169, 255)', 'rgb(244, 185, 66)']);
   await tile.getByRole('heading').click();
   const expanded = page.getByRole('dialog', { name: 'bar grouped', exact: true });
   const before = requests.length;

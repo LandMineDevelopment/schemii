@@ -29,7 +29,16 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
     render();
   });
   const tabbar = element('div', { className: 'editor-tabs', attrs: { role: 'tablist', 'aria-label': 'Tile configuration' } });
-  let tab = 'fields', pending = false;
+  let tab = 'fields', pending = false, invalid = false;
+  function validate() {
+    const problem = tileErrors(current).join(' ');
+    if (error.textContent !== problem) error.textContent = problem;
+    invalid = Boolean(problem);
+    return !invalid;
+  }
+  // Recheck a rejected draft as it changes, but keep server failures until the next save.
+  function refreshValidation() { if (invalid) validate(); }
+  dialog.oninput = refreshValidation;
   function clearMissingTimeDimension() {
     const time = current.timeAnalysis;
     if (time && !current.dimensions.some(field => field.table === time.table && field.column === time.column)) current.timeAnalysis = null;
@@ -47,7 +56,11 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
       const field = choices[Number(value)]; if (!field || current[key].length >= 64) return;
       const options = aggregateChoices(modelDraft, catalog, field);
       const aggregate = measure ? (options.find(([value]) => value === 'count')?.[0] || 'none') : 'none';
-      if (current[key].some(f => fieldKey(f) === fieldKey(field) && f.aggregate === aggregate)) { error.textContent = 'That output is already selected. Choose another aggregation on the existing output before adding it again.'; return; }
+      if (current[key].some(f => fieldKey(f) === fieldKey(field) && f.aggregate === aggregate)) {
+        invalid = true;
+        error.textContent = 'That output is already selected. Choose another aggregation on the existing output before adding it again.';
+        return;
+      }
       current[key].push({ table: field.table, column: field.column, aggregate }); render();
     });
     selectHost.append(select); host.append(selectHost);
@@ -67,7 +80,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
       }
       if (measure) {
         const opts = aggregateChoices(modelDraft, catalog, field).filter(([value]) => value !== 'none' || model.definition.nodes.find(n => n.id === field.table)?.derivation?.kind === 'aggregate');
-        row.append(modelSelect(`Measure ${index + 1} aggregation`, opts, field.aggregate, value => { field.aggregate = value; }));
+        row.append(modelSelect(`Measure ${index + 1} aggregation`, opts, field.aggregate, value => { field.aggregate = value; refreshValidation(); }));
       }
       const move = direction => { const [field] = current[key].splice(index, 1); current[key].splice(index + direction, 0, field); render(); };
       row.append(element('div', { className: 'actions' }, [icon('earlier', `Move ${title} ${index + 1} earlier`, () => move(-1), index === 0), icon('later', `Move ${title} ${index + 1} later`, () => move(1), index === current[key].length - 1), icon('close', `Remove ${title} ${index + 1}`, () => { current[key].splice(index, 1); clearMissingTimeDimension(); render(); })]));
@@ -77,6 +90,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
     return host;
   }
   function render() {
+    refreshValidation();
     disposeSelects(body); body.replaceChildren();
     tabbar.replaceChildren();
     const tabs = [['fields', 'View & fields'], ['filters', 'Optional filters'], ...(current.kind === 'detail' ? [] : [['drill', 'Drill-through columns']])];
@@ -110,10 +124,9 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
   }
   const save = element('button', { type: 'button', className: 'ui-button primary', text: 'Apply & run' });
   save.onclick = async () => {
-    if (pending) return;
-    current.title = current.title.trim(); const errors = tileErrors(current);
-    if (errors.length) { error.textContent = errors.join(' '); return; }
-    pending = true; save.disabled = true; body.inert = true; error.textContent = '';
+    if (pending || !validate()) return;
+    current.title = current.title.trim();
+    pending = true; save.disabled = true; body.inert = true;
     try { await onSave(current); dialog.close(); }
     catch (failure) { error.textContent = failure.message; }
     finally { pending = false; save.disabled = false; body.inert = false; }

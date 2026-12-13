@@ -558,18 +558,30 @@ async function dashboardDialog(mode = 'create') {
     } catch (error) { if (!session.signal.aborted) message(error.message); return; }
     finally { setSaving(false); }
   }
-  const dialog = element('dialog', { className: 'ui-dialog dashboard-dialog', attrs: { 'aria-label': mode === 'rename' ? 'Rename dashboard' : 'Create dashboard' } });
   const title = mode === 'rename' ? 'Rename dashboard' : mode === 'duplicate' ? 'Duplicate dashboard' : 'Create dashboard';
+  const dialog = element('dialog', { className: 'ui-dialog dashboard-dialog', attrs: { 'aria-label': title } });
   let modelId = mode === 'create' ? '' : dashboard.modelId;
   const name = element('input', { attrs: { 'aria-label': 'Dashboard name', maxlength: 128, placeholder: 'e.g. Workforce overview' } }); name.value = mode === 'rename' ? dashboard.name : mode === 'duplicate' ? `${dashboard.name.slice(0, 120)} copy` : '';
   const error = element('p', { className: 'error-message', attrs: { role: 'alert' } });
   const body = element('div', { className: 'dialog-form' }, [element('label', { className: 'stack' }, ['Dashboard name', name])]);
-  if (mode === 'create') body.append(modelSelect('Schemoo model', modelList.map(m => [m.id, m.name]), '', value => { modelId = value; }), element('p', { className: 'hint', text: 'Every tile uses this model. Required filters become shared dashboard slicers.' }));
-  const submit = element('button', { type: 'button', className: 'ui-button primary', text: mode === 'rename' ? 'Save name' : 'Create dashboard' });
-  let pending = false;
+  let pending = false, invalid = false;
+  function validate() {
+    const missingName = !name.value.trim();
+    const problem = missingName && !modelId ? 'Enter a name and choose a model.'
+      : missingName ? 'Enter a dashboard name.' : !modelId ? 'Choose a model.' : '';
+    if (error.textContent !== problem) error.textContent = problem;
+    invalid = Boolean(problem);
+    return !invalid;
+  }
+  name.oninput = () => { if (invalid) validate(); };
+  if (mode === 'create') body.append(modelSelect('Schemoo model', modelList.map(m => [m.id, m.name]), '', value => {
+    modelId = value;
+    if (invalid) validate();
+  }), element('p', { className: 'hint', text: 'Every tile uses this model. Required filters become shared dashboard slicers.' }));
+  const submit = element('button', { type: 'button', className: 'ui-button primary', text: mode === 'rename' ? 'Save name' : title });
   submit.onclick = async () => {
-    if (!name.value.trim() || !modelId) { error.textContent = 'Enter a name and choose a model.'; return; }
-    pending = true; submit.disabled = true; error.textContent = '';
+    if (pending || !validate()) return;
+    pending = true; submit.disabled = true;
     try {
       let saved;
       if (mode === 'rename') {

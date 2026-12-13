@@ -66,6 +66,7 @@ button:disabled { cursor: default; }
 .empty-canvas > svg { width: 40px; height: 40px; color: var(--accent); }
 .dashboard-heading { gap: 16px; padding-bottom: 18px; }
 .dashboard-identity { min-width: 0; overflow-wrap: anywhere; }
+.dashboard-identity h1 { text-wrap: balance; }
 .dashboard-byline { flex-wrap: wrap; margin-top: 6px; gap: 3px 16px; color: var(--muted); font-size: 12px; }
 #dashboard-status { color: var(--faint); }
 .dashboard-tools { flex: none; }
@@ -98,7 +99,10 @@ button:disabled { cursor: default; }
 }
 .analytics-tile:is([data-kind=detail],[data-kind=aggregate],:only-child) { grid-column: 1/-1; }
 .analytics-tile:not([data-kind=detail],[data-kind=aggregate],[data-kind=kpi]):has(+ [data-kind=kpi]) { grid-column: span 4; }
+.analytics-tile[data-kind=kpi] { height: auto; min-height: 350px; grid-template-rows: auto minmax(128px,1fr) auto; }
 .analytics-tile[data-kind=kpi]:not(:only-child) { grid-column: span 2; }
+.analytics-tile[data-kind=kpi] .tile-header { flex-wrap: wrap; }
+.analytics-tile[data-kind=kpi] .tile-actions { margin-left: auto; }
 .analytics-tile:hover, .analytics-tile:focus-within { border-color: var(--accent-line); }
 .tile-header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
 .tile-title { gap: 11px; }
@@ -117,7 +121,7 @@ button:disabled { cursor: default; }
 }
 .tile-status::before { border-radius: 50%; }
 [data-state=attention] .tile-status { --series-color: var(--warning); }
-[data-state=ready] .tile-status { --series-color: var(--accent); }
+[data-state=ready] .tile-status { --series-color: var(--green); }
 .expand-hint { display: inline-flex; align-items: center; gap: 6px; }
 .expand-hint svg { width: 14px; }
 .tile-menu { position: relative; }
@@ -155,8 +159,15 @@ button:disabled { cursor: default; }
 .drill-mark { cursor: pointer; }
 .drill-mark:is(:hover,:focus-visible,[aria-pressed=true]) { background-color: var(--accent-bg); outline: 1px solid var(--accent); outline-offset: -1px; }
 svg .drill-mark:is(:hover,:focus-visible,[aria-pressed=true]) { filter: brightness(1.25); }
-.line-chart { width: 100%; flex: 1 0 152px; height: 180px; min-height: 152px; max-height: 240px; }
+/* Keep the axis gutters outside the plot so only data coordinates scale. */
+.line-plot { box-sizing: content-box; flex: 1 0 110px; max-height: 198px; padding: 14px 42px 28px 58px; }
+.line-chart { display: block; width: 100%; height: 100%; overflow: visible; }
 .line-chart text { font: 12px var(--font-sans); fill: var(--muted); }
+.line-axis { position: relative; margin-top: 6px; color: var(--muted); font-size: 12px; }
+.line-axis span {
+  position: absolute; transform: translateX(-50%); width: max-content;
+  max-width: min(82px, calc(var(--label-space) - 6px)); overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
 .chart-gridline { stroke: var(--line-strong); stroke-width: 1; }
 .donut-layout { display: flex; align-items: center; flex: none; gap: 14px; min-width: 0; }
 .donut-chart { flex: none; width: 46%; height: 200px; }
@@ -244,7 +255,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
 .viewer-status { display: block; text-wrap: balance; color: var(--muted); font-size: 12px; margin-top: 3px; }
 .expanded-chart-body { padding: 24px; }
 .expanded-chart-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
-.expanded-chart-body .line-chart { flex: none; height: min(52vh,450px); max-height: none; }
+.expanded-chart-body .line-plot { flex: none; height: clamp(110px,46dvh,408px); max-height: none; }
 .expanded-chart-body .donut-chart { height: min(50vh,400px); }
 .expanded-chart-body .donut-legend { max-height: 42vh; }
 .expanded-chart-body .bar-group { min-height: 44px; }
@@ -258,6 +269,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
 .filter-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; max-height: 12vh; overflow: auto; font-size: 12px; }
 .sql-dialog { width: min(1000px,calc(100vw - 28px)); max-height: calc(100dvh - 40px); }
 .sql-dialog[open] { display: grid; grid-template-rows: auto minmax(0,1fr); }
+.sql-dialog .ui-dialog__head .actions { display: flex; flex: none; }
 .sql-body { min-height: 0; overflow: auto; padding: 16px; }
 .sql-body pre { max-height: 60vh; overflow: auto; margin: 0; padding: 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); font: 12px/1.6 var(--font-mono); white-space: pre; }
 .query-notes { margin-top: 12px; color: var(--muted); font-size: 12px; }
@@ -270,7 +282,8 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .dashboard-library > header { gap: 6px; padding: 0; }
   .dashboard-library .model-link { display: none; }
   #dashboard-list { display: flex; gap: 6px; min-width: 0; }
-  .dashboard-link { flex: none; align-items: center; width: auto; margin: 0; padding: 7px 10px; }
+  .dashboard-link { flex: none; align-items: center; width: auto; max-width: 100%; margin: 0; padding: 7px 10px; }
+  .dashboard-link > span { min-width: 0; }
   .dashboard-link small { display: none; }
   .dashboard-link strong { max-width: 190px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 }
@@ -293,7 +306,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .slicer-panel > header .hint { display: block; margin-left: 0; }
   .tile-grid { display: flex; flex-direction: column; gap: 12px; }
   .analytics-tile { height: 362px; }
-  .analytics-tile[data-kind=kpi] { height: 240px; }
+  .analytics-tile[data-kind=kpi] { min-height: 240px; }
   .tile-header { padding: 10px; }
   .tile-title { gap: 7px; }
   .tile-actions { gap: 0; }
@@ -304,6 +317,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .editor-tabs { padding: 0 10px; flex-wrap: wrap; gap: 4px; }
   .editor-tabs .ui-button { font-size: 12px; }
   .tile-editor-body, .expanded-chart-body { padding: 12px; }
+  .ui-dialog__actions .error-message { flex-basis: 100%; }
   .tile-editor .ui-dialog__actions > .ui-button { flex: 1; }
   .field-output { grid-template-columns: minmax(0,1fr) minmax(115px,.6fr); }
   .field-output > .actions { grid-column: 1/-1; justify-content: end; }

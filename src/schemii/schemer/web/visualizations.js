@@ -227,40 +227,45 @@ function drawPlot(host, tile, result, view, options, series) {
     host.append(header, chart); return;
   }
   if (tile.kind === 'line') {
-    const width = compact ? Math.max(310, lines.axis.length * 34) : Math.max(680, lines.axis.length * 48), height = compact ? 200 : 450, pad = compact ? 45 : 68;
     const values = result.rows.flatMap(row => series.map(({ column }) => row[column])).filter(numeric).map(Number);
     const low = values.reduce((a, b) => Math.min(a, b), 0), high = values.reduce((a, b) => Math.max(a, b), 1), span = high - low || 1;
-    const chart = svg('svg', { viewBox: `0 0 ${width} ${height}`, preserveAspectRatio: 'none', class: 'line-chart', role: onDrill ? 'group' : 'img', 'aria-label': tile.title });
-    chart.style.minWidth = `${width}px`;
-    const x = index => lines.axis.length === 1 ? width / 2 : pad + index / (lines.axis.length - 1) * (width - pad * 2);
-    const y = n => height - pad - (n - low) / span * (height - pad * 2);
+    const chart = svg('svg', { class: 'line-chart', role: onDrill ? 'group' : 'img', 'aria-label': tile.title });
+    const axis = element('div', { className: 'line-axis' });
+    const plot = element('div', { className: 'line-plot' }, [chart, axis]);
+    const intervals = Math.max(0, lines.axis.length - 1);
+    plot.style.minWidth = `${intervals * (compact ? 34 : 48)}px`;
+    const x = index => intervals ? index / intervals * 100 : 50;
+    const y = n => (high - n) / span * 100;
     for (let i = 0; i <= 4; i++) {
-      const value = low + span * i / 4;
-      chart.append(svg('line', { x1: pad, x2: width - pad, y1: y(value), y2: y(value), class: 'chart-gridline' }));
-      const text = svg('text', { x: pad - 6, y: y(value) + 4, 'text-anchor': 'end' });
+      const value = low + span * i / 4, top = `${y(value)}%`;
+      chart.append(svg('line', { x1: 0, x2: '100%', y1: top, y2: top, class: 'chart-gridline' }));
+      const text = svg('text', { x: -6, y: top, dy: 4, 'text-anchor': 'end' });
       text.textContent = format(value).length > 6 ? value.toExponential(1) : format(value);
       chart.append(text);
     }
+    // Only paths need a scaled coordinate space. Labels and interactive points
+    // use percentages in the outer SVG, retaining their size at any aspect ratio.
+    const paths = svg('svg', { viewBox: '0 0 100 100', preserveAspectRatio: 'none', overflow: 'visible' });
+    chart.append(paths);
     lines.series.forEach(({ column, drill: measureIndex, points, label: name }, seriesIndex) => {
       const path = linePath(points, column, x, y);
-      chart.append(svg('path', { d: path, fill: 'none', stroke: barColor(seriesIndex), 'stroke-width': 2.5 }));
+      paths.append(svg('path', { d: path, fill: 'none', stroke: barColor(seriesIndex), 'stroke-width': 2.5, 'vector-effect': 'non-scaling-stroke' }));
       points.forEach(({ row, index }) => {
         if (!numeric(row[column])) return;
-        const point = svg('circle', { cx: x(index), cy: y(Number(row[column])), r: compact ? 4 : 6, fill: barColor(seriesIndex) });
+        const point = svg('circle', { cx: `${x(index)}%`, cy: `${y(Number(row[column]))}%`, r: compact ? 4 : 6, fill: barColor(seriesIndex) });
         const title = svg('title'); title.textContent = `${dimensionLabel(tile, row)} · ${name}: ${format(row[column])}`; point.append(title);
         chartMark(point, title.textContent, drill(row, measureIndex)); chart.append(point);
       });
     });
     const stride = Math.max(1, Math.ceil(lines.axis.length / (compact ? 4 : 6)));
+    axis.style.setProperty('--label-space', `${stride / Math.max(1, intervals) * 100}%`);
     lines.axis.forEach((value, index) => {
       if (index % stride !== 0) return;
-      const text = svg('text', { x: x(index), y: height - 17, 'text-anchor': 'middle' });
-      const limit = compact ? 9 : 15;
-      text.textContent = label(value).length <= limit ? label(value) : label(value).slice(0, limit - 1) + '…';
-      const title = svg('title'); title.textContent = label(value); text.append(title);
-      chart.append(text);
+      const tick = element('span', { text: label(value), title: label(value) });
+      tick.style.left = `${x(index)}%`;
+      axis.append(tick);
     });
-    host.append(legend, chart); return;
+    host.append(legend, plot); return;
   }
   if (tile.kind === 'donut') {
     const { column, drill: measureIndex } = series[0];
