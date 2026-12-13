@@ -153,10 +153,15 @@ test("Schemoo teaches the model starting object before preview outputs", async (
   await page.getByRole("button", { name: "Close model library" }).click();
   await page.locator("#quick-start-button").click();
   const dialog = page.getByRole("dialog", { name: "Welcome to Schemoo" });
-  await dialog.getByRole("button", { name: "Next" }).click();
+  const next = dialog.getByRole("button", { name: "Next" });
+  const primary = await next.evaluate(button => getComputedStyle(button).backgroundColor);
+  await expect(dialog.locator(".smq-create")).toHaveCSS("background-color", primary);
+  await next.click();
   await expect(dialog.locator(".quick-start-page:visible .smq-pane-model [data-quick-start-target='model-start']")).toBeVisible();
-  await dialog.getByRole("button", { name: "Next" }).click();
-  await dialog.getByRole("button", { name: "Next" }).click();
+  await next.click();
+  await expect(dialog.locator(".smq-apply")).toHaveCSS("background-color", primary);
+  await next.click();
+  await expect(dialog.locator(".smq-run")).toHaveCSS("background-color", primary);
   await expect(dialog.locator(".quick-start-page:visible .smq-pane-preview")).toContainText("Preview outputs");
   await expect(dialog.locator(".quick-start-page:visible .smq-pane-preview")).not.toContainText("Start from");
 });
