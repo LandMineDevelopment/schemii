@@ -50,6 +50,10 @@ from pathlib import Path
 import sys
 
 try:
+    from schemii.common.backends import TargetIdentity, TargetResource
+    from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+    from schemii.common.connections.operations import TargetBinding
+    from schemii.common.sqlite.reader import SnapshotReader
     from schemii.common.sqlite.snapshots import SnapshotRegistry, probe_sqlite
 
     root = Path(os.environ["SCHEMII_SQLITE_SNAPSHOT_ROOT"])
@@ -66,12 +70,31 @@ try:
         raise ValueError
     version = probe_sqlite()
     registry = SnapshotRegistry(root)
+    reader = SnapshotReader(registry)
     items = registry.list_snapshots()
     if not items:
         raise ValueError
+
+    def probe_snapshot(item):
+        # Only this one-off process constructs the diagnostic binding. Run
+        # the reader's fixed version query without creating profiles or grants.
+        binding = TargetBinding(
+            actor_id="image-preflight",
+            product="image-preflight",
+            identity=TargetIdentity(
+                resource=TargetResource("sqlite", (item.snapshot_id,), item.generation),
+                owner_id=SCHEMII_CONNECTION_OWNER_ID,
+                profile_id="image-preflight",
+                revision=1,
+                role=item.mode,
+            ),
+        )
+        digest = registry.fingerprint(item.snapshot_id, item.generation)
+        return reader.probe(lambda: binding, expected_sha256=digest)
+
     for item in items:
-        registry.validate(item.snapshot_id, item.generation)
-        registry.fingerprint(item.snapshot_id, item.generation)
+        if probe_snapshot(item) != version:
+            raise ValueError
 except Exception:
     sys.exit("SQLite feature, mount or snapshot validation failed")
 print(f"SQLite {version} read-only snapshot probe passed")

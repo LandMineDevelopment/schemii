@@ -269,6 +269,14 @@ def check_sqlite(path: Path) -> None:
             db.execute("PRAGMA trusted_schema").fetchone() == (0,),
             "SQLite 3.31 or later required",
         )
+        # Like the registry, reject trailing whole pages that integrity_check
+        # can ignore beyond the logical end of the database.
+        pages = db.execute("PRAGMA page_count").fetchone()
+        size = db.execute("PRAGMA page_size").fetchone()
+        require(
+            pages and size and pages[0] * size[0] == path.stat().st_size,
+            "snapshot page count does not match file size",
+        )
         require(
             db.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",),
             "snapshot failed integrity check",

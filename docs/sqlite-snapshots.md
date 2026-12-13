@@ -21,8 +21,11 @@ rollback-journal mode, close it and keep it unchanged during import. Never
 copy just the main file of an active database, discard a journal or strip WAL
 state to pass validation. Recover the source with its owner before exporting
 again. Use an absolute path to one regular file without hard links, up to 64 MiB.
-The helper checks the file identity, journal mode and sidecars, then runs
-integrity checking on a private copy. It never opens the original through SQLite.
+The helper checks the file identity, journal mode and sidecars. On a private
+copy it verifies that the page count times the page size matches the file size
+exactly, then checks database integrity. Even a full trailing page prevents
+publication and leaves the previous selection intact. The helper never opens
+the original through SQLite.
 
 ## Provision and enable
 
@@ -58,8 +61,11 @@ read-only at `/run/schemii/snapshots`, and sets `SCHEMII_SQLITE_SNAPSHOT_ROOT`
 only for that service. The application runs as UID/GID 10001 with the operator's
 primary group as a supplementary reader. SQLite scratch uses the application's
 existing shared 16 MiB `/tmp` memory filesystem. Before replacing a running app,
-the launcher probes the built image with its actual mounts and identity, checks
-the engine features and validates the registry. A failed probe stops the launch.
+the launcher probes the built image with its actual mounts and identity and
+validates the registry. For each selected generation, the reader installs its
+limits and authorizer on a pinned read-only connection and runs
+`SELECT sqlite_version()`. This check creates no profile or grant. A failed
+probe stops the launch.
 Resolve the reported prerequisite and keep the previous deployment intact.
 Wait for successful launcher health checks before relying on the new state.
 

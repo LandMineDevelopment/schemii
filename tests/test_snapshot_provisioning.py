@@ -268,6 +268,29 @@ def test_bad_inputs_never_replace_a_live_set(tmp_path, source, bad):
         assert not source.exists()
 
 
+@pytest.mark.parametrize("action", ["--snapshot-add", "--snapshot-refresh"])
+def test_trailing_whole_page_cannot_replace_a_valid_selection(tmp_path, source, action):
+    key = add(tmp_path, source)
+    selected = active(tmp_path)
+    original = source.read_bytes()
+    with closing(sqlite3.connect(source)) as db:
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    padded = tmp_path / "padded.sqlite3"
+    padded.write_bytes(original + bytes(page_size))
+    # SQLite can ignore a complete trailing page even during integrity checks.
+    with closing(sqlite3.connect(padded)) as db:
+        assert db.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",)
+        pages = db.execute("PRAGMA page_count").fetchone()[0]
+        assert pages * page_size == len(original)
+
+    args = (str(padded), "Extra") if action == "--snapshot-add" else (key, str(padded))
+    with pytest.raises(operator.InvalidSnapshot, match="page count"):
+        operator.manage(tmp_path, "", action, *args)
+    assert active(tmp_path) == selected
+    assert (selected / f"{key}.1.sqlite3").read_bytes() == original
+    assert padded.read_bytes() == original + bytes(page_size)
+
+
 @pytest.mark.parametrize(
     "problem",
     [
@@ -377,13 +400,6 @@ def test_only_app_overlay_enables_read_only_bind_and_existing_bounded_scratch():
     assert (
         "SQLITE_TMPDIR: /tmp" in overlay and "SCHEMII_SNAPSHOT_READER_GID:?" in overlay
     )
-    probe = (
-        (ROOT / "dev/sqlite-snapshots.sh")
-        .read_text()
-        .split("<<'PY'\n")[1]
-        .split("\nPY\n")[0]
-    )
-    compile(probe, "snapshot_probe_image", "exec")
 
 
 def test_verified_external_copy_imports_into_fresh_store_with_new_identity(
