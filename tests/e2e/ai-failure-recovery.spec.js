@@ -47,11 +47,17 @@ test('a failed tool keeps Stop available and stopping restores the drafted follo
 
 test('terminal failure unlocks Send even after a temporary progress-request failure', async ({ page, request }) => {
   const state = await fixture(page, request);
+  const status = page.locator('#ai-assistant-status');
+  const send = page.getByRole('button', { name: 'Send message' });
   await page.locator('#ai-assistant-input').fill('Continue from the failure');
+  // The initial snapshot also reads /stream. Interrupt only a subsequent progress poll.
+  await expect(status).toHaveText('Working');
+  await expect(send).toBeDisabled();
   state.breakPoll();
   await expect.poll(() => state.failedPolls()).toBe(1);
   state.fail();
-  await expect(page.locator('#ai-assistant-form button[type=submit]')).toBeEnabled();
+  await expect(status).toHaveText('Needs attention');
+  await expect(send).toBeEnabled();
   await expect(page.locator('#ai-assistant-input')).toHaveValue('Continue from the failure');
   await page.locator('#ai-assistant-input').press('Enter');
   await expect.poll(() => state.sent().length).toBe(1);
