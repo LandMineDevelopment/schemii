@@ -9,14 +9,64 @@ ${Array.from({ length: 32 }, (_, index) => `  detail_${String(index + 1).padStar
   CONSTRAINT qa_projects_long_identifier_check CHECK (very_long_column_identifier_that_must_wrap_in_the_mobile_review_without_changing_the_sql_text IS NOT NULL)
 );`;
 
-test("mobile migration review exposes complete readable SQL and keeps actions in place", async ({ page, request }) => {
+async function databaseWorkspace(request) {
   const response = await request.get("/api/v1/schemii/workspaces");
   expect(response.ok()).toBe(true);
   const { workspaces } = await response.json();
   const workspace = workspaces.find(item => item.database === "schemii_test" && item.namespace === "bookstore" && item.connectionId)
     || workspaces.find(item => item.connectionId && item.database && item.namespace);
   expect(workspace, "An existing database-backed workspace is required").toBeTruthy();
+  return workspace;
+}
 
+test("Compact migration review separates conflict paths and keeps rebuild guidance readable", async ({ page, request }) => {
+  const workspace = await databaseWorkspace(request);
+  const objectPath = "public.purchase_orders.transaction_reference";
+  const root = `**/api/v1/schemii/workspaces/${workspace.id}`;
+  await page.route(`${root}/migration-executions?*`, route => route.fulfill({ json: { executions: [] } }));
+  await page.route(`${root}/migration-plans`, route => route.fulfill({ json: {
+    id: "plan_conflict_fixture", status: "blocked", complete: false, applyCapable: false,
+    designRevision: 1, baselineRevision: 1, driftStatus: "none", expiresAt: "2030-12-01T00:00:00Z",
+    steps: [], blockingDifferences: [], warnings: [], externalChanges: [], columnTypeConversions: [],
+    conflicts: [{
+      id: "reference", category: "column_type", objectKind: "column", objectPath,
+      summary: "The saved design and PostgreSQL have different type definitions.",
+      baselineValue: "text", designValue: "varchar(30)", liveValue: "varchar(96)",
+      allowedResolutions: ["pull_live", "keep_design"],
+    }],
+    columnOrderRebuilds: [{
+      tableId: "orders", tableName: "purchase_orders", eligible: true, containsData: true, selected: false,
+      currentOrder: ["id", "transaction_reference", "date"], desiredOrder: ["id", "date", "transaction_reference"],
+    }],
+  } }));
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto(`/?workspace=${encodeURIComponent(workspace.id)}`);
+  await page.locator("#review-migration-button").click();
+  const body = page.locator("#migration-review-body");
+  const path = body.locator(".migration-conflict header code");
+  await expect(path).toHaveText(objectPath);
+  expect(await path.evaluate(node => {
+    const rect = node.getBoundingClientRect();
+    return [...node.parentElement.querySelectorAll(".migration-badge")].every(badge => {
+      const box = badge.getBoundingClientRect();
+      return box.right <= rect.left || box.bottom <= rect.top;
+    });
+  })).toBe(true);
+  expect(await body.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+  for (const selector of [".migration-conflict header code", ".migration-conflict-choices small", ".migration-rebuild-orders code"]) {
+    expect(await body.locator(selector).first().evaluate(node => parseFloat(getComputedStyle(node).fontSize))).toBeGreaterThanOrEqual(12);
+  }
+  await body.locator(".migration-rebuild-group.populated button").click();
+  const help = page.locator('[data-rebuild-help-kind="populated"]');
+  await expect(help.getByRole("button", { name: "Got it" })).toBeInViewport({ ratio: 0.99 });
+  const note = help.locator(".migration-rebuild-help-privacy");
+  await note.scrollIntoViewIfNeeded();
+  await expect(note).toBeInViewport();
+  expect(await note.evaluate(node => parseFloat(getComputedStyle(node).fontSize))).toBeGreaterThanOrEqual(12);
+});
+
+test("mobile migration review exposes complete readable SQL and keeps actions in place", async ({ page, request }) => {
+  const workspace = await databaseWorkspace(request);
   let planRequests = 0;
   const expression = "  lower(code)  ";
   const custom = { columnId: "code", strategy: "custom", expression: expression.trim() };

@@ -32,7 +32,10 @@ async function seedWorkspace(request, workspaceId) {
         tables: [{
           id: tableId,
           name: "draft_analysis_orders",
-          columns: [{ id: designId("column"), name: "id", dataType: "bigint", nullable: false }],
+          columns: [
+            { id: designId("column"), name: "id", dataType: "bigint", nullable: false },
+            { id: designId("column"), name: "reference", dataType: "text", nullable: false },
+          ],
           keys: [],
           checks: [],
           indexes: [],
@@ -493,6 +496,56 @@ for (const loadingPhase of ["initial snapshot", "readiness"]) {
     }
   });
 }
+
+test("Small design dialogs keep ordered columns, routine source and view lineage reachable", async ({ page, request }) => {
+  const workspace = await createWorkspace(request);
+  try {
+    await seedWorkspace(request, workspace.id);
+    const url = `/?workspace=${workspace.id}&layer=tables`;
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(url);
+    await page.locator("#create-index-button").click();
+    await page.locator('.table-column[data-column-name="id"]').click();
+    await page.locator('.table-column[data-column-name="reference"]').click();
+    await page.locator("#review-key-authoring").click();
+    const rows = page.locator("#design-index-columns .design-key-column");
+    await expect(rows).toHaveCount(2);
+    for (const size of [{ width: 390, height: 844 }, { width: 320, height: 568 }]) {
+      await page.setViewportSize(size);
+      await rows.last().scrollIntoViewIfNeeded();
+      await expect(rows.last()).toBeInViewport({ ratio: 0.99 });
+      const ordered = page.locator("#design-index-dialog .design-key-columns");
+      expect(await ordered.evaluate(node => node.scrollHeight - node.clientHeight)).toBeLessThanOrEqual(1);
+    }
+    await rows.last().locator("[data-sort-handle]").press("ArrowUp");
+    await expect(rows.first().locator("strong")).toHaveText("reference");
+
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.goto(url);
+    await page.locator("#functions-button").click();
+    await page.locator("#create-function-button").click();
+    await expect(page.locator("#design-routine-definition")).toBeInViewport({ ratio: 0.99 });
+    await expect(page.locator("#design-routine-preview-title")).toBeInViewport({ ratio: 0.99 });
+
+    await page.setViewportSize({ width: 690, height: 640 });
+    await page.goto(`/?workspace=${workspace.id}&layer=views`);
+    await page.locator("#create-view-tool").click();
+    await page.locator("#design-view-name").fill("order_references");
+    await page.locator("#design-view-definition").fill("SELECT id, reference FROM draft_analysis_orders");
+    const body = page.locator(".design-view-body");
+    const output = body.locator(".query-step-output strong").last();
+    await expect(output).toHaveText("reference");
+    for (const width of [690, 320]) {
+      await page.setViewportSize({ width, height: 640 });
+      await output.scrollIntoViewIfNeeded();
+      await expect(output).toBeInViewport({ ratio: 0.99 });
+      expect(await body.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+      expect(await output.evaluate(node => parseFloat(getComputedStyle(node).fontSize))).toBeGreaterThanOrEqual(12);
+    }
+  } finally {
+    await deleteWorkspace(request, workspace.id);
+  }
+});
 
 test("Explorer handles Escape before a pending key selection", async ({ page, request }) => {
   const workspace = await createWorkspace(request);
