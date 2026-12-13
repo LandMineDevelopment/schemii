@@ -26,7 +26,7 @@ function sourceDomain(condition, draft) {
 }
 const note = text => element("p", { className: "mf-help", text });
 function action(icon, label, callback) {
-  const button = createIconButton({ icon, label, className: "ui-button icon-only" });
+  const button = createIconButton({ icon, label });
   button.addEventListener("click", callback);
   return button;
 }

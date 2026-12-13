@@ -30,6 +30,53 @@ test('shared sign-in palette keeps the brand, keyboard focus and primary action 
   await expect(submit).toHaveCSS('background-color', 'rgb(26, 32, 41)');
 });
 
+test('workspace layer switch keeps equal, unclipped targets and a visible selection', async ({ page }) => {
+  await page.goto('/');
+  const layers = page.getByRole('navigation', { name: 'Workspace layer' });
+  const buttons = layers.getByRole('button');
+  await expect(buttons).toHaveText(['Tables', 'Views', 'SQL']);
+  await expect(layers.locator('svg')).toHaveCount(3);
+  for (const width of [1280, 791, 390, 320]) {
+    await page.setViewportSize({ width, height: 660 });
+    const sizes = await buttons.evaluateAll(items => items.map(item => {
+      const { top, width, height } = item.getBoundingClientRect();
+      return { top, width, height, clipped: item.scrollWidth > item.clientWidth };
+    }));
+    for (const size of sizes) {
+      expect(size.top).toBe(sizes[0].top);
+      expect(Math.abs(size.width - sizes[0].width)).toBeLessThan(1);
+      expect(size.height).toBeGreaterThanOrEqual(width <= 390 ? 40 : 34);
+      expect(size.clipped).toBe(false);
+    }
+    await expect(layers).toBeInViewport({ ratio: 1 });
+  }
+  const views = layers.getByRole('button', { name: 'Views' });
+  await views.press('Enter');
+  await expect(views).toBeFocused();
+  await expect(views).toHaveCSS('outline-style', 'solid');
+  await expect(layers.getByRole('button', { pressed: true })).toHaveText('Views');
+  await expect(views).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+});
+
+test('workspace actions align icons and keep each command reachable at phone width', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.goto('/');
+  const trigger = page.locator('summary[aria-label="Workspace actions"]');
+  await trigger.click();
+  const menu = page.locator('#workspace-file-actions');
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  await expect(menu.getByRole('button')).toHaveCount(5);
+  const icons = menu.locator('button > svg');
+  await expect(icons).toHaveCount(5);
+  const offsets = await icons.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().left));
+  expect(Math.max(...offsets) - Math.min(...offsets)).toBeLessThan(1);
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+  await page.setViewportSize({ width: 1280, height: 760 });
+  await expect(page.locator('.top-actions > #save-layout-button')).toBeVisible();
+  await expect(menu.locator('button')).toHaveCount(2);
+});
+
 test('icon-only controls remain legible before JavaScript hydration', async ({ browser }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop-chromium', 'One script-free context covers desktop and narrow layouts.');
   const baseURL = testInfo.project.use.baseURL;

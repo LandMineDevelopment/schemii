@@ -85,7 +85,7 @@ export function editButton(label, action) {
 }
 
 export function editorTabs(form, content, definitions, selected, onActivate) {
-  const bar = el('div', { className: 'admin-detail-tabs', attrs: { role: 'tablist', 'aria-label': 'Editor sections' } });
+  const bar = el('div', { className: 'admin-detail-tabs ui-segmented', attrs: { role: 'tablist', 'aria-label': 'Editor sections' } });
   const panels = definitions.map(([id, title, nodes]) => {
     const panel = el('div', { attrs: { role: 'tabpanel', id: `admin-panel-${id}`, 'aria-labelledby': `admin-tab-${id}` } }, nodes);
     const tab = button(title, () => activate(id));

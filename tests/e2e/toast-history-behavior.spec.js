@@ -99,13 +99,13 @@ test("visible status toasts leave desktop and mobile tools clear and clickable",
     };
   });
   const geometryEvidence = JSON.stringify(geometry, null, 2);
-  expect(geometry.visibleTools.map(({ name }) => name), geometryEvidence).toEqual(expect.arrayContaining(["Views", "Help"]));
+  expect(geometry.visibleTools.map(({ name }) => name), geometryEvidence).toEqual(expect.arrayContaining(["Views", "quick-start-button"]));
   expect(geometry.withinViewport, geometryEvidence).toBe(true);
   expect(geometry.overlappingTools, geometryEvidence).toEqual([]);
   await page.getByRole("button", { name: "Views", exact: true }).click();
   await expect(page.getByRole("button", { name: "Views", exact: true })).toHaveAttribute("aria-pressed", "true");
-  await page.locator('summary[aria-label="Help"]').click();
-  await expect(page.getByRole("button", { name: "Quick start guide", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Quick start guide", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Welcome to Schemii" })).toBeVisible();
   await expect(toast).toBeVisible();
 });
 

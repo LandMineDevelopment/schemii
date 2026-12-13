@@ -8,7 +8,7 @@ import { draftExplore } from "./model-state.js";
 import { previewState, reconcilePreview, samePreview } from "./preview-state.js";
 
 function icon(name, label, callback) {
-  const button = createIconButton({ icon: name, label, className: "ui-button" });
+  const button = createIconButton({ icon: name, label });
   button.onclick = callback; return button;
 }
 

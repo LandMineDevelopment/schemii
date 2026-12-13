@@ -461,6 +461,20 @@ const working = (text, revision = 1) => ({
   messages: [{ id: "m", role: "assistant", text, transient: true }],
 });
 
+for (const status of ["working", "waiting_approval"]) {
+  test(`the composer owns the only Stop button while ${status}`, async t => {
+    const f = await fixture(t, { chatRead: () => ({
+      ...working("Reviewing"), status, progress: { turnId: "turn", state: status },
+    }) });
+    const stops = f.document.body.querySelectorAll("button").filter(node => node.dataset.uiIcon === "stop");
+    assert.equal(stops.length, 1);
+    assert.ok(f.document.body.querySelector(".model-ai-composer").contains(stops[0]));
+    assert.equal(stops[0].hidden, false);
+    assert.equal(stops[0].disabled, false);
+    assert.equal(f.button("Send").hidden, true);
+  });
+}
+
 for (const [first, revision, reversed] of [
   ["settings", 1, true], ["poll", 1, true], ["poll", 2, true],
   ["settings", 2, false], ["poll", 1, false],

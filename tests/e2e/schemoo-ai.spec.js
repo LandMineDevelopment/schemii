@@ -275,7 +275,8 @@ test("shared activity respects reduced motion without hiding work status", async
   await expect(page.locator(".ai-run-indicator").first()).toHaveCSS("animation-name", "none");
   await expect(page.locator(".ai-run-title")).toHaveCSS("animation-name", "none");
   await expect(page.locator(".ai-run-step.running")).toContainText("Writing response");
-  await page.getByRole("button", { name: "Stop assistant turn", exact: true }).click();
+  await expect(page.locator(".model-ai").getByRole("button", { name: /^Stop\b/ })).toHaveCount(1);
+  await page.locator(".model-ai-composer").getByRole("button", { name: "Stop", exact: true }).click();
   await expect(page.locator(".ai-run.cancelled")).toBeVisible();
 });
 

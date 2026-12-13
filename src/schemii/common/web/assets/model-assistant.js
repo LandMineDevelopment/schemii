@@ -13,7 +13,7 @@ import { nearBottom, placeTurnActivity } from "./ai-timeline.js";
 const active = chat => ["working", "waiting_approval"].includes(chat?.status);
 const el = (tag, text, className) => element(tag, { text, className });
 function button(label, action, icon) {
-  const node = icon ? createIconButton({ icon, label, className: "ui-button" }) : element("button", { type: "button", text: label, className: "ui-button" });
+  const node = icon ? createIconButton({ icon, label }) : element("button", { type: "button", text: label, className: "ui-button" });
   node.onclick = action;
   return node;
 }
@@ -50,7 +50,7 @@ export function createProductAssistant({
   const messages = element("div", { className: "model-ai-messages", attrs: { role: "log", "aria-label": "Conversation", "aria-live": "polite" } });
   const scroll = element("div", { className: "model-ai-scroll" }, [messages]);
   const input = element("textarea", { attrs: { rows: 3, placeholder: `Ask about this ${subjectLabel} or describe a change…`, "aria-label": `Message to ${title.toLowerCase()}` } });
-  const send = createIconButton({ icon: "later", label: "Send", className: "ui-button primary" });
+  const send = createIconButton({ icon: "later", label: "Send", className: "primary" });
   send.type = "submit";
   const cancel = button("Stop", () => void act("cancel", {}), "stop");
   const settingsButton = button("Assistant settings", () => void showSettings(), "settings");
@@ -86,6 +86,7 @@ export function createProductAssistant({
   const settingsBody = el("div", "", "model-ai-settings"), settingsStatus = element("p", { attrs: { role: "status" } });
   const providers = el("div", "", "model-ai-providers"), permissionList = el("div", "", "model-ai-permissions");
   const saveSettings = button("Save settings", () => void persistSettings());
+  saveSettings.classList.add("primary");
   settingsBody.append(element("label", { className: "model-ai-reasoning" }, [el("span", "Reasoning level"), settingsReasoning]), el("p", "Higher levels can take longer. Model default keeps the provider’s default behavior.", "model-ai-muted"), el("h3", "Providers"), providers, el("h3", "Action permissions"), el("p", "Permissions apply to this conversation and become defaults for new conversations.", "model-ai-muted"), permissionList, settingsStatus, saveSettings);
   settingsDialog.append(settingsBody);
   const historyBody = el("div", "", "model-ai-history"); historyDialog.append(historyBody);
@@ -183,7 +184,10 @@ export function createProductAssistant({
       if (!activityRun || activityRun.state !== "working") activityRun = { turnId: chat.turnId, startedAt: Date.now(), state: "working" };
       activityRun.stages = [{ label: chat?.stream ? "Writing response" : "Waiting for model response", state: "running" }];
     } else activityRun = null;
-    if (activityRun) activityCard = renderAiActivity(activityRun, { existing: activityCard, workingLabel: `Working with this ${subjectLabel}`, onStop: () => void act("cancel", {}) });
+    if (activityRun) activityCard = renderAiActivity(activityRun, {
+      existing: activityCard, workingLabel: `Working with this ${subjectLabel}`,
+      showStop: false, // The composer owns Stop, even when the tracker is collapsed.
+    });
     if (opened && !document.hidden && activityRun?.state === "working") {
       if (!elapsedTimer) elapsedTimer = setInterval(() => updateElapsed(activityCard, activityRun), 1000);
     } else { clearInterval(elapsedTimer); elapsedTimer = null; }
@@ -730,6 +734,7 @@ export function createProductAssistant({
             remove.disabled = false;
           }
         }, "delete");
+        remove.classList.add("danger");
         historyBody.append(element("article", {}, [element("div", {}, [openChat, el("small", `${item.aiModelId || ""}${item.id === chat?.id ? " · Current" : ""}${item.updatedAt ? ` · ${new Date(item.updatedAt).toLocaleString()}` : ""}`)]), remove]));
       }
       if (!historyBody.children.length) historyBody.append(el("p", `No saved conversations for this ${subjectLabel} yet.`));

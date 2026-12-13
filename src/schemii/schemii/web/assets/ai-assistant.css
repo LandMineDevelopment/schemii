@@ -65,12 +65,10 @@
 .ai-history-open strong { overflow: hidden; color: var(--text); font: 700 13px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .ai-history-open span { color: var(--muted); font-size: var(--ui-type-helper); }
 .ai-history-current { min-width: 45px; color: var(--accent); font-size: var(--ui-type-helper); font-weight: 800; letter-spacing: .08em; }
-.ai-history-item .ui-icon-button { width: 31px; height: 31px; }
-.ai-history-item .ui-icon-button.danger { color: var(--danger); }
 .ai-history-rename-form { display: grid; width: 100%; grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 7px; }
-.ai-history-rename-form input { min-width: 0; height: 35px; padding: 0 9px; color: var(--text); background: var(--canvas); border: 1px solid var(--accent); border-radius: 6px; outline: 0; font: 12px var(--font-mono); }
+.ai-history-rename-form input { min-width: 0; height: var(--control-size); padding: 0 9px; color: var(--text); background: var(--canvas); border: 1px solid var(--accent); border-radius: var(--radius-sm); outline: 0; font: 12px var(--font-mono); }
+.ai-history-rename-form .ui-icon-button { --icon-size: var(--control-size); }
 .ai-history-rename-form input:focus { box-shadow: var(--focus); }
-.ai-history-rename-form .ui-icon-button { width: 34px; height: 34px; }
 
 .ai-proposal-review { min-height: 0; padding: 18px 20px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .ai-proposal-review__content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; overflow-wrap: anywhere; }

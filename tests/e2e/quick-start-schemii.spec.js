@@ -3,7 +3,6 @@ import { expect, test } from "@playwright/test";
 test("Schemii relationship stays attached and the migration changes can be inspected", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/");
-  await page.locator('summary[aria-label="Help"]').click();
   await page.getByRole("button", { name: "Quick start guide" }).click();
   const dialog = page.getByRole("dialog", { name: "Welcome to Schemii" });
 

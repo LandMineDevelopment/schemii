@@ -115,7 +115,6 @@ export async function loadAdministration(main, account, updateNavigation) {
 
   function editor(title, description, returnTo, saveLabel, onSave) {
     page(title, description);
-    body.prepend(button('Back', () => go(returnTo), false, 'earlier'));
     const form = el('form', { className: 'admin-detail-form' });
     const content = el('div', { className: 'admin-detail-content' });
     const status = el('span', { text: 'No unsaved changes', attrs: { role: 'status' } });

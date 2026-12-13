@@ -91,7 +91,7 @@ export async function openModelLibrary(onOpen, options = {}) {
 
     function modelRow(model) {
       const button = element("button", { type: "button", className: "model-option" }, [element("strong", { text: model.name }), element("small", { text: `${model.database}.${model.namespace} · revision ${model.revision}` })]);
-      const remove = createIconButton({ icon: "delete", label: `Delete model ${model.name}`, className: "model-option-delete" });
+      const remove = createIconButton({ icon: "delete", label: `Delete model ${model.name}`, className: "model-option-delete danger" });
       remove.title = `Delete model ${model.name}`;
       const duplicate = createIconButton({ icon: "copy", label: `Duplicate model ${model.name}`, className: "model-option-copy" });
       const refreshRow = () => {

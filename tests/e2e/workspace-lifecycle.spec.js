@@ -134,6 +134,8 @@ test("detached design never loads Console data in the background", async ({ page
   await page.getByRole("button", { name: "SQL", exact: true }).click();
   await expect(page.locator("#sql-editor-status")).toHaveText("A database-backed workspace is required to run SQL.");
   await expect(page.locator("#sql-editor-status")).toBeVisible();
+  await page.getByRole("textbox", { name: "Unsaved SQL draft" }).fill("SELECT 1;");
+  await expect(page.getByRole("button", { name: "Save current query" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Run current statement" })).toBeDisabled();
   expect(consoleRequests.filter(url => url.includes(`/workspaces/${workspaceId}/console/`))).toEqual([]);
 });
@@ -216,6 +218,10 @@ test("detached workspace survives navigation and keeps its table/view surfaces a
   await expect(detail.locator(".query-story h2")).toHaveText(viewName);
   await expect(detail.locator(".query-sql-panel")).toBeVisible();
   await expect(detail.locator(".query-story-loading")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "PostgreSQL connections" })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: /^Create( view)?$/ })).toHaveCount(1);
+  const removeView = detail.getByRole("button", { name: `Delete ${viewName}`, exact: true });
+  await expect(removeView).toBeEnabled();
 
   await page.evaluate(() => {
     const detailNode = document.querySelector("#view-detail");
@@ -245,13 +251,20 @@ test("detached workspace survives navigation and keeps its table/view surfaces a
     response.request().method() === "GET"
       && response.url().endsWith(`${API_ROOT}/${workspaceId}/design/snapshot`)
   ));
-  await page.locator("#refresh-views-button").click();
+  const actions = page.locator('summary[aria-label="Workspace actions"]');
+  if (await actions.isVisible()) await actions.click();
+  await page.getByRole("button", { name: "Refresh saved design" }).click();
   const pausedRoute = await designRequestPaused;
-  await expect(detail.locator(".query-story h2")).toHaveText(viewName);
-  await expect(detail.locator(".query-sql-panel")).toBeVisible();
-  await pausedRoute.continue();
+  try {
+    await expect(detail.locator(".query-story h2")).toHaveText(viewName);
+    await expect(detail.locator(".query-sql-panel")).toBeVisible();
+    await expect(removeView).toBeDisabled();
+  } finally {
+    await pausedRoute.continue();
+  }
 
   expect((await designResponse).ok()).toBe(true);
+  await expect(removeView).toBeEnabled();
   await expect(detail.locator(".query-story h2")).toHaveText(viewName);
   await expect.poll(() => page.evaluate(() => window.__schemiiE2eBlankViewSeen)).toBe(false);
   expect(new URL(page.url()).searchParams.get("view")).toBe(viewName);

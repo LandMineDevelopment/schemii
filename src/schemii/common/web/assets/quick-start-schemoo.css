@@ -35,7 +35,7 @@
 .quick-start-scene--schemoo .smq-canvas-help { position: absolute; bottom: 7px; left: 8px; padding: 4px 6px; border-radius: 4px; color: #778597; background: #101821dc; font-size: 6px; }
 .quick-start-scene--schemoo .smq-inspector, .quick-start-scene--schemoo .smq-table-inspector { position: relative; z-index: 2; display: flex; width: 35%; flex: none; flex-direction: column; min-width: 0; border-left: 1px solid #364252; background: #151b24; }
 .quick-start-scene--schemoo .smq-inspector-header { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 3px; min-height: 34px; padding: 4px; border-bottom: 1px solid #313b48; }
-.quick-start-scene--schemoo .smq-inspector-header nav { display: flex; gap: 3px; min-width: 0; }
+.quick-start-scene--schemoo .smq-inspector-header strong { color: var(--purple); font-size: 10px; }
 .quick-start-scene--schemoo .smq-tab { min-height: 23px; padding: 3px 6px; border: 1px solid #3b4554; border-radius: 4px; background: #1b2430; }
 .quick-start-scene--schemoo .smq-inspector-header .smq-icon { width: 21px; height: 21px; padding: 3px; }
 .quick-start-scene--schemoo .smq-pane { min-height: 0; padding: 9px; overflow: hidden; color: #aeb9c7; }

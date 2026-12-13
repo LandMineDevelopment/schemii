@@ -11,7 +11,7 @@ export function updateElapsed(card, run) {
 }
 
 /** One tracker per turn. Timer ticks never rebuild steps or the Stop button. */
-export function renderAiActivity(run, { existing, workingLabel = "Working with this workspace", onStop } = {}) {
+export function renderAiActivity(run, { existing, workingLabel = "Working with this workspace", showStop = true } = {}) {
   const card = existing || element("details");
   if (!existing) {
     card.open = true;
@@ -45,10 +45,9 @@ export function renderAiActivity(run, { existing, workingLabel = "Working with t
   }
   while (steps.children.length > stages.length) steps.children[stages.length].remove();
   let stop = card.querySelector(".ai-run-stop");
-  if (running && run.turnId) {
+  if (showStop && running && run.turnId) {
     if (!stop) {
       stop = createIconButton({ icon: "stop", label: "Stop assistant turn", className: "ai-run-stop" });
-      if (onStop) stop.onclick = onStop;
       card.append(stop);
     }
     stop.dataset.cancelTurn = run.turnId;

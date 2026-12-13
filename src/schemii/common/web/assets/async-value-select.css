@@ -2,6 +2,7 @@
 .ui-async-value-select__chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 7px; }
 .ui-async-value-select__chip {
   max-width: 100%;
+  min-height: var(--compact-size);
   padding: 5px 9px;
   border: 1px solid var(--accent-line);
   border-radius: var(--radius-sm);

@@ -16,14 +16,14 @@ const topbar = (name = 'Choose a model', target = 'Choose a saved model or creat
   </div></header>`;
 const toolbar = (status = 'Choose a model', runTarget = '', queryTarget = '') => `
   <footer class="smq-toolbar"><div class="smq-tools">
-    ${tab('Model')}${tab('Filters')}${tab('Explore')}${tab('SQL', queryTarget)}
+    ${tab('Model', 'model-tab')}${tab('Filters', 'filters-tab')}${tab('Explore', 'preview-tab')}${tab('SQL', queryTarget)}
   </div><span class="smq-draft-status">${status}</span>
   <button class="smq-primary smq-run" type="button"${runTarget ? ` data-quick-start-target="${runTarget}"` : ''}>${icon('run')} Run preview</button></footer>`;
 const graph = (nodeTarget = '') => `<div class="smq-canvas"><span class="smq-graph-status">2 model objects · 1 connection</span>
   <div class="smq-graph-line"></div><div class="smq-node smq-node-orders"${nodeTarget ? ` data-quick-start-target="${nodeTarget}"` : ''}><b>orders</b><span>id <em>bigint</em></span><span>customer_id <em>bigint</em></span><span>status <em>text</em></span></div>
   <div class="smq-node smq-node-customers"><b>customers</b><span>id <em>bigint</em></span><span>full_name <em>text</em></span></div>
   <small class="smq-canvas-help">Drag background to pan · click a connection to edit</small></div>`;
-const inspectorTabs = target => `<header class="smq-inspector-header"><nav>${tab('Model', target === 'model' ? 'model-tab' : '')}${tab('Filters', target === 'filters' ? 'filters-tab' : '')}${tab('Explore', target === 'preview' ? 'preview-tab' : '')}</nav>${iconButton('close', 'Close inspector')}</header>`;
+const inspectorHeader = title => `<header class="smq-inspector-header"><strong>${title}</strong>${iconButton('close', 'Close inspector')}</header>`;
 
 const createScene = `<div class="smq-stage smq-stage-create">
   ${topbar()}<div class="smq-workbench smq-empty"><div class="smq-empty-note">Choose a saved model or create one</div><div class="smq-created-graph">${graph()}</div></div>${toolbar()}
@@ -42,7 +42,7 @@ const createScene = `<div class="smq-stage smq-stage-create">
 const modelScene = `<div class="smq-stage smq-stage-model">
   ${topbar('Orders model', 'Bookstore DB · schemii_test.bookstore')}
   <div class="smq-workbench">${graph('orders-node')}
-    <aside class="smq-inspector">${inspectorTabs('model')}
+    <aside class="smq-inspector">${inspectorHeader('Model')}
       <div class="smq-pane smq-pane-model"><div class="smq-model-start"><strong>Starting object</strong><label>Start from<span class="smq-input smq-select smq-model-root" data-quick-start-target="model-start"><i>customers</i><b>orders</b></span></label></div><p>Choose the starting table and relationship paths here.</p><section><strong>Connections <em>1</em></strong><small>Toggle each connection independently.</small><div class="smq-connection-row"><span class="smq-connection-toggle" data-quick-start-target="connection-toggle">✓</span><span>orders.customer_id → customers.id</span></div></section></div>
     </aside>
     <aside class="smq-table-inspector"><header><small>MODEL TABLE</small><strong>orders</strong>${iconButton('close', 'Close table inspector')}</header>
@@ -53,7 +53,7 @@ const modelScene = `<div class="smq-stage smq-stage-model">
 const filterScene = `<div class="smq-stage smq-stage-filter">
   ${topbar('Orders model', 'Bookstore DB · schemii_test.bookstore')}
   <div class="smq-workbench">${graph()}
-    <aside class="smq-inspector">${inspectorTabs('filters')}
+    <aside class="smq-inspector">${inspectorHeader('Filters')}
       <div class="smq-pane smq-pane-model"><p>Choose the starting table and relationship paths here.</p><section><strong>Connections · 1</strong></section></div>
       <div class="smq-pane smq-pane-filters"><p>Author reusable model rules here. Supply parameter values in Explore.</p><h3>Model filters</h3><p class="smq-no-filter">No model filters yet. Add a fixed rule or a report parameter.</p><div class="smq-filter-card"><strong>Active orders</strong><small>Required · orders.status is not null</small></div><button class="smq-primary" type="button" data-quick-start-target="add-filter">Add model filter</button></div>
     </aside>
@@ -67,7 +67,7 @@ const filterScene = `<div class="smq-stage smq-stage-filter">
 const previewScene = `<div class="smq-stage smq-stage-preview">
   ${topbar('Orders model', 'Bookstore DB · schemii_test.bookstore')}
   <div class="smq-workbench smq-preview-workbench">${graph()}
-    <aside class="smq-inspector">${inspectorTabs('preview')}
+    <aside class="smq-inspector">${inspectorHeader('Explore')}
       <div class="smq-pane smq-pane-model"><p>Choose the starting table and relationship paths here.</p><section><strong>Connections · 1</strong></section></div>
       <div class="smq-pane smq-pane-preview"><div class="smq-preview-scroll"><div class="smq-preview-context"><strong>Working preview</strong><small>Query choices only</small></div><span class="smq-input smq-select smq-preview-root">orders</span>
         <h3>Preview outputs <em class="smq-output-count">1</em></h3><p>Imported previews keep their initial output until you remove it.</p>

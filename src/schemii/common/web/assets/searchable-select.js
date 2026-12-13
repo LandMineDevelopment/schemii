@@ -118,7 +118,6 @@ export function createSearchableSelect({
   toggle.className = "ui-searchable-select__toggle";
   toggle.setAttribute("aria-label", `Show ${label.toLocaleLowerCase()} options`);
   toggle.setAttribute("aria-controls", listId);
-  toggle.textContent = "⌄";
 
   const list = documentRef.createElement("div");
   list.id = listId;

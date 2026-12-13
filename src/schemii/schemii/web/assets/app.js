@@ -101,6 +101,7 @@ const elements = {
   refreshCatalogButton: byId("refresh-catalog-button"),
   saveLayoutButton: byId("save-layout-button"),
   downloadCatalogButton: byId("download-catalog-button"),
+  downloadCatalogLabel: byId("download-catalog-label"),
   exportDesignSqlButton: byId("export-design-sql-button"),
   mainLayout: byId("main-layout"),
   toolRail: byId("tool-rail"),
@@ -171,12 +172,8 @@ const elements = {
   viewsList: byId("views-list"),
   viewsSearch: byId("views-search"),
   viewDetail: byId("view-detail"),
-  refreshViewsButton: byId("refresh-views-button"),
-  createViewButton: byId("create-view-button"),
   browseViewsTool: byId("browse-views-tool"),
   createViewTool: byId("create-view-tool"),
-  refreshViewsTool: byId("refresh-views-tool"),
-  deleteViewTool: byId("delete-view-tool"),
   viewsSourceLabel: byId("views-source-label"),
   sqlDraft: byId("sql-draft"),
   newSqlDraftButton: byId("new-sql-draft-button"),
@@ -204,7 +201,6 @@ const elements = {
   sqlResultTabs: byId("sql-result-tabs"),
   sqlQueryDrawer: byId("sql-query-drawer"),
   closeSqlQueryDrawer: byId("close-sql-query-drawer"),
-  saveQueryDrawerButton: byId("save-query-drawer-button"),
   sqlSavedQueries: byId("sql-saved-queries"),
   sqlQueryHistory: byId("sql-query-history"),
   sqlHistoryCount: byId("sql-history-count"),
@@ -390,7 +386,6 @@ const elements = {
   undoDesignButton: byId("undo-design-button"),
   redoDesignButton: byId("redo-design-button"),
   resetDesignButton: byId("reset-design-button"),
-  postgresButton: byId("postgres-button"),
   unavailableDialog: byId("unavailable-dialog"),
   unavailableTitle: byId("unavailable-title"),
   unavailableDescription: byId("unavailable-description"),
@@ -629,7 +624,7 @@ const sqlConsole = createSqlConsole({
   savedQueries: elements.sqlSavedQueries,
   queryHistory: elements.sqlQueryHistory,
   historyCount: elements.sqlHistoryCount,
-  saveQueryButtons: [elements.saveQueryTool, elements.saveQueryDrawerButton],
+  saveQueryButton: elements.saveQueryTool,
   saveDialog: elements.sqlSaveDialog,
   saveForm: elements.sqlSaveForm,
   saveName: elements.sqlSaveName,
@@ -1028,7 +1023,6 @@ function updateDesignControls() {
   const designWorkspace = isDesignWorkspace();
   const busy = state.catalogLoading || state.designSubmitting || state.historySubmitting || state.layoutConflict || tableEditor.hasDraft;
   const selected = selectedDesignTable();
-  const selectedView = selectedDesignView();
   const hasTargetKey = state.design?.content.tables.some(table => (
     table.keys.some(key => key.kind === "primary" || key.kind === "unique")
   ));
@@ -1046,14 +1040,9 @@ function updateDesignControls() {
   elements.createIndexButton.setAttribute("aria-pressed", authoring.indexAuthoring ? "true" : "false");
   elements.createIndexButton.dataset.uiTooltip = authoring.indexAuthoring ? "Cancel index selection" : "Create index";
   elements.deleteTableButton.disabled = !selected || busy;
-  elements.createViewButton.disabled = !designWorkspace || busy;
   elements.browseViewsTool.disabled = !designWorkspace || state.catalogLoading;
   elements.createViewTool.disabled = !designWorkspace || busy;
-  elements.refreshViewsTool.disabled = !designWorkspace || state.catalogLoading;
-  elements.deleteViewTool.disabled = !selectedView || busy;
-  const deleteViewLabel = selectedView ? `Delete view ${selectedView.name}` : "Delete selected view";
-  elements.deleteViewTool.setAttribute("aria-label", deleteViewLabel);
-  elements.deleteViewTool.dataset.uiTooltip = deleteViewLabel;
+  updateViewActions();
   elements.createFunctionButton.disabled = !designWorkspace || busy;
   elements.typesButton.disabled = !designWorkspace || busy;
   elements.createTypeButton.disabled = !designWorkspace || busy;
@@ -1240,13 +1229,11 @@ function updateHeader() {
     || workspaceOperations.isMutating();
   elements.refreshCatalogButton.dataset.uiTooltip = designWorkspace ? "Refresh saved design" : "Refresh live catalog";
   elements.refreshCatalogButton.setAttribute("aria-label", elements.refreshCatalogButton.dataset.uiTooltip);
-  elements.refreshViewsButton.disabled = state.catalogLoading;
-  elements.createViewButton.disabled = !designWorkspace || state.catalogLoading || state.designSubmitting || state.layoutConflict;
   elements.reloadConflictButton.disabled = state.catalogLoading;
   elements.applyConnectionLayoutButton.disabled = state.catalogLoading;
   updateDesignControls();
   tableEditor.updateActions();
-  elements.downloadCatalogButton.textContent = designWorkspace ? "Download desired design JSON" : "Download live catalog JSON";
+  elements.downloadCatalogLabel.textContent = designWorkspace ? "Download desired design JSON" : "Download live catalog JSON";
   elements.exportDesignSqlButton.disabled = !designWorkspace || !state.design || state.catalogLoading;
   elements.reviewMigrationButton.disabled = !migrationReview.available()
     || state.catalogLoading
@@ -1293,7 +1280,7 @@ function renderCatalogState() {
   }
   if (!state.activeWorkspace) {
     const card = stateCard("WS", "Open a schema workspace", "Create a local design or create an editable workspace from PostgreSQL.", "Open workspaces", openWorkspaces);
-    const connectionAction = element("button", { className: "ui-button compact", type: "button", text: "Manage connections" });
+    const connectionAction = element("button", { className: "ui-button", type: "button", text: "Manage connections" });
     connectionAction.addEventListener("click", openConnections);
     card.append(connectionAction);
     elements.catalogState.append(card);
@@ -2328,7 +2315,6 @@ function renderViews() {
   const desired = state.catalog?.source === "design";
   const view = currentCatalogView();
   elements.viewsSourceLabel.textContent = desired ? "Desired schema" : "Live PostgreSQL";
-  elements.createViewButton.hidden = !desired;
   renderViewsList(elements.viewsList, {
     catalog: state.catalog,
     query: elements.viewsSearch.value,
@@ -2408,13 +2394,16 @@ function renderSelectedViewDetail() {
     onDelete: () => confirmDeleteDesignView(view.designId),
     onRetry: () => syncViewAnalysisSelection({ force: true }),
   });
+  updateViewActions();
   if (context) elements.viewDetail.dataset.analysisKey = context.key;
   else delete elements.viewDetail.dataset.analysisKey;
 }
 
-function selectedDesignView() {
-  if (!isDesignWorkspace() || !state.design || !state.selectedViewId) return null;
-  return state.design.content.views.find(view => view.id === state.selectedViewId) || null;
+// Analysis can replace the contextual Edit and Delete controls during a refresh.
+function updateViewActions() {
+  const actions = elements.viewDetail.querySelector(".query-story-actions .ui-action-group");
+  if (!actions) return;
+  for (const action of actions.querySelectorAll("button")) action.disabled = elements.createViewTool.disabled;
 }
 
 async function findLiveRelation(name, kind = null) {
@@ -3200,17 +3189,11 @@ function bindEvents() {
 
   elements.addDesignColumnButton.addEventListener("click", () => tableEditor.appendColumn());
   elements.designTableForm.addEventListener("submit", submitDesignTable);
-  elements.createViewButton.addEventListener("click", () => openDesignViewEditor());
   elements.browseViewsTool.addEventListener("click", () => {
     elements.viewsSearch.scrollIntoView({ behavior: "smooth", block: "center" });
     elements.viewsSearch.focus({ preventScroll: true });
   });
   elements.createViewTool.addEventListener("click", () => openDesignViewEditor());
-  elements.refreshViewsTool.addEventListener("click", refreshCatalog);
-  elements.deleteViewTool.addEventListener("click", () => {
-    const view = selectedDesignView();
-    if (view) confirmDeleteDesignView(view.id);
-  });
   elements.designViewForm.addEventListener("submit", submitDesignView);
   elements.designViewName.addEventListener("input", () => scheduleDesignViewPreview());
   elements.designViewDefinition.addEventListener("input", () => scheduleDesignViewPreview());
@@ -3298,7 +3281,6 @@ function bindEvents() {
   elements.migrationDialog.addEventListener("close", migrationReview.close);
 
   elements.viewsSearch.addEventListener("input", renderViews);
-  elements.refreshViewsButton.addEventListener("click", refreshCatalog);
   document.querySelectorAll("[data-view-filter]").forEach(button => button.addEventListener("click", () => {
     setViewFilterState(button.dataset.viewFilter);
     renderViews();

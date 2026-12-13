@@ -487,7 +487,6 @@ export function createConnectionManager({
   });
   listen(elements.deleteReviewedConnection, "click", deleteReviewedConnection);
   listen(elements.connectionsButton, "click", openConnections);
-  listen(elements.postgresButton, "click", openConnections);
   listen(elements.reloadConnectionsButton, "click", loadConnections);
   listen(elements.addConnectionButton, "click", () => openConnectionEditor());
   listen(elements.connectionForm, "submit", submitConnection);

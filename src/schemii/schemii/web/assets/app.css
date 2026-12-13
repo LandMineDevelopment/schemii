@@ -6,7 +6,7 @@
 .error-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 8px; margin: 8px 0 0; }
 .error-details dt { color: var(--muted); }
 .error-details dd { min-width: 0; margin: 0; overflow-wrap: anywhere; color: #ddb0b4; font-family: var(--font-mono); }
-.error-panel > .ui-button { justify-self: start; min-height: 31px; border-color: var(--muted); color: #efc9cc; background: #351d22; font-size: 12px; }
+.error-panel > .ui-button { justify-self: start; }
 .manager-list > .error-panel, .catalog-browser-list > .error-panel { margin: auto; max-width: 520px; }
 
 html, body, .app-shell { width: 100%; height: 100%; min-width: 0; margin: 0; overflow: hidden; }
@@ -30,14 +30,8 @@ html, body, .app-shell { width: 100%; height: 100%; min-width: 0; margin: 0; ove
   justify-self: start;
   align-items: center;
   gap: 10px;
-  border: 0;
-  border-radius: var(--radius-sm);
   padding: 6px;
-  text-align: left;
-  background: transparent;
-  cursor: pointer;
 }
-.workspace-identity:hover { background: var(--panel-2); }
 .workspace-identity > span:last-child { display: grid; min-width: 0; gap: 3px; }
 .workspace-identity :is(strong, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workspace-identity strong { font-size: 14px; }
@@ -51,7 +45,8 @@ html, body, .app-shell { width: 100%; height: 100%; min-width: 0; margin: 0; ove
 .top-actions:has(> [data-ui-icon]:not(.ui-icon-hydrated)) { width: 100%; max-width: 44vw; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 :is(.top-actions, .tool-rail) [data-ui-icon]:not(.ui-icon-hydrated) { flex: none; max-width: none; white-space: nowrap; }
 #product-navigation { margin-right: 8px; }
-#workspace-file-actions > .ui-icon-button { display: flex; gap: 8px; width: 100%; }
+#workspace-file-actions > .ui-icon-button { justify-content: flex-start; width: 100%; height: auto; }
+#workspace-file-actions > .ui-icon-button:disabled { opacity: 1; }
 #workspace-file-actions > .ui-icon-button::after { content: attr(aria-label); }
 
 /* The layer selector, its tools and its panel share one accent. Tables use the suite default. */
@@ -67,24 +62,8 @@ html, body, .app-shell { width: 100%; height: 100%; min-width: 0; margin: 0; ove
   --accent-bg: #14283e;
   --accent-line: #567fb2;
 }
-.layer-switch { display: flex; align-items: stretch; align-self: stretch; gap: 6px; }
-.layer-switch button {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  padding: 0 16px;
-  border: none;
-  color: var(--muted);
-  background: transparent;
-  cursor: pointer;
-  font-weight: 600;
-  outline-offset: -3px;
-}
-.layer-switch button:hover { background: var(--panel-2); color: var(--text); }
-.layer-switch button.active { color: var(--accent); }
-.layer-switch button.active::after { position: absolute; inset: auto 6px 0; height: 3px; background: currentColor; content: ""; }
+.layer-switch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.layer-switch > button { min-height: var(--control-size); padding-inline: 14px; font-size: var(--ui-type-control); }
 .main-layout { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; }
 .workspace-tools {
   display: flex;
@@ -93,9 +72,13 @@ html, body, .app-shell { width: 100%; height: 100%; min-width: 0; margin: 0; ove
   border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
-.workspace-tools > button { flex: none; border-radius: 0; color: var(--accent); }
-#previous-tools { border-right: 1px solid var(--line); }
-#next-tools { border-left: 1px solid var(--line); }
+.workspace-tools > button { flex: none; margin-inline: 3px; color: var(--accent); }
+#previous-tools:enabled + .tool-rail { --fade-start: 16px; }
+.tool-rail:has(+ #next-tools:enabled) { --fade-end: 16px; }
+#previous-tools:not([hidden]) + .tool-rail {
+  border-inline: 1px solid var(--line);
+  mask-image: linear-gradient(to right, transparent, black var(--fade-start, 0px), black calc(100% - var(--fade-end, 0px)), transparent);
+}
 .tool-rail {
   display: flex;
   flex: 1;
@@ -106,27 +89,22 @@ html, body, .app-shell { width: 100%; height: 100%; min-width: 0; margin: 0; ove
   overflow-x: auto;
   scrollbar-width: none;
   overscroll-behavior: contain;
+  scroll-snap-type: x proximity;
+  scroll-padding-inline: 8px;
 }
 .tool-rail > [data-tool-layers]:not([data-tool-active]) { display: none; }
-.tool-rail button { display: inline-flex; flex: none; gap: 7px; font-size: var(--ui-type-label); outline-offset: -2px; }
+.tool-rail button { scroll-snap-align: start; display: inline-flex; flex: none; gap: 7px; font-size: var(--ui-type-label); outline-offset: -2px; }
 .tool-rail button[data-label] { width: auto; padding-inline: 10px; }
 .tool-rail button[data-label].ui-icon-hydrated::after { content: attr(data-label); }
 .tool-rail button svg { width: 18px; }
-.tool-rail button:disabled { opacity: .45; }
-.tool-rail button:is(.active, [aria-pressed="true"], [aria-expanded="true"]) { color: var(--accent); border-color: var(--accent-line); background: var(--accent-bg); }
 .tool-rail #write-mode-tool.active { color: var(--warning); border-color: rgba(var(--warning-rgb), .48); background: rgba(var(--warning-rgb), .09); }
-.tool-rail :is(#create-table-button, #create-view-tool, #run-sql-button):enabled {
-  background: var(--accent);
-  color: var(--accent-ink);
-  border-color: transparent;
-  font-weight: 700;
-}
-.tool-rail :is(#create-table-button, #create-view-tool, #run-sql-button):enabled:hover { background: var(--accent-bright); }
 .tool-rail button:is(.danger, .stop):enabled { color: var(--danger); }
-.tool-rail #review-migration-button:enabled { border-color: var(--line-strong); color: var(--text); background: var(--panel-2); }
+.tool-rail #review-migration-button:enabled { border-color: var(--control-line); color: var(--text); background: var(--panel-2); }
 .tool-rail #review-migration-button:enabled:hover { border-color: var(--accent-line); color: var(--accent); }
 .rail-divider { display: block; width: 1px; height: 22px; flex: none; margin: 0 7px; background: var(--line); }
 .rail-divider:last-of-type { margin-left: auto; }
+.catalog-state .ui-state > .ui-button { min-width: 166px; }
+.catalog-state .ui-state > .ui-button + .ui-button { margin-top: 0; }
 .layer-panel { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
 .ui-toast { bottom: 60px; pointer-events: none; }
 
@@ -137,14 +115,14 @@ html, body, .app-shell { width: 100%; height: 100%; min-width: 0; margin: 0; ove
   .tool-rail button[data-label] { padding-inline: 7px; }
 }
 @media (max-width: 1100px) {
-  .tool-rail button[data-label]:not(:first-child)::after { display: none; }
+  .tool-rail button[data-label]:not(.primary)::after { display: none; }
   .topbar .brand-copy { display: none; }
   .topbar .brand { padding-right: 10px; }
 }
 @media (max-width: 790px) {
-  .topbar { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-rows: 52px 42px; gap: 0 6px; padding: 0 8px; }
-  .layer-switch { grid-row: 2; grid-column: 1 / -1; border-top: 1px solid var(--line); }
-  .layer-switch button { flex: 1; padding: 0; }
+  .topbar { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-rows: 52px auto; gap: 0 6px; padding: 0 8px 7px; }
+  .layer-switch { grid-row: 2; grid-column: 1 / -1; }
+  .layer-switch button { min-height: 40px; padding-inline: 4px; }
   .topbar .brand { padding-right: 0; border-right: none; }
   .top-actions { gap: 0; }
   #product-navigation { margin-right: 0; }
@@ -158,7 +136,7 @@ html, body, .app-shell { width: 100%; height: 100%; min-width: 0; margin: 0; ove
   .workspace-tools { grid-row: 2; border-top: 1px solid var(--line); border-bottom: 0; }
   .tool-rail { padding: 6px 8px max(6px, env(safe-area-inset-bottom)); gap: 3px; }
   .tool-rail button[data-label] { padding-inline: 0; }
-  .tool-rail button[data-label]::after { display: none; }
+  .tool-rail button[data-label].ui-icon-hydrated::after { display: none; }
   .rail-divider { margin-inline: 4px; }
-  .ui-toast { top: 105px; right: 8px; bottom: auto; max-width: calc(100vw - 16px); }
+  .ui-toast { top: 114px; right: 8px; bottom: auto; max-width: calc(100vw - 16px); }
 }

@@ -42,7 +42,6 @@ export function createAsyncValueSelect({
   const toggle = doc.createElement("button");
   toggle.type = "button";
   toggle.className = "ui-searchable-select__toggle";
-  toggle.textContent = "⌄";
   toggle.setAttribute("aria-label", `Show ${label.toLocaleLowerCase()} options`);
   toggle.setAttribute("aria-controls", id);
   const list = doc.createElement("div");

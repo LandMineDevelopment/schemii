@@ -20,6 +20,7 @@ const ICON_PATHS = Object.freeze({
   duplicate: '<rect x="7" y="7" width="9" height="9" rx="1.5"/><path d="M13 7V5.5A1.5 1.5 0 0 0 11.5 4h-7A1.5 1.5 0 0 0 3 5.5v7A1.5 1.5 0 0 0 4.5 14H7"/>',
   delete: '<path d="M4 6h12M8 3h4l1 3H7l1-3ZM6 6l1 11h6l1-11M9 9v5M11 9v5"/>',
   add: '<path d="M10 4v12M4 10h12"/>',
+  reset: '<path d="M3 4v12M16 4 7 10l9 6Z"/>',
   refresh: '<path d="M15.5 7A6 6 0 1 0 16 12"/><path d="M15.5 3.5V7H12"/>',
   calendar: '<rect x="3" y="4.5" width="14" height="12.5" rx="2"/><path d="M6 3v3M14 3v3M3 8h14M7 11h.01M10 11h.01M13 11h.01M7 14h.01M10 14h.01"/>',
   schemas: '<path d="m10 3 7 3.5-7 3.5-7-3.5L10 3Z"/><path d="m3 10 7 3.5 7-3.5M3 13.5 10 17l7-3.5"/>',

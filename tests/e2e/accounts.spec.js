@@ -202,6 +202,7 @@ test('cancel and section navigation protect pending edits', async ({page}) => {
   const state = await fixture(page);
   await page.goto('/admin#users/user_admin_fixture');
   await page.getByRole('tab',{name:'Account',exact:true}).click();
+  await expect(page.getByRole('button', { name: /^(Back|Cancel)$/ })).toHaveCount(1);
   await page.getByRole('textbox',{name:'Display name'}).fill('Changed name');
   await page.getByRole('link',{name:'Databases',exact:true}).click();
   const dialog = page.getByRole('dialog',{name:'Discard unsaved changes?'});

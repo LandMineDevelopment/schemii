@@ -22,7 +22,7 @@
 .quick-start-playback { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
 .quick-start-status { min-width: 0; color: var(--muted); font-size: var(--ui-type-helper); line-height: 1.35; }
 .quick-start-playback-actions { display: flex; flex: none; gap: 5px; }
-.quick-start-playback-actions .ui-button { min-height: 32px; padding: 4px 9px; font-size: var(--ui-type-label); }
+.quick-start-playback-actions .ui-button { min-height: var(--control-size); padding: 4px 9px; font-size: var(--ui-type-label); }
 .quick-start-copy { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 10px; margin-top: 20px; }
 .quick-start-copy > span { padding-top: 3px; color: var(--accent); font: 600 var(--ui-type-body) var(--font-mono); }
 .quick-start-copy h3 { margin: 0; color: var(--text); font-size: 17px; }
@@ -36,19 +36,21 @@
 .quick-start-progress i { width: 12px; height: 4px; border-radius: 2px; background: var(--line-strong); }
 .quick-start-progress i.active { background: var(--accent); }
 .quick-start-actions { display: flex; justify-self: end; gap: 6px; }
-.quick-start-back { width: 35px; padding: 0; font-size: 16px; }
+.quick-start-back { width: var(--control-size); padding: 0; font-size: 16px; }
 .quick-start-next { min-width: 82px; }
+@media (pointer: coarse), (max-width: 680px) {
+  .quick-start-playback-actions .ui-button, .quick-start-actions .ui-button { min-height: 44px; }
+  .quick-start-back { width: 44px; }
+}
 @media (max-width: 600px) {
   .quick-start-dialog.ui-dialog { width: calc(100vw - 14px); height: calc(var(--ui-visual-viewport-height, 100dvh) - 14px); max-height: calc(var(--ui-visual-viewport-height, 100dvh) - 14px); }
   .quick-start-head { padding: 14px; }
   .quick-start-page { padding: 14px; }
   .quick-start-scene { height: 250px; }
   .quick-start-playback { flex-wrap: wrap; }
-  .quick-start-playback-actions .ui-button, .quick-start-actions .ui-button { min-height: 44px; }
   .quick-start-copy { grid-template-columns: 23px minmax(0, 1fr); gap: 8px; margin-top: 15px; }
   .quick-start-copy h3 { font-size: 15px; }
   .quick-start-footer { gap: 8px; padding: 10px; }
-  .quick-start-back { width: 44px; }
   .quick-start-progress i { width: 8px; }
   .quick-start-cursor span { max-width: 112px; overflow-wrap: anywhere; white-space: normal; }
   .quick-start-action-summary { display: block; }

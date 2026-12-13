@@ -1,6 +1,6 @@
 import { element as el } from './dom.js';
 import { requestJson } from './http.js';
-import { button as btn, label } from './accounts-controls.js';
+import { button as btn, dangerButton, label } from './accounts-controls.js';
 import { paragraph, record, section } from './admin-components.js';
 import { aiScopeLabel, wrappingChoice } from './admin-access.js';
 import { policyIdentity as identity, scopeIdentity, policyChanges, policyRequest } from './admin-policy.js';
@@ -141,7 +141,7 @@ export function stagedAi({ kind, subject, getScopes, changed, providers, resourc
               refresh();
               (modelField.hidden ? providerSelect : modelSelect).focus();
             }),
-            btn('Remove policy', () => {
+            dangerButton('Remove policy', () => {
               draft = draft.filter((p) => p !== policy);
               if (editingPolicy === policy) {
                 editingPolicy = null;
@@ -231,13 +231,13 @@ export function stagedAi({ kind, subject, getScopes, changed, providers, resourc
     ]),
     el('div', { className: 'account-actions' }, [
       verifyModels,
-      add,
       btn('Cancel policy', () => {
         addArea.hidden = true;
         editingPolicy = null;
         pendingSelection = null;
         newPolicy.focus();
       }),
+      add,
     ]),
   );
   const newPolicy = btn(

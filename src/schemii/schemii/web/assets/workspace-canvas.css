@@ -83,8 +83,7 @@
 }
 .relationship-authoring-banner strong { font-size: var(--ui-type-label); overflow-wrap: anywhere; max-height: 5em; overflow: auto; }
 .relationship-authoring-banner > span { color: var(--accent); font: 700 14px var(--font-mono); }
-.relationship-authoring-banner button { min-height: 32px; flex: none; padding: 0 8px; border: 1px solid var(--accent-line); border-radius: var(--radius-sm); background: var(--panel); font-size: 12px; cursor: pointer; }
-.relationship-authoring-banner button:hover { border-color: var(--accent); }
+.relationship-authoring-banner button { flex: none; }
 .relationship-output { top: auto; bottom: 10px; color: var(--warning); background: var(--panel); border-color: var(--line); font-size: var(--ui-type-label); }
 
 .table-card {
@@ -99,7 +98,7 @@
   user-select: none;
 }
 .table-card:hover { border-color: var(--faint); }
-.table-card.selected { z-index: 5; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 8px 24px rgb(0 5 13 / 42%); }
+.table-card.selected { z-index: 5; border-color: var(--faint); box-shadow: 0 0 0 1px var(--line-strong), 0 8px 24px rgb(0 5 13 / 42%); }
 .table-card:focus-visible { outline: 2px solid var(--accent-bright); outline-offset: 4px; }
 .table-card.dragging { z-index: 8; box-shadow: var(--shadow-popup); will-change: transform; }
 .table-head { display: flex; height: var(--table-header); align-items: center; gap: 9px; padding: 0 12px; border-bottom: 1px solid var(--line-strong); background: var(--panel-3); cursor: grab; }
@@ -108,7 +107,7 @@
 .table-head svg { color: var(--accent); }
 .table-head strong { min-width: 0; flex: 1; overflow: hidden; font: 650 14px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .table-head small { color: var(--muted); font-size: 11px; }
-.selected .table-head { background: var(--accent-bg); border-color: var(--accent-line); color: var(--accent-bright); }
+.selected .table-head { color: var(--accent); background: var(--line); border-color: var(--control-line); }
 .table-column { position: relative; display: grid; height: var(--table-row); grid-template-columns: 37px minmax(0, 1fr) auto; align-items: center; gap: 6px; padding: 0 11px; border-bottom: 1px solid var(--line); }
 .table-column:last-child { border-bottom: 0; }
 .table-column:hover { background: var(--panel-2); }
@@ -140,6 +139,5 @@
   .diagram-controls { gap: 4px; padding-inline: 8px; }
   #diagram-summary { display: none; }
   .relationship-authoring-banner { gap: 6px; }
-  .relationship-authoring-banner button { min-height: 40px; }
   .table-card { width: min(302px, calc(100vw - 34px)); }
 }

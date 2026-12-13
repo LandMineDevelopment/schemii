@@ -111,7 +111,7 @@ export function createSqlConsole({
   savedQueries = null,
   queryHistory = null,
   historyCount = null,
-  saveQueryButtons = [],
+  saveQueryButton = null,
   saveDialog = null,
   saveForm = null,
   saveName = null,
@@ -594,9 +594,7 @@ export function createSqlConsole({
       modeRoot.querySelector("#new-sql-draft-button").disabled = busy || active || !draft.value;
       document.getElementById("new-query-tool").disabled = busy || active;
     }
-    for (const button of saveQueryButtons) {
-      if (button) button.disabled = active || !hasText;
-    }
+    if (saveQueryButton) saveQueryButton.disabled = busy || active || !available(current) || !hasText;
     if (editorSummary) {
       const summary = !hasText ? "Empty draft"
         : selection ? (runnable ? "Selection ready" : "Selection is empty")
@@ -1580,7 +1578,7 @@ export function createSqlConsole({
   queryDrawer?.addEventListener("keydown", event => {
     if (event.key === "Escape") { event.preventDefault(); dismissDrawer(); }
   });
-  for (const button of saveQueryButtons) button?.addEventListener("click", openSaveDialog);
+  saveQueryButton?.addEventListener("click", openSaveDialog);
   saveForm?.addEventListener("submit", event => void saveCurrentQuery(event));
   results.tabIndex = 0;
   for (const eventName of ["select", "selectionchange"]) {

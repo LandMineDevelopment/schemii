@@ -117,7 +117,7 @@ export function createColumnFilterEditor({ draft, catalog, nodeId, column, bindi
         ...(editing ? [deleteButton()] : []), button("Cancel", close), button(editing ? "Apply edit" : "Apply binding", apply, true)]));
   }
   function deleteButton() {
-    const control = createIconButton({ icon: "delete", label: "Delete column binding", className: "ui-button icon-only column-binding-delete" });
+    const control = createIconButton({ icon: "delete", label: "Delete column binding", className: "column-binding-delete" });
     control.onclick = removeBinding;
     return control;
   }

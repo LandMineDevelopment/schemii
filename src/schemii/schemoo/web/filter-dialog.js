@@ -1,5 +1,5 @@
 import { element } from "#common/dom.js";
-import { createIconButton } from "/assets/common/ui.js";
+import { createIconButton, createIconElement } from "/assets/common/ui.js";
 import { renderFilterDefinition } from "./filter-controls.js";
 import { disposeSelects } from "./select.js";
 import { helpButton, helpHeading } from "./help.js";
@@ -15,7 +15,7 @@ function button(text, callback, primary = false) {
   return control;
 }
 function icon(name, label, callback) {
-  const control = createIconButton({ icon: name, label, className: "ui-button" });
+  const control = createIconButton({ icon: name, label });
   control.onclick = callback;
   return control;
 }
@@ -103,10 +103,12 @@ export function renderModelFilters(host, options) {
   host.replaceChildren(helpHeading("Model filters", "scopes"));
   if (!options.draft.scopes?.length) host.append(note("No model filters yet. Add a fixed rule for every query or let report users supply a value."));
   for (const scope of options.draft.scopes || []) {
-    const title = button(scope.label, () => openModelFilter(options, scope, title));
-    title.classList.add("mf-filter-title");
-    title.setAttribute("aria-label", `Open filter ${scope.label}`);
-    const edit = icon("edit", `Edit filter ${scope.label}`, () => openModelFilter(options, scope, edit));
+    const edit = button(scope.label, () => openModelFilter(options, scope, edit));
+    edit.classList.add("mf-filter-title");
+    edit.setAttribute("aria-label", `Edit filter ${scope.label}`);
+    const pencil = createIconElement("edit");
+    pencil.classList.add("ui-leading-icon");
+    edit.prepend(pencil);
     const remove = icon("delete", `Delete scope ${scope.label}`, () => {
       if (!confirm(`Remove “${scope.label}”? This removes its restrictions from the model draft, not data from the database.`)) return;
       options.draft.scopes = options.draft.scopes.filter(s => s !== scope);
@@ -114,7 +116,7 @@ export function renderModelFilters(host, options) {
       options.onSelect?.(null);
       options.onChange?.({ structure: true });
     });
-    const card = element("section", { className: "mf-filter-card", attrs: { "data-filter-id": scope.id } }, [element("header", {}, [title, edit, remove]), summary(scope, options.draft)]);
+    const card = element("section", { className: "mf-filter-card", attrs: { "data-filter-id": scope.id } }, [element("header", {}, [edit, remove]), summary(scope, options.draft)]);
     const issue = modelFilterIssue(scope, options.draft, options.catalog);
     if (issue) issues++;
     if (issue) card.append(element("p", { className: "warning mf-filter-issue", text: issue, attrs: {role: "status"} }));

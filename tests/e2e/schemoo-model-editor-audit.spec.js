@@ -276,7 +276,7 @@ test("overlay inspectors skip the graph and transfer focus across the split layo
   const model = page.locator("#show-model");
   const header = page.locator(".sc-root .sc-node-header");
   for (const [opener, first, close] of [
-    [model, "#model-tab", "#close-inspector"],
+    [model, "#close-inspector", "#close-inspector"],
     [header, "#close-table-inspector", "#close-table-inspector"],
   ]) {
     await opener.press("Enter");
