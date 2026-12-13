@@ -1,7 +1,8 @@
 """Only disposable, offline databases. No application wiring or live services."""
 
-from contextlib import closing
+from asyncio import CancelledError
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import asdict
 import hashlib
 import json
@@ -11,6 +12,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from threading import Event
+from time import monotonic
 
 import pytest
 
@@ -770,3 +772,120 @@ def test_timed_out_open_releases_driver(root, monkeypatch):
             pytest.fail("handed off expired read")
     assert error.value.code == "snapshot_limit"
     _assert_closed(opened[0])
+
+
+def _use_registry(registry, operation, **options):
+    if operation == "open_readonly":
+        with registry.open_readonly(_KEY, 1, **options):
+            pytest.fail("unexpected handoff")
+    else:
+        getattr(registry, operation)(_KEY, 1, **options)
+
+
+@pytest.mark.parametrize("operation", ["validate", "fingerprint", "open_readonly"])
+def test_blocked_registry_honors_short_deadline_and_recovers(root, operation):
+    _publish(root)
+    registry = SnapshotRegistry(root)
+    # Hold the lock until after the outcome is known. A broken implementation
+    # still unwinds cleanly when the bounded future wait raises.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with registry._lock:
+            job = pool.submit(
+                _use_registry, registry, operation, deadline=monotonic() + 0.05
+            )
+            with pytest.raises(SnapshotError) as error:
+                job.result(timeout=1)
+            assert error.value.code == "snapshot_limit"
+    assert registry.validate(_KEY, 1).generation == 1
+
+
+def test_blocked_registry_notices_cancellation_before_deadline(root):
+    _publish(root)
+    registry = SnapshotRegistry(root)
+    waiting, cancelled = Event(), Event()
+
+    def check():
+        if cancelled.is_set():
+            raise CancelledError
+        waiting.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with registry._lock:
+            job = pool.submit(registry.fingerprint, _KEY, 1, check=check)
+            assert waiting.wait(1)
+            cancelled.set()
+            with pytest.raises(CancelledError):
+                job.result(timeout=1)
+    assert not snapshots._descriptors
+
+
+@pytest.mark.parametrize("operation", ["validate", "fingerprint", "open_readonly"])
+def test_cancel_during_hashing_stops_before_next_chunk(root, monkeypatch, operation):
+    _publish(root)
+    registry = SnapshotRegistry(root)
+    original = os.pread
+    offsets = []
+
+    def read(fd, size, offset):
+        if offset:
+            offsets.append(offset)
+        return original(fd, size, offset)
+
+    def check():
+        if offsets:
+            raise CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(snapshots, "_HASH_CHUNK", 512)
+        patch.setattr(os, "pread", read)
+        with pytest.raises(CancelledError):
+            _use_registry(registry, operation, check=check)
+    assert offsets == [100]
+    assert not snapshots._descriptors
+    assert registry.validate(_KEY, 1).generation == 1
+
+
+@pytest.mark.parametrize("deadline", [None, 999.0, 12.0])
+def test_single_budget_includes_first_hash_and_post_open_verification(
+    root, monkeypatch, deadline
+):
+    _publish(root)
+    registry = SnapshotRegistry(root)
+    original_read = os.pread
+    original_connect = sqlite3.connect
+    opened = []
+    now = 10.0
+
+    def read(fd, size, offset):
+        nonlocal now
+        if offset:
+            now += 3 if deadline != 12.0 else 1.25
+        return original_read(fd, size, offset)
+
+    def connect(*args, **kwargs):
+        opened.append(original_connect(*args, **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr(snapshots, "monotonic", lambda: now)
+    monkeypatch.setattr(os, "pread", read)
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with pytest.raises(SnapshotError) as error:
+        _use_registry(registry, "open_readonly", deadline=deadline)
+    assert error.value.code == "snapshot_limit"
+    assert len(opened) == 1
+    _assert_closed(opened[0])
+    assert not snapshots._descriptors
+
+
+def test_deadline_covers_retained_use_and_exit(root, monkeypatch):
+    _publish(root)
+    registry = SnapshotRegistry(root)
+    now = 10.0
+    monkeypatch.setattr(snapshots, "monotonic", lambda: now)
+    with pytest.raises(SnapshotError) as error:
+        with registry.open_readonly(_KEY, 1, deadline=11.0) as db:
+            assert db.execute("SELECT * FROM items").fetchone() == ("A",)
+            now = 11.0
+    assert error.value.code == "snapshot_limit"
+    _assert_closed(db)
+    assert not snapshots._descriptors

@@ -9,7 +9,7 @@ It must install execution policy before reads and revalidate before delivery.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -33,8 +33,40 @@ _MANIFEST = "manifest.json"
 _MAX_MANIFEST = 64 * 1024
 _MAX_FILE = 64 * 1024 * 1024
 _MAX_ENTRIES = 128
+_HASH_CHUNK = 1024 * 1024
 _ID = re.compile(r"snapshot_[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class _Budget:
+    """One absolute deadline for admission, verification and final release."""
+
+    deadline: float
+    check: Callable[[], None] | None = None
+
+    @classmethod
+    def read(cls, deadline: float | None, check: Callable[[], None] | None) -> _Budget:
+        ceiling = monotonic() + 5
+        return cls(ceiling if deadline is None else min(ceiling, deadline), check)
+
+    def remaining(self) -> float:
+        if self.check is not None:
+            self.check()
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise SnapshotError("snapshot_limit")
+        return remaining
+
+    @contextmanager
+    def acquire(self, lock: Lock) -> Iterator[None]:
+        # A waiting worker must still observe cancellation.
+        while not lock.acquire(timeout=min(self.remaining(), 0.025)):
+            pass
+        try:
+            yield
+        finally:
+            lock.release()
 
 
 @dataclass(frozen=True)
@@ -191,9 +223,11 @@ _descriptor_lock = Lock()
 
 
 @contextmanager
-def _descriptor(directory: int, name: str, stamp: _Stamp) -> Iterator[int]:
+def _descriptor(
+    directory: int, name: str, stamp: _Stamp, budget: _Budget
+) -> Iterator[int]:
     key = stamp.device, stamp.inode
-    with _descriptor_lock:
+    with budget.acquire(_descriptor_lock):
         shared = _descriptors.get(key)
         if shared is None:
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -217,6 +251,8 @@ def _descriptor(directory: int, name: str, stamp: _Stamp) -> Iterator[int]:
     try:
         yield shared.fd
     finally:
+        # Cleanup must run even for expired or cancelled operations. This
+        # mutex never covers hashing, SQLite, or a caller's cancellation check.
         with _descriptor_lock:
             shared.users -= 1
             if not shared.users:
@@ -228,7 +264,7 @@ def _descriptor(directory: int, name: str, stamp: _Stamp) -> Iterator[int]:
 
 @contextmanager
 def _file(
-    fd: int, name: str, limit: int, lifetime: ExitStack | None = None
+    fd: int, name: str, limit: int, budget: _Budget, lifetime: ExitStack | None = None
 ) -> Iterator[tuple[int, _Stamp]]:
     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
     if (
@@ -244,7 +280,7 @@ def _file(
     with ExitStack() as local:
         # A reader retains its reference until after its SQLite connection
         # closes. Standalone checks only need it for the duration of this read.
-        raw = (lifetime or local).enter_context(_descriptor(fd, name, stamp))
+        raw = (lifetime or local).enter_context(_descriptor(fd, name, stamp, budget))
         if _Stamp.of(os.fstat(raw)) != stamp:
             raise SnapshotError("snapshot_stale")
         yield raw, stamp
@@ -255,9 +291,10 @@ def _file(
             raise SnapshotError("snapshot_stale")
 
 
-def _manifest(fd: int) -> tuple[bytes, _Stamp]:
-    with _file(fd, _MANIFEST, _MAX_MANIFEST) as (raw, stamp):
+def _manifest(fd: int, budget: _Budget) -> tuple[bytes, _Stamp]:
+    with _file(fd, _MANIFEST, _MAX_MANIFEST, budget) as (raw, stamp):
         data = os.pread(raw, stamp.size + 1, 0)
+        budget.remaining()
         if len(data) != stamp.size:
             raise SnapshotError("snapshot_stale")
         return data, stamp
@@ -275,9 +312,9 @@ def _inventory(fd: int, names: set[str]) -> None:
 
 
 def _verify(
-    fd: int, name: str, digest: str, lifetime: ExitStack | None = None
+    fd: int, name: str, digest: str, budget: _Budget, lifetime: ExitStack | None = None
 ) -> _Stamp:
-    with _file(fd, name, _MAX_FILE, lifetime) as (raw, stamp):
+    with _file(fd, name, _MAX_FILE, budget, lifetime) as (raw, stamp):
         header = os.pread(raw, 100, 0)
         # A WAL-mode database with missing sidecars is still not an offline backup.
         if (
@@ -289,11 +326,13 @@ def _verify(
         actual = hashlib.sha256(header)
         offset = len(header)
         while offset < stamp.size:
-            chunk = os.pread(raw, min(stamp.size - offset, 1024 * 1024), offset)
+            budget.remaining()
+            chunk = os.pread(raw, min(stamp.size - offset, _HASH_CHUNK), offset)
             if not chunk:
                 raise SnapshotError("snapshot_stale")
             actual.update(chunk)
             offset += len(chunk)
+        budget.remaining()
         if actual.hexdigest() != digest:
             raise SnapshotError("snapshot_stale")
         return stamp
@@ -353,18 +392,21 @@ def probe_sqlite() -> str:
 
 
 def _connect(
-    root: Path, entry: _Entry, *, inspect: bool, deadline: float
+    root: Path, entry: _Entry, *, inspect: bool, budget: _Budget
 ) -> sqlite3.Connection:
     import sqlite3
 
     connection = None
     try:
+        budget.remaining()
         uri = (root / _filename(entry.info)).as_uri() + "?mode=ro&cache=private"
         connection = sqlite3.connect(
             uri, uri=True, timeout=0, isolation_level=None, cached_statements=0
         )
         _configure(connection)
-        connection.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+        connection.set_progress_handler(
+            lambda: int(monotonic() >= budget.deadline), 1000
+        )
         connection.execute("BEGIN")
         pages = connection.execute("PRAGMA page_count").fetchone()
         size = connection.execute("PRAGMA page_size").fetchone()
@@ -373,15 +415,21 @@ def _connect(
         # sqlite3 opens a path independently of our file descriptor. Compare
         # its actual pinned read transaction, even if a path swap was undone.
         serialize = getattr(connection, "serialize")
-        if hashlib.sha256(serialize()).hexdigest() != entry.digest:
+        budget.remaining()
+        actual = hashlib.sha256()
+        with memoryview(serialize()) as image:
+            for offset in range(0, len(image), _HASH_CHUNK):
+                budget.remaining()
+                actual.update(image[offset : offset + _HASH_CHUNK])
+        budget.remaining()
+        if actual.hexdigest() != entry.digest:
             raise SnapshotError("snapshot_stale")
         if inspect:
             result = connection.execute("PRAGMA integrity_check(1)").fetchone()
             if result != ("ok",):
                 raise SnapshotError("snapshot_invalid")
         connection.set_progress_handler(None, 0)
-        if monotonic() >= deadline:
-            raise SnapshotError("snapshot_limit")
+        budget.remaining()
         return connection
     except BaseException as error:
         if connection is not None:
@@ -398,13 +446,18 @@ def _connect(
                 raise SnapshotError("snapshot_busy") from None
             if connection is None:
                 raise SnapshotError("snapshot_unavailable") from None
-            code = "snapshot_limit" if monotonic() >= deadline else "snapshot_invalid"
-            raise SnapshotError(code) from None
+            budget.remaining()
+            raise SnapshotError("snapshot_invalid") from None
         raise
 
 
 class SnapshotRegistry:
-    """One registry per trusted installation, with explicit atomic publication."""
+    """One registry per trusted installation, with explicit atomic publication.
+
+    Reads take an absolute monotonic deadline capped at five seconds from
+    entry. The optional check must be a fast, non-reentrant cancellation
+    check that raises the worker's cancellation or timeout exception.
+    """
 
     def __init__(self, root: Path) -> None:
         if (
@@ -422,17 +475,16 @@ class SnapshotRegistry:
         self._generations: dict[str, int] = {}
         self.refresh()
 
-    def _inspect(self, fd: int, raw: bytes) -> dict[str, _Entry]:
+    def _inspect(self, fd: int, raw: bytes, budget: _Budget) -> dict[str, _Entry]:
         records = _parse(raw)
         _inventory(fd, {_MANIFEST, *(_filename(info) for info, _ in records)})
         entries = {}
         identities = set()
-        deadline = monotonic() + 30
         for info, digest in records:
             key = info.snapshot_id
             name = _filename(info)
             with ExitStack() as lifetime:
-                stamp = _verify(fd, name, digest, lifetime)
+                stamp = _verify(fd, name, digest, budget, lifetime)
                 entry = _Entry(info, digest, stamp)
                 if (stamp.device, stamp.inode) in identities:
                     raise SnapshotError("snapshot_invalid")
@@ -441,9 +493,9 @@ class SnapshotRegistry:
                 if reused and entry != self._entries.get(key):
                     raise SnapshotError("snapshot_stale")
                 lifetime.callback(
-                    _connect(self._root, entry, inspect=True, deadline=deadline).close
+                    _connect(self._root, entry, inspect=True, budget=budget).close
                 )
-                if _verify(fd, name, digest) != stamp:
+                if _verify(fd, name, digest, budget) != stamp:
                     raise SnapshotError("snapshot_stale")
             entries[key] = entry
         return entries
@@ -453,21 +505,24 @@ class SnapshotRegistry:
         directory: _Stamp,
         manifest: tuple[bytes, _Stamp],
         entries: dict[str, _Entry],
+        budget: _Budget,
     ) -> None:
         # Reopen the configured root. A previously held directory descriptor
         # alone would keep validating the old tree after a rename.
         with _directory(self._root) as (fd, current):
-            if current != directory or _manifest(fd) != manifest:
+            if current != directory or _manifest(fd, budget) != manifest:
                 raise SnapshotError("snapshot_stale")
             _inventory(fd, {_MANIFEST, *(_filename(e.info) for e in entries.values())})
             for entry in entries.values():
                 info = os.stat(_filename(entry.info), dir_fd=fd, follow_symlinks=False)
                 if _Stamp.of(info) != entry.stamp:
                     raise SnapshotError("snapshot_stale")
+        budget.remaining()
 
     def refresh(self) -> None:
         """Validate all entries before replacing any. Retired generations stay retired."""
-        with self._lock:
+        budget = _Budget(monotonic() + 30)
+        with budget.acquire(self._lock):
             with _directory(self._root) as (fd, directory):
                 previous = self._directory_stamp
                 if previous and (previous.device, previous.inode, previous.owner) != (
@@ -476,68 +531,100 @@ class SnapshotRegistry:
                     directory.owner,
                 ):
                     raise SnapshotError("snapshot_stale")
-                manifest = _manifest(fd)
-                entries = self._inspect(fd, manifest[0])
-            self._check_inventory(directory, manifest, entries)
+                manifest = _manifest(fd, budget)
+                entries = self._inspect(fd, manifest[0], budget)
+            self._check_inventory(directory, manifest, entries, budget)
             self._directory_stamp = directory
             self._manifest = manifest
             self._entries = entries
             self._generations.update({k: e.info.generation for k, e in entries.items()})
 
     def list_snapshots(self) -> tuple[SnapshotInfo, ...]:
-        with self._lock:
+        budget = _Budget.read(None, None)
+        with budget.acquire(self._lock):
             if self._directory_stamp is None:
                 raise SnapshotError("snapshot_unavailable")
-            self._check_inventory(self._directory_stamp, self._manifest, self._entries)
+            self._check_inventory(
+                self._directory_stamp, self._manifest, self._entries, budget
+            )
             return tuple(entry.info for entry in self._entries.values())
 
     def _checked(
-        self, snapshot_id: str, generation: int, lifetime: ExitStack | None = None
+        self,
+        snapshot_id: str,
+        generation: int,
+        budget: _Budget,
+        lifetime: ExitStack | None = None,
     ) -> _Entry:
         if not _reference(snapshot_id, generation):
             raise SnapshotError("snapshot_invalid")
-        with self._lock, _directory(self._root) as (fd, directory):
+        with budget.acquire(self._lock), _directory(self._root) as (fd, directory):
             entry = self._entries.get(snapshot_id)
             if (
                 entry is None
                 or entry.info.generation != generation
                 or directory != self._directory_stamp
-                or _manifest(fd) != self._manifest
+                or _manifest(fd, budget) != self._manifest
             ):
                 raise SnapshotError("snapshot_stale")
             _inventory(
                 fd, {_MANIFEST, *(_filename(e.info) for e in self._entries.values())}
             )
             if (
-                _verify(fd, _filename(entry.info), entry.digest, lifetime)
+                _verify(fd, _filename(entry.info), entry.digest, budget, lifetime)
                 != entry.stamp
             ):
                 raise SnapshotError("snapshot_stale")
-            return entry
+        budget.remaining()
+        return entry
 
-    def validate(self, snapshot_id: str, generation: int) -> SnapshotInfo:
-        return self._checked(snapshot_id, generation).info
+    def validate(
+        self,
+        snapshot_id: str,
+        generation: int,
+        *,
+        deadline: float | None = None,
+        check: Callable[[], None] | None = None,
+    ) -> SnapshotInfo:
+        return self._checked(
+            snapshot_id, generation, _Budget.read(deadline, check)
+        ).info
 
-    def fingerprint(self, snapshot_id: str, generation: int) -> str:
+    def fingerprint(
+        self,
+        snapshot_id: str,
+        generation: int,
+        *,
+        deadline: float | None = None,
+        check: Callable[[], None] | None = None,
+    ) -> str:
         """Server-only evidence for durable bindings. Never serialize to clients."""
-        return self._checked(snapshot_id, generation).digest
+        return self._checked(
+            snapshot_id, generation, _Budget.read(deadline, check)
+        ).digest
 
     @contextmanager
     def open_readonly(
-        self, snapshot_id: str, generation: int, *, expected_sha256: str | None = None
+        self,
+        snapshot_id: str,
+        generation: int,
+        *,
+        expected_sha256: str | None = None,
+        deadline: float | None = None,
+        check: Callable[[], None] | None = None,
     ) -> Iterator[sqlite3.Connection]:
         """Internal worker scope. The connection and transaction never leave it."""
+        budget = _Budget.read(deadline, check)
         with ExitStack() as lifetime:
-            entry = self._checked(snapshot_id, generation, lifetime)
+            entry = self._checked(snapshot_id, generation, budget, lifetime)
             if expected_sha256 is not None and (
                 type(expected_sha256) is not str or expected_sha256 != entry.digest
             ):
                 raise SnapshotError("snapshot_stale")
-            connection = _connect(
-                self._root, entry, inspect=False, deadline=monotonic() + 5
-            )
+            connection = _connect(self._root, entry, inspect=False, budget=budget)
             lifetime.callback(connection.close)
-            if self._checked(snapshot_id, generation) != entry:
+            if self._checked(snapshot_id, generation, budget) != entry:
                 raise SnapshotError("snapshot_stale")
             yield connection
-            self.validate(snapshot_id, generation)
+            self._checked(snapshot_id, generation, budget)
+        budget.remaining()
