@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
+from schemii.common.auth.middleware import default_trusted_origins
 from schemii.common.auth.service import COOKIE, password_hash
 from schemii.common.backends import (
     BackendRegistry,
@@ -76,7 +77,7 @@ def test_resource_identity_is_independent_of_profile_role_and_secret(registry):
 
     original = identity()
     assert original.resource == TargetResource(
-        "postgresql", ("postgres.internal", 5432, "analytics")
+        "postgresql", ("postgres.internal", target.port, "analytics")
     )
     assert original.profile_id == target.id
     assert original.role == "reader"
@@ -92,7 +93,7 @@ def test_resource_identity_is_independent_of_profile_role_and_secret(registry):
         assert other != original
     for moved in (
         identity(host="other"),
-        identity(port=5433),
+        identity(port=target.port + 1),
         identity(database="Analytics"),
     ):
         assert moved.resource != original.resource
@@ -116,11 +117,8 @@ def test_managed_routes_bind_the_granted_profile_only_after_authorization(monkey
     app, auth, profile, _, gateway = _application()
     with auth.store.transaction(write=True) as state:
         state["users"]["reader"]["password_hash"] = password_hash("fixture-password")
-    api = TestClient(
-        app,
-        base_url="https://localhost:8001",
-        headers={"Origin": "https://localhost:8001"},
-    )
+    origin = default_trusted_origins().partition(",")[0]
+    api = TestClient(app, base_url=origin, headers={"Origin": origin})
     api.cookies.set(COOKIE, auth.login("reader", "fixture-password")[0])
     root = f"/api/v1/connections/{profile.id}"
     registry = app.state.services.connections.backends
