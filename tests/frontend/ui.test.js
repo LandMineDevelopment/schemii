@@ -172,12 +172,16 @@ test("editable field edges and the active option marker have 3:1 contrast on adj
 
   // Check both sides of each boundary, including the darker fill inside a field.
   checkContrast("line-strong", ["bg", "canvas", "panel", "panel-2", "panel-3"]);
-  checkContrast("faint", ["line", "panel-2", "panel-3"]);
+  checkContrast("faint", ["line", "bg", "canvas", "panel", "panel-2", "panel-3"]);
   const options = await stylesheet("common/web/assets/searchable-select");
   assert.match(options, /\.ui-searchable-select__option\.active\s*\{[^}]*box-shadow:\s*inset [^;]*var\(--faint\)/);
   const studio = await stylesheet("schemer/web/studio");
   const model = await stylesheet("schemoo/web/prototype");
   const editor = await stylesheet("schemii/web/assets/design-editors");
+  const browser = await stylesheet("schemii/web/assets/workspace-browser");
+  assert.match(browser, /\.search-field input\s*\{[^}]*border: 1px solid var\(--line-strong\)/);
+  assert.match(browser, /\.table-search\s*\{[^}]*border: 1px solid var\(--line-strong\)/);
+  assert.match(browser, /\.table-search:focus-within,\s*\.search-field input:focus-visible\s*\{[^}]*outline: 2px solid var\(--faint\)/);
   assert.match(studio, /input, select, textarea\s*\{[^}]*border: 1px solid var\(--line-strong\)/);
   assert.match(studio, /\.ui-searchable-select input\s*\{\s*width: 100%;\s*\}/);
   assert.match(model, /input, select\s*\{[^}]*border: 1px solid var\(--line-strong\)/);
