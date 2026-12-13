@@ -118,7 +118,7 @@ It includes the metadata dump, identity, key probe and original secrets.
 2. When dependencies change, review the constraints, locks and image digests.
    Recompute the SHA-256 of each changed file listed in `dependency_inputs`.
 3. Add a mutation test for the changed boundary. Run the source checks above
-   and inspect `./ci.sh --plan --base <integration-branch>`.
+   and inspect `./ci.sh --selected --plan --base <integration-branch>`.
 4. Coordinate the selected deployment checks on owned disposable fixtures.
    Use only the launcher for stack operations. The [authenticated API smoke](runtime-api-smoke.md)
    requires an explicit origin and a private, test-owned fixture. Keep evidence for

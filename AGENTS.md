@@ -35,13 +35,14 @@ The launcher may use Docker on the host as an implementation detail. Application
 
 Read [the testing feedback policy](docs/testing-feedback.md) before choosing checks.
 Inspect the current PR head and retained local evidence before running tests.
-Use `./ci.sh --plan --base origin/main` for the complete change plan; choose the
-cheapest faithful regression for the edit during development.
+Use `./ci.sh --selected --plan --base origin/main` for the complete change plan.
+Choose the cheapest faithful regression for the edit during development.
 The planner includes committed, staged and unstaged changes. Proven modifications
 to existing owned leaves retain their profile before commit; unknown, untracked,
-mixed or unsafe changes conservatively select full acceptance. Use `./ci.sh --feedback`
-for deterministic feedback with real database/browser acceptance explicitly pending;
-that does not require repeating every acceptance layer after each edit.
+mixed or unsafe changes conservatively select full acceptance. `./ci.sh` and
+`./ci.sh --feedback` run offline smoke checks. Add `--feedback` to `--selected`
+or `--full` for that plan's deterministic checks with acceptance pending.
+This does not require repeating every acceptance layer after each edit.
 
 The coordinator owns acceptance scheduling. Assign developers focused checks and
 reviewers evidence inspection, with reproduction only for a material gap or finding.
@@ -52,8 +53,8 @@ suite. Broaden or repeat checks only for relevant source changes, failures,
 missing evidence or an explicit acceptance requirement. Preserve failed attempts;
 do not retry them away.
 
-GitHub Actions is disabled for this repository. `./ci.sh` runs the complete selected
-local acceptance plan; `./ci.sh --full` deliberately selects every layer. Inspect
+GitHub Actions is disabled for this repository. `./ci.sh --selected` runs the
+complete change-specific plan. `./ci.sh --full` selects every layer. Inspect
 the private source-bound receipts and required layer statuses before claiming
 acceptance or merging. Successful feedback with pending layers is incomplete.
 Provision an explicitly disposable external PostgreSQL database and password for

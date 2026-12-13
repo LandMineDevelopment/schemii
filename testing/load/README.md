@@ -218,7 +218,7 @@ authentication-cleanup smoke therefore leaves campaign recovery unverified and
 [#135](https://github.com/LandMineDevelopment/schemii/issues/135)/
 [#136](https://github.com/LandMineDevelopment/schemii/issues/136) incomplete.
 
-GitHub Actions is disabled. Use `./ci.sh --plan --base origin/main` for the selected
+GitHub Actions is disabled. Use `./ci.sh --selected --plan --base origin/main` for the selected
 local inventory and preserve its source-bound receipts, including failed attempts
 and pending live prerequisites. The coordinator schedules complete selected local
 acceptance and any bounded live observation/authentication-cleanup qualification;

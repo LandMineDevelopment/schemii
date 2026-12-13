@@ -1,19 +1,26 @@
 # Testing feedback and coverage
 
-GitHub Actions is disabled for this repository. Development machines own testing
-through `./ci.sh`, using the existing change planner and reviewed coverage profiles.
-The former workflow is archived unchanged at
-[testing/ci/hosted-workflow.yml](../testing/ci/hosted-workflow.yml), outside
-GitHub's executable workflow directory. Its tests and provider-specific timing
-and reuse tools preserve historical contracts; they do not schedule acceptance
-or supply a current local pass. Do not wait for hosted checks or dispatch Actions.
+GitHub Actions is disabled. Both `./ci.sh` and `./ci.sh --feedback` run offline
+smoke checks for runtime parity, workspace and model state, report caching,
+JSON deltas and Python compilation. With Python and Node installed, these run
+without installing packages, discovering the full suite or starting services.
+The smoke receipt records `acceptance: false` with all acceptance layers pending.
 
 ```bash
-./ci.sh --plan --base origin/main       # Describe all selected commands
-./ci.sh --feedback --base origin/main   # Deterministic prefix; acceptance pending
-./ci.sh --base origin/main              # Complete selected local acceptance
-./ci.sh --full --base origin/main       # Deliberately select all layers
+./ci.sh --plan                  # Smoke commands plus the change plan under selected
+./ci.sh --selected --plan       # Change-specific commands
+./ci.sh --selected --feedback   # Deterministic part of the change plan
+./ci.sh --selected              # Complete change-specific acceptance
+./ci.sh --full --plan           # Every acceptance command
+./ci.sh --full --feedback       # Deterministic part of the full plan
+./ci.sh --full                  # All acceptance layers
 ```
+
+The comparison base defaults to `origin/main`. Use `--base REF` to change it.
+Smoke execution uses a fixed selection regardless of the base. The
+[archived hosted workflow](../testing/ci/hosted-workflow.yml) and its
+provider-specific tools are historical. Do not wait for hosted checks or
+dispatch Actions.
 
 Use the constrained Python and quality bootstrap in
 [testing/README.md](../testing/README.md). The complete deterministic commands
@@ -46,7 +53,7 @@ substitute for a focused regression or a faithful controlled failure.
    Node/Python commands and the required source acceptance layers. A narrow
    selection is feedback during development, not permission to omit acceptance.
 
-Use `./ci.sh --plan --base origin/main` to print the actual
+Use `./ci.sh --selected --plan --base origin/main` to print the actual
 Git comparison, committed/staged/unstaged changed paths, untracked status and all
 required commands. Existing owned regular-file modifications with stable Git and
 working-tree modes retain their profile before commit. The union of each diff
@@ -58,15 +65,14 @@ plan lists those paths as unverified rather than claiming they are unchanged.
 Git configurations that disable executable-mode or symlink discovery also force
 full checks, since they can conceal changes outside the visible diff.
 
-Use `./ci.sh --feedback` for the selected deterministic prefix. Python child
-checks use the selected virtual-environment interpreter. Successful feedback
-always has `acceptance: false`; the receipt lists any remaining database/browser
-work as pending. `./ci.sh` runs the complete selected plan and stops at the first
-failed command or missing prerequisite, after preserving the earlier outcomes.
+Python child checks use the selected interpreter. Successful feedback always
+has `acceptance: false`. The receipt lists remaining database and browser work
+as pending. Acceptance stops at the first failed command or missing prerequisite
+and preserves the earlier outcomes.
 Missing live prerequisites do not block cheap checks that precede that layer.
 A failed, cancelled, incomplete or source-changing run is not acceptance.
 
-Both `./ci.sh --feedback` and `python scripts/test-changes.py --feedback`
+Both `./ci.sh --selected --feedback` and `python scripts/test-changes.py --feedback`
 remove the PostgreSQL inputs listed below from every child environment before
 discovery. The same isolation applies to the deterministic steps of a complete
 run. Only the explicit `tests/integration` command receives the metadata and
@@ -81,11 +87,11 @@ The caller's environment stays intact. Direct pytest or Python test runner
 invocations inherit it, so clear these opt-ins and both endpoint pairs before
 using those commands for offline work.
 
-Each `./ci.sh` execution creates a private directory under `.schemii/local-ci/` with a source-bound
-`receipt.json`, selected base/profile/mode, command status and elapsed time,
-pending layers and sanitized per-case timing summaries where supported. The
-source fingerprint includes dirty working-tree files; inspect it against the
-current source before reuse. Keep receipts, logs, screenshots, traces and account
+Each run except `--plan` creates a private directory under `.schemii/local-ci/`
+with a source-bound `receipt.json`, selected base/profile/mode, command status,
+elapsed time, pending layers and sanitized per-case timing summaries where
+supported. The source fingerprint includes dirty working-tree files. Inspect it
+against the current source before reuse. Keep receipts, logs, screenshots, traces and account
 state private. No artifacts are uploaded automatically. Record prerequisite,
 setup and execution boundaries honestly; a local elapsed time cannot establish
 hosted queue savings. Preserve failed and blocked attempts.
@@ -156,11 +162,12 @@ Mounted application checks still require an isolated HTTPS instance via
 The planner applies the complete committed/staged/unstaged change and selects the
 reviewed profile. Unknown or unsafe changes select full acceptance. The exact
 owned paths and closures live in
-[scripts/ci/test_selection.py](../scripts/ci/test_selection.py); the command list
-printed by `./ci.sh --plan` is authoritative for that checkout and base.
+[scripts/ci/test_selection.py](../scripts/ci/test_selection.py). The command list
+printed by `./ci.sh --selected --plan` is authoritative for that checkout and base.
 
 | Profile | Required checks |
 | --- | --- |
+| Report-only changes | Selected report and index validation |
 | native tooling and its two existing documentation companions | Node, static Python, all native Python controls and changed companion Markdown/link validation |
 | harness or load tooling | Node, static Python, native + harness + load-planner Python closure |
 | existing backend test leaves | Node, static Python, complete deterministic Python |
@@ -169,6 +176,12 @@ printed by `./ci.sh --plan` is authoritative for that checkout and base.
 | Schemer result-cache source, optionally with its existing direct Node regression | complete Node, whole frontend-serving Python file and frozen eight-file browser closure on both devices |
 | Developer inspection source, optionally with its direct helper regression file | complete Node, static Python, eight whole Python files and two mounted browser files on both devices |
 | full | Node, static Python, complete Python, real PostgreSQL and all browser acceptance |
+
+The [inspection policy](../scripts/ci/inspection-coverage.json) lists required
+case IDs by owning file. Only `tests/test_source_inspection.py` can add cases
+without an inventory update. Each addition must pass on its first attempt.
+The other files must match their reviewed inventories. Missing, duplicate or
+misassigned cases fail validation. Each device uses one browser shard.
 
 Native documentation companions retain content/link validation before Node and
 native controls. The narrowly reviewed product profiles retain their whole-file
@@ -340,15 +353,12 @@ The `developer-inspection` profile requires a modification to at least one of
 `tests/test_source_inspection.py`. Direct-helper-only changes keep complete backend
 checks. All eight Python files run whole and unfiltered: source, route, database,
 system and developer inspection, frontend serving, application structure and runtime
-hardening. [inspection-coverage.json](../scripts/ci/inspection-coverage.json) requires
-87 original Python cases as a minimum. Every newly discovered helper case must also
-pass on attempt zero, with its exact helper source identity; no other frozen Python
-file can supply extra cases. The other seven Python files retain their reviewed
-source hashes and exact inventories. Ambient pytest filters are rejected, and the
+hardening. See [selected local acceptance](#selected-local-acceptance) for the
+current case inventory rules. Ambient pytest filters are rejected, and the
 runner preserves the existing four installed-inspection files in one process.
 
 Mounted `shared-ui-audit.spec.js` and `ai-diagnostic-permissions.spec.js` run whole
-on desktop and Android, one exclusively owned stack per device, with all fourteen
+on desktop and Android, one exclusively owned stack per device, with all reviewed
 cases required and no skips. They protect actual generated documents, startup and
 map consumers. Standalone PostgreSQL execution and launcher backup recovery are
 excluded because these owners derive static inspection metadata; the selected

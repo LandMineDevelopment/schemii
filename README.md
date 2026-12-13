@@ -310,23 +310,24 @@ select and authenticate an approved provider before sending schema or row contex
 
 ## Development checks
 
-GitHub Actions is disabled for this repository. Run feedback and acceptance in
-local development through the source-aware entrypoint:
+GitHub Actions is disabled. Run `./ci.sh` for a quick offline smoke check with
+Python and Node. It checks runtime parity, workspace and model state, report
+caching, JSON deltas and Python compilation. It needs no dependency install,
+running application, browser or database. `./ci.sh --feedback` is equivalent.
 
 ```bash
-./ci.sh --plan --base origin/main
-./ci.sh --feedback --base origin/main
-# Coordinator-scheduled complete selected acceptance:
-./ci.sh --base origin/main
-# Deliberately select every layer:
-./ci.sh --full --base origin/main
+./ci.sh --plan                  # Preview smoke and the nested change plan
+./ci.sh --selected --plan       # Inspect the change plan directly
+./ci.sh --selected --feedback   # Run its deterministic checks
+./ci.sh --selected              # Run change-specific acceptance
+./ci.sh --full                  # Run every acceptance layer
 ```
 
-The planner includes committed, staged and unstaged changes and conservatively
-selects full acceptance for unknown or mixed ownership. Feedback runs the selected
-deterministic prefix and always leaves acceptance incomplete. The default command
-runs the complete selected plan, stopping at a failed check or missing prerequisite;
-it does not turn pending database/browser work into a pass. Private receipts under
+The coordinator schedules acceptance. `--selected` compares committed, staged
+and unstaged changes against `origin/main` by default. Unknown or mixed ownership
+selects full acceptance. With either `--selected` or `--full`, use `--plan` to
+preview the commands or `--feedback` to run only the deterministic checks.
+Smoke and feedback leave acceptance pending. Private receipts under
 `.schemii/local-ci/run-*/receipt.json` retain the source fingerprint, comparison
 base, selected profile, command timings and passed/failed/pending statuses, with
 sanitized per-case timing evidence where supported. Review the receipt against
@@ -359,9 +360,9 @@ legacy Python files receive only undefined or unbound-name checks; they are not
 reformatted wholesale. Mypy requires complete function signatures in the two
 selected modules and checks their function bodies. This explicit boundary keeps
 new files in lint and format checks while type coverage expands without forcing
-unrelated changes across the older codebase. `./ci.sh` uses `.venv-quality/bin/python`
-for this step when present; `SCHEMII_CI_QUALITY_PYTHON` selects an explicitly prepared
-quality interpreter elsewhere. Install the project into that environment from
+unrelated changes across the older codebase. The static layer uses
+`.venv-quality/bin/python` when present. `SCHEMII_CI_QUALITY_PYTHON` selects
+a prepared quality interpreter elsewhere. Install the project into that environment from
 the checkout being checked: reusing another checkout's editable installation
 changes Mypy's imported module graph.
 The local plan supplies its comparison
@@ -372,8 +373,10 @@ quality checks. See [the testing policy](docs/testing-feedback.md) and
 Real PostgreSQL integration tests require a disposable, externally reachable
 database and are enabled explicitly. Provision this test database separately;
 the local launcher intentionally keeps its databases private. Never use user data
-or the launcher's metadata database. Complete selected acceptance requires both
-the DSN and password; ordinary pytest skips without them are not database evidence.
+or the launcher's metadata database. Plans that include integration require
+[both disposable database endpoints](testing/README.md#deterministic-developer-feedback).
+This direct pytest example supplies only the metadata pair. Skipped checks
+leave the corresponding database behavior unverified.
 
 ```bash
 SCHEMII_TEST_METADATA_DSN='host=127.0.0.1 port=5432 dbname=schemii_test user=postgres' \
@@ -419,10 +422,10 @@ workspaces, and checks that their catalogs are reachable. It preserves existing
 connections and designs. It is off by default because the complete suite exercises
 shared settings and database contents. Use focused specs when testing against a
 personal stack.
-For `./ci.sh`, bootstrap without supplied credentials creates one private credential
-file in the run directory and reuses it across every selected shard. The receipt
-references its relative filename for later explicit reuse; no passwords are
-recorded in receipts. An existing populated installation still requires its owned
+During browser acceptance, bootstrap without supplied credentials creates a
+private credential file in the run directory and reuses it across every selected
+shard. The receipt includes the relative filename for later explicit reuse
+and excludes passwords. An existing populated installation still requires its owned
 test credentials. Preserve the bootstrap credential file with that disposable
 installation and exclude it from shared evidence.
 Keep screenshots, traces, reports and credentials private. The former hosted

@@ -2,18 +2,22 @@
 
 ## Deterministic developer feedback
 
-GitHub Actions is disabled. Local development owns feedback and acceptance using
-`./ci.sh`; Python 3.12 and Node 22 are the former hosted reference versions. For a
-fresh checkout, create separate test and quality environments with constrained
-dependencies:
+GitHub Actions is disabled. With Python and Node available, run `./ci.sh` or
+`./ci.sh --feedback` for offline smoke checks without installing dependencies.
+`./ci.sh --plan` previews the smoke commands and includes the change-specific
+plan under `selected`. Smoke always leaves acceptance pending.
+
+For broader checks, prepare separate test and quality environments with
+constrained dependencies. Python 3.12 and Node 22 are the former hosted
+reference versions.
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install --constraint constraints.docker.txt --editable '.[dev]'
 python3 -m venv .venv-quality
 .venv-quality/bin/python -m pip install --constraint constraints.docker.txt --editable '.[quality]'
-./ci.sh --plan --base origin/main
-./ci.sh --feedback --base origin/main
+./ci.sh --selected --plan --base origin/main
+./ci.sh --selected --feedback --base origin/main
 ```
 
 `./ci.sh` uses the checkout's `.venv` for tests and `.venv-quality` for static
@@ -28,7 +32,7 @@ also works.
 tests use built-in Node modules. Default pytest discovery includes `tests/` and
 the deterministic provisioning, cleanup and
 native-agent regressions under `testing/`, once each. No launcher rebuild is needed
-for these checks. Both `./ci.sh --feedback` and
+for these checks. Both `./ci.sh --selected --feedback` and
 `python scripts/test-changes.py --feedback` remove the metadata and source
 database pairs and the [five DevOps PostgreSQL opt-ins](../docs/testing-feedback.md#during-development)
 before discovery. Complete runs isolate the same deterministic steps. Only the
@@ -43,10 +47,9 @@ the broad command.
 See [the feedback inventory](../docs/testing-feedback.md) for focused ownership
 commands, unique coverage, cost and the broader pre-merge acceptance path. A fast
 subset or a skipped/live/manual layer is not complete application acceptance.
-Use `./ci.sh --plan --base origin/main` for the complete change plan including
-staged and unstaged edits. `./ci.sh --feedback` runs selected deterministic checks
-with required database/browser acceptance explicitly pending. `./ci.sh` runs the
-complete selected plan; `./ci.sh --full` deliberately selects every layer. Inspect
+Use `./ci.sh --selected` for acceptance based on committed, staged and unstaged
+changes or `./ci.sh --full` for every layer. For either scope, `--plan` lists
+commands and `--feedback` runs only the deterministic checks. Inspect
 existing source-bound checks before scheduling acceptance. Follow
 [the verification reuse policy](../AGENTS.md): the coordinator assigns focused
 checks, reviewers inspect their actual evidence, and a handoff or merge does not
