@@ -46,7 +46,21 @@
 .migration-conversion code { overflow-wrap: anywhere; white-space: pre-wrap; }
 .migration-conversion-help { padding: 12px; line-height: 1.5; border: 1px solid #655084; border-radius: 7px; background: #211b30; }
 .migration-conversion-custom { min-width: 0; }
-.migration-conversion-custom > textarea { display: block; width: 100%; min-height: 80px; margin: 10px 0; resize: vertical; }
+.migration-conversion-custom > textarea {
+  display: block;
+  width: 100%;
+  min-height: 80px;
+  margin: 10px 0;
+  resize: vertical;
+  padding: 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--bg);
+  font: var(--ui-type-control)/1.55 var(--font-mono);
+  tab-size: 2;
+}
+.migration-conversion-custom > textarea:focus { border-color: var(--accent); }
 .migration-conversion-custom > button { margin-top: 10px; }
 .migration-conversion .migration-conversion-error { color: #f0a6ae; }
 .migration-badge { display: inline-flex; min-height: 18px; align-items: center; padding: 0 6px; border: 1px solid #3c4754; border-radius: 999px; color: #8996a4; background: #131a22; font: 700 var(--ui-type-caption) var(--font-mono); text-transform: uppercase; letter-spacing: .05em; white-space: nowrap; }
