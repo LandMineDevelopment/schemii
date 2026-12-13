@@ -850,7 +850,7 @@ test('large dimension legends scroll while compact plots stay visible and result
 
 test('long dashboard and KPI titles leave the value and measure visible on phones and tablets', async ({ page }) => {
   const { fixture } = await mock(page, { chartTypes: true });
-  fixture.dashboard.name = 'Quarterly sales by territory and reporting period';
+  fixture.dashboard.name = `Quarterly sales ${'0123456789abcdef'.repeat(2)}`;
   fixture.dashboard.tiles.find(tile => tile.kind === 'kpi').title = 'UninterruptedTitle'.repeat(6);
   await page.setViewportSize({ width: 320, height: 568 });
   await page.goto('/schemer');
@@ -861,8 +861,20 @@ test('long dashboard and KPI titles leave the value and measure visible on phone
   await expect(library.locator('.dashboard-link')).toHaveCount(1);
   expect(await library.evaluate(list => list.scrollWidth <= list.clientWidth)).toBe(true);
   const tile = page.locator('.analytics-tile[data-kind=kpi]');
-  for (const width of [320, 768, 844]) {
+  for (const width of [320, 768, 836, 844]) {
     await page.setViewportSize({ width, height: 568 });
+    if (width >= 768) {
+      const heading = await page.locator('.dashboard-heading').evaluate(header => {
+        const title = header.querySelector('h1');
+        const tools = header.querySelector('.dashboard-tools').getBoundingClientRect();
+        return {
+          lines: Math.round(title.getBoundingClientRect().height / parseFloat(getComputedStyle(title).lineHeight)),
+          actionsBelow: tools.top >= title.getBoundingClientRect().bottom,
+          overflow: header.scrollWidth - header.clientWidth,
+        };
+      });
+      expect(heading).toEqual({ lines: 1, actionsBelow: true, overflow: 0 });
+    }
     const body = await tile.locator('.tile-body').boundingBox();
     for (const text of await kpi.locator('strong, span').all()) {
       const box = await text.boundingBox();

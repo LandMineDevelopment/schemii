@@ -64,12 +64,17 @@ button:disabled { cursor: default; }
 .welcome h1, .empty-canvas h2 { color: var(--text); }
 .empty-canvas { grid-column: 1/-1; padding: 64px 16px; border-block: 1px solid var(--line); }
 .empty-canvas > svg { width: 40px; height: 40px; color: var(--accent); }
-.dashboard-heading { gap: 16px; padding-bottom: 18px; }
+.dashboard-heading { flex-wrap: wrap; gap: 10px 16px; padding-bottom: 18px; }
 .dashboard-identity { min-width: 0; overflow-wrap: anywhere; }
 .dashboard-identity h1 { text-wrap: balance; }
 .dashboard-byline { flex-wrap: wrap; margin-top: 6px; gap: 3px 16px; color: var(--muted); font-size: 12px; }
 #dashboard-status { color: var(--faint); }
-.dashboard-tools { flex: none; }
+.dashboard-tools { flex: none; margin-left: auto; }
+@media (min-width: 761px) {
+  /* Let the title determine when the toolbar wraps. The byline can wrap independently. */
+  .dashboard-identity { flex: 1 1 auto; }
+  .dashboard-byline { contain: inline-size; }
+}
 .management { gap: 2px; padding-right: 10px; border-right: 1px solid var(--line); }
 #delete-dashboard:hover { color: var(--danger); }
 #stop-dashboard { color: var(--warning); }
