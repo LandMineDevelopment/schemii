@@ -15,6 +15,8 @@ import time
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.ai.pi import PiError
+from schemii.common.ai.targets import check_target, fingerprint
+from schemii.common.connections.routes import discovery_errors
 from schemii.common.ai.limits import record_ai_limit
 from schemii.common.ai.context import bounded_tool_receipt, compact_tool_context, final_response_system, final_response_messages
 from schemii.common.query_executions.cancellation import QueryCancellationRegistry
@@ -156,6 +158,25 @@ class Conversations:
                "messages":[],"activity":[],"pending":None,"error":None,"createdAt":now(),"updatedAt":now(),revision_key:None}
         return self.store.create(owner,value)
 
+    def _binding(self, owner, chat, scoped, action=None):
+        return self.adapter.target_binding(
+            scoped or self.services, owner, chat[self.subject_key], chat.get("sourceConnectionId"), action)
+
+    def _review_targets(self, owner, chat, scoped, actions):
+        bindings = [self._binding(owner, chat, scoped)]
+        bindings.extend(self._binding(owner, chat, scoped, action) for action in actions)
+        return [fingerprint(item) if item else None for item in bindings], bindings
+
+    def _check_delivery(self, owner, scoped, targets):
+        # A report must retain the exact viewer grant. Never substitute author access.
+        for binding in targets:
+            if scoped is not None:
+                with discovery_errors():
+                    binding.require_current(scoped.binding)
+            else:
+                check_target(self.services.connections.for_product(self.product), owner,
+                             binding.identity.profile_id, expected=binding)
+
     def snapshot(self, owner, chat_id, scope=None):
         value = self.store.get(owner, chat_id)
         value.setdefault("reasoningEffort", "default")
@@ -164,20 +185,27 @@ class Conversations:
             self._prune_transient()
             state=self.active.get((owner,chat_id))
             value["stream"] = state["stream"].getvalue() if state else ""
+            targets = set(state["targets"]) if value["stream"] else set()
             cached_progress=self.transient.get((owner,chat_id,"progress"))
             value["progress"] = deepcopy(state.get("progress")) if state else (
                 json.loads(cached_progress[1]) if cached_progress else None)
             for message in value["messages"]:
                 cached=self.transient.get((owner,chat_id,message["id"]))
-                if cached: message["text"]=cached[1]
+                if cached:
+                    message["text"], bindings = cached[1]
+                    targets.update(bindings)
         scoped = self._scope(owner, value[self.subject_key], scope)
+        self._check_delivery(owner, scoped, targets)
+        if value["pending"]:
+            value["pending"].pop("targetDigests", None)
         if scoped is not None:
             value["permissions"] = scoped.permissions
             value["availableActions"] = self.adapter.actions_for_permissions(scoped.permissions)
         return value
 
-    def _start_progress(self, owner, chat_id, turn_id, scope=None):
-        self.active[owner,chat_id]={"turnId":turn_id,"scope":scope,"stream":StringIO(), "progress":{
+    def _start_progress(self, owner, chat_id, turn_id, scope, reviewed, prior=()):
+        self.active[owner,chat_id]={"turnId":turn_id,"scope":scope,"reviewed":reviewed,
+            "targets":set(reviewed).union(prior) - {None}, "stream":StringIO(), "progress":{
             "turnId":turn_id,"startedAt":now(),"state":"working","stages":[]}}
         self.transient.pop((owner,chat_id,"progress"),None)
 
@@ -219,10 +247,12 @@ class Conversations:
         # Reads only expire entries. Budget on writes, retaining responses
         # ahead of native tool continuations as before.
         limit = self.policy.transient_response_memory_bytes
-        total = sum(len(v[1].encode()) for v in self.transient.values())
+        def entry_size(value):
+            return len((value if isinstance(value, str) else value[0]).encode())
+        total = sum(entry_size(v[1]) for v in self.transient.values())
         while total > limit:
             _, (_, text) = self.transient.popitem(last=False)
-            total -= len(text.encode())
+            total -= entry_size(text)
         total += sum(v[2] for v in self.continuations.values())
         while total > limit:
             _, (_, _, length) = self.continuations.popitem(last=False)
@@ -233,7 +263,8 @@ class Conversations:
         if sensitive:
             message["transient"]=True
             with self.lock:
-                self.transient[owner,value["id"],message["id"]]=(time.monotonic(),text)
+                targets = frozenset(self.active[owner, value["id"]]["targets"])
+                self.transient[owner,value["id"],message["id"]]=(time.monotonic(), (text, targets))
                 self._prune_transient(added=True)
             message["text"]="This response analyzed live query data and was not stored. Ask again to rerun the query; the data may have changed."
         value["messages"].append(message)
@@ -269,7 +300,10 @@ class Conversations:
             raise ApiProblem(error.status,error.code,str(error)) from error
 
     def send(self, owner, chat_id, body, scope=None):
-        self._require_available(owner,self._get(owner,chat_id,scope),scope)
+        chat = self.store.get(owner, chat_id)
+        scoped = self._scope(owner, chat[self.subject_key], scope)
+        self._require_available(owner, chat, scope)
+        binding = self._binding(owner, chat, scoped)
         if len(body["text"].encode()) > self.policy.prompt_bytes:
             self._limit(owner,"ai_prompt_limit","ai.prompt_bytes",self.policy.prompt_bytes,"The message exceeds the configured prompt size. Shorten it and retry.")
         with self.lock:
@@ -282,7 +316,7 @@ class Conversations:
                 if value["title"] == "New conversation": value["title"]=body["text"][:80]
                 value.update(status="working",error=None,pending=None,turnUsedRows=False,turnId=uid("turn"))
             value=self.store.update(owner,chat_id,change,body["expectedRevision"])
-            self._start_progress(owner,chat_id,value["turnId"],scope)
+            self._start_progress(owner, chat_id, value["turnId"], scope, [binding])
         return value
 
     def preferences(self, owner, chat_id, body, scope=None):
@@ -335,6 +369,18 @@ class Conversations:
             self._require_capacity(owner)
             scoped = self._scope(owner, previous[self.subject_key], scope)
             actions = []
+            pending = previous["pending"]
+            if not pending or pending["id"] != body["pendingId"]:
+                raise ApiProblem(409,"ai_approval_stale","This approval is no longer pending.")
+            if body["approved"]:
+                evidence, reviewed = self._review_targets(owner, previous, scoped, pending["actions"])
+                if evidence != pending.get("targetDigests"):
+                    raise ApiProblem(409, "target_changed", "The database target changed. Request a fresh proposal.")
+            else:
+                reviewed = [self._binding(owner, previous, scoped)]
+            cached = self.continuations.get((owner, chat_id))
+            prior = cached[1]["targets"] if cached else ()
+            self._check_delivery(owner, scoped, prior)
             def change(value):
                 pending=value["pending"]
                 if value["status"] != "waiting_approval" or not pending or pending["id"] != body["pendingId"]:
@@ -349,7 +395,7 @@ class Conversations:
                             raise ApiProblem(403,"ai_action_forbidden","Dashboard permissions changed. The pending action cannot be approved.")
                 value.update(status="working",pending=None,turnId=uid("turn"),error=None)
             value=self.store.update(owner,chat_id,change,body["expectedRevision"])
-            self._start_progress(owner,chat_id,value["turnId"],scope)
+            self._start_progress(owner, chat_id, value["turnId"], scope, reviewed, prior)
         return value, actions, not body["approved"]
 
     def _authorized(self, owner, chat_id, turn_id):
@@ -358,8 +404,10 @@ class Conversations:
             if state.get("turnId") != turn_id: return False
             try:
                 self._require_product_access(owner)
+                scoped = None
                 if hasattr(self.adapter, "authorize"):
-                    self._scope(owner, self.store.subject(owner, chat_id), state.get("scope"))
+                    scoped = self._scope(owner, self.store.subject(owner, chat_id), state.get("scope"))
+                self._check_delivery(owner, scoped, state["targets"])
             except Exception:
                 return False
             return True
@@ -372,6 +420,10 @@ class Conversations:
         self._require_product_access(owner)
         chat = self.store.get(owner, chat_id)
         scoped = self._scope(owner, chat[self.subject_key], state.get("scope"))
+        subject = state["reviewed"][0]
+        if subject is not None and self._binding(owner, chat, scoped) != subject:
+            raise ApiProblem(409, "target_changed", "The source changed. Reload the conversation.")
+        self._check_delivery(owner, scoped, state["targets"])
         return state, chat, scoped
 
     def _execute(self, owner, chat_id, turn_id, actions, approved=False):
@@ -397,7 +449,17 @@ class Conversations:
                     if (selected and operation in {"create_model", "list_namespaces", "catalog"}
                             and action["args"].get("connectionId") != selected):
                         raise ApiProblem(403, "ai_source_mismatch", "Use the selected source connection.")
-                result=self.adapter.execute_action(scoped or self.services,owner,chat[self.subject_key],action)
+                binding = self._binding(owner, chat, scoped, action)
+                # An action may select another owned model. Revalidating a set
+                # of live connections alone would allow two sources to swap.
+                if approved and binding != state["reviewed"][index + 1]:
+                    raise ApiProblem(409, "target_changed", "The reviewed source changed.")
+                if binding is not None:
+                    with self.lock:
+                        state["targets"].add(binding)
+                        self._check_delivery(owner, scoped, state["targets"])
+                result=self.adapter.execute_action(scoped or self.services, owner, chat[self.subject_key],
+                                                   action, **({"expected": binding} if binding else {}))
                 if self.product == "schemoo" and operation == "get_result_page" and isinstance(result, dict):
                     args = action.get("args", {})
                     cursor = result.get("nextCursor")
@@ -631,10 +693,14 @@ class Conversations:
                                 self._limit(owner,"ai_proposal_limit","ai.proposal_bytes_per_turn",self.policy.proposal_bytes_per_turn,"This action batch is too large to review. Ask for smaller changes.")
                             with self.lock:
                                 if not self._authorized(owner,chat_id,turn_id): return
+                                review = self._scope(owner, current[self.subject_key], state.get("scope"))
+                                evidence, _ = self._review_targets(owner, current, review, actions)
                                 def pause(value):
-                                    value.update(status="waiting_approval",turnUsedRows=sensitive,pending={"id":uid("approval"),"actions":actions,"createdAt":now()})
+                                    value.update(status="waiting_approval",turnUsedRows=sensitive,pending={
+                                        "id":uid("approval"), "actions":actions, "createdAt":now(),
+                                        "targetDigests":evidence})
                                 self.store.update(owner,chat_id,pause)
-                                continuation = {"messages":deepcopy(messages),"index":i,"calls":[{"id":reply.tool_call_ids[j],"name":call[0],"index":j} for j,call in enumerate(reply.tool_calls) if j >= i]}
+                                continuation = {"targets":tuple(state["targets"]),"messages":deepcopy(messages),"index":i,"calls":[{"id":reply.tool_call_ids[j],"name":call[0],"index":j} for j,call in enumerate(reply.tool_calls) if j >= i]}
                                 self.continuations[owner,chat_id] = (time.monotonic(), continuation, size(continuation))
                                 self.continuations.move_to_end((owner, chat_id))
                                 self._prune_transient(added=True)

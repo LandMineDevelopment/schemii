@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from test_assistant_target_operations import database_services
 from schemii.common.admin_config import AdminConfig, AiPolicy
 from schemii.common.ai.pi import PiReply
 from schemii.common.postgres.console.models import (
@@ -164,7 +165,8 @@ class ReplayConsole:
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
         )
 
-    def reserve(self, owner, workspace_id, request):
+    def reserve(self, owner, workspace_id, request, *, expected):
+        assert expected.actor_id == owner
         self.reserve_calls.append(request)
         return SimpleNamespace(id="cex_" + "2" * 32)
 
@@ -210,6 +212,11 @@ def test_released_ai_query_result_reruns_saved_sql_without_persisting_rows() -> 
     )
     turn, _ = repository.create_turn(owner, chat.id, "Count rows", None, 4, 2, 100)
     repository.claim_turn(owner, chat.id, turn.id)
+    console = ReplayConsole()
+    services = database_services(owner, console=console)
+    service = AiService(repository, None, services)
+    action = {"sql": "SELECT count(*) AS total FROM orders"}
+    binding = service._action_target(owner, chat, services.workspaces.get(), "data_read", action)
     proposal = repository.create_proposal(
         owner,
         chat.id,
@@ -217,8 +224,8 @@ def test_released_ai_query_result_reruns_saved_sql_without_persisting_rows() -> 
         "raw_sql_read",
         "data_read",
         "Count rows",
-        {"sql": "SELECT count(*) AS total FROM orders"},
-        "a" * 64,
+        action,
+        service._proposal_digest(chat, 1, 0, "raw_sql_read", "data_read", action, binding),
         1,
         0,
         False,
@@ -239,15 +246,6 @@ def test_released_ai_query_result_reruns_saved_sql_without_persisting_rows() -> 
             "hasMore": False,
         },
     )
-    console = ReplayConsole()
-    workspace = SimpleNamespace(revision=1)
-    services = SimpleNamespace(
-        admin_config=AdminConfig(),
-        console=console,
-        workspaces=SimpleNamespace(get=lambda _owner, _workspace: workspace),
-    )
-    service = AiService(repository, None, services)
-
     page = service.query_result(owner, chat.id, operation.id, None)
 
     assert page.rows == [[2]]

@@ -3,6 +3,8 @@ from secrets import token_hex
 from pydantic import Field
 
 from schemii.common.api.models import ApiModel
+from schemii.common.ai.targets import check_source
+from schemii.common.connections.operations import TargetOperation
 from schemii.common.postgres.console.models import (
     ConsoleTransactionCreate, ConsoleTransactionExecutionCreate, ConsoleTransactionCommand,
 )
@@ -12,23 +14,32 @@ class WriteBatch(ApiModel):
     statements: list[str] = Field(min_length=1, max_length=1000)
 
 
-def execute_write(services, owner, workspace_id, workspace_revision, action, *, is_authorized=lambda: True):
+def execute_write(services, owner, workspace_id, workspace_revision, action, *, expected=None, is_authorized=lambda: True):
+    access = services.connections.for_product("schemii")
+
+    def check(binding):
+        workspace = services.workspaces.get(owner, workspace_id)
+        return check_source(access, owner, workspace, TargetOperation.AI_WRITE, expected=binding)
+
+    binding = check(expected)
     console = services.console
     settings = console.settings(owner)
     transaction = console.create_transaction(owner, workspace_id, ConsoleTransactionCreate(
         console_id="con_" + token_hex(16), expected_workspace_revision=workspace_revision,
-        expected_settings_revision=settings.revision))
+        expected_settings_revision=settings.revision), expected=binding)
     commit_attempted = False
     try:
         execution = console.reserve_transaction_execution(owner, workspace_id, transaction.id,
             ConsoleTransactionExecutionCreate(expected_revision=transaction.revision,
                 statements=action["statements"]))
+        check(binding)
         console.run_transaction(owner, execution.id)
         execution = console.get(owner, workspace_id, execution.id)
         current = console.get_transaction(owner, workspace_id, transaction.id)
         if execution.status != "succeeded" or not is_authorized():
             from .service import AiServiceError
             raise AiServiceError(422, "ai_write_failed", "The SQL batch failed; no commit was requested. Check the Console execution receipt.")
+        check(binding)
         commit_attempted = True
         result = console.commit_transaction(owner, workspace_id, transaction.id,
             ConsoleTransactionCommand(expected_revision=current.revision))

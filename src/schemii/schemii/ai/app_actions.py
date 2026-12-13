@@ -13,7 +13,9 @@ from typing import Annotated, Literal, Union, get_type_hints
 from fastapi import Response
 from fastapi.params import Param
 from pydantic import ConfigDict, Field, RootModel, create_model
+from schemii.common.ai.targets import check_source, check_target, list_namespaces, supports_assistant, use_probe
 from schemii.common.api.models import ApiModel
+from schemii.common.connections.operations import TargetOperation
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal
 from schemii.common.connections import routes as connections
@@ -97,6 +99,9 @@ for name, operation in OPERATIONS.items():
             default = deepcopy(default)
         elif default is inspect.Parameter.empty:
             default = ...
+        if key == 'product':
+            # An application action cannot borrow a different product's grants.
+            annotation = Literal['schemii']
         if key == 'body' and annotation in _PUBLIC_CONNECTIONS:
             annotation = _PUBLIC_CONNECTIONS[annotation]
         if key == 'workspace_id':
@@ -117,9 +122,40 @@ def permission_id(action):
     return OPERATIONS[AppAction.model_validate(action).root.operation].permission
 
 
-def execute_action(services, owner, workspace_id, action):
+def action_target(services, owner, workspace_id, action, *, expected=None):
+    """Resolve the destination named by the action, which can differ from the chat."""
+    parsed = AppAction.model_validate(action).root
+    name, args = parsed.operation, parsed.args
+    if name in {'get_catalog', 'update_browser_layout'}:
+        workspace = services.workspaces.get(owner, args.workspace_id or workspace_id)
+        return check_source(services.connections.for_product("schemii"), owner, workspace,
+                            TargetOperation.INSPECT_CATALOG, expected=expected)
+    if name == 'open_postgres_workspace':
+        return check_target(services.connections.for_product("schemii"), owner,
+                            args.body.connection_id, TargetOperation.INSPECT_CATALOG, expected=expected)
+    if hasattr(args, 'connection_id'):
+        required = {
+            'test_connection': (TargetOperation.TEST_CONNECTION,),
+            'list_namespaces': (TargetOperation.LIST_NAMESPACES,),
+            'update_connection': (TargetOperation.AI_WRITE,),
+            'delete_connection': (TargetOperation.AI_WRITE,),
+        }
+        return check_target(services.connections.for_product("schemii"), owner,
+                            args.connection_id, *required.get(name, ()), expected=expected)
+    return None
+
+
+def execute_action(services, owner, workspace_id, action, *, expected=None):
     parsed = AppAction.model_validate(action).root
     operation = OPERATIONS[parsed.operation]
+    binding = action_target(services, owner, workspace_id, action, expected=expected)
+    if parsed.operation == 'list_namespaces':
+        result = list_namespaces(services.connections.for_product("schemii"), binding, services.postgres)
+        return result.model_dump(mode='json', by_alias=True)
+    if parsed.operation == 'test_connection':
+        with use_probe(services.connections.for_product("schemii"), binding,
+                       TargetOperation.TEST_CONNECTION, services.postgres) as target:
+            return connections.connection_test_result(target).model_dump(mode='json', by_alias=True)
     kwargs = {key: getattr(parsed.args, key) for key in type(parsed.args).model_fields}
     if 'workspace_id' in kwargs:
         kwargs['workspace_id'] = kwargs['workspace_id'] or workspace_id
@@ -130,13 +166,18 @@ def execute_action(services, owner, workspace_id, action):
         raise ApiProblem(409, 'ai_current_workspace_delete',
                          'Delete this workspace from the workspace manager or from another workspace assistant. Deleting it here would also delete this conversation and its approval receipt.')
     if 'body' in kwargs:
-        expected = get_type_hints(operation.handler)['body']
+        body_type = get_type_hints(operation.handler)['body']
         # Preserve omitted update fields; explicit null is never synthesized.
-        kwargs['body'] = expected.model_validate(kwargs['body'].model_dump(exclude_unset=True))
+        kwargs['body'] = body_type.model_validate(kwargs['body'].model_dump(exclude_unset=True))
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
     if 'response' in inspect.signature(operation.handler).parameters:
         kwargs['response'] = Response()
     value = operation.handler(request=request, principal=Principal(user_id=owner, authentication_source='local_prototype'), **kwargs)
+    if parsed.operation == 'list_connections':
+        value.connections = [profile for profile in value.connections
+                             if supports_assistant(services.connections, owner, 'schemii', profile)]
+    if binding is not None and parsed.operation not in {'delete_connection', 'update_connection'}:
+        action_target(services, owner, workspace_id, action, expected=binding)
     if isinstance(value, Response):
         return {'status': 'succeeded', 'operation': parsed.operation, 'httpStatus': value.status_code}
     if hasattr(value, 'model_dump'):

@@ -3,6 +3,7 @@ from typing import Literal
 from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from schemii.common.api.errors import ApiProblem
+from schemii.common.connections.operations import TargetOperation
 
 OPERATIONS = ('create', 'list', 'inspect', 'execute', 'explain', 'begin', 'commit', 'rollback', 'cancel', 'close', 'copy_upload', 'copy_download')
 
@@ -56,7 +57,36 @@ def required_actions(action):
     return tuple(dict.fromkeys(ids))
 
 
-def execute(ai, owner, chat, action, authorized):
+def target_operations(action):
+    name = action["operation"]
+    required = [TargetOperation.RAW_SESSION]
+    if name == "copy_upload":
+        required.append(TargetOperation.BULK_IMPORT)
+    if name == "copy_download":
+        required.append(TargetOperation.CSV_EXPORT)
+    if name == "explain" or name == "execute" and {"query.analyze", "query.explain"}.intersection(required_actions(action)):
+        required.append(TargetOperation.EXPLAIN)
+    # Unrestricted SQL and measured plans can change data. COPY TO can
+    # also wrap a data-modifying statement with RETURNING.
+    if (name in {"execute", "commit", "copy_upload"} or name == "explain" and action.get("analyze")
+            or name == "copy_download" and (action.get("commitMode", "manual") != "manual"
+                                           or _copy_can_write(action["sql"]))):
+        required.append(TargetOperation.AI_WRITE)
+    return tuple(required)
+
+
+def _copy_can_write(sql):
+    from pglast import parse_sql
+    try:
+        statement, = parse_sql(sql)
+        query = statement.stmt.query
+    except Exception:
+        return True
+    # Even a SELECT in a raw session can invoke a function with side effects.
+    return query is not None
+
+
+def execute(ai, owner, chat, action, authorized, *, expected):
     from schemii.schemii.console.raw_session import SessionCreate, SqlCreate
     from schemii.schemii.console.raw_session import build_raw_explain_sql
     request = RawConsoleAction.model_validate(action)
@@ -69,9 +99,11 @@ def execute(ai, owner, chat, action, authorized):
     if operation == 'create':
         workspace = ai.services.workspaces.get(owner, chat.workspace_id)
         return manager.create(owner, chat.workspace_id, SessionCreate(console_id='con_' + uuid4().hex,
-            expected_workspace_revision=workspace.revision, expected_settings_revision=ai.services.console.settings(owner).revision))
+            expected_workspace_revision=workspace.revision, expected_settings_revision=ai.services.console.settings(owner).revision), expected=expected)
     if operation == 'list':
-        return manager.list_sessions(owner, chat.workspace_id)
+        sessions = manager.list_sessions(owner, chat.workspace_id)
+        check()
+        return sessions
     session = manager.get(owner, chat.workspace_id, request.sessionId, validate_target=operation not in {'close', 'cancel'})
     if operation == 'inspect':
         result = {'session': manager.view(session), 'activity': manager.activity(session)}
@@ -81,6 +113,7 @@ def execute(ai, owner, chat, action, authorized):
                 raise ApiProblem(404, 'console_execution_not_found', 'Execution is not in this session')
             result['execution'] = {key: value for key, value in receipt.items() if key not in {'results', 'notices', 'errorMessage'}}
 
+        check()
         return result
     if operation == 'cancel':
         with session['signalLock']:

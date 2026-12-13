@@ -11,6 +11,7 @@ from schemii.common.ai.pi import PiError
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.service import AuthService
 from schemii.common.connections.models import PostgresConnectionCreate
+from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.service import ConnectionService
 from schemii.common.connections.store import ConnectionNotFoundError, InMemoryConnectionRepository
 from schemii.common.postgres.console.models import ConsoleExecution
@@ -31,22 +32,25 @@ EXPLORE = {"root": "people", "fields": [{"table": "people", "column": "name"}]}
 
 @pytest.fixture
 def services():
-    def catalog(services, owner, connection_id, namespace, fresh=False, expected_profile=None):
+    def catalog(services, owner, connection_id, namespace, fresh=False, expected_profile=None, expected=None):
         if owner != "alice" or connection_id != CONNECTION_ID:
             raise ConnectionNotFoundError("Connection not found")
         return {"connectionId": CONNECTION_ID, "connectionRevision": 1, "namespace": namespace, "database": "warehouse",
                 "fingerprint": "catalog-one", "positions": [], "relationships": [],
                 "tables": [{"name": "people", "columns": [{"name": "id", "dataType": "uuid"},
                     {"name": "name", "dataType": "text"}]}]}
-    connections = SimpleNamespace(get=lambda owner, connection_id: SimpleNamespace(
-        id=CONNECTION_ID, database="warehouse", owner_id=owner, revision=1)
-        if owner == "alice" and connection_id == CONNECTION_ID
-        else (_ for _ in ()).throw(ConnectionNotFoundError("Connection not found")),
-        list=lambda owner: [SimpleNamespace(
-            id=CONNECTION_ID, name="Warehouse", database="warehouse", revision=1,
-            password="never share", host="private-host", username="private-user")]
-        if owner == "alice" else [])
-    connections.for_product = lambda product: connections
+    connections = ConnectionService(InMemoryConnectionRepository(), ())
+    profile = connections.create("alice", PostgresConnectionCreate(
+        name="Warehouse", database="warehouse", host="private-host", username="private-user",
+        password="never share")).model_copy(update={"id": CONNECTION_ID})
+
+    def get(owner, connection_id):
+        if owner != "alice" or connection_id != CONNECTION_ID:
+            raise ConnectionNotFoundError("Connection not found")
+        return profile
+
+    connections.get = get
+    connections._repository.list = lambda owner: [profile] if owner == "alice" else []
     return SimpleNamespace(models=InMemoryModelRepository(), connections=connections,
                            model_catalogs=SimpleNamespace(get=catalog),
                            workspaces=SimpleNamespace(list=lambda owner: []), console=None)
@@ -152,7 +156,6 @@ def test_owned_models_catalog_and_context(services, model):
 
 
 def test_duplicate_tool_uses_native_saved_snapshot_and_compact_receipt(services, model):
-    services.connections.get = lambda owner, connection_id: SimpleNamespace(database="warehouse")
     run(services, "create_preview", {"name": "Current", "explore": EXPLORE}, model["id"])
     body = {"name": "People copy", "expectedRevision": 1,
         "expectedLayoutRevision": 1, "expectedExploreRevision": 1}
@@ -354,6 +357,7 @@ def test_result_sampling_enforces_rows_bytes_and_discloses_skipped_page_rows(ser
     services.admin_config = SimpleNamespace(ai=SimpleNamespace(result_context_rows=2, result_context_bytes=800))
     page = {"rows": [["first"], ["a" * 2000], ["third"]], "columns": [{"name": "label"}], "nextCursor": "next"}
     services.console = SimpleNamespace(read_owned=lambda owner, execution_id, connections: SimpleNamespace(
+        binding=connections.check_operation(owner, CONNECTION_ID, TargetOperation.MODEL_READ),
         page=lambda result_id, cursor, page_size: page))
     result = run(services, "get_result_page", {"executionId": EXECUTION_ID, "resultId": RESULT_ID})
     assert result["rows"] == [["first"]]
@@ -399,10 +403,11 @@ def test_download_handoffs_are_owned_disabled_and_do_not_disclose_rows(services,
     with pytest.raises(ApiProblem):
         run(services, "export_model", model=model["id"], owner="bob")
     calls = []
-    def owned(owner, execution_id):
+    def owned(owner, execution_id, access):
         calls.append((owner, execution_id))
-        return SimpleNamespace(results=[SimpleNamespace(id=RESULT_ID, rows=[["private"]])])
-    services.console = SimpleNamespace(get_owned=owned)
+        return SimpleNamespace(binding=access.check_operation(owner, CONNECTION_ID, TargetOperation.MODEL_READ),
+            execution=SimpleNamespace(results=[SimpleNamespace(id=RESULT_ID, rows=[["private"]])]))
+    services.console = SimpleNamespace(read_owned=owned)
     result = run(services, "export_result", {"executionId": EXECUTION_ID, "resultId": RESULT_ID})
     assert calls == [("alice", EXECUTION_ID)]
     assert result["url"].endswith(f"/{RESULT_ID}/export.csv")

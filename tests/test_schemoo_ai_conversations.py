@@ -64,6 +64,10 @@ class Adapter:
         self.executed = []
         self.failure = None
 
+    def target_binding(self, services, owner, model_id, source_connection_id, action=None):
+        # This standalone conversation adapter has no database operations.
+        return None
+
     def context(self, services, owner, model_id):
         if owner != "alice" or model_id != MODEL:
             raise ApiProblem(404, "model_not_found", "Model not found")

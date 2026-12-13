@@ -18,6 +18,8 @@ from fastapi import BackgroundTasks, Response
 from pydantic import Field, TypeAdapter, create_model
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.ai.targets import check_source, check_target, list_namespaces, supports_assistant
+from schemii.common.connections.operations import TargetOperation
 from schemii.common.ai.tool_schema import provider_schema
 from schemii.common.ai.results import bounded_page as _bounded_page
 from schemii.common.connections import routes as connection_routes
@@ -379,31 +381,39 @@ def _json(value):
 
 
 def _connections(services, owner):
-    visible = services.connections.for_product("schemoo").list(owner)
-    return [{"id": item.id, "name": item.name, "database": item.database,
-             "revision": item.revision} for item in visible]
+    return [item for item in services.connections.for_product("schemoo").list(owner)
+            if supports_assistant(services.connections, owner, "schemoo", item)]
+
+
+def _inventory(services, owner, *, models=True):
+    visible = _connections(services, owner)
+    result = {"connections": [{"id": item.id, "name": item.name, "database": item.database,
+                                "revision": item.revision} for item in visible]}
+    if models:
+        keys = {(item.owner_id or owner, item.id, item.database) for item in visible}
+        result["models"] = [_json(item) for item in services.models.list(owner)
+                            if (item.connection_owner_id or owner, item.connection_id, item.database) in keys]
+    return result
 
 
 _NAMESPACE_LIMIT = 100
 
 
-def _source_metadata(services, owner, current_model_id, args):
+def _source_metadata(services, owner, current_model_id, args, binding):
     if current_model_id:
         with routes.api_errors():
             _, _, connection_id = zen_scope(services, owner, current_model_id)
         if args.connectionId != connection_id:
             raise ApiProblem(403, "ai_source_mismatch", "Use the current model's source connection.")
 
-    # Both routes perform their own product scoping on the original services.
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
-    principal = Principal(user_id=owner, authentication_source="local_prototype")
     if isinstance(args, CatalogArguments):
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
+        principal = Principal(user_id=owner, authentication_source="local_prototype")
         catalog = routes.get_catalog(request=request, principal=principal,
                                      connection_id=args.connectionId, namespace=args.namespace)
         return {key: value for key, value in catalog.items() if key not in {"workspaceId", "positions"}}
 
-    result = connection_routes.list_connection_namespaces(
-        request=request, principal=principal, product="schemoo", connection_id=args.connectionId)
+    result = list_namespaces(services.connections.for_product("schemoo"), binding, services.postgres)
     names = [item.name for item in result.namespaces if not item.system]
     return {"connectionId": result.connection_id, "connectionRevision": result.connection_revision,
             "namespaces": names[:_NAMESPACE_LIMIT], "truncated": len(names) > _NAMESPACE_LIMIT}
@@ -429,18 +439,94 @@ def _preview_receipt(result):
             **{key: result[key] for key in ("modelId", "name", "revision")}}
 
 
-def execute_action(services, owner, current_model_id, action):
-    """Execute one already-authorized action and return its actual API receipt."""
-    parsed = _ACTION.validate_python(action)
+def _operations(name, binding):
+    if name in {"catalog", "create_model"}:
+        return (TargetOperation.INSPECT_READABLE if binding.identity.owner_id != binding.actor_id
+                else TargetOperation.INSPECT_CATALOG,)
+    if name == "list_namespaces":
+        return (TargetOperation.LIST_NAMESPACES,)
+    if name in {"explain_model", "analyze_model"}:
+        return (TargetOperation.MODEL_READ, TargetOperation.EXPLAIN)
+    if name == "export_result":
+        return (TargetOperation.MODEL_READ, TargetOperation.CSV_EXPORT)
+    if name in {"validate_model", "plan_model", "execute_model", "parameter_values", "domain_values",
+                "get_execution", "get_activity", "get_result_page"}:
+        return (TargetOperation.MODEL_READ,)
+    return ()
+
+
+def _resolve(services, owner, model_id, parsed):
+    """Resolve the action's actual source, including an explicitly selected model."""
+    access = services.connections.for_product("schemoo")
     name, args = parsed.operation, parsed.args
+    if name in {"list_connections", "list_models", "close_result", "cancel_execution"}:
+        return None, None
+    read = None
+    if isinstance(args, ExecutionReference):
+        read = services.console.read_owned(owner, args.execution_id, access)
+        binding = read.binding
+        if binding.product != "schemoo":
+            raise ApiProblem(403, "ai_source_mismatch", "Use a Schemoo query result.")
+    elif isinstance(args, ConnectionArguments):
+        binding = check_target(access, owner, args.connectionId)
+    elif name == "create_model":
+        binding = check_target(access, owner, args.connection_id)
+    else:
+        selected = args.model_id or model_id
+        if not selected:
+            raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
+        binding = check_source(access, owner, services.models.get(owner, selected))
+    operations = _operations(name, binding)
+    if operations:
+        check_target(access, owner, binding.identity.profile_id, *operations, expected=binding)
+    return binding, read
+
+
+def target_binding(services, owner, model_id, source_connection_id, action=None):
+    with routes.api_errors():
+        if action is not None:
+            return _resolve(services, owner, model_id, _ACTION.validate_python(action))[0]
+        access = services.connections.for_product("schemoo")
+        if model_id:
+            return check_source(access, owner, services.models.get(owner, model_id))
+        if source_connection_id:
+            return check_target(access, owner, source_connection_id)
+        return None
+
+
+def execute_action(services, owner, current_model_id, action, *, expected=None):
+    """Keep target checks separate from model, report and result permissions."""
+    parsed = _ACTION.validate_python(action)
+    name = parsed.operation
     if name == "list_connections":
-        return {"connections": _connections(services, owner)}
+        return _inventory(services, owner, models=False)
+    if name == "list_models":
+        return {"models": _inventory(services, owner)["models"]}
+    with routes.api_errors():
+        binding, read = _resolve(services, owner, current_model_id, parsed)
+        if expected is not None:
+            with connection_routes.discovery_errors():
+                expected.require_current(binding)
+        result = _execute(services, owner, current_model_id, parsed, binding, read)
+        if binding is not None and not ACTIONS[name]["mutates"]:
+            check_target(services.connections.for_product("schemoo"), owner,
+                         binding.identity.profile_id, *_operations(name, binding), expected=binding)
+        return result
+
+
+def _execute(services, owner, current_model_id, parsed, binding, read):
+    name, args = parsed.operation, parsed.args
     if isinstance(args, ConnectionArguments):
-        return _source_metadata(services, owner, current_model_id, args)
+        return _source_metadata(services, owner, current_model_id, args, binding)
     scoped = SimpleNamespace(**vars(services))
-    if hasattr(services.connections, "for_product"):
-        scoped.connections = services.connections.for_product("schemoo")
+    scoped.connections = services.connections.for_product("schemoo")
     services = scoped
+    if name == "get_execution":
+        return _json(read.execution)
+    if name == "get_activity":
+        return read.activity()
+    if name == "get_result_page":
+        return _bounded_page(services, _json(read.page(args.result_id, args.cursor, page_size=None)))
     if name == "export_model":
         if not (args.model_id or current_model_id):
             raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
@@ -448,8 +534,7 @@ def execute_action(services, owner, current_model_id, action):
             model = services.models.get(owner, args.model_id or current_model_id)
         return {"effect": "browser_download", "url": f"/api/v1/schemoo/models/{model.id}", "filename": "semantic-model.json"}
     if name == "export_result":
-        with routes.api_errors():
-            execution = services.console.get_owned(owner, args.execution_id)
+        execution = read.execution
         if not any(item.id == args.result_id for item in execution.results):
             raise ApiProblem(404, "console_result_not_found", "The result does not belong to this execution.")
         return {"effect": "browser_download", "url": f"/api/v1/common/query-executions/{args.execution_id}/results/{args.result_id}/export.csv", "filename": "query-result.csv"}
@@ -470,13 +555,13 @@ def execute_action(services, owner, current_model_id, action):
         kwargs["expected_revision"] = args.expected_revision
     elif name == "delete_preview":
         kwargs["expected_revision"] = args.expected_revision
-    elif name in {"get_execution", "get_activity", "cancel_execution", "get_result_page", "close_result"}:
+    elif name in {"cancel_execution", "close_result"}:
         kwargs.update(args.model_dump())
     if name in {"update_preview", "delete_preview"}:
         kwargs["preview_id"] = args.preview_id
     if name in {"explain_model", "analyze_model"}:
         kwargs["body"] = routes.ExplainRequest(**kwargs["body"].model_dump(), analyze=name == "analyze_model")
-    handler = {"get_activity": query_routes.get_execution_activity, "analyze_model": routes.explain_model, "domain_values": routes.author_domain_values}.get(name)
+    handler = {"analyze_model": routes.explain_model, "domain_values": routes.author_domain_values}.get(name)
     if handler is None:
         handler = getattr(query_routes if ACTIONS[name]["group"] == "Results" else routes, name)
     tasks = None
@@ -491,6 +576,12 @@ def execute_action(services, owner, current_model_id, action):
         for task in tasks.tasks:
             if task.is_async:
                 raise RuntimeError("Schemoo execution requires a synchronous query runner")
+            try:
+                check_target(services.connections, owner, binding.identity.profile_id,
+                             *_operations(name, binding), expected=binding)
+            except Exception:
+                services.console.cancel(owner, None, result["execution"]["id"])
+                raise
             task.func(*task.args, **task.kwargs)
         result["execution"] = _json(services.console.get_owned(owner, result["execution"]["id"]))
     if name in {"create_model", "duplicate_model", "patch_model", "update_layout", "update_explore"}:
@@ -500,21 +591,22 @@ def execute_action(services, owner, current_model_id, action):
         return _preview_receipt(result)
     if name == "get_model":
         return _model_context(result)
-    return _bounded_page(services, result) if name == "get_result_page" else result
+    return result
 
 
 def check_subject(services, owner, model_id):
     """Opening a chat needs ownership, not the entire provider context."""
     if model_id:
-        services.models.get(owner, model_id)
+        check_source(services.connections.for_product("schemoo"), owner, services.models.get(owner, model_id))
 
 
 def context(services, owner, model_id):
     """Saved metadata only. Live catalog and row access require explicit tools."""
-    result = {"models": [_json(item) for item in services.models.list(owner)],
-              "connections": _connections(services, owner)}
+    result = _inventory(services, owner)
     if model_id:
-        result["model"] = _model_context(services.models.get(owner, model_id))
+        model = services.models.get(owner, model_id)
+        check_source(services.connections.for_product("schemoo"), owner, model)
+        result["model"] = _model_context(model)
     return result
 
 
@@ -523,8 +615,8 @@ def zen_scope(services, owner, model_id, request=None):
     from schemii.common.ai.pi import PiError
 
     model = services.models.get(owner, model_id)
-    profile = services.connections.for_product("schemoo").get(owner, model.connection_id)
-    identity = (profile.owner_id or owner, profile.id)
+    binding = check_target(services.connections.for_product("schemoo"), owner, model.connection_id)
+    identity = (binding.identity.owner_id, binding.identity.profile_id)
     if (model.connection_owner_id or owner, model.connection_id) != identity:
         raise PiError("permission_changed", status=409)
     return ("schemoo", *identity)
@@ -537,7 +629,7 @@ def bootstrap_scope(services, owner, connection_id):
     if not connection_id:
         raise PiError("instance_access_denied", status=403)
     try:
-        profile = services.connections.for_product("schemoo").get(owner, connection_id)
+        binding = check_target(services.connections.for_product("schemoo"), owner, connection_id)
     except Exception as error:
         raise PiError("instance_access_denied", status=403) from error
-    return ("schemoo", profile.owner_id or owner, profile.id)
+    return ("schemoo", binding.identity.owner_id, binding.identity.profile_id)

@@ -11,7 +11,9 @@ from schemii.common.ai.conversation_store import ConversationStore
 from schemii.common.ai.conversations import Conversations
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.middleware import permits_api
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, PostgresConnectionProfile
+from schemii.common.connections.service import ConnectionService
+from schemii.common.connections.store import InMemoryConnectionRepository
 from schemii.common.postgres import PostgresColumn
 from schemii.schemer import ai_tools
 from schemii.schemer.dashboard_models import DashboardCreate
@@ -30,16 +32,22 @@ def report():
         shared_id: NS(id=shared_id, owner_id=SCHEMII_CONNECTION_OWNER_ID, host="postgres", port=5432,
                       database="sales", revision=1, ownership="schemii"),
     }
-    class Connections:
-        def for_product(self, product):
-            assert product == "schemer"
-            return self
+    now = datetime.now(timezone.utc)
+    profiles = {key: PostgresConnectionProfile(**vars(profile), name="Sales", username="reader",
+        credential_stored=True, created_at=now, updated_at=now) for key, profile in profiles.items()}
+
+    class Connections(ConnectionService):
+        def __init__(self):
+            super().__init__(InMemoryConnectionRepository(), ())
         def get(self, owner, key):
             assert owner == ("author" if key == source_id else SCHEMII_CONNECTION_OWNER_ID)
             return profiles[key]
         @contextmanager
         def use(self, owner, key):
-            yield self.get(owner, key)
+            from schemii.common.connections.models import ResolvedPostgresConnection
+            profile = self.get(owner, key)
+            yield ResolvedPostgresConnection.model_validate(profile.model_dump(
+                exclude={"created_at", "updated_at", "credential_stored"}))
     models = InMemoryModelRepository()
     dashboards = InMemoryDashboardRepository(models)
     model = models.create("author", ModelCreate(name="Sales", connection_id=source_id,
@@ -83,7 +91,7 @@ def report():
             calls.append(("run", actor, kwargs))
         def get_owned(self, actor, execution_id):
             return NS(status="succeeded", results=[NS(id="res_"+"d"*32)], updated_at=datetime.now(timezone.utc))
-        def page(self, actor, unused, execution_id, result_id, cursor):
+        def page(self, actor, unused, execution_id, result_id, cursor, **kwargs):
             calls.append(("page", actor, {}))
             return NS(model_dump=lambda **kwargs:{"rows":[[7, "East"]],
                 "columns":[{"name":"count"},{"name":"region"}],
@@ -227,7 +235,7 @@ def test_viewer_value_lookup_uses_granted_model_and_exposed_input(report, monkey
         captured["request"] = body
         return {"sql":"SELECT region"}
     monkeypatch.setattr(ai_tools,"domain_query",plan)
-    monkeypatch.setattr(report.services.console, "page", lambda *args: {
+    monkeypatch.setattr(report.services.console, "page", lambda *args, **kwargs: {
         "columns": [{"name": f"private_sales.{key}"} for key in headings],
         "rows": [row], "truncated": False})
     scope = ai_tools.authorize(report.services,"viewer",report.dashboard.id,report.request)

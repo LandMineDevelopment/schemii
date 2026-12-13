@@ -6,7 +6,9 @@ from unittest.mock import Mock
 
 import pytest
 
+from test_assistant_target_operations import database_services
 from schemii.common.admin_config import AdminConfig
+from schemii.common.connections.operations import TargetOperation
 from schemii.schemii.ai.service import AiService, AiServiceError
 from schemii.schemii.ai.write_actions import execute_write
 
@@ -120,7 +122,7 @@ def write_fixture():
     console.get.return_value = NS(id="execution", status="succeeded")
     console.get_transaction.return_value = NS(id="txn", revision=3, status="open")
     console.commit_transaction.return_value = NS(status="committed")
-    return NS(console=console)
+    return database_services("owner", revision=5, console=console)
 
 
 def write(services, **kwargs):
@@ -237,6 +239,13 @@ def test_service_write_authorization_notices_turn_cancellation_without_policy_ch
     chat.capabilities.sql_write_execute = True
     proposal.turn_id = "originating-turn"
     action = {"statements": ["UPDATE things SET active = true"]}
+    chat.provider_id, chat.model_id, chat.reasoning_effort = "provider", "model", "default"
+    database = database_services("owner", revision=2)
+    service.services.workspaces = database.workspaces
+    service.connection_access = database.connections.for_product("schemii")
+    binding = service.connection_access.check_operation("owner", database.workspaces.get().connection_id, TargetOperation.AI_WRITE)
+    proposal.digest = service._proposal_digest(chat, 2, 5, proposal.capability, proposal.action_type, action, binding)
+    body.items[0].proposal_digest = proposal.digest
     service.repository.proposal_action.return_value = action
     service.repository.begin_operation.return_value = (NS(id="operation"), proposal, action)
     turn = NS(status="working")

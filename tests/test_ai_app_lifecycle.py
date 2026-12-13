@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 import pytest
-from schemii.common.admin_config import AdminConfig
+from test_assistant_target_operations import database_services
 from schemii.schemii.ai.action_policy import requires_approval
 from schemii.schemii.ai.models import AiCapabilities, SchemiiProposalExecutionCreate
 from schemii.schemii.ai.repository import InMemoryAiRepository
@@ -20,8 +20,7 @@ def fixture(modes):
     turn, _ = repository.create_turn(OWNER, chat.id, 'Update the result preferences', None, 10, 10, 100)
     console = Mock()
     console.update_settings.return_value = {'revision': 2, 'rowPageSize': 50}
-    services = SimpleNamespace(admin_config=AdminConfig(), console=console,
-        workspaces=SimpleNamespace(get=lambda *args:SimpleNamespace(revision=1)),
+    services = database_services(OWNER, console=console,
         designs=SimpleNamespace(get=lambda *args:SimpleNamespace(revision=1)))
     return AiService(repository, None, services), chat, turn, console
 

@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
-from schemii.common.admin_config import AdminConfig
+from test_assistant_target_operations import database_services
 from schemii.schemii.ai import actions
 from schemii.schemii.ai.action_policy import requires_approval, operation_receipt
 from schemii.schemii.ai.models import AiCapabilities
@@ -36,8 +36,8 @@ def recovery():
     migrations.get_plan.return_value = NS(workspace_id=WORKSPACE, review_digest=DIGEST,
         conflicts=[NS(id=CONFLICT, object_path="tables.projects.columns.title", summary="Changed externally")])
     migrations.get_execution.return_value = NS(workspace_id=WORKSPACE)
-    services = NS(admin_config=AdminConfig(), migrations=migrations,
-        designs=NS(get=lambda *_: NS(revision=3)), workspaces=NS(get=lambda *_: NS(revision=1)))
+    services = database_services(OWNER, migrations=migrations,
+        designs=NS(get=lambda *_: NS(revision=3)))
     return NS(repo=repo, chat=chat, turn=turn, migrations=migrations, service=AiService(repo, None, services))
 
 
