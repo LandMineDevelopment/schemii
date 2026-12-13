@@ -163,18 +163,6 @@ def test_preparation_and_rendering_are_request_local(context):
         assert builds.call_count == checks.call_count == parses.call_count == 2
 
 
-def test_new_detail_branch_preserves_required_exists(context):
-    dashboard, tile, model = context
-    from schemii.schemoo.models import ModelScope
-    model.definition.scopes = [ModelScope.model_validate({"id": "cert_filter", "label": "Certificate", "kind": "required", "alternatives": [
-        {"id": "choice", "label": "Choice", "conditions": [{"table": "cert", "column": "id", "operator": "eq", "value": "special"}]}]})]
-    tile.detail_fields.append(field("cert", "id"))
-    _, drill = queries.tile_plan(None, None, dashboard, tile.id, selection=selection())
-    assert 'EXISTS(SELECT 1 FROM "public"."cert"' in drill["sql"]
-    assert 'e0_1."id"' in drill["sql"]
-    assert 'LEFT JOIN "public"."cert"' in drill["sql"]
-
-
 def execute(sql):
     import sqlite3
     from sqlglot import exp
@@ -214,6 +202,9 @@ def test_required_scope_keeps_original_population_with_related_details(context):
     assert execute(chart["sql"]) == [("Engineering", 1)]
     tile.detail_fields.append(field("cert", "id"))
     _, drill = queries.tile_plan(None, None, dashboard, tile.id, selection=selection())
+    assert "cert_filter" in drill["activeScopes"]
+    assert 'EXISTS(SELECT 1 FROM "public"."cert"' in drill["sql"]
+    assert 'LEFT JOIN "public"."cert"' in drill["sql"]
     assert execute(drill["sql"]) == [("Alice", "other"), ("Alice", "special")]
 
 
