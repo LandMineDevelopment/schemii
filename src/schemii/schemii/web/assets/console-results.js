@@ -2,6 +2,7 @@ import { createQueryPlanView } from "#common/query-plan.js";
 import { element, replace } from "#common/dom.js";
 import { appendDataGridRows, createDataGrid } from "#common/data-grid.js";
 import { createIconButton } from "./ui.js";
+import { isPageCancelled } from "./console-paging.js";
 
 export function statePanel(mark, title, message, { error = false } = {}) {
   return element("div", { className: `sql-results-state${error ? " error" : ""}` }, [
@@ -58,7 +59,10 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     if (visible !== tab) return;
     const progress = cards.get(tab)?.progress;
     if (!progress) return;
-    if (tab.pagingError) {
+    if (isPageCancelled(tab.pagingError)) {
+      const count = tab.page.rows.length;
+      progress.textContent = `${count} row${count === 1 ? "" : "s"} loaded · next page cancelled`;
+    } else if (tab.pagingError) {
       const message = resultUnavailable(tab.pagingError)
         ? "Page expired or unavailable. Run the query again." : "Could not load more rows.";
       replace(progress, element("small", { text: `${tab.page.rows.length} rows loaded. ${message} ` }));
@@ -85,7 +89,9 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     }
     const { summary, page, pageError } = tab;
     const card = element("article", { className: "sql-result-card", attrs: { "aria-label": `Statement ${summary.statementIndex + 1} · ${summary.command}` } });
-    if (pageError) {
+    if (isPageCancelled(pageError)) {
+      card.append(statePanel("CANCELLED", "Execution cancelled", "Stopped before the first page of results arrived."));
+    } else if (pageError) {
       const message = resultUnavailable(pageError) ? "This result is unavailable. Run the query again." : pageError.message;
       const failure = statePanel("FETCH ERROR", "Could not fetch result page", message, { error: true });
       recovery(failure, pageError, tab, false);

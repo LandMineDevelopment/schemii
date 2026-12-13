@@ -3,7 +3,7 @@ import { downloadArtifact } from "#common/query-plan.js";
 import { browserIdentifier, createQuery, createTabStrip, restoreQueries, selectedTab, tabName } from "./console-tabs.js";
 import { createResultView, statePanel } from "./console-results.js";
 import { createEditorGuide } from "./console-editor.js";
-import { createConsolePaging } from "./console-paging.js";
+import { createConsolePaging, isPageCancelled } from "./console-paging.js";
 import { serializeCsv } from "#common/csv.js";
 import { createElapsedTimer, formatElapsed } from "#common/elapsed-time.js";
 import { ApiError } from "#common/http.js";
@@ -183,7 +183,7 @@ export function createSqlConsole({
       elapsedDisplay.hidden = !info?.duration;
       elapsedDisplay.textContent = info?.duration || "";
     }
-    const phase = pageError ? (pageError.code === "postgres_console_cancelled" ? "cancelled" : "failed") : info?.phase;
+    const phase = pageError ? (isPageCancelled(pageError) ? "cancelled" : "failed") : info?.phase;
     setDiagnosticVisible(activityPanel, Boolean(phase));
     activityPanel.dataset.phase = phase || "";
     activitySummary.textContent = formatConsoleActivitySummary({ phase, elapsedMs: pageError ? null : info?.serverMs });

@@ -208,6 +208,41 @@ test("transient paging failure waits for a single explicit retry and resumes wit
   assert.equal(f.submissions.length, 1);
 });
 
+test("Stop during the first fetch shows a neutral cancellation without a fetch error or retry", async t => {
+  const f = fixture(t);
+  f.api.cancelConsoleExecution = async () => ({ id: "execution", status: "succeeded" });
+  f.api.getConsoleResultPage = async () => {
+    await f.console.cancel();
+    throw new ApiError("Console execution was cancelled", { code: "postgres_console_cancelled" });
+  };
+  await f.run();
+  assert.deepEqual(f.toasts, ["Console cancellation requested."]);
+  assert.match(f.activity(), /^cancelled/);
+  assert.match(f.results.textContent, /Execution cancelled/);
+  assert.doesNotMatch(f.results.textContent, /FETCH ERROR|Retry result page/);
+  assert.equal(f.results.querySelector(".error"), null);
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a cancelled later fetch keeps the loaded grid and stops paging the closed cursor", async t => {
+  const f = fixture(t);
+  await f.run();
+  const grid = f.results.querySelector("tbody");
+  await f.scroll();
+  f.requests[0].reject(new ApiError("Console execution was cancelled", { code: "postgres_console_cancelled" }));
+  await settle();
+  await f.scroll();
+  assert.equal(f.results.querySelector("tbody"), grid);
+  assert.deepEqual(f.rows(), ["one"]);
+  assert.match(f.progress(), /1 row loaded.*cancelled/i);
+  assert.doesNotMatch(f.progress(), /scroll for more|retry|could not load/i);
+  assert.match(f.activity(), /^cancelled/);
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.submissions.length, 1);
+});
+
 test("a failed first page retries explicitly, then stops if the result is gone", async t => {
   const f = fixture(t);
   let calls = 0;

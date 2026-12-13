@@ -1,6 +1,10 @@
 import { installAutoPageLoader } from "#common/data-grid.js";
 import { parseQueryPlan } from "#common/query-plan.js";
 
+export function isPageCancelled(error) {
+  return error?.code === "postgres_console_cancelled";
+}
+
 /** A cursor advances once. Keep the page and recovery error with the originating tab. */
 export function createConsolePaging({ api, results, view, activeTab, available, isCurrent, request, onError, display, displayTabInfo }) {
   function hasNext() {
@@ -29,7 +33,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
     } catch (error) {
       if (!isCurrent(tab)) return;
       tab.pageError = error;
-      if (activeTab() === tab) onError(error);
+      if (activeTab() === tab && !isPageCancelled(error)) onError(error);
     } finally {
       tab.loadingFirst = false;
     }
@@ -55,7 +59,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
     } catch (error) {
       if (!isCurrent(tab)) return;
       tab.pagingError = error;
-      if (activeTab() === tab) onError(error);
+      if (activeTab() === tab && !isPageCancelled(error)) onError(error);
     } finally {
       tab.loadingMore = false;
       if (isCurrent(tab) && activeTab() === tab) {
