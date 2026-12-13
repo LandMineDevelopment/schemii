@@ -8,14 +8,17 @@ from pydantic import Field
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
 from schemii.common.api.postgres import postgres_api_problem
+from schemii.common.backends import BackendUnavailableError
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
+from schemii.common.postgres.adapter import PostgresAdapter
 from schemii.common.postgres.errors import PostgresGatewayError
 
 from .models import (
     PostgresConnectionCreate,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
+    ResolvedPostgresConnection,
 )
 from .policy import ConnectionTargetForbiddenError
 from .service import ConnectionInUseError, ConnectionService, ProductConnectionAccess
@@ -87,6 +90,13 @@ def _service(request: Request) -> ConnectionService:
 
 def _product_service(request: Request, product: Literal["schemii", "schemoo", "schemer"]) -> ProductConnectionAccess:
     return _service(request).for_product(product)
+
+
+def _backend(request: Request, target: ResolvedPostgresConnection) -> PostgresAdapter:
+    try:
+        return _service(request).backends.resolve(target, request.app.state.services.postgres)
+    except BackendUnavailableError as error:
+        raise ApiProblem(503, "target_backend_unavailable", str(error)) from error
 
 
 def _not_found(error: ConnectionNotFoundError) -> ApiProblem:
@@ -194,7 +204,7 @@ def test_connection(
 
     try:
         with _product_service(request, product).use(principal.user_id, connection_id) as resolved:
-            result = request.app.state.services.postgres.test_connection(resolved)
+            result = _backend(request, resolved).test_connection()
     except ConnectionTargetForbiddenError as error:
         raise _forbidden_target(error) from error
     except ConnectionNotFoundError as error:
@@ -222,7 +232,7 @@ def list_connection_namespaces(
 
     try:
         with _product_service(request, product).use(principal.user_id, connection_id) as resolved:
-            namespaces = request.app.state.services.postgres.list_namespaces(resolved)
+            namespaces = _backend(request, resolved).list_namespaces()
     except ConnectionTargetForbiddenError as error:
         raise _forbidden_target(error) from error
     except ConnectionNotFoundError as error:

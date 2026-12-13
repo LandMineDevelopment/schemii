@@ -87,6 +87,11 @@ IDLE_TRANSACTION_TIMEOUT_MS = 30_000
 _REVIEW_TABLE_BATCH_SIZE = 64
 
 
+def quote_identifier(identifier: str) -> str:
+    """Quote one PostgreSQL name part, preserving embedded dots and quotes."""
+    return f'"{identifier.replace(chr(34), chr(34) * 2)}"'
+
+
 @dataclass(frozen=True)
 class PostgresCatalogLimits:
     """Application-side limits that prevent unbounded catalog materialization."""
@@ -1332,7 +1337,7 @@ class PsycopgPostgresGateway:
     ) -> None:
         cls._execute_statement(
             database_connection,
-            f"SET LOCAL search_path TO {cls._quote_identifier(namespace)}, pg_catalog",
+            f"SET LOCAL search_path TO {quote_identifier(namespace)}, pg_catalog",
         )
 
     def _introspect_connection(
@@ -1502,12 +1507,8 @@ class PsycopgPostgresGateway:
         return names
 
     @staticmethod
-    def _quote_identifier(identifier: str) -> str:
-        return f'"{identifier.replace(chr(34), chr(34) * 2)}"'
-
-    @classmethod
-    def _qualified(cls, namespace: str, table_name: str) -> str:
-        return f"{cls._quote_identifier(namespace)}.{cls._quote_identifier(table_name)}"
+    def _qualified(namespace: str, table_name: str) -> str:
+        return f"{quote_identifier(namespace)}.{quote_identifier(table_name)}"
 
     @classmethod
     def _table_emptiness_connection(
