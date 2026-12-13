@@ -105,7 +105,7 @@ test('narrow admin layouts keep status, database identity and selected grants re
     expect(lines, `Database identity at ${width}px`).toBeLessThanOrEqual(2);
   }
 
-  async function chooseDatabase(name, label) {
+  async function chooseWrappedOption(name, label) {
     const select = page.getByRole('combobox', { name });
     await select.selectOption({ label });
     const field = page.locator('.admin-choice').filter({ has: select });
@@ -128,11 +128,18 @@ test('narrow admin layouts keep status, database identity and selected grants re
   await resize(390);
   await page.goto('/admin#roles/role_admin_fixture');
   await page.getByRole('checkbox', { name: 'Weekly report' }).check();
-  await chooseDatabase('Database connection for Weekly report', 'Schemii-owned · Reporting database');
+  await chooseWrappedOption('Database connection for Weekly report', 'Schemii-owned · Reporting database');
   await resize(320);
   await page.getByRole('tab', { name: 'AI', exact: true }).click();
   await page.getByRole('button', { name: 'Add AI policy', exact: true }).click();
-  await chooseDatabase('App and database scope', 'Schemii · Reporting database');
+  await chooseWrappedOption('App and database scope', 'Schemii · Reporting database');
+  const provider = page.getByRole('combobox', { name: 'AI connection' });
+  const displayedProvider = page.locator('.admin-choice').filter({ has: provider }).locator('span');
+  await expect(displayedProvider).toHaveText('Shared Codex');
+  await chooseWrappedOption('AI connection', 'OpenCode Zen · disconnected');
+  await expect(page.getByRole('button', { name: 'Stage AI policy' })).toBeDisabled();
+  await provider.selectOption('shared-codex');
+  await expect(displayedProvider).toHaveText('Shared Codex');
   expect(state.writes).toHaveLength(0);
 });
 

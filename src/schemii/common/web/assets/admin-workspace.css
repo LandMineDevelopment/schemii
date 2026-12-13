@@ -147,6 +147,7 @@
 .admin-access-table { width: 100%; border-collapse: collapse; text-align: left; }
 .admin-access-table th, .admin-access-table td { padding: 12px; vertical-align: top; border-bottom: 1px solid var(--line); }
 .admin-access-table th { font-size: 12px; color: var(--muted); background: var(--canvas); }
+.admin-access-table td[data-label="Credential"] { min-width: 16ch; }
 .admin-policy-cell { display: grid; gap: 14px; }
 .admin-small-dialog {
   width: min(480px, calc(100vw - 24px)); max-height: 90dvh; overflow: auto; padding: 24px;

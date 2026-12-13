@@ -2,7 +2,7 @@ import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button as btn, label } from './accounts-controls.js';
 import { paragraph, record, section } from './admin-components.js';
-import { aiScopeLabel, databaseField } from './admin-access.js';
+import { aiScopeLabel, wrappingChoice } from './admin-access.js';
 import { policyIdentity as identity, scopeIdentity, policyChanges, policyRequest } from './admin-policy.js';
 import { reasoningLabel, reasoningLevels, populateReasoningOptions } from './ai-reasoning.js';
 
@@ -25,8 +25,9 @@ export function stagedAi({ kind, subject, getScopes, changed, providers, resourc
       el('option', { text: `${p.name}${p.state.connected ? '' : ' · disconnected'}`, attrs: { value: p.path } }),
     ),
   );
+  const providerField = wrappingChoice('AI connection', providerSelect);
   const scopeSelect = el('select', { attrs: { 'aria-label': 'App and database scope' } });
-  const scopeField = databaseField('App and database scope', scopeSelect);
+  const scopeField = wrappingChoice('App and database scope', scopeSelect);
   const modelSelect = el('select', { attrs: { 'aria-label': 'Allowed model' } });
   const reasoningSelect = el('select', { attrs: { 'aria-label': 'Reasoning level' } });
   const modelField = label('Allowed model', modelSelect),
@@ -60,6 +61,7 @@ export function stagedAi({ kind, subject, getScopes, changed, providers, resourc
     scopeSelect.disabled = !scopes.length;
     if (!scopeSelect.length) scopeSelect.append(el('option', { text: 'No matching permissions', attrs: { value: '' } }));
     scopeField.sync();
+    providerField.sync();
     const provider = providers.find((p) => p.path === providerSelect.value);
     const isCodex = provider.path === 'shared-codex';
     models = provider.state.catalogCheckedAt ? provider.state.verifiedModels || [] : [];
@@ -222,7 +224,7 @@ export function stagedAi({ kind, subject, getScopes, changed, providers, resourc
   addArea.append(
     help,
     el('div', { className: 'admin-field-grid' }, [
-      label('AI connection', providerSelect),
+      providerField.node,
       scopeField.node,
       modelField,
       reasoningField,
