@@ -12,6 +12,7 @@
 
 .tables-workspace {
   --inspector-width: 360px;
+  --inspector-inset: 0px;
   --control-height: 44px;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -49,10 +50,10 @@
   position: absolute;
   z-index: 16;
   top: 10px;
-  left: 50%;
+  left: calc((100% - var(--inspector-inset)) / 2);
   display: flex;
   width: max-content;
-  max-width: calc(100% - 20px);
+  max-width: calc(100% - var(--inspector-inset) - 20px);
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
@@ -63,10 +64,11 @@
   transform: translateX(-50%);
   cursor: default;
 }
-.conflict-banner { color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg); flex-wrap: wrap; }
+.conflict-banner { max-height: calc(100% - 20px); overflow: auto; color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg); flex-wrap: wrap; }
 .conflict-banner span { flex: 1 1 220px; }
 .relationship-authoring-banner {
   grid-area: 1 / 2;
+  margin-right: var(--inspector-inset);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -77,8 +79,7 @@
   background: var(--accent-bg);
 }
 @media (min-width: 681px) {
-  [data-right-pane-state="expanded"] .relationship-authoring-banner,
-  [data-right-pane-state="minimized"] .relationship-authoring-banner { margin-right: var(--inspector-width); }
+  :is([data-right-pane-state="expanded"], [data-right-pane-state="minimized"]) .tables-workspace { --inspector-inset: var(--inspector-width); }
 }
 .relationship-authoring-banner strong { font-size: var(--ui-type-label); overflow-wrap: anywhere; max-height: 5em; overflow: auto; }
 .relationship-authoring-banner > span { color: var(--accent); font: 700 14px var(--font-mono); }
@@ -134,6 +135,8 @@
 }
 @media (max-width: 680px) {
   .tables-workspace { --control-height: 46px; }
+  /* Recovery must stay actionable when a short screen puts the bottom sheet under it. */
+  .conflict-banner { z-index: 21; }
   .diagram-controls { gap: 4px; padding-inline: 8px; }
   #diagram-summary { display: none; }
   .relationship-authoring-banner { gap: 6px; }
