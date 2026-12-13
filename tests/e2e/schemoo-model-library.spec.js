@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 async function fixture(page, { conflict = false, blocked = false, openCancelled = false, dashboards = [], dependencyFailure = false, racedDashboard = null } = {}) {
   let models = [{ id: "model_fixture", name: "Temporary staffing model", database: "organization", namespace: "public", revision: 7, layoutRevision: 3, exploreRevision: 4 }];
   const deletions = [];
-  await page.route("**/api/v1/connections", route => route.fulfill({ json: { connections: [] } }));
+  await page.route("**/api/v1/connections?product=schemoo", route => route.fulfill({ json: { connections: [] } }));
   await page.route("**/api/v1/schemoo/models", route => route.fulfill({ json: { models } }));
   await page.route("**/api/v1/schemoo/models/model_fixture/dependencies", route =>
     route.fulfill(dependencyFailure
@@ -28,6 +28,25 @@ async function fixture(page, { conflict = false, blocked = false, openCancelled 
   await expect(page.locator(".model-list-row")).toHaveCount(1);
   return deletions;
 }
+
+test("model picker keeps keyboard focus rings inside the scrolling list", async ({ page }) => {
+  await fixture(page);
+  await page.getByRole("button", { name: "Refresh models", exact: true }).focus();
+  for (const button of await page.locator(".model-list-row button").all()) {
+    await page.keyboard.press("Tab");
+    await expect(button).toBeFocused();
+    const visible = await button.evaluate(node => {
+      const style = getComputedStyle(node);
+      const width = parseFloat(style.outlineWidth);
+      const outset = width + parseFloat(style.outlineOffset);
+      const list = node.closest(".model-list").getBoundingClientRect();
+      const rect = node.getBoundingClientRect();
+      return width > 0 && rect.left - outset >= list.left && rect.right + outset <= list.right
+        && rect.top - outset >= list.top && rect.bottom + outset <= list.bottom;
+    });
+    expect(visible).toBe(true);
+  }
+});
 
 test("model picker confirms exact model, supports cancel and Escape, then deletes once", async ({ page }) => {
   const deletions = await fixture(page);
