@@ -1,10 +1,10 @@
-"""Shared FastAPI routes for owner-scoped PostgreSQL connections."""
+"""PostgreSQL profile management and authorized target discovery."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import Field
 
 from schemii.common.api.errors import ApiProblem
@@ -15,13 +15,17 @@ from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.postgres.adapter import PostgresAdapter
 from schemii.common.postgres.errors import PostgresGatewayError
+from schemii.common.sqlite.adapter import SQLiteAdapter
+from schemii.common.sqlite.errors import SnapshotError
+from schemii.common.sqlite.reader import SnapshotReadError
 
 from .models import (
+    ManagedSnapshotProfile,
     PostgresConnectionCreate,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
 )
-from .operations import AuthorizedTarget, TargetChangedError, TargetOperation
+from .operations import AuthorizedSnapshot, AuthorizedTarget, TargetChangedError, TargetOperation
 from .policy import ConnectionTargetForbiddenError
 from .service import ConnectionInUseError, ConnectionService, ProductConnectionAccess
 from .store import (
@@ -44,8 +48,14 @@ class ConnectionListResponse(ApiModel):
     connections: list[PostgresConnectionProfile]
 
 
+class SnapshotListResponse(ApiModel):
+    """Managed snapshot profiles visible to the caller."""
+
+    snapshots: list[ManagedSnapshotProfile]
+
+
 class ConnectionTestResponse(ApiModel):
-    """Verified target identity returned by a PostgreSQL connection test."""
+    """Verified target identity returned by a connection test."""
 
     ok: bool
     database: str
@@ -53,7 +63,7 @@ class ConnectionTestResponse(ApiModel):
 
 
 class PostgresNamespaceSummary(ApiModel):
-    """One namespace visible through the selected PostgreSQL role."""
+    """One namespace visible through the selected role."""
 
     name: Annotated[str, Field(min_length=1, max_length=63)]
     system: bool
@@ -62,7 +72,7 @@ class PostgresNamespaceSummary(ApiModel):
 class ConnectionNamespaceListResponse(ApiModel):
     """Bounded namespaces read from one exact connection revision."""
 
-    connection_id: str = Field(pattern=r"^pg_[0-9a-f]{32}$")
+    connection_id: str = Field(pattern=r"^(pg|sqlite)_[0-9a-f]{32}$")
     connection_revision: Annotated[int, Field(strict=True, ge=1)]
     namespaces: list[PostgresNamespaceSummary] = Field(max_length=10_000)
 
@@ -101,12 +111,12 @@ def _product_service(request: Request, product: Literal["schemii", "schemoo", "s
     return _service(request).for_product(product)
 
 
-def _backend(target: AuthorizedTarget) -> PostgresAdapter:
+def _backend(target: AuthorizedTarget | AuthorizedSnapshot) -> PostgresAdapter | SQLiteAdapter:
     """Keep the bound gateway visible to source-derived route inspection."""
     return target.backend
 
 
-def connection_test_result(target: AuthorizedTarget) -> ConnectionTestResponse:
+def connection_test_result(target: AuthorizedTarget | AuthorizedSnapshot) -> ConnectionTestResponse:
     """Return only the public probe fields for either authorized test route."""
     result = _backend(target).test_connection()
     return ConnectionTestResponse(
@@ -122,11 +132,30 @@ def _forbidden_target(error: ConnectionTargetForbiddenError) -> ApiProblem:
     return ApiProblem(403, error.code, str(error))
 
 
+_SNAPSHOT_ERRORS = {
+    "sqlite_unavailable": (503, "SQLite is unavailable on this installation."),
+    "snapshot_unavailable": (503, "The snapshot is unavailable."),
+    "snapshot_invalid": (422, "The snapshot did not pass validation."),
+    "snapshot_stale": (409, "The snapshot changed. Register the current generation."),
+    "snapshot_limit": (422, "The snapshot exceeds a configured limit."),
+    "snapshot_denied": (403, "The snapshot operation is not allowed."),
+    "snapshot_busy": (503, "The snapshot is busy. Try again shortly."),
+    "snapshot_cancelled": (409, "The snapshot operation was cancelled."),
+    "snapshot_timeout": (504, "The snapshot operation timed out."),
+}
+
+
 @contextmanager
-def discovery_errors() -> Iterator[None]:
-    """Preserve the same non-disclosing errors on all connection probes."""
+def discovery_errors(*, for_grant: bool = False) -> Iterator[None]:
+    """Preserve non-disclosing errors on probes, registration and grants."""
     try:
         yield
+    except (SnapshotError, SnapshotReadError) as error:
+        status_code, message = _SNAPSHOT_ERRORS[error.code]
+        raise ApiProblem(
+            status_code, error.code, message,
+            retryable=error.code in {"snapshot_busy", "snapshot_timeout"},
+        ) from error
     except BackendUnavailableError as error:
         raise ApiProblem(503, error.code, str(error)) from error
     except TargetChangedError as error:
@@ -134,6 +163,8 @@ def discovery_errors() -> Iterator[None]:
     except ConnectionTargetForbiddenError as error:
         raise _forbidden_target(error) from error
     except ConnectionNotFoundError as error:
+        if for_grant:
+            raise HTTPException(422, "The selected database connection is unavailable") from error
         raise _not_found(error) from error
     except PostgresGatewayError as error:
         raise postgres_api_problem(error) from error
@@ -179,6 +210,18 @@ def create_connection(
                 observed_value=error.limit,
             ),
         ) from error
+
+
+@router.get("/snapshots", response_model=SnapshotListResponse)
+def list_granted_snapshots(
+    request: Request,
+    product: Literal["schemii"] = Query("schemii"),
+    principal: Principal = Depends(get_current_principal),
+) -> SnapshotListResponse:
+    """List only the snapshots granted for this actor's Schemii access."""
+    with discovery_errors():
+        profiles = _product_service(request, product).list_snapshots(principal.user_id)
+    return SnapshotListResponse(snapshots=profiles)
 
 
 @router.get("/{connection_id}", response_model=PostgresConnectionProfile)
@@ -234,7 +277,7 @@ def test_connection(
     product: Literal["schemii", "schemoo", "schemer"] = Query("schemii"),
     principal: Principal = Depends(get_current_principal),
 ) -> ConnectionTestResponse:
-    """Resolve the stored credential and verify the exact PostgreSQL target."""
+    """Verify the exact target under the caller's current grant."""
 
     with discovery_errors(), _product_service(request, product).use_operation(
         principal.user_id, connection_id, TargetOperation.TEST_CONNECTION,

@@ -1,4 +1,5 @@
 """Account/session and administrator role management endpoints."""
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 import os
@@ -7,13 +8,12 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from schemii.common.api.errors import ApiProblem
-from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.connections.operations import TargetOperation
-from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.connections.routes import discovery_errors
+from schemii.common.connections.snapshots import is_snapshot_id
 from schemii.common.metadata.models import get_current_principal
 from .service import (COOKIE, SESSION_SECONDS, PROVISIONER_ROLE_ID, PROVISION_CAPABILITY, SCHEMER_AUTHOR,
                       DIRECT_ROLE_PREFIX, direct_role_id, password_matches, public_user)
@@ -50,6 +50,13 @@ class ConnectionGrant(Input):
     connection_id: str
     owner_id: str
     allow_authoring: bool = False
+
+    @field_validator("allow_authoring", mode="before")
+    @classmethod
+    def explicit_snapshot_access(cls, value, info):
+        if is_snapshot_id(info.data.get("connection_id", "")) and type(value) is not bool:
+            raise ValueError("Snapshot access requires an explicit boolean")
+        return value
 
 
 class DashboardGrant(Input):
@@ -180,15 +187,15 @@ def accounts(request:Request,actor=Depends(admin)):
 
 @router.post('/admin/accounts',status_code=201)
 def create_account(data:AccountProvision,request:Request,actor=Depends(admin)):
-    validate_access(request,data.direct_access.model_dump(),actor)
-    return auth(request).create_user(data,actor=actor)
+    with _validated_access(request, data.direct_access, actor):
+        return auth(request).create_user(data, actor=actor)
 
 
 @router.patch('/admin/accounts/{user_id}')
 def update_account(user_id:str,data:AccountUpdate,request:Request,actor=Depends(admin)):
     if any(value is None for value in data.model_dump(exclude_unset=True).values()): raise HTTPException(422,'Account fields cannot be null')
-    if data.direct_access is not None: validate_access(request,data.direct_access.model_dump(),actor)
-    return auth(request).update_user(user_id,data,actor)
+    with _validated_access(request, data.direct_access, actor):
+        return auth(request).update_user(user_id, data, actor)
 
 
 @router.delete('/admin/accounts/{user_id}',status_code=204)
@@ -203,6 +210,21 @@ def roles(request:Request,actor=Depends(admin)):
                 and not role['id'].startswith(DIRECT_ROLE_PREFIX)]
 
 
+@contextmanager
+def _validated_access(request: Request, data: RoleAccess | None, actor: str):
+    """Keep snapshot deletion out of the gap between validation and grant commit."""
+    if data is None:
+        yield None
+        return
+    guard = nullcontext()
+    if any(is_snapshot_id(grant.connection_id) for grant in data.connections):
+        guard = request.app.state.services.connections.snapshot_grant_guard()
+    with guard:
+        access = data.model_dump()
+        validate_access(request, access, actor)
+        yield access
+
+
 def validate_access(request, access, actor):
     if len(set(access['capabilities'])) != len(access['capabilities']): raise HTTPException(422,'Duplicate capabilities')
     if SCHEMER_AUTHOR in access['capabilities'] and 'schemer:access' not in access['capabilities']:
@@ -210,6 +232,8 @@ def validate_access(request, access, actor):
     for key,id_key in [('connections','connection_id'),('dashboards','dashboard_id')]:
         if len({g[id_key] for g in access[key]}) != len(access[key]): raise HTTPException(422,'Duplicate grants')
     for grant in access['dashboards']:
+        if is_snapshot_id(grant['connection_id']):
+            raise HTTPException(422, 'Snapshots cannot be shared through dashboards')
         if 'schemer:access' not in access['capabilities']:
             raise HTTPException(422,'Shared dashboards require Schemer access in the same role')
         if not any(c['connection_id']==grant['connection_id'] and c['owner_id']==grant['connection_owner_id'] for c in access['connections']):
@@ -221,43 +245,38 @@ def validate_access(request, access, actor):
         return
     services = request.app.state.services
     targets = {}
-    try:
+    with discovery_errors(for_grant=True):
         for grant in access['connections']:
             if grant['owner_id'] != SCHEMII_CONNECTION_OWNER_ID:
                 raise HTTPException(422,'Only Schemii-owned connections can be shared through roles')
-            profile = services.connections.get(grant['owner_id'], grant['connection_id'])
-            if (profile.ownership != 'schemii' or profile.owner_id != grant['owner_id']
-                    or profile.id != grant['connection_id']):
-                raise HTTPException(422,'Only Schemii-owned connections can be shared through roles')
-            binding = services.connections.check_profile_operation(
-                actor, "admin", profile, TargetOperation.ASSIGN_ROLE,
+            if is_snapshot_id(grant['connection_id']) and (
+                not grant['allow_authoring'] or 'schemii:access' not in access['capabilities']
+            ):
+                raise HTTPException(422, 'Snapshot grants require whole-dataset Schemii access in the same role')
+            binding = services.connections.check_managed_operation(
+                actor, grant['connection_id'], TargetOperation.ASSIGN_ROLE,
             )
-            targets[profile.id] = binding.identity.resource
+            targets[grant['connection_id']] = binding.identity.resource
         for grant in access['dashboards']:
             dashboard = services.dashboards.get(grant['owner_id'], grant['dashboard_id'])
             model = services.models.get(grant['owner_id'], dashboard.model_id)
             source = services.connections.get(model.connection_owner_id or grant['owner_id'], model.connection_id)
             if services.connections.target_identity(source).resource != targets[grant['connection_id']]:
                 raise HTTPException(422,'Report access must use the same database target as its model')
-    except ConnectionNotFoundError as error:
-        raise HTTPException(422, 'The selected database connection is unavailable') from error
-    except BackendUnavailableError as error:
-        raise ApiProblem(503, error.code, str(error)) from error
 
 
 def save_role(request,data,actor,role_id=None):
     if role_id == PROVISIONER_ROLE_ID or (role_id and role_id.startswith(DIRECT_ROLE_PREFIX)):
         raise HTTPException(403,'Reserved application role cannot be edited')
-    role=data.model_dump()
-    validate_access(request,role,actor)
-    if len(set(role['user_ids'])) != len(role['user_ids']): raise HTTPException(422,'Duplicate role members')
-    with auth(request).store.transaction(write=True) as state:
-        if role_id is not None and role_id not in state['roles']: raise HTTPException(404,'Role not found')
-        if any(u not in state['users'] for u in role['user_ids']): raise HTTPException(422,'Unknown role member')
-        if any(r['id'] != role_id and r['name']==role['name'] for r in state['roles'].values()): raise HTTPException(409,'Role name already exists')
-        role['id']=role_id or 'role_'+uuid4().hex
-        state['roles'][role['id']]=role
-        state['audit'].append((actor,'role.save',role['id']))
+    with _validated_access(request, data, actor) as role:
+        if len(set(role['user_ids'])) != len(role['user_ids']): raise HTTPException(422,'Duplicate role members')
+        with auth(request).store.transaction(write=True) as state:
+            if role_id is not None and role_id not in state['roles']: raise HTTPException(404,'Role not found')
+            if any(u not in state['users'] for u in role['user_ids']): raise HTTPException(422,'Unknown role member')
+            if any(r['id'] != role_id and r['name']==role['name'] for r in state['roles'].values()): raise HTTPException(409,'Role name already exists')
+            role['id']=role_id or 'role_'+uuid4().hex
+            state['roles'][role['id']]=role
+            state['audit'].append((actor,'role.save',role['id']))
     return role
 
 

@@ -30,6 +30,7 @@ from schemii.common.connections.policy import (
     InternalOnlyConnectionTargetPolicy,
 )
 from schemii.common.connections.service import ConnectionService
+from schemii.common.connections.snapshots import snapshot_registry_from_environment
 from schemii.common.developer_inspection import install_developer_inspection
 from schemii.common.metadata import MetadataRepositories, create_metadata_repositories
 from schemii.common.metadata.migrations import (
@@ -165,6 +166,7 @@ def create_services(
         metadata.connections,
         (workspaces, models),
         target_policy=target_policy,
+        snapshot_registry=snapshot_registry_from_environment(),
     )
     schemii_connections = connections.for_product("schemii")
     migration_repository = (
