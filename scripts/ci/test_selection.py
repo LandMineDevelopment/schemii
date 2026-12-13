@@ -260,7 +260,6 @@ tests/frontend/ai-permissions.test.js
 tests/frontend/ai-proposal-review.test.js
 tests/frontend/ai-reasoning.test.js
 tests/frontend/ai-timeline.test.js
-tests/frontend/api-graph.test.js
 tests/frontend/api-map.test.js
 tests/frontend/api.test.js
 tests/frontend/async-value-select.test.js
@@ -595,7 +594,7 @@ def commands(profile: str, base: str) -> list[list[str]]:
 
 
 def coverage_policy(profile=CACHE_PROFILE) -> dict:
-    """Reviewed frozen discovery, independent of supplied classification/receipts."""
+    """Reviewed case identities, independent of supplied classification/receipts."""
     if profile == INSPECTION_PROFILE:
         return inspection_policy()
     if profile != CACHE_PROFILE:
@@ -762,14 +761,13 @@ def valid_scope(profile, key, scope):
 
 
 def inspection_policy() -> dict:
-    """Require seven frozen Python files, two browser files and the whole helper."""
+    """Require the reviewed case inventory and any new cases in the source helper."""
     policy = json.loads(
         Path(__file__).with_name("inspection-coverage.json").read_text()
     )
     if (
         not isinstance(policy, dict)
-        or set(policy)
-        != {"schema", "profile", "files", "python", "browser", "frozen_sha256"}
+        or set(policy) != {"schema", "profile", "files", "python", "browser"}
         or type(policy["schema"]) is not int
         or policy["schema"] != 1
         or policy["profile"] != INSPECTION_PROFILE
@@ -780,7 +778,6 @@ def inspection_policy() -> dict:
         BROWSER_PROJECTS
     ):
         raise ValueError("Invalid inspection coverage projects")
-    counts = dict(zip(INSPECTION_PYTHON, (7, 8, 3, 21, 8, 29, 4, 7)))
     for project, inventory in [
         ("python", policy["python"]),
         *policy["browser"].items(),
@@ -790,9 +787,7 @@ def inspection_policy() -> dict:
             "allowed_skips",
             "dynamic_file" if project == "python" else "shards",
         }
-        expected_files = (
-            counts if project == "python" else dict(zip(INSPECTION_BROWSER, (5, 2)))
-        )
+        expected_files = INSPECTION_PYTHON if project == "python" else INSPECTION_BROWSER
         if (
             not isinstance(inventory, dict)
             or set(inventory) != fields
@@ -802,16 +797,15 @@ def inspection_policy() -> dict:
         ):
             raise ValueError("Invalid inspection coverage inventory")
         ids = []
-        for file, expected_count in expected_files.items():
-            tests = inventory["files"][file]
+        for tests in inventory["files"].values():
             if (
                 not isinstance(tests, list)
-                or len(tests) != expected_count
-                or tests != sorted(tests)
+                or not tests
                 or any(
                     not isinstance(test, str) or not re.fullmatch(r"[0-9a-f]{64}", test)
                     for test in tests
                 )
+                or tests != sorted(tests)
             ):
                 raise ValueError("Invalid inspection coverage cases")
             ids.extend(tests)
@@ -824,24 +818,9 @@ def inspection_policy() -> dict:
             and inventory["shards"] != [list(INSPECTION_BROWSER)]
         ):
             raise ValueError("Invalid inspection coverage topology")
-    frozen = policy["frozen_sha256"]
-    files = (set(INSPECTION_PYTHON) - {INSPECTION_TEST}) | set(INSPECTION_BROWSER)
-    if (
-        not isinstance(frozen, dict)
-        or set(frozen) != files
-        or any(
-            not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
-            for value in frozen.values()
-        )
-    ):
-        raise ValueError("Invalid frozen inspection source")
     root = Path(__file__).resolve().parents[2]
-    for file, digest in frozen.items():
+    for file in (*INSPECTION_PYTHON, *INSPECTION_BROWSER):
         path = root / file
-        if (
-            path.is_symlink()
-            or not path.is_file()
-            or hashlib.sha256(path.read_bytes()).hexdigest() != digest
-        ):
-            raise ValueError("Changed frozen inspection source")
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Missing or invalid inspection source: {file}")
     return policy

@@ -96,8 +96,9 @@ const contract = {
   },
   components: {
     schemas: {
-      Widget: { type: "object" },
-      WidgetUpdate: { type: "object" },
+      Widget: { type: "object", properties: { owner: { $ref: "#/components/schemas/Owner" } } },
+      WidgetUpdate: { type: "object", properties: { owner: { $ref: "#/components/schemas/Owner" } } },
+      Owner: { type: "object" },
       ApiError: { type: "object" },
     },
   },
@@ -109,7 +110,7 @@ test("buildApiMapModel derives groups, operations, and contracts from OpenAPI", 
   assert.equal(model.title, "Example API");
   assert.equal(model.version, "2.4.0");
   assert.equal(model.pathCount, 2);
-  assert.equal(model.schemaCount, 3);
+  assert.equal(model.schemaCount, 4);
   assert.equal(model.operations.length, 3);
   assert.deepEqual(model.groups.map(group => group.name), ["ungrouped", "widgets"]);
   assert.equal(model.groups[1].description, "Widget operations");
@@ -121,6 +122,7 @@ test("buildApiMapModel derives groups, operations, and contracts from OpenAPI", 
   assert.deepEqual(update.request.schemas, ["WidgetUpdate"]);
   assert.equal(update.request.content[0].mediaType, "application/json");
   assert.equal(update.request.content[0].contract.reference, "WidgetUpdate");
+  assert.equal(update.request.content[0].contract.properties[0].contract.reference, "Owner");
   assert.deepEqual(update.parameters.map(({ contract: parameterContract, ...parameter }) => parameter), [{
     name: "widget_id",
     location: "path",
@@ -135,6 +137,7 @@ test("buildApiMapModel derives groups, operations, and contracts from OpenAPI", 
     schemas: ["Widget"],
   }]);
   assert.equal(update.responses[0].content[0].contract.reference, "Widget");
+  assert.equal(update.responses[0].content[0].contract.properties[0].contract.reference, "Owner");
 });
 
 test("schema references are decoded and duplicate references are collapsed", () => {
