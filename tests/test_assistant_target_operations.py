@@ -14,7 +14,10 @@ from schemii.common.ai.conversation_store import ConversationStore
 from schemii.common.ai.conversations import Conversations
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import BackendRegistry
-from schemii.common.connections.models import PostgresConnectionCreate
+from schemii.common.connections.models import (
+    PostgresConnectionCreate,
+    PostgresConnectionUpdate,
+)
 from schemii.common.connections.operations import TargetOperation as Op
 from schemii.common.connections.service import ConnectionService
 from schemii.common.connections.store import InMemoryConnectionRepository
@@ -24,6 +27,7 @@ from schemii.schemii.ai.app_actions import AppAction, execute_action
 from schemii.schemii.ai.models import AiCapabilities
 from schemii.schemii.ai.service import AiServiceError
 from schemii.schemoo import ai_tools as models
+from schemii.schemoo.catalog import ModelCatalogs
 from schemii.schemoo.models import ModelCreate
 from schemii.schemoo.store import InMemoryModelRepository
 
@@ -59,12 +63,14 @@ def disable(monkeypatch, operation):
     )
 
 
-def change_generation(monkeypatch):
+def change_generation(monkeypatch, generation=2):
     original = PostgresAdapter.identity_for
 
     def changed(profile):
         identity = original(profile)
-        return replace(identity, resource=replace(identity.resource, generation=2))
+        return replace(
+            identity, resource=replace(identity.resource, generation=generation)
+        )
 
     monkeypatch.setattr(PostgresAdapter, "identity_for", staticmethod(changed))
 
@@ -430,10 +436,104 @@ def test_model_result_requires_its_own_product_and_live_access(monkeypatch, oper
     services.console.get_owned.assert_not_called()
 
 
-@pytest.mark.parametrize("operation", [Op.AI_READ, Op.REPORT_READ])
-def test_report_delivery_rechecks_viewer_and_closes_result(
-    monkeypatch, report, operation
+@pytest.fixture
+def model_source():
+    services = database_services(
+        "alice",
+        models=InMemoryModelRepository(),
+        model_catalogs=ModelCatalogs(),
+        postgres=Mock(),
+    )
+    services.workspaces.list = lambda owner: []
+    services.postgres.introspect.return_value = NS(
+        tables=[], relationships=[], fingerprint="native-hash"
+    )
+    profile = services.connections.list("alice")[0]
+    return services, {"connectionId": profile.id, "namespace": "public"}
+
+
+def test_model_creation_preserves_inspected_generation(model_source, monkeypatch):
+    services, source = model_source
+    change_generation(monkeypatch, 1)
+    catalog = models.execute_action(
+        services, "alice", None, {"operation": "catalog", "args": source}
+    )
+    args = {
+        **source,
+        "name": "Sales",
+        "sourceToken": catalog["sourceToken"],
+        "catalogFingerprint": catalog["fingerprint"],
+    }
+    action = models.validate_action({"operation": "create_model", "args": args})
+    saved = models.execute_action(services, "alice", None, action)
+    assert saved["catalogFingerprint"] == "native-hash"
+    assert "sourceToken" not in saved
+    change_generation(monkeypatch, 2)
+    with pytest.raises(ApiProblem) as changed:
+        models.execute_action(services, "alice", None, action)
+    assert changed.value.code == "model_source_changed"
+    assert services.postgres.introspect.call_count == 2
+    assert len(services.models.list("alice")) == 1
+
+
+@pytest.mark.parametrize("operation", ["catalog", "create_model"])
+def test_model_action_does_not_follow_changed_profile_at_dispatch(
+    model_source, monkeypatch, operation
 ):
+    services, args = model_source
+    if operation == "create_model":
+        args["name"] = "Sales"
+    dispatch = models._execute
+
+    def change_then_dispatch(*args, **kwargs):
+        profile = services.connections.list("alice")[0]
+        services.connections.update(
+            "alice",
+            profile.id,
+            PostgresConnectionUpdate(
+                expected_revision=profile.revision, name="Changed"
+            ),
+        )
+        return dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(models, "_execute", change_then_dispatch)
+    with pytest.raises(ApiProblem) as changed:
+        models.execute_action(
+            services, "alice", None, {"operation": operation, "args": args}
+        )
+    assert changed.value.code == "model_source_changed"
+    services.postgres.introspect.assert_not_called()
+    assert not services.models.list("alice")
+
+
+def test_model_creation_rechecks_assistant_before_save(model_source, monkeypatch):
+    services, source = model_source
+
+    def inspect(*args):
+        disable(monkeypatch, Op.AI_READ)
+        return services.postgres.introspect.return_value
+
+    services.postgres.introspect.side_effect = inspect
+    action = {"operation": "create_model", "args": {**source, "name": "Sales"}}
+    with pytest.raises(ApiProblem) as denied:
+        models.execute_action(services, "alice", None, action)
+    assert denied.value.code == "target_operation_unsupported"
+    services.postgres.introspect.assert_called_once()
+    assert not services.models.list("alice")
+
+
+def test_report_open_translates_denial_before_assistant_scope(monkeypatch, report):
+    disable(monkeypatch, Op.REPORT_READ)
+    with pytest.raises(ApiProblem) as denied:
+        reports.authorize(
+            report.services, "viewer", report.dashboard.id, report.request
+        )
+    assert denied.value.code == "target_operation_unsupported"
+    assert not report.calls
+
+
+@pytest.fixture
+def report_tile(monkeypatch, report):
     scope = reports.authorize(
         report.services, "viewer", report.dashboard.id, report.request
     )
@@ -449,6 +549,38 @@ def test_report_delivery_rechecks_viewer_and_closes_result(
             {"sql": "SELECT 7"},
         ),
     )
+    return scope
+
+
+def test_report_revoked_after_reservation_cancels_before_run(
+    monkeypatch, report, report_tile
+):
+    reserve = report.services.console.reserve_read_target
+
+    def reserve_then_revoke(*args, **kwargs):
+        receipt = reserve(*args, **kwargs)
+        disable(monkeypatch, Op.REPORT_READ)
+        return receipt
+
+    monkeypatch.setattr(
+        report.services.console, "reserve_read_target", reserve_then_revoke
+    )
+    with pytest.raises(ApiProblem) as error:
+        reports.execute_action(
+            report_tile,
+            "viewer",
+            report.dashboard.id,
+            {"operation": "execute_tile", "args": {"tileId": "tile-1"}},
+        )
+    assert error.value.code == "target_operation_unsupported"
+    assert [call[0] for call in report.calls] == ["reserve", "cancel"]
+
+
+@pytest.mark.parametrize("operation", [Op.AI_READ, Op.REPORT_READ])
+def test_report_delivery_rechecks_viewer_and_closes_result(
+    monkeypatch, report, report_tile, operation
+):
+    scope = report_tile
     page = report.services.console.page
 
     def fetch(*args, **kwargs):

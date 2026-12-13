@@ -319,7 +319,7 @@ ACTIONS["delete_preview"]["destructive"] = True
 
 _BODIES = {
     "duplicate_model": ModelDuplicate,
-    "create_model": routes.CreateRequest, "update_model": ModelUpdate, "patch_model": ModelPatch,
+    "update_model": ModelUpdate, "patch_model": ModelPatch,
     "update_layout": LayoutUpdate, "update_explore": ExploreUpdate,
     "create_preview": PreviewCreate, "update_preview": PreviewUpdate,
     "validate_model": AiValidateRequest, "plan_model": AiPlanRequest,
@@ -328,7 +328,7 @@ _BODIES = {
     "domain_values": routes.AuthorDomainRequest,
 }
 _ARGUMENTS = {
-    **{name: _bound(model) for name, model in _BODIES.items() if name != "create_model"},
+    **{name: _bound(model) for name, model in _BODIES.items()},
     "create_model": routes.CreateRequest, "catalog": CatalogArguments,
     "list_models": Contract, "list_connections": Contract, "list_namespaces": ConnectionArguments,
     "get_model": ModelReference, "model_dependencies": ModelReference, "export_model": ModelReference, "export_result": ResultReference, "delete_model": DeleteArguments,
@@ -365,7 +365,11 @@ def tool_definitions():
 
 def validate_action(action):
     """Reject invented operations, extra fields and invalid product payloads."""
-    return _ACTION.validate_python(action).model_dump(mode="json", by_alias=True, exclude_none=True)
+    parsed = _ACTION.validate_python(action)
+    if parsed.operation == "create_model":
+        # The source contract distinguishes omitted evidence from an explicit null or empty value.
+        return parsed.model_dump(mode="json", by_alias=True, exclude_unset=True)
+    return parsed.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
 def permission_id(action):
@@ -407,10 +411,8 @@ def _source_metadata(services, owner, current_model_id, args, binding):
             raise ApiProblem(403, "ai_source_mismatch", "Use the current model's source connection.")
 
     if isinstance(args, CatalogArguments):
-        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
-        principal = Principal(user_id=owner, authentication_source="local_prototype")
-        catalog = routes.get_catalog(request=request, principal=principal,
-                                     connection_id=args.connectionId, namespace=args.namespace)
+        catalog = routes.inspect_model_source(routes.authoring_services(services), owner,
+                                              args.connectionId, args.namespace, expected=binding)
         return {key: value for key, value in catalog.items() if key not in {"workspaceId", "positions"}}
 
     result = list_namespaces(services.connections.for_product("schemoo"), binding, services.postgres)
@@ -518,9 +520,9 @@ def _execute(services, owner, current_model_id, parsed, binding, read):
     name, args = parsed.operation, parsed.args
     if isinstance(args, ConnectionArguments):
         return _source_metadata(services, owner, current_model_id, args, binding)
-    scoped = SimpleNamespace(**vars(services))
-    scoped.connections = services.connections.for_product("schemoo")
-    services = scoped
+    services = routes.authoring_services(services)
+    if name == "create_model":
+        return _model_receipt(routes.create_model_from_source(services, owner, args, assistant_target=binding))
     if name == "get_execution":
         return _json(read.execution)
     if name == "get_activity":
@@ -584,7 +586,7 @@ def _execute(services, owner, current_model_id, parsed, binding, read):
                 raise
             task.func(*task.args, **task.kwargs)
         result["execution"] = _json(services.console.get_owned(owner, result["execution"]["id"]))
-    if name in {"create_model", "duplicate_model", "patch_model", "update_layout", "update_explore"}:
+    if name in {"duplicate_model", "patch_model", "update_layout", "update_explore"}:
         return _model_receipt(result)
     result = _json(result)
     if name in {"create_preview", "update_preview"}:

@@ -188,7 +188,8 @@ def authorize(services, owner, dashboard_id, request):
     if request is None:
         raise ApiProblem(403, "report_access_required", "Reload the report to verify access.")
     try:
-        dashboard, scoped, permissions = prepare_dashboard(request, owner, dashboard_id)
+        with discovery_errors():
+            dashboard, scoped, permissions = prepare_dashboard(request, owner, dashboard_id)
     except DashboardNotFoundError as error:
         raise ApiProblem(404, "dashboard_not_found", "This dashboard is unavailable.") from error
     access = scoped.report_access if hasattr(scoped, "report_access") else scoped.connections.for_product("schemer")
@@ -378,9 +379,9 @@ def execute_action(bundle, owner, dashboard_id, action, *, expected=None):
         bundle.binding.require_current(current.binding)
         if expected is not None:
             expected.require_current(current.binding)
-    result = _execute(current, owner, dashboard_id, parsed)
-    _report_target(current, expected=current.binding)
-    return result
+        result = _execute(current, owner, dashboard_id, parsed)
+        _report_target(current, expected=current.binding)
+        return result
 
 
 def _execute(current, owner, dashboard_id, parsed):

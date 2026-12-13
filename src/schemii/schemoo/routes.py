@@ -7,7 +7,7 @@ from pydantic import Field, StrictBool
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.postgres import postgres_api_problem
 from schemii.common.backends import BackendUnavailableError
-from schemii.common.connections.operations import TargetChangedError, TargetOperation
+from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.models import Principal, get_current_principal
@@ -28,7 +28,10 @@ router = APIRouter(prefix="/api/v1/schemoo", tags=["schemoo"])
 
 
 def _services(request: Request):
-    services = request.app.state.services
+    return authoring_services(request.app.state.services)
+
+
+def authoring_services(services):
     scoped = SimpleNamespace(**vars(services))
     if hasattr(services.connections, "for_product"):
         scoped.connections = services.connections.for_product("schemoo")
@@ -120,13 +123,16 @@ def get_catalog(request: Request, connection_id: str = Query(pattern=r"^pg_[0-9a
                 namespace: str = Query(min_length=1, max_length=63),
                 principal: Principal = Depends(get_current_principal)) -> dict:
     with api_errors():
-        services = _services(request)
-        owner = principal.user_id
-        binding = model_access(services).check_operation(owner, connection_id, TargetOperation.MODEL_READ)
-        catalog = initial_positions(services, owner, services.model_catalogs.get(
-            services, owner, connection_id, namespace, fresh=True, expected=binding))
-        model_access(services).check_operation(owner, connection_id, TargetOperation.MODEL_READ, expected=binding)
-        return {**catalog, "sourceToken": source_token(binding, namespace)}
+        return inspect_model_source(_services(request), principal.user_id, connection_id, namespace)
+
+
+def inspect_model_source(services, owner, connection_id, namespace, *, expected: TargetBinding | None = None):
+    access = model_access(services)
+    binding = access.check_operation(owner, connection_id, TargetOperation.MODEL_READ, expected=expected)
+    catalog = initial_positions(services, owner, services.model_catalogs.get(
+        services, owner, connection_id, namespace, fresh=True, expected=binding))
+    access.check_operation(owner, connection_id, TargetOperation.MODEL_READ, expected=binding)
+    return {**catalog, "sourceToken": source_token(binding, namespace)}
 
 
 @router.get("/models", response_model=ModelList)
@@ -138,33 +144,38 @@ def list_models(request: Request, principal: Principal = Depends(get_current_pri
 @router.post("/models", response_model=SchemooModel, status_code=201)
 def create_model(body: CreateRequest, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        services = _services(request)
-        owner = principal.user_id
-        binding = model_access(services).check_operation(owner, body.connection_id, TargetOperation.MODEL_READ)
-        resource = binding.identity.resource
-        # Existing PostgreSQL clients may request a new model directly. An
-        # inspected generation must always carry both pieces of evidence.
-        if "source_token" in body.model_fields_set or resource.backend != "postgresql" or resource.generation is not None:
-            if body.source_token != source_token(binding, body.namespace) or not body.catalog_fingerprint:
-                raise TargetChangedError()
-        catalog = services.model_catalogs.get(
-            services, owner, body.connection_id, body.namespace, fresh=True, expected=binding)
-        if ((body.database and body.database != catalog["database"])
-                or ("catalog_fingerprint" in body.model_fields_set and body.catalog_fingerprint != catalog["fingerprint"])):
-            raise ApiProblem(409, "model_source_changed", "The source schema changed. Inspect it again before creating the model.")
-        if any(edge.kind == "logical" for edge in body.definition.edges):
-            validate_draft_connections(catalog, body.definition)
-        record = ModelCreate(name=body.name, connection_id=body.connection_id, namespace=body.namespace,
-                             database=catalog["database"], catalog_fingerprint=body.catalog_fingerprint or catalog["fingerprint"],
-                             definition=with_source_contract(catalog, body.definition),
-                             layout=body.layout, explore=body.explore)
+        return create_model_from_source(_services(request), principal.user_id, body)
 
-        def check_source():
-            return model_access(services).check_operation(
-                owner, body.connection_id, TargetOperation.MODEL_READ, expected=binding)
 
-        return services.models.create(owner, record, connection_owner_id=binding.identity.owner_id,
-                                      check_source=check_source)
+def create_model_from_source(services, owner, body: CreateRequest, *, assistant_target: TargetBinding | None = None):
+    access = model_access(services)
+
+    def check_source(expected):
+        if assistant_target is not None:
+            access.check_operation(owner, body.connection_id, TargetOperation.AI_READ, expected=assistant_target)
+        return access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ, expected=expected)
+
+    binding = check_source(assistant_target)
+    resource = binding.identity.resource
+    # Existing PostgreSQL clients may request a new model directly. An
+    # inspected generation must always carry both pieces of evidence.
+    if "source_token" in body.model_fields_set or resource.backend != "postgresql" or resource.generation is not None:
+        if body.source_token != source_token(binding, body.namespace) or not body.catalog_fingerprint:
+            raise TargetChangedError()
+    catalog = services.model_catalogs.get(
+        services, owner, body.connection_id, body.namespace, fresh=True, expected=binding)
+    if ((body.database and body.database != catalog["database"])
+            or ("catalog_fingerprint" in body.model_fields_set and body.catalog_fingerprint != catalog["fingerprint"])):
+        raise ApiProblem(409, "model_source_changed", "The source schema changed. Inspect it again before creating the model.")
+    if any(edge.kind == "logical" for edge in body.definition.edges):
+        validate_draft_connections(catalog, body.definition)
+    record = ModelCreate(name=body.name, connection_id=body.connection_id, namespace=body.namespace,
+                         database=catalog["database"], catalog_fingerprint=body.catalog_fingerprint or catalog["fingerprint"],
+                         definition=with_source_contract(catalog, body.definition),
+                         layout=body.layout, explore=body.explore)
+
+    return services.models.create(owner, record, connection_owner_id=binding.identity.owner_id,
+                                  check_source=lambda: check_source(binding))
 
 
 @router.get("/models/{model_id}", response_model=SchemooModel)

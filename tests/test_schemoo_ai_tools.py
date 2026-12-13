@@ -136,6 +136,24 @@ def test_namespace_metadata_uses_the_picker_grant_and_current_model_identity(ser
     assert reads == [(source.owner_id, source.id)] * 2
 
 
+def test_create_action_preserves_omitted_and_invalid_postgres_evidence(services):
+    source = {"connectionId": CONNECTION_ID, "namespace": "public"}
+    catalog = run(services, "catalog", source)
+
+    def create(**evidence):
+        action = ai_tools.validate_action({"operation": "create_model",
+            "args": {**source, "name": "People", **evidence}})
+        return ai_tools.execute_action(services, "alice", None, action)
+
+    for evidence in ({"sourceToken": None}, {"sourceToken": catalog["sourceToken"]},
+                     {"catalogFingerprint": ""}, {"catalogFingerprint": "stale"}):
+        with pytest.raises(ApiProblem) as changed:
+            create(**evidence)
+        assert changed.value.code == "model_source_changed"
+    assert not services.models.list("alice")
+    assert create()["catalogFingerprint"] == catalog["fingerprint"]
+
+
 def test_owned_models_catalog_and_context(services, model):
     assert run(services, "get_model", model=model["id"])["name"] == "People"
     assert run(services, "list_models")["models"][0]["id"] == model["id"]
