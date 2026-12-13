@@ -33,7 +33,7 @@ async function mock(page, { permissions = { edit: true, export: true, drill: tru
   }));
   if (manyBars) fixture.dashboard.tiles[0].limit = 20;
   if (manyRows) {
-    fixture.dashboard.tiles[0].kind = 'aggregate';
+    fixture.dashboard.tiles[0].kind = manyRows === 'sales' ? 'detail' : 'aggregate';
     fixture.dashboard.tiles[0].limit = 20;
   }
   function framesFor(tiles, selection) {
@@ -54,6 +54,10 @@ async function mock(page, { permissions = { edit: true, export: true, drill: tru
     return frames.map(frame => JSON.stringify(frame)).join('\n') + '\n';
   }
   function dataFor(tile, drill) {
+    if (manyRows === 'sales') return {
+      rows: Array.from({ length: 500 }, (_, index) => [index + 1, 'east', 500 - index]),
+      columns: [{ name: 'Sales.id', dataType: 'integer' }, { name: 'Sales.region', dataType: 'text' }, { name: 'Sales.amount', dataType: 'integer' }],
+    };
     if (jsonCells) return { rows: [[{ a: 1 }, [1, 2], 'A,"B"\nC']], columns: [{ name: 'payload', dataType: 'jsonb' }, { name: 'items', dataType: 'jsonb' }, { name: 'note', dataType: 'text' }], size: tile.limit };
     return drill || tile.kind === 'detail' ? { rows: [[1, 'Alex'], [2, 'Blake'], [3, 'Casey']], columns: [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }], size: tile.limit }
       : multidimensional ? { rows: multidimensional === 'wide' ? Array.from({ length: 150 }, (_, index) => [index, 'Group', index + 1]) : multidimensional === 'many' ? Array.from({ length: 150 }, (_, index) => ['HQ', `Person ${index}`, index + 1]) : [['Branch', 'Alex', 2], ['Branch', 'Blake', 3], ['HQ', 'Alex', 4], ['Remote', 'Alex', 1], ['Remote', 'Blake', 5]], columns: [{ name: 'org', dataType: 'text' }, { name: 'name', dataType: 'text' }, { name: 'COUNT id', dataType: 'bigint' }] }
@@ -564,6 +568,33 @@ test('aggregation warnings leave results usable without acknowledgement', async 
   await expanded.getByRole('button', { name: 'HQ: 3. View records', exact: true }).click();
   await expect(expanded.locator('.drill-body')).toContainText('Alex');
   expect(errors).toEqual([]);
+});
+
+test('sorting a narrow report keeps the active column visible and resets to the first row', async ({ page }) => {
+  await mock(page, { manyRows: 'sales' });
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto('/schemer');
+  const grid = page.locator('.analytics-tile .virtual-result-grid');
+  const sort = grid.getByRole('button', { name: 'Sort by Sales.amount' });
+  await expect(sort).toBeVisible();
+  for (const heading of await grid.locator('.sort-column strong').all()) {
+    expect(await heading.evaluate(node => node.clientHeight <= Math.ceil(parseFloat(getComputedStyle(node).lineHeight)))).toBe(true);
+  }
+  for (const [direction, first] of [['ascending', '1'], ['descending', '500']]) {
+    await grid.evaluate(node => { node.scrollTop = node.scrollHeight; node.scrollLeft = node.scrollWidth; });
+    await expect(grid.locator('tr[data-display-index="499"]')).toBeVisible();
+    const left = await grid.evaluate(node => node.scrollLeft);
+    expect(left).toBeGreaterThan(0);
+    await sort.click();
+    await expect(sort.locator('..')).toHaveAttribute('aria-sort', direction);
+    await expect(sort).toBeInViewport({ ratio: 0.98 });
+    expect(await grid.evaluate(node => [node.scrollLeft, node.scrollTop])).toEqual([left, 0]);
+    await expect(grid.locator('tr[data-display-index="0"] td').last()).toHaveText(first);
+  }
+  await grid.locator('tr[data-display-index="0"] td').last().press('Control+End');
+  await expect(grid.locator('tr[data-display-index="499"] td').last()).toBeFocused();
+  await page.keyboard.press('Control+Home');
+  await expect(grid.locator('tr[data-display-index="0"] td').first()).toBeFocused();
 });
 
 test('row reports arrive without scrolling and reuse all cached rows when expanded', async ({ page }) => {

@@ -325,7 +325,8 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .expand-hint { font-size: 0; }
   .data-grid th, .data-grid td { padding-inline: 8px; }
   .data-grid tr > :first-child { width: 36px; }
-  .data-grid .sort-column { column-gap: 4px; grid-template-columns: minmax(0,1fr) 12px; }
+  .data-grid .sort-column { column-gap: 4px; grid-template-columns: minmax(min-content,1fr) 12px; }
+  .data-grid .sort-column strong { overflow-wrap: break-word; }
   .tile-basics, .time-analysis-controls { grid-template-columns: minmax(0,1fr); gap: 10px; padding: 12px; }
   .editor-tabs { padding: 0 10px; flex-wrap: wrap; gap: 4px; }
   .editor-tabs .ui-button { font-size: 12px; }

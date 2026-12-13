@@ -31,9 +31,7 @@ export function createResultGrid(result, decorate = () => {}) {
         order = rowOrder(result.rows, column, result.columns[column].dataType, ascending);
         activeRow = 0;
         viewport.scrollTop = 0;
-        body.replaceChildren();
-        first = end = 0;
-        draw();
+        draw({ reset: true });
       };
     });
   }
@@ -61,8 +59,13 @@ export function createResultGrid(result, decorate = () => {}) {
     if (cell) cell.tabIndex = 0;
   }
   function cellAtCursor() { return body.rows[activeRow - first + (first ? 1 : 0)]?.cells[activeColumn + 1]; }
-  function draw() {
+  function draw({ reset = false } = {}) {
+    // Measuring an empty table collapses its column widths and resets horizontal scroll.
     const visible = Math.floor(viewport.scrollTop / height);
+    if (reset) {
+      body.replaceChildren();
+      first = end = 0;
+    }
     const start = Math.max(0, Math.min(result.rows.length - windowSize, visible - 20));
     const stop = Math.min(result.rows.length, start + windowSize);
     if (first === start && end === stop && count === result.rows.length) return;
@@ -91,6 +94,7 @@ export function createResultGrid(result, decorate = () => {}) {
     result = data;
     table.setAttribute('aria-rowcount', result.rows.length + 1);
     const canSort = result.complete && !result.limitReached && !result.error && result.rows.length > 1;
+    const reset = sortable && !canSort && Boolean(order);
     if (!sortable && canSort) enableSort();
     // A transport failure after a tile's completion frame invalidates the
     // complete-result guarantee, even if no more rows arrived.
@@ -100,12 +104,9 @@ export function createResultGrid(result, decorate = () => {}) {
         button.parentElement.removeAttribute('aria-sort');
         button.replaceWith(...button.childNodes);
       }
-      if (order) {
-        order = null; first = end = 0;
-        body.replaceChildren();
-      }
+      order = null;
     }
-    draw();
+    draw({ reset });
   };
   body.addEventListener('focusin', ({ target }) => {
     if (!target.matches('td')) return;
@@ -135,7 +136,7 @@ export function createResultGrid(result, decorate = () => {}) {
     viewport.style.scrollPaddingTop = viewport.querySelector('thead').offsetHeight + 'px';
     cell.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   });
-  viewport.addEventListener('scroll', draw, { passive: true }); viewport.updateResult(result); return viewport;
+  viewport.addEventListener('scroll', () => draw(), { passive: true }); viewport.updateResult(result); return viewport;
 }
 export function updateStreamStatus(host, result, compact = false) {
   const viewport = host.querySelector('.data-grid-viewport') || host;
