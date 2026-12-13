@@ -90,9 +90,9 @@
 .inspector-table-columns .section-title > span { display: flex; align-items: baseline; gap: 6px; color: inherit; font: inherit; }
 .inspector-table-columns .section-title small { color: var(--faint); font: 12px var(--font-mono); }
 .inspector-editor-copy { margin: -3px 5px 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
-.inspector-table-editor .design-column-row { grid-template-areas: "handle name type remove" ". nullable primary ." "value value value value"; grid-template-columns: var(--handle-size) minmax(0, .75fr) minmax(0, 1fr) auto; align-items: end; gap: 6px; padding: 8px; }
+.inspector-table-editor .design-column-row { grid-template-areas: "handle name type type" ". nullable primary remove" "value value value value"; grid-template-columns: var(--handle-size) minmax(0, .7fr) minmax(0, 1fr) auto; align-items: end; gap: 6px; padding: 8px; }
 .inspector-table-editor :is(.design-column-name, .design-column-type) input:not(:focus) { text-overflow: ellipsis; }
-.inspector-table-editor .design-column-row.has-type-modifiers { grid-template-areas: "handle name type remove" "type-modifiers type-modifiers type-modifiers type-modifiers" ". nullable primary ." "value value value value"; }
+.inspector-table-editor .design-column-row.has-type-modifiers { grid-template-areas: "handle name type type" "type-modifiers type-modifiers type-modifiers type-modifiers" ". nullable primary remove" "value value value value"; }
 .inspector-table-editor .design-sort-handle { grid-area: handle; }
 .inspector-table-editor .design-column-name { grid-area: name; }
 .inspector-table-editor .design-column-type { grid-area: type; }

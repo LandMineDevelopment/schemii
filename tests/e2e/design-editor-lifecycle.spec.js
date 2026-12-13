@@ -21,7 +21,7 @@ async function createWorkspace(request) {
   }), "Create editor lifecycle workspace");
 }
 
-async function seedWorkspace(request, workspaceId) {
+async function seedWorkspace(request, workspaceId, referenceType = "text") {
   const current = await responseJson(await request.get(`${API_ROOT}/${workspaceId}/design`), "Read empty design");
   const tableId = designId("table");
   await responseJson(await request.put(`${API_ROOT}/${workspaceId}/design`, {
@@ -34,7 +34,7 @@ async function seedWorkspace(request, workspaceId) {
           name: "draft_analysis_orders",
           columns: [
             { id: designId("column"), name: "id", dataType: "bigint", nullable: false },
-            { id: designId("column"), name: "reference", dataType: "text", nullable: false },
+            { id: designId("column"), name: "reference", dataType: referenceType, nullable: false },
           ],
           keys: [],
           checks: [],
@@ -496,6 +496,30 @@ for (const loadingPhase of ["initial snapshot", "readiness"]) {
     }
   });
 }
+
+test("Inspector keeps column names and character varying lengths visible", async ({ page, request }) => {
+  const workspace = await createWorkspace(request);
+  try {
+    const type = "character varying(255)";
+    await seedWorkspace(request, workspace.id, type);
+    await page.setViewportSize({ width: 836, height: 853 });
+    await page.goto(`/?workspace=${workspace.id}&layer=tables`);
+    await page.locator('.table-card[data-table-name="draft_analysis_orders"] header').click();
+    const row = page.locator("#inspector-design-columns .design-column-row").last();
+    const picker = row.getByRole("combobox", { name: "PostgreSQL type for reference" });
+    const name = row.getByRole("textbox", { name: "Column name", exact: true });
+    await expect(picker).toHaveValue(type);
+    await expect(name).toHaveValue("reference");
+    for (const field of [name, picker]) {
+      await expect(field).toBeVisible();
+      expect(await field.evaluate(input => input.scrollWidth - input.clientWidth)).toBeLessThanOrEqual(1);
+    }
+    await expect(row.locator("[data-sort-handle]")).toBeVisible();
+    await expect(row.getByRole("button", { name: "Remove reference" })).toBeVisible();
+  } finally {
+    await deleteWorkspace(request, workspace.id);
+  }
+});
 
 test("Small design dialogs keep ordered columns, routine source and view lineage reachable", async ({ page, request }) => {
   const workspace = await createWorkspace(request);
