@@ -13,6 +13,7 @@ from .store import ConnectionNotFoundError
 
 if TYPE_CHECKING:
     from schemii.common.postgres.adapter import PostgresAdapter
+    from schemii.common.sqlite.adapter import SQLiteAdapter
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,15 @@ class AuthorizedTarget:
     operation: TargetOperation
     connection: ResolvedPostgresConnection = field(repr=False)
     backend: PostgresAdapter = field(repr=False)
+
+
+@dataclass(frozen=True)
+class AuthorizedSnapshot:
+    """Discovery only. Neither a driver connection nor a resolved record escapes."""
+
+    binding: TargetBinding
+    operation: TargetOperation
+    backend: SQLiteAdapter = field(repr=False)
 
 
 # These are upper bounds on product workflows. For example, a report grant
