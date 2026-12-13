@@ -2975,8 +2975,15 @@ async function submitDesignTable(event) {
   try {
     const design = await replaceActiveDesign(content, { selectedTableId: table.id });
     if (!design) return;
+    inspectorPane.expand();
+    // Measure the final dock inset while the create dialog still covers the canvas.
+    for (const transition of elements.inspector.getAnimations()) {
+      if (transition.transitionProperty === "height" || transition.transitionProperty === "width") transition.finish();
+    }
     elements.designTableDialog.close();
     canvas.select(table.id, { notify: true });
+    canvas.locateTable(table.id, { preserveView: true });
+    scheduleCanvasViewPersistence();
     state.layoutDirty = true;
     state.layoutVersion += 1;
     await saveLayout();

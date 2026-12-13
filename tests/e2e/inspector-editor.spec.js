@@ -195,6 +195,10 @@ test("a rejected save retains reordered column drafts for retry and discard", as
 test("create-table dialog shares column controls and opens the saved inspector", async ({ page, request }) => {
   await withDesign(request, async ({ workspace }) => {
     await page.goto(`/?workspace=${workspace.id}&layer=tables`);
+    await expect(page.locator("#fit-button")).toBeEnabled();
+    const zoom = page.locator("#zoom-output");
+    await page.locator("#zoom-out-button").click();
+    await expect(zoom).toHaveText("90%");
     await page.locator("#create-table-button").click();
     const dialog = page.locator("#design-table-dialog");
     await expect(dialog).toBeVisible();
@@ -206,9 +210,43 @@ test("create-table dialog shares column controls and opens the saved inspector",
     await dialog.locator("#design-table-name").fill("editor_created");
     await dialog.locator("#save-design-table-button").click();
     await expect(dialog).not.toBeVisible();
+    const inspector = page.locator("#inspector");
+    const expectSelectedCard = async name => {
+      const card = page.locator(`.table-card[data-table-name="${name}"]`);
+      await expect(card).toHaveAttribute("aria-pressed", "true");
+      await expect(inspector).toHaveAttribute("data-ui-dock-state", "expanded");
+      await expect(page.locator("#inspector-table-name")).toHaveValue(name);
+      await expect(card).toBeInViewport({ ratio: 0.99 });
+      await expect.poll(() => card.evaluate(node => {
+        const bounds = node.getBoundingClientRect();
+        const dock = document.querySelector("#inspector");
+        if (dock.getAnimations().some(animation => ["width", "height"].includes(animation.transitionProperty))) return false;
+        const pane = dock.getBoundingClientRect();
+        return bounds.right <= pane.left || bounds.bottom <= pane.top;
+      })).toBe(true);
+    };
+    // Creation itself must reveal the table, before any extra navigation.
+    await expectSelectedCard("editor_created");
+    await expect(zoom).toHaveText("90%");
     await selectTable(page, "editor_created");
-    await expect(page.locator("#inspector-table-name")).toHaveValue("editor_created");
+    await expectSelectedCard("editor_created");
     await expect(page.locator("#inspector-design-columns .design-column-row")).toHaveCount(2);
     await expect(page.locator("#save-inspector-table-button")).toBeDisabled();
+
+    if (!await page.locator("#table-browser").isVisible()) await page.locator("#toggle-table-browser").click();
+    await page.getByRole("button", { name: "Locate editor_alpha", exact: true }).click();
+    await expectSelectedCard("editor_alpha");
+    await expect(zoom).toHaveText("100%");
+
+    // Reopen the minimized dock as a mobile sheet or a narrow side inspector.
+    if (page.viewportSize().width > 680) await page.setViewportSize({ width: 690, height: 640 });
+    await expect(page.locator("#table-browser")).toBeHidden();
+    await page.locator("#table-inspector-toggle").click();
+    await expect(inspector).toHaveAttribute("data-ui-dock-state", "minimized");
+    await page.locator("#create-table-button").click();
+    await dialog.locator("#design-table-name").fill("editor_narrow");
+    await dialog.locator("#save-design-table-button").click();
+    await expect(dialog).toBeHidden();
+    await expectSelectedCard("editor_narrow");
   });
 });

@@ -648,20 +648,26 @@ export class CatalogCanvas {
     return true;
   }
 
-  locateTable(id) {
+  locateTable(id, { preserveView = false } = {}) {
     const position = this.positions.get(id);
     const table = this.tableById.get(id);
     if (!position || !table) return;
     const { right = 0, bottom = 0 } = this.getViewportInsets();
     const width = this.canvas.clientWidth - right;
     const height = this.canvas.clientHeight - bottom;
-    const zoom = Math.min(1, (width - 24) / this.measuredCardWidth);
-    this.view = {
-      x: (width - this.measuredCardWidth * zoom) / 2 - position.x * zoom,
-      y: Math.max(16, (height - cardHeight(table) * zoom) / 2) - position.y * zoom,
-      zoom,
-    };
-    this.cards.get(id)?.focus({ preventScroll: true });
+    const card = this.cards.get(id);
+    const fitZoom = (width - 24) / this.measuredCardWidth;
+    if (preserveView && this.view.zoom <= fitZoom) {
+      this.revealElement(card);
+    } else {
+      const zoom = Math.min(1, fitZoom);
+      this.view = {
+        x: (width - this.measuredCardWidth * zoom) / 2 - position.x * zoom,
+        y: Math.max(16, (height - cardHeight(table) * zoom) / 2) - position.y * zoom,
+        zoom,
+      };
+    }
+    card?.focus({ preventScroll: true });
   }
 
   focusTable(table) {
