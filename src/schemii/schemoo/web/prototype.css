@@ -163,6 +163,7 @@ h3 { margin: 8px 0; font-size: 13px; }
 .preview-add-table { grid-template-columns: minmax(0,1fr) 34px; }
 .preview-table-section { margin: 8px 0; }
 .preview-table-section .hint, .preview-add + .hint { margin: 5px 0; }
+#fields { container-type: inline-size; }
 #fields .ui-searchable-select { --toggle-width: 26px; }
 #fields input { font-size: 12px; padding-left: 7px; }
 .preview-output {
@@ -280,12 +281,15 @@ h3 { margin: 8px 0; font-size: 13px; }
   .preview-output .ui-icon-button { --icon-size: 36px; }
   .preview-output input, .preview-add input, .preview-add-table input { min-height: 38px; }
 }
+/* The docked inspector can be narrower than the phone overlay. */
+@container (max-width: 376px) {
+  .preview-add { grid-template-columns: minmax(0,1fr) auto; }
+  .preview-add > :first-child { grid-column: 1 / -1; }
+}
 @media (max-width: 370px) {
   #save-model { padding-inline: 6px; }
   #save-model .ui-leading-icon { display: none; }
   #zoom-level, #draft-status { display: none; }
-  .preview-add { grid-template-columns: minmax(0,1fr) 40px; }
-  .preview-add > :first-child { grid-column: 1 / -1; }
   .run-actions { margin: auto; }
   .tabs .ui-button { padding-inline: 4px; }
   #query-actions .ui-icon-button, .tabs .ui-icon-button { --icon-size: 36px; }

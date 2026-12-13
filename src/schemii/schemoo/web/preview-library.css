@@ -1,5 +1,6 @@
 .saved-previews { margin-bottom: 10px; }
-.saved-preview-controls { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 6px; }
-.saved-preview-controls .actions { gap: 0; margin: 0; }
+.saved-preview-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.saved-preview-controls > .ui-searchable-select { flex: 1 1 164px; }
+.saved-preview-controls .actions { gap: 0; margin: 0 0 0 auto; }
 .saved-previews p { margin: 6px 0 0; }
 .saved-previews p:empty { display: none; }
