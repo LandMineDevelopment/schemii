@@ -122,7 +122,8 @@ function fixture(t, ids = ["one"], { withQueries = false, withWrite = false } = 
   return {
     write, confirmations, toasts, api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame, poll, polls,
     activity: () => results.diagnostics.querySelector("summary").textContent,
-    exportCsv: () => results.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Export complete result as CSV").click(),
+    csvButton: () => results.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Export complete result as CSV"),
+    exportCsv() { this.csvButton().click(); },
     pin: () => resultTabs.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Pin Result 1").click(),
     run: async () => { await console.run(); await poll(); },
     scroll: async () => {
@@ -235,12 +236,72 @@ test("a cancelled later fetch keeps the loaded grid and stops paging the closed 
   await f.scroll();
   assert.equal(f.results.querySelector("tbody"), grid);
   assert.deepEqual(f.rows(), ["one"]);
-  assert.match(f.progress(), /1 row loaded.*cancelled/i);
+  assert.match(f.progress(), /1 row loaded.*cancelled.*run again/i);
+  assert.equal(f.csvButton().disabled, true);
   assert.doesNotMatch(f.progress(), /scroll for more|retry|could not load/i);
   assert.match(f.activity(), /^cancelled/);
   assert.deepEqual(f.errors, []);
   assert.equal(f.requests.length, 1);
   assert.equal(f.submissions.length, 1);
+});
+
+test("a cancelled execution closes all its CSV and paging actions across cached and rebuilt grids", async t => {
+  const f = fixture(t, ["one", "two", "three"]);
+  const url = t.mock.method(f.api, "consoleResultExportUrl");
+  await f.run();
+  const grid = f.results.querySelector("tbody");
+  await f.scroll();
+  f.tab(1);
+  f.requests[0].reject(new ApiError("Console execution was cancelled", { code: "postgres_console_cancelled" }));
+  await settle();
+  assert.deepEqual(f.rows(), ["two"]);
+  assert.equal(f.csvButton().disabled, true);
+  assert.match(f.activity(), /^cancelled/);
+  await f.scroll();
+  assert.equal(f.requests.length, 1);
+  f.tab(0);
+  assert.equal(f.results.querySelector("tbody"), grid);
+  assert.equal(f.csvButton().disabled, true);
+  f.tab(1);
+  f.tab(2);
+  f.tab(0);
+  assert.notEqual(f.results.querySelector("tbody"), grid);
+  assert.deepEqual(f.rows(), ["one"]);
+  assert.equal(f.csvButton().disabled, true);
+  f.exportCsv();
+  await f.scroll();
+  assert.equal(f.requests.length, 1);
+  assert.equal(url.mock.callCount(), 0);
+  await f.run();
+  f.exportCsv();
+  assert.equal(url.mock.callCount(), 1);
+});
+
+test("a cancelled first fetch skips the remaining closed cursors and leaves a pinned run available", async t => {
+  const f = fixture(t, ["one", "two", "three"]);
+  await f.run();
+  f.pin();
+  const fetched = [];
+  f.api.getConsoleExecution = async () => ({
+    id: "next", status: "succeeded", results: ["four", "five", "six"].map(id => ({ id, command: "SELECT" })),
+  });
+  f.api.getConsoleResultPage = async (_, execution, id) => {
+    fetched.push(id);
+    if (id === "five") throw new ApiError("Console execution was cancelled", { code: "postgres_console_cancelled" });
+    return page(id);
+  };
+  await f.run();
+  assert.deepEqual(fetched, ["four", "five"]);
+  assert.deepEqual(f.rows(), ["four"]);
+  assert.equal(f.csvButton().disabled, true);
+  f.tab(3);
+  assert.match(f.results.textContent, /Execution cancelled.*run again/i);
+  assert.deepEqual(f.errors, []);
+  f.tab(0);
+  assert.deepEqual(f.rows(), ["one"]);
+  assert.equal(f.csvButton().disabled, false);
+  assert.match(f.activity(), /^succeeded/);
+  assert.match(f.progress(), /scroll for more/);
 });
 
 test("a failed first page retries explicitly, then stops if the result is gone", async t => {

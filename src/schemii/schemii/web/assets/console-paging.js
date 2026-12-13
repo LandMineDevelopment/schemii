@@ -9,11 +9,19 @@ export function isPageCancelled(error) {
 export function createConsolePaging({ api, results, view, activeTab, available, isCurrent, request, onError, display, displayTabInfo }) {
   function hasNext() {
     const tab = activeTab();
-    return Boolean(tab?.page?.nextCursor && !tab.pagingError && !tab.loadingMore && available() && results.clientHeight > 0);
+    return Boolean(tab?.page?.nextCursor && !tab.resultSet.cancellation && !tab.pagingError && !tab.loadingMore && available() && results.clientHeight > 0);
+  }
+
+  function pageFailed(tab, error) {
+    if (isPageCancelled(error)) {
+      tab.resultSet.cancellation = error;
+      const visible = activeTab();
+      if (visible !== tab && visible?.resultSet === tab.resultSet) display(visible);
+    } else if (isCurrent(tab) && activeTab() === tab) onError(error);
   }
 
   async function first(tab) {
-    if (tab.loadingFirst || (tab.page && !tab.pageError) || !isCurrent(tab)) return;
+    if (tab.resultSet.cancellation || tab.loadingFirst || (tab.page && !tab.pageError) || !isCurrent(tab)) return;
     tab.loadingFirst = true;
     if (tab.pageError) {
       tab.pageError = null;
@@ -31,9 +39,8 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
         tab.meta = tab.explainRequest.analyze ? "Measured execution plan" : "Estimated execution plan";
       }
     } catch (error) {
-      if (!isCurrent(tab)) return;
       tab.pageError = error;
-      if (activeTab() === tab && !isPageCancelled(error)) onError(error);
+      pageFailed(tab, error);
     } finally {
       tab.loadingFirst = false;
     }
@@ -42,7 +49,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
 
   async function more(tab) {
     const page = tab.page;
-    if (!page?.nextCursor || !available() || tab.loadingMore) return;
+    if (!page?.nextCursor || tab.resultSet.cancellation || !available() || tab.loadingMore) return;
     tab.pagingError = null;
     tab.loadingMore = true;
     view.updateProgress(tab);
@@ -57,9 +64,8 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
       tab.page = { ...next, columns: next.columns?.length ? next.columns : page.columns, rows: page.rows };
       if (wasEmpty && page.rows.length && activeTab() === tab) display(tab);
     } catch (error) {
-      if (!isCurrent(tab)) return;
       tab.pagingError = error;
-      if (activeTab() === tab && !isPageCancelled(error)) onError(error);
+      pageFailed(tab, error);
     } finally {
       tab.loadingMore = false;
       if (isCurrent(tab) && activeTab() === tab) {

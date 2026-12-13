@@ -2,7 +2,6 @@ import { createQueryPlanView } from "#common/query-plan.js";
 import { element, replace } from "#common/dom.js";
 import { appendDataGridRows, createDataGrid } from "#common/data-grid.js";
 import { createIconButton } from "./ui.js";
-import { isPageCancelled } from "./console-paging.js";
 
 export function statePanel(mark, title, message, { error = false } = {}) {
   return element("div", { className: `sql-results-state${error ? " error" : ""}` }, [
@@ -57,11 +56,13 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
 
   function updateProgress(tab) {
     if (visible !== tab) return;
-    const progress = cards.get(tab)?.progress;
-    if (!progress) return;
-    if (isPageCancelled(tab.pagingError)) {
+    const cached = cards.get(tab);
+    if (!cached) return;
+    const { progress, download } = cached;
+    download.disabled = Boolean(tab.resultSet.cancellation);
+    if (tab.resultSet.cancellation) {
       const count = tab.page.rows.length;
-      progress.textContent = `${count} row${count === 1 ? "" : "s"} loaded · next page cancelled`;
+      progress.textContent = `${count} row${count === 1 ? "" : "s"} loaded · Cancelled. Run again to export.`;
     } else if (tab.pagingError) {
       const message = resultUnavailable(tab.pagingError)
         ? "Page expired or unavailable. Run the query again." : "Could not load more rows.";
@@ -89,8 +90,8 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     }
     const { summary, page, pageError } = tab;
     const card = element("article", { className: "sql-result-card", attrs: { "aria-label": `Statement ${summary.statementIndex + 1} · ${summary.command}` } });
-    if (isPageCancelled(pageError)) {
-      card.append(statePanel("CANCELLED", "Execution cancelled", "Stopped before the first page of results arrived."));
+    if (tab.resultSet.cancellation && !page) {
+      card.append(statePanel("CANCELLED", "Execution cancelled", "Run again to load results."));
     } else if (pageError) {
       const message = resultUnavailable(pageError) ? "This result is unavailable. Run the query again." : pageError.message;
       const failure = statePanel("FETCH ERROR", "Could not fetch result page", message, { error: true });
@@ -117,7 +118,7 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
         download.addEventListener("click", () => exportResult(tab));
         const progress = element("div", { attrs: { "data-result-progress": "", role: "status" } });
         card.append(element("footer", {}, [progress, download]));
-        cards.set(tab, { card, grid, progress });
+        cards.set(tab, { card, grid, progress, download });
         if (cards.size > 2) cards.delete(cards.keys().next().value);
       }
     }

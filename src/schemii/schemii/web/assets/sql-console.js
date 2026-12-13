@@ -213,7 +213,7 @@ export function createSqlConsole({
   }
 
   function displayTabInfo(tab) {
-    displayInfo(tab?.info, tab?.pageError ?? tab?.pagingError);
+    displayInfo(tab?.info, tab?.pageError ?? tab?.pagingError ?? tab?.resultSet?.cancellation);
   }
 
   const explainButton = createIconButton({ icon: "explain", label: "Explain", tooltip: "Explain query plan", className: "compact" });
@@ -991,6 +991,8 @@ export function createSqlConsole({
 
   async function openResults(runGeneration) {
     const query = activeQuery();
+    // A cancelled FETCH closes every server cursor from this execution.
+    const resultSet = { cancellation: null };
     const newTabs = execution.results.map((source, index) => {
       const summary = { ...source, id: source.id || `${execution.id}_${index}`, statementIndex: source.statementIndex ?? index };
       const command = summary.command.replace(/^SELECT \d+$/, "SELECT");
@@ -999,7 +1001,7 @@ export function createSqlConsole({
         label: tabName(query.resultTabs, `Result ${index + 1}`, null, true),
         meta: summary.rowCount == null || !summary.columns?.length
           ? command : `${command} · ${summary.rowCount} ${summary.rowCount === 1 ? "row" : "rows"}`,
-        kind: "result", pinned: false, workspaceId, info: runInfo,
+        kind: "result", pinned: false, workspaceId, info: runInfo, resultSet,
         executionId: execution.id, rawSessionId: execution.sessionId || null,
         explainRequest, summary, page: null,
       };
@@ -1303,7 +1305,7 @@ export function createSqlConsole({
 
   function exportResult(tab) {
     const current = workspace();
-    if (tab !== selectedTab(activeQuery())) return;
+    if (tab !== selectedTab(activeQuery()) || tab.resultSet.cancellation) return;
     if (tab?.rawSessionId && tab.page) {
       downloadArtifact("displayed-result.csv", new Blob([rawResultCsv(tab.page)], { type: "text/csv" }));
       return;
