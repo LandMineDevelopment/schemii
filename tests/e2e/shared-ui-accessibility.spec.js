@@ -1,7 +1,37 @@
 import { expect, test } from '@playwright/test';
 
+test('shared sign-in palette keeps the brand, keyboard focus and primary action in sync', async ({ page }) => {
+  await page.route('**/api/v1/auth/status', route => route.fulfill({
+    json: { enabled: true, authenticated: false, setup_required: false },
+  }));
+  const [mark, diagram] = await Promise.all([
+    page.waitForResponse('**/assets/favicon.svg'),
+    page.waitForResponse('**/assets/common/accounts-schema.svg'),
+    page.goto('/login'),
+  ]);
+  for (const asset of [mark, diagram]) {
+    expect(asset.ok()).toBe(true);
+    expect(await asset.text()).toContain('#f4b942');
+  }
+  await expect(page.locator('.ui-brand-mark')).toBeVisible();
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(11, 14, 19)');
+  await expect(page.locator('.accounts-shell')).toHaveCSS('background-color', 'rgb(17, 21, 28)');
+
+  const submit = page.getByRole('button', { name: 'Sign in' });
+  const amber = 'rgb(244, 185, 66)';
+  await expect(submit).toHaveCSS('background-color', amber);
+  await expect(submit).toHaveCSS('color', 'rgb(33, 23, 3)');
+  await page.getByLabel('Password').press('Tab');
+  await expect(submit).toBeFocused();
+  await expect(submit).toHaveCSS('outline-color', amber);
+  await expect(submit).toHaveCSS('outline-style', 'solid');
+  await expect(submit).toHaveCSS('outline-width', '2px');
+  await submit.evaluate(button => { button.disabled = true; });
+  await expect(submit).toHaveCSS('background-color', 'rgb(26, 32, 41)');
+});
+
 test('icon-only controls remain legible before JavaScript hydration', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'desktop-chromium', 'The fixed desktop rail is checked once.');
+  test.skip(testInfo.project.name !== 'desktop-chromium', 'One script-free context covers desktop and narrow layouts.');
   const baseURL = testInfo.project.use.baseURL;
   const context = await browser.newContext({
     baseURL,
@@ -37,6 +67,21 @@ test('icon-only controls remain legible before JavaScript hydration', async ({ b
     expect(fallback.hydrated).toBe(false);
     expect(fallback.buttonWidth).toBeLessThanOrEqual(fallback.railWidth);
     expect(fallback.buttonRight).toBeLessThanOrEqual(fallback.railRight + 1);
+
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 640 });
+      await expect(page.locator('#inspector')).toBeHidden();
+      await expect(page.locator('#workspace-title')).toBeVisible();
+      const identity = await page.locator('#workspace-identity').boundingBox();
+      const actions = await page.locator('.top-actions').boundingBox();
+      const layers = await page.locator('.layer-switch').boundingBox();
+      expect(actions.x).toBeGreaterThanOrEqual(identity.x + identity.width);
+      expect(actions.y).toBeGreaterThanOrEqual(0);
+      expect(actions.y + actions.height).toBeLessThanOrEqual(layers.y);
+      expect(await page.locator('.top-actions, #tool-rail').evaluateAll(rails => rails.every(rail =>
+        [...rail.querySelectorAll('[data-ui-icon]')].every(button => button.offsetHeight <= 44)
+      ))).toBe(true);
+    }
   } finally {
     await context.close();
   }

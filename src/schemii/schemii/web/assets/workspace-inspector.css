@@ -32,6 +32,10 @@
 .inspector-data-workspace[data-active-pane="console"] .inspector-rows-content { opacity: 0; transform: translate3d(0, -6px, 0); }
 .inspector-console-content > textarea { width: 100%; min-width: 0; min-height: 0; flex: 1; overflow: auto; resize: none; padding: 15px 16px; border: 0; outline: 0; color: #d7e0ea; background: transparent; font: 10px/1.6 var(--font-mono); }
 .inspector-console-content > textarea:focus { box-shadow: inset 3px 0 #65a9ff; }
+.inspector-empty { padding: 44px 24px; text-align: center; }
+.inspector-empty .empty-glyph svg { width: 38px; margin-bottom: 12px; fill: none; stroke: var(--muted); stroke-width: 1.5; }
+.inspector-empty h2 { margin: 0; font-size: 14px; }
+.inspector-empty p { max-width: 235px; margin: 9px auto 24px; color: var(--muted); font-size: 12px; line-height: 1.55; }
 .catalog-stats { display: grid; grid-template-columns: repeat(3, 1fr); margin: 0; padding: 13px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .catalog-stats div { border-right: 1px solid var(--line); }
 .catalog-stats div:last-child { border: 0; }
@@ -80,13 +84,14 @@
 .inspector.has-table-draft #inspector-content { opacity: .55; }
 .inspector-table-name { display: grid; min-width: 0; gap: 6px; color: var(--muted); font-size: 12px; }
 .inspector-table-name input { width: 100%; height: 36px; min-width: 0; padding: 0 9px; border: 1px solid var(--line-strong); border-radius: 5px; outline: 0; color: var(--text); background: var(--bg); font: 10px var(--font-mono); }
-.inspector-table-name input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgb(69 224 194 / 15%); }
+.inspector-table-name input:focus { border-color: var(--accent); box-shadow: var(--focus); }
 .inspector-table-columns { padding-right: 13px; padding-left: 13px; }
 .inspector-table-columns .section-title { padding: 0 5px; }
 .inspector-table-columns .section-title > span { display: flex; align-items: baseline; gap: 6px; color: inherit; font: inherit; }
 .inspector-table-columns .section-title small { color: var(--faint); font: 12px var(--font-mono); }
 .inspector-editor-copy { margin: -3px 5px 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
-.inspector-table-editor .design-column-row { grid-template-areas: "handle name type remove" ". nullable primary ." "value value value value"; grid-template-columns: var(--handle-size) minmax(0, .85fr) minmax(0, 1fr) auto; align-items: end; gap: 6px; padding: 8px; }
+.inspector-table-editor .design-column-row { grid-template-areas: "handle name type remove" ". nullable primary ." "value value value value"; grid-template-columns: var(--handle-size) minmax(0, .75fr) minmax(0, 1fr) auto; align-items: end; gap: 6px; padding: 8px; }
+.inspector-table-editor :is(.design-column-name, .design-column-type) input:not(:focus) { text-overflow: ellipsis; }
 .inspector-table-editor .design-column-row.has-type-modifiers { grid-template-areas: "handle name type remove" "type-modifiers type-modifiers type-modifiers type-modifiers" ". nullable primary ." "value value value value"; }
 .inspector-table-editor .design-sort-handle { grid-area: handle; }
 .inspector-table-editor .design-column-name { grid-area: name; }

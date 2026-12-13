@@ -77,7 +77,7 @@
 .compact-search { display: flex; min-width: 180px; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
 .compact-search input { min-width: 0; height: 32px; flex: 1; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: 5px; color: var(--text); background: var(--bg); }
 .catalog-dialog { width: min(880px, calc(100vw - 28px)); }
-.catalog-browser-list { display: grid; min-height: min(540px, 62vh); grid-auto-rows: max-content; align-content: start; gap: 8px; }
+.catalog-browser-list { display: grid; height: min(540px, 62dvh); max-height: 100%; grid-auto-rows: max-content; align-content: start; gap: 8px; }
 .catalog-object { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 7px; background: var(--panel-2); }
 .catalog-object summary { display: grid; min-height: 50px; grid-template-columns: minmax(0, 1fr) auto 14px; align-items: center; gap: 8px; padding: 8px 11px; cursor: pointer; list-style: none; }
 .catalog-object summary::-webkit-details-marker { display: none; }
@@ -104,7 +104,7 @@
 .catalog-object-actions { display: flex; justify-content: flex-end; gap: 7px; }
 .catalog-object-actions .ui-button.danger-text { color: #d8969d; }
 .relation-browser-state, .relation-preview-state { display: grid; min-height: 180px; place-content: center; justify-items: center; gap: 9px; color: var(--muted); }
-.relation-browser-spinner { width: 24px; height: 24px; border: 2px solid #293744; border-top-color: var(--muted); border-radius: 50%; animation: spin 700ms linear infinite; }
+.relation-browser-spinner { width: 24px; height: 24px; border: 2px solid var(--line); border-top-color: var(--muted); border-radius: 50%; animation: ui-spin 700ms linear infinite; }
 .relation-browser-group { overflow: hidden; border: 1px solid #2b3642; border-radius: 7px; background: #10161d; }
 .relation-browser-group > header { display: flex; min-height: 34px; align-items: center; justify-content: space-between; padding: 6px 9px; border-bottom: 1px solid var(--line); background: #151c24; }
 .relation-browser-group > header strong { color: #c5d0db; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
@@ -121,7 +121,7 @@
 .relation-preview-action { margin-right: 8px; color: #9ab0c2; font-size: 12px; }
 .relation-preview-dialog { width: min(1120px, calc(100vw - 28px)); }
 .relation-preview-dialog > .ui-dialog__shell { grid-template-rows: auto minmax(0, 1fr) auto; }
-.relation-preview-body { min-height: 300px; overflow: auto; padding: 12px; background: var(--canvas); }
+.relation-preview-body { min-height: 0; overflow: auto; padding: 12px; background: var(--canvas); }
 .data-grid-viewport { max-width: 100%; overflow: auto; }
 .relation-preview-viewport { border: 1px solid var(--line); border-radius: 7px; }
 .data-grid { width: max-content; min-width: 100%; border-collapse: collapse; font: 12px/1.4 var(--font-mono); }
@@ -203,8 +203,7 @@
   .relation-preview-dialog > .ui-dialog__shell { height: 100%; max-height: none; }
   .relation-preview-body { padding: 7px; }
   .relation-preview-action { min-height: 34px; margin-right: 5px; padding: 0 7px; }
-  .views-workspace { padding: 6px; }
-  .views-workspace { grid-template-columns: 1fr; grid-template-rows: minmax(210px, 28%) minmax(0, 1fr); gap: 7px; }
+  .views-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(210px, 28%) minmax(150px, 1fr); gap: 7px; padding: 6px; overflow-y: auto; }
   .views-sidebar > header { min-height: 48px; }
   .search-field { padding: 7px 9px 5px; }
   .search-field input { height: 31px; }
@@ -292,6 +291,10 @@
 }
 
 #workspaces-dialog { width: min(900px, calc(100vw - 16px)); }
+@media (max-height: 480px) {
+  #workspaces-dialog > .ui-dialog__shell { display: block; overflow-y: auto; }
+  #workspaces-dialog :is(.manager-list, .workspace-form) { max-height: none; overflow: visible; }
+}
 /* Preserve the platform picker and keyboard handling while allowing its
    selected label to wrap, even for long organization-managed profiles. */
 .workspace-profile-picker {

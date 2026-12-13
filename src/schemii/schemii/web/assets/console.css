@@ -144,7 +144,7 @@
 .sql-workspace [role="tab"]:hover, .sql-workspace .active [role="tab"] { color: var(--accent); }
 .sql-workspace .sql-tab-action { --icon-size: 26px; color: var(--faint); }
 .sql-workspace .sql-tab-action svg { width: 14px; }
-.sql-workspace .sql-tab-action[aria-pressed="true"] { color: var(--accent); background: transparent; border-color: transparent; }
+.sql-workspace .sql-tab-action[aria-pressed="true"] { color: var(--purple); background: transparent; border-color: transparent; }
 .sql-workspace [role="tablist"] input { width: 175px; margin: 3px; }
 
 /* The native textarea owns edits and both scroll axes. */
@@ -162,8 +162,8 @@
 .sql-highlight { padding-right: 36px; padding-bottom: 36px; }
 .sql-highlight .keyword { color: var(--accent); }
 .sql-highlight .comment { color: var(--faint); }
-.sql-highlight .quoted { color: var(--blue); }
-.sql-highlight .number { color: rgb(var(--purple-rgb)); }
+.sql-highlight .quoted { color: var(--green); }
+.sql-highlight .number { color: var(--purple); }
 .sql-code textarea { z-index: 1; width: 100%; height: 100%; resize: none; overflow: auto; border: 0; outline: 0; color: var(--text); background: transparent; caret-color: var(--text); }
 .sql-code textarea::placeholder { color: var(--faint); opacity: 1; }
 .sql-code:focus-within .sql-lines { color: var(--muted); border-left: 3px solid var(--accent); }
@@ -185,8 +185,8 @@
 .inspector-rows-content > .sql-query-elapsed { padding-block: 6px; }
 .inspector-rows-content:has(> .inspector-sql-results[hidden]) :is(.sql-query-elapsed, .sql-diagnostics) { display: none; }
 .sql-diagnostics summary { padding: 8px 0; cursor: pointer; white-space: nowrap; color: var(--muted); }
-.sql-diagnostics summary:hover, .sql-diagnostics details[open] summary,
-.sql-query-activity[data-phase="succeeded"] summary { color: var(--accent); }
+.sql-diagnostics summary:hover, .sql-diagnostics details[open] summary { color: var(--accent); }
+.sql-query-activity[data-phase="succeeded"] summary { color: var(--green); }
 .sql-query-activity:is([data-phase="failed"], [data-phase="uncertain"], [data-phase="partial_committed"]) summary { color: var(--danger); }
 .sql-query-notices summary, .sql-query-activity[data-phase="cancelled"] summary { color: var(--warning); }
 .sql-console-preferences { margin-left: auto; }
@@ -278,7 +278,8 @@
 .sql-query-library-row span, .sql-history-item span { overflow: hidden; color: var(--muted); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
 .sql-history-item strong, .sql-query-library-row strong { overflow-wrap: anywhere; font: 12px/1.5 var(--font-mono); }
 .sql-query-library-row:hover, .sql-history-item:hover { color: var(--accent); background: var(--panel-2); }
-.sql-save-dialog .compact-dialog { width: min(440px, calc(100vw - 28px)); }
+.ui-dialog.sql-save-dialog { width: min(440px, calc(100vw - 28px)); }
+.sql-save-dialog > .ui-dialog__shell { grid-template-rows: auto minmax(0, 1fr) auto; }
 
 @media (max-width: 1050px) {
   .sql-head, .sql-head dl { gap: 12px; }
@@ -335,9 +336,21 @@
   .sql-result-card > footer .ui-icon-button, .sql-result-card .ui-button { min-height: 40px; }
   .sql-result-card [data-result-progress] { flex-wrap: wrap; }
 }
+@media (max-width: 399px) {
+  /* Share the first column so both the status and the full timing choice fit. */
+  .sql-transaction-bar:not(:is([data-state="intrans"], [data-state="inerror"])) .sql-transaction-controls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto repeat(3, auto);
+    grid-template-rows: 16px 24px;
+    gap: 0 2px;
+  }
+  .sql-commit-choice { display: contents; }
+  .sql-commit-choice label { grid-area: 2 / 1; height: 24px; gap: 3px; }
+  .sql-commit-choice select { grid-area: 1 / 2 / -1 / 3; width: auto; }
+  .sql-transaction-controls .ui-icon-button { grid-row: 1 / -1; }
+}
 @media (max-width: 365px) {
   .sql-pane-actions .ui-icon-button, .sql-transaction-controls .ui-icon-button { --icon-size: 33px; }
-  .sql-commit-choice select { width: 92px; }
   .sql-transaction-bar:is([data-state="intrans"], [data-state="inerror"]) [aria-label="Begin"]::after { display: none; }
   #copy-sql-button { margin-left: 1px; }
   #copy-sql-button::before { display: none; }

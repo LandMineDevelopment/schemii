@@ -22,23 +22,55 @@ test("workspace toolbar follows Tables, Views, and SQL contexts", async ({ page,
   const workspace = await databaseWorkspace(request);
   await page.goto(`/?workspace=${workspace.id}&layer=tables`);
   const toolbar = page.locator("#tool-rail");
+  const activeLayer = page.locator('.layer-switch [aria-pressed="true"]');
 
   await expect(toolbar).toHaveAttribute("aria-label", "Tables tools");
+  await expect(page.locator("#runtime-dot")).toHaveCSS("background-color", "rgb(113, 219, 168)");
+  await expect(activeLayer).toHaveCSS("color", "rgb(244, 185, 66)");
+  await expect(toolbar.locator("#create-table-button")).toHaveCSS("background-color", "rgb(244, 185, 66)");
   await expect(toolbar.getByRole("button", { name: "Create table" })).toBeVisible();
   await expect(toolbar.getByRole("button", { name: "Run all statements" })).toBeHidden();
 
   await page.getByRole("button", { name: "Views", exact: true }).click();
   await expect(toolbar).toHaveAttribute("aria-label", "Views tools");
+  await expect(activeLayer).toHaveCSS("color", "rgb(180, 154, 255)");
+  await expect(toolbar.locator("#create-view-tool")).toHaveCSS("background-color", "rgb(180, 154, 255)");
+  await expect(page.locator(".view-filters .active")).toHaveCSS("color", "rgb(180, 154, 255)");
   await expect(toolbar.getByRole("button", { name: "Browse views" })).toBeVisible();
   await expect(toolbar.getByRole("button", { name: "Create view" })).toBeVisible();
   await expect(toolbar.getByRole("button", { name: "Create table" })).toBeHidden();
 
   await page.getByRole("button", { name: "SQL", exact: true }).click();
   await expect(toolbar).toHaveAttribute("aria-label", "SQL tools");
+  await expect(activeLayer).toHaveCSS("color", "rgb(131, 186, 255)");
+  await page.getByRole("textbox", { name: "Unsaved SQL draft" }).fill("SELECT 1;");
+  await expect(toolbar.locator("#run-sql-button")).toHaveCSS("background-color", "rgb(131, 186, 255)");
   await expect(toolbar.getByRole("button", { name: "New query" })).toBeVisible();
   await expect(toolbar.getByRole("button", { name: "Run current statement" })).toBeVisible();
   await expect(toolbar.getByRole("button", { name: "Run all statements" })).toBeVisible();
   await expect(toolbar.getByRole("button", { name: "Undo design change" })).toBeHidden();
+});
+
+test("short screens keep the routine list and view details reachable", async ({ page, request }) => {
+  const workspace = await databaseWorkspace(request);
+  await page.goto(`/?workspace=${workspace.id}&layer=tables`);
+  await expect(page.locator("#create-table-button")).toBeEnabled();
+  await page.locator("#functions-button").click();
+  const dialog = page.locator("#functions-dialog");
+  await expect(dialog).toBeVisible();
+  for (const [width, height] of [[320, 568], [844, 390], [568, 320]]) {
+    await page.setViewportSize({ width, height });
+    const list = await page.locator("#functions-list").boundingBox();
+    const shell = await dialog.boundingBox();
+    expect(list.height).toBeGreaterThan(48);
+    expect(list.y + list.height).toBeLessThanOrEqual(shell.y + shell.height + 1);
+  }
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Views", exact: true }).click();
+  const detail = page.locator("#view-detail");
+  await detail.scrollIntoViewIfNeeded();
+  await expect(detail).toBeInViewport();
+  expect((await detail.boundingBox()).height).toBeGreaterThan(100);
 });
 
 for (const loadingPhase of ["workspaces", "design snapshot"]) {
@@ -258,6 +290,15 @@ test("query tabs persist drafts and metadata-saved queries reopen from the serve
 
   await page.getByRole("button", { name: "Save current query" }).click();
   const saveDialog = page.getByRole("dialog", { name: "Save query" });
+  await expect(saveDialog).toBeVisible();
+  const dialog = await saveDialog.boundingBox();
+  const name = await saveDialog.getByRole("textbox", { name: "Name" }).boundingBox();
+  const cancel = await saveDialog.getByRole("button", { name: "Cancel" }).boundingBox();
+  const save = await saveDialog.getByRole("button", { name: "Save query", exact: true }).boundingBox();
+  expect(dialog.width).toBeLessThanOrEqual(440);
+  expect(name.width).toBeGreaterThanOrEqual(dialog.width - 44);
+  expect(cancel.x + cancel.width).toBeLessThan(save.x);
+  expect(save.x + save.width).toBeGreaterThan(dialog.x + dialog.width - 24);
   await saveDialog.getByRole("textbox", { name: "Name" }).fill(savedName);
   await saveDialog.getByRole("button", { name: "Save query", exact: true }).click();
   await expect(page.locator("#sql-query-drawer")).toContainText(savedName);
@@ -292,7 +333,7 @@ test("pinned result tabs survive later runs while unpinned tabs are replaced", a
   const unpin = page.getByRole("button", { name: "Unpin Result 1" });
   await expect(unpin).toHaveAttribute("data-ui-icon", "pin-filled");
   await page.locator("#sql-results").hover({ position: { x: 2, y: 2 } });
-  await expect(unpin).toHaveCSS("color", "rgb(69, 224, 194)");
+  await expect(unpin).toHaveCSS("color", "rgb(180, 154, 255)");
   await expect(unpin).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
 
   await page.getByRole("button", { name: "Editor" }).click();

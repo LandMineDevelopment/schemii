@@ -44,12 +44,29 @@ html, body, .app-shell { width: 100%; height: 100%; min-width: 0; margin: 0; ove
 .workspace-identity small { color: var(--muted); font-size: 11px; }
 .status-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--faint); }
 .status-dot.loading { background: var(--warning); }
-.status-dot.ready { background: var(--accent); box-shadow: 0 0 0 4px var(--accent-bg); }
+.status-dot.ready { background: var(--green); box-shadow: 0 0 0 4px color-mix(in srgb, var(--green) 14%, transparent); }
 .status-dot.error { background: var(--danger); }
 .top-actions { display: flex; justify-self: end; align-items: center; gap: 2px; }
+/* Keep the text alternatives readable while the icon module loads. */
+.top-actions:has(> [data-ui-icon]:not(.ui-icon-hydrated)) { width: 100%; max-width: 44vw; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+:is(.top-actions, .tool-rail) [data-ui-icon]:not(.ui-icon-hydrated) { flex: none; max-width: none; white-space: nowrap; }
 #product-navigation { margin-right: 8px; }
 #workspace-file-actions > .ui-icon-button { display: flex; gap: 8px; width: 100%; }
 #workspace-file-actions > .ui-icon-button::after { content: attr(aria-label); }
+
+/* The layer selector, its tools and its panel share one accent. Tables use the suite default. */
+[data-layer="views"], .workspace-tools:has(> [data-workspace="views"]), .views-workspace {
+  --accent: var(--purple);
+  --accent-bright: #d3bfff;
+  --accent-bg: #261f3d;
+  --accent-line: #8872bf;
+}
+[data-layer="sql"], .workspace-tools:has(> [data-workspace="sql"]), .sql-workspace, .inspector-data-workspace {
+  --accent: var(--blue);
+  --accent-bright: #b5d9ff;
+  --accent-bg: #14283e;
+  --accent-line: #567fb2;
+}
 .layer-switch { display: flex; align-items: stretch; align-self: stretch; gap: 6px; }
 .layer-switch button {
   position: relative;
@@ -131,9 +148,10 @@ html, body, .app-shell { width: 100%; height: 100%; min-width: 0; margin: 0; ove
   .topbar .brand { padding-right: 0; border-right: none; }
   .top-actions { gap: 0; }
   #product-navigation { margin-right: 0; }
-  .workspace-identity { gap: 7px; padding: 2px 0 2px 6px; }
-  .workspace-identity strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 12px; line-height: 14px; overflow-wrap: anywhere; white-space: normal; }
-  .workspace-identity small { font-size: 10px; }
+  .workspace-identity { display: grid; min-height: 44px; grid-template-columns: auto minmax(0, 1fr); align-content: center; gap: 3px 6px; padding: 0; }
+  .workspace-identity > span:last-child { display: contents; }
+  .workspace-identity strong { grid-area: 1 / 1 / 2 / -1; font-size: 12px; }
+  .workspace-identity small { font-size: 11px; }
 }
 @media (max-width: 680px) {
   .main-layout { grid-template-rows: minmax(0, 1fr) auto; }

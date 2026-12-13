@@ -1,38 +1,38 @@
 /* Shared visual and control contract for Schemii, Schemoo and Schemer. */
 :root {
   color-scheme: dark;
-  --bg: #080f18;
-  --canvas: #0b131e;
-  --panel: #101b28;
-  --panel-2: #162333;
-  --panel-3: #1d2f42;
-  --line: #27394c;
-  --line-strong: #40566d;
-  --text: #e8eff7;
-  --muted: #a5b7ca;
-  --faint: #859bb2;
-  --accent: #45e0c2;
-  --accent-bright: #91f8df;
-  --accent-ink: #04241f;
-  --accent-bg: #103634;
-  --accent-line: #287c71;
+  --bg: #0b0e13;
+  --canvas: #0c1016;
+  --panel: #11151c;
+  --panel-2: #151a22;
+  --panel-3: #1a2029;
+  --line: #2b333e;
+  --line-strong: #616d7d;
+  --text: #eef2f6;
+  --muted: #aeb8c4;
+  --faint: #909cab;
+  --accent: #f4b942;
+  --accent-bright: #ffd36a;
+  --accent-ink: #211703;
+  --accent-bg: #302610;
+  --accent-line: #9a742e;
   --blue-rgb: 131, 186, 255;
   --blue: rgb(var(--blue-rgb));
   --purple-rgb: 180, 154, 255;
   --purple: rgb(var(--purple-rgb));
   --green: #71dba8;
-  --warning-rgb: 246, 191, 101;
+  --warning-rgb: 255, 157, 99;
   --warning: rgb(var(--warning-rgb));
   --danger: #ff909b;
-  --danger-bg: #391e2b;
-  --danger-line: #9b4859;
+  --danger-bg: #301b21;
+  --danger-line: #b55866;
 
   --radius-sm: 5px;
   --radius: 8px;
   --radius-lg: 12px;
-  --focus: 0 0 0 4px rgb(69 224 194 / 16%);
-  --shadow-popup: 0 3px 8px rgb(0 5 13 / 26%), 0 14px 34px rgb(0 5 13 / 42%);
-  --shadow-dialog: 0 8px 24px rgb(0 5 13 / 24%), 0 28px 80px rgb(0 5 13 / 56%);
+  --focus: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent);
+  --shadow-popup: 0 3px 8px rgb(0 0 0 / 26%), 0 14px 34px rgb(0 0 0 / 42%);
+  --shadow-dialog: 0 8px 24px rgb(0 0 0 / 24%), 0 28px 80px rgb(0 0 0 / 56%);
   --brand-mark: url("/assets/favicon.svg");
   --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -61,7 +61,7 @@ button, summary { -webkit-tap-highlight-color: transparent; }
 .sr-only, .ui-visually-hidden { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0, 0, 0, 0) !important; white-space: nowrap !important; border: 0 !important; }
 
 /* Suite identity. The same vector also serves as the browser tab icon. */
-.ui-topbar { border-bottom: 1px solid var(--line); background: var(--panel); box-shadow: 0 2px 8px rgb(0 5 13 / 16%); }
+.ui-topbar { border-bottom: 1px solid var(--line); background: var(--panel); box-shadow: 0 2px 8px rgb(0 0 0 / 16%); }
 .ui-brand { display: flex; min-width: 0; align-items: center; gap: 10px; color: inherit; text-decoration: none; }
 .ui-brand-mark { flex: none; width: 30px; height: 30px; background: var(--brand-mark) center / contain no-repeat; }
 .ui-brand-copy { display: grid; min-width: 0; gap: 1px; line-height: 1.2; }
@@ -115,7 +115,8 @@ button, summary { -webkit-tap-highlight-color: transparent; }
 }
 :is(.ui-button, .ui-icon-button):is(:disabled, [aria-disabled="true"]) { opacity: .5; cursor: not-allowed; }
 .ui-button.primary { color: var(--accent-ink); border-color: transparent; background: var(--accent); font-weight: 700; }
-.ui-button.primary:is(:enabled, a):hover { color: var(--accent-ink); border-color: transparent; background: var(--accent-bright); }
+.ui-button.primary:where(:enabled, a):hover { color: var(--accent-ink); border-color: transparent; background: var(--accent-bright); }
+.ui-button.primary:is(:disabled, [aria-disabled="true"]) { color: var(--faint); border-color: var(--line); background: var(--panel-3); opacity: 1; }
 .ui-button.danger, .ui-icon-button.danger:enabled:hover, .ui-icon-button.danger:focus-visible {
   color: var(--danger);
   border-color: var(--danger-line);
@@ -315,7 +316,7 @@ button, summary { -webkit-tap-highlight-color: transparent; }
   box-shadow: var(--shadow-dialog);
   transform: translateY(-50%);
 }
-.ui-dialog::backdrop { background: rgb(2 8 16 / 74%); }
+.ui-dialog::backdrop { background: rgb(3 5 8 / 74%); }
 .ui-dialog__shell { display: grid; min-width: 0; max-height: inherit; grid-template-rows: auto auto minmax(0, 1fr) auto; overflow: hidden; }
 .ui-dialog__head, .ui-dialog__actions { display: flex; background: var(--panel-2); }
 .ui-dialog__head { align-items: flex-start; justify-content: space-between; gap: 16px; padding: 16px 18px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
