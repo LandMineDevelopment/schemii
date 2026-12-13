@@ -996,6 +996,13 @@ test('dashboard strip reveals a created or renamed report and preserves manual s
   await expect(selected).toHaveText(/Sales trends/);
   await expect(selected).toBeInViewport({ ratio: 0.98 });
   expect(await page.evaluate(() => window.scrollX)).toBe(0);
+
+  await page.emulateMedia({ forcedColors: 'active' });
+  const other = list.getByRole('button', { name: /Quarterly sales/ });
+  await other.focus();
+  await expect(other).toBeFocused();
+  await expect(other.locator('strong')).not.toHaveCSS('text-decoration-line', 'underline');
+  await expect(selected.locator('strong')).toHaveCSS('text-decoration-line', 'underline');
 });
 
 test('long dashboard and KPI titles leave the value and measure visible on phones and tablets', async ({ page }) => {

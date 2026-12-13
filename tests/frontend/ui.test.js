@@ -150,6 +150,41 @@ test("shared icon registry preserves the legacy visual vocabulary", () => {
   assert.equal(Object.isFrozen(ICONS), true);
 });
 
+test("editable field edges and the active option marker have 3:1 contrast on adjacent surfaces", async () => {
+  const stylesheet = path => readFile(new URL(`../../src/schemii/${path}.css`, import.meta.url), "utf8");
+  const ui = await stylesheet("common/web/assets/ui");
+  const palette = new Map([...ui.matchAll(/--([\w-]+):\s*#([\da-f]{6});/gi)].map(([, key, hex]) => [key, hex]));
+  function luminance(token) {
+    assert.ok(palette.has(token), `Unknown color --${token}`);
+    const [r, g, b] = Array.from(Buffer.from(palette.get(token), "hex"), byte => {
+      const channel = byte / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  function checkContrast(cue, surfaces) {
+    for (const surface of surfaces) {
+      const a = luminance(cue), b = luminance(surface);
+      const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      assert.ok(ratio >= 3, `${cue} on ${surface} has only ${ratio.toFixed(2)}:1 contrast`);
+    }
+  }
+
+  // Check both sides of each boundary, including the darker fill inside a field.
+  checkContrast("line-strong", ["bg", "canvas", "panel", "panel-2", "panel-3"]);
+  checkContrast("faint", ["line", "panel-2", "panel-3"]);
+  const options = await stylesheet("common/web/assets/searchable-select");
+  assert.match(options, /\.ui-searchable-select__option\.active\s*\{[^}]*box-shadow:\s*inset [^;]*var\(--faint\)/);
+  const studio = await stylesheet("schemer/web/studio");
+  const model = await stylesheet("schemoo/web/prototype");
+  const editor = await stylesheet("schemii/web/assets/design-editors");
+  assert.match(studio, /input, select, textarea\s*\{[^}]*border: 1px solid var\(--line-strong\)/);
+  assert.match(studio, /\.ui-searchable-select input\s*\{\s*width: 100%;\s*\}/);
+  assert.match(model, /input, select\s*\{[^}]*border: 1px solid var\(--line-strong\)/);
+  assert.doesNotMatch(model, /\.pane-body [^{]*input[^{]*\{[^}]*border-color: var\(--control-line\)/);
+  assert.match(editor, /\.design-column-row\) :is\(input[^{]+\{[^}]*border: 1px solid var\(--line-strong\)/);
+});
+
 test("icon controls have a text fallback before hydration and inherit tooltip placement", async () => {
   const css = await readFile(new URL("../../src/schemii/common/web/assets/ui.css", import.meta.url), "utf8");
   const html = await readFile(new URL("../../src/schemii/schemii/web/index.html", import.meta.url), "utf8");

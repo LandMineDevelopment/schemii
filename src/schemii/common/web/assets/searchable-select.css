@@ -49,13 +49,19 @@
 .ui-searchable-select__option strong { font: 500 var(--ui-type-control)/1.35 var(--font-mono); overflow-wrap: anywhere; white-space: normal; }
 .ui-searchable-select__option small { overflow: hidden; color: var(--muted); font-size: var(--ui-type-helper); text-overflow: ellipsis; white-space: nowrap; }
 .ui-searchable-select__option > b, .ui-searchable-select__option[aria-selected="true"] { color: var(--accent); }
-.ui-searchable-select__option:enabled:hover { background: var(--panel-3); }
-.ui-searchable-select__option.active { background: var(--line); }
+.ui-searchable-select__option:enabled:hover:not(.active) { background: var(--panel-3); }
+/* Focus stays on the combobox. Mark its active descendant independently of selection. */
+.ui-searchable-select__option.active {
+  background: var(--line);
+  box-shadow: inset 3px 0 var(--faint);
+}
 @media (forced-colors: active) {
   .ui-searchable-select__option.active { outline: 2px solid Highlight; outline-offset: -2px; }
 }
 .ui-searchable-select__empty { margin: 0; padding: 14px 10px; color: var(--muted); font-size: var(--ui-type-helper); text-align: center; }
-.ui-searchable-select :disabled, .ui-searchable-select__option:disabled { opacity: .55; cursor: not-allowed; }
+.ui-searchable-select :disabled, .ui-searchable-select__option:disabled { cursor: not-allowed; }
+/* An unavailable option can still be the active descendant. Dim only its content. */
+.ui-searchable-select :disabled, .ui-searchable-select__option:disabled > * { opacity: .55; }
 .ai-model-picker > input { height: 36px; }
 @media (max-width: 680px) {
   .ui-searchable-select { --toggle-width: 40px; }

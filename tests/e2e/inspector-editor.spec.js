@@ -98,12 +98,26 @@ test("Explorer and table fields keep one rounded focus indicator on the active c
     await expect(column).not.toHaveCSS("border-radius", "0px");
     await expect(column).toHaveCSS("box-shadow", "none");
     await expect(inspector.locator(".design-column-name")).toHaveCSS("display", "contents");
-    await expect(inspector.getByRole("combobox", { name: "PostgreSQL type for quantity" })).toBeVisible();
+    const type = inspector.getByRole("combobox", { name: "PostgreSQL type for quantity" });
+    await expect(type).toBeVisible();
     // A second, hidden text arrow creates an extra grid row and pushes the chevron down.
     const toggle = inspector.locator(".design-column-type .ui-searchable-select__toggle");
     await expect(toggle).toHaveAccessibleName(/Show .* options/);
     await expect(toggle).toBeEmpty();
     expect(await toggle.evaluate(button => getComputedStyle(button, "::after").content)).toBe('""');
+
+    await type.focus();
+    await type.press("ArrowDown");
+    const active = page.getByRole("listbox", { name: "PostgreSQL type for quantity options" }).locator(".active");
+    await expect(active).toHaveAttribute("aria-selected", "false");
+    await expect(type).toHaveAttribute("aria-activedescendant", await active.getAttribute("id"));
+    await expect(active).toHaveCSS("box-shadow", /inset/);
+    const fill = await active.evaluate(option => getComputedStyle(option).backgroundColor);
+    await active.hover();
+    await expect(type).toBeFocused();
+    await expect(active).toHaveCSS("background-color", fill);
+    await expect(active).toHaveCSS("box-shadow", /inset/);
+    await type.press("Escape");
   });
 });
 

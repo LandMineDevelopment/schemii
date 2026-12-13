@@ -89,7 +89,6 @@ h3 { margin: 8px 0; font-size: 13px; }
 .inspector-switch > button { position: relative; font-size: var(--ui-type-control); }
 #show-query { color: var(--muted); }
 .pane-body { overflow: auto; overscroll-behavior: contain; padding: 12px 16px 22px; min-height: 0; flex: 1; }
-.pane-body :is(input:not([type=checkbox]), select, textarea) { border-color: var(--control-line); }
 .pane-body :is(input:not([type=checkbox]), select, textarea):focus-visible {
   outline: 2px solid var(--faint);
   outline-offset: -1px;
