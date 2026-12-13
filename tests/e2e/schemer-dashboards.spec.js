@@ -151,6 +151,32 @@ test('searchable tile fields and footer stay connected and reachable at phone an
   }
 });
 
+test('short landscape editors keep fields and validation actions reachable', async ({ page }) => {
+  await mock(page);
+  await page.goto('/schemer');
+  await expect(page.locator('.tile-status')).toContainText('2 groups');
+  for (const [width, height] of [[667, 375], [568, 320]]) {
+    await page.setViewportSize({ width, height });
+    for (const trigger of ['#add-tile', '#create-dashboard']) {
+      await page.locator(trigger).click();
+      const dialog = page.getByRole('dialog');
+      const submit = dialog.locator('footer .primary');
+      await submit.click();
+      await expect(dialog.getByRole('alert')).not.toBeEmpty();
+      // Browser automation can scroll overflow:hidden, even when touch users cannot.
+      expect(await dialog.evaluate(node => node.scrollHeight <= node.clientHeight
+        || ['auto', 'scroll'].includes(getComputedStyle(node).overflowY))).toBe(true);
+      for (const control of await dialog.locator('input, [role=alert], footer button').all()) {
+        await control.scrollIntoViewIfNeeded();
+        await expect(control).toBeInViewport({ ratio: 0.98 });
+      }
+      if (trigger === '#add-tile') page.once('dialog', confirmation => confirmation.accept());
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+    }
+  }
+});
+
 test('refresh checks for a Schemoo model update before it reruns dashboard queries', async ({ page }) => {
   const { fixture, requests, errors } = await mock(page);
   await page.goto('/schemer');
