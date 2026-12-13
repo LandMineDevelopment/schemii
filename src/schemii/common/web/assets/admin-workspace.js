@@ -88,7 +88,10 @@ export async function loadAdministration(main, account, updateNavigation) {
       message = '';
     }
     window.scrollTo(0, 0);
-    heading.focus({ preventScroll: true });
+    // The account header is usable before the directory arrives. Moving focus out closes its menu.
+    if (!document.querySelector('.accounts-header:focus-within, .accounts-header details[open]')) {
+      heading.focus({ preventScroll: true });
+    }
   }
 
   async function refreshAccess() {

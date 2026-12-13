@@ -6,9 +6,18 @@ test('account navigation fits narrow screens and keeps every destination reachab
   const status = await (await request.get('/api/v1/auth/status')).json();
   test.skip(!status.enabled, 'Account authentication is disabled for this installation.');
 
-  for (const width of [390, 320]) {
+  const users = page.getByRole('heading', { name: 'Users', exact: true });
+  for (const [width, loadAt] of [[390, 'open'], [320, 'focus']]) {
     await page.setViewportSize({ width, height: 844 });
     for (const path of ['/account', '/admin']) {
+      // Complete the real directory read while the keyboard user is interacting with Apps.
+      if (path === '/admin') {
+        const state = loadAt === 'open' ? 'details[open]' : 'summary:focus';
+        await page.route('**/api/v1/admin/accounts', async route => {
+          await page.locator(`#account-mobile-navigation ${state}`).waitFor();
+          await route.continue();
+        }, { times: 1 });
+      }
       await page.goto(path);
       const desktop = page.locator('#account-navigation');
       await expect(desktop.locator('a[href="/account"]')).toHaveCount(1);
@@ -22,7 +31,10 @@ test('account navigation fits narrow screens and keeps every destination reachab
       expect(brand.x + brand.width).toBeLessThan(menu.x);
 
       await trigger.focus();
+      if (path === '/admin' && loadAt === 'focus') await expect(users).toBeVisible();
       await page.keyboard.press('Enter');
+      if (path === '/admin' && loadAt === 'open') await expect(users).toBeVisible();
+      await expect(trigger).toBeFocused();
       await expect(surface).toBeVisible();
       const desktopHrefs = await desktop.locator('a').evaluateAll(links => links.map(link => link.getAttribute('href')));
       const menuHrefs = await surface.locator('a').evaluateAll(links => links.map(link => link.getAttribute('href')));
@@ -48,6 +60,7 @@ test('account navigation fits narrow screens and keeps every destination reachab
     await page.locator('#account-mobile-navigation summary').click();
     await page.getByRole('navigation', { name: 'Schemii applications' }).getByRole('link', { name: 'Administration', exact: true }).click();
     await expect(page).toHaveURL(/\/admin$/);
+    await expect(users).toBeFocused();
   }
 });
 
