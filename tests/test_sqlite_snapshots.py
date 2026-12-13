@@ -133,6 +133,50 @@ def test_failure_in_worker_preserves_exception_and_releases_connection(root):
     _assert_closed(db)
 
 
+def test_exclusive_lock_reports_busy_and_same_generation_recovers(root):
+    item = _publish(root)
+    path = _database(root)
+    # Keep a writer descriptor from before the operator seals the file.
+    path.chmod(0o600)
+    with closing(sqlite3.connect(path, timeout=0)) as writer:
+        path.chmod(0o440)
+        registry = SnapshotRegistry(root)
+        writer.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(SnapshotError) as error:
+            with registry.open_readonly(_KEY, 1):
+                pytest.fail("read through exclusive lock")
+        assert error.value.code == "snapshot_busy"
+        writer.rollback()
+    with registry.open_readonly(_KEY, 1, expected_sha256=item["sha256"]) as db:
+        assert db.execute("SELECT * FROM items").fetchone() == ("A",)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "SQLITE_BUSY",
+        "SQLITE_LOCKED",
+        "SQLITE_BUSY_SNAPSHOT",
+        "SQLITE_LOCKED_SHAREDCACHE",
+    ],
+)
+def test_contention_at_connect_is_sanitized(root, monkeypatch, code):
+    _publish(root)
+    registry = SnapshotRegistry(root)
+
+    def fail(*args, **kwargs):
+        error = sqlite3.OperationalError("private driver detail")
+        setattr(error, "sqlite_errorcode", getattr(sqlite3, code))
+        raise error
+
+    monkeypatch.setattr(sqlite3, "connect", fail)
+    with pytest.raises(SnapshotError) as error:
+        with registry.open_readonly(_KEY, 1):
+            pytest.fail("unexpected handoff")
+    assert error.value.code == "snapshot_busy"
+    assert "private" not in str(error.value)
+
+
 def test_isolated_roots_and_durable_fingerprint_prevent_rebinding(root, tmp_path):
     _publish(root)
     registry = SnapshotRegistry(root)

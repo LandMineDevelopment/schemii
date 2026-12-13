@@ -333,6 +333,13 @@ def _connect(
         if isinstance(error, MemoryError):
             raise SnapshotError("snapshot_limit") from None
         if isinstance(error, sqlite3.Error):
+            # Extended result codes retain the primary code in the low byte.
+            primary = getattr(error, "sqlite_errorcode", 0) & 0xFF
+            if primary in (
+                getattr(sqlite3, "SQLITE_BUSY"),
+                getattr(sqlite3, "SQLITE_LOCKED"),
+            ):
+                raise SnapshotError("snapshot_busy") from None
             if connection is None:
                 raise SnapshotError("snapshot_unavailable") from None
             code = "snapshot_limit" if monotonic() >= deadline else "snapshot_invalid"
