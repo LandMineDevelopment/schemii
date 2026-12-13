@@ -1,4 +1,4 @@
-"""Validated models for shared PostgreSQL connections."""
+"""Versioned target metadata and the PostgreSQL connection API."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ Host = Annotated[str, Field(min_length=1, max_length=255)]
 MAX_CONNECT_TIMEOUT_SECONDS = 30
 SCHEMII_CONNECTION_OWNER_ID = "user_schemii_connection_pool"
 ConnectionOwnership = Literal["user", "schemii"]
+ProfileVersion = Annotated[int, Field(strict=True, ge=1, le=1, frozen=True)]
 
 
 def ownership_for_owner(owner_id: str | None) -> ConnectionOwnership:
@@ -82,10 +83,20 @@ class _ConnectionModel(BaseModel):
     )
 
 
-class PostgresConnectionMetadata(_ConnectionModel):
-    """Non-secret PostgreSQL connection fields."""
-
+class _TargetMetadata(_ConnectionModel):
     name: ConnectionName
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def normalize_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class PostgresConnectionMetadata(_TargetMetadata):
+    """Keep the flat PostgreSQL contract for legacy and explicitly tagged input."""
+
+    backend: Literal["postgresql"] = Field(default="postgresql", frozen=True)
+    profile_version: ProfileVersion = 1
     host: Host
     port: Port = 5432
     database: DatabaseName
@@ -93,9 +104,15 @@ class PostgresConnectionMetadata(_ConnectionModel):
     ssl_mode: PostgresSslMode = PostgresSslMode.VERIFY_FULL
     connect_timeout: ConnectTimeout = 10
 
-    @field_validator("name", "host", mode="before")
+    @model_validator(mode="after")
+    def complete_profile_tag(self) -> "PostgresConnectionMetadata":
+        if ("backend" in self.model_fields_set) != ("profile_version" in self.model_fields_set):
+            raise ValueError("backend and profileVersion must be supplied together")
+        return self
+
+    @field_validator("host", mode="before")
     @classmethod
-    def normalize_metadata_text(cls, value: object) -> object:
+    def normalize_host(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
 
     @field_validator("host")
@@ -111,7 +128,27 @@ class PostgresConnectionMetadata(_ConnectionModel):
         return value
 
 
+class ManagedSnapshotMetadata(_TargetMetadata):
+    """Operator-managed reference only. No file locations or connection credentials."""
+
+    model_config = ConfigDict(frozen=True)
+
+    backend: Literal["sqlite"]
+    profile_version: ProfileVersion
+    snapshot_id: str = Field(pattern=r"^snapshot_[0-9a-f]{32}$")
+    generation: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+
+
+# A tagged, non-secret contract. Only PostgreSQL has a create/update API.
+TargetProfileMetadata = Annotated[
+    PostgresConnectionMetadata | ManagedSnapshotMetadata,
+    Field(discriminator="backend"),
+]
+
+
 class PostgresConnectionCreate(PostgresConnectionMetadata):
+    model_config = ConfigDict(revalidate_instances="always")
+
     password: Password | None = None
 
 

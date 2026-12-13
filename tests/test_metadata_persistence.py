@@ -243,9 +243,10 @@ def test_composed_metadata_history_preserves_deployed_names_and_checksums() -> N
         "0045_ai_instance_role_grants.sql": "75040d3a40204826854676e4805a73d556cd637a9888476dcbe71f51bbbdcaa0",
         "0046_console_report_origin.sql": "195a4c2a5af4b5eb1fc0a5c45070964a787368b72e8a9098e4c5439afda5c5c5",
         "0047_workspace_import_safety.sql": "0f164c4990be15053bfd6b55509a4403a963a0e8e25222470bd5ff07b0a98349",
+        "0048_target_profiles.sql": "58a40fef8e59f449c853c95310dc3e48d4df4eb797708cf2777e40a2ead70ff2",
         "0034_ai_console_app_actions.sql": "507abfedba95dbfcede1f994af7823a7b596edd9a2973cbfd4927c50cbd0eff0",
     }
-    assert [migration.version for migration in migrations] == list(range(1, 48))
+    assert [migration.version for migration in migrations] == list(range(1, 49))
     assert [(migration.name, migration.checksum) for migration in migrations] == sorted(
         expected_checksums.items()
     )
@@ -264,6 +265,12 @@ def test_metadata_migration_accepts_only_matching_deployed_prefixes() -> None:
     safety_first = dict(rows[46], version=46, name="0046_workspace_import_safety.sql")
     report_last = dict(rows[45], version=47, name="0047_console_report_origin.sql")
     alternate = [*rows[:45], safety_first, report_last, *rows[47:]]
+    previous = MetadataMigrator(lambda: None, migrations[:47])
+    for ledger in (rows, alternate):
+        assert previous._pending_migrations(ledger[:47]) == ()
+        assert migrator._pending_migrations(ledger[:47]) == migrations[47:]
+        with pytest.raises(MetadataMigrationError, match="newer"):
+            previous._pending_migrations(ledger)
     assert migrator._pending_migrations(alternate[:46]) == (
         replace(migrations[45], version=47, name=report_last["name"]),
         *migrations[47:],
@@ -283,6 +290,7 @@ def test_metadata_migration_accepts_only_matching_deployed_prefixes() -> None:
         [*rows[:46], report_last],
         [*alternate[:46], rows[46]],
         [*alternate[:46], dict(report_last, checksum="0" * 64)],
+        [*alternate[:47], dict(rows[47], checksum="0" * 64)],
         [*rows[:45], rows[46]],
         [*alternate, dict(report_last, version=len(rows) + 1)],
     ):

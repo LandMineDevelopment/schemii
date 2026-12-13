@@ -170,6 +170,7 @@ class InMemoryConnectionRepository:
     def create(
         self, owner_id: str, request: PostgresConnectionCreate
     ) -> PostgresConnectionProfile:
+        request = PostgresConnectionCreate.model_validate(request)
         with self._lock:
             owner_records = self._records.setdefault(owner_id, {})
             if len(owner_records) >= self._max_connections_per_owner:
