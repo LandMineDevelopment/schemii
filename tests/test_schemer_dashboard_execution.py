@@ -410,6 +410,48 @@ def test_cannot_save_dashboard_above_grouped_execution_limit(dashboard):
     assert console.runs == []
 
 
+@pytest.mark.parametrize("outage", ["after_run", "after_page"])
+def test_materialized_receipt_outage_retires_only_its_read(monkeypatch, outage):
+    from threading import Event
+
+    from schemii.common.metadata.models import LOCAL_PROTOTYPE_USER_ID as owner
+    from schemii.common.query_executions.errors import ConsoleServiceError
+    from schemii.schemer.service import _materialize
+    from schemii.schemii.console.repository import ConsoleStorageUnavailableError
+    from test_console import BlockingReadSession, RetainedReadGateway
+    from test_shared_query_executions import setup_target
+
+    api, _, console, args = setup_target()
+    gateway = console._postgres = RetainedReadGateway()
+    peer = console.reserve_read_target(owner, **args)
+    console.run(owner, peer.id)
+    peer_result, = console.get_owned(owner, peer.id).results
+    receipt = console.reserve_read_target(owner, **{**args, "console_id": "con_" + "b" * 32})
+    failure = ConsoleStorageUnavailableError("controlled receipt outage")
+
+    def unavailable(*args):
+        raise failure
+
+    def page(session, index, offset, count):
+        monkeypatch.setattr(console._repository, "get_receipt", unavailable)
+        return ((1,),) * count  # Leave a continuation cursor when materialization stops.
+
+    monkeypatch.setattr(BlockingReadSession, "page", page)
+    if outage == "after_run":
+        monkeypatch.setattr(console._repository, "get_receipt", unavailable)
+    try:
+        with pytest.raises(ConsoleServiceError) as caught:
+            _materialize(console, owner, receipt, {}, 1, Event())
+        assert caught.value.__cause__ is failure
+        assert [session.closed for session in gateway.sessions] == [False, True]
+        assert list(console._active_read_sessions) == [peer.id]
+        assert list(console._transient_results) == [peer_result.id]
+        assert not console._result_cursors
+    finally:
+        console.retire_read_target(owner, peer.id)
+        api.close()
+
+
 def test_cancel_during_group_reservation_releases_protected_execution(monkeypatch):
     import asyncio
     import threading

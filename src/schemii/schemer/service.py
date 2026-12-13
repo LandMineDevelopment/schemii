@@ -60,7 +60,12 @@ def _materialize(console, owner, receipt, plan, limit, stopped):
                 "warnings": warnings}
     finally:
         # Fetch final state because even failed runs may have produced results.
-        execution = console.get_owned(owner, receipt.id)
+        try:
+            execution = console.get_owned(owner, receipt.id)
+        except Exception:
+            # The worker owns this read even when metadata cannot list its cursors.
+            console.retire_read_target(owner, receipt.id)
+            raise
         first_error = None
         for result in execution.results:
             try:
