@@ -13,8 +13,6 @@
 .quick-start-scene--schemoo .smq-primary { min-height: 24px; padding: 4px 8px; border: 1px solid #a887ef; border-radius: 4px; color: #1b1031; background: #a887ef; font-weight: 750; }
 .quick-start-scene--schemoo .smq-toolbar { z-index: 2; display: flex; height: 35px; flex: none; align-items: center; gap: 6px; padding: 4px 8px; border-top: 1px solid #303947; background: #151b24; }
 .quick-start-scene--schemoo .smq-tools { display: flex; gap: 3px; min-width: 0; }
-.quick-start-scene--schemoo .smq-tools .smq-icon { width: 22px; height: 22px; padding: 3px; }
-.quick-start-scene--schemoo .smq-tools i { width: 1px; height: 18px; align-self: center; margin: 0 3px; background: #394454; }
 .quick-start-scene--schemoo .smq-draft-status { min-width: 0; margin-left: auto; overflow: hidden; color: #8090a0; text-overflow: ellipsis; white-space: nowrap; }
 .quick-start-scene--schemoo .smq-run { display: flex; flex: none; align-items: center; gap: 4px; min-height: 24px; }
 .quick-start-scene--schemoo .smq-run svg, .quick-start-scene--schemoo .smq-output-add svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.8; }
@@ -88,7 +86,7 @@
 .quick-start-scene--schemoo .smq-stage-filter .smq-pane-filters, .quick-start-scene--schemoo .smq-stage-preview .smq-pane-preview { display: none; }
 .quick-start-scene--schemoo .smq-stage-filter.demo-filters .smq-pane-filters, .quick-start-scene--schemoo .smq-stage-preview.demo-preview .smq-pane-preview { display: block; animation: smq-panel-in .26s both; }
 .quick-start-scene--schemoo .smq-stage-filter.demo-filters .smq-pane-model, .quick-start-scene--schemoo .smq-stage-preview.demo-preview .smq-pane-model { display: none; }
-.quick-start-scene--schemoo .smq-stage-model .smq-tab-model, .quick-start-scene--schemoo .smq-stage-filter.demo-filters .smq-tab-filters, .quick-start-scene--schemoo .smq-stage-preview.demo-preview .smq-tab-preview { border-color: #8169b0; color: #dac7ff; background: #302743; }
+.quick-start-scene--schemoo .smq-stage-model .smq-tab-model, .quick-start-scene--schemoo .smq-stage-filter.demo-filters .smq-tab-filters, .quick-start-scene--schemoo .smq-stage-preview.demo-preview .smq-tab-explore { border-color: #8169b0; color: #dac7ff; background: #302743; }
 .quick-start-scene--schemoo .smq-stage-filter:not(.demo-filters) .smq-tab-model, .quick-start-scene--schemoo .smq-stage-preview:not(.demo-preview) .smq-tab-model { border-color: #8169b0; color: #dac7ff; background: #302743; }
 .quick-start-scene--schemoo .smq-model-start { display: grid; gap: 2px; margin-bottom: 7px; }
 .quick-start-scene--schemoo .smq-model-start > strong { color: #e9edf3; font-size: 9px; }
@@ -155,10 +153,11 @@
 .quick-start-scene--schemoo .smq-stage-filter.demo-applied .smq-top-actions .smq-icon:nth-child(2) { opacity: 1; }
 .quick-start-scene--schemoo .smq-stage-filter.demo-saved .smq-top-actions .smq-icon:nth-child(2) { border-color: #3a4554; color: #bfc8d6; box-shadow: none; }
 
-/* Preview: Show query preview opens the dock; adding outputs updates its SQL. */
+/* The SQL button opens the dock before outputs are added in Explore. */
 .quick-start-scene--schemoo .smq-stage-preview .smq-preview-workbench { transition: flex-basis .3s; }
-.quick-start-scene--schemoo .smq-preview-scroll { transition: transform .35s cubic-bezier(.22,1,.36,1); }
-.quick-start-scene--schemoo .smq-stage-preview.demo-query .smq-preview-scroll { transform: translateY(-60px); }
+.quick-start-scene--schemoo .smq-stage-preview.demo-query :is(.smq-preview-context, .smq-preview-root, .smq-pane-preview p, .smq-canvas-help) { display: none; }
+.quick-start-scene--schemoo .smq-stage-preview.demo-query .smq-pane-preview h3 { margin-top: 0; }
+.quick-start-scene--schemoo .smq-stage-preview.demo-query .smq-node { top: 30%; }
 .quick-start-scene--schemoo .smq-pane-preview label { margin-bottom: 8px; }
 .quick-start-scene--schemoo .smq-pane-preview h3 em { color: #b695ed; font-style: normal; }
 .quick-start-scene--schemoo .smq-preview-context { display: flex; align-items: center; justify-content: space-between; gap: 4px; color: #e9edf3; }
@@ -208,8 +207,6 @@
   .quick-start-scene--schemoo .smq-top-actions .smq-icon { width: 22px; height: 22px; padding: 3px; }
   .quick-start-scene--schemoo .smq-toolbar { height: 31px; padding: 3px 4px; }
   .quick-start-scene--schemoo .smq-tools { gap: 1px; }
-  .quick-start-scene--schemoo .smq-tools .smq-icon { width: 19px; height: 21px; padding: 2px; }
-  .quick-start-scene--schemoo .smq-tools i { margin: 0 1px; }
   .quick-start-scene--schemoo .smq-draft-status { display: none; }
   .quick-start-scene--schemoo .smq-run { margin-left: auto; padding: 3px 5px; font-size: 7px; }
   .quick-start-scene--schemoo .smq-library { top: 38px; width: min(300px, 92%); max-height: calc(100% - 44px); }
@@ -218,7 +215,10 @@
   .quick-start-scene--schemoo .smq-create-form { gap: 4px 6px; }
   .quick-start-scene--schemoo .smq-input { height: 21px; margin-top: 3px; padding: 3px 5px; }
   .quick-start-scene--schemoo .smq-inspector, .quick-start-scene--schemoo .smq-table-inspector { width: 48%; }
-  .quick-start-scene--schemoo .smq-node { width: 72px; }
+  .quick-start-scene--schemoo .smq-node { width: min(72px, 42%); }
+  .quick-start-scene--schemoo .smq-node :is(b, span) { padding: 3px; }
+  .quick-start-scene--schemoo .smq-node b { font-size: 8px; }
+  .quick-start-scene--schemoo .smq-node em { display: none; }
   .quick-start-scene--schemoo .smq-node-orders { left: 5%; top: 32%; }
   .quick-start-scene--schemoo .smq-node-customers { right: 3%; top: 56%; }
   .quick-start-scene--schemoo .smq-graph-line { top: 64%; left: 27%; width: 48%; transform: none; }
@@ -237,6 +237,7 @@
   .quick-start-scene--schemoo .smq-filter-dialog > footer { padding: 4px 6px; }
   .quick-start-scene--schemoo .smq-query-dock header { height: 23px; }
   .quick-start-scene--schemoo .smq-stage-preview.demo-query .smq-query-dock { height: 76px; }
+  .quick-start-scene--schemoo .smq-stage-preview.demo-query .smq-output-list { display: none; }
   .quick-start-scene--schemoo .smq-output-list div { padding: 3px; }
   .quick-start-scene--schemoo .smq-results :is(b, span) { padding-block: 3px; }
 }

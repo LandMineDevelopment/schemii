@@ -239,9 +239,14 @@ test("mobile and reduced-motion guides expose a readable action list", async ({ 
     if (index < 3) await dialog.getByRole("button", { name: "Next" }).click();
   }
   await expect(dialog.locator(".quick-start-page:visible .quick-start-action-summary"))
-    .toContainText("Show query preview");
+    .toContainText("Choose SQL to see the generated query");
   const previewStage = dialog.locator(".quick-start-page:visible .smq-stage-preview");
+  await expect(previewStage.locator('[data-quick-start-target="preview-tab"]')).toHaveText(await page.locator("#explore-tab").textContent());
+  await expect(previewStage.locator('[data-quick-start-target="show-query"]')).toHaveText(await page.locator("#show-query").textContent());
   await previewStage.evaluate(stage => stage.classList.add("demo-preview", "demo-query", "demo-results"));
+  const orders = await previewStage.locator(".smq-node-orders").boundingBox();
+  const customers = await previewStage.locator(".smq-node-customers").boundingBox();
+  expect(orders.x + orders.width).toBeLessThan(customers.x);
   const results = previewStage.locator(".smq-results");
   await expect(results).toBeVisible();
   expect(await results.evaluate(element => getComputedStyle(element).animationName)).toBe("none");
@@ -269,10 +274,10 @@ test("guides use one bookstore orders model and show the extra Schemer filter se
   await expect(schemoo.locator(".quick-start-page:visible .smq-output-list"))
     .toContainText("authors · name");
   await expect(schemoo.locator(".quick-start-page:visible .smq-add-by-table"))
-    .toContainText("4 exposed columns");
+    .toContainText("orders · 4 exposed");
   await expect(schemoo.locator(".quick-start-page:visible .smq-new-output")).toHaveCount(4);
   await expect(schemoo.locator(".quick-start-page:visible .quick-start-action-summary"))
-    .toContainText("Show query preview");
+    .toContainText("Choose SQL to see the generated query");
 
   await page.goto("/schemer");
   await page.locator("#quick-start-button").click();

@@ -7,7 +7,22 @@ test("Schemii relationship stays attached and the migration changes can be inspe
   await page.getByRole("button", { name: "Quick start guide" }).click();
   const dialog = page.getByRole("dialog", { name: "Welcome to Schemii" });
 
-  for (let index = 0; index < 3; index++) await dialog.getByRole("button", { name: "Next" }).click();
+  const next = dialog.getByRole("button", { name: "Next" });
+  await next.click();
+  const opener = dialog.locator('[data-quick-start-target="workspaces"]');
+  await expect(opener).toHaveAttribute("data-qs-icon", await page.locator("#workspaces-button").getAttribute("data-ui-icon"));
+  await expect(opener).toBeVisible();
+
+  await next.click();
+  const toolbar = dialog.locator(".qs-s-rail");
+  const canvas = dialog.locator(".qs-s-canvas");
+  const bounds = await toolbar.boundingBox();
+  const work = await canvas.boundingBox();
+  expect(bounds.width).toBeGreaterThan(bounds.height);
+  if (page.viewportSize().width <= 680) expect(bounds.y).toBeGreaterThanOrEqual(work.y + work.height);
+  else expect(bounds.y + bounds.height).toBeLessThanOrEqual(work.y);
+
+  await next.click();
   const relationship = dialog.locator(".quick-start-page:visible .quick-start-scene");
   await expect(relationship).toContainText("wishlists");
   await expect(relationship).toContainText("customer_id");
