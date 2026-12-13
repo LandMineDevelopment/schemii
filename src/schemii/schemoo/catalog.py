@@ -12,10 +12,25 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.operations import TargetBinding, TargetOperation
 
 
-def source_token(binding: TargetBinding, namespace: str) -> str:
-    """Opaque comparison evidence only. Never authorize from a client token."""
+def source_token_prefix(binding: TargetBinding, namespace: str) -> str:
+    """Check the inspected target before opening it, even for a managed source."""
     evidence = json.dumps([asdict(binding), namespace], sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(evidence.encode()).hexdigest()
+    digest = hashlib.sha256(evidence.encode()).hexdigest()
+    # Keep private tokens intact. Managed tokens use two 128-bit digests
+    # within the existing 64-hex-character wire format.
+    return digest if binding.identity.owner_id == binding.actor_id else digest[:32]
+
+
+def source_token(binding: TargetBinding, namespace: str, catalog: dict) -> str:
+    """Opaque comparison evidence only. Never authorize from a client token."""
+    prefix = source_token_prefix(binding, namespace)
+    if binding.identity.owner_id == binding.actor_id:
+        return prefix
+    # Native fingerprints describe the whole schema. Include the visible
+    # projection from that same snapshot, excluding workspace layout and notices.
+    projection = json.dumps([prefix, catalog["fingerprint"], catalog["tables"], catalog["relationships"]],
+                            sort_keys=True, separators=(",", ":"))
+    return prefix + hashlib.sha256(projection.encode()).hexdigest()[:32]
 
 
 class ModelCatalogs:

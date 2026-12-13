@@ -12,7 +12,9 @@ import json
 
 from psycopg.types.json import Jsonb
 
+from schemii.common.auth.service import AuthService
 from schemii.common.connections.dependencies import ConnectionDependentResource
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.store import ConnectionInUseError
@@ -95,8 +97,9 @@ class ModelRepository(Protocol):
     def list(self, owner_id: str) -> list[ModelSummary]: ...
     def get(self, owner_id: str, model_id: str) -> SchemooModel: ...
     def create(self, owner_id: str, request: ModelCreate, *, connection_owner_id: str | None = None,
-               check_source: Callable[[], TargetBinding] | None = None) -> SchemooModel: ...
-    def duplicate(self, owner_id: str, model_id: str, request: ModelDuplicate) -> SchemooModel: ...
+               check_source: Callable[[], TargetBinding] | None = None, require_account: bool = False) -> SchemooModel: ...
+    def duplicate(self, owner_id: str, model_id: str, request: ModelDuplicate,
+                  *, require_account: bool = False) -> SchemooModel: ...
     def update(self, owner_id: str, model_id: str, request: ModelUpdate) -> SchemooModel: ...
     def update_layout(self, owner_id: str, model_id: str, request: LayoutUpdate) -> SchemooModel: ...
     def update_explore(self, owner_id: str, model_id: str, request: ExploreUpdate) -> SchemooModel: ...
@@ -176,7 +179,7 @@ class InMemoryModelRepository(_Dependencies):
             except KeyError as error:
                 raise ModelNotFoundError("Semantic model was not found") from error
 
-    def create(self, owner_id, request, *, connection_owner_id=None, check_source=None):
+    def create(self, owner_id, request, *, connection_owner_id=None, check_source=None, require_account=False):
         request = ModelCreate.model_validate(request)
         _check_documents(request.model_dump(mode="json"), self._maximum_document_bytes)
         with self._lock:
@@ -191,7 +194,7 @@ class InMemoryModelRepository(_Dependencies):
             self._records[owner_id, model.id] = model.model_copy(deep=True)
             return model
 
-    def duplicate(self, owner_id, model_id, request):
+    def duplicate(self, owner_id, model_id, request, *, require_account=False):
         request = ModelDuplicate.model_validate(request)
         with self._lock:
             source = self.get(owner_id, model_id)
@@ -350,18 +353,18 @@ class PostgresModelRepository(_Dependencies):
         if count:
             raise ConnectionInUseError({PostgresModelRepository.dependency_name: count})
 
-    def create(self, owner_id, request, *, connection_owner_id=None, check_source=None):
+    def create(self, owner_id, request, *, connection_owner_id=None, check_source=None, require_account=False):
         request = ModelCreate.model_validate(request)
         _check_documents(request.model_dump(mode="json"), self._maximum_document_bytes)
         # Do not borrow a second metadata connection while holding a row lock.
         binding = check_source() if check_source is not None else None
         with self._transaction() as cursor:
             connection_owner_id = connection_owner_id or owner_id
-            self._lock_creation(cursor, owner_id, request, connection_owner_id, binding)
+            self._lock_creation(cursor, owner_id, request, connection_owner_id, require_account, binding)
             model_id = f"model_{secrets.token_hex(16)}"
             return self._insert_model(cursor, owner_id, model_id, request, connection_owner_id)
 
-    def _lock_creation(self, cursor, owner_id, request, connection_owner_id, binding=None):
+    def _lock_creation(self, cursor, owner_id, request, connection_owner_id, require_account, binding=None):
         # Keep the same lock order for every creation, including duplication.
         cursor.execute("SELECT id FROM metadata.users WHERE id = %s FOR UPDATE", (owner_id,))
         cursor.execute("SELECT * FROM metadata.postgres_connections WHERE owner_id = %s AND id = %s FOR UPDATE", (connection_owner_id, request.connection_id))
@@ -371,6 +374,14 @@ class PostgresModelRepository(_Dependencies):
             binding.require_current(TargetBinding(owner_id, "schemoo", PostgresAdapter.identity_for(profile)))
         if connection is None or connection["database_name"] != request.database:
             raise ModelNotFoundError("The selected connection no longer exists or its database changed")
+        # Both locks can wait through a revocation. Use the current transaction
+        # to hold the qualifying grant until insertion, without another checkout.
+        if connection_owner_id != owner_id:
+            if connection_owner_id != SCHEMII_CONNECTION_OWNER_ID or not AuthService.lock_authoring_grant(
+                    cursor, owner_id, request.connection_id, "schemoo"):
+                raise ModelNotFoundError("The selected connection is no longer available")
+        elif require_account and not AuthService.lock_capability(cursor, owner_id, "schemoo:access"):
+            raise ModelNotFoundError("The selected connection is no longer available")
         cursor.execute("SELECT count(*) AS count FROM schemoo.models WHERE owner_id = %s", (owner_id,))
         if cursor.fetchone()["count"] >= self._maximum:
             raise ModelLimitError(self._maximum)
@@ -385,11 +396,11 @@ class PostgresModelRepository(_Dependencies):
                  Jsonb(request.explore.model_dump(mode="json")), request.catalog_fingerprint))
         return SchemooModel.model_validate(cursor.fetchone())
 
-    def duplicate(self, owner_id, model_id, request):
+    def duplicate(self, owner_id, model_id, request, *, require_account=False):
         request = ModelDuplicate.model_validate(request)
         with self._transaction() as cursor:
             source = self._row(cursor, owner_id, model_id)
-            self._lock_creation(cursor, owner_id, source, source.connection_owner_id or owner_id)
+            self._lock_creation(cursor, owner_id, source, source.connection_owner_id or owner_id, require_account)
             # Every document and preview writer takes this parent row lock.
             # Re-read after acquiring it so the copied documents and previews
             # belong to one snapshot, even when another worker is saving them.

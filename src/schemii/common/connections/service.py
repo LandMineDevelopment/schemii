@@ -381,6 +381,11 @@ class ProductConnectionAccess:
         self._connections = connections
         self.product = product
 
+    @property
+    def requires_account(self) -> bool:
+        auth = self._connections._auth
+        return auth is not None and auth.enabled
+
     def _authority(self, actor_id: str, authority: Any = None) -> Any | None:
         auth = self._connections._auth if authority is None else authority
         if auth is None or not auth.enabled:
