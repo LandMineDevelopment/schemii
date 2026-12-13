@@ -192,9 +192,9 @@
                 <strong id="table-inspector-title">Table inspector</strong>
               </button>
               <div class="ui-dock-pane__actions">
-                <button class="ui-icon-button compact" id="table-data-tools-button" type="button" data-ui-icon="rows" aria-label="Open table rows and console" aria-controls="inspector-data-workspace" aria-pressed="false" disabled></button>
-                <button class="ui-icon-button compact danger" id="delete-table-button" type="button" data-ui-icon="delete" aria-label="Delete designed table" disabled></button>
-                <button class="ui-icon-button compact" id="table-inspector-close" type="button" data-ui-icon="close" aria-label="Close table inspector"></button>
+                <button class="ui-icon-button" id="table-data-tools-button" type="button" data-ui-icon="rows" aria-label="Open table rows and console" aria-controls="inspector-data-workspace" aria-pressed="false" disabled></button>
+                <button class="ui-icon-button danger" id="delete-table-button" type="button" data-ui-icon="delete" aria-label="Delete designed table" disabled></button>
+                <button class="ui-icon-button" id="table-inspector-close" type="button" data-ui-icon="close" aria-label="Close table inspector"></button>
               </div>
             </header>
             <div class="ui-dock-pane__body" id="table-inspector-body">
@@ -209,12 +209,13 @@
                 </div>
                 <form class="inspector-table-editor" id="inspector-table-form" hidden>
                   <section class="inspector-section inspector-table-general">
-                    <label class="inspector-table-name"><span>Table name</span><input id="inspector-table-name" required maxlength="63" autocomplete="off" /></label>
+                    <label for="inspector-table-name">Table name</label>
+                    <input id="inspector-table-name" required maxlength="63" autocomplete="off" />
                   </section>
                   <section class="inspector-section inspector-table-columns">
                     <header class="section-title">
                       <span><h3>Columns</h3><small id="inspector-column-count">0</small></span>
-                      <button class="ui-icon-button compact" id="add-inspector-column-button" type="button" data-ui-icon="add" aria-label="Add column"></button>
+                      <button class="ui-icon-button" id="add-inspector-column-button" type="button" data-ui-icon="add" aria-label="Add column"></button>
                     </header>
                     <p class="inspector-editor-copy">Drag a handle or use its arrow keys to reorder.</p>
                     <div class="design-columns" id="inspector-design-columns"></div>

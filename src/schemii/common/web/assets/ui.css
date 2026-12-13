@@ -282,8 +282,7 @@ button, summary { -webkit-tap-highlight-color: transparent; }
 .ui-segmented > button:where(:enabled):hover { color: var(--text); background: var(--panel-3); }
 .ui-segmented > button:is([aria-pressed="true"], [aria-selected="true"], .active) {
   color: var(--accent);
-  border-color: var(--accent-line);
-  background: var(--accent-bg);
+  background: var(--line);
 }
 .ui-segmented > button:focus-visible { outline-offset: -2px; box-shadow: none; }
 @media (forced-colors: active) {
@@ -328,7 +327,8 @@ button, summary { -webkit-tap-highlight-color: transparent; }
 .ui-dock-pane { min-width: 0; overflow: hidden; visibility: visible; opacity: 1; transform: translate3d(0, 0, 0); transition: width .26s cubic-bezier(.22, 1, .36, 1), height .26s cubic-bezier(.22, 1, .36, 1), visibility 0s, opacity .2s ease-out, transform .26s cubic-bezier(.22, 1, .36, 1); }
 .ui-dock-pane__header { position: sticky; z-index: 7; top: 0; display: grid; width: 100%; min-width: 0; min-height: var(--pane-header-height); grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px; border-bottom: 1px solid var(--line); background: var(--panel-2); }
 .ui-dock-pane__toggle, .ui-dock-pane__title { display: grid; min-width: 0; align-content: center; gap: 3px; padding: 6px 4px 6px 13px; }
-.ui-dock-pane__toggle { min-height: var(--pane-header-height); border: 0; color: inherit; text-align: left; background: transparent; cursor: pointer; }
+.ui-dock-pane__toggle { appearance: none; min-height: var(--pane-header-height); border: 0; border-radius: var(--radius); color: inherit; text-align: left; background: transparent; cursor: pointer; }
+.ui-dock-pane__toggle:not(:focus-visible) { outline: none; box-shadow: none; }
 .ui-dock-pane__toggle:is(:hover, :focus-visible) { outline-offset: -2px; background: var(--panel-3); }
 .ui-dock-pane__toggle strong, .ui-dock-pane__title strong { min-width: 0; overflow: hidden; color: var(--text); font-size: var(--ui-type-body); text-overflow: ellipsis; white-space: nowrap; }
 .ui-dock-pane__actions { display: flex; gap: 3px; padding-right: 8px; }

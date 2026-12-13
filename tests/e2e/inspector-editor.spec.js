@@ -69,6 +69,44 @@ async function selectTable(page, name) {
   }
 }
 
+test("Explorer and table fields keep one rounded focus indicator on the active control", async ({ page, request }) => {
+  await withDesign(request, async ({ workspace }) => {
+    await page.goto(`/?workspace=${workspace.id}&layer=tables`);
+    await expect(page.locator(".table-card")).toHaveCount(2);
+    await page.keyboard.press("/");
+    const search = page.getByRole("searchbox", { name: "Find a table or column" });
+    await expect(search).toBeFocused();
+    await expect(page.locator(".table-search")).toHaveCSS("box-shadow", "none");
+    const first = page.getByRole("button", { name: "Locate editor_alpha" });
+    await expect(first).toHaveCSS("border-top-width", "0px");
+    await expect(first).toHaveCSS("outline-style", "none");
+    await expect(first).toHaveCSS("box-shadow", "none");
+    await search.press("ArrowDown");
+    await expect(first).toBeFocused();
+    await expect(first).toHaveCSS("outline-style", "solid");
+    await expect(first).not.toHaveCSS("border-radius", "0px");
+    await first.press("Enter");
+
+    const inspector = page.locator("#inspector-table-form");
+    const name = inspector.getByRole("textbox", { name: "Table name", exact: true });
+    await expect(name).toHaveValue("editor_alpha");
+    await inspector.locator('label[for="inspector-table-name"]').click();
+    await expect(name).toBeFocused();
+    const column = inspector.getByRole("textbox", { name: "Column name", exact: true });
+    await column.focus();
+    await expect(column).toHaveCSS("outline-style", "solid");
+    await expect(column).not.toHaveCSS("border-radius", "0px");
+    await expect(column).toHaveCSS("box-shadow", "none");
+    await expect(inspector.locator(".design-column-name")).toHaveCSS("display", "contents");
+    await expect(inspector.getByRole("combobox", { name: "PostgreSQL type for quantity" })).toBeVisible();
+    // A second, hidden text arrow creates an extra grid row and pushes the chevron down.
+    const toggle = inspector.locator(".design-column-type .ui-searchable-select__toggle");
+    await expect(toggle).toHaveAccessibleName(/Show .* options/);
+    await expect(toggle).toBeEmpty();
+    expect(await toggle.evaluate(button => getComputedStyle(button, "::after").content)).toBe('""');
+  });
+});
+
 test("inspector preserves drafts until discard and removes unsaved columns locally", async ({ page, request }) => {
   await withDesign(request, async ({ workspace }) => {
     const savedDesign = await json(await request.get(`${API}/${workspace.id}/design`));
