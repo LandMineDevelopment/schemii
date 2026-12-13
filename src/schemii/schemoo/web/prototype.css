@@ -15,6 +15,7 @@ h1 { margin: 1px 0 0; font-size: 17px; }
 h2 { margin: 10px 0; font-size: 15px; }
 h3 { margin: 8px 0; font-size: 13px; }
 .ui-button { white-space: nowrap; }
+.ui-button[data-ui-icon]:not(.ui-icon-hydrated) { white-space: normal; }
 .ui-searchable-select > input { width: 100%; }
 .hint { font-size: var(--ui-type-helper); line-height: 1.5; overflow-wrap: anywhere; }
 .stack { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; font-size: 12px; color: var(--muted); }
@@ -256,6 +257,7 @@ h3 { margin: 8px 0; font-size: 13px; }
   .topbar { flex-wrap: wrap; }
   .brand { flex: 1 0 100%; }
   .top-actions { width: 100%; justify-content: space-between; }
+  .top-actions [data-ui-icon]:not(.ui-icon-hydrated) { align-self: stretch; min-height: 40px; padding: 3px 4px; }
   .top-actions .separator, .tools .ui-leading-icon, .run-actions .ui-leading-icon { display: none; }
   .canvas-tools { padding: 5px 9px; gap: 3px; }
   .canvas-tools .ui-button:not(.ui-icon-button) { padding-inline: 7px; font-size: 12px; }

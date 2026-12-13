@@ -181,6 +181,11 @@ function panel(tab) {
 function inspectSelection(next = selected) {
   const opening = $("table-inspector").hidden;
   selected = next;
+  const close = $("close-table-inspector");
+  const closeLabel = selected?.edge ? "Close relationship inspector" : "Close table inspector";
+  $("table-inspector").setAttribute("aria-label", selected?.edge ? "Relationship inspector" : "Table inspector");
+  close.setAttribute("aria-label", closeLabel);
+  close.dataset.uiTooltip = closeLabel;
   $("inspector").hidden = true;
   $("table-inspector").hidden = false;
   canvas.select(selected);
@@ -190,7 +195,7 @@ function inspectSelection(next = selected) {
   renderObjectFilters();
   renderObjectSourceIssues();
   $("table-pane").scrollTop = 0;
-  if (opening && inspectorOverlay.matches) $("close-table-inspector").focus();
+  if (opening && inspectorOverlay.matches) close.focus();
 }
 
 function filterOptions(force = false) { return { draft, catalog, onChange: changed, activeScopes: diagnostics.activeScopes, force, onLoadDomain: loadDomainOptions, onSelect: highlightFilter }; }
@@ -573,7 +578,8 @@ async function compile(ticket) {
     if (ticket !== version) return;
     $("plan-status").className = "valid";
     plan = next; diagnostics = next; $("sql").textContent = next.sql;
-    $("plan-status").textContent = `${next.usedRelationships.length} required connections · ${next.grain}`;
+    const count = next.usedRelationships.length;
+    $("plan-status").textContent = `${count} required connection${count === 1 ? "" : "s"} · ${next.grain}`;
     const repetitionMessages = new Set(repetitionDiagnostics(next).map(item => item.message));
     const sourceIssues = next.sourceIssues || [];
     const warnings = next.warnings.filter(text => !repetitionMessages.has(text) && !sourceIssues.some(issue => issue.message === text));

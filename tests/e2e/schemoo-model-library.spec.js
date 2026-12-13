@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import { importedDraft } from "../../src/schemii/schemoo/web/model-draft.js";
+import { splitDraft } from "../../src/schemii/schemoo/web/model-state.js";
 
 async function fixture(page, { conflict = false, blocked = false, openCancelled = false, dashboards = [], dependencyFailure = false, racedDashboard = null } = {}) {
   let models = [{ id: "model_fixture", name: "Temporary staffing model", database: "organization", namespace: "public", revision: 7, layoutRevision: 3, exploreRevision: 4 }];
@@ -28,6 +30,66 @@ async function fixture(page, { conflict = false, blocked = false, openCancelled 
   await expect(page.locator(".model-list-row")).toHaveCount(1);
   return deletions;
 }
+
+test("model toolbar keeps fallback labels inside their buttons before icons load", async ({ page }) => {
+  let resume;
+  const paused = new Promise(resolve => { resume = resolve; });
+  await page.route("**/schemoo-assets/prototype.js", async route => {
+    await paused;
+    await route.fallback();
+  });
+  const buttons = page.locator("#quick-start-button, #open-models, #reload-model, #delete-model");
+  const overflow = () => buttons.evaluateAll(controls => controls
+    .filter(button => button.scrollWidth > button.clientWidth || button.scrollHeight > button.clientHeight)
+    .map(button => button.id));
+  try {
+    await page.goto("/schemoo", { waitUntil: "commit" });
+    await expect(buttons).toHaveCount(4);
+    await expect.poll(() => buttons.first().evaluate(button => getComputedStyle(button, "::before").content)).toContain("Quick start guide");
+    for (const width of [320, 390, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      expect(await overflow(), `fallback labels at ${width}px`).toEqual([]);
+    }
+  } finally {
+    resume();
+  }
+  await expect(page.locator("#reload-model")).toHaveClass(/ui-icon-hydrated/);
+  await expect(page.locator("#reload-model")).toHaveAccessibleName("Reload saved model and source");
+  for (const width of [320, 390, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    expect(await overflow(), `hydrated icons at ${width}px`).toEqual([]);
+  }
+});
+
+test("model inspector names the selected relationship and resets for a table", async ({ page }) => {
+  const catalog = {
+    database: "fixture", namespace: "public", fingerprint: "fixture-v1",
+    tables: ["people", "teams"].map(name => ({ name, primaryKey: ["id"], columns: [{ name: "id", dataType: "integer", nullable: false }] })),
+    relationships: [{ id: "membership", name: "Membership", sourceTable: "people", sourceColumn: "id", targetTable: "teams", targetColumn: "id" }],
+  };
+  const saved = { id: "model_fixture", name: "Membership", connectionId: "fixture_connection", database: catalog.database,
+    namespace: catalog.namespace, revision: 1, layoutRevision: 1, exploreRevision: 1, catalogFingerprint: catalog.fingerprint,
+    ...splitDraft(importedDraft(catalog)) };
+  await page.route("**/api/v1/schemoo/models/model_fixture", route => route.fulfill({ json: saved }));
+  await page.route("**/api/v1/schemoo/catalog?*", route => route.fulfill({ json: catalog }));
+  await page.route("**/api/v1/schemoo/models/model_fixture/previews", route => route.fulfill({ json: { previews: [] } }));
+  await page.route("**/api/v1/schemoo/models/model_fixture/validate", route => route.fulfill({ json: {
+    sql: "SELECT 1;", usedRelationships: ["membership"], grain: "one row per person", warnings: [], sourceIssues: [], activeScopes: [], cycleEdges: [],
+  } }));
+  await page.goto("/schemoo?model=model_fixture");
+  await expect(page.locator("#plan-status")).toHaveText("1 required connection · one row per person");
+  await page.locator(".sc-edge").press("Enter");
+  const inspector = page.locator("#table-inspector");
+  const close = page.locator("#close-table-inspector");
+  await expect(inspector).toHaveAccessibleName("Relationship inspector");
+  await expect(close).toHaveAccessibleName("Close relationship inspector");
+  await expect(close).toHaveAttribute("data-ui-tooltip", "Close relationship inspector");
+  await close.click();
+  await page.locator('[data-node-id="people"] .sc-node-header').click();
+  await expect(inspector).toHaveAccessibleName("Table inspector");
+  await expect(close).toHaveAccessibleName("Close table inspector");
+  await expect(close).toHaveAttribute("data-ui-tooltip", "Close table inspector");
+});
 
 test("model picker keeps keyboard focus rings inside the scrolling list", async ({ page }) => {
   await fixture(page);
