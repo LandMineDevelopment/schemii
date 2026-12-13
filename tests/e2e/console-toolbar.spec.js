@@ -36,6 +36,33 @@ test('console actions use shared icons in the Copy and Delete header row', async
   await page.screenshot({ path: `artifacts/console-toolbar-${test.info().project.name}.png`, fullPage: true });
 });
 
+test('long local SQL targets keep the connection, workspace and schema visible', async ({ page, request, isMobile }) => {
+  const api = '/api/v1/schemii/workspaces';
+  const name = `Local inventory order design for December ${test.info().project.name} ${Date.now()}`;
+  const created = await request.post(api, { data: { name } });
+  expect(created.ok()).toBe(true);
+  const workspace = await created.json();
+  try {
+    await page.goto(`/?workspace=${workspace.id}&layer=sql`);
+    const target = page.locator('#sql-target');
+    await expect(target).toBeVisible();
+    await expect(target.locator('dd')).toHaveText(['Local design · no database', name, 'Desired schema']);
+    for (const width of isMobile ? [390, 320] : [1280, 844]) {
+      await page.setViewportSize({ width, height: 800 });
+      await expectModeBesideTitle(page);
+      const dimensions = await target.evaluate(list => ({
+        overflow: list.scrollWidth - list.clientWidth,
+        widths: [...list.querySelectorAll('dd')].map(value => value.clientWidth),
+      }));
+      expect(dimensions.overflow).toBe(0);
+      for (const valueWidth of dimensions.widths) expect(valueWidth).toBeGreaterThanOrEqual(72);
+    }
+  } finally {
+    const removed = await request.delete(`${api}/${workspace.id}?expectedRevision=${workspace.revision}`);
+    expect(removed.status()).toBe(204);
+  }
+});
+
 test('write controls stay in one slim row on desktop and mobile', async ({ page, request, isMobile }) => {
   const { workspaces } = await (await request.get('/api/v1/schemii/workspaces')).json();
   const workspace = workspaces.find(item => item.database === 'schemii_test' && item.namespace === 'bookstore');

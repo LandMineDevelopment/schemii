@@ -10,12 +10,13 @@
   background: var(--bg);
 }
 .sql-workspace :focus-visible, .sql-result-card :focus-visible { outline-offset: -3px; }
-.sql-head, .sql-head h1, .sql-head dl, .sql-head dl > div, .sql-mode-label,
+.sql-head, .sql-head h1, .sql-head dl > div, .sql-mode-label,
 .sql-transaction-controls, .sql-commit-choice, .sql-commit-choice label { display: flex; align-items: center; }
 .sql-head { grid-column: 1 / -1; min-width: 0; gap: 24px; min-height: 52px; padding-inline: 4px; }
 .sql-head h1 { flex: none; gap: 8px; margin: 0; font-size: 16px; letter-spacing: -.025em; }
 .sql-head .ui-leading-icon { width: 21px; color: var(--accent); }
-.sql-head dl { min-width: 0; gap: 18px; margin: 0; font-size: 12px; }
+/* Short target names keep their natural width. Long ones share the remaining space. */
+.sql-head dl { display: grid; grid-template-columns: repeat(3, minmax(0, max-content)); min-width: 0; gap: 18px; margin: 0; font-size: 12px; }
 .sql-head dl > div { min-width: 0; gap: 7px; }
 .sql-head dt { color: var(--faint); }
 .sql-head dd { overflow: hidden; margin: 0; color: var(--text); font-family: var(--font-mono); white-space: nowrap; text-overflow: ellipsis; }
@@ -304,7 +305,6 @@
   .sql-head { display: grid; grid-template-columns: 1fr auto; gap: 5px; padding-block: 8px; }
   .sql-head h1 { font-size: 14px; }
   .sql-head dl { grid-area: 2 / 1 / auto / -1; gap: 8px; font-size: 11px; }
-  .sql-head dl > div:not(:first-child) { flex-shrink: .2; }
   .sql-head .ui-leading-icon { width: 18px; }
   .sql-transaction-controls .ui-icon-button { --icon-size: 36px; }
   .sql-transaction-bar:is([data-state="intrans"], [data-state="inerror"]) .sql-commit-choice { display: none; }
