@@ -4,13 +4,35 @@ const API_ROOT = "/api/v1";
 const SNAPSHOT_ROOT = `${API_ROOT}/schemii/snapshot-workspaces`;
 const CONSOLE_REQUEST_TIMEOUT_MS = 900_000;
 
-// Saved diagrams never pass through the design, console or migration routes.
+const snapshotDesignRoot = id => `${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/design`;
+
+// Personal SQLite designs share the saved diagram's revision and access checks.
 export const snapshotApi = Object.freeze({
   list: options => requestJson(SNAPSHOT_ROOT, options),
   inspect: (body, options) => requestJson(SNAPSHOT_ROOT, { ...options, method: "POST", body }),
   open: (id, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}`, options),
   compare: (id, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/comparison`, options),
   saveLayout: (id, body, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/layout`, { ...options, method: "PUT", body }),
+  design: (id, options) => requestJson(snapshotDesignRoot(id), options),
+  saveDesign: (id, body, options) => requestJson(snapshotDesignRoot(id), { ...options, method: "PUT", body }),
+  async exportDesign(id, revision, format, { signal }) {
+    if (format !== "json" && format !== "sql") throw new TypeError("Unknown design format");
+    const type = `application/${format}`;
+    const path = `${snapshotDesignRoot(id)}/export.${format}?expectedRevision=${encodeURIComponent(revision)}`;
+    const response = await fetch(path, {
+      credentials: "same-origin", cache: "no-store", headers: { Accept: type },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS)]),
+    });
+    const media = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+    const disposition = response.headers.get("Content-Disposition") || "";
+    if (response.status !== 200 || media !== type || !/^attachment(?:;|$)/i.test(disposition)) {
+      const body = !response.ok && media === "application/json" ? await response.json().catch(() => null) : null;
+      throw new ApiError("Could not download the design", {
+        status: response.status, code: body?.error?.code, details: body?.error?.details,
+      });
+    }
+    return response.blob();
+  },
   remove: (id, revision, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}?expectedRevision=${encodeURIComponent(revision)}`, { ...options, method: "DELETE" }),
 });
 

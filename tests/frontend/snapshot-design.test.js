@@ -1,0 +1,390 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { snapshotApi } from "../../src/schemii/schemii/web/assets/api.js";
+import { createSnapshotSession } from "../../src/schemii/schemii/web/assets/snapshot-workspaces.js";
+
+const workspace = {
+  id: "sw_1", access: "granted", name: "Library", revision: 3, connectionId: "sqlite_1",
+  connectionRevision: 2, generation: "123", fingerprint: "source",
+};
+const name = 'Sale."表"';
+const table = '"Sale.""表"""';
+const objects = [
+  { kind: "table", name, sql: `CREATE TABLE ${table} (a INTEGER, b TEXT COLLATE NOCASE DEFAULT 'x', PRIMARY KEY(a,b)) STRICT, WITHOUT ROWID` },
+  { kind: "index", name: "sqlite_autoindex_sale_1", sql: null },
+  { kind: "index", name: "i", sql: `CREATE INDEX i ON ${table}(lower(b)) WHERE a > 1` },
+  { kind: "trigger", name, sql: `CREATE TRIGGER ${table} AFTER INSERT ON ${table} BEGIN SELECT 1; END` },
+  { kind: "view", name: "v", sql: `CREATE VIEW v AS SELECT a FROM ${table}` },
+  { kind: "table", name: "", sql: 'CREATE TABLE "" (typeless, x AS (typeless + 1))' },
+].map(object => ({ ...object, protected: true, warnings: [], table_name: name }));
+const eligibility = objects.map(({ sql }, ordinal) => ({
+  ordinal, role: sql ? "definition" : "auxiliary", editable: Boolean(sql), reason: sql ? null : "automatic_index",
+}));
+const catalog = { version: 1, namespace: "main", fingerprint: workspace.fingerprint, objects, warnings: [] };
+const original = {
+  workspaceId: workspace.id, revision: workspace.revision, sourceFingerprint: workspace.fingerprint,
+  saved: false, document: { ...catalog, engine: "sqlite", fingerprint: "design" }, eligibility,
+  canEdit: true, canExportSql: true, unavailableReason: null,
+};
+
+function rejected(status, code, ordinal) {
+  throw Object.assign(new Error("secret diagnostic"), { status, code, details: { ordinal } });
+}
+
+async function setup(overrides = {}) {
+  const server = { data: structuredClone(original), tables: [], allowed: true };
+  const writes = [], downloads = [], exports = [];
+  const summary = () => ({ ...workspace, revision: server.data.revision });
+  const view = () => ({ workspace: summary(), tables: server.tables, catalog });
+  const api = {
+    list: async () => ({ enabled: false, profiles: [], workspaces: server.allowed ? [summary()] : [] }),
+    open: async () => view(),
+    design: async () => structuredClone(server.data),
+    saveLayout: async (id, body) => {
+      writes.push([id, body]);
+      server.data.revision++;
+      server.tables = body.tables;
+      return view();
+    },
+    saveDesign: async (id, body) => {
+      writes.push([id, body]);
+      for (const edit of body.edits) {
+        server.data.document.objects.find(item => item.kind === edit.kind && item.name === edit.name).sql = edit.sql;
+      }
+      server.data.saved = true;
+      server.data.revision++;
+      return structuredClone(server.data);
+    },
+    exportDesign: async (id, revision, type) => {
+      exports.push([id, revision, type]);
+      return new Blob(["server bytes"]);
+    },
+    ...overrides,
+  };
+  const session = createSnapshotSession(api, () => {}, (...args) => downloads.push(args));
+  await session.refresh();
+  await session.open(session.state.workspaces[0]);
+  return { session, actions: session.design, server, writes, downloads, exports };
+}
+
+test("only the owner snapshot design endpoints receive edits and reviewed-version downloads", async t => {
+  const calls = [];
+  let response;
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    calls.push([path, options.method || "GET", options.body, options.headers.Accept]);
+    assert.equal(options.cache, "no-store");
+    assert.equal(options.credentials, "same-origin");
+    return response;
+  });
+  const options = { signal: new AbortController().signal };
+  const body = { expectedRevision: 3, sourceFingerprint: "source", edits: [{ kind: "table", name, sql: objects[0].sql }] };
+  response = Response.json(original);
+  await snapshotApi.design("a/b", options);
+  response = Response.json(original);
+  await snapshotApi.saveDesign("a/b", body, options);
+  for (const type of ["json", "sql"]) {
+    response = new Response("bytes\r\n", { headers: {
+      "Content-Type": `application/${type}; charset=UTF-8`, "Content-Disposition": 'attachment; filename="x"',
+    } });
+    const blob = await snapshotApi.exportDesign("a/b", 3, type, options);
+    assert.equal(await blob.text(), "bytes\r\n");
+  }
+  const root = "/api/v1/schemii/snapshot-workspaces/a%2Fb/design";
+  assert.deepEqual(calls, [
+    [root, "GET", undefined, "application/json"], [root, "PUT", JSON.stringify(body), "application/json"],
+    [root + "/export.json?expectedRevision=3", "GET", undefined, "application/json"],
+    [root + "/export.sql?expectedRevision=3", "GET", undefined, "application/sql"],
+  ]);
+  for (response of [Response.json({}), new Response("sign in", { headers: { "Content-Type": "text/html" } }),
+    Response.json({ error: { code: "definition_mismatch", details: { ordinal: 4 } } }, { status: 422 })]) {
+    await assert.rejects(snapshotApi.exportDesign("a/b", 3, "json", options), { status: response.status });
+  }
+});
+
+test("initial and saved downloads use the reviewed workspace revision even offline, drafts send only exact changed objects", async () => {
+  const { session, actions, writes, exports, downloads } = await setup();
+  const before = structuredClone(catalog);
+  session.move();
+  await session.openDesign();
+  assert.equal(session.state.design.saved, false);
+  await actions.exportFile("json");
+  await actions.exportFile("sql");
+  actions.select(1);
+  actions.edit("not allowed");
+  assert.equal(session.state.design.drafts.size, 0);
+  const edits = [];
+  for (const ordinal of [5, 4, 3, 2, 0]) {
+    const { kind, name, sql } = objects[ordinal];
+    const edit = { kind, name, sql: sql + "  " };
+    edits.unshift(edit);
+    actions.select(ordinal);
+    actions.edit(edit.sql);
+  }
+  await actions.exportFile("sql");
+  session.closeDesign();
+  assert.equal(session.state.dirty, true);
+  await session.save([{ name, x: 10, y: 20 }]);
+  await session.openDesign();
+  assert.equal(session.state.design.drafts.size, 5);
+  await actions.save();
+  assert.deepEqual(writes, [
+    ["sw_1", { expectedRevision: 3, tables: [{ name, x: 10, y: 20 }] }],
+    ["sw_1", { expectedRevision: 4, sourceFingerprint: "source", edits }],
+  ]);
+  assert.equal(session.state.design.saved, true);
+  assert.equal(session.state.design.drafts.size, 0);
+  await actions.exportFile("sql");
+  assert.deepEqual(exports, [["sw_1", 3, "json"], ["sw_1", 3, "sql"], ["sw_1", 5, "sql"]]);
+  assert.equal(await downloads[2][0].text(), "server bytes");
+  assert.equal(downloads[2][1], "sqlite-design-r5.sql");
+  assert.deepEqual(session.state.view.catalog, before);
+  session.closeDesign();
+  session.move();
+  await session.save([]);
+  assert.equal(writes.at(-1)[1].expectedRevision, 5);
+  await session.refresh();
+  await session.open(session.state.workspaces[0]);
+  await session.openDesign();
+  assert.equal(session.state.design.document.objects[3].sql, edits[2].sql);
+});
+
+test("a protected or unknown object locks the entire design and SQL while preserving JSON", async () => {
+  for (const reason of ["virtual_table_uninspected", "unknown_metadata", "future_reason", "sqlite_unavailable"]) {
+    const { session, actions, server, writes, exports } = await setup();
+    if (reason === "sqlite_unavailable") {
+      Object.assign(server.data, { canEdit: false, canExportSql: false, unavailableReason: reason });
+    } else {
+      Object.assign(server.data.eligibility[3], { role: "protected", editable: false, reason });
+    }
+    await session.openDesign();
+    actions.edit("not allowed");
+    await actions.save();
+    await actions.exportFile("sql");
+    await actions.exportFile("json");
+    assert.equal(session.state.design.drafts.size, 0);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(exports, [["sw_1", 3, "json"]]);
+  }
+});
+
+test("textarea line normalization cannot rewrite untouched CRLF or CR inside literals in an edited object", async () => {
+  const { session, actions, server, writes } = await setup();
+  const before = `CREATE TABLE ${table} (\r\n a DEFAULT 'one\r\ntwo', b DEFAULT 'three\rfour'\r\n)`;
+  server.data.document.objects[0].sql = before;
+  await session.openDesign();
+  const text = before.replace(/\r\n?/g, "\n");
+  actions.edit(text);
+  assert.equal(session.state.design.drafts.size, 0);
+  actions.edit(text.replace("a DEFAULT", "a TEXT DEFAULT"));
+  actions.edit(text.replace("a DEFAULT", "a TEXT DEFAULT").replace("b DEFAULT", "b BLOB DEFAULT"));
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, before.replace("a DEFAULT", "a TEXT DEFAULT").replace("b DEFAULT", "b BLOB DEFAULT"));
+});
+
+test("an empty design has no editable object, while JSON remains available", async () => {
+  const { session, actions, server, writes, exports } = await setup();
+  server.data.document.objects = [];
+  server.data.eligibility = [];
+  await session.openDesign();
+  actions.edit("none");
+  await actions.save();
+  await actions.exportFile("json");
+  assert.deepEqual(writes, []);
+  assert.deepEqual(exports, [["sw_1", 3, "json"]]);
+});
+
+test("bad or stale design envelopes cannot switch the selected workspace or enable edits", async () => {
+  for (const patch of [{ workspaceId: "another" }, { sourceFingerprint: "swapped" }, { revision: 1 },
+    { eligibility: [...eligibility].reverse() }, { document: { ...original.document, version: 2 } }]) {
+    const { session, actions, writes, exports } = await setup({ design: async () => ({ ...original, ...patch }) });
+    await session.openDesign();
+    actions.edit("blind");
+    await actions.save();
+    await actions.exportFile("json");
+    assert.equal(session.state.design, null);
+    assert.deepEqual([...writes, ...exports], []);
+  }
+});
+
+test("empty and invalid definitions select the affected original ordinal, keep every draft and suppress server diagnostics", async () => {
+  let calls = 0;
+  const { session, actions } = await setup({ saveDesign: async () => {
+    calls++;
+    rejected(422, "unresolved_dependency", 3);
+  } });
+  await session.openDesign();
+  actions.select(3);
+  actions.edit("bad trigger");
+  actions.select(2);
+  actions.edit(" ");
+  await actions.save();
+  assert.equal(calls, 0);
+  assert.equal(session.state.design.invalid, 2);
+  actions.edit("new index");
+  await actions.save();
+  assert.equal(session.state.design.selected, 3);
+  assert.equal(session.state.design.invalid, 3);
+  assert.equal(session.state.design.drafts.size, 2);
+  assert.match(session.state.notice, /references/);
+  assert.doesNotMatch(session.state.notice, /secret|bad trigger/);
+  assert.equal(session.state.conflict, false);
+});
+
+test("reload after concurrent design and layout changes needs separate choices and preserves unmatched draft edits", async () => {
+  let attempts = 0;
+  const { session, actions, server } = await setup({ saveDesign: async () => { attempts++; rejected(409); } });
+  session.move();
+  await session.openDesign();
+  actions.edit("mine");
+  actions.select(3);
+  actions.edit("my trigger");
+  await actions.save();
+  assert.equal(session.state.conflict, true);
+  await actions.save();
+  assert.equal(attempts, 1);
+  server.data.saved = true;
+  server.data.revision++;
+  server.data.document.objects[0].sql = "theirs";
+  server.tables = [{ name, x: 99, y: 8 }];
+  await actions.load();
+  assert.equal(session.state.layoutConflict, true);
+  assert.equal(session.state.dirty, true);
+  assert.equal(session.state.view.workspace.revision, 3);
+  assert.equal(session.state.design.drafts.get(0), "mine");
+  await actions.load(true);
+  assert.equal(session.state.view.workspace.revision, 4);
+  assert.equal(session.state.dirty, false);
+  assert.deepEqual(session.state.view.tables, server.tables);
+  assert.equal(session.state.design.document.objects[0].sql, "theirs");
+  assert.deepEqual(session.state.design.conflicts, new Set([0]));
+  await actions.save();
+  await actions.load();
+  assert.equal(attempts, 1);
+  assert.equal(session.state.design.selected, 0);
+  actions.resolve(false);
+  assert.deepEqual(session.state.design.drafts, new Map([[3, "my trigger"]]));
+  await actions.save();
+  assert.equal(attempts, 2);
+});
+
+test("uncertain saves cannot replay and a confirmed write on reload preserves local card moves", async () => {
+  for (const status of [0, 503]) {
+    let calls = 0;
+    const { session, actions, server } = await setup({ saveDesign: async () => { calls++; rejected(status); } });
+    session.move();
+    await session.openDesign();
+    actions.edit("mine");
+    await actions.save();
+    await actions.save();
+    assert.equal(calls, 1);
+    server.data.revision++;
+    server.data.saved = true;
+    server.data.document.objects[0].sql = "mine";
+    await actions.load();
+    assert.equal(session.state.dirty, true);
+    assert.equal(session.state.conflict, false);
+    assert.equal(session.state.design.drafts.size, 0);
+  }
+});
+
+test("reload carries drafts by exact kind and name across reordered objects and cannot mix two server revisions", async () => {
+  const { session, actions, server, writes } = await setup();
+  await session.openDesign();
+  actions.select(3);
+  actions.edit("changed trigger");
+  server.data.revision++;
+  server.data.document.objects.reverse();
+  server.data.eligibility.reverse().forEach((rule, index) => { rule.ordinal = index; });
+  await actions.load();
+  assert.equal(session.state.design.selected, 2);
+  assert.equal(session.state.design.drafts.get(2), "changed trigger");
+  await actions.save();
+  assert.deepEqual(writes[0][1].edits, [{ kind: "trigger", name, sql: "changed trigger" }]);
+
+  const stale = await setup({
+    design: async () => ({ ...original, revision: 4 }),
+    open: async () => ({ workspace, catalog, tables: [] }),
+  });
+  await stale.session.openDesign();
+  assert.equal(stale.session.state.conflict, true);
+  assert.equal(stale.session.state.design, null);
+  assert.equal(stale.session.state.view.workspace.revision, 3);
+});
+
+test("unreadable successful save acknowledgments retain the draft and require a reload", async () => {
+  for (const response of [null, { ...original, saved: true, revision: 8 }, { ...original, revision: 4 }]) {
+    let attempts = 0;
+    const { session, actions } = await setup({ saveDesign: async () => { attempts++; return response; } });
+    await session.openDesign();
+    actions.edit("draft");
+    await actions.save();
+    await actions.save();
+    assert.equal(attempts, 1);
+    assert.equal(session.state.conflict, true);
+    assert.equal(session.state.design.drafts.get(0), "draft");
+  }
+});
+
+test("access loss in every design request purges design, layout and catalog, including rejected downloads", async () => {
+  for (const method of ["design", "saveDesign", "exportDesign"]) {
+    for (const status of [401, 403, 404, 410]) {
+      const { session, actions } = await setup({ [method]: async () => rejected(status) });
+      session.move();
+      await session.openDesign();
+      if (method === "saveDesign") { actions.edit("mine"); await actions.save(); }
+      if (method === "exportDesign") await actions.exportFile("json");
+      assert.equal(session.state.view, null);
+      assert.equal(session.state.design, null);
+      assert.equal(session.state.dirty, false);
+      assert.doesNotMatch(JSON.stringify(session.state), /secret|Library|mine|CREATE/);
+    }
+  }
+});
+
+test("back or session loss cancels pending requests and ignores late responses even if the transport resolves", async () => {
+  for (const method of ["design", "saveDesign", "exportDesign"]) {
+    let finish, signal;
+    const { session, actions, downloads } = await setup({ [method]: (...args) => {
+      signal = args.at(-1).signal;
+      return new Promise(resolve => { finish = resolve; });
+    } });
+    let pending = session.openDesign();
+    if (method !== "design") {
+      await pending;
+      if (method === "saveDesign") actions.edit("mine");
+      pending = method === "saveDesign" ? actions.save() : actions.exportFile("json");
+    }
+    session.closeDesign();
+    if (method === "saveDesign") {
+      assert.equal(signal.aborted, false);
+      session.end();
+    }
+    assert.equal(signal.aborted, true);
+    finish(method === "exportDesign" ? new Blob(["private"]) : original);
+    await pending;
+    assert.equal(session.state.designOpen, false);
+    assert.deepEqual(downloads, []);
+    if (method !== "exportDesign") assert.equal(session.state.design, null);
+  }
+});
+
+test("foreground verification suppresses a pending download until access is resolved and rejects stale exports", async () => {
+  let finish;
+  const { session, actions, server, downloads } = await setup({
+    exportDesign: () => new Promise(resolve => { finish = resolve; }),
+  });
+  await session.openDesign();
+  const pending = actions.exportFile("sql");
+  server.allowed = false;
+  await session.verify();
+  finish(new Blob(["private"]));
+  await pending;
+  assert.deepEqual(downloads, []);
+  assert.equal(session.state.design, null);
+
+  const stale = await setup({ exportDesign: async () => rejected(409) });
+  await stale.session.openDesign();
+  await stale.actions.exportFile("sql");
+  assert.equal(stale.session.state.conflict, true);
+  assert.deepEqual(stale.downloads, []);
+});

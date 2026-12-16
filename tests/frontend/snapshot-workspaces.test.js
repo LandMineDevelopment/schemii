@@ -241,7 +241,7 @@ test("conflicts and uncertain writes keep unsaved positions and block blind retr
   }
 });
 
-test("snapshot data controls live in the read-only dialog without PostgreSQL or design actions", () => {
+test("snapshot data controls and the personal design stay isolated from PostgreSQL and live schema actions", () => {
   const html = readFileSync("src/schemii/schemii/web/index.html", "utf8");
   const dialog = html.match(/<dialog [^>]*id="snapshot-dialog"[\s\S]*?<\/dialog>/)[0];
   assert.match(dialog, /SQLite · Read only/);
@@ -254,6 +254,16 @@ test("snapshot data controls live in the read-only dialog without PostgreSQL or 
   assert.match(dialog, /id="snapshot-sql"[^>]+autocomplete="off"[^>]+aria-label="SQLite query"/);
   assert.match(dialog, /id="snapshot-run"[^>]+aria-keyshortcuts="Control\+Enter Meta\+Enter" disabled/);
   assert.match(dialog, /id="snapshot-read-status" role="status"/);
+  assert.match(dialog, /id="snapshot-open-design"[^>]+aria-controls="snapshot-design" hidden/);
+  assert.match(dialog, /id="snapshot-design" aria-labelledby="snapshot-design-title" hidden/);
+  assert.match(dialog, /<label [^>]+for="snapshot-design-editor"/);
+  assert.match(dialog, /id="snapshot-design-editor"[^>]+autocomplete="off"[^>]+aria-describedby="snapshot-design-help snapshot-design-status" readonly/);
+  assert.match(dialog, /id="snapshot-design-save"[^>]+aria-keyshortcuts="Control\+S Meta\+S" disabled/);
+  assert.match(dialog, /id="snapshot-design-status" role="status"/);
+  assert.match(html, /href="assets\/snapshot-design\.css"/);
+  for (const [, ids] of dialog.matchAll(/(?:aria-(?:controls|labelledby|describedby)|for)="([^"]+)"/g)) {
+    for (const id of ids.split(" ")) assert.equal(html.split(`id="${id}"`).length, 2, id);
+  }
   assert.match(dialog, /id="snapshot-grid" role="region"[^>]+tabindex="0"/);
   for (const id of ["previous", "next"]) assert.match(dialog, new RegExp(`id="snapshot-${id}"[^>]+aria-label="[^"]+" aria-controls="snapshot-grid"`));
   assert.doesNotMatch(dialog, /data-(?:layer|tool|change|unavailable)|\b(?:assistant|migration|transaction|apply|edit|undo|redo|commit|ddl|postgresql)\b/i);

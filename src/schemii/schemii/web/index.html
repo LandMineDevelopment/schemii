@@ -17,6 +17,7 @@
     <link rel="stylesheet" href="assets/workspace-inspector.css" />
     <link rel="stylesheet" href="assets/snapshot-diagram.css" />
     <link rel="stylesheet" href="assets/snapshot-reads.css" />
+    <link rel="stylesheet" href="assets/snapshot-design.css" />
     <link rel="stylesheet" href="assets/design-migration.css" />
     <link rel="stylesheet" href="assets/console.css" />
     <link rel="stylesheet" href="/assets/common/transient-cue.css" />
@@ -395,6 +396,7 @@
         </header>
         <div class="snapshot-status" id="snapshot-toolbar">
           <span id="snapshot-status" role="status"></span>
+          <button class="ui-button compact" id="snapshot-open-design" type="button" data-ui-icon-leading="schemas" aria-controls="snapshot-design" hidden><span id="snapshot-design-label">Design</span></button>
           <button class="ui-button compact" id="snapshot-query" type="button" data-ui-icon-leading="sql" aria-controls="snapshot-data" hidden><span id="snapshot-query-label">Query</span></button>
           <button class="ui-button compact" id="snapshot-compare" type="button" data-ui-icon-leading="refresh" hidden>Compare</button>
           <button class="ui-button compact primary" id="snapshot-save" type="button" data-ui-icon-leading="save" hidden>Save layout</button>
@@ -450,6 +452,54 @@
             </header>
             <div class="ui-dock-pane__body" id="snapshot-details" tabindex="0"></div>
           </aside>
+        </section>
+        <section id="snapshot-design" aria-labelledby="snapshot-design-title" hidden>
+          <aside class="table-browser" id="snapshot-design-browser" aria-label="Design objects" hidden>
+            <header>
+              <h2>Definitions</h2>
+              <button id="snapshot-design-hide-table-browser" class="ui-icon-button" type="button" data-ui-icon="collapse" aria-label="Hide definitions"></button>
+            </header>
+            <label class="table-search" data-ui-icon-leading="search">
+              <input type="search" id="snapshot-design-table-search" aria-label="Find a design object or column" aria-keyshortcuts="/" autocomplete="off" placeholder="Object or column" />
+              <kbd>/</kbd>
+            </label>
+            <div class="table-list-heading">Objects <output id="snapshot-design-table-match-count"></output></div>
+            <div id="snapshot-design-table-matches" class="views-list"></div>
+          </aside>
+          <div id="snapshot-design-body">
+            <div class="snapshot-design-head">
+              <div>
+                <h3 id="snapshot-design-title" tabindex="-1">Personal design</h3>
+                <small>The diagram and queries keep using the original snapshot.</small>
+              </div>
+              <div class="ui-action-group wrap">
+                <button class="ui-button compact" id="snapshot-design-reload" type="button" data-ui-icon-leading="refresh">Reload</button>
+                <button class="ui-button compact" id="snapshot-design-json" type="button" data-ui-icon-leading="download" aria-label="Download design JSON" disabled>JSON</button>
+                <button class="ui-button compact" id="snapshot-design-sql" type="button" data-ui-icon-leading="download" aria-label="Download creation SQL" disabled>Creation SQL</button>
+                <button class="ui-button compact primary" id="snapshot-design-save" type="button" data-ui-icon-leading="save" aria-keyshortcuts="Control+S Meta+S" disabled>Save design</button>
+              </div>
+            </div>
+            <div class="snapshot-design-bar">
+              <button class="ui-button compact" id="snapshot-design-explore" type="button" data-ui-icon-leading="search" aria-expanded="false" aria-controls="snapshot-design-browser">Definitions</button>
+              <span id="snapshot-design-summary"></span>
+              <button class="ui-button compact" id="snapshot-design-next" type="button" hidden>Next draft</button>
+            </div>
+            <div id="snapshot-design-status" role="status" aria-atomic="true"></div>
+            <div id="snapshot-design-definition" hidden>
+              <div class="snapshot-design-bar">
+                <label id="snapshot-design-object" for="snapshot-design-editor"></label>
+                <button class="ui-button compact" id="snapshot-design-keep" type="button" hidden>Keep my draft</button>
+                <button class="ui-button compact" id="snapshot-design-reset" type="button" hidden>Discard draft</button>
+              </div>
+              <small id="snapshot-design-help"></small>
+              <textarea id="snapshot-design-editor" rows="10" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="snapshot-design-help snapshot-design-status" readonly></textarea>
+              <details class="definition-panel" id="snapshot-design-reference">
+                <summary id="snapshot-design-reference-label">Saved definition and metadata</summary>
+                <pre id="snapshot-design-source" tabindex="0"></pre>
+                <ul id="snapshot-design-metadata"></ul>
+              </details>
+            </div>
+          </div>
         </section>
         <section id="snapshot-data" aria-labelledby="snapshot-data-title" hidden>
           <div class="snapshot-read-head">
