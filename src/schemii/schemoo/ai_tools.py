@@ -18,9 +18,10 @@ from fastapi import BackgroundTasks, Response
 from pydantic import Field, TypeAdapter, create_model
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.ai.targets import check_source, check_target, list_namespaces, supports_assistant
+from schemii.common.ai.conversations import Inventory
+from schemii.common.ai.targets import check_source, check_target, fingerprint, list_namespaces
 from schemii.common.connections.operations import TargetOperation
-from schemii.common.connections.service import ProductConnectionAccess
+from schemii.common.connections.service import ConnectionMetadataSnapshot, ProductConnectionAccess
 from schemii.common.ai.tool_schema import provider_schema
 from schemii.common.ai.results import bounded_page as _bounded_page
 from schemii.common.connections import routes as connection_routes
@@ -386,20 +387,49 @@ def _json(value):
     return value
 
 
-def _connections(services, owner):
-    return [item for item in services.connections.for_product("schemoo").list(owner)
-            if supports_assistant(services.connections, owner, "schemoo", item)]
-
-
-def _inventory(services, owner, *, models=True):
-    visible = _connections(services, owner)
-    result = {"connections": [{"id": item.id, "name": item.name, "database": item.database,
-                                "revision": item.revision} for item in visible]}
+def _inventory(services, owner, *, models=True, keys=None):
+    library = services.models.list(owner) if models else ()
+    access = services.connections.for_product("schemoo")
+    visible = access.list(owner)
+    if keys is not None:
+        library = [model for model in library if model.id in keys]
+        needed = keys | {model.connection_id for model in library}
+        visible = [profile for profile in visible if profile.id in needed]
+        if access.requires_account:
+            # Both reads may wait. Intersect the returned profiles with live
+            # grants in one batch, without a metadata checkout per ID.
+            visible = access.list_from_snapshot(owner, None, ConnectionMetadataSnapshot(visible))
+    connections = Inventory()
+    sources = {}
+    for item in visible:
+        try:
+            with connection_routes.discovery_errors():
+                binding = services.connections.check_profile_operation(owner, "schemoo", item, TargetOperation.AI_READ)
+                identity = fingerprint(binding)
+                if keys is None or item.id in keys:
+                    connections.add({"id": item.id, "name": item.name, "database": item.database,
+                                     "revision": item.revision}, identity)
+                if library:
+                    services.connections.check_profile_operation(
+                        owner, "schemoo", item, TargetOperation.MODEL_READ, expected=binding)
+                    sources[item.owner_id or owner, item.id, item.database] = identity
+        except ApiProblem:
+            continue
+    result = {"connections": connections}
     if models:
-        keys = {(item.owner_id or owner, item.id, item.database) for item in visible}
-        result["models"] = [_json(item) for item in services.models.list(owner)
-                            if (item.connection_owner_id or owner, item.connection_id, item.database) in keys]
+        result["models"] = Inventory()
+        for item in library:
+            source = sources.get((item.connection_owner_id or owner, item.connection_id, item.database))
+            if source is not None:
+                result["models"].add(_json(item), source)
     return result
+
+
+def inventory_evidence(services, owner, scope, keys):
+    # Batch both projections through the same picker and ownership rules, even
+    # when a model list was shown without permission to list connections.
+    inventory = _inventory(services, owner, models=any(key.startswith("model_") for key in keys), keys=keys)
+    return {key: entry for listing in inventory.values() for key, entry in listing.evidence.items()}
 
 
 _NAMESPACE_LIMIT = 100

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import lru_cache, reduce
 from operator import or_
 import secrets
@@ -10,8 +11,10 @@ from typing import Annotated, Literal
 
 from pydantic import Field, TypeAdapter, create_model
 
+from schemii.common.ai.conversations import Inventory
+from schemii.common.ai.targets import fingerprint
 from schemii.common.ai.tool_schema import provider_schema
-from schemii.common.connections.operations import TargetOperation, TargetChangedError
+from schemii.common.connections.operations import TargetBinding, TargetOperation, TargetChangedError
 from schemii.common.connections.routes import discovery_errors
 from schemii.schemoo.store import ModelNotFoundError
 from schemii.common.api.errors import ApiProblem
@@ -184,6 +187,20 @@ def _report_target(bundle, *, expected=None):
             owner, "schemer", profile, TargetOperation.REPORT_READ, expected=binding)
 
 
+@dataclass(frozen=True)
+class _ReportScope:
+    """Keep the viewer's exact grant separate from the effective database."""
+
+    binding: TargetBinding
+    dashboard_id: str
+    grant: tuple
+    source: str | None
+
+    def require_current(self, current):
+        if self != current:
+            raise TargetChangedError()
+
+
 def authorize(services, owner, dashboard_id, request):
     if request is None:
         raise ApiProblem(403, "report_access_required", "Reload the report to verify access.")
@@ -196,11 +213,14 @@ def authorize(services, owner, dashboard_id, request):
     bundle = SimpleNamespace(dashboard=dashboard, services=scoped, permissions=permissions,
                              request=request, owner=owner, access=access)
     bundle.binding = _report_target(bundle)
+    bundle.target = _ReportScope(
+        bundle.binding, dashboard.id, tuple(sorted(access.grant.items())) if not permissions["edit"] else (),
+        fingerprint(access.source) if not permissions["edit"] else None)
     return bundle
 
 
 def target_binding(bundle, owner, dashboard_id, source_connection_id, action=None):
-    return bundle.binding
+    return bundle.target
 
 
 def zen_scope(services, owner, dashboard_id, request):
@@ -209,12 +229,22 @@ def zen_scope(services, owner, dashboard_id, request):
     return ("schemer", identity.owner_id, identity.profile_id)
 
 
-def _can_open_dashboard(services, owner, dashboard_id, request):
-    try:
-        authorize(services, owner, dashboard_id, request)
-        return True
-    except (ApiProblem, DashboardNotFoundError):
-        return False
+def _dashboard_inventory(services, owner, request, keys):
+    listing = Inventory()
+    for key in keys:
+        try:
+            current = authorize(services, owner, key, request)
+        except (ApiProblem, DashboardNotFoundError):
+            continue
+        # Project the authorized revision, never a title from an earlier library read.
+        dashboard = current.dashboard
+        listing.add({"id": dashboard.id, "name": dashboard.name, "revision": dashboard.revision},
+                    fingerprint(current.target))
+    return listing
+
+
+def inventory_evidence(services, owner, scope, keys):
+    return _dashboard_inventory(services, owner, scope, keys).evidence
 
 
 def permissions(services, owner, dashboard_id, request):
@@ -384,9 +414,9 @@ def execute_action(bundle, owner, dashboard_id, action, *, expected=None):
     # A fresh request scoped through prepare_dashboard catches grant and role changes.
     current = authorize(bundle.services, owner, dashboard_id, bundle.request)
     with discovery_errors():
-        bundle.binding.require_current(current.binding)
+        bundle.target.require_current(current.target)
         if expected is not None:
-            expected.require_current(current.binding)
+            expected.require_current(current.target)
         result = _execute(current, owner, dashboard_id, parsed)
         _report_target(current, expected=current.binding)
         return result
@@ -395,9 +425,8 @@ def execute_action(bundle, owner, dashboard_id, action, *, expected=None):
 def _execute(current, owner, dashboard_id, parsed):
     name, args = parsed.operation, parsed.args
     if name == "list_dashboards":
-        return {"dashboards": [{"id": d.id, "name": d.name, "revision": d.revision}
-                               for d in available_dashboards(current.request, owner)
-                               if _can_open_dashboard(current.services, owner, d.id, current.request)]}
+        keys = (d.id for d in available_dashboards(current.request, owner, summary=True))
+        return {"dashboards": _dashboard_inventory(current.services, owner, current.request, keys)}
     if name == "get_dashboard":
         return _dashboard_summary(current, with_fields=True)
     if name == "parameter_values":
