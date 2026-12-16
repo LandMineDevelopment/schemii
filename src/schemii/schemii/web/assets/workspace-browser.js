@@ -2,13 +2,17 @@ import { element, replace } from "#common/dom.js";
 import { createIconElement } from "./ui.js";
 import { catalogTableId } from "./workspace-state.js";
 
-export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
+const objectIcons = { table: "tables", view: "views", index: "index", trigger: "objects" };
+
+export function createTableBrowser({ root, panel, toggle, summary, onLocate, prefix = "" }) {
   const bindings = new AbortController();
   const options = { signal: bindings.signal };
   const compact = window.matchMedia("(max-width: 1100px)");
-  const search = root.querySelector("#table-search");
-  const results = root.querySelector("#table-matches");
-  const count = root.querySelector("#table-match-count");
+  const control = id => root.querySelector(`#${prefix}${id}`);
+  const search = control("table-search");
+  const results = control("table-matches");
+  const count = control("table-match-count");
+  const dialog = root.closest("dialog");
   const buttons = new Map();
   const empty = element("p", { text: "No matching tables or columns." });
   let entries = [];
@@ -69,19 +73,22 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
     count.textContent = term ? `${matches} of ${entries.length}` : String(entries.length);
   }
 
-  function setCatalog(catalog, nextWorkspaceId) {
+  function setCatalog(catalog, nextWorkspaceId, objects = null) {
     if (nextWorkspaceId !== workspaceId) search.value = "";
     workspaceId = nextWorkspaceId;
     buttons.clear();
     const list = document.createDocumentFragment();
-    entries = (catalog?.tables || []).map(table => {
-      const id = catalogTableId(table);
+    empty.textContent = objects ? "No matching objects or columns." : "No matching tables or columns.";
+    entries = (objects || catalog?.tables || []).map(table => {
+      const id = objects ? table.id : catalogTableId(table);
       const button = element("button", {
+        className: objects ? "view-list-button" : "",
         type: "button", dataset: { tableId: id },
-        attrs: { "aria-label": `Locate ${table.name}`, title: table.name },
+        attrs: { "aria-label": objects ? `Inspect ${table.kind} ${table.name}` : `Locate ${table.name}`, title: table.name },
       });
       const label = element("span", { text: table.name });
-      button.append(createIconElement("tables"), label, element("small", { text: table.columns.length }));
+      const icon = objects ? objectIcons[table.kind] : "tables";
+      button.append(createIconElement(icon), label, element("small", { text: objects ? table.kind : table.columns.length }));
       buttons.set(id, button);
       list.append(button);
       return {
@@ -93,8 +100,9 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
     replace(results, list);
     const links = catalog?.relationships.length || 0;
     const size = entries.length;
+    const noun = objects ? "object" : "table";
     summary.textContent = size
-      ? `${size} ${size === 1 ? "table" : "tables"} · ${links} ${links === 1 ? "relationship" : "relationships"}`
+      ? `${size} ${noun}${size === 1 ? "" : "s"} · ${links} ${links === 1 ? "relationship" : "relationships"}`
       : "";
     toggle.disabled = !size;
     show(expanded);
@@ -103,7 +111,7 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
   }
 
   toggle.addEventListener("click", () => show(root.hidden, { focus: true }), options);
-  root.querySelector("#hide-table-browser").addEventListener("click", close, options);
+  control("hide-table-browser").addEventListener("click", close, options);
   results.addEventListener("click", event => {
     const button = event.target.closest("button[data-table-id]");
     if (button) locate(button.dataset.tableId);
@@ -121,7 +129,8 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate }) {
   }, options);
   document.addEventListener("keydown", event => {
     if (event.key !== "/" && event.key !== "Escape") return;
-    if (panel.hidden || !entries.length || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+    if (panel.hidden || !entries.length || event.defaultPrevented) return;
+    if (dialog ? !dialog.open || !dialog.contains(event.target) : document.querySelector("dialog[open]")) return;
     if (event.key === "Escape" && root.contains(event.target)) {
       event.preventDefault();
       if (search.value) {

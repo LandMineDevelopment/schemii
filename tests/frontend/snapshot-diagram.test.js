@@ -1,0 +1,233 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync } from "node:fs";
+import { columnBadgeDescriptors } from "../../src/schemii/schemii/web/assets/canvas.js";
+import { renderSnapshotObject, snapshotDiagram } from "../../src/schemii/schemii/web/assets/snapshot-diagram.js";
+import { bindSnapshotWorkspaces } from "../../src/schemii/schemii/web/assets/snapshot-workspaces.js";
+
+const parent = 'Parent."odd".' + "长".repeat(350);
+const child = "order.detail";
+const column = (name, position = 0, hidden = 0) => ({
+  name, cid: 0, primary_key_position: position, hidden, declared_type: "", affinity: "BLOB",
+  default_sql: null, not_null: false,
+});
+const key = {
+  id: 0, source_columns: ["a", "B"], target_table: parent.toLowerCase(), target_columns: null,
+  on_update: "NO ACTION", on_delete: "CASCADE", match: "NONE",
+};
+const object = {
+  kind: "table", name: child, strict: true, without_rowid: false, columns: [
+    column("A", 0, 2), { ...column("b", 0, 3), declared_type: "timestamp with time zone", default_sql: "'<script>'" },
+    column(" hidden ", 0, 1),
+  ], foreign_keys: [key], indexes: ["u", "partial", "expression"], warnings: ["Protected constraint"],
+  sql: 'CREATE TABLE "order.detail" ("A", "b" DEFAULT \'<script>\')',
+};
+const term = { key: true, name: "A", seqno: 0, cid: 0, descending: false, collation: "BINARY" };
+const auxiliary = { ...term, name: null, cid: -1, key: false };
+const index = { kind: "index", name: "u", table_name: child,
+  index: { unique: true, partial: false, origin: "u", terms: [term, auxiliary] } };
+const expression = { ...index, name: "expression", index: { ...index.index, terms: [term, { ...term, cid: -2, name: null }] } };
+const catalog = {
+  version: 1, namespace: "main", fingerprint: "finger", warnings: ["Unsupported features"],
+  objects: [
+    { kind: "table", name: parent, columns: [column("x.y", 2), column("Y", 1)] },
+    object, { kind: "view", name: "display", columns: null, sql: "CREATE VIEW display AS SELECT 1" },
+    { kind: "trigger", name: child, table_name: child, sql: "CREATE TRIGGER protected" },
+    index, expression, { ...index, name: "partial", index: { ...index.index, partial: true } },
+  ],
+};
+
+test("mixed SQLite catalogs keep exact names, declaration spelling and key semantics without editing the native input", () => {
+  const original = structuredClone(catalog);
+  const diagram = snapshotDiagram(catalog);
+  assert.deepEqual(diagram.tables.map(t => t.name), [parent, child, "display"]);
+  assert.deepEqual(diagram.tables[0].primaryKey.columns, ["Y", "x.y"]);
+  assert.deepEqual(diagram.tables[1].uniqueConstraints, [{ name: "u", columns: ["A"] }]);
+  assert.equal(columnBadgeDescriptors(diagram.tables[1], null, "A")[0].kind, "unique");
+  assert.equal(diagram.tables[1].columns[0].displayType, "No declared type");
+  assert.equal(diagram.tables[1].columns[1].displayType, "timestamp with time zone");
+  assert.equal(diagram.tables[1].columns[2].name, " hidden ");
+  assert.match(diagram.tables[2].columnSummary, /View · Columns unavailable/);
+  assert.deepEqual(diagram.relationships, [{
+    name: "FK 0", sourceNamespace: "main", targetNamespace: "main", sourceTable: child, targetTable: parent,
+    sourceColumns: ["A", "b"], targetColumns: ["Y", "x.y"],
+  }]);
+  assert.equal(new Set(diagram.objects.map(entry => entry.id)).size, catalog.objects.length);
+  assert.deepEqual(catalog, original);
+});
+
+test("explicit targets preserve column order, non-ASCII case and missing dependency identity", () => {
+  const diagram = snapshotDiagram({ ...catalog, objects: [
+    { ...object, foreign_keys: [
+      { ...key, target_table: "X.Ö", target_columns: ["B", "a"] }, { ...key, id: 1, target_table: "x.ö" },
+    ] }, { ...object, name: "x.Ö", foreign_keys: [] },
+  ] });
+  assert.equal(diagram.relationships[0].targetTable, "x.Ö");
+  assert.deepEqual(diagram.relationships[0].targetColumns, ["b", "A"]);
+  assert.equal(diagram.relationships[1].targetTable, "x.ö");
+  assert.deepEqual(diagram.relationships[1].targetColumns, []);
+});
+
+// A small event/DOM surface for the real shared canvas, explorer and dock.
+// No browser, application, storage or network access is involved.
+class TestNode extends EventTarget {
+  constructor(tag, ownerDocument) {
+    super();
+    this.ownerDocument = ownerDocument;
+    this.tag = tag;
+    this.children = [];
+    this.attributes = {};
+    this.dataset = {};
+    this.style = { setProperty() {} };
+    this.classList = { toggle() {}, add() {}, remove() {} };
+    this.offsetWidth = 302;
+    this.clientWidth = 900;
+    this.clientHeight = 600;
+    this.value = "";
+    this.text = "";
+    if (tag === "template") this.content = { firstElementChild: new TestNode("svg", ownerDocument) };
+  }
+  setAttribute(key, value) { this.attributes[key] = String(value); }
+  removeAttribute(key) { delete this.attributes[key]; }
+  get childElementCount() { return this.children.length; }
+  append(...items) { for (const item of items) this.children.push(...(item.tag === "fragment" ? item.children : [item])); }
+  replaceChildren(...items) { this.children = []; this.text = ""; this.append(...items); }
+  get textContent() { return this.text + this.children.map(child => child.textContent).join(""); }
+  set textContent(text) { this.replaceChildren(); this.text = String(text); }
+  querySelectorAll(selector) {
+    return this.children.flatMap(node => [...(node.tag === selector ? [node] : []), ...node.querySelectorAll(selector)]);
+  }
+  querySelector(selector) { return this.ownerDocument.getElementById(selector.slice(1)); }
+  closest() { return this.ownerDocument.getElementById("snapshot-dialog"); }
+  contains() { return false; }
+  focus() { this.ownerDocument.activeElement = this; }
+  scrollIntoView() {}
+  click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
+  close() { this.open = false; this.dispatchEvent(new Event("close")); }
+}
+
+function fixture(t) {
+  const nodes = new Map();
+  const document = Object.assign(new EventTarget(), {
+    createElement: tag => new TestNode(tag, document),
+    createElementNS: (_, tag) => document.createElement(tag),
+    createDocumentFragment: () => document.createElement("fragment"),
+    getElementById: id => nodes.get(id),
+  });
+  const html = readFileSync("src/schemii/schemii/web/index.html", "utf8");
+  for (const [, tag, id] of html.matchAll(/<(\w+) [^>]*?\bid="([^"]+)"/g)) nodes.set(id, document.createElement(tag));
+  const window = Object.assign(new EventTarget(), { matchMedia: () => Object.assign(new EventTarget(), { matches: false }) });
+  for (const [key, value] of Object.entries({ document, window })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    globalThis[key] = value;
+    t.after(() => { if (original) Object.defineProperty(globalThis, key, original); else delete globalThis[key]; });
+  }
+  return document.getElementById;
+}
+
+test("native inspector renders protected SQL as text with source flags, auxiliary and expression terms, and unavailable collections", t => {
+  const get = fixture(t);
+  const details = get("snapshot-details");
+  renderSnapshotObject(details, object);
+  for (const text of ["Generated · stored", "Generated · virtual", "Hidden", "Implicit primary key",
+    "Protected constraint", "NOT NULL flagNo", "'<script>'", "CASCADE", "BLOB"]) assert.ok(details.textContent.includes(text));
+  assert.equal(details.querySelectorAll("pre")[0].textContent, object.sql);
+  assert.equal(details.querySelectorAll("script").length, 0);
+  renderSnapshotObject(details, { ...object, foreign_keys: [], indexes: null });
+  assert.match(details.textContent, /Foreign keysNoneIndexesUnavailable/);
+  renderSnapshotObject(details, index);
+  assert.match(details.textContent, /Auxiliary/);
+  renderSnapshotObject(details, expression);
+  assert.match(details.textContent, /Expression/);
+  renderSnapshotObject(details, catalog.objects[3]);
+  assert.match(details.textContent, /CREATE TRIGGER protected/);
+});
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test("real dialog bindings restore exact layouts, draw identity-like names, move cards by keyboard, gate exit and erase revoked details", async t => {
+  const get = fixture(t);
+  const summary = { id: "saved_1", revision: 4, name: "Library", connectionId: "sqlite_a", connectionRevision: 3,
+    generation: "10", fingerprint: catalog.fingerprint, access: "granted" };
+  const collision = "catalog-table:main:order.detail";
+  const data = { ...catalog, objects: [...catalog.objects, { ...object, name: collision,
+    foreign_keys: [{ ...key, target_table: child, target_columns: ["A", "b"] }] }] };
+  let tables = [{ name: child, x: 10, y: 11 }, { name: collision, x: 600, y: 11 }];
+  let enabled = false, revoked = false, discard = null;
+  const bodies = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    if (path.endsWith("snapshot-workspaces")) {
+      return Response.json({ enabled, profiles: [], workspaces: revoked ? [{ id: summary.id, revision: 5, access: "revoked" }] : [summary] });
+    }
+    if (options.method === "PUT") {
+      bodies.push(JSON.parse(options.body));
+      tables = bodies.at(-1).tables;
+      summary.revision++;
+    }
+    return Response.json({ workspace: summary, catalog: data, tables });
+  });
+  const manager = bindSnapshotWorkspaces({
+    openDialog(dialog) { dialog.open = true; },
+    askConfirmation({ callback }) { discard = callback; },
+  });
+  await manager.refresh();
+  get("open-snapshots").click();
+  await settle();
+  get("snapshot-list").querySelectorAll("button")[0].click();
+  await settle();
+  assert.equal(get("snapshot-compare").hidden, true);
+  assert.equal(get("snapshot-save").disabled, true);
+  const cards = get("snapshot-cards");
+  assert.equal(cards.childElementCount, 4);
+  assert.equal(get("snapshot-lines").children[1].children[2].attributes.cx, "600");
+  const search = get("snapshot-table-search");
+  search.value = "expression";
+  search.dispatchEvent(new Event("input"));
+  search.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "Enter" }));
+  assert.equal(get("snapshot-kind").textContent, "Protected index");
+  assert.match(get("snapshot-details").textContent, /Expression/);
+  const card = cards.children[1];
+  card.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "ArrowRight" }));
+  assert.equal(manager.hasDraft, true);
+  assert.ok(get("snapshot-details").textContent.includes(object.sql));
+  get("snapshot-close").click();
+  assert.equal(typeof discard, "function");
+  assert.equal(get("snapshot-dialog").open, true);
+  await manager.refresh();
+  assert.equal(manager.hasDraft, true, "a stale refresh from the underlying manager must not discard layout changes");
+  get("snapshot-save").click();
+  await settle();
+  assert.equal(manager.hasDraft, false);
+  assert.equal(bodies[0].expectedRevision, 4);
+  assert.deepEqual(bodies[0].tables[1], { name: child, x: 18, y: 11 });
+  assert.equal(bodies[0].tables[0].name, parent);
+  assert.equal(cards.children[1], card);
+  enabled = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  assert.equal(get("snapshot-compare").hidden, false);
+  revoked = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  for (const id of ["snapshot-details", "snapshot-table-matches", "snapshot-title", "snapshot-cards", "snapshot-object"]) {
+    assert.doesNotMatch(get(id).textContent, /private|Library|order.detail|CREATE TABLE/);
+  }
+  assert.equal(cards.childElementCount, 0);
+  assert.equal(search.value, "");
+  assert.equal(get("snapshot-save").hidden, true);
+});
+
+test("the snapshot entry stays hidden for a disabled, empty inventory and on denied discovery", async t => {
+  const get = fixture(t);
+  let result = Response.json({ enabled: false, profiles: [{ id: "sqlite_a", revision: 1, generation: "1" }], workspaces: [] });
+  t.mock.method(globalThis, "fetch", async () => result);
+  const manager = bindSnapshotWorkspaces({});
+  await manager.refresh();
+  assert.equal(get("open-snapshots").hidden, true);
+  result = Response.json({}, { status: 403 });
+  await manager.refresh();
+  assert.equal(get("open-snapshots").hidden, true);
+  result = Response.json({ enabled: false, profiles: [], workspaces: [{ id: "gone", revision: 4, access: "revoked" }] });
+  await manager.refresh();
+  assert.equal(get("open-snapshots").hidden, false);
+});

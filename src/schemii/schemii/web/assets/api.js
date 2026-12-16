@@ -1,7 +1,18 @@
 import { requestJson } from "#common/http.js";
 
 const API_ROOT = "/api/v1";
+const SNAPSHOT_ROOT = `${API_ROOT}/schemii/snapshot-workspaces`;
 const CONSOLE_REQUEST_TIMEOUT_MS = 900_000;
+
+// Saved diagrams never pass through the design, console or migration routes.
+export const snapshotApi = Object.freeze({
+  list: options => requestJson(SNAPSHOT_ROOT, options),
+  inspect: (body, options) => requestJson(SNAPSHOT_ROOT, { ...options, method: "POST", body }),
+  open: (id, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}`, options),
+  compare: (id, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/comparison`, options),
+  saveLayout: (id, body, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/layout`, { ...options, method: "PUT", body }),
+  remove: (id, revision, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}?expectedRevision=${encodeURIComponent(revision)}`, { ...options, method: "DELETE" }),
+});
 
 const consoleRequest = (path, options = {}) => (
   requestJson(path, { timeoutMs: CONSOLE_REQUEST_TIMEOUT_MS, ...options })

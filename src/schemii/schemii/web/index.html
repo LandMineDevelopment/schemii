@@ -15,6 +15,7 @@
     <link rel="stylesheet" href="assets/workspace-browser.css" />
     <link rel="stylesheet" href="assets/design-editors.css" />
     <link rel="stylesheet" href="assets/workspace-inspector.css" />
+    <link rel="stylesheet" href="assets/snapshot-diagram.css" />
     <link rel="stylesheet" href="assets/design-migration.css" />
     <link rel="stylesheet" href="assets/console.css" />
     <link rel="stylesheet" href="/assets/common/transient-cue.css" />
@@ -355,7 +356,11 @@
     <dialog class="ui-dialog manager-dialog" id="workspaces-dialog" aria-labelledby="workspaces-title">
       <div class="ui-dialog__shell">
         <header class="ui-dialog__head"><div><small>Saved schema work</small><h2 id="workspaces-title">Workspaces</h2><p>Choose a local design or create a database-backed design from PostgreSQL. Database permissions determine which operations are allowed.</p></div><button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close workspaces"></button></header>
-        <div class="dialog-toolbar"><span id="workspaces-count">Loading workspaces</span><button class="ui-icon-button compact" id="reload-workspaces-button" type="button" data-ui-icon="refresh" aria-label="Reload workspaces"></button></div>
+        <div class="dialog-toolbar">
+          <span id="workspaces-count">Loading workspaces</span>
+          <button class="ui-button compact" id="open-snapshots" type="button" data-ui-icon-leading="database" aria-haspopup="dialog" hidden>SQLite snapshots</button>
+          <button class="ui-icon-button compact" id="reload-workspaces-button" type="button" data-ui-icon="refresh" aria-label="Reload workspaces"></button>
+        </div>
         <div class="manager-list" id="workspaces-list" aria-live="polite"></div>
         <form class="workspace-form" id="workspace-form">
           <header><strong>Create workspace</strong><small id="workspace-form-copy">Start a database-independent schema design.</small></header>
@@ -373,6 +378,74 @@
           <div class="form-status span-all" id="workspace-form-status" aria-live="polite"></div>
           <button class="ui-button primary" id="create-workspace-button" type="submit">Create and open</button>
         </form>
+      </div>
+    </dialog>
+
+    <dialog class="ui-dialog" id="snapshot-dialog" aria-labelledby="snapshot-title">
+      <div class="ui-dialog__shell">
+        <header class="ui-dialog__head">
+          <button class="ui-icon-button" id="snapshot-back" type="button" data-ui-icon="earlier" aria-label="Back to snapshots" hidden></button>
+          <div><small>SQLite · Read only</small><h2 id="snapshot-title">Snapshots</h2></div>
+          <button class="ui-icon-button" id="snapshot-reload" type="button" data-ui-icon="refresh" aria-label="Reload snapshots"></button>
+          <button class="ui-icon-button" id="snapshot-close" type="button" data-ui-icon="close" aria-label="Close snapshots"></button>
+        </header>
+        <div class="snapshot-status">
+          <span id="snapshot-status" role="status"></span>
+          <button class="ui-button compact" id="snapshot-compare" type="button" data-ui-icon-leading="refresh" hidden>Compare</button>
+          <button class="ui-button compact primary" id="snapshot-save" type="button" data-ui-icon-leading="save" hidden>Save layout</button>
+        </div>
+        <div class="manager-list" id="snapshot-list"></div>
+        <section class="tables-workspace" id="snapshot-diagram" aria-label="Saved SQLite diagram" hidden>
+          <aside class="table-browser" id="snapshot-browser" aria-label="Object explorer" hidden>
+            <header>
+              <h2>Explorer</h2>
+              <button id="snapshot-hide-table-browser" class="ui-icon-button" type="button" data-ui-icon="collapse" aria-label="Hide object explorer"></button>
+            </header>
+            <label class="table-search" data-ui-icon-leading="search">
+              <input type="search" id="snapshot-table-search" aria-label="Find an object or column" aria-keyshortcuts="/" autocomplete="off" placeholder="Object or column" />
+              <kbd>/</kbd>
+            </label>
+            <div class="table-list-heading">Objects <output id="snapshot-table-match-count"></output></div>
+            <div id="snapshot-table-matches" class="views-list"></div>
+            <footer class="table-legend">
+              <span data-ui-icon-leading="key">Primary key</span>
+              <span data-ui-icon-leading="relationship">Foreign key</span>
+              <span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m10 3 7 7-7 7-7-7Z"/></svg>Unique key</span>
+            </footer>
+          </aside>
+          <div class="canvas" id="snapshot-canvas" tabindex="0" aria-label="Read-only SQLite schema. Arrow keys pan the diagram or move a focused card.">
+            <div class="canvas-grid" aria-hidden="true"></div>
+            <div class="catalog-state" id="snapshot-empty"></div>
+            <div class="canvas-stage" id="snapshot-stage">
+              <svg class="relationship-lines" id="snapshot-lines" aria-hidden="true"></svg>
+              <div id="snapshot-cards"></div>
+            </div>
+            <output class="relationship-output" id="snapshot-overflow" aria-live="polite" hidden></output>
+          </div>
+          <footer class="diagram-controls" aria-label="Snapshot diagram controls">
+            <button class="ui-button compact" id="snapshot-explore" type="button" data-ui-icon-leading="search" aria-expanded="false" aria-controls="snapshot-browser">Explorer</button>
+            <span id="snapshot-summary"></span>
+            <button class="ui-icon-button" id="snapshot-overview" type="button" data-ui-icon="info" aria-label="Snapshot details and warnings"></button>
+            <span class="canvas-hint">Arrow keys pan the canvas or move a focused card</span>
+            <div class="zoom-controls">
+              <button class="ui-icon-button" id="snapshot-out" type="button" data-ui-icon="zoom-out" aria-label="Zoom out"></button>
+              <output id="snapshot-zoom" aria-label="Canvas zoom">100%</output>
+              <button class="ui-icon-button" id="snapshot-in" type="button" data-ui-icon="zoom-in" aria-label="Zoom in"></button>
+              <button class="ui-icon-button" id="snapshot-fit" type="button" data-ui-icon="fit" aria-label="Fit diagram"></button>
+            </div>
+          </footer>
+          <aside class="inspector ui-dock-pane" id="snapshot-inspector" aria-labelledby="snapshot-object" hidden>
+            <header class="ui-dock-pane__header">
+              <button class="ui-dock-pane__toggle" id="snapshot-toggle" type="button" aria-controls="snapshot-details">
+                <span class="ui-eyebrow" id="snapshot-kind"></span><strong id="snapshot-object"></strong>
+              </button>
+              <div class="ui-dock-pane__actions">
+                <button class="ui-icon-button" id="snapshot-dismiss" type="button" data-ui-icon="close" aria-label="Close snapshot inspector"></button>
+              </div>
+            </header>
+            <div class="ui-dock-pane__body" id="snapshot-details" tabindex="0"></div>
+          </aside>
+        </section>
       </div>
     </dialog>
 

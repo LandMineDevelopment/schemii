@@ -341,12 +341,13 @@ export class CatalogCanvas {
     const foreignKeys = foreignKeysByColumn(this.catalog.relationships);
     for (const table of this.catalog.tables) {
       const tableId = catalogTableId(table);
+      const columnSummary = table.columnSummary ?? `${table.columns.length} ${table.columns.length === 1 ? "column" : "columns"}`;
       const card = element("article", {
         className: `table-card${tableId === this.selectedId ? " selected" : ""}`,
         attrs: {
           tabindex: "0",
           role: "button",
-          "aria-label": `${table.name}, ${table.columns.length} columns. Use arrow keys to move this table.`,
+          "aria-label": `${table.name}, ${columnSummary}. Use arrow keys to move this table.`,
           "aria-pressed": tableId === this.selectedId ? "true" : "false",
           "aria-disabled": this.interactive ? "false" : "true",
         },
@@ -370,7 +371,7 @@ export class CatalogCanvas {
           text: table.name,
           dataset: { changeObjectId: table.designId || "", changeField: "name", uiTooltipOverflow: table.name },
         }),
-        element("small", { text: `${table.columns.length} ${table.columns.length === 1 ? "column" : "columns"}` }),
+        element("small", { text: columnSummary }),
       );
       head.addEventListener("pointerdown", event => this.startDrag(event, tableId, card));
       card.append(head);
@@ -396,7 +397,7 @@ export class CatalogCanvas {
             dataset: { changeObjectId: column.designId || "", changeField: "name", uiTooltipOverflow: column.name, uiTooltipTouch: "" },
           }),
           element("code", {
-            text: displayType(column.dataType),
+            text: column.displayType ?? displayType(column.dataType),
             attrs: { "aria-label": column.dataType },
             dataset: { changeObjectId: column.designId || "", changeField: "dataType", uiTooltip: column.dataType, uiTooltipTouch: "" },
           }),
@@ -787,8 +788,9 @@ export class CatalogCanvas {
       const key = relationshipKey(relationship);
       activeKeys?.add(key);
       if (selectionOnly && this.relationshipElements.has(key)) continue;
-      const source = this.positionFor(relationship.sourceTable);
-      const target = this.positionFor(relationship.targetTable);
+      // Relationship endpoints are names, even when a name itself looks like a table ID.
+      const source = this.positionFor(this.tableIdByName.get(relationship.sourceTable));
+      const target = this.positionFor(this.tableIdByName.get(relationship.targetTable));
       if (!source || !target) {
         this.relationshipElements.get(key)?.group.remove();
         this.relationshipElements.delete(key);
