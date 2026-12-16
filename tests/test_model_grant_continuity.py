@@ -170,8 +170,12 @@ def test_post_lock_grant_check_uses_the_creation_transaction(
     def execute(sql, parameters):
         if "metadata.postgres_connections" in sql:
             assert "FOR UPDATE" in sql
-            events.append("locked")
+            events.append("profile")
             cursor.fetchone.return_value = row
+        elif "metadata.users" in sql:
+            assert "FOR UPDATE" in sql and parameters == (OWNER,)
+            events.append("owner")
+            cursor.fetchone.return_value = {"id": OWNER}
         elif "metadata.auth_accounts" in sql:
             # Access was present before the lock wait and is gone on return.
             events.append("rechecked")
@@ -181,6 +185,7 @@ def test_post_lock_grant_check_uses_the_creation_transaction(
             cursor.fetchone.return_value = None
             cursor.fetchall.return_value = []
         elif "count(*)" in sql:
+            events.append("quota")
             cursor.fetchone.return_value = {"count": 0}
 
     cursor.execute.side_effect = execute
@@ -201,12 +206,12 @@ def test_post_lock_grant_check_uses_the_creation_transaction(
     if mode == "offline":
         routes.create_model_from_source(scoped, OWNER, body)
         insert.assert_called_once()
-        assert events == ["acquired", "locked"]
+        assert events == ["acquired", "profile", "owner", "quota"]
     else:
         with pytest.raises(ModelNotFoundError):
             routes.create_model_from_source(scoped, OWNER, body)
         insert.assert_not_called()
-        assert events == ["acquired", "locked", "rechecked"]
+        assert events == ["acquired", "profile", "owner", "rechecked"]
 
 
 @pytest.mark.parametrize("change", ["grant", "revision", "assistant", "none"])

@@ -412,8 +412,10 @@ class PostgresModelRepository(_Dependencies):
 
     def _lock_creation(self, cursor, owner_id, request, connection_owner_id, require_account, binding=None,
                        *, approval=None, model_id=None):
-        cursor.execute("SELECT id FROM metadata.users WHERE id = %s FOR UPDATE", (owner_id,))
+        # Match workspace import and layout writers. Lock the profile before the
+        # owner's quota row, then recheck authority after all row lock waits.
         locked = self._lock_profile(cursor, connection_owner_id, request.connection_id)
+        cursor.execute("SELECT id FROM metadata.users WHERE id = %s FOR UPDATE", (owner_id,))
         if model_id is not None:
             # All preview/document writers lock this parent. Copy one snapshot.
             request = self._row(cursor, owner_id, model_id, lock=True)
