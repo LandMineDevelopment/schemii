@@ -2,8 +2,10 @@ import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button as btn, field, check } from './accounts-controls.js';
 import { paragraph, record, section, searchList } from './admin-components.js';
-import { accessEditor, directAccess, sameAccess, roleAiScopes, aiScopeLabel } from './admin-access.js';
-import { POOL, checkSnapshotGrants, isSnapshot, readAdmin, snapshotGrants } from './admin-data.js';
+import { accessEditor, directAccess, roleAiScopes, aiScopeLabel } from './admin-access.js';
+import {
+  POOL, accountPatch, checkSnapshotGrants, editableSubject, isSnapshot, readAdmin, snapshotGrants,
+} from './admin-data.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
 import { confirmAction } from './confirmation.js';
@@ -105,7 +107,6 @@ export function editSubject(
   const admin = check('Administrator — manage all users, roles, and connections', subject?.is_admin);
   const disabled = check('Disable sign-in and revoke sessions', subject?.disabled);
   const direct = directAccess(subject);
-  let savedAccess = isRole ? subject : direct;
   const reviewingSnapshot = isSnapshot(selectedConnection?.id);
   const preselectDirect =
     !isRole &&
@@ -134,11 +135,13 @@ export function editSubject(
     ),
   }));
   const membershipValues = () => memberships.filter((m) => m.input.checked).map((m) => m.item);
-  let savedRoles = new Set(isRole ? [] : membershipValues());
   // A replace-all save cannot safely infer revocation from a missing row in
   // either directory. The account and role inventories are separate reads.
   const savedMemberships = isRole ? subject?.user_ids : subject?.role_ids;
   const represented = new Set(membershipValues().map(item => item.id));
+  let expected = subject && editableSubject(kind, isRole ? subject : {
+    ...subject, role_ids: subject.role_ids ?? represented, direct_access: direct,
+  });
   const incompleteMemberships = savedMemberships && (savedMemberships.length !== represented.size ||
     savedMemberships.some(id => !represented.has(id)));
   const unavailable = role => snapshotGrants(role).some(grant => !snapshots?.profiles.get(grant.connection_id)?.available);
@@ -175,7 +178,7 @@ export function editSubject(
     (g) => g.owner_id !== POOL,
   );
   const acknowledgeLegacy = check('Remove these inactive legacy grants when saving', false);
-  let ai, activate;
+  let ai, activate, refreshInheritedAi;
   const detail = editor(
     subject
       ? `Edit ${isRole ? subject.name : subject.display_name || subject.username}`
@@ -204,22 +207,26 @@ export function editSubject(
         activate('ai');
         throw error;
       }
-      const selected = membershipValues();
-      const ids = selected.map(item => item.id);
-      const payload = isRole
-        ? { name: name.input.value.trim(), user_ids: ids, ...values }
+      const ids = membershipValues().map(item => item.id);
+      const savedName = isRole ? expected?.name : expected?.display_name;
+      const nextName = name.input.value === savedName ? savedName : name.input.value.trim();
+      const next = editableSubject(kind, isRole
+        ? { name: nextName, user_ids: ids, ...values }
         : {
-            display_name: name.input.value.trim(),
-            is_admin: admin.input.checked,
-            ...(password.input.value ? { password: password.input.value } : {}),
-            ...(savedId ? { disabled: disabled.input.checked } : { username: username.input.value.trim() }),
-          };
-      // Each supplied PATCH field replaces its whole set and can require an online snapshot.
+            display_name: nextName, is_admin: admin.input.checked, disabled: disabled.input.checked,
+            role_ids: ids, direct_access: values,
+          });
+      // Even an AI-only save must pass the server's comparison first. Sending
+      // unchanged assignments would unnecessarily revalidate unavailable datasets.
+      const payload = !expected ? { ...next } : isRole ? { ...next, expected } : accountPatch(expected, next);
       if (!isRole) {
-        if (!savedId || selected.length !== savedRoles.size || selected.some(role => !savedRoles.has(role)))
-          payload.role_ids = ids;
-        if (!savedId || !sameAccess(savedAccess, values)) payload.direct_access = values;
+        if (password.input.value) payload.password = password.input.value;
+        if (!savedId) {
+          delete payload.disabled;
+          payload.username = username.input.value.trim();
+        }
       }
+      const savedAccess = isRole ? expected : expected?.direct_access;
       const checkSnapshots = snapshotGrants(savedAccess).length || snapshotGrants(values).length;
       if (checkSnapshots && savedId && (isRole || payload.direct_access || payload.role_ids)) {
         const latest = await readAdmin(isRole ? 'roles' : 'accounts', signal);
@@ -237,16 +244,20 @@ export function editSubject(
           'sqlite_unavailable', 'snapshot_unavailable'].includes(error.code)) {
           access.snapshots.invalidate();
           activate(accessTab);
+        } else if (savedId && error.status === 409) {
+          error.message += ' No AI changes were sent by this save. If the record changed, cancel and reopen it to review current permissions.';
         }
         throw error;
       }
       savedId = result.id || savedId;
-      savedAccess = values;
+      // Refresh and AI requests can fail independently after this write commits.
+      // A manual retry must compare against the saved state and omit any password.
+      expected = next;
       password.input.value = '';
       password.input.required = false;
       const affectsActor = isRole ? includedActor || payload.user_ids.includes(actor) : savedId === actor;
       if (isRole) includedActor = payload.user_ids.includes(actor);
-      else savedRoles = new Set(selected);
+      refreshInheritedAi?.();
       if (affectsActor && !signal.aborted) {
         try {
           await refreshAccess();
@@ -434,7 +445,8 @@ export function editSubject(
   function showInherited(providers, subjectPolicies) {
     const inheritedAi = section('AI access through roles');
     aiPanel.append(inheritedAi);
-    const refreshInheritedAi = () => {
+    refreshInheritedAi = () => {
+      const savedRoles = new Set(expected?.role_ids);
       const rows = [];
       for (const role of membershipValues())
         for (const policy of subjectPolicies('role', role.id)) {
@@ -450,8 +462,8 @@ export function editSubject(
               aiScopeLabel(policy, resources),
               `${provider.name}${policy.modelId ? ` · ${policy.modelId} · ${reasoningLabel(policy.reasoningEffort)}` : ''}`,
               `${
-                active ? (savedRoles.has(role) ? 'Active' : 'Active after save') : 'Inactive'
-              } · Source: role ${role.name}${savedRoles.has(role) ? '' : ' · Pending role assignment'}`,
+                active ? (savedRoles.has(role.id) ? 'Active' : 'Active after save') : 'Inactive'
+              } · Source: role ${role.name}${savedRoles.has(role.id) ? '' : ' · Pending role assignment'}`,
               btn(`Edit role ${role.name}`, () => go(`roles/${encodeURIComponent(role.id)}`)),
             ),
           );

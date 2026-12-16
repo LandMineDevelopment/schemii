@@ -18,6 +18,47 @@ export const snapshotGrants = access => (access?.connections || []).filter(
   grant => grant.owner_id === POOL && isSnapshot(grant.connection_id),
 );
 
+// The comparison sent with a write is the editable state at open (or the
+// last successful save). Keep identity, credentials and derived rights out.
+export function editableSubject(kind, record) {
+  const role = kind === 'role';
+  const access = role ? record : record.direct_access;
+  const rights = {
+    capabilities: [...access.capabilities],
+    // Match the API defaults so an omitted off switch is not a new grant edit.
+    connections: access.connections.map(({ connection_id, owner_id, allow_authoring = false }) =>
+      ({ connection_id, owner_id, allow_authoring })),
+    dashboards: access.dashboards.map(({
+      dashboard_id, owner_id, connection_id, connection_owner_id, can_export = false, can_drill = false,
+    }) => ({ dashboard_id, owner_id, connection_id, connection_owner_id, can_export, can_drill })),
+  };
+  return role ? { name: record.name, user_ids: [...record.user_ids], ...rights } : {
+    display_name: record.display_name, is_admin: record.is_admin, disabled: record.disabled,
+    role_ids: [...record.role_ids], direct_access: rights,
+  };
+}
+
+// Projected grants have a fixed field order. Directory and control order
+// can differ, so compare whole grants as unordered sets without sorting the UI.
+function sameSet(left, right) {
+  const keys = items => items.map(item => JSON.stringify(item)).sort();
+  if (left.length !== right.length) return false;
+  const sorted = keys(right);
+  return keys(left).every((key, i) => key === sorted[i]);
+}
+
+export function accountPatch(expected, next) {
+  const patch = { expected };
+  for (const key of ['display_name', 'is_admin', 'disabled']) {
+    if (next[key] !== expected[key]) patch[key] = next[key];
+  }
+  if (!sameSet(expected.role_ids, next.role_ids)) patch.role_ids = next.role_ids;
+  if (['capabilities', 'connections', 'dashboards'].some(key =>
+    !sameSet(expected.direct_access[key], next.direct_access[key]),
+  )) patch.direct_access = next.direct_access;
+  return patch;
+}
+
 // Role and direct access writes replace the whole set. Check that a stale
 // form won't restore a revoked snapshot or discard a newly added one.
 export function checkSnapshotGrants(records, id, expected, kind) {

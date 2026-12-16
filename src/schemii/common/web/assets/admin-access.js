@@ -18,24 +18,6 @@ const ACCESS_CAPABILITIES = [
 export function directAccess(user) {
   return user?.direct_access || { capabilities: [], connections: [], dashboards: [] };
 }
-
-// The editor uses inventory order. Match the rights in each grant independently of row order.
-export function sameAccess(saved, draft) {
-  function sameItems(before, after, key) {
-    if (before.length !== after.length) return false;
-    const remaining = new Set(before.map(key));
-    return after.every(item => remaining.delete(key(item)));
-  }
-  return sameItems(saved.capabilities, draft.capabilities, id => id) &&
-    sameItems(saved.connections, draft.connections, grant => JSON.stringify([
-      grant.owner_id, grant.connection_id, grant.allow_authoring ?? false,
-    ])) &&
-    sameItems(saved.dashboards, draft.dashboards, grant => JSON.stringify([
-      grant.owner_id, grant.dashboard_id, grant.connection_owner_id, grant.connection_id,
-      grant.can_export ?? false, grant.can_drill ?? false,
-    ]));
-}
-
 // A collapsed native select cannot wrap a long option label.
 export function wrappingChoice(caption, select) {
   const value = el('span', { attrs: { 'aria-hidden': 'true' } });

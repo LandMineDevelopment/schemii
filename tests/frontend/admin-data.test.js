@@ -1,7 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { POOL, createProviderAccess, readLegacyProfiles, readPolicies, readSection, rolesByUser } from '#common/admin-data.js';
+import {
+  POOL, accountPatch, createProviderAccess, editableSubject, readLegacyProfiles, readPolicies, readSection, rolesByUser,
+} from '#common/admin-data.js';
 import { currentAccount } from '#common/accounts-session.js';
+
+test('subject comparisons copy only editable fields and preserve unordered grants and memberships', () => {
+  const rights = {
+    capabilities: ['schemii:access', 'schemer:access'],
+    connections: ['pg_a', 'pg_b'].map(connection_id => ({ owner_id: POOL, connection_id, allow_authoring: true })),
+    dashboards: ['pg_a', 'pg_b'].map(connection_id => ({
+      dashboard_id: 'sales', owner_id: connection_id, connection_id, connection_owner_id: POOL,
+      can_export: false, can_drill: true,
+    })),
+  };
+  const user = { display_name: 'Viewer', disabled: true, is_admin: false, role_ids: ['b', 'a'], direct_access: rights };
+  const other = { id: 'id', username: 'viewer', effective_capabilities: ['other'], audit: [], password: 'omitted' };
+  const record = structuredClone({ ...user, ...other });
+  record.direct_access.connections[0].credentialStored = true;
+  record.direct_access.dashboards[0].label = 'Sales';
+  const expected = editableSubject('user', record);
+  const role = { name: 'Team', user_ids: ['z', 'a'], ...rights };
+  assert.deepEqual(editableSubject('role', { ...other, ...role }), role);
+  record.role_ids.reverse();
+  for (const list of Object.values(record.direct_access)) list.reverse();
+  const reordered = editableSubject('user', record);
+  assert.deepEqual(accountPatch(expected, reordered), { expected: user });
+  record.direct_access.dashboards[0].connection_owner_id = 'different';
+  record.direct_access.connections[0].allow_authoring = false;
+  assert.deepEqual(expected, user);
+  const changed = editableSubject('user', record);
+  assert.deepEqual(accountPatch(expected, changed), { expected, direct_access: changed.direct_access });
+  assert.deepEqual(accountPatch(expected, { ...reordered, role_ids: [], disabled: false, is_admin: true }),
+    { expected, role_ids: [], disabled: false, is_admin: true });
+});
 
 test('administration reads only the active view and preserves membership order', async t => {
   const paths = [];

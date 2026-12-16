@@ -239,7 +239,7 @@ for (const kind of ['role', 'user']) {
     };
     const role = { id: 'r', name: 'Reviewers', user_ids: [], ...mixed };
     const subject = kind === 'role' ? role : {
-      id: 'u', username: 'viewer', display_name: 'Viewer', direct_access: mixed, is_admin: false, disabled: false,
+      id: 'u', username: 'viewer', display_name: 'Viewer', direct_access: mixed, role_ids: [], is_admin: false, disabled: false,
     };
     const path = kind === 'role' ? 'roles' : 'accounts';
     const writes = [];
@@ -261,6 +261,9 @@ for (const kind of ['role', 'user']) {
     const [url, method, payload] = writes[0];
     assert.equal(url, `/api/v1/admin/${path}/${subject.id}`);
     assert.equal(method, kind === 'role' ? 'PUT' : 'PATCH');
+    assert.deepEqual(payload.expected, kind === 'role' ? { name: 'Reviewers', user_ids: [], ...mixed } : {
+      display_name: 'Viewer', direct_access: mixed, role_ids: [], is_admin: false, disabled: false,
+    });
     assert.deepEqual((payload.direct_access || payload).connections, [pgGrant]);
     const key = kind === 'role' ? 'roles' : 'users';
     assert.throws(() => verify({ [key]: [subject] }), /access changed/);
@@ -320,7 +323,8 @@ for (const kind of ['role', 'user']) {
     const original = { capabilities: [], connections: [pgGrant], dashboards: [] };
     const subject = kind === 'role'
       ? { ...original, id: 'r', name: 'Readers', user_ids: [] }
-      : { direct_access: original, id: 'u', display_name: 'Viewer', username: 'viewer', disabled: false };
+      : { direct_access: original, id: 'u', display_name: 'Viewer', username: 'viewer', disabled: false,
+          is_admin: false, role_ids: [] };
     const writes = [];
     fetch.mock.mockImplementation(async (url, options) => {
       if (options.method === 'GET') return Response.json([subject]);
@@ -337,6 +341,9 @@ for (const kind of ['role', 'user']) {
     assert.equal(writes.length, 0);
     schemii.checked = true;
     await assert.rejects(save(), { code: 'snapshot_stale' });
+    assert.deepEqual(writes[0].expected, kind === 'role' ? { name: 'Readers', user_ids: [], ...original } : {
+      display_name: 'Viewer', direct_access: original, role_ids: [], is_admin: false, disabled: false,
+    });
     assert.deepEqual((writes[0].direct_access || writes[0]).connections, [pgGrant, grant]);
     assert.match(body.textContent, /Availability changed/);
     await assert.rejects(save(), /available SQLite generation/);
