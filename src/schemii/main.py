@@ -54,6 +54,7 @@ from schemii.schemii.console.repository import (
     PostgresConsoleRepository,
 )
 from schemii.schemii.console.service import ConsoleService
+from schemii.schemii.console.snapshot_reads import SnapshotReads
 from schemii.schemii.console.connection_dependencies import PostgresConsoleConnectionDependencies
 from schemii.schemii.migrations.repository import (
     InMemoryMigrationRepository,
@@ -411,6 +412,10 @@ def create_app(
                     await asyncio.wait_for(chat_maintenance_stop.wait(), timeout=CHAT_MAINTENANCE_SECONDS)
                 except asyncio.TimeoutError:
                     try:
+                        await asyncio.to_thread(application.state.snapshot_reads.prune)
+                    except Exception:
+                        logging.getLogger(__name__).error("Snapshot read maintenance failed")
+                    try:
                         await asyncio.to_thread(application.state.schemoo_ai.maintain)
                         await asyncio.to_thread(application.state.schemer_ai.maintain)
                     except Exception:
@@ -454,6 +459,7 @@ def create_app(
                     assert active_services.console is not None
                     cleanup.callback(active_services.console.close)
                     cleanup.push_async_callback(asyncio.to_thread, application.state.raw_console.close)
+                    cleanup.push_async_callback(asyncio.to_thread, application.state.snapshot_reads.close)
                     cleanup.push_async_callback(asyncio.to_thread, application.state.bulk_jobs.close)
                     cleanup.push_async_callback(credential_worker.stop)
                     if catalog_worker is not None:
@@ -520,6 +526,7 @@ def create_app(
     from schemii.common.auth.managed_connections import router as managed_connections_router
     application.include_router(managed_connections_router)
     application.state.services = active_services
+    application.state.snapshot_reads = SnapshotReads()
     application.state.pi_client = PiClient.from_env()
     application.state.ai_model_catalog = (
         ZenModelCatalog(

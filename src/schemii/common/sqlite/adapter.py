@@ -1,4 +1,4 @@
-"""Discovery for one authorized, immutable SQLite snapshot."""
+"""Operation-scoped access to one authorized, immutable SQLite snapshot."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from schemii.common.connections.policy import ConnectionTargetForbiddenError
 
 if TYPE_CHECKING:
     from .catalog import SQLiteCatalog
-    from .reader import ReadBudget, SnapshotReader
+    from .reader import ReadBudget, ReadResult, SnapshotReader
 
 
 @dataclass(frozen=True)
@@ -59,6 +59,9 @@ class SQLiteAdapter:
             TargetOperation.TEST_CONNECTION,
             TargetOperation.LIST_NAMESPACES,
             TargetOperation.INSPECT_CATALOG,
+            TargetOperation.BROWSE_ROWS,
+            TargetOperation.CONSOLE_READ,
+            TargetOperation.CSV_EXPORT,
         }
     )
 
@@ -127,6 +130,52 @@ class SQLiteAdapter:
         self._require_operation(TargetOperation.INSPECT_CATALOG)
         return self._runtime.reader.inspect_catalog(
             self._runtime.check,
+            expected_sha256=self._target.sha256,
+            deadline=self._runtime.budget.deadline,
+            cancel=self._runtime.budget.cancel,
+        )
+
+    def _read_check(self, guard: Callable[[], None]) -> Callable[[], TargetBinding]:
+        def check() -> TargetBinding:
+            binding = self._runtime.check()
+            if binding.product != "schemii" or binding.identity != self.identity:
+                raise ConnectionTargetForbiddenError(
+                    "The requested operation is not authorized.",
+                    code="target_operation_forbidden",
+                )
+            # Revalidate the requesting session and original workspace at the
+            # reader's own admission, transaction and delivery checkpoints.
+            guard()
+            return binding
+
+        return check
+
+    def browse(
+        self, catalog: SQLiteCatalog, table: str, *, guard: Callable[[], None]
+    ) -> tuple[ReadResult, bool, bool]:
+        from .browse import compile_browse
+        from .reader import SnapshotReadError
+
+        self._require_operation(TargetOperation.BROWSE_ROWS)
+        if catalog.identity != self.identity:
+            raise SnapshotReadError("snapshot_stale")
+        plan = compile_browse(catalog, table)
+        result = self._runtime.reader.read(
+            self._read_check(guard),
+            plan.sql,
+            plan.parameters,
+            expected_sha256=self._target.sha256,
+            deadline=self._runtime.budget.deadline,
+            cancel=self._runtime.budget.cancel,
+        )
+        return result, plan.possibly_incomplete(result), plan.stable_key
+
+    def query(self, sql: str, *, guard: Callable[[], None]) -> ReadResult:
+        self._require_operation(TargetOperation.CONSOLE_READ)
+        return self._runtime.reader.read(
+            self._read_check(guard),
+            sql,
+            (),
             expected_sha256=self._target.sha256,
             deadline=self._runtime.budget.deadline,
             cancel=self._runtime.budget.cancel,

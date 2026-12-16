@@ -344,7 +344,7 @@ def test_no_legacy_use_personal_access_or_postgres_mutations(
     assert not gateway.mock_calls
 
 
-def test_only_admin_grant_and_test_or_schemii_discovery(service, profile):
+def test_only_admin_grant_and_test_or_schemii_managed_reads(service, profile):
     access = service.for_product("schemii")
     gateway = Mock()
     for operation in (*Op, "test_connection", None):
@@ -352,19 +352,61 @@ def test_only_admin_grant_and_test_or_schemii_discovery(service, profile):
             Op.TEST_CONNECTION,
             Op.LIST_NAMESPACES,
             Op.INSPECT_CATALOG,
+            Op.CONSOLE_READ,
+            Op.BROWSE_ROWS,
+            Op.CSV_EXPORT,
         ):
             with pytest.raises(ConnectionTargetForbiddenError):
                 with access.use_operation("reader", profile.id, operation, gateway):
                     pytest.fail("unsupported product operation")
+        else:
+            with access.use_operation(
+                "reader", profile.id, operation, gateway
+            ) as target:
+                assert isinstance(target, AuthorizedSnapshot)
+                assert target.operation is operation
         if operation not in (Op.TEST_CONNECTION, Op.ASSIGN_ROLE):
             with pytest.raises(ConnectionTargetForbiddenError):
                 service.check_managed_operation("admin", profile.id, operation)
     for product in ("schemoo", "schemer"):
         other = service.for_product(product)
         assert not other.list_snapshots("reader")
-        with pytest.raises(ConnectionNotFoundError):
-            other.check_operation("reader", profile.id, Op.TEST_CONNECTION)
+        for op in (Op.TEST_CONNECTION, Op.BROWSE_ROWS, Op.CONSOLE_READ, Op.CSV_EXPORT):
+            with pytest.raises(ConnectionNotFoundError):
+                other.check_operation("reader", profile.id, op)
     assert not gateway.mock_calls
+
+
+def test_read_operations_are_disjoint_and_expire_at_context_exit(service, profile):
+    access = service.for_product("schemii")
+    gateway = Mock()
+    guard = Mock()
+    with access.use_operation(
+        "reader", profile.id, Op.INSPECT_CATALOG, gateway
+    ) as target:
+        catalog = target.backend.inspect_catalog()
+        with pytest.raises(ConnectionTargetForbiddenError):
+            target.backend.query("SELECT 1", guard=guard)
+    for operation in (Op.BROWSE_ROWS, Op.CONSOLE_READ, Op.CSV_EXPORT):
+        with access.use_operation("reader", profile.id, operation, gateway) as target:
+            backend = target.backend
+            if operation is Op.BROWSE_ROWS:
+                result, incomplete, _ = backend.browse(catalog, "items", guard=guard)
+                assert result.rows == (("A",),) and not incomplete
+            else:
+                with pytest.raises(ConnectionTargetForbiddenError):
+                    backend.browse(catalog, "items", guard=guard)
+            if operation is Op.CONSOLE_READ:
+                assert backend.query("SELECT 1", guard=guard).rows == ((1,),)
+            else:
+                with pytest.raises(ConnectionTargetForbiddenError):
+                    backend.query("SELECT 1", guard=guard)
+            with pytest.raises(ConnectionTargetForbiddenError):
+                backend.inspect_catalog()
+        if operation is Op.CONSOLE_READ:
+            with pytest.raises(SnapshotReadError, match="binding changed"):
+                backend.query("SELECT 1", guard=guard)
+    assert guard.called and not gateway.mock_calls
 
 
 def test_catalog_is_bound_to_one_schemii_operation_and_lifetime(service, profile):

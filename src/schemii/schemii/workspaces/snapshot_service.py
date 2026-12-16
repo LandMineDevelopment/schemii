@@ -232,10 +232,17 @@ class SnapshotWorkspaceService:
                 raise TargetChangedError()
             return self._document(saved)
 
-    def _load(self, workspace_id: str) -> tuple[SnapshotWorkspace, SQLiteCatalog]:
+    def load_catalog(
+        self, workspace_id: str
+    ) -> tuple[SnapshotWorkspace, SQLiteCatalog]:
+        """Load only the owner's original, validated document under its saved grant."""
         saved = self.store.get_snapshot(
             self.actor, workspace_id, authorize=self.authorize
         )
+        if saved.id != workspace_id or not valid_snapshot_binding(
+            self.actor, saved.binding
+        ):
+            raise WorkspaceNotFoundError("Snapshot workspace was not found")
         catalog = _validated_catalog(
             saved.binding, saved.catalog_json, saved.fingerprint
         )
@@ -263,11 +270,11 @@ class SnapshotWorkspaceService:
         return document
 
     def get(self, workspace_id: str) -> str:
-        return self._document(*self._load(workspace_id))
+        return self._document(*self.load_catalog(workspace_id))
 
     def layout(self, workspace_id: str, request: SnapshotLayoutUpdate) -> str:
         # Validate the immutable source before mutating even presentation state.
-        saved, catalog = self._load(workspace_id)
+        saved, catalog = self.load_catalog(workspace_id)
         updated = self.store.update_snapshot_layout(
             self.actor, workspace_id, request, authorize=self.authorize
         )
@@ -281,7 +288,7 @@ class SnapshotWorkspaceService:
 
     def compare(self, workspace_id: str, budget: ReadBudget) -> SnapshotComparison:
         budget.check()
-        saved, _ = self._load(workspace_id)
+        saved, _ = self.load_catalog(workspace_id)
         budget.check()
         state: Literal["retired", "unavailable"] = "unavailable"
         try:
