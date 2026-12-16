@@ -1,4 +1,5 @@
 """Password sessions and explicit, revocable role grants."""
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import os
@@ -10,6 +11,7 @@ from fastapi import HTTPException
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.snapshots import is_snapshot_id
 from . import sessions
 from .sessions import public_user, SESSION_SECONDS as SESSION_SECONDS
 from .store import AuthStore
@@ -56,14 +58,83 @@ def assign_direct_access(state, user_id, username, access):
         connections=access['connections'], dashboards=access['dashboards'])
 
 
-def assign_roles(state, user_id, role_ids):
-    """Change only this person's memberships; role scopes remain shared."""
+def has_snapshots(access):
+    return any(is_snapshot_id(g['connection_id'])
+               for key in ('connections', 'dashboards') for g in access[key])
+
+
+def role_rights(role):
+    """Compare permissions independent of database row order, including optional rights."""
+    rights = {('capability', c) for c in role['capabilities']}
+    rights.update(('member', member) for member in role.get('user_ids', ()))
+    for grant in role['connections']:
+        key = grant['owner_id'], grant['connection_id']
+        rights.add(('connection', *key))
+        if grant['allow_authoring']:
+            rights.add(('author', *key))
+    for grant in role['dashboards']:
+        key = (grant['owner_id'], grant['dashboard_id'],
+               grant['connection_owner_id'], grant['connection_id'])
+        rights.add(('dashboard', *key))
+        for permission in ('can_export', 'can_drill'):
+            if grant[permission]:
+                rights.add((permission, *key))
+    return frozenset(rights)
+
+
+def _reduces_direct_access(state, user_id, data, direct_access):
+    """A direct revocation cannot also activate the account or add another role."""
+    user = state['users'].get(user_id)
+    direct = state['roles'].get(direct_role_id(user_id))
+    if not user or not direct or (user['disabled'] and data.disabled is False):
+        return False
+    if data.is_admin and not user['is_admin']:
+        return False
+    if any(user_id not in state['roles'].get(key, {}).get('user_ids', ()) for key in data.role_ids or ()):
+        return False
+    return role_rights(dict(direct_access, user_ids=[user_id])) < role_rights(direct)
+
+
+def _selected_roles(state, role_ids):
     selected = set(role_ids)
     if len(selected) != len(role_ids) or PROVISIONER_ROLE_ID in selected or any(
             role_id.startswith(DIRECT_ROLE_PREFIX) for role_id in selected):
         raise HTTPException(422, 'Invalid role selection')
     if selected - state['roles'].keys():
         raise HTTPException(422, 'Unknown role')
+    return {key: state['roles'][key] for key in role_ids}
+
+
+def _snapshot_memberships(selected, user_id):
+    """Only joining a role conveys its grants. Retention and removal need no probe."""
+    return {key: role_rights(role) for key, role in selected.items()
+            if user_id not in role['user_ids'] and has_snapshots(role)}
+
+
+@dataclass(frozen=True)
+class AccountGrantReview:
+    """Request-local evidence for a membership addition or a partial revocation."""
+    memberships: dict[str, frozenset] = field(default_factory=dict)
+    direct_reduction: bool = False
+
+    def check_account(self, state, actor, direct_access, user_id=None, data=None):
+        if self.memberships or (direct_access and has_snapshots(direct_access)):
+            require_provisioner(state, actor)
+        if self.direct_reduction and not _reduces_direct_access(state, user_id, data, direct_access):
+            raise HTTPException(409, 'Direct access changed. Reload the account and try again.')
+
+
+def require_provisioner(state, actor):
+    """Recheck the actor under the same identity lock without another checkout."""
+    if PROVISION_CAPABILITY not in _AuthReadSnapshot(True, state).capabilities(actor):
+        raise HTTPException(403, 'Administrator access required')
+
+
+def assign_roles(state, user_id, role_ids, review):
+    """Check even an empty review: a previously PostgreSQL-only role may have changed."""
+    selected = _selected_roles(state, role_ids)
+    if _snapshot_memberships(selected, user_id) != review.memberships:
+        raise HTTPException(409, 'Role access changed. Reload the account and try again.')
     for role_id, role in state['roles'].items():
         if role_id == PROVISIONER_ROLE_ID or role_id.startswith(DIRECT_ROLE_PREFIX):
             continue
@@ -213,10 +284,26 @@ class AuthService:
             return dict(enabled=True, setup_required=self.setup_required(), authenticated=False)
         return dict(enabled=True, **sessions.session_status(self.store, token))
 
-    def create_user(self, data, actor=None, setup_token=None):
+    def review_account_grants(self, user_id, data, direct_access):
+        """Detach only the roles that require probes before taking the identity write lock."""
+        can_reduce = bool(user_id and direct_access and has_snapshots(direct_access))
+        if not data.role_ids and not can_reduce:
+            return AccountGrantReview(), []
+        with self.store.transaction() as state:
+            selected = _selected_roles(state, data.role_ids or [])
+            memberships = _snapshot_memberships(selected, user_id)
+            reduction = can_reduce and _reduces_direct_access(state, user_id, data, direct_access)
+            return AccountGrantReview(memberships, reduction), [selected[key] for key in memberships]
+
+    def create_user(self, data, actor=None, setup_token=None, *, review=None):
+        review = review or AccountGrantReview()
+        direct = getattr(data, 'direct_access', None)
+        direct_access = direct.model_dump() if direct is not None else None
         hashed = password_hash(data.password)
         with self.store.transaction(write=True) as state:
             setup = setup_token is not None
+            if not setup:
+                review.check_account(state, actor, direct_access)
             if setup and (state['users'] or not self.setup_token or not hmac.compare_digest(setup_token,self.setup_token)):
                 raise HTTPException(403,'Account setup is unavailable or token is invalid')
             username = data.username.casefold()
@@ -235,10 +322,9 @@ class AuthService:
                     capabilities=[*PRODUCT_CAPABILITIES, SCHEMER_AUTHOR],
                     user_ids=[user_id], connections=[], dashboards=[])
             else:
-                assign_roles(state, user_id, getattr(data, 'role_ids', []))
-                direct = getattr(data, 'direct_access', None)
-                if direct is not None:
-                    assign_direct_access(state, user_id, username, direct.model_dump())
+                assign_roles(state, user_id, getattr(data, 'role_ids', []), review)
+                if direct_access is not None:
+                    assign_direct_access(state, user_id, username, direct_access)
             state['audit'].append((actor or user_id,'account.create',user_id))
         return public_user(user)
 
@@ -263,7 +349,8 @@ class AuthService:
     def logout(self, token):
         sessions.logout(self.store, token)
 
-    def update_user(self, user_id, data, actor):
+    def update_user(self, user_id, data, actor, *, review=None):
+        review = review or AccountGrantReview()
         updates = data.model_dump(exclude_unset=True)
         role_ids = updates.pop('role_ids', None)
         updates.pop('direct_access', None)
@@ -272,6 +359,7 @@ class AuthService:
         with self.store.transaction(write=True) as state:
             user = state['users'].get(user_id)
             if user is None: raise HTTPException(404,'Account not found')
+            review.check_account(state, actor, direct_access, user_id, data)
             next_user = {**user,**updates}
             if user['is_admin'] and not user['disabled'] and (next_user['disabled'] or not next_user['is_admin']):
                 if not any(u['id'] != user_id and u['is_admin'] and not u['disabled'] for u in state['users'].values()):
@@ -288,7 +376,7 @@ class AuthService:
             if next_user['disabled'] or 'password_hash' in updates:
                 state['sessions'] = {key:s for key,s in state['sessions'].items() if s['user_id'] != user_id}
             if role_ids is not None:
-                assign_roles(state, user_id, role_ids)
+                assign_roles(state, user_id, role_ids, review)
             if direct_access is not None:
                 assign_direct_access(state, user_id, user['username'], direct_access)
             state['audit'].append((actor,'account.update',user_id))

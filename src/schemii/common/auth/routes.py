@@ -16,7 +16,8 @@ from schemii.common.connections.routes import discovery_errors
 from schemii.common.connections.snapshots import is_snapshot_id
 from schemii.common.metadata.models import get_current_principal
 from .service import (COOKIE, SESSION_SECONDS, PROVISIONER_ROLE_ID, PROVISION_CAPABILITY, SCHEMER_AUTHOR,
-                      DIRECT_ROLE_PREFIX, direct_role_id, password_matches, public_user)
+                      DIRECT_ROLE_PREFIX, direct_role_id, has_snapshots, password_matches, public_user,
+                      require_provisioner, role_rights)
 
 router = APIRouter(prefix='/api/v1')
 
@@ -187,15 +188,15 @@ def accounts(request:Request,actor=Depends(admin)):
 
 @router.post('/admin/accounts',status_code=201)
 def create_account(data:AccountProvision,request:Request,actor=Depends(admin)):
-    with _validated_access(request, data.direct_access, actor):
-        return auth(request).create_user(data, actor=actor)
+    with _validated_account(request, data, actor) as review:
+        return auth(request).create_user(data, actor=actor, review=review)
 
 
 @router.patch('/admin/accounts/{user_id}')
 def update_account(user_id:str,data:AccountUpdate,request:Request,actor=Depends(admin)):
     if any(value is None for value in data.model_dump(exclude_unset=True).values()): raise HTTPException(422,'Account fields cannot be null')
-    with _validated_access(request, data.direct_access, actor):
-        return auth(request).update_user(user_id, data, actor)
+    with _validated_account(request, data, actor, user_id) as review:
+        return auth(request).update_user(user_id, data, actor, review=review)
 
 
 @router.delete('/admin/accounts/{user_id}',status_code=204)
@@ -210,22 +211,32 @@ def roles(request:Request,actor=Depends(admin)):
                 and not role['id'].startswith(DIRECT_ROLE_PREFIX)]
 
 
+def _grant_guard(request, snapshots):
+    if snapshots:
+        return request.app.state.services.connections.snapshot_grant_guard()
+    return nullcontext()
+
+
 @contextmanager
-def _validated_access(request: Request, data: RoleAccess | None, actor: str):
-    """Keep snapshot deletion out of the gap between validation and grant commit."""
-    if data is None:
-        yield None
-        return
-    guard = nullcontext()
-    if any(is_snapshot_id(grant.connection_id) for grant in data.connections):
-        guard = request.app.state.services.connections.snapshot_grant_guard()
-    with guard:
-        access = data.model_dump()
-        validate_access(request, access, actor)
-        yield access
+def _validated_account(request: Request, data: AccountProvision | AccountUpdate, actor: str, user_id=None):
+    """Release the metadata read before probing. The writer compares the reviewed roles."""
+    direct = data.direct_access.model_dump() if data.direct_access is not None else None
+    snapshots = direct is not None and has_snapshots(direct)
+    review, roles = auth(request).review_account_grants(user_id, data, direct)
+    with _grant_guard(request, snapshots or roles):
+        targets = {}
+        if direct is not None:
+            validate_access(request, direct, actor, reduction=review.direct_reduction, targets=targets)
+        for role in roles:
+            # Joining a mixed role does not republish its PostgreSQL or report grants.
+            access = {key: [g for g in role[key] if is_snapshot_id(g['connection_id'])]
+                      for key in ('connections', 'dashboards')}
+            access['capabilities'] = role['capabilities']
+            validate_access(request, access, actor, targets=targets)
+        yield review
 
 
-def validate_access(request, access, actor):
+def validate_access(request, access, actor, *, reduction=False, targets=None):
     if len(set(access['capabilities'])) != len(access['capabilities']): raise HTTPException(422,'Duplicate capabilities')
     if SCHEMER_AUTHOR in access['capabilities'] and 'schemer:access' not in access['capabilities']:
         raise HTTPException(422,'Schemer authoring requires Schemer access in the same role')
@@ -244,7 +255,8 @@ def validate_access(request, access, actor):
     if not access['connections'] and not access['dashboards']:
         return
     services = request.app.state.services
-    targets = {}
+    if targets is None:
+        targets = {}
     with discovery_errors(for_grant=True):
         for grant in access['connections']:
             if grant['owner_id'] != SCHEMII_CONNECTION_OWNER_ID:
@@ -253,6 +265,8 @@ def validate_access(request, access, actor):
                 not grant['allow_authoring'] or 'schemii:access' not in access['capabilities']
             ):
                 raise HTTPException(422, 'Snapshot grants require whole-dataset Schemii access in the same role')
+            if is_snapshot_id(grant['connection_id']) and (reduction or grant['connection_id'] in targets):
+                continue
             binding = services.connections.check_managed_operation(
                 actor, grant['connection_id'], TargetOperation.ASSIGN_ROLE,
             )
@@ -268,10 +282,22 @@ def validate_access(request, access, actor):
 def save_role(request,data,actor,role_id=None):
     if role_id == PROVISIONER_ROLE_ID or (role_id and role_id.startswith(DIRECT_ROLE_PREFIX)):
         raise HTTPException(403,'Reserved application role cannot be edited')
-    with _validated_access(request, data, actor) as role:
+    role = data.model_dump()
+    snapshots = has_snapshots(role)
+    reduction = False
+    if role_id and snapshots:
+        with auth(request).store.transaction() as state:
+            previous = state['roles'].get(role_id)
+            reduction = previous is not None and role_rights(role) < role_rights(previous)
+    with _grant_guard(request, snapshots):
+        validate_access(request, role, actor, reduction=reduction)
         if len(set(role['user_ids'])) != len(role['user_ids']): raise HTTPException(422,'Duplicate role members')
         with auth(request).store.transaction(write=True) as state:
+            if snapshots:
+                require_provisioner(state, actor)
             if role_id is not None and role_id not in state['roles']: raise HTTPException(404,'Role not found')
+            if reduction and not role_rights(role) < role_rights(state['roles'][role_id]):
+                raise HTTPException(409, 'Role access changed. Reload the role and try again.')
             if any(u not in state['users'] for u in role['user_ids']): raise HTTPException(422,'Unknown role member')
             if any(r['id'] != role_id and r['name']==role['name'] for r in state['roles'].values()): raise HTTPException(409,'Role name already exists')
             role['id']=role_id or 'role_'+uuid4().hex
