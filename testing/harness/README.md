@@ -88,6 +88,20 @@ To select model and reasoning, add these flags to `prepare` (also accepted by
 
 `run` uses the settings saved during preparation.
 
+For read-only SQLite diagram QA, first have the operator
+[provision an approved canonical snapshot](../../docs/sqlite-snapshots.md)
+and grant the selected account read access to a managed profile for that
+generation. Declare the owned resources and access checks in the lane fixture.
+Add `--sqlite-snapshots` to `plan`, `doctor` and `prepare`. The first two
+commands report the requested mode. Only `prepare` selects it for the run.
+The flag creates no snapshots, profiles or grants.
+
+`prepare` saves the selection for `resume`. Without the flag, startup remains
+PostgreSQL-only. After all runs have stopped and released their leases, revoke
+temporary grants and run `./start.sh` without the flag to disable the mount.
+Harness cleanup leaves snapshots intact. Follow the operator guide to retire
+only the assigned disposable snapshot.
+
 `--agents N` selects `qa_subagent_01` through `qa_subagent_N`; explicit `--accounts`
 may select another set. If both are supplied, their counts must match. Codex
 preflight checks the installed CLI and login status locally without starting an
@@ -101,9 +115,11 @@ The runner does not create these accounts or broaden their grants.
 
 Preparation starts the app **only through `./start.sh`**, checks local and tailnet
 HTTPS plus API maps, records source fingerprint and launcher success, and holds a
-shared-worktree deployment lease. Concurrent runs reuse the verified same-source
-deployment and reserve different accounts; rebuilds and resets need an exclusive lease. It opens one browser process per active lane,
-starts each on `/account`, checks identity and product capabilities, and runs
+shared-worktree deployment lease. Concurrent runs reserve different accounts and
+can share a deployment only when the commit, source fingerprint and SQLite
+snapshot mode match. Rebuilds and resets need an exclusive lease. The runner
+opens one browser process per active lane, starts each on `/account`,
+checks identity and product capabilities, and runs
 harmless browser probes for click/type, screenshots, dialogs, drag and downloads.
 Before any lane enters its assigned product page, the harness parks active,
 unclaimed pages on `/account`, verifies different cookie values and storage

@@ -7,7 +7,7 @@ import { CodexWorkers } from './workers.mjs';
 import { BrowserFleet } from './browser.mjs';
 import { assertScenarioPrerequisite, readinessChecks } from './prerequisites.mjs';
 import { assertLaneReadyToClaim, openProductsAfterIsolation, recoverFleetFailClosed } from './readiness.mjs';
-import { startDeployment, sourceIdentity } from './deployment.mjs';
+import { assertMatchingDeployment, startDeployment, sourceIdentity } from './deployment.mjs';
 import { nativeMode, recoverNativeLane, nativeBrowserRoots, recordNativeResource, recordNativeAuthentication, releaseNativeTransport, bindNative, assertNativeConnection, closeNativeReceipt, beginScenario, assertCaptureState, importNativeFile, currentCapture, inspectionReceipt, inspectDownload, pendingScenarios, recordReview, acceptance } from './native.mjs';
 import { root, runPath, readJSON, privateJSON, writeJSON, credentials, reportHTML, event, stamp, findingInput } from './store.mjs';
 
@@ -386,11 +386,11 @@ await new Promise((res,rej)=>{server.once('error',rej);server.listen(control.soc
 process.on('SIGTERM',()=>void shutdown('SIGTERM').catch(()=>{}));process.on('SIGINT',()=>void shutdown('SIGINT').catch(()=>{}));
 try{
   if(mode==='resume'){
-    await checkSource();
+    if (run.deployment) assertMatchingDeployment(run.deployment.identity, sourceIdentity(root), run.sqliteSnapshots);
     for(const l of run.lanes)if(l.status!=='complete'){l.status='queued';l.generation++;tokens.delete(l.id);}
     // Resume verifies the active deployment or rebuilds through the supported launcher.
   }
-  run.deployment=await startDeployment({root,runDir:dir});
+  run.deployment=await startDeployment({root,runDir:dir,sqliteSnapshots:run.sqliteSnapshots});
   if(stopping)throw new Error('Controller was stopped during startup.');
   for(const l of run.lanes)if(l.status==='preparing')l.status='queued';
   await prepareWave();starting=false;
