@@ -24,16 +24,31 @@ function validLease(lease, readId) {
     && lease.expiresInSeconds > 0 && lease.expiresInSeconds <= 120;
 }
 
+// The server starts each lifetime before its response reaches us. Count from
+// dispatch, including the time spent waiting for the response. Wall time covers
+// sleep on devices that pause performance.now(), and monotonic time covers a
+// clock adjustment backwards.
+const requestStart = () => ({ wall: Date.now(), monotonic: performance.now() });
+const remaining = read => Math.min(read.expiresAt - Date.now(), read.deadline - performance.now());
+
 // A reservation, its run, and every delivery share one cancellation boundary.
 // Retire on replacement even if a response wins the race with abort().
 export function createSnapshotReader(api, { workspace, render, invalidate, download = downloadContent }) {
   let active = null;
   let busy = null;
   let page = null;
+  let notice = "";
 
-  function update(phase, notice = "") {
-    busy = phase;
+  function refresh() {
+    // An input event or a resumed view can run before an overdue timer.
+    if (active && !current(active)) return;
     render({ busy, notice, page, expiresAt: active?.expiresAt });
+  }
+
+  function update(phase, message = "") {
+    busy = phase;
+    notice = message;
+    refresh();
   }
 
   function retire(read) {
@@ -58,18 +73,26 @@ export function createSnapshotReader(api, { workspace, render, invalidate, downl
   function current(read) {
     if (active !== read) return false;
     if (workspace() !== read.workspace) clear();
-    else if (read.expiresAt && Date.now() >= read.expiresAt) clear(expired);
+    else if (read.expiresAt !== undefined && remaining(read) <= 0) clear(expired);
     return active === read;
   }
 
-  function renew(read, lease) {
+  function acceptLease(read, lease, start) {
+    if (!current(read)) return false;
     if (!validLease(lease, read.readId)) throw new Error("Invalid read lease");
     clearTimeout(read.timer);
     const duration = lease.expiresInSeconds * 1000;
-    read.expiresAt = Date.now() + duration;
+    read.expiresAt = start.wall + duration;
+    read.deadline = start.monotonic + duration;
+    const delay = remaining(read);
+    if (delay <= 0) {
+      clear(expired);
+      return false;
+    }
     read.timer = setTimeout(() => {
       if (read === active) clear(expired);
-    }, duration);
+    }, delay);
+    return true;
   }
 
   async function deliver(read, offset) {
@@ -82,6 +105,7 @@ export function createSnapshotReader(api, { workspace, render, invalidate, downl
 
   async function request(read, phase, operation) {
     update(phase);
+    if (active !== read) return;
     try {
       await operation();
     } catch (error) {
@@ -101,15 +125,15 @@ export function createSnapshotReader(api, { workspace, render, invalidate, downl
     const { signal } = read.controller;
     active = read;
     return request(read, body.operation, async () => {
+      const reservationStart = requestStart();
       const lease = await api.reserve(saved.id, body.operation, saved.fingerprint, signal);
       if (typeof lease?.readId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(lease.readId)) throw new Error("Invalid read ID");
       read.readId = lease.readId;
       if (read !== active) return retire(read);
-      if (!current(read)) return;
-      renew(read, lease);
+      if (!acceptLease(read, lease, reservationStart)) return;
+      const runStart = requestStart();
       const result = await api.run(saved.id, read.readId, body, signal);
-      if (!current(read)) return;
-      renew(read, result);
+      if (!acceptLease(read, result, runStart)) return;
       await deliver(read, 0);
     });
   }
@@ -133,7 +157,7 @@ export function createSnapshotReader(api, { workspace, render, invalidate, downl
     });
   }
 
-  return { run, turn, exportCsv, clear };
+  return { run, turn, exportCsv, clear, refresh };
 }
 
 const progress = {
@@ -216,7 +240,7 @@ export function bindSnapshotReads({ workspace, invalidate }) {
 
   draft.addEventListener("input", () => {
     changed = true;
-    render(state);
+    reader.refresh();
   });
   draft.addEventListener("keydown", event => {
     if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey) || event.isComposing) return;
@@ -247,10 +271,11 @@ export function bindSnapshotReads({ workspace, invalidate }) {
     },
     resume(reason) {
       unavailable = reason;
-      render(state);
+      reader.refresh();
     },
     close(discardDraft = false) {
       if (discardDraft) draft.value = "";
+      unavailable = "";
       table = null;
       get("data-title").textContent = "";
       reader.clear();

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { bindSnapshotReads } from "../../src/schemii/schemii/web/assets/snapshot-reads.js";
 import { renderSnapshotPage, validSnapshotPage } from "../../src/schemii/schemii/web/assets/snapshot-results.js";
 
 const cells = [
@@ -18,14 +19,17 @@ const page = {
   rows: [cells], offset: 50, limit: 50, totalRows: 51, hasMore: false, stableKey: true, possiblyIncomplete: false,
 };
 
-class Node {
+class Node extends EventTarget {
   children = [];
   attributes = {};
   dataset = {};
-  constructor(tag) { this.tag = tag; }
+  value = "";
+  constructor(tag) { super(); this.tag = tag; }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(key, value) { this.attributes[key] = value; }
+  focus() { document.activeElement = this; }
+  contains(node) { return this.children.includes(node); }
 }
 
 function fixture(t) {
@@ -85,4 +89,79 @@ test("reject displaced, inconsistent, unbounded or malformed result deliveries b
   }
   assert.equal(validSnapshotPage(page, 50, { ...page, columns: [...page.columns].reverse() }), false);
   assert.equal(validSnapshotPage(page, 50, { ...page, totalRows: 50 }), false);
+});
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+function panelFixture(t) {
+  t.after(() => panel.close(true));
+  fixture(t);
+  const controls = new Map();
+  document.getElementById = id => {
+    if (!controls.has(id)) controls.set(id, new Node(id));
+    return controls.get(id);
+  };
+  const get = id => document.getElementById(`snapshot-${id}`);
+  const context = { workspace: { id: "saved", fingerprint: "catalog" }, retired: [] };
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    if (options.method === "DELETE") {
+      context.retired.push(path);
+      return new Response(null, { status: 204 });
+    }
+    if (path.endsWith("export.csv")) {
+      context.signal = options.signal;
+      return new Promise(resolve => { context.finish = resolve; });
+    }
+    if (path.includes("?offset=0")) return Response.json({ ...page, offset: 0, totalRows: 1 });
+    return Response.json({ readId: "read_1", expiresInSeconds: 5 });
+  });
+  const panel = bindSnapshotReads({ workspace: () => context.workspace });
+  panel.open();
+  get("sql").value = "SELECT 'private draft'";
+  get("sql").dispatchEvent(new Event("input"));
+  return { get, panel, context };
+}
+
+test("session disposal clears a retained draft, table and rows and suppresses a pending download", async t => {
+  const { get, panel, context } = panelFixture(t);
+  const download = t.mock.method(URL, "createObjectURL", () => "blob:local");
+  panel.close();
+  assert.equal(panel.hasDraft, true, "returning to the diagram retains the draft");
+  panel.open({ name: "private table" });
+  await settle();
+  assert.match(get("data-title").textContent, /private table/);
+  assert.equal(get("grid").children.length, 1);
+  get("export").dispatchEvent(new Event("click"));
+  context.workspace = null;
+  panel.close(true);
+  assert.equal(context.signal.aborted, true);
+  assert.equal(panel.hasDraft, false);
+  assert.equal(get("sql").value, "");
+  assert.equal(get("data-title").textContent, "");
+  assert.equal(get("grid").children.length, 0);
+  assert.equal(get("paging").hidden, true);
+  assert.equal(get("export").disabled, true);
+  assert.deepEqual(context.retired, ["/api/v1/schemii/snapshot-workspaces/saved/reads/read_1"]);
+  context.finish(new Response("private", { headers: { "Content-Type": "text/csv" } }));
+  await settle();
+  assert.equal(download.mock.callCount(), 0);
+  assert.equal(get("grid").children.length, 0);
+  assert.equal(get("sql").value, "");
+});
+
+test("editing a draft while the expiry timer waits cannot redisplay expired data", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { get, context } = panelFixture(t);
+  get("run").dispatchEvent(new Event("click"));
+  await settle();
+  assert.equal(get("grid").children.length, 1);
+  t.mock.timers.setTime(5000);
+  get("sql").value = "SELECT 2";
+  get("sql").dispatchEvent(new Event("input"));
+  assert.equal(get("grid").children.length, 0);
+  assert.equal(get("paging").hidden, true);
+  assert.match(get("read-status").textContent, /expired/);
+  assert.equal(get("sql").value, "SELECT 2");
+  assert.equal(get("run").disabled, false);
+  assert.equal(context.retired.length, 1);
 });

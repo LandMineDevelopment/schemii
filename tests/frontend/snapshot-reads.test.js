@@ -181,6 +181,93 @@ test("expiry is absolute across paging and clears an in-flight export", async t 
   assert.deepEqual(f.downloads, []);
 });
 
+test("3.5s publication delay consumes the result lifetime from run start, without renewing on page or CSV", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const f = fixture(t, {
+    reserve: async () => { t.mock.timers.tick(700); return lease; },
+    run: async () => { t.mock.timers.tick(3500); return retained; },
+  });
+  await f.reader.run(query);
+  const peer = fixture(t, { reserve: async () => ({ ...lease, readId: "peer" }) });
+  await peer.reader.run(browse);
+  assert.equal(f.state.expiresAt, 120700);
+  t.mock.timers.tick(116499);
+  await f.reader.turn(1);
+  assert.equal(f.state.page.offset, 50);
+  await f.reader.exportCsv();
+  assert.equal(f.downloads.length, 1);
+  assert.equal(f.state.expiresAt, 120700);
+  t.mock.timers.tick(1);
+  assert.match(f.state.notice, /expired/);
+  assert.equal(f.state.page, null);
+  assert.equal(f.state.expiresAt, undefined);
+  assert.deepEqual(f.calls.at(-1), ["retire", saved.id, lease.readId]);
+  assert.deepEqual(peer.state.page, result());
+  assert.equal(peer.calls[0].at(-1).aborted, false);
+  await f.reader.run(query);
+  assert.deepEqual(f.state.page, result());
+});
+
+for (const phase of ["reserve", "run"]) {
+  test(`an already elapsed ${phase} receipt retires before the next request`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const f = fixture(t, { [phase]: async () => {
+      t.mock.timers.tick(3500);
+      return { ...lease, expiresInSeconds: 3 };
+    } });
+    await f.reader.run(query);
+    assert.deepEqual(f.calls.map(call => call[0]), phase === "reserve" ? ["reserve", "retire"] : ["reserve", "run", "retire"]);
+    assert.equal(f.calls[0].at(-1).aborted, true);
+    assert.equal(f.state.busy, null);
+    assert.equal(f.state.page, null);
+    assert.match(f.state.notice, /expired/);
+  });
+}
+
+for (const phase of ["page", "csv"]) {
+  test(`a late ${phase} completion cannot publish after the deadline even before timers run`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const finishLate = value => {
+      // Advance the wall clock without dispatching the overdue timeout.
+      t.mock.timers.setTime(Date.now() + 1500);
+      return value;
+    };
+    const f = fixture(t, {
+      run: async () => { t.mock.timers.setTime(Date.now() + 3500); return { ...retained, expiresInSeconds: 5 }; },
+      page: async (_, __, offset) => offset ? finishLate(result(offset)) : result(),
+      csv: async () => finishLate(csv),
+    });
+    await f.reader.run(query);
+    assert.equal(f.state.page.offset, 0);
+    if (phase === "page") await f.reader.turn(1);
+    else await f.reader.exportCsv();
+    assert.equal(f.downloads.length, 0);
+    assert.equal(f.state.page, null);
+    assert.match(f.state.notice, /expired/);
+    assert.deepEqual(f.calls.at(-1), ["retire", saved.id, lease.readId]);
+  });
+}
+
+test("clock rollback cannot extend a pending export past the elapsed lifetime", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 5000 });
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const f = fixture(t, {
+    run: async () => { elapsed = 3500; return { ...retained, expiresInSeconds: 5 }; },
+    csv: async () => {
+      t.mock.timers.setTime(1000);
+      elapsed = 5000;
+      return csv;
+    },
+  });
+  await f.reader.run(query);
+  assert.equal(f.state.page.offset, 0);
+  await f.reader.exportCsv();
+  assert.equal(f.downloads.length, 0);
+  assert.equal(f.state.page, null);
+  assert.match(f.state.notice, /expired/);
+});
+
 test("page and export failures remove prior rows and allow an explicit fresh run after recovery", async t => {
   for (const [status, code, notice, reason] of [
     [401, "", null, "verify"], [403, "", null, "verify"], [404, "", null, "verify"], [409, "", null, "changed"],
