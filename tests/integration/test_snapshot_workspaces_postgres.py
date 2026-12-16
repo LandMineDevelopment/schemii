@@ -10,8 +10,10 @@ from psycopg.errors import CheckViolation, ForeignKeyViolation, RestrictViolatio
 import pytest
 
 from schemii.common.auth.service import AuthService
+from schemii.common.connections.models import PostgresConnectionCreate
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POOL
-from schemii.common.connections.operations import TargetBinding
+from schemii.common.connections.operations import TargetBinding, TargetOperation
+from schemii.common.connections.policy import InternalOnlyConnectionTargetPolicy
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import ConnectionService
 from schemii.common.connections.store import ConnectionInUseError
@@ -28,8 +30,10 @@ from schemii.schemii.workspaces.postgres_store import PostgresWorkspaceRepositor
 from schemii.schemii.workspaces.store import (
     SnapshotLayoutError,
     WorkspaceConflictError,
+    WorkspaceLayoutGuard,
     WorkspaceLimitError,
     WorkspaceNotFoundError,
+    WorkspaceTarget,
 )
 from schemii.schemer.metadata.migrations import MIGRATION_PACKAGE as SCHEMER
 from schemii.schemoo.metadata.migrations import MIGRATION_PACKAGE as SCHEMOO
@@ -138,7 +142,7 @@ def test_reopen_preserves_exact_private_source_and_no_nested_checkout(managed):
 
 
 def test_idempotent_import_and_quota_serialization_across_workspace_kinds(managed):
-    connect, _, binding = managed
+    connect, profiles, binding = managed
     repository = PostgresWorkspaceRepository(
         connect, max_workspaces_per_owner=2, max_table_positions_per_owner=1
     )
@@ -146,29 +150,74 @@ def test_idempotent_import_and_quota_serialization_across_workspace_kinds(manage
         results = list(workers.map(lambda _: save(repository, binding), range(3)))
     assert len(set(item.id for item in results)) == 1
     saved = results[0]
-    pg = repository.create("author", WorkspaceCreateRecord())
+    connections = ConnectionService(
+        profiles,
+        (repository,),
+        target_policy=InternalOnlyConnectionTargetPolicy.from_hosts(
+            ("application-postgres",)
+        ),
+    )
+    connections.set_authority(AuthService(connect, enabled=True, setup_token="unused"))
+    profile = connections.create(
+        "author",
+        PostgresConnectionCreate(
+            name="Orders",
+            host="application-postgres",
+            database="demo",
+            username="reader",
+            password="unused",
+        ),
+    )
+    access = connections.for_product("schemii")
+    pg_binding = access.check_operation(
+        "author", profile.id, TargetOperation.INSPECT_CATALOG
+    )
+    pg = repository.create(
+        "author",
+        WorkspaceCreateRecord(
+            connection_owner_id=profile.owner_id,
+            connection_id=profile.id,
+            database=profile.database,
+            namespace="public",
+        ),
+        expected_connection_revision=profile.revision,
+    )
     with pytest.raises(WorkspaceLimitError):
         repository.create("author", WorkspaceCreateRecord())
     with pytest.raises(WorkspaceLimitError):
         save(repository, binding, document=catalog_json(binding, "e" * 64))
     assert save(repository, binding) == saved
     request = SchemiiWorkspaceLayoutUpdate(
-        expected_revision=1,
-        expected_connection_revision=1,
+        expected_revision=pg.revision,
+        expected_connection_revision=profile.revision,
         tables=[{"name": "orders", "x": 0, "y": 0}],
+    )
+
+    def authorize_layout(locked):
+        assert locked is not None
+        access.check_operation(
+            "author",
+            profile.id,
+            TargetOperation.INSPECT_CATALOG,
+            expected=pg_binding,
+            locked=locked,
+        )
+
+    guard = WorkspaceLayoutGuard(
+        target=WorkspaceTarget.from_workspace(pg), authorize=authorize_layout
     )
     repository.update_snapshot_layout(
         "author", saved.id, layout(), authorize=binding.require_current
     )
     with pytest.raises(WorkspaceLimitError):
-        repository.update_layout("author", pg.id, request)
+        repository.update_layout("author", pg.id, request, guard=guard)
     repository.update_snapshot_layout(
         "author",
         saved.id,
         layout().model_copy(update={"expected_revision": 2, "tables": ()}),
         authorize=binding.require_current,
     )
-    repository.update_layout("author", pg.id, request)
+    repository.update_layout("author", pg.id, request, guard=guard)
     with pytest.raises(WorkspaceLimitError):
         repository.update_snapshot_layout(
             "author", saved.id, layout(revision=3), authorize=binding.require_current
