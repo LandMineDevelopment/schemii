@@ -319,6 +319,51 @@ def get_workspace(
         raise _workspace_not_found(error) from error
 
 
+def _validate_layout_tables(
+    body: SchemiiWorkspaceLayoutUpdate, catalog: PostgresCatalog,
+) -> None:
+    """Check positions and display orders against the same live tables."""
+    live_tables = {table.name: table for table in catalog.tables}
+    unknown_tables = sorted(
+        table.name for table in body.tables if table.name not in live_tables
+    )
+    if unknown_tables:
+        raise ApiProblem(
+            422,
+            "table_not_found",
+            "Layout positions may reference only live PostgreSQL tables",
+            details={"tables": unknown_tables},
+        )
+
+    mismatches = []
+    for order in body.column_orders or ():
+        table = live_tables.get(order.name)
+        if table is None:
+            missing = []
+            unknown = order.columns
+        else:
+            expected = {column.name for column in table.columns}
+            supplied = set(order.columns)
+            missing = sorted(expected - supplied)
+            unknown = sorted(supplied - expected)
+            if not missing and not unknown:
+                continue
+        mismatches.append(
+            {
+                "table": order.name,
+                "missingColumns": missing,
+                "unknownColumns": unknown,
+            }
+        )
+    if mismatches:
+        raise ApiProblem(
+            422,
+            "column_order_mismatch",
+            "Custom display order must contain every live table column exactly once",
+            details={"tables": mismatches},
+        )
+
+
 @legacy_design_router.put(
     "/{workspace_id}/layout",
     response_model=SchemiiWorkspace,
@@ -334,20 +379,17 @@ def update_workspace_layout(
 
     try:
         workspace = _workspaces(request).get(principal.user_id, workspace_id)
-    except WorkspaceNotFoundError as error:
-        raise _workspace_not_found(error) from error
-    if workspace.revision != body.expected_revision:
-        raise _workspace_conflict(WorkspaceConflictError(workspace.revision))
-    if workspace.connection_id is None:
-        # TODO(schemii-local-layout): Validate positions against persisted
-        # desired-design object IDs once the design repository is implemented.
-        raise ApiProblem(
-            501,
-            "planned_capability",
-            "Local workspace layout requires the planned design repository",
-            details={"capability": "schemii.local-layout", "status": "planned"},
-        )
-    try:
+        if workspace.revision != body.expected_revision:
+            raise WorkspaceConflictError(workspace.revision)
+        if workspace.connection_id is None:
+            # TODO(schemii-local-layout): Validate positions against persisted
+            # desired-design object IDs once the design repository is implemented.
+            raise ApiProblem(
+                501,
+                "planned_capability",
+                "Local workspace layout requires the planned design repository",
+                details={"capability": "schemii.local-layout", "status": "planned"},
+            )
         with discovery_errors(), _connections(request).use_operation(
             principal.user_id,
             workspace.connection_id,
@@ -371,52 +413,7 @@ def update_workspace_layout(
             )
             _recheck_catalog_access(request, principal, target.binding)
             _require_workspace_target(workspace, target.binding, catalog.database, catalog.namespace)
-            live_tables = {table.name for table in catalog.tables}
-            unknown_tables = sorted(
-                table.name for table in body.tables if table.name not in live_tables
-            )
-            if unknown_tables:
-                raise ApiProblem(
-                    422,
-                    "table_not_found",
-                    "Layout positions may reference only live PostgreSQL tables",
-                    details={"tables": unknown_tables},
-                )
-            if body.column_orders is not None:
-                live_columns = {
-                    table.name: {column.name for column in table.columns}
-                    for table in catalog.tables
-                }
-                mismatches = []
-                for order in body.column_orders:
-                    expected = live_columns.get(order.name)
-                    if expected is None:
-                        mismatches.append(
-                            {
-                                "table": order.name,
-                                "missingColumns": [],
-                                "unknownColumns": order.columns,
-                            }
-                        )
-                        continue
-                    supplied = set(order.columns)
-                    missing = sorted(expected - supplied)
-                    unknown = sorted(supplied - expected)
-                    if missing or unknown:
-                        mismatches.append(
-                            {
-                                "table": order.name,
-                                "missingColumns": missing,
-                                "unknownColumns": unknown,
-                            }
-                        )
-                if mismatches:
-                    raise ApiProblem(
-                        422,
-                        "column_order_mismatch",
-                        "Custom display order must contain every live table column exactly once",
-                        details={"tables": mismatches},
-                    )
+            _validate_layout_tables(body, catalog)
             saved = _workspaces(request).update_layout(
                 principal.user_id, workspace_id, body,
                 guard=WorkspaceLayoutGuard(
