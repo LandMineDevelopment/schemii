@@ -205,6 +205,8 @@ test("session replacement cancels pending inventory, open, inspection and compar
     assert.equal(session.state.view, null);
     resolveRequest(late[operation]);
     await pending;
+    session.invalidateRead("changed");
+    await session.invalidateRead("verify");
     assert.equal(session.state.view, null);
     assert.equal(session.state.comparison, null);
     assert.deepEqual(session.state.profiles, []);

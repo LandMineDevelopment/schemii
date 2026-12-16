@@ -454,6 +454,7 @@ async function dataFixture(t) {
       if (state.run) return state.run();
       return Response.json({ readId: "read_1", expiresInSeconds: 120 });
     }
+    if (state.pendingDelivery) await state.pendingDelivery;
     if (url.includes("?offset=")) {
       const offset = url.includes("offset=50") ? 50 : 0;
       return Response.json({
@@ -573,6 +574,63 @@ test("the query stays local through editing, cancellation, browsing and guarded 
   assert.equal(get("sql-draft").value, "SELECT postgres_draft");
   assert.ok(requests.every(r => r.path.startsWith("/api/v1/schemii/snapshot-workspaces/saved_1/reads")));
 });
+
+for (const [event, action] of [["schemii:sessionchange", "next"], ["schemii:logout", "export"]]) {
+  const delivery = action === "next" ? "page" : "CSV";
+  test(`${event} retires a dirty query before dialog close and ignores a late ${delivery} response`, async t => {
+    const f = await dataFixture(t);
+    const { get, manager, requests } = f;
+    const dialog = get("snapshot-dialog");
+    // Native close events are queued. A vetoed reload leaves this page alive.
+    const close = t.mock.method(dialog, "close", () => { dialog.open = false; });
+    const download = t.mock.method(URL, "createObjectURL", () => "blob:local");
+    get("workspaces-dialog").open = true;
+    get("snapshot-cards").children[0].dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowRight" }));
+    get("snapshot-query").click();
+    edit(get("snapshot-sql"), "SELECT 'private'");
+    get("snapshot-run").click();
+    await settle();
+    assert.match(get("snapshot-grid").textContent, /first/);
+
+    let finish;
+    f.pendingDelivery = new Promise(resolve => { finish = resolve; });
+    f.csv = () => new Response("private", { headers: { "Content-Type": "text/csv" } });
+    get(`snapshot-${action}`).click();
+    const pending = requests.at(-1);
+    assert.match(pending.path, action === "next" ? /offset=50/ : /export\.csv$/);
+    assert.equal(pending.signal.aborted, false);
+    get("snapshot-close").click();
+    assert.match(f.confirm.title, /layout and query/);
+    get("confirm-dialog").open = true;
+    get("confirm-message").textContent = f.confirm.message;
+    const before = globalThis.fetch.mock.callCount();
+    window.dispatchEvent(new Event(event));
+    assert.equal(pending.signal.aborted, true);
+    assert.equal(requests.at(-1).method, "DELETE");
+    assert.match(requests.at(-1).path, /\/reads\/read_1$/);
+    assert.equal(requests.at(-1).signal.aborted, false);
+    assert.equal(manager.hasDraft, false);
+    assert.equal(manager.isOpen, false);
+    assert.equal(get("open-snapshots").hidden, true);
+    assert.equal(get("confirm-dialog").open, false);
+    assert.equal(get("snapshot-sql").value, "");
+    for (const id of ["confirm-message", "snapshot-data-title", "snapshot-grid", "snapshot-details", "snapshot-cards"]) {
+      assert.equal(get(id).textContent, "");
+    }
+
+    finish();
+    await f.confirm.callback();
+    dialog.dispatchEvent(new Event("close"));
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    await settle();
+    assert.equal(close.mock.callCount(), 1);
+    assert.equal(globalThis.fetch.mock.callCount(), before + 1);
+    assert.equal(download.mock.callCount(), 0);
+    assert.equal(get("snapshot-grid").textContent, "");
+    assert.equal(get("snapshot-list").childElementCount, 0);
+    assert.equal(get("sql-draft").value, "SELECT postgres_draft");
+  });
+}
 
 test("backgrounding clears rows and rechecks access without rerunning, including offline drafts, revocation and pagehide", async t => {
   const { get, index, manager, requests } = await dataFixture(t);
