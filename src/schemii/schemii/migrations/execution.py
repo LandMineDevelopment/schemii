@@ -11,7 +11,7 @@ from typing import Any, Callable
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
-from schemii.common.connections.service import ProductConnectionAccess
+from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.limit_events import (
     LimitEventNotice,
@@ -173,13 +173,17 @@ class MigrationExecutionCoordinator:
     ) -> ExecutionReservation:
         """Persist an idempotent receipt without performing target I/O."""
 
-        def authorize() -> None:
-            check_plan_target(self._connections, record, TargetOperation.MIGRATION_APPLY)
-
         if record.owner_id != owner_id:
             raise MigrationServiceError(404, "migration_plan_not_found", "Migration plan was not found")
         try:
-            authorize()
+            operation = TargetOperation.MIGRATION_APPLY
+            binding = check_plan_target(self._connections, record, operation)
+
+            def authorize(locked: LockedConnection | None) -> None:
+                self._connections.check_operation(
+                    owner_id, record.authority.connection_id, operation, expected=binding, locked=locked,
+                )
+
             return self._repository.reserve_execution(
                 owner_id,
                 record.plan.id,

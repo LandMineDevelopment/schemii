@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
-from schemii.common.connections.service import ProductConnectionAccess
+from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.limit_events import LimitEventRecorder
 from schemii.common.postgres import PostgresGateway
@@ -89,6 +89,7 @@ from .repository import (
     MigrationStorageUnavailableError,
     PlanAuthority,
     PlanRecord,
+    lock_migration_target,
 )
 
 
@@ -116,9 +117,15 @@ class _AuthorizedImport:
     binding: TargetBinding
 
     def create_import_baseline(self, **values: Any) -> None:
+        cursor = values["metadata_cursor"]
+        # Workspace creation already holds the target row. Read its complete
+        # identity on that transaction after the remaining workspace locks.
+        locked = None if cursor is None else lock_migration_target(
+            cursor, values.get("connection_owner_id") or values["owner_id"], values["connection_id"],
+        )
         self.connections.check_operation(
             values["owner_id"], values["connection_id"],
-            TargetOperation.INSPECT_CATALOG, expected=self.binding,
+            TargetOperation.INSPECT_CATALOG, expected=self.binding, locked=locked,
         )
         self.repository.create_import_baseline(**values)
 
@@ -381,7 +388,10 @@ class MigrationService:
         owner_id: str,
         workspace_id: str,
         request: MigrationPlanCreate,
+        *,
+        expected: TargetBinding | None = None,
     ) -> MigrationPlan:
+        """An assistant-supplied binding also requires AI read access throughout review."""
         workspace = self._workspace(owner_id, workspace_id)
         if (
             workspace.connection_id is None
@@ -436,10 +446,17 @@ class MigrationService:
         if (baseline.connection_owner_id or owner_id) != (workspace.connection_owner_id or owner_id):
             raise MigrationServiceError(409, "workspace_target_changed", "The workspace PostgreSQL identity differs from its baseline")
 
+        def check_assistant(locked: LockedConnection | None = None) -> None:
+            if expected is not None:
+                self._connections.check_operation(
+                    owner_id, workspace.connection_id, TargetOperation.AI_READ,
+                    expected=expected, locked=locked,
+                )
+
         operation = TargetOperation.MIGRATION_REVIEW
         try:
             with self._connections.use_operation(
-                owner_id, workspace.connection_id, operation, self._postgres,
+                owner_id, workspace.connection_id, operation, self._postgres, expected=expected,
             ) as target:
                 binding = target.binding
                 if (
@@ -451,6 +468,7 @@ class MigrationService:
                         "workspace_target_changed",
                         "The connection no longer targets the workspace database",
                     )
+                check_assistant()
                 catalog = self._postgres.introspect(target.connection, workspace.namespace)
                 if catalog.database != workspace.database or catalog.namespace != workspace.namespace:
                     raise TargetChangedError()
@@ -458,6 +476,7 @@ class MigrationService:
                 self._connections.check_operation(
                     owner_id, workspace.connection_id, operation, expected=binding,
                 )
+                check_assistant()
         except TARGET_ERRORS as error:
             raise migration_target_error(error) from error
         except PostgresGatewayError as error:
@@ -500,6 +519,7 @@ class MigrationService:
                 with self._connections.use_operation(
                     owner_id, workspace.connection_id, operation, self._postgres, expected=binding,
                 ) as target:
+                    check_assistant()
                     emptiness = self._postgres.table_emptiness(
                         target.connection,
                         workspace.namespace,
@@ -517,6 +537,7 @@ class MigrationService:
                         self._connections.check_operation(
                             owner_id, workspace.connection_id, operation, expected=binding,
                         )
+                        check_assistant()
                         rebuild_blockers = self._postgres.table_column_rebuild_blockers(
                             target.connection,
                             workspace.namespace,
@@ -621,7 +642,7 @@ class MigrationService:
         if choices:
             raise MigrationServiceError(409, "column_conversion_changed", "A selected column no longer requires conversion. Refresh the review.")
 
-        conversions = self._validate_conversions(pending_conversions, binding)
+        conversions = self._validate_conversions(pending_conversions, binding, check_assistant)
         conversion_blockers = [
             MigrationWarning(
                 code="column_type_conversion_invalid", message=review.validation_error,
@@ -764,12 +785,14 @@ class MigrationService:
             expires_at=now + self._plan_ttl,
         )
 
-        def authorize_review() -> None:
+        def authorize_review(locked: LockedConnection | None = None) -> None:
             self._connections.check_operation(
-                owner_id, binding.identity.profile_id, operation, expected=binding,
+                owner_id, binding.identity.profile_id, operation, expected=binding, locked=locked,
             )
+            check_assistant(locked)
 
         try:
+            check_assistant()
             stored = self._repository.create_plan(
                 PlanRecord(
                     owner_id=owner_id,
@@ -807,6 +830,7 @@ class MigrationService:
         self,
         pending: list[CompiledConversion],
         binding: TargetBinding,
+        check_assistant: Callable[[], None],
     ) -> dict[str, CompiledConversion]:
         if not pending:
             return {}
@@ -831,6 +855,7 @@ class MigrationService:
                                 409, "workspace_target_changed", "The workspace PostgreSQL identity changed",
                             )
                         binding.require_current(current)
+                    check_assistant()
                     compiled.review.validation_error = self._postgres.validate_column_conversion(
                         target.connection, compiled.validation_sql, batch=batch,
                     )
@@ -925,9 +950,9 @@ class MigrationService:
                 "Workspace target changed after review",
             )
 
-        def authorize_drift() -> None:
+        def authorize_drift(locked: LockedConnection | None = None) -> None:
             self._connections.check_operation(
-                owner_id, record.authority.connection_id, operation, expected=binding,
+                owner_id, record.authority.connection_id, operation, expected=binding, locked=locked,
             )
 
         try:

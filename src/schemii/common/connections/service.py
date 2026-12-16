@@ -6,6 +6,7 @@ import builtins
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterator, Protocol, runtime_checkable
 
 from schemii.common.backends import BackendRegistry, BackendUnavailableError, TargetIdentity
@@ -369,6 +370,14 @@ class ConnectionService:
             self._repository.delete(owner_id, connection_id, expected_revision)
 
 
+@dataclass(frozen=True)
+class LockedConnection:
+    """Profile and cursor owned by the same metadata write transaction."""
+
+    cursor: Any
+    profile: PostgresConnectionProfile
+
+
 class ProductConnectionAccess:
     """Resolve an actor's private or explicitly role-managed database identity.
 
@@ -386,15 +395,16 @@ class ProductConnectionAccess:
         auth = self._connections._auth
         return auth is not None and auth.enabled
 
+    def _required_capabilities(self) -> tuple[str, ...]:
+        access = f"{self.product}:access"
+        return (access, "schemer:author") if self.product == "schemer" else (access,)
+
     def _authority(self, actor_id: str, authority: Any = None) -> Any | None:
         auth = self._connections._auth if authority is None else authority
         if auth is None or not auth.enabled:
             return None
         capabilities = set(auth.capabilities(actor_id))
-        required = {f"{self.product}:access"}
-        if self.product == "schemer":
-            required.add("schemer:author")
-        if not required.issubset(capabilities):
+        if not capabilities.issuperset(self._required_capabilities()):
             raise ConnectionNotFoundError("PostgreSQL connection was not found")
         return auth
 
@@ -420,12 +430,40 @@ class ProductConnectionAccess:
             raise ConnectionNotFoundError("PostgreSQL connection was not found")
         return profile.model_copy(update={"owner_id": owner_id})
 
+    def _locked_profile(
+        self, actor_id: str, connection_id: str, locked: LockedConnection,
+    ) -> PostgresConnectionProfile:
+        """Hold the current account and qualifying role through the caller's write."""
+        profile = locked.profile
+        auth = self._connections._auth
+        if profile.id != connection_id:
+            raise ConnectionNotFoundError("PostgreSQL connection was not found")
+        if profile.ownership == "user" and profile.owner_id == actor_id:
+            if auth is None or not auth.enabled or all(
+                auth.lock_capability(locked.cursor, actor_id, capability)
+                for capability in self._required_capabilities()
+            ):
+                return profile
+        elif (
+            profile.ownership == "schemii"
+            and profile.owner_id == SCHEMII_CONNECTION_OWNER_ID
+            and profile.owner_id != actor_id
+            and auth is not None and auth.enabled
+            and auth.lock_authoring_grant(locked.cursor, actor_id, connection_id, self.product)
+        ):
+            return profile
+        raise ConnectionNotFoundError("PostgreSQL connection was not found")
+
     def check_operation(
         self, actor_id: str, connection_id: str, operation: TargetOperation,
-        *, expected: TargetBinding | None = None,
+        *, expected: TargetBinding | None = None, locked: LockedConnection | None = None,
     ) -> TargetBinding:
-        """Fresh grant, policy and identity check without a lock or credentials."""
-        profile = self.get(actor_id, connection_id)
+        """Recheck grant, policy and identity, joining a caller's transaction if supplied."""
+        profile = (
+            self.get(actor_id, connection_id)
+            if locked is None
+            else self._locked_profile(actor_id, connection_id, locked)
+        )
         return self._connections.check_profile_operation(
             actor_id, self.product, profile, operation, expected=expected,
         )

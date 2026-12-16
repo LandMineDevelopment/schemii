@@ -1,0 +1,347 @@
+"""Post-lock target checks must use the metadata writer's only checkout."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from schemii.common.auth.service import AuthService
+from schemii.common.backends import BackendRegistry
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POOL
+from schemii.common.connections.operations import TargetOperation
+from schemii.common.connections.service import LockedConnection
+from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.schemii.designs.models import SchemiiDesignReplace
+from schemii.schemii.designs.store import InMemoryDesignRepository
+from schemii.schemii.migrations.models import (
+    MigrationDriftResolutionRequest,
+    MigrationExecutionCreate,
+    MigrationPlanCreate,
+)
+from schemii.schemii.migrations.repository import (
+    InMemoryMigrationRepository,
+    PostgresMigrationRepository,
+)
+from schemii.schemii.migrations.service import MigrationService, MigrationServiceError
+from schemii.schemii.workspaces.models import WorkspaceCreateRecord
+from schemii.schemii.workspaces.postgres_store import PostgresWorkspaceRepository
+from schemii.schemii.workspaces.store import InMemoryWorkspaceRepository
+from tests.test_migration_drift_resolution import _catalog
+from tests.test_schemii_managed_background_connections import _user
+from tests.test_workspace_import_transactions import _MetadataConnection, _MetadataState
+from tests.test_workspace_operations import VersionedAdapter, workspace_connections
+
+
+ACTOR = "author"
+CONNECTION = "pg_" + "1" * 32
+
+
+def import_workspace(service, actor, profile):
+    binding = service._connections.check_operation(
+        actor, profile.id, TargetOperation.INSPECT_CATALOG
+    )
+    return service.create_import_workspace(
+        actor,
+        WorkspaceCreateRecord(
+            connection_owner_id=profile.owner_id,
+            connection_id=profile.id,
+            database=profile.database,
+            namespace="public",
+        ),
+        binding,
+        _catalog("text"),
+    )
+
+
+def review(service, actor, workspace, revision, *, expected=None):
+    return service.create_plan(
+        actor,
+        workspace.id,
+        MigrationPlanCreate(
+            expected_workspace_revision=workspace.revision,
+            expected_design_revision=revision,
+        ),
+        expected=expected,
+    )
+
+
+def resolve_conflict(service, actor, workspace):
+    design = service._designs.get(actor, workspace.id)
+    desired = design.content.model_copy(deep=True)
+    desired.tables[0].columns[0].data_type = "character varying(80)"
+    edited = service._designs.replace(
+        actor,
+        workspace.id,
+        SchemiiDesignReplace(expected_design_revision=design.revision, content=desired),
+    )
+    service._postgres.introspect.return_value = _catalog("character varying(40)")
+    blocked = review(service, actor, workspace, edited.revision)
+    assert blocked.status == "blocked" and blocked.conflicts
+    return service.resolve_drift(
+        actor,
+        blocked.id,
+        MigrationDriftResolutionRequest(
+            expected_design_revision=edited.revision,
+            review_digest=blocked.review_digest,
+            resolutions=[
+                {"conflict_id": item.id, "resolution": "pull_live"}
+                for item in blocked.conflicts
+            ],
+        ),
+    )
+
+
+def _service(managed):
+    owner = POOL if managed else ACTOR
+    connections = workspace_connections(owner, CONNECTION, "demo")
+    connections.backends = BackendRegistry({"postgresql": VersionedAdapter})
+    auth = AuthService(enabled=True, setup_token="unused")
+    connections.set_authority(auth)
+    with auth.store.transaction(write=True) as state:
+        state["users"][ACTOR] = _user(ACTOR)
+        state["roles"]["author"] = dict(
+            id="author",
+            name="Author",
+            capabilities=["schemii:access"],
+            user_ids=[ACTOR],
+            connections=[
+                dict(owner_id=POOL, connection_id=CONNECTION, allow_authoring=True)
+            ]
+            if managed
+            else [],
+        )
+    designs = InMemoryDesignRepository()
+    service = MigrationService(
+        connection_access=connections.for_product("schemii"),
+        postgres=Mock(),
+        repository=InMemoryMigrationRepository(designs),
+        workspaces=InMemoryWorkspaceRepository(designs=designs),
+        designs=designs,
+    )
+    service._postgres.introspect.return_value = _catalog("text")
+    return service, connections.get(owner, CONNECTION)
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_unauthenticated_mode_allows_only_the_actors_private_profile(managed):
+    service, profile = _service(managed)
+    access = service._connections
+    expected = access.check_operation(
+        ACTOR, CONNECTION, TargetOperation.INSPECT_CATALOG
+    )
+    access._connections.set_authority(AuthService(enabled=False))
+    locked = LockedConnection(Mock(), profile)
+
+    def recheck():
+        return access.check_operation(
+            ACTOR,
+            CONNECTION,
+            TargetOperation.INSPECT_CATALOG,
+            expected=expected,
+            locked=locked,
+        )
+
+    if managed:
+        with pytest.raises(ConnectionNotFoundError):
+            recheck()
+    else:
+        assert recheck() == expected
+    locked.cursor.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "stage,managed,change,error",
+    [
+        (stage, managed, change, error)
+        for stage in ("import", "plan", "reserve", "drift")
+        for managed, change, error in (
+            (False, "disabled", "connection_not_found"),
+            (True, "revoked", "connection_not_found"),
+            (True, "role", "connection_changed"),
+            (False, "generation", "connection_changed"),
+        )
+    ]
+    + [("plan", True, "ai_read", "target_operation_unsupported")],
+)
+def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change, error):
+    service, profile = _service(managed)
+    memory = service._repository
+    connection = _MetadataConnection(_MetadataState())
+    cursor = connection.cursor()
+    execute = cursor.execute
+    row = profile.model_dump(exclude={"credential_stored"})
+    row["database_name"] = row.pop("database")
+    if change == "role":
+        row["username"] = "other_role"
+    locks = []
+
+    def query(sql, params=()):
+        execute(sql, params)
+        statement = connection.statements[-1]
+        if "FROM metadata.postgres_connections" in statement:
+            assert "FOR UPDATE" in statement
+            assert params == (profile.owner_id, CONNECTION)
+            cursor._row = row
+            if not locks:
+                locks.append("profile")
+        elif "FROM schemii.workspaces" in statement and "FOR UPDATE" in statement:
+            locks.append("workspace")
+            cursor._row = {"id": params[1]}
+            if change == "ai_read":
+                _disable_ai(monkeypatch)
+        elif "FROM metadata.users" in statement and "FOR UPDATE" in statement:
+            locks.append("owner")
+        elif statement.startswith("SELECT workspace_id, connection_owner_id"):
+            record = memory.get_plan(*params)
+            cursor._row = dict(
+                workspace_id=record.plan.workspace_id,
+                connection_owner_id=profile.owner_id,
+                connection_id=CONNECTION,
+            )
+        elif "FROM schemii.migration_plans" in statement and "FOR UPDATE" in statement:
+            locks.append("plan")
+            record = memory.get_plan(*params)
+            cursor._row = dict(
+                owner_id=ACTOR,
+                baseline_id=record.baseline_id,
+                status=record.plan.status,
+                review_document=record.plan.model_dump_json(),
+                authority_document=durable._authority_document(record.authority),
+            )
+        elif "FROM schemii.workspace_designs" in statement:
+            cursor._row = {"revision": service._designs.get(*params).revision}
+        elif "FROM schemii.workspace_design_history_state" in statement:
+            locks.append("history")
+        elif "metadata.auth_accounts" in statement:
+            if locks[-1] != "grant":
+                locks.append("grant")
+            assert "FOR SHARE" in statement and "NOT a.disabled" in statement
+            assert ACTOR in params and "schemii:access" in params
+            if managed:
+                assert (
+                    "g.allow_authoring" in statement and "r.id=g.role_id" in statement
+                )
+                assert POOL in params and CONNECTION in params
+            if change == "generation":
+                monkeypatch.setattr(VersionedAdapter, "generation", 2)
+            cursor._row = None if change in {"disabled", "revoked"} else {"ok": 1}
+
+    cursor.execute = query
+
+    def acquire():
+        assert not connection.closed
+        # All preflight reads succeeded. No fresh checkout is available while writing.
+        monkeypatch.setattr(
+            service._connections, "get", lambda *_: pytest.fail("nested checkout")
+        )
+        return connection
+
+    durable = PostgresMigrationRepository(acquire)
+    if stage == "import":
+        service._workspaces = PostgresWorkspaceRepository(acquire)
+    else:
+        workspace = import_workspace(service, ACTOR, profile)
+        method = {
+            "plan": "create_plan",
+            "reserve": "reserve_execution",
+            "drift": "reconcile_drift",
+        }[stage]
+        monkeypatch.setattr(memory, method, getattr(durable, method))
+
+    with pytest.raises(MigrationServiceError) as denied:
+        if stage == "import":
+            import_workspace(service, ACTOR, profile)
+        elif stage == "plan":
+            expected = (
+                service._connections.check_operation(
+                    ACTOR, CONNECTION, TargetOperation.AI_READ
+                )
+                if change == "ai_read"
+                else None
+            )
+            review(service, ACTOR, workspace, 1, expected=expected)
+        elif stage == "reserve":
+            plan = review(service, ACTOR, workspace, 1)
+            service.create_execution(
+                ACTOR,
+                plan.id,
+                MigrationExecutionCreate(review_digest=plan.review_digest),
+            )
+        else:
+            resolve_conflict(service, ACTOR, workspace)
+    assert denied.value.code == error
+    assert (
+        locks
+        == {
+            "import": ["profile", "owner", "grant"],
+            "plan": ["profile", "workspace", "grant"],
+            "reserve": ["profile", "workspace", "plan", "grant"],
+            "drift": ["profile", "workspace", "plan", "history", "grant"],
+        }[stage]
+    )
+    assert connection.closed and connection.rollbacks == 1 and connection.commits == 0
+    assert not connection.state.pending and not connection.state.durable
+    assert not any(
+        "INSERT INTO schemii.migration_plans" in sql for sql in connection.statements
+    )
+
+
+def _disable_ai(monkeypatch):
+    monkeypatch.setattr(
+        VersionedAdapter,
+        "operations",
+        VersionedAdapter.operations - {TargetOperation.AI_READ},
+    )
+
+
+@pytest.mark.parametrize("change", ["before_lookup", "generation", "ai_read"])
+def test_assistant_review_rechecks_after_credential_wait(monkeypatch, change):
+    service, profile = _service(managed=True)
+    workspace = import_workspace(service, ACTOR, profile)
+    expected = service._connections.check_operation(
+        ACTOR, profile.id, TargetOperation.AI_READ
+    )
+    repository = service._connections._connections._repository
+    resolve = repository.resolve
+    if change == "before_lookup":
+        monkeypatch.setattr(VersionedAdapter, "generation", 2)
+
+    def change_during_wait(*args):
+        if change == "before_lookup":
+            pytest.fail("stale assistant evidence reached credential resolution")
+        resolved = resolve(*args)
+        if change == "generation":
+            monkeypatch.setattr(VersionedAdapter, "generation", 2)
+        else:
+            _disable_ai(monkeypatch)
+        return resolved
+
+    monkeypatch.setattr(repository, "resolve", change_during_wait)
+    with pytest.raises(MigrationServiceError) as denied:
+        review(service, ACTOR, workspace, 1, expected=expected)
+    assert denied.value.code == (
+        "connection_changed" if change != "ai_read" else "target_operation_unsupported"
+    )
+    service._postgres.introspect.assert_not_called()
+    if change == "ai_read":
+        assert review(service, ACTOR, workspace, 1).status == "reviewable"
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_assistant_review_preserves_the_resolved_binding(managed):
+    service, profile = _service(managed)
+    workspace = import_workspace(service, ACTOR, profile)
+    resolution = resolve_conflict(service, ACTOR, workspace)
+    expected = service._connections.check_operation(
+        ACTOR, profile.id, TargetOperation.AI_READ
+    )
+    plan = review(
+        service, ACTOR, workspace, resolution.design_revision, expected=expected
+    )
+    assert (
+        service._repository.get_plan(ACTOR, plan.id).authority.target_binding
+        == expected
+    )
+    receipt = service.create_execution(
+        ACTOR, plan.id, MigrationExecutionCreate(review_digest=plan.review_digest)
+    )
+    assert receipt.status == "reserved"

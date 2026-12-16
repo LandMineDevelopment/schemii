@@ -743,6 +743,24 @@ def _conversion_review(
     return service, request
 
 
+def test_assistant_review_rechecks_ai_read_between_conversion_probes(monkeypatch):
+    access = _connections()
+    expected = access.check_operation(OWNER_ID, CONNECTION_ID, TargetOperation.AI_READ)
+    gateway = MagicMock()
+    service, request = _conversion_review(monkeypatch, access, gateway)
+
+    def disable_ai(*_args, **_kwargs):
+        monkeypatch.setattr(PostgresAdapter, "operations", PostgresAdapter.operations - {TargetOperation.AI_READ})
+        return None
+
+    gateway.validate_column_conversion.side_effect = disable_ai
+    with pytest.raises(MigrationServiceError) as denied:
+        service.create_plan(OWNER_ID, WORKSPACE_ID, request, expected=expected)
+    assert denied.value.code == "target_operation_unsupported"
+    gateway.validate_column_conversion.assert_called_once()
+    assert not service._repository._plans
+
+
 @pytest.mark.parametrize("failure", [None, "revision", "owner", "revoked", "rollback"])
 def test_review_reuses_conversion_connection_but_rechecks_authority_and_rolls_back(
     monkeypatch: pytest.MonkeyPatch, failure: str | None,

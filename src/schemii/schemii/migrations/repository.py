@@ -24,6 +24,8 @@ from pydantic import TypeAdapter
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
+from schemii.common.connections.postgres_store import PostgresConnectionRepository
+from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.postgres.models import PostgresCatalog
 from schemii.schemii.designs.history_retention import prune_postgres_history
@@ -50,6 +52,7 @@ from .models import (
 
 
 _BINDING = TypeAdapter(TargetBinding)
+TargetCheck = Callable[[LockedConnection | None], None]
 
 
 class MigrationRepositoryError(RuntimeError):
@@ -303,7 +306,7 @@ class MigrationRepository(Protocol):
     ) -> BaselineRecord: ...
 
     def create_plan(
-        self, record: PlanRecord, *, authorize: Callable[[], None] | None = None
+        self, record: PlanRecord, *, authorize: TargetCheck | None = None
     ) -> MigrationPlan: ...
     def get_plan(self, owner_id: str, plan_id: str) -> PlanRecord: ...
     def reserve_execution(
@@ -315,7 +318,7 @@ class MigrationRepository(Protocol):
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
-        authorize: Callable[[], None] | None = None,
+        authorize: TargetCheck | None = None,
     ) -> ExecutionReservation: ...
     def claim_next_execution(
         self,
@@ -367,7 +370,7 @@ class MigrationRepository(Protocol):
         resolved_content: SchemiiDesignContent,
         live_content: SchemiiDesignContent,
         resolutions: list[dict[str, str]],
-        authorize: Callable[[], None] | None = None,
+        authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution: ...
 
 
@@ -485,7 +488,7 @@ class InMemoryMigrationRepository:
         )
 
     def create_plan(
-        self, record: PlanRecord, *, authorize: Callable[[], None] | None = None
+        self, record: PlanRecord, *, authorize: TargetCheck | None = None
     ) -> MigrationPlan:
         if self._workspace_claim_guard is None:
             return self._create_plan_locked(record, authorize)
@@ -493,11 +496,11 @@ class InMemoryMigrationRepository:
             return self._create_plan_locked(record, authorize)
 
     def _create_plan_locked(
-        self, record: PlanRecord, authorize: Callable[[], None] | None
+        self, record: PlanRecord, authorize: TargetCheck | None
     ) -> MigrationPlan:
         with self._lock:
             if authorize is not None:
-                authorize()
+                authorize(None)
             if any(
                 candidate_owner == record.owner_id
                 and candidate.execution.workspace_id == record.plan.workspace_id
@@ -537,7 +540,7 @@ class InMemoryMigrationRepository:
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
-        authorize: Callable[[], None] | None = None,
+        authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._lock:
             record = self.get_plan(owner_id, plan_id)
@@ -572,7 +575,7 @@ class InMemoryMigrationRepository:
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
-        authorize: Callable[[], None] | None = None,
+        authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._lock:
             record = self.get_plan(owner_id, plan_id)
@@ -584,7 +587,7 @@ class InMemoryMigrationRepository:
                 confirm_external_changes=confirm_external_changes,
             )
             if authorize is not None:
-                authorize()
+                authorize(None)
             existing_id = self._execution_by_plan.get((owner_id, plan_id))
             if existing_id:
                 return ExecutionReservation(
@@ -888,7 +891,7 @@ class InMemoryMigrationRepository:
         resolved_content: SchemiiDesignContent,
         live_content: SchemiiDesignContent,
         resolutions: list[dict[str, str]],
-        authorize: Callable[[], None] | None = None,
+        authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution:
         if self._workspace_claim_guard is None:
             return self._reconcile_drift_locked(
@@ -919,7 +922,7 @@ class InMemoryMigrationRepository:
         resolved_content: SchemiiDesignContent,
         live_content: SchemiiDesignContent,
         resolutions: list[dict[str, str]],
-        authorize: Callable[[], None] | None = None,
+        authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution:
         with self._lock:
             if any(
@@ -933,7 +936,7 @@ class InMemoryMigrationRepository:
                     "Finish or reconcile the current migration execution before resolving drift",
                 )
             if authorize is not None:
-                authorize()
+                authorize(None)
             design = self._designs.replace(
                 record.owner_id,
                 record.plan.workspace_id,
@@ -976,6 +979,22 @@ class InMemoryMigrationRepository:
                 incorporated_external_changes=record.plan.external_changes,
                 created_at=_now(),
             )
+
+
+def lock_migration_target(cursor: Any, owner_id: str, connection_id: str) -> LockedConnection:
+    """Pin the profile before workspace locks. Grants are checked after all waits."""
+    cursor.execute(
+        "SELECT * FROM metadata.postgres_connections WHERE owner_id = %s AND id = %s FOR UPDATE",
+        (owner_id, connection_id),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise MigrationConflictError(
+            "workspace_target_changed",
+            "The migration target connection no longer exists",
+        )
+    profile = PostgresConnectionRepository.profile_from_row(dict(row, credential_stored=False))
+    return LockedConnection(cursor, profile)
 
 
 class PostgresMigrationRepository:
@@ -1071,12 +1090,16 @@ class PostgresMigrationRepository:
         return self.create_baseline(**values)
 
     def create_plan(
-        self, record: PlanRecord, *, authorize: Callable[[], None] | None = None
+        self, record: PlanRecord, *, authorize: TargetCheck | None = None
     ) -> MigrationPlan:
         review = record.plan.model_dump(mode="json", by_alias=False)
         authority = self._authority_document(record.authority)
         with self._transaction() as connection:
             with connection.cursor() as cursor:
+                target = lock_migration_target(
+                    cursor, record.authority.connection_owner_id or record.owner_id,
+                    record.authority.connection_id,
+                )
                 cursor.execute(
                     """
                     SELECT id
@@ -1115,7 +1138,7 @@ class PostgresMigrationRepository:
                     (record.owner_id, record.plan.created_at),
                 )
                 if authorize is not None:
-                    authorize()
+                    authorize(target)
                 cursor.execute(
                     """
                     INSERT INTO schemii.migration_plans (
@@ -1182,7 +1205,7 @@ class PostgresMigrationRepository:
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
-        authorize: Callable[[], None] | None = None,
+        authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
@@ -1193,15 +1216,9 @@ class PostgresMigrationRepository:
                 authority_row = cursor.fetchone()
                 if authority_row is None:
                     raise MigrationNotFoundError("Migration plan was not found")
-                cursor.execute(
-                    "SELECT id FROM metadata.postgres_connections WHERE owner_id = %s AND id = %s FOR UPDATE",
-                    (authority_row["connection_owner_id"], authority_row["connection_id"]),
+                target = lock_migration_target(
+                    cursor, authority_row["connection_owner_id"], authority_row["connection_id"],
                 )
-                if cursor.fetchone() is None:
-                    raise MigrationConflictError(
-                        "workspace_target_changed",
-                        "The migration target connection no longer exists",
-                    )
                 cursor.execute(
                     "SELECT id FROM schemii.workspaces WHERE owner_id = %s AND id = %s FOR UPDATE",
                     (owner_id, authority_row["workspace_id"]),
@@ -1228,7 +1245,7 @@ class PostgresMigrationRepository:
                 )
                 existing = cursor.fetchone()
                 if authorize is not None:
-                    authorize()
+                    authorize(target)
                 if existing:
                     return ExecutionReservation(
                         record=self._execution(cursor, existing),
@@ -1639,7 +1656,7 @@ class PostgresMigrationRepository:
         resolved_content: SchemiiDesignContent,
         live_content: SchemiiDesignContent,
         resolutions: list[dict[str, str]],
-        authorize: Callable[[], None] | None = None,
+        authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution:
         serialized = self._json_dump(authored_content_document(resolved_content))
         fingerprint = design_fingerprint(resolved_content)
@@ -1648,20 +1665,10 @@ class PostgresMigrationRepository:
                 # Match execution reservation's lock order so target changes,
                 # workspace lifecycle changes, and drift resolution cannot
                 # cross after their respective authority checks.
-                cursor.execute(
-                    """
-                    SELECT id
-                    FROM metadata.postgres_connections
-                    WHERE owner_id = %s AND id = %s
-                    FOR UPDATE
-                    """,
-                    (record.authority.connection_owner_id or record.owner_id, record.authority.connection_id),
+                target = lock_migration_target(
+                    cursor, record.authority.connection_owner_id or record.owner_id,
+                    record.authority.connection_id,
                 )
-                if cursor.fetchone() is None:
-                    raise MigrationConflictError(
-                        "workspace_target_changed",
-                        "The migration target connection no longer exists",
-                    )
                 cursor.execute(
                     """
                     SELECT id
@@ -1711,7 +1718,7 @@ class PostgresMigrationRepository:
                 )
                 history_state = cursor.fetchone()
                 if authorize is not None:
-                    authorize()
+                    authorize(target)
                 if history_state is None:
                     current_content = SchemiiDesignContent.model_validate(
                         self._json_load(design_row["content"])
