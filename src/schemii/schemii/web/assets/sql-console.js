@@ -486,11 +486,13 @@ export function createSqlConsole({
       if (!writeDrafts(pendingKey, remaining, activeQueryId) && remaining.length) {
         storePendingSubset(pendingKey, remaining, restoredDrafts(before));
       }
-      // A close or a smaller pending edit can make room for an existing
-      // edit that failed above. Reconcile once, without another merge loop.
+      // A smaller pending copy can free enough space for the entire workspace,
+      // including edits that no longer fit in the pending copy. Retry once.
       if (before && (storedValue(pendingKey)?.length ?? 0) < before.length) {
-        if (pendingQueryIds.size) syncExistingDrafts(key);
-        else writeDrafts(key, queries, activeQueryId);
+        if (writeDrafts(key, queries, activeQueryId)) {
+          pendingQueryIds.clear();
+          if (remaining.length) writeDrafts(pendingKey, [], activeQueryId);
+        } else if (remaining.length) syncExistingDrafts(key);
       }
     }
     if (wasUnsaved !== unsavedDrafts.has(key)) updateEditor();

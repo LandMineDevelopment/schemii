@@ -297,7 +297,7 @@ function boundedDraftStorage() {
   };
   return {
     saved, storage, tabs, pending,
-    fill() { limit = size() + 8; },
+    fill() { limit = size() + 8; return limit; },
     free() { limit = Infinity; },
   };
 }
@@ -387,6 +387,82 @@ test("bounded storage uses space freed by closing a pending link for an existing
     assert.deepEqual(f.submissions, []);
   });
 });
+
+test("bounded storage merges a growing pending survivor when its sibling closes", async t => {
+  const store = boundedDraftStorage();
+  const { storage, pending, tabs, saved } = store;
+  const first = { ...link, sql: "SELECT 1".padEnd(75, " ") };
+  const edited = "SELECT 22".padEnd(174, " ");
+  await t.test("the full merge fits after the first link closes", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link: first });
+    f.console.receiveLinkedDraft({ ...link, sql: "SELECT 2" });
+    const held = JSON.parse(storage.get(pending)).queries;
+    assert.deepEqual(held.map(query => query.sql), [first.sql, "SELECT 2"]);
+    const limit = store.fill();
+    f.open(destination);
+    f.type(edited);
+    f.poll();
+    const writes = t.mock.method(storage, "set");
+    f.queryTabs.querySelectorAll("button").find(node => node.attributes["aria-label"] === "Close Linked query").click();
+    const merges = writes.mock.calls.filter(call => call.arguments[0] === tabs);
+    const required = tabs.length + merges[0].arguments[1].length;
+    t.diagnostic(`Merged tabs require ${required} characters with ${limit} available after closing`);
+    assert.ok(required <= limit);
+    assert.equal(f.draft.value, edited);
+    assert.equal(f.tabs().length, 2);
+    assert.equal(merges.length, 2);
+    assert.equal(storage.has(pending), false);
+    assert.doesNotMatch(f.editorStatus.textContent, /lost|reload/i);
+  });
+  await t.test("immediate reload without further edits or increased quota", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.open(destination);
+    assert.equal(f.draft.value, edited);
+    assert.deepEqual(JSON.parse(storage.get(tabs)).queries.map(query => query.sql), [saved.sql, edited]);
+    f.open(other);
+    assert.equal(f.draft.value, "");
+    assert.deepEqual(f.submissions, []);
+  });
+});
+
+for (const fits of [true, false]) {
+  test(`bounded storage ${fits ? "merges" : "keeps"} two surviving links after one retry`, async t => {
+    const store = boundedDraftStorage();
+    const { storage, pending, tabs, saved } = store;
+    const first = { ...link, sql: "SELECT 1".padEnd(fits ? 580 : 8, " ") };
+    const survivors = ["SELECT 2", "SELECT 3"];
+    const expected = [saved.sql, ...survivors];
+    await t.test("the pending copy stays until a complete write", t => {
+      const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link: first });
+      for (const sql of survivors) f.console.receiveLinkedDraft({ ...link, sql });
+      store.fill();
+      f.open(destination);
+      const writes = t.mock.method(storage, "set");
+      const atRemoval = [];
+      t.mock.method(storage, "delete", key => {
+        if (key === pending) atRemoval.push(JSON.parse(storage.get(tabs)).queries.map(query => query.sql));
+        return Map.prototype.delete.call(storage, key);
+      });
+      f.queryTabs.querySelectorAll("button").find(node => node.attributes["aria-label"] === "Close Linked query").click();
+      assert.equal(writes.mock.calls.filter(call => call.arguments[0] === tabs).length, 2);
+      assert.deepEqual(atRemoval, fits ? [expected] : []);
+      assert.equal(storage.has(pending), !fits);
+      if (!fits) {
+        assert.deepEqual(JSON.parse(storage.get(pending)).queries.map(query => query.sql), survivors);
+        assert.match(f.editorStatus.textContent, /copy.*before reloading/i);
+      }
+    });
+    await t.test("reload restores only surviving tabs in order", t => {
+      store.free();
+      const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+      f.open(destination);
+      assert.equal(f.tabs().length, expected.length);
+      assert.deepEqual(JSON.parse(storage.get(tabs)).queries.map(query => query.sql), expected);
+      assert.equal(storage.has(pending), false);
+      assert.deepEqual(f.submissions, []);
+    });
+  });
+}
 
 test("bounded storage retries the existing edit when one pending sibling remains", t => {
   const store = boundedDraftStorage();
