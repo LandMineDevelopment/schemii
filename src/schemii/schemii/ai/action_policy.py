@@ -70,6 +70,14 @@ def read_capabilities(action):
     return tuple(dict.fromkeys(origins))
 
 
+def historical_operation(operation):
+    # Older application receipts persisted entire inventories. Never expose
+    # those copies through history, progress, or delayed approval responses.
+    if operation.kind == "app_action" and {"connections", "workspaces"}.intersection(operation.result_summary or {}):
+        return operation.model_copy(update={"result_summary": None})
+    return operation
+
+
 def operation_receipt(operation):
     policy = ACTION_POLICIES[operation.kind]
     return {"operationId": operation.id, "kind": operation.kind, "status": operation.status,

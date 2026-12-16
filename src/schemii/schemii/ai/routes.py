@@ -31,6 +31,7 @@ from .models import (
     SchemiiTurn,
 )
 from .repository import AiCapacityError, AiConflictError, AiNotFoundError
+from .action_policy import historical_operation
 from .service import AiService, AiServiceError
 
 router = APIRouter(tags=["schemii-assistant"])
@@ -52,8 +53,8 @@ def continue_turn(chat_id: str, tasks: BackgroundTasks, request: Request, princi
     if turn is not None:
         tasks.add_task(_service(request).run_turn, principal.user_id, chat_id, turn.id)
     return {"resumed": turn is not None}
-def _call(function, *args):
-    try: return function(*args)
+def _call(function, *args, **kwargs):
+    try: return function(*args, **kwargs)
     except AiNotFoundError as error: raise ApiProblem(404, "ai_not_found", str(error)) from error
     except AiCapacityError as error: raise ApiProblem(429, "ai_capacity_reached", str(error), retryable=True, limit_event=limit_notice(error, None)) from error
     except AiConflictError as error: raise ApiProblem(409, "ai_conflict", str(error)) from error
@@ -136,12 +137,22 @@ def dismiss(chat_id: str, proposal_id: str, tasks: BackgroundTasks, request: Req
 def execute(chat_id: str, proposal_id: str, body: SchemiiProposalExecutionCreate, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
     service = _service(request)
     with service.approval_scope(principal.user_id, chat_id, (proposal_id,)):
-        result = _call(service.execute, principal.user_id, chat_id, proposal_id, body)
+        checks = []
+        result = _call(service.execute, principal.user_id, chat_id, proposal_id, body,
+                       _on_target_result=lambda allowed, binding: checks.append(allowed))
         _resume(service, principal.user_id, chat_id, tasks)
-        return result
+        # Resuming can wait on other approvals. Only this immediate response
+        # still has the original guard for an in-memory inventory.
+        receipt = historical_operation(result)
+        if receipt is not result and checks and checks[0]():
+            return result
+        return receipt
 @router.get("/ai/chats/{chat_id}/operations/{operation_id}", response_model=SchemiiAiOperation)
-def operation(chat_id: str, operation_id: str, request: Request, principal: Principal = Depends(get_current_principal)): return _call(_service(request).repository.get_operation, principal.user_id, chat_id, operation_id)
+def operation(chat_id: str, operation_id: str, request: Request, principal: Principal = Depends(get_current_principal)):
+    return historical_operation(_call(_service(request).repository.get_operation, principal.user_id, chat_id, operation_id))
 @router.get("/ai/chats/{chat_id}/operations", response_model=SchemiiAiOperationListResponse)
-def operations(chat_id: str, request: Request, principal: Principal = Depends(get_current_principal)): return SchemiiAiOperationListResponse(operations=_call(_service(request).repository.list_operations, principal.user_id, chat_id))
+def operations(chat_id: str, request: Request, principal: Principal = Depends(get_current_principal)):
+    listed = _call(_service(request).repository.list_operations, principal.user_id, chat_id)
+    return SchemiiAiOperationListResponse(operations=[historical_operation(item) for item in listed])
 @router.get("/ai/chats/{chat_id}/operations/{operation_id}/query-result", response_model=SchemiiQueryResult)
 def query_result(chat_id: str, operation_id: str, request: Request, cursor: str | None = None, principal: Principal = Depends(get_current_principal)): return _call(_service(request).query_result, principal.user_id, chat_id, operation_id, cursor)

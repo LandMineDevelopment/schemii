@@ -6,14 +6,16 @@ responsible for validation, revisions and product-level ownership checks.
 """
 from copy import deepcopy
 from dataclasses import dataclass
+from hashlib import sha256
 import inspect
+import json
 from types import SimpleNamespace
 from typing import Annotated, Literal, Union, get_type_hints
 
 from fastapi import Response
 from fastapi.params import Param
 from pydantic import ConfigDict, Field, RootModel, create_model
-from schemii.common.ai.targets import check_source, check_target, list_namespaces, supports_assistant, use_probe
+from schemii.common.ai.targets import check_source, check_target, fingerprint, list_namespaces, use_probe
 from schemii.common.api.models import ApiModel
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.api.errors import ApiProblem
@@ -77,6 +79,70 @@ OPERATIONS = {
 
 APP_PERMISSIONS = {item.permission: (item.label, item.group, 'app_actions', 'app_approval_required') for item in OPERATIONS.values()}
 _WORKSPACE_INSPECTIONS = {'open_postgres_workspace', 'get_catalog', 'update_browser_layout'}
+INVENTORIES = {'list_connections', 'list_workspaces'}
+
+
+@dataclass(frozen=True)
+class InventoryBinding:
+    """Only an opaque digest of the exact visible selection survives delivery."""
+
+    operation: str
+    digest: str
+
+
+def inventory(services, owner, name, *, expected=None):
+    """Read grant-scoped metadata in bulk, without resolving any credentials."""
+    if name not in INVENTORIES:
+        raise ValueError("Unknown inventory")
+    spaces = services.workspaces.list(owner) if name == "list_workspaces" else None
+    needed = {item.connection_id for item in spaces or () if item.connection_id}
+    profiles, sources = {}, {}
+    if spaces is None or needed:
+        with connections.discovery_errors():
+            visible = services.connections.for_product("schemii").list(owner)
+        for profile in visible:
+            if spaces is not None and profile.id not in needed:
+                continue
+            try:
+                with connections.discovery_errors():
+                    binding = services.connections.check_profile_operation(
+                        owner, "schemii", profile, TargetOperation.AI_READ
+                    )
+            except ApiProblem:
+                continue
+            profiles[profile.id] = profile
+            sources[profile.id] = (fingerprint(binding), profile.created_at.isoformat())
+
+    if spaces is None:
+        value = connections.ConnectionListResponse(connections=list(profiles.values()))
+    else:
+        selected = []
+        for space in spaces:
+            if space.connection_id:
+                profile = profiles.get(space.connection_id)
+                if (profile is None or profile.owner_id != (space.connection_owner_id or owner)
+                        or profile.database != space.database):
+                    continue
+            selected.append(space)
+        value = workspaces.WorkspaceListResponse(workspaces=selected)
+        sources = {space.connection_id: sources[space.connection_id] for space in selected if space.connection_id}
+    summary = value.model_dump(mode="json", by_alias=True)
+    encoded = json.dumps([owner, sources, summary], sort_keys=True, separators=(",", ":")).encode()
+    current = InventoryBinding(name, sha256(encoded).hexdigest())
+    if expected is not None and expected != current:
+        raise ApiProblem(409, "target_changed", "The visible inventory changed. Request a fresh list.")
+    return current, summary
+
+
+def current_inventories(services, owner, bindings):
+    """Compare any number of cached receipts with one fresh read per list kind."""
+    current = set()
+    for name in {item.operation for item in bindings}:
+        try:
+            current.add(inventory(services, owner, name)[0])
+        except ApiProblem:
+            continue
+    return current
 
 
 def _public_connection_body(model):
@@ -128,6 +194,8 @@ def action_target(services, owner, workspace_id, action, *, expected=None):
     """Resolve the destination named by the action, which can differ from the chat."""
     parsed = AppAction.model_validate(action).root
     name, args = parsed.operation, parsed.args
+    if name in INVENTORIES:
+        return inventory(services, owner, name, expected=expected)[0]
     if name in _WORKSPACE_INSPECTIONS:
         access = services.connections.for_product("schemii")
         if name == 'open_postgres_workspace':
@@ -150,6 +218,8 @@ def action_target(services, owner, workspace_id, action, *, expected=None):
 def execute_action(services, owner, workspace_id, action, *, expected=None):
     parsed = AppAction.model_validate(action).root
     operation = OPERATIONS[parsed.operation]
+    if parsed.operation in INVENTORIES:
+        return inventory(services, owner, parsed.operation, expected=expected)[1]
     binding = action_target(services, owner, workspace_id, action, expected=expected)
     if parsed.operation == 'list_namespaces':
         result = list_namespaces(services.connections.for_product("schemii"), binding, services.postgres)
@@ -183,9 +253,6 @@ def execute_action(services, owner, workspace_id, action, *, expected=None):
     value = operation.handler(request=request, principal=principal, **kwargs)
     if parsed.operation == 'cancel_query':
         value = ReportCancellation(id=value.id, status=value.status)
-    if parsed.operation == 'list_connections':
-        value.connections = [profile for profile in value.connections
-                             if supports_assistant(services.connections, owner, 'schemii', profile)]
     if binding is not None and parsed.operation not in {'delete_connection', 'update_connection'}:
         action_target(services, owner, workspace_id, action, expected=binding)
     if isinstance(value, Response):
