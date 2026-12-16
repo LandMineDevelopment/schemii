@@ -555,10 +555,11 @@ test("Small design dialogs keep ordered columns, routine source and view lineage
     await page.goto(`/?workspace=${workspace.id}&layer=views`);
     await page.locator("#create-view-tool").click();
     await page.locator("#design-view-name").fill("order_references");
-    await page.locator("#design-view-definition").fill("SELECT id, reference FROM draft_analysis_orders");
+    // The initial SELECT * preview also ends in "reference". Wait for the edited projection.
+    await page.locator("#design-view-definition").fill("SELECT id, reference AS order_reference FROM draft_analysis_orders");
     const body = page.locator(".design-view-body");
     const output = body.locator(".query-step-output strong").last();
-    await expect(output).toHaveText("reference");
+    await expect(output).toHaveText("order_reference");
     for (const width of [690, 320]) {
       await page.setViewportSize({ width, height: 640 });
       await output.scrollIntoViewIfNeeded();
