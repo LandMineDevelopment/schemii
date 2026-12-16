@@ -331,6 +331,104 @@ test("bounded storage restores the edited linked SQL after a reload", async t =>
   });
 });
 
+test("bounded storage keeps a growing first link when a second link cannot fit", async t => {
+  const store = boundedDraftStorage();
+  const { storage, saved, pending } = store;
+  await t.test("eight spare characters can hold the first edit", t => {
+    const first = { ...link, sql: "SELECT 2" };
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link: first });
+    store.fill();
+    f.console.receiveLinkedDraft({ ...link, sql: "SELECT 'second'" });
+    assert.deepEqual(JSON.parse(storage.get(pending)).queries.map(query => query.sql), [first.sql]);
+    f.open(destination);
+    assert.equal(f.tabs().length, 3);
+    f.tabs()[1].click();
+    f.type("SELECT 22");
+    assert.match(f.editorStatus.textContent, /copy.*before reloading/i);
+    f.open(other);
+    assert.equal(f.draft.value, "");
+  });
+  await t.test("reload recovers the edit alongside the saved query", t => {
+    store.free();
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.open(destination);
+    assert.equal(f.draft.value, "SELECT 22");
+    assert.deepEqual(JSON.parse(storage.get(store.tabs)).queries.map(query => query.sql), [saved.sql, "SELECT 22"]);
+    assert.equal(storage.has(pending), false);
+    assert.deepEqual(f.submissions, []);
+  });
+});
+
+test("bounded storage uses space freed by closing a pending link for an existing edit", async t => {
+  const store = boundedDraftStorage();
+  const { storage, pending, tabs, saved } = store;
+  const edited = "SELECT 'a longer edit that only fits after removing the pending link'";
+  await t.test("close the link with a larger edit still in memory", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link });
+    store.fill();
+    f.open(destination);
+    f.tabs()[0].click();
+    f.type(edited);
+    f.poll();
+    assert.deepEqual(JSON.parse(storage.get(tabs)).queries, [saved]);
+    f.queryTabs.querySelectorAll("button").find(node => node.attributes["aria-label"] === "Close Linked query").click();
+    assert.equal(storage.has(pending), false);
+    assert.equal(f.draft.value, edited);
+    f.pageEvents.dispatchEvent(new Event("pagehide"));
+  });
+  await t.test("reload immediately without another edit or extra capacity", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.open(destination);
+    assert.equal(f.draft.value, edited);
+    assert.equal(f.tabs().length, 1);
+    assert.doesNotMatch(f.editorStatus.textContent, /lost|reload/i);
+    f.open(other);
+    assert.equal(f.draft.value, "");
+    assert.deepEqual(f.submissions, []);
+  });
+});
+
+test("bounded storage retries the existing edit when one pending sibling remains", t => {
+  const store = boundedDraftStorage();
+  const { storage, pending, tabs, saved } = store;
+  const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link });
+  const second = "SELECT 'survivor'";
+  f.console.receiveLinkedDraft({ ...link, sql: second });
+  store.fill();
+  f.open(destination);
+  f.tabs()[0].click();
+  const edited = "SELECT 'this query needs the space released by closing one pending tab'";
+  f.type(edited);
+  f.poll();
+  assert.deepEqual(JSON.parse(storage.get(tabs)).queries, [saved]);
+  f.queryTabs.querySelectorAll("button").find(node => node.attributes["aria-label"] === "Close Linked query").click();
+  assert.deepEqual(JSON.parse(storage.get(tabs)).queries, [{ ...saved, sql: edited }]);
+  assert.deepEqual(JSON.parse(storage.get(pending)).queries.map(query => query.sql), [second]);
+  assert.deepEqual(f.submissions, []);
+});
+
+test("bounded storage recovers smaller new links in tab order with bounded writes", t => {
+  const store = boundedDraftStorage();
+  const { storage, pending } = store;
+  const first = { ...link, sql: linkedSql.padEnd(380, " ") };
+  const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link: first });
+  store.fill();
+  const links = Array.from({ length: 32 }, (_, i) => `SELECT ${i}`.padEnd(1000 + i, " "));
+  links[2] = "SELECT 'earlier'";
+  links[27] = "SELECT 4";
+  for (const sql of links) f.console.receiveLinkedDraft({ ...link, sql });
+  f.open(destination);
+  f.tabs()[1].click();
+  const writes = t.mock.method(storage, "set");
+  f.type("SELECT 1");
+  f.poll();
+  assert.deepEqual(JSON.parse(storage.get(pending)).queries.map(query => query.sql), ["SELECT 1", links[2], links[27]]);
+  assert.ok(writes.mock.callCount() <= 2 + Math.ceil(Math.log2(links.length + 1)));
+  assert.equal(f.tabs().length, links.length + 2);
+  assert.match(f.editorStatus.textContent, /copy.*before reloading/i);
+  assert.deepEqual(f.submissions, []);
+});
+
 test("bounded storage keeps a closed pending link closed on revisit", async t => {
   const store = boundedDraftStorage();
   const { storage, saved } = store;

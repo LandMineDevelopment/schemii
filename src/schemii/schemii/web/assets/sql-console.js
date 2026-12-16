@@ -478,8 +478,20 @@ export function createSqlConsole({
     const wasUnsaved = unsavedDrafts.has(key);
     const stored = writeDrafts(key, queries, activeQueryId);
     if (pendingQueryIds.size) {
+      const pendingKey = consoleStorageKey(workspaceId, "pending");
+      const before = stored ? null : storedValue(pendingKey);
       if (!stored) syncExistingDrafts(key);
-      syncPendingDrafts(stored);
+      const remaining = stored ? [] : queries.filter(query => pendingQueryIds.has(query.id));
+      if (!remaining.length) pendingQueryIds.clear();
+      if (!writeDrafts(pendingKey, remaining, activeQueryId) && remaining.length) {
+        storePendingSubset(pendingKey, remaining, restoredDrafts(before));
+      }
+      // A close or a smaller pending edit can make room for an existing
+      // edit that failed above. Reconcile once, without another merge loop.
+      if (before && (storedValue(pendingKey)?.length ?? 0) < before.length) {
+        if (pendingQueryIds.size) syncExistingDrafts(key);
+        else writeDrafts(key, queries, activeQueryId);
+      }
     }
     if (wasUnsaved !== unsavedDrafts.has(key)) updateEditor();
   }
@@ -505,27 +517,40 @@ export function createSqlConsole({
     if (current !== stored) storeValue(key, current);
   }
 
-  function syncPendingDrafts(merged) {
-    const key = consoleStorageKey(workspaceId, "pending");
-    // A smaller pending copy can still fit. Track edits, clears and closures
-    // by tab identity without copying unrelated saved queries.
-    const remaining = merged ? [] : queries.filter(query => pendingQueryIds.has(query.id));
-    if (!remaining.length) pendingQueryIds.clear();
-    if (writeDrafts(key, remaining, activeQueryId) || !remaining.length) return;
-
-    // Even the pending copy grew beyond quota. Keep it in memory, but trim
-    // obsolete SQL from the durable copy without growing any stored entry.
-    const previous = restoredDrafts(storedValue(key));
-    if (!previous) return;
-    const current = new Map(remaining.map(query => [query.id, query.sql]));
-    const recoverable = [];
-    for (const { id, name, sql } of previous.queries) {
-      const edit = current.get(id);
-      if (edit !== undefined && JSON.stringify(edit).length <= JSON.stringify(sql).length) {
-        recoverable.push({ id, name, sql: edit });
-      }
+  function storePendingSubset(key, remaining, previous) {
+    // Protect surviving drafts that already fit. Give their growing edits
+    // priority over new links. The complete set stays in unsavedDrafts.
+    const prior = new Map(previous?.queries.map(query => [query.id, query]));
+    const retained = [], growing = [], added = [];
+    for (const [index, { id, name, sql }] of remaining.entries()) {
+      const old = prior.get(id);
+      const draft = { id, name: old?.name ?? name, sql };
+      const item = { ...draft, index, size: JSON.stringify(draft).length };
+      if (!old) added.push(item);
+      else if (sql === old.sql || JSON.stringify(sql).length <= JSON.stringify(old.sql).length) retained.push(item);
+      else growing.push(item);
     }
-    storeValue(key, serializeDrafts(recoverable, previous.activeQueryId));
+
+    // Only a storage write can tell us what fits. Try smaller records first
+    // with logarithmically many writes, serializing each subset in tab order.
+    function save(items) {
+      items.sort((left, right) => left.index - right.index);
+      return storeValue(key, serializeDrafts(items, activeQueryId));
+    }
+    let saved = false;
+    for (const candidates of [growing, added]) {
+      candidates.sort((left, right) => left.size - right.size);
+      let low = 0, high = candidates.length;
+      while (low < high) {
+        const count = Math.ceil((low + high) / 2);
+        if (save(retained.concat(candidates.slice(0, count)))) {
+          low = count;
+          saved = true;
+        } else high = count - 1;
+      }
+      retained.push(...candidates.slice(0, low));
+    }
+    if (!saved) save(retained);
   }
 
   function queueQuery(destination, query) {
