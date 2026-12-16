@@ -17,6 +17,7 @@ from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.snapshots import is_snapshot_id
 from schemii.common.connections.store import ConnectionInUseError, ConnectionNotFoundError, WriteCancelledError
 from schemii.common.metadata.users import ensure_local_metadata_user
+from schemii.common.sqlite.reader import SnapshotReadError
 from schemii.schemii.designs.store import (
     authored_content_document,
     design_fingerprint,
@@ -809,20 +810,30 @@ class PostgresWorkspaceRepository:
 
     def create_snapshot(
         self, owner_id: str, *, name: str, binding: TargetBinding, catalog_json: str,
-        authorize: SnapshotAuthorizer,
+        authorize: SnapshotAuthorizer, check: Callable[[], None],
     ) -> SnapshotWorkspace:
         name, fingerprint = prepare_snapshot(owner_id, name, binding, catalog_json)
         # Service checks can acquire their own metadata connections. Keep both
         # admission and delivery outside our transaction, even for a one-slot pool.
         authorize(binding)
-        with self._transaction() as connection, connection.cursor() as cursor:
-            ensure_local_metadata_user(cursor, owner_id)
-            saved = snapshot_store.find(cursor, binding, fingerprint)
-            if saved is None:
-                self._check_workspace_capacity(cursor, owner_id)
-                saved = snapshot_store.insert(
-                    cursor, f"sw_{secrets.token_hex(16)}", name, binding, fingerprint, catalog_json,
-                )
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                # Only the local deadline and stop signal are safe to check
+                # here. Pin the profile before waiting for the quota owner.
+                check()
+                snapshot_store.lock_profile(cursor, binding)
+                check()
+                ensure_local_metadata_user(cursor, owner_id)
+                check()
+                saved = snapshot_store.find(cursor, binding, fingerprint, check=check)
+                if saved is None:
+                    self._check_workspace_capacity(cursor, owner_id)
+                    check()
+                    saved = snapshot_store.insert(
+                        cursor, f"sw_{secrets.token_hex(16)}", name, binding, fingerprint, catalog_json,
+                    )
+            # The INSERT itself can wait. Check after cursor exit, before commit.
+            check()
         authorize(saved.binding)
         return saved
 
@@ -1193,6 +1204,7 @@ class PostgresWorkspaceRepository:
         except (
             WorkspaceRepositoryError,
             WriteCancelledError,
+            SnapshotReadError,
             BackendUnavailableError,
             ConnectionTargetForbiddenError,
             ConnectionNotFoundError,

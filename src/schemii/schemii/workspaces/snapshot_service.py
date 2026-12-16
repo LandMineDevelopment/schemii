@@ -206,6 +206,7 @@ class SnapshotWorkspaceService:
         binding, name = self.connections.snapshot_workspace_profile(
             self.actor, connection_id
         )
+        budget.check()
         if binding.identity.revision != revision:
             raise TargetChangedError()
         if binding.identity.resource.generation != generation:
@@ -224,6 +225,7 @@ class SnapshotWorkspaceService:
                 binding=binding,
                 catalog_json=catalog.model_dump_json(),
                 authorize=authorize,
+                check=budget.check,
             )
             binding.require_current(saved.binding)
             if saved.fingerprint != catalog.fingerprint:

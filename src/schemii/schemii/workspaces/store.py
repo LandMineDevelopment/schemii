@@ -296,7 +296,7 @@ class WorkspaceRepository(Protocol):
 
     def create_snapshot(
         self, owner_id: str, *, name: str, binding: TargetBinding, catalog_json: str,
-        authorize: SnapshotAuthorizer,
+        authorize: SnapshotAuthorizer, check: Callable[[], None],
     ) -> SnapshotWorkspace: ...
 
     def get_snapshot(
@@ -655,11 +655,13 @@ class InMemoryWorkspaceRepository:
 
     def create_snapshot(
         self, owner_id: str, *, name: str, binding: TargetBinding, catalog_json: str,
-        authorize: SnapshotAuthorizer,
+        authorize: SnapshotAuthorizer, check: Callable[[], None],
     ) -> SnapshotWorkspace:
         name, fingerprint = prepare_snapshot(owner_id, name, binding, catalog_json)
         with self._lock:
+            check()
             authorize(binding)
+            check()
             for current in self._snapshots.get(owner_id, {}).values():
                 if current.binding == binding and current.fingerprint == fingerprint:
                     return current
@@ -670,6 +672,7 @@ class InMemoryWorkspaceRepository:
                 binding=binding, fingerprint=fingerprint, catalog_json=catalog_json,
                 tables=(), created_at=now, updated_at=now,
             )
+            check()
             self._snapshots.setdefault(owner_id, {})[saved.id] = saved
             return saved
 

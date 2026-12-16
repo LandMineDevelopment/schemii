@@ -21,6 +21,7 @@ from schemii.common.metadata.crypto import CredentialCipher
 from schemii.common.metadata.database import MetadataMigrator, packaged_migrations
 from schemii.common.metadata.migrations import MIGRATION_PACKAGE as COMMON
 from schemii.common.sqlite.adapter import SQLiteAdapter
+from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
 from schemii.schemii.metadata import MIGRATION_PACKAGE as SCHEMII
 from schemii.schemii.workspaces.models import (
     SchemiiWorkspaceLayoutUpdate,
@@ -303,6 +304,53 @@ def test_same_role_grant_profile_and_revision_are_rechecked_and_revoked_owner_ca
     profiles.delete_snapshot(identity.profile_id, 1)
 
 
+def _wait_for_blocked_writer(blocker, pending):
+    deadline = monotonic() + 1.5
+    while monotonic() < deadline:
+        if (
+            pending
+            and blocker.execute(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s)) AS blocked",
+                (pending[0],),
+            ).fetchone()["blocked"]
+        ):
+            return
+        sleep(0.01)
+    pytest.fail("Writer did not block on the owned metadata row")
+
+
+@pytest.mark.parametrize("lock", ["owner", "grant"])
+def test_cancelled_snapshot_open_while_waiting_never_commits(managed, lock):
+    connect, _, binding = managed
+    budget = ReadBudget.start()
+    pending = []
+
+    def writer_connection():
+        db = connect()
+        pending.append(db.info.backend_pid)
+        return db
+
+    writer = PostgresWorkspaceRepository(writer_connection)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with connect() as blocker:
+            blocker.execute(
+                "SELECT id FROM metadata.users WHERE id='author' FOR UPDATE"
+                if lock == "owner"
+                else "SELECT role_id FROM metadata.auth_role_connections "
+                "WHERE role_id='reader' FOR UPDATE"
+            )
+            waiting = workers.submit(save, writer, binding, budget=budget)
+            _wait_for_blocked_writer(blocker, pending)
+            budget.cancel.cancel()
+        with pytest.raises(SnapshotReadError) as stopped:
+            waiting.result(timeout=3)
+    assert stopped.value.code == "snapshot_cancelled"
+    assert len(pending) == 1
+    reader = PostgresWorkspaceRepository(connect)
+    assert not reader.list_snapshots("author")
+    assert save(reader, binding).revision == 1
+
+
 @pytest.mark.parametrize("update", [False, True])
 def test_grant_revoked_while_waiting_for_quota_lock_prevents_save(managed, update):
     connect, _, binding = managed
@@ -336,19 +384,7 @@ def test_grant_revoked_while_waiting_for_quota_lock_prevents_save(managed, updat
             )
             waiting = workers.submit(write)
             assert admission.wait(timeout=2)
-            deadline = monotonic() + 1.5
-            while monotonic() < deadline:
-                if (
-                    pending
-                    and blocker.execute(
-                        "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s)) AS blocked",
-                        (pending[0],),
-                    ).fetchone()["blocked"]
-                ):
-                    break
-                sleep(0.01)
-            else:
-                pytest.fail("Writer did not block on the owned quota row")
+            _wait_for_blocked_writer(blocker, pending)
             blocker.execute(
                 "DELETE FROM metadata.auth_role_connections WHERE role_id='reader'"
             )

@@ -6,6 +6,7 @@ The owner lock serializes both kinds of workspace against the same quotas.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, Literal
 
@@ -88,13 +89,8 @@ def summary(
     return _summary(row)
 
 
-def lock_access(cursor: Any, binding: TargetBinding) -> None:
-    """After any owner/workspace wait, pin the profile and one complete grant.
-
-    Connection deletion checks the dependency count under its profile lock.
-    Revocation or disabling must either win before these reads, or wait until
-    this transaction has committed. No file or registry access is required.
-    """
+def lock_profile(cursor: Any, binding: TargetBinding) -> None:
+    """Pin the exact generation against profile mutation and deletion."""
     identity = binding.identity
     cursor.execute(
         """
@@ -114,7 +110,10 @@ def lock_access(cursor: Any, binding: TargetBinding) -> None:
     )
     if cursor.fetchone() is None:
         raise _missing()
-    # Share AuthService's same-role capability and enabled-account predicate.
+
+
+def _lock_grant(cursor: Any, binding: TargetBinding) -> None:
+    """Recheck the enabled account and same-role grant after all other waits."""
     query, values = AuthService._authoring_grant_query(binding.actor_id, "schemii")
     cursor.execute(
         "SELECT g.role_id "
@@ -123,7 +122,7 @@ def lock_access(cursor: Any, binding: TargetBinding) -> None:
         AND g.connection_id = %s
         ORDER BY g.role_id LIMIT 1 FOR SHARE OF a, r, ur, g
         """,
-        (*values, identity.profile_id),
+        (*values, binding.identity.profile_id),
     )
     if cursor.fetchone() is None:
         raise _missing()
@@ -183,14 +182,15 @@ def load(
         or current.fingerprint != expected.fingerprint
     ):
         raise _missing()
-    lock_access(cursor, current.binding)
+    lock_profile(cursor, current.binding)
+    _lock_grant(cursor, current.binding)
     return _document(cursor, current, request)
 
 
 def find(
-    cursor: Any, binding: TargetBinding, fingerprint: str
+    cursor: Any, binding: TargetBinding, fingerprint: str, *, check: Callable[[], None]
 ) -> SnapshotWorkspace | None:
-    """Called with the quota owner locked, before trying to consume capacity."""
+    """Called with the profile and quota owner locked, before consuming capacity."""
     identity = binding.identity
     cursor.execute(
         _INDEX
@@ -201,7 +201,9 @@ def find(
         (binding.actor_id, identity.profile_id, identity.revision, fingerprint),
     )
     row = cursor.fetchone()
-    lock_access(cursor, binding)
+    check()
+    _lock_grant(cursor, binding)
+    check()
     if row is None:
         return None
     current = _summary(row)

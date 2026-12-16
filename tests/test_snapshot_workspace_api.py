@@ -22,6 +22,8 @@ from schemii.common.sqlite import reader
 from schemii.common.sqlite.catalog import SQLiteCatalog
 from schemii.common.sqlite.snapshots import SnapshotRegistry
 from schemii.schemii.workspaces import snapshot_routes
+from schemii.schemii.workspaces.postgres_store import PostgresWorkspaceRepository
+from schemii.schemii.workspaces.snapshot_service import SnapshotWorkspaceService
 from tests.test_snapshot_api import (
     _ACCOUNT,
     _ACCOUNTS,
@@ -40,6 +42,12 @@ from tests.test_sqlite_snapshots import (
     _manifest,
     _publish,
     root as root,
+)
+from tests.test_workspace_import_transactions import (
+    NOW,
+    _MetadataConnection,
+    _MetadataCursor,
+    _MetadataState,
 )
 
 
@@ -573,6 +581,117 @@ def test_waiting_on_store_rechecks_access_before_saving(api, profile, monkeypatc
     assert result.status_code == 404
     _undisclosed(result, profile)
     assert not store.list_snapshots(_actor(api))
+
+
+def test_expired_open_does_not_publish_in_memory_after_quota_check(
+    api, profile, monkeypatch
+):
+    store = api.app.state.services.workspaces
+    capacity = store._check_workspace_capacity
+    now = monotonic()
+
+    def expire(owner):
+        nonlocal now
+        capacity(owner)
+        now += reader._LIFETIME_SECONDS
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "monotonic", lambda: now)
+        patch.setattr(store, "_check_workspace_capacity", expire)
+        response = api.post(_URL, json=_reference(profile))
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "snapshot_timeout"
+    _undisclosed(response, profile)
+    assert not store.list_snapshots(_actor(api))
+    assert _open(api, profile)["workspace"]["revision"] == 1
+
+
+_SAVE_STAGES = [
+    "checkout",
+    "profile",
+    "owner",
+    "workspace",
+    "grant",
+    "capacity",
+    "insert",
+    "exit",
+]
+
+
+@pytest.mark.parametrize("stop", _SAVE_STAGES)
+@pytest.mark.parametrize("timeout", [False, True], ids=["cancel", "deadline"])
+def test_interrupted_open_rolls_back_at_metadata_waits(
+    api, profile, monkeypatch, stop, timeout
+):
+    actor = _actor(api)
+    services = api.app.state.services
+    budget = reader.ReadBudget.start()
+    events = []
+
+    def reached(stage):
+        events.append(stage)
+        if stage == stop:
+            if timeout:
+                monkeypatch.setattr(reader, "monotonic", lambda: budget.deadline)
+            else:
+                budget.cancel.cancel()
+
+    class Cursor(_MetadataCursor):
+        def execute(self, query, parameters=()):
+            super().execute(query, parameters)
+            sql = self.connection.statements[-1]
+            if "FROM metadata.postgres_connections" in sql:
+                assert "FOR SHARE" in sql and profile["id"] in parameters
+                reached("profile")
+            elif "FROM metadata.users" in sql:
+                assert "FOR UPDATE" in sql and parameters == (actor,)
+                reached("owner")
+            elif "AS workspace_count" in sql:
+                reached("capacity")
+            elif "FROM schemii.snapshot_workspaces" in sql:
+                assert "FOR SHARE" in sql and parameters[0] == actor
+                reached("workspace")
+            elif "FROM metadata.auth_role_connections" in sql:
+                assert "FOR SHARE OF a, r, ur, g" in sql
+                assert parameters == (actor, POOL, "schemii:access", profile["id"])
+                self._row = {"role_id": "reader"}
+                reached("grant")
+            elif "INSERT INTO schemii.snapshot_workspaces" in sql:
+                self.connection.state.pending.append("snapshot")
+                self._row = dict(created_at=NOW, updated_at=NOW, revision=1)
+                reached("insert")
+
+        def __exit__(self, *args):
+            reached("exit")
+            super().__exit__(*args)
+
+    db = _MetadataConnection(_MetadataState())
+    db.cursor_instance = Cursor(db)
+
+    def checkout():
+        assert not events
+        reached("checkout")
+        return db
+
+    writer = PostgresWorkspaceRepository(checkout)
+    access = services.connections.for_product("schemii")
+    lookup = access.snapshot_workspace_profile
+
+    def profile_check(*args, **kwargs):
+        assert not events or db.closed
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(access, "snapshot_workspace_profile", profile_check)
+    service = SnapshotWorkspaceService(actor, writer, access, services.postgres)
+    with pytest.raises(reader.SnapshotReadError) as caught:
+        service.open(profile["id"], profile["revision"], _GENERATION, budget)
+    assert caught.value.code == (
+        "snapshot_timeout" if timeout else "snapshot_cancelled"
+    )
+    assert db.closed and db.rollbacks == 1 and db.commits == 0
+    assert not db.state.pending and not db.state.durable
+    assert events[-1] == "exit"
+    assert events[:-1] == _SAVE_STAGES[:-1][: _SAVE_STAGES.index(stop) + 1]
 
 
 @pytest.mark.parametrize(

@@ -20,6 +20,7 @@ from schemii.common.connections.store import (
     InMemoryConnectionRepository,
 )
 from schemii.common.sqlite.adapter import SQLiteAdapter
+from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
 from schemii.schemii.workspaces.models import (
     SchemiiWorkspaceLayoutUpdate,
     WorkspaceCreateRecord,
@@ -96,13 +97,14 @@ def catalog_json(binding=BINDING, fingerprint="a" * 64):
     )
 
 
-def save(repository, binding=BINDING, *, authorize=None, document=None):
+def save(repository, binding=BINDING, *, authorize=None, document=None, budget=None):
     return repository.create_snapshot(
         binding.actor_id,
         name="Personal diagram",
         binding=binding,
         catalog_json=document if document is not None else catalog_json(binding),
         authorize=authorize or (lambda saved: binding.require_current(saved)),
+        check=(budget or ReadBudget.start()).check,
     )
 
 
@@ -172,6 +174,7 @@ def test_owner_isolation_and_revocation_preserve_saved_source_until_explicit_rem
             binding=BINDING,
             catalog_json=workspace.catalog_json,
             authorize=denied,
+            check=ReadBudget.start().check,
         ),
     ):
         with pytest.raises(WorkspaceNotFoundError):
@@ -385,6 +388,21 @@ def test_concurrent_open_is_idempotent_and_rechecks_after_waiting():
         with pytest.raises(WorkspaceNotFoundError, match="Revoked"):
             waiting.result(timeout=3)
     assert repository.list_snapshots("owner") == [opened[0].summary()]
+
+
+def test_cancellation_during_authorization_leaves_memory_quota_available():
+    repository = InMemoryWorkspaceRepository(max_workspaces_per_owner=1)
+    budget = ReadBudget.start()
+
+    def authorize(current):
+        BINDING.require_current(current)
+        budget.cancel.cancel()
+
+    with pytest.raises(SnapshotReadError) as stopped:
+        save(repository, authorize=authorize, budget=budget)
+    assert stopped.value.code == "snapshot_cancelled"
+    assert not repository.list_snapshots("owner")
+    assert save(repository).revision == 1
 
 
 def test_managed_profile_deletion_requires_removing_every_owners_diagram():
