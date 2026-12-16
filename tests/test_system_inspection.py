@@ -428,24 +428,50 @@ def test_system_inspection_joins_routes_services_repositories_and_gateway_calls(
     }
     assert len(layout["implementationDigest"]) == 64
 
-    service_delete_id = next(
-        object_id
-        for object_id, item in objects.items()
-        if item["qualname"] == "ConnectionService.delete"
-    )
-    delete_targets = {
-        objects[call["objectId"]]["qualname"]
-        for call in callables[service_delete_id]["calls"]
+    def direct_targets(object_id: str) -> dict[str, str]:
+        return {
+            objects[call["objectId"]]["qualname"]: call["objectId"]
+            for call in callables[object_id]["calls"]
+        }
+
+    endpoints = {
+        route["id"]: route["endpointObjectId"] for route in document["routes"]
     }
+    delete_route = direct_targets(
+        endpoints["delete:/api/v1/connections/{connection_id}"]
+    )
+    delete_targets = direct_targets(delete_route["ConnectionService.delete"])
     assert {
-        "InMemoryConnectionRepository.get",
-        "InMemoryWorkspaceRepository.count_for_connection",
-        "ConnectionInUseError",
+        "ConnectionService.get",
+        "ConnectionService._require_unused",
         "InMemoryConnectionRepository.delete",
     }.issubset(delete_targets)
+    get_targets = direct_targets(delete_targets["ConnectionService.get"])
+    assert "InMemoryConnectionRepository.get" in get_targets
+
+    guard_id = delete_targets["ConnectionService._require_unused"]
+    guard_targets = direct_targets(guard_id)
+    assert {
+        "InMemoryWorkspaceRepository.count_for_connection",
+        "ConnectionInUseError",
+    }.issubset(guard_targets)
     # Both products now implement the same dependency protocol. Neither may be
     # silently dropped just because a method name no longer has one candidate.
-    assert any(target.endswith(".count_for_connection") and target != "InMemoryWorkspaceRepository.count_for_connection" for target in delete_targets)
+    assert any(
+        target.endswith(".count_for_connection")
+        and target != "InMemoryWorkspaceRepository.count_for_connection"
+        and objects[target_id]["module"] == "schemii.schemoo.store"
+        for target, target_id in guard_targets.items()
+    )
+
+    snapshot_route = direct_targets(
+        endpoints["delete:/api/v1/admin/schemii-snapshots/{connection_id}"]
+    )
+    snapshot_targets = direct_targets(
+        snapshot_route["ConnectionService.delete_snapshot"]
+    )
+    assert snapshot_targets["ConnectionService._require_unused"] == guard_id
+
     model_route = next(route for route in document["routes"] if route["id"] == "get:/api/v1/schemoo/models")
     assert any(objects[call["objectId"]]["qualname"] == "InMemoryModelRepository.list"
         for call in callables[model_route["endpointObjectId"]]["calls"])
