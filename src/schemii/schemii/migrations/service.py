@@ -115,6 +115,7 @@ class _AuthorizedImport:
     connections: ProductConnectionAccess
     repository: MigrationRepository
     binding: TargetBinding
+    assistant_target: TargetBinding | None
 
     def create_import_baseline(self, **values: Any) -> None:
         cursor = values["metadata_cursor"]
@@ -127,6 +128,11 @@ class _AuthorizedImport:
             values["owner_id"], values["connection_id"],
             TargetOperation.INSPECT_CATALOG, expected=self.binding, locked=locked,
         )
+        if self.assistant_target is not None:
+            self.connections.check_operation(
+                values["owner_id"], values["connection_id"],
+                TargetOperation.AI_READ, expected=self.assistant_target, locked=locked,
+            )
         self.repository.create_import_baseline(**values)
 
 
@@ -238,6 +244,8 @@ class MigrationService:
         request: WorkspaceCreateRecord,
         binding: TargetBinding,
         catalog: PostgresCatalog,
+        *,
+        expected: TargetBinding | None = None,
     ) -> SchemiiWorkspace:
         """Atomically persist one inspected catalog as a targeted design baseline."""
 
@@ -256,7 +264,7 @@ class MigrationService:
             )
             return _create_import_workspace(
                 self._workspaces,
-                _AuthorizedImport(self._connections, self._repository, binding),
+                _AuthorizedImport(self._connections, self._repository, binding, expected),
                 owner_id,
                 request,
                 binding.identity.revision,

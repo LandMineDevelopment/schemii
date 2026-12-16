@@ -11,6 +11,8 @@ from typing import Any, Callable, Iterator, Literal
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.dependencies import ConnectionDependentResource
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
+from schemii.common.connections.postgres_store import PostgresConnectionRepository
+from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import ConnectionInUseError, ConnectionNotFoundError
 from schemii.common.metadata.users import ensure_local_metadata_user
 from schemii.schemii.designs.store import (
@@ -38,6 +40,7 @@ from .store import (
     WorkspaceImportBaseline,
     WorkspaceImportBaselineStore,
     WorkspaceImportTargetChangedError,
+    WorkspaceLayoutGuard,
     WorkspaceLimitError,
     WorkspaceMutationBlockedError,
     WorkspaceNotFoundError,
@@ -131,13 +134,17 @@ class PostgresWorkspaceRepository:
                 row = self._select_workspace(cursor, owner_id, workspace_id)
                 if row is None:
                     raise WorkspaceNotFoundError("Schemii workspace was not found")
-                return WorkspaceTarget(
-                    revision=row["revision"],
-                    connection_id=row["connection_id"],
-                    connection_owner_id=row["connection_owner_id"],
-                    database=row["database_name"],
-                    namespace=row["namespace"],
-                )
+                return self._workspace_target(row)
+
+    @staticmethod
+    def _workspace_target(row: dict[str, Any]) -> WorkspaceTarget:
+        return WorkspaceTarget(
+            revision=row["revision"],
+            connection_id=row["connection_id"],
+            connection_owner_id=row["connection_owner_id"],
+            database=row["database_name"],
+            namespace=row["namespace"],
+        )
 
     def find_by_target(
         self,
@@ -448,23 +455,30 @@ class PostgresWorkspaceRepository:
             )
 
     @staticmethod
-    def _lock_target_connection(
-        cursor: Any,
-        owner_id: str,
-        connection_id: str,
-        expected_database: str,
-        expected_revision: int,
-    ) -> None:
+    def _lock_profile(
+        cursor: Any, owner_id: str, connection_id: str,
+    ) -> dict[str, Any] | None:
         cursor.execute(
             """
-            SELECT revision, database_name
+            SELECT *
             FROM metadata.postgres_connections
             WHERE owner_id = %s AND id = %s
             FOR UPDATE
             """,
             (owner_id, connection_id),
         )
-        current = cursor.fetchone()
+        return cursor.fetchone()
+
+    @classmethod
+    def _lock_target_connection(
+        cls,
+        cursor: Any,
+        owner_id: str,
+        connection_id: str,
+        expected_database: str,
+        expected_revision: int,
+    ) -> None:
+        current = cls._lock_profile(cursor, owner_id, connection_id)
         current_revision = int(current["revision"]) if current is not None else None
         current_database = current["database_name"] if current is not None else None
         if (
@@ -507,16 +521,35 @@ class PostgresWorkspaceRepository:
         owner_id: str,
         workspace_id: str,
         request: SchemiiWorkspaceLayoutUpdate,
+        *,
+        guard: WorkspaceLayoutGuard,
     ) -> SchemiiWorkspace:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
+                # Match import and connection mutation lock order. Pin the profile
+                # first, then check the grant after the owner and workspace waits.
+                expected = guard.target
+                if expected.connection_id is None:
+                    raise ConnectionNotFoundError("PostgreSQL connection was not found")
+                profile = self._lock_profile(
+                    cursor, expected.connection_owner_id or owner_id, expected.connection_id,
+                )
+                if profile is None:
+                    raise ConnectionNotFoundError("PostgreSQL connection was not found")
+                locked = LockedConnection(
+                    cursor,
+                    PostgresConnectionRepository.profile_from_row(dict(profile, credential_stored=False)),
+                )
                 ensure_local_metadata_user(cursor, owner_id)
                 cursor.execute(
                     """
-                    SELECT *
-                    FROM schemii.workspaces
-                    WHERE owner_id = %s AND id = %s
-                    FOR UPDATE
+                    SELECT workspace.revision, target.connection_id, target.connection_owner_id,
+                           target.database_name, target.namespace
+                    FROM schemii.workspaces AS workspace
+                    JOIN schemii.workspace_targets AS target
+                      ON target.owner_id = workspace.owner_id AND target.workspace_id = workspace.id
+                    WHERE workspace.owner_id = %s AND workspace.id = %s
+                    FOR UPDATE OF workspace FOR SHARE OF target
                     """,
                     (owner_id, workspace_id),
                 )
@@ -525,6 +558,7 @@ class PostgresWorkspaceRepository:
                     raise WorkspaceNotFoundError("Schemii workspace was not found")
                 if current["revision"] != request.expected_revision:
                     raise WorkspaceConflictError(current["revision"])
+                guard.check(self._workspace_target(current), locked)
                 cursor.execute(
                     """
                     SELECT count(*) AS position_count
@@ -631,20 +665,11 @@ class PostgresWorkspaceRepository:
                     (owner_id, workspace_id),
                 )
                 row = cursor.fetchone()
-                cursor.execute(
-                    """
-                    SELECT connection_id, connection_owner_id, database_name, namespace
-                    FROM schemii.workspace_targets
-                    WHERE owner_id = %s AND workspace_id = %s
-                    """,
-                    (owner_id, workspace_id),
-                )
-                target = cursor.fetchone()
                 row.update(
-                    connection_id=target["connection_id"] if target else None,
-                    connection_owner_id=target["connection_owner_id"] if target else None,
-                    database_name=target["database_name"] if target else None,
-                    namespace=target["namespace"] if target else None,
+                    connection_id=current["connection_id"],
+                    connection_owner_id=current["connection_owner_id"],
+                    database_name=current["database_name"],
+                    namespace=current["namespace"],
                 )
                 return self._workspace(
                     row,

@@ -1,15 +1,18 @@
 """Post-lock target checks must use the metadata writer's only checkout."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.service import AuthService
 from schemii.common.backends import BackendRegistry
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POOL
 from schemii.common.connections.operations import TargetOperation
-from schemii.common.connections.service import LockedConnection
+from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.schemii.ai.app_actions import execute_action
 from schemii.schemii.designs.models import SchemiiDesignReplace
 from schemii.schemii.designs.store import InMemoryDesignRepository
 from schemii.schemii.migrations.models import (
@@ -160,7 +163,16 @@ def test_unauthenticated_mode_allows_only_the_actors_private_profile(managed):
             (False, "generation", "connection_changed"),
         )
     ]
-    + [("plan", True, "ai_read", "target_operation_unsupported")],
+    + [
+        ("plan", True, "ai_read", "target_operation_unsupported"),
+        ("import", True, "ai_read", "target_operation_unsupported"),
+        ("layout", False, "disabled", "connection_not_found"),
+        ("layout", True, "revoked", "connection_not_found"),
+        ("layout", True, "role", "target_changed"),
+        ("layout", False, "generation", "target_changed"),
+        ("layout", True, "ai_read", "target_operation_unsupported"),
+        ("layout", True, "namespace", "target_changed"),
+    ],
 )
 def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change, error):
     service, profile = _service(managed)
@@ -186,6 +198,18 @@ def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change,
         elif "FROM schemii.workspaces" in statement and "FOR UPDATE" in statement:
             locks.append("workspace")
             cursor._row = {"id": params[1]}
+            if stage == "layout":
+                assert "FOR SHARE OF target" in statement
+                cursor._row.update(
+                    revision=1,
+                    connection_owner_id=profile.owner_id,
+                    connection_id=profile.id,
+                    database_name=profile.database,
+                    namespace="changed" if change == "namespace" else "public",
+                )
+            if change == "ai_read":
+                _disable_ai(monkeypatch)
+        elif "INSERT INTO schemii.workspace_design_imports" in statement:
             if change == "ai_read":
                 _disable_ai(monkeypatch)
         elif "FROM metadata.users" in statement and "FOR UPDATE" in statement:
@@ -231,13 +255,19 @@ def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change,
         assert not connection.closed
         # All preflight reads succeeded. No fresh checkout is available while writing.
         monkeypatch.setattr(
-            service._connections, "get", lambda *_: pytest.fail("nested checkout")
+            ProductConnectionAccess, "get", lambda *_: pytest.fail("nested checkout")
         )
         return connection
 
     durable = PostgresMigrationRepository(acquire)
-    if stage == "import":
-        service._workspaces = PostgresWorkspaceRepository(acquire)
+    if stage in {"import", "layout"}:
+        workspace = (
+            import_workspace(service, ACTOR, profile) if stage == "layout" else None
+        )
+        # Keep the real preflight reads and substitute only the durable writer.
+        writer = PostgresWorkspaceRepository(acquire)
+        method = "create_import" if stage == "import" else "update_layout"
+        monkeypatch.setattr(service._workspaces, method, getattr(writer, method))
     else:
         workspace = import_workspace(service, ACTOR, profile)
         method = {
@@ -247,8 +277,11 @@ def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change,
         }[stage]
         monkeypatch.setattr(memory, method, getattr(durable, method))
 
-    with pytest.raises(MigrationServiceError) as denied:
-        if stage == "import":
+    assistant = stage == "layout" or (stage == "import" and change == "ai_read")
+    with pytest.raises(ApiProblem if assistant else MigrationServiceError) as denied:
+        if assistant:
+            assistant_write(service, ACTOR, profile, workspace)
+        elif stage == "import":
             import_workspace(service, ACTOR, profile)
         elif stage == "plan":
             expected = (
@@ -273,6 +306,8 @@ def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change,
         locks
         == {
             "import": ["profile", "owner", "grant"],
+            "layout": ["profile", "owner", "workspace"]
+            + ([] if change == "namespace" else ["grant"]),
             "plan": ["profile", "workspace", "grant"],
             "reserve": ["profile", "workspace", "plan", "grant"],
             "drift": ["profile", "workspace", "plan", "history", "grant"],
@@ -281,7 +316,14 @@ def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change,
     assert connection.closed and connection.rollbacks == 1 and connection.commits == 0
     assert not connection.state.pending and not connection.state.durable
     assert not any(
-        "INSERT INTO schemii.migration_plans" in sql for sql in connection.statements
+        sql.startswith(
+            (
+                "INSERT INTO schemii.migration_plans",
+                "DELETE FROM schemii.workspace_table_",
+                "UPDATE schemii.workspaces",
+            )
+        )
+        for sql in connection.statements
     )
 
 
@@ -291,6 +333,97 @@ def _disable_ai(monkeypatch):
         "operations",
         VersionedAdapter.operations - {TargetOperation.AI_READ},
     )
+
+
+def assistant_write(service, actor, profile, workspace=None):
+    """Dispatch through the real application action, including target resolution."""
+    services = SimpleNamespace(
+        connections=service._connections._connections,
+        postgres=service._postgres,
+        workspaces=service._workspaces,
+        designs=service._designs,
+        migrations=service,
+    )
+    if workspace is None:
+        operation = "open_postgres_workspace"
+        args = {"body": {"connectionId": profile.id, "namespace": "public"}}
+    else:
+        operation = "update_browser_layout"
+        args = {
+            "workspaceId": workspace.id,
+            "body": {
+                "expectedRevision": workspace.revision,
+                "expectedConnectionRevision": profile.revision,
+                "tables": [{"name": "customers", "x": 12, "y": 30}],
+                "columnOrders": [{"name": "customers", "columns": ["region", "name"]}],
+            },
+        }
+    return execute_action(services, actor, None, {"operation": operation, "args": args})
+
+
+@pytest.mark.parametrize("stage", ["layout", "import"])
+@pytest.mark.parametrize(
+    "change,error",
+    [
+        ("grant", "connection_not_found"),
+        ("ai_read", "target_operation_unsupported"),
+        ("catalog", "target_operation_unsupported"),
+    ],
+)
+def test_assistant_write_denial_preserves_workspace_and_design(
+    monkeypatch, stage, change, error
+):
+    service, profile = _service(managed=True)
+    workspaces, designs = service._workspaces, service._designs
+    workspace = import_workspace(service, ACTOR, profile) if stage == "layout" else None
+    before = workspaces.list(ACTOR)
+    baselines = dict(service._repository._baselines)
+    initialized = []
+
+    def revoke():
+        if change == "grant":
+            auth = service._connections._connections._auth
+            with auth.store.transaction(write=True) as state:
+                state["roles"]["author"]["connections"] = []
+        elif change == "ai_read":
+            _disable_ai(monkeypatch)
+        else:
+            monkeypatch.setattr(
+                VersionedAdapter,
+                "operations",
+                VersionedAdapter.operations - {TargetOperation.INSPECT_CATALOG},
+            )
+
+    if stage == "layout":
+        update = workspaces.update_layout
+
+        def wait_for_writer(*args, **kwargs):
+            revoke()
+            return update(*args, **kwargs)
+
+        monkeypatch.setattr(workspaces, "update_layout", wait_for_writer)
+    else:
+        initialize = designs.initialize
+
+        def after_initialize(owner_id, workspace_id, *args):
+            result = initialize(owner_id, workspace_id, *args)
+            initialized.append(workspace_id)
+            revoke()
+            return result
+
+        monkeypatch.setattr(designs, "initialize", after_initialize)
+
+    with pytest.raises(ApiProblem) as denied:
+        assistant_write(service, ACTOR, profile, workspace)
+    assert denied.value.code == error
+    service._postgres.introspect.assert_called_once()
+    assert workspaces.list(ACTOR) == before
+    assert service._repository._baselines == baselines
+    if stage == "import":
+        (key,) = initialized
+        assert designs.get(ACTOR, key).revision == 0
+        assert designs.get_layout(ACTOR, key).revision == 0
+        assert (ACTOR, key) not in designs._history
 
 
 @pytest.mark.parametrize("change", ["before_lookup", "generation", "ai_read"])

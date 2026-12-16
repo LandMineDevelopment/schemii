@@ -7,7 +7,7 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
 from schemii.common.connections.operations import TargetBinding, TargetOperation
 from schemii.common.connections.routes import discovery_errors
-from schemii.common.connections.service import ProductConnectionAccess
+from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.postgres.models import PostgresCatalog
@@ -27,10 +27,12 @@ from .models import (
 )
 from .store import (
     WorkspaceConflictError,
+    WorkspaceLayoutGuard,
     WorkspaceLimitError,
     WorkspaceNotFoundError,
     WorkspaceRepository,
     WorkspaceMutationBlockedError,
+    WorkspaceTarget,
     WorkspaceTargetExistsError,
 )
 
@@ -87,12 +89,15 @@ def _connections(request: Request) -> ProductConnectionAccess:
     return request.app.state.services.connections.for_product("schemii")
 
 
-def _check_assistant_access(request: Request, principal: Principal) -> None:
+def _check_assistant_access(
+    request: Request, principal: Principal, *, locked: LockedConnection | None = None,
+) -> None:
     """Recheck assistant permission after waiting for the target and before saving."""
     target = _assistant_target(principal)
     if target is not None:
         _connections(request).check_operation(
-            principal.user_id, target.identity.profile_id, TargetOperation.AI_READ, expected=target,
+            principal.user_id, target.identity.profile_id, TargetOperation.AI_READ,
+            expected=target, locked=locked,
         )
 
 
@@ -119,12 +124,14 @@ def _require_workspace_target(
 
 def _recheck_catalog_access(
     request: Request, principal: Principal, binding: TargetBinding,
+    *, locked: LockedConnection | None = None,
 ) -> None:
     """Both the original catalog operation and assistant access must still be allowed."""
     _connections(request).check_operation(
-        principal.user_id, binding.identity.profile_id, TargetOperation.INSPECT_CATALOG, expected=binding,
+        principal.user_id, binding.identity.profile_id, TargetOperation.INSPECT_CATALOG,
+        expected=binding, locked=locked,
     )
-    _check_assistant_access(request, principal)
+    _check_assistant_access(request, principal, locked=locked)
 
 
 def _workspace_limit(error: WorkspaceLimitError) -> ApiProblem:
@@ -256,6 +263,7 @@ def open_postgres_workspace(
                         ),
                         binding,
                         catalog,
+                        expected=_assistant_target(principal),
                     )
                     created = True
                     response.status_code = status.HTTP_201_CREATED
@@ -411,6 +419,12 @@ def update_workspace_layout(
                     )
             saved = _workspaces(request).update_layout(
                 principal.user_id, workspace_id, body,
+                guard=WorkspaceLayoutGuard(
+                    target=WorkspaceTarget.from_workspace(workspace),
+                    authorize=lambda locked: _recheck_catalog_access(
+                        request, principal, target.binding, locked=locked,
+                    ),
+                ),
             )
             _recheck_catalog_access(request, principal, target.binding)
             return saved

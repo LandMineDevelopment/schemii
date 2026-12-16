@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 
 from schemii.common.connections.dependencies import ConnectionDependentResource
+from schemii.common.connections.operations import TargetChangedError
+from schemii.common.connections.service import LockedConnection
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.postgres.models import PostgresCatalog
 from schemii.schemii.designs.models import (
@@ -41,6 +43,29 @@ class WorkspaceTarget:
     connection_owner_id: str | None
     database: str | None
     namespace: str | None
+
+    @classmethod
+    def from_workspace(cls, workspace: SchemiiWorkspace) -> WorkspaceTarget:
+        return cls(
+            revision=workspace.revision,
+            connection_id=workspace.connection_id,
+            connection_owner_id=workspace.connection_owner_id,
+            database=workspace.database,
+            namespace=workspace.namespace,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceLayoutGuard:
+    """Recheck the inspected workspace and its permissions inside the writer."""
+
+    target: WorkspaceTarget
+    authorize: Callable[[LockedConnection | None], None]
+
+    def check(self, current: WorkspaceTarget, locked: LockedConnection | None) -> None:
+        if self.target != current:
+            raise TargetChangedError()
+        self.authorize(locked)
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +219,8 @@ class WorkspaceRepository(Protocol):
         owner_id: str,
         workspace_id: str,
         request: SchemiiWorkspaceLayoutUpdate,
+        *,
+        guard: WorkspaceLayoutGuard,
     ) -> SchemiiWorkspace: ...
 
     def delete(self, owner_id: str, workspace_id: str, expected_revision: int) -> None: ...
@@ -278,14 +305,7 @@ class InMemoryWorkspaceRepository:
 
     def get_target(self, owner_id: str, workspace_id: str) -> WorkspaceTarget:
         with self._lock:
-            workspace = self._record(owner_id, workspace_id)
-            return WorkspaceTarget(
-                revision=workspace.revision,
-                connection_id=workspace.connection_id,
-                connection_owner_id=workspace.connection_owner_id,
-                database=workspace.database,
-                namespace=workspace.namespace,
-            )
+            return WorkspaceTarget.from_workspace(self._record(owner_id, workspace_id))
 
     def find_by_target(
         self,
@@ -448,11 +468,15 @@ class InMemoryWorkspaceRepository:
         owner_id: str,
         workspace_id: str,
         request: SchemiiWorkspaceLayoutUpdate,
+        *,
+        guard: WorkspaceLayoutGuard | None = None,
     ) -> SchemiiWorkspace:
         with self._lock:
             current = self._record(owner_id, workspace_id)
             if current.revision != request.expected_revision:
                 raise WorkspaceConflictError(current.revision)
+            if guard is not None:
+                guard.check(WorkspaceTarget.from_workspace(current), None)
             other_position_count = sum(
                 len(workspace.tables)
                 for candidate_id, workspace in self._records[owner_id].items()

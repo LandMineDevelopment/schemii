@@ -127,6 +127,30 @@ def test_disabled_operations_fail_before_gateway_or_credential(monkeypatch):
     resolve.assert_not_called()
 
 
+def test_non_assistant_import_and_layout_do_not_require_ai_access(monkeypatch):
+    api, _ = client()
+    profile = create_connection(api)
+    monkeypatch.setattr(
+        PostgresAdapter,
+        "operations",
+        PostgresAdapter.operations - {TargetOperation.AI_READ},
+    )
+    workspace = create_workspace(api, profile["id"])
+    path = f"{WORKSPACES}/{workspace['id']}/layout"
+    body = {
+        "expectedRevision": workspace["revision"],
+        "expectedConnectionRevision": profile["revision"],
+        "tables": [{"name": "customers", "x": 3, "y": 4}],
+        "columnOrders": [{"name": "customers", "columns": ["email", "id"]}],
+    }
+    assert api.put(path, json=dict(body, guard={})).status_code == 422
+    saved = api.put(path, json=body)
+    assert saved.status_code == 200
+    assert saved.json()["revision"] == 2
+    assert saved.json()["columnOrders"] == body["columnOrders"]
+    assert saved.json()["tables"] == body["tables"]
+
+
 def test_relation_handles_reject_new_generation_before_sql(monkeypatch):
     api, gateway = client()
     services = api.app.state.services
