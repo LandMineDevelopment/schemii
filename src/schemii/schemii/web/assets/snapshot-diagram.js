@@ -167,7 +167,17 @@ function indexTermDetail(term) {
   ]);
 }
 
-export function renderSnapshotObject(root, object) {
+export function canBrowseSnapshotTable(object) {
+  return object.kind === "table" && typeof object.name === "string" && object.name.length > 0
+    && !object.name.includes("\0") && !/^(sqlite|pragma)_/i.test(object.name) && object.virtual === false
+    && typeof object.strict === "boolean" && typeof object.without_rowid === "boolean"
+    && Array.isArray(object.indexes) && object.indexes.every(name => typeof name === "string")
+    && Array.isArray(object.columns) && object.columns.length > 0
+    && object.columns.every(column => column?.hidden === 0 && typeof column.name === "string")
+    && Array.isArray(object.warnings) && object.warnings.every(warning => warning === "unresolved_foreign_key");
+}
+
+export function renderSnapshotObject(root, object, browse = null) {
   const { kind, index } = object;
   const fields = [["Kind", kind]];
   if (kind === "table") {
@@ -178,7 +188,9 @@ export function renderSnapshotObject(root, object) {
     fields.push(["Sequence", index.seq], ["Unique", flag(index.unique)], ["Partial", flag(index.partial)],
       ["Origin", { pk: "Primary key", u: "Unique constraint", c: "CREATE INDEX" }[index.origin]]);
   }
-  replace(root, section("Protected object", item(object.name, fields)));
+  const summary = section("Protected object", item(object.name, fields));
+  if (browse) summary.querySelector("header").append(browse);
+  replace(root, summary);
   if (object.warnings?.length) root.append(warnings(object.warnings));
   const source = element("details", { className: "definition-panel" });
   source.append(element("summary", { text: "Native SQL · read only" }),
@@ -192,7 +204,7 @@ export function renderSnapshotObject(root, object) {
   if (kind === "index") root.append(collection("Index terms", index?.terms, indexTermDetail));
 }
 
-export function createSnapshotDiagram(onMove) {
+export function createSnapshotDiagram(onMove, onBrowse) {
   const get = id => document.getElementById(`snapshot-${id}`);
   const panel = get("diagram");
   const details = get("details");
@@ -201,6 +213,8 @@ export function createSnapshotDiagram(onMove) {
   const mobile = window.matchMedia("(max-width: 680px)");
   let objects = new Map();
   let current = null;
+  let live = false;
+  let browse = null;
   const pane = new DockPane({
     container: panel, pane: inspector, body: details, toggle: get("toggle"), dismiss: get("dismiss"),
     initialState: "dismissed", getRestoreFocusTarget: () => canvas.cards.get(canvas.selectedId) || get("overview"),
@@ -210,7 +224,16 @@ export function createSnapshotDiagram(onMove) {
     browser.setSelection(entry.id);
     get("kind").textContent = `Protected ${entry.kind}`;
     get("object").textContent = entry.name;
-    renderSnapshotObject(details, entry.object);
+    browse = null;
+    if (canBrowseSnapshotTable(entry.object)) {
+      const button = element("button", { type: "button", className: "ui-button compact", text: "Browse rows",
+        hidden: !live, attrs: { "aria-controls": "snapshot-data" } });
+      button.addEventListener("click", () => {
+        if (live && browse === button) onBrowse(button, entry.object);
+      });
+      browse = button;
+    }
+    renderSnapshotObject(details, entry.object, browse);
     details.scrollTop = 0;
     pane.expand();
   }
@@ -246,6 +269,7 @@ export function createSnapshotDiagram(onMove) {
 
   function overview() {
     if (!current) return;
+    browse = null;
     const { catalog, workspace } = current;
     canvas.clearSelection();
     browser.setSelection(null);
@@ -279,6 +303,7 @@ export function createSnapshotDiagram(onMove) {
     const sameCatalog = current?.catalog === view?.catalog;
     current = view;
     if (sameCatalog) return;
+    browse = null;
     pane.dismiss();
     replace(details);
     replace(get("empty"));
@@ -310,6 +335,10 @@ export function createSnapshotDiagram(onMove) {
 
   return {
     show,
+    setLive(available) {
+      live = available;
+      if (browse) browse.hidden = !live;
+    },
     positions: () => canvas.getPositions(),
     setSaving(saving) {
       if (saving) canvas.discardDrag();

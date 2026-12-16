@@ -1,4 +1,4 @@
-import { requestJson } from "#common/http.js";
+import { ApiError, DEFAULT_REQUEST_TIMEOUT_MS, requestJson } from "#common/http.js";
 
 const API_ROOT = "/api/v1";
 const SNAPSHOT_ROOT = `${API_ROOT}/schemii/snapshot-workspaces`;
@@ -12,6 +12,49 @@ export const snapshotApi = Object.freeze({
   compare: (id, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/comparison`, options),
   saveLayout: (id, body, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/layout`, { ...options, method: "PUT", body }),
   remove: (id, revision, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}?expectedRevision=${encodeURIComponent(revision)}`, { ...options, method: "DELETE" }),
+});
+
+const readsRoot = id => `${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/reads`;
+const readPath = (id, readId) => `${readsRoot(id)}/${encodeURIComponent(readId)}`;
+export const SNAPSHOT_PAGE_SIZE = 50;
+
+export const snapshotReadApi = Object.freeze({
+  reserve: (id, operation, fingerprint, signal) => requestJson(readsRoot(id), {
+    method: "POST", body: { operation, fingerprint }, signal,
+  }),
+  run: (id, readId, body, signal) => requestJson(`${readPath(id, readId)}/run`, { method: "POST", body, signal }),
+  page: (id, readId, offset, signal) => requestJson(
+    `${readPath(id, readId)}?offset=${offset}&limit=${SNAPSHOT_PAGE_SIZE}`, { signal },
+  ),
+  async csv(id, readId, signal) {
+    const response = await fetch(`${readPath(id, readId)}/export.csv`, {
+      credentials: "same-origin", cache: "no-store", headers: { Accept: "text/csv" },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS)]),
+    });
+    const type = response.headers.get("Content-Type") || "";
+    if (response.status !== 200 || !response.body || !/^text\/csv(?:;|$)/i.test(type)) {
+      const error = !response.ok && type.startsWith("application/json")
+        ? await response.json().catch(() => null) : null;
+      throw new ApiError("Could not export snapshot rows", { status: response.status, code: error?.error?.code });
+    }
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > 4 * 1024 * 1024) throw new ApiError("CSV exceeds the export limit", { status: 422 });
+      chunks.push(chunk);
+    }
+    if (!size) throw new ApiError("Empty CSV response");
+    return new Blob(chunks, { type });
+  },
+  async retire(id, readId) {
+    // Independent of the aborted read. Allow cancellation to outlive pagehide.
+    const response = await fetch(readPath(id, readId), {
+      method: "DELETE", credentials: "same-origin", cache: "no-store", keepalive: true,
+      signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new ApiError("Could not release snapshot rows", { status: response.status });
+  },
 });
 
 const consoleRequest = (path, options = {}) => (

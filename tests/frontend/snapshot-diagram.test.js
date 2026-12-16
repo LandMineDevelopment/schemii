@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { columnBadgeDescriptors } from "../../src/schemii/schemii/web/assets/canvas.js";
-import { renderSnapshotObject, snapshotDiagram } from "../../src/schemii/schemii/web/assets/snapshot-diagram.js";
+import { canBrowseSnapshotTable, renderSnapshotObject, snapshotDiagram } from "../../src/schemii/schemii/web/assets/snapshot-diagram.js";
 import { bindSnapshotWorkspaces } from "../../src/schemii/schemii/web/assets/snapshot-workspaces.js";
 
 const parent = 'Parent."odd".' + "长".repeat(350);
@@ -139,10 +139,13 @@ class TestNode extends EventTarget {
   querySelectorAll(selector) {
     return this.children.flatMap(node => [...(node.tag === selector ? [node] : []), ...node.querySelectorAll(selector)]);
   }
-  querySelector(selector) { return this.ownerDocument.getElementById(selector.slice(1)); }
+  querySelector(selector) {
+    return selector.startsWith("#") ? this.ownerDocument.getElementById(selector.slice(1)) : this.querySelectorAll(selector)[0];
+  }
   closest() { return this.ownerDocument.getElementById("snapshot-dialog"); }
   contains() { return false; }
   focus() { this.ownerDocument.activeElement = this; }
+  getBoundingClientRect() { return { top: 0, left: 0, width: this.clientWidth, height: this.clientHeight }; }
   scrollIntoView() {}
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
   close() { this.open = false; this.dispatchEvent(new Event("close")); }
@@ -159,6 +162,10 @@ function fixture(t) {
   const html = readFileSync("src/schemii/schemii/web/index.html", "utf8");
   for (const [, tag, id] of html.matchAll(/<(\w+) [^>]*?\bid="([^"]+)"/g)) nodes.set(id, document.createElement(tag));
   const window = Object.assign(new EventTarget(), { matchMedia: () => Object.assign(new EventTarget(), { matches: false }) });
+  t.after(() => {
+    const dialog = nodes.get("snapshot-dialog");
+    if (dialog.open) dialog.close();
+  });
   for (const [key, value] of Object.entries({ document, window })) {
     const original = Object.getOwnPropertyDescriptor(globalThis, key);
     globalThis[key] = value;
@@ -408,4 +415,279 @@ test("the snapshot entry stays hidden for a disabled, empty inventory and on den
   result = Response.json({ enabled: false, profiles: [], workspaces: [{ id: "gone", revision: 4, access: "revoked" }] });
   await manager.refresh();
   assert.equal(get("open-snapshots").hidden, false);
+});
+
+const ordinary = {
+  ...object, virtual: false, name: ' Parent."odd".表 ', columns: [column("id")], warnings: [], indexes: [], foreign_keys: [],
+};
+
+test("only ordinary tables with known native metadata qualify for browsing", () => {
+  assert.equal(canBrowseSnapshotTable(ordinary), true);
+  assert.equal(canBrowseSnapshotTable({ ...ordinary, warnings: ["unresolved_foreign_key"] }), true);
+  for (const patch of [
+    { name: "" }, { kind: "view" }, { kind: "trigger" }, { kind: "index" }, { name: "sQlite_master" },
+    { name: "PRAGMA_table_info" }, { virtual: true }, { virtual: undefined }, { strict: null }, { without_rowid: null },
+    { indexes: null }, { columns: [] }, { columns: null }, { columns: [{}] }, { warnings: null },
+    ...[1, 2, 3].map(hidden => ({ columns: [column("generated", 0, hidden)] })),
+    ...["possible_shadow_table", "internal_table", "table_flags_unavailable", "unknown"].map(warning => ({ warnings: [warning] })),
+  ]) assert.equal(canBrowseSnapshotTable({ ...ordinary, ...patch }), false);
+});
+
+async function dataFixture(t) {
+  const get = fixture(t);
+  const profile = { id: "sqlite_a", name: "Library", revision: 3, generation: "10" };
+  const workspace = { id: "saved_1", revision: 4, name: "Library", connectionId: profile.id, connectionRevision: 3,
+    generation: "10", fingerprint: catalog.fingerprint, access: "granted" };
+  const index = { enabled: true, profiles: [profile], workspaces: [workspace] };
+  const requests = [];
+  const data = { ...catalog, objects: [ordinary, ...catalog.objects] };
+  const state = { index, requests, get };
+  const root = "/api/v1/schemii/snapshot-workspaces";
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    if (path === root) return Response.json(index);
+    if (path === root + "/saved_1") return Response.json({ workspace, catalog: data, tables: [] });
+    const url = path.slice(root.length);
+    requests.push({ path, method: options.method, body: options.body && JSON.parse(options.body), signal: options.signal });
+    if (options.method === "DELETE") return new Response(null, { status: 204 });
+    if (url === "/saved_1/reads") return Response.json({ readId: "read_1", expiresInSeconds: 30 }, { status: 201 });
+    if (url.endsWith("/run")) {
+      if (state.run) return state.run();
+      return Response.json({ readId: "read_1", expiresInSeconds: 120 });
+    }
+    if (url.includes("?offset=")) {
+      const offset = url.includes("offset=50") ? 50 : 0;
+      return Response.json({
+        offset, limit: 50, totalRows: 51, hasMore: !offset, stableKey: false, possiblyIncomplete: true,
+        columns: ["a", "a"], rows: Array.from({ length: offset ? 1 : 50 }, () => [
+          { storageClass: "text", value: offset ? "second" : "first" }, { storageClass: "null", value: null },
+        ]),
+      });
+    }
+    if (url.endsWith("/export.csv")) return state.csv();
+    throw new Error("Unexpected route");
+  });
+  const manager = bindSnapshotWorkspaces({
+    openDialog(dialog) { dialog.open = true; },
+    askConfirmation(options) { state.confirm = options; },
+  });
+  get("sql-draft").value = "SELECT postgres_draft";
+  get("open-snapshots").click();
+  await settle();
+  get("snapshot-list").querySelectorAll("button")[0].click();
+  await settle();
+  return Object.assign(state, { manager });
+}
+
+function edit(draft, sql) {
+  draft.value = sql;
+  draft.dispatchEvent(new Event("input"));
+}
+
+test("browse is explicit in native details and returns to the same cards, selection, camera, focus and unsaved layout", async t => {
+  const { get, manager, requests } = await dataFixture(t);
+  const cards = get("snapshot-cards");
+  const details = get("snapshot-details");
+  cards.children[2].click();
+  assert.equal(details.querySelectorAll("button").length, 0);
+  const card = cards.children[0];
+  card.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "ArrowRight" }));
+  get("snapshot-in").click();
+  const camera = get("snapshot-stage").style.transform;
+  const left = card.style.left;
+  const browse = details.querySelector("button");
+  assert.equal(browse.textContent, "Browse rows");
+  assert.deepEqual(requests, []);
+  browse.click();
+  await settle();
+  assert.equal(get("snapshot-data-title").textContent, 'main." Parent.""odd"".表 "');
+  assert.equal(get("snapshot-diagram").hidden, true);
+  assert.equal(get("snapshot-editor").hidden, true);
+  assert.deepEqual(requests[1].body, { operation: "browse", table: ordinary.name });
+  assert.match(get("snapshot-read-status").textContent, /1–50 of 51 rows.*No stable key.*incomplete.*retained rows/);
+  assert.equal(get("snapshot-previous").disabled, true);
+  get("snapshot-next").click();
+  await settle();
+  assert.equal(get("snapshot-next").disabled, true);
+  assert.match(get("snapshot-grid").textContent, /second/);
+  assert.doesNotMatch(get("snapshot-grid").textContent, /first/);
+  assert.equal(get("snapshot-back").attributes["aria-label"], "Back to diagram");
+  get("snapshot-dialog").dispatchEvent(new Event("cancel", { cancelable: true }));
+  assert.equal(manager.isOpen, true);
+  assert.equal(manager.hasDraft, true);
+  assert.equal(get("snapshot-diagram").hidden, false);
+  assert.equal(get("snapshot-data").hidden, true);
+  assert.equal(get("snapshot-grid").textContent, "");
+  assert.equal(requests.at(-1).method, "DELETE");
+  assert.equal(document.activeElement, browse);
+  assert.equal(cards.children[0], card);
+  assert.equal(card.attributes["aria-pressed"], "true");
+  assert.equal(card.style.left, left);
+  assert.equal(get("snapshot-stage").style.transform, camera);
+  assert.equal(get("sql-draft").value, "SELECT postgres_draft");
+});
+
+test("the query stays local through editing, cancellation, browsing and guarded exit alongside a layout draft", async t => {
+  const f = await dataFixture(t);
+  const { get, manager, requests } = f;
+  const sql = get("snapshot-sql");
+  get("snapshot-query").click();
+  assert.equal(document.activeElement, sql);
+  assert.equal(get("snapshot-run").disabled, true);
+  edit(sql, "DROP TABLE x");
+  assert.equal(get("snapshot-run").disabled, true);
+  edit(sql, "SELECT 'private'");
+  assert.equal(manager.hasDraft, true);
+  assert.deepEqual(requests, []);
+  let finish;
+  f.run = () => new Promise(resolve => { finish = resolve; });
+  sql.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "Enter", ctrlKey: true }));
+  await settle();
+  assert.equal(get("snapshot-cancel").hidden, false);
+  assert.deepEqual(requests[0].body, { operation: "query", fingerprint: catalog.fingerprint });
+  assert.deepEqual(requests[1].body, { operation: "query", sql: sql.value });
+  get("snapshot-cancel").click();
+  assert.equal(requests[1].signal.aborted, true);
+  assert.equal(requests[2].method, "DELETE");
+  finish(Response.json({ readId: "read_1", expiresInSeconds: 120 }));
+  await settle();
+  assert.equal(requests.length, 3);
+  get("snapshot-back").click();
+  assert.equal(get("snapshot-query-label").textContent, "Query draft");
+  get("snapshot-cards").children[0].dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "ArrowRight" }));
+  f.run = null;
+  get("snapshot-details").querySelector("button").click();
+  await settle();
+  manager.close();
+  assert.equal(manager.isOpen, true);
+  get("snapshot-query").click();
+  assert.equal(sql.value, "SELECT 'private'");
+  assert.equal(get("snapshot-grid").textContent, "");
+  get("snapshot-close").click();
+  assert.match(f.confirm.title, /layout and query/);
+  assert.equal(manager.isOpen, true);
+  assert.equal(manager.hasDraft, true);
+  f.confirm.callback();
+  assert.equal(manager.isOpen, false);
+  assert.equal(manager.hasDraft, false);
+  assert.equal(sql.value, "");
+  assert.equal(get("sql-draft").value, "SELECT postgres_draft");
+  assert.ok(requests.every(r => r.path.startsWith("/api/v1/schemii/snapshot-workspaces/saved_1/reads")));
+});
+
+test("backgrounding clears rows and rechecks access without rerunning, including offline drafts, revocation and pagehide", async t => {
+  const { get, index, manager, requests } = await dataFixture(t);
+  const sql = get("snapshot-sql");
+  get("snapshot-query").click();
+  edit(sql, "SELECT 'private'");
+  get("snapshot-run").click();
+  await settle();
+  assert.match(get("snapshot-grid").textContent, /first/);
+  edit(sql, "SELECT 'new'");
+  assert.match(get("snapshot-read-status").textContent, /Draft changed/);
+  document.hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(get("snapshot-grid").textContent, "");
+  assert.equal(requests.at(-1).method, "DELETE");
+  index.enabled = false;
+  document.hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(get("snapshot-data").hidden, true);
+  await settle();
+  assert.equal(get("snapshot-run").disabled, true);
+  assert.equal(sql.value, "SELECT 'new'");
+  assert.equal(manager.hasDraft, true);
+  const count = requests.length;
+  get("snapshot-run").click();
+  assert.equal(requests.length, count);
+  index.enabled = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  assert.equal(get("snapshot-run").disabled, false);
+  assert.equal(requests.length, count);
+  get("snapshot-run").click();
+  await settle();
+  assert.match(get("snapshot-grid").textContent, /first/);
+  index.workspaces = [];
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(get("snapshot-grid").textContent, "");
+  await settle();
+  assert.equal(sql.value, "");
+  assert.equal(get("snapshot-data").hidden, true);
+  assert.equal(get("snapshot-cards").childElementCount, 0);
+  assert.equal(manager.hasDraft, false);
+});
+
+test("an access error during export rechecks the saved grant and pagehide cancels a later read", async t => {
+  const f = await dataFixture(t);
+  const { get, manager, requests } = f;
+  get("snapshot-query").click();
+  const sql = get("snapshot-sql");
+  edit(sql, "SELECT 1");
+  get("snapshot-run").click();
+  await settle();
+  f.csv = () => Response.json({ error: { message: "restricted" } }, { status: 403 });
+  get("snapshot-export").click();
+  await settle();
+  assert.equal(get("snapshot-grid").textContent, "");
+  assert.equal(sql.value, "SELECT 1");
+  assert.equal(manager.isOpen, true);
+  assert.equal(get("snapshot-run").disabled, false);
+  assert.doesNotMatch(get("snapshot-read-status").textContent, /restricted/);
+  get("snapshot-run").click();
+  await settle();
+  assert.match(get("snapshot-grid").textContent, /first/);
+  window.dispatchEvent(new Event("pagehide"));
+  assert.equal(requests.at(-1).method, "DELETE");
+  assert.equal(get("snapshot-grid").textContent, "");
+  assert.equal(sql.value, "");
+  assert.equal(manager.isOpen, false);
+});
+
+test("Export CSV downloads the server file from a later page and releases the object URL immediately", async t => {
+  const f = await dataFixture(t);
+  const { get, requests } = f;
+  const bytes = '"first","first"\r\n"9223372036854775807","\\x00ff"\r\n"\\N","second"\r\n';
+  let downloaded;
+  t.mock.method(URL, "createObjectURL", blob => { downloaded = blob; return "blob:local"; });
+  const revoke = t.mock.method(URL, "revokeObjectURL", () => {});
+  f.csv = () => new Response(bytes, { headers: { "Content-Type": "text/csv; charset=utf-8" } });
+  get("snapshot-query").click();
+  edit(get("snapshot-sql"), "SELECT 1");
+  get("snapshot-run").click();
+  await settle();
+  get("snapshot-next").click();
+  await settle();
+  get("snapshot-export").click();
+  await settle();
+  assert.match(requests.at(-1).path, /\/reads\/read_1\/export\.csv$/);
+  assert.equal(await downloaded.text(), bytes);
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments), [["blob:local"]]);
+  assert.match(get("snapshot-read-status").textContent, /CSV download started.*51–51/);
+});
+
+test("a stale read blocks both entry points but preserves the layout and recoverable query", async t => {
+  const f = await dataFixture(t);
+  const { get, requests } = f;
+  const card = get("snapshot-cards").children[0];
+  card.click();
+  const browse = get("snapshot-details").querySelector("button");
+  get("snapshot-query").click();
+  edit(get("snapshot-sql"), "SELECT 1");
+  f.run = () => Response.json({ error: { code: "snapshot_stale" } }, { status: 409 });
+  get("snapshot-run").click();
+  await settle();
+  assert.equal(get("snapshot-run").disabled, true);
+  assert.match(get("snapshot-read-status").textContent, /changed/);
+  assert.equal(get("snapshot-sql").value, "SELECT 1");
+  get("snapshot-back").click();
+  assert.equal(get("snapshot-cards").children[0], card);
+  assert.equal(browse.hidden, true);
+  const count = requests.length;
+  browse.click();
+  assert.equal(requests.length, count);
+  get("snapshot-back").click();
+  assert.match(f.confirm.title, /unsaved query/);
+  f.confirm.callback();
+  await settle();
+  assert.equal(get("snapshot-sql").value, "");
 });

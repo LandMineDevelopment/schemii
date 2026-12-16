@@ -1,0 +1,260 @@
+import { downloadContent } from "#common/ui.js";
+import { snapshotReadApi, SNAPSHOT_PAGE_SIZE } from "./api.js";
+import { renderSnapshotPage, validSnapshotPage } from "./snapshot-results.js";
+
+const expired = "Result expired. Run the query or reload the table to continue.";
+
+function failure(error, busy) {
+  if (error.code === "snapshot_cancelled") return "Read cancelled.";
+  if (error.status === 410) return expired;
+  if (error.status === 422) {
+    if (busy === "export") return "CSV exceeds the export limit. Select fewer rows or columns.";
+    if (error.code === "snapshot_limit") return "Read limit reached. Select fewer rows or columns.";
+    return "Read rejected. Check the table, columns and limits. Only one supported SELECT is allowed.";
+  }
+  if (error.status === 503) return "Snapshot busy or unavailable. Try again later.";
+  if (error.status === 504 || error.code === "request_timeout" || error.name === "TimeoutError") {
+    return "Read timed out. Try a smaller selection.";
+  }
+  return "Could not complete the read. Check your connection and try again.";
+}
+
+function validLease(lease, readId) {
+  return lease?.readId === readId && Number.isFinite(lease.expiresInSeconds)
+    && lease.expiresInSeconds > 0 && lease.expiresInSeconds <= 120;
+}
+
+// A reservation, its run, and every delivery share one cancellation boundary.
+// Retire on replacement even if a response wins the race with abort().
+export function createSnapshotReader(api, { workspace, render, invalidate, download = downloadContent }) {
+  let active = null;
+  let busy = null;
+  let page = null;
+
+  function update(phase, notice = "") {
+    busy = phase;
+    render({ busy, notice, page, expiresAt: active?.expiresAt });
+  }
+
+  function retire(read) {
+    if (read.readId) {
+      // Best effort when offline or navigating away. The server also expires
+      // abandoned reservations and results without a client heartbeat.
+      void api.retire(read.workspace.id, read.readId).catch(() => {});
+    }
+  }
+
+  function clear(notice = "") {
+    const read = active;
+    active = page = null;
+    if (read) {
+      clearTimeout(read.timer);
+      read.controller.abort();
+      retire(read);
+    }
+    update(null, notice);
+  }
+
+  function current(read) {
+    if (active !== read) return false;
+    if (workspace() !== read.workspace) clear();
+    else if (read.expiresAt && Date.now() >= read.expiresAt) clear(expired);
+    return active === read;
+  }
+
+  function renew(read, lease) {
+    if (!validLease(lease, read.readId)) throw new Error("Invalid read lease");
+    clearTimeout(read.timer);
+    const duration = lease.expiresInSeconds * 1000;
+    read.expiresAt = Date.now() + duration;
+    read.timer = setTimeout(() => {
+      if (read === active) clear(expired);
+    }, duration);
+  }
+
+  async function deliver(read, offset) {
+    const result = await api.page(read.workspace.id, read.readId, offset, read.controller.signal);
+    if (!current(read)) return;
+    if (!validSnapshotPage(result, offset, page)) throw new Error("Invalid result page");
+    page = result;
+    update(null);
+  }
+
+  async function request(read, phase, operation) {
+    update(phase);
+    try {
+      await operation();
+    } catch (error) {
+      if (!current(read)) return;
+      clear(failure(error, phase));
+      if ([401, 403, 404].includes(error.status)) invalidate("verify");
+      else if (error.status === 409 && error.code !== "snapshot_cancelled") invalidate("changed");
+      else if (["snapshot_unavailable", "sqlite_unavailable"].includes(error.code)) invalidate("unavailable");
+    }
+  }
+
+  function run(body) {
+    const saved = workspace();
+    if (!saved || busy) return;
+    if (active) clear();
+    const read = { workspace: saved, controller: new AbortController() };
+    const { signal } = read.controller;
+    active = read;
+    return request(read, body.operation, async () => {
+      const lease = await api.reserve(saved.id, body.operation, saved.fingerprint, signal);
+      if (typeof lease?.readId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(lease.readId)) throw new Error("Invalid read ID");
+      read.readId = lease.readId;
+      if (read !== active) return retire(read);
+      if (!current(read)) return;
+      renew(read, lease);
+      const result = await api.run(saved.id, read.readId, body, signal);
+      if (!current(read)) return;
+      renew(read, result);
+      await deliver(read, 0);
+    });
+  }
+
+  function turn(direction) {
+    const read = active;
+    if (busy || !page || !current(read)) return;
+    const available = direction === 1 ? page.hasMore : direction === -1 && page.offset > 0;
+    if (!available) return;
+    return request(read, "page", () => deliver(read, page.offset + direction * SNAPSHOT_PAGE_SIZE));
+  }
+
+  function exportCsv() {
+    const read = active;
+    if (busy || !page || !current(read)) return;
+    return request(read, "export", async () => {
+      const csv = await api.csv(read.workspace.id, read.readId, read.controller.signal);
+      if (!current(read)) return;
+      download(csv, "snapshot-results.csv");
+      update(null, "CSV download started.");
+    });
+  }
+
+  return { run, turn, exportCsv, clear };
+}
+
+const progress = {
+  browse: "Loading rows…", query: "Running SELECT…", page: "Loading page…", export: "Preparing CSV…",
+};
+
+export function queryProblem(sql) {
+  if (sql.length > 8192 || new Blob([sql]).size > 8192) return "SQL exceeds the 8 KiB limit.";
+  if (!sql.trim()) return "";
+  // A typing aid only. SQLite owns parsing and read authorization. Ignore
+  // separators inside comments, quoted identifiers and string literals.
+  const tokens = sql.replace(/(--[^\n]*|\/\*[\s\S]*?\*\/)|'[^']*'|"[^"]*"|`[^`]*`|\[[^\]]*\]/g,
+    (_, comment) => comment ? " " : "x");
+  if (!/^\s*select\b/i.test(sql) || sql.includes("\0") || /;\s*\S/.test(tokens)) {
+    return "Enter one SELECT statement.";
+  }
+  return "";
+}
+
+function resultSummary(page, expiresAt, browse) {
+  const range = page.totalRows > 1 ? `${page.offset + 1}–${page.offset + page.rows.length} of ${page.totalRows} rows`
+    : page.totalRows ? "1 row" : "No rows";
+  const order = browse ? (page.stableKey ? "Key order" : "No stable key · order may change on reload") : "";
+  const expires = new Date(expiresAt).toLocaleTimeString();
+  const partial = page.possiblyIncomplete ? "Results may be incomplete. CSV includes retained rows only." : "";
+  return [range, order, `Expires at ${expires}`, partial].filter(Boolean).join(" · ");
+}
+
+export function bindSnapshotReads({ workspace, invalidate }) {
+  const get = id => document.getElementById(`snapshot-${id}`);
+  const draft = get("sql");
+  const grid = get("grid");
+  const status = get("read-status");
+  const cancel = get("cancel");
+  const paging = get("paging");
+  const reader = createSnapshotReader(snapshotReadApi, { workspace, invalidate, render });
+  let table = null;
+  let changed = false;
+  let state = {};
+  let unavailable = "";
+
+  function render(next) {
+    const { busy, notice, page, expiresAt } = next;
+    const focus = document.activeElement;
+    const query = table === null;
+    const problem = query ? queryProblem(draft.value) : "";
+    get("run").hidden = !query || Boolean(busy);
+    const live = Boolean(workspace());
+    get("run").disabled = !live || !draft.value.trim() || Boolean(problem || busy);
+    get("retry").hidden = query || Boolean(busy);
+    get("retry").disabled = !live;
+    cancel.hidden = !busy;
+    paging.hidden = !page;
+    get("previous").disabled = Boolean(busy) || !page?.offset;
+    get("next").disabled = Boolean(busy) || !page?.hasMore;
+    get("export").disabled = Boolean(busy) || !page;
+    grid.setAttribute("aria-busy", String(Boolean(busy)));
+    grid.hidden = !page;
+    if (page !== state.page) renderSnapshotPage(grid, page);
+    const message = [
+      !live ? unavailable : progress[busy] || notice, problem,
+      page && changed && "Draft changed since the last run.",
+      page && resultSummary(page, expiresAt, !query),
+    ].filter(Boolean).join(" ") || "Run a query to see results here.";
+    if (status.textContent !== message) status.textContent = message;
+    status.dataset.warning = String(Boolean(problem || page?.possiblyIncomplete || !live || (!page && notice)));
+    if (busy && !state.busy && focus !== draft) cancel.focus();
+    if (!busy && live && (focus === cancel || (!page && (focus === grid || paging.contains(focus))))) {
+      (page ? grid : query ? draft : get("retry")).focus();
+    }
+    state = next;
+  }
+
+  function run() {
+    if (state.busy || !workspace()) return;
+    if (table === null && (!draft.value.trim() || queryProblem(draft.value))) return;
+    changed = false;
+    reader.run(table === null ? { operation: "query", sql: draft.value } : { operation: "browse", table });
+  }
+
+  draft.addEventListener("input", () => {
+    changed = true;
+    render(state);
+  });
+  draft.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey) || event.isComposing) return;
+    event.preventDefault();
+    if (!event.repeat) run();
+  });
+  get("run").addEventListener("click", run);
+  get("retry").addEventListener("click", run);
+  cancel.addEventListener("click", () => reader.clear("Cancellation requested."));
+  get("previous").addEventListener("click", () => reader.turn(-1));
+  get("next").addEventListener("click", () => reader.turn(1));
+  get("export").addEventListener("click", reader.exportCsv);
+
+  return {
+    open(object) {
+      get("data").scrollTop = 0;
+      table = object?.name ?? null;
+      get("editor").hidden = Boolean(object);
+      get("data-title").textContent = object ? `main."${table.replaceAll('"', '""')}"` : "SQLite query";
+      render({});
+      if (object) {
+        get("data-title").focus();
+        run();
+      } else draft.focus();
+    },
+    pause() {
+      reader.clear("Results cleared. Run again to reload.");
+    },
+    resume(reason) {
+      unavailable = reason;
+      render(state);
+    },
+    close(discardDraft = false) {
+      if (discardDraft) draft.value = "";
+      table = null;
+      get("data-title").textContent = "";
+      reader.clear();
+    },
+    get hasDraft() { return draft.value.length > 0; },
+  };
+}

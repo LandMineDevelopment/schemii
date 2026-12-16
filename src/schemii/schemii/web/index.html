@@ -16,6 +16,7 @@
     <link rel="stylesheet" href="assets/design-editors.css" />
     <link rel="stylesheet" href="assets/workspace-inspector.css" />
     <link rel="stylesheet" href="assets/snapshot-diagram.css" />
+    <link rel="stylesheet" href="assets/snapshot-reads.css" />
     <link rel="stylesheet" href="assets/design-migration.css" />
     <link rel="stylesheet" href="assets/console.css" />
     <link rel="stylesheet" href="/assets/common/transient-cue.css" />
@@ -389,8 +390,9 @@
           <button class="ui-icon-button" id="snapshot-reload" type="button" data-ui-icon="refresh" aria-label="Reload snapshots"></button>
           <button class="ui-icon-button" id="snapshot-close" type="button" data-ui-icon="close" aria-label="Close snapshots"></button>
         </header>
-        <div class="snapshot-status">
+        <div class="snapshot-status" id="snapshot-toolbar">
           <span id="snapshot-status" role="status"></span>
+          <button class="ui-button compact" id="snapshot-query" type="button" data-ui-icon-leading="sql" aria-controls="snapshot-data" hidden><span id="snapshot-query-label">Query</span></button>
           <button class="ui-button compact" id="snapshot-compare" type="button" data-ui-icon-leading="refresh" hidden>Compare</button>
           <button class="ui-button compact primary" id="snapshot-save" type="button" data-ui-icon-leading="save" hidden>Save layout</button>
         </div>
@@ -445,6 +447,29 @@
             </header>
             <div class="ui-dock-pane__body" id="snapshot-details" tabindex="0"></div>
           </aside>
+        </section>
+        <section id="snapshot-data" aria-labelledby="snapshot-data-title" hidden>
+          <div class="snapshot-read-head">
+            <h3 id="snapshot-data-title" tabindex="-1"></h3>
+            <div class="ui-action-group">
+              <button class="ui-button compact primary" id="snapshot-run" type="button" data-ui-icon-leading="run" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>Run</button>
+              <button class="ui-button compact" id="snapshot-retry" type="button" data-ui-icon-leading="refresh" hidden>Reload rows</button>
+              <button class="ui-button compact" id="snapshot-cancel" type="button" data-ui-icon-leading="stop" hidden>Cancel</button>
+            </div>
+          </div>
+          <div id="snapshot-editor">
+            <textarea id="snapshot-sql" rows="4" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="SQLite query" aria-describedby="snapshot-query-help" placeholder="SELECT * FROM &quot;table name&quot; LIMIT 50"></textarea>
+            <small id="snapshot-query-help">One SELECT · Up to 8 KiB of SQL and 1,000 rows or 1 MiB of data. This draft lasts until you leave the diagram.</small>
+          </div>
+          <div class="snapshot-result-bar">
+            <div id="snapshot-read-status" role="status" aria-atomic="true"></div>
+            <div class="ui-action-group" id="snapshot-paging" hidden>
+              <button class="ui-icon-button compact" id="snapshot-previous" type="button" data-ui-icon="earlier" aria-label="Previous page" aria-controls="snapshot-grid"></button>
+              <button class="ui-icon-button compact" id="snapshot-next" type="button" data-ui-icon="later" aria-label="Next page" aria-controls="snapshot-grid"></button>
+              <button class="ui-button compact" id="snapshot-export" type="button" data-ui-icon-leading="download" title="Download all retained rows, including full BLOBs">Export CSV</button>
+            </div>
+          </div>
+          <div id="snapshot-grid" role="region" aria-label="Scrollable results" tabindex="0" hidden></div>
         </section>
       </div>
     </dialog>
