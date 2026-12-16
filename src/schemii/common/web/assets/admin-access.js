@@ -1,4 +1,5 @@
 import { element as el } from './dom.js';
+import { POOL } from './admin-data.js';
 import { scopeIdentity } from './admin-policy.js';
 import { check, label } from './accounts-controls.js';
 
@@ -13,6 +14,10 @@ const ACCESS_CAPABILITIES = [
   ['schemer:access', 'Schemer — view granted dashboards'],
   ['schemer:author', 'Schemer — create and edit dashboards'],
 ];
+// The server reserves this prefix even when the snapshot registry is disabled.
+export const isSnapshotId = id => id?.startsWith('sqlite_');
+export const isSnapshotGrant = grant => grant.owner_id === POOL && isSnapshotId(grant.connection_id);
+
 export function directAccess(user) {
   return user?.direct_access || { capabilities: [], connections: [], dashboards: [] };
 }
@@ -29,11 +34,18 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
     id,
     ...check(label, current.capabilities.includes(id)),
   }));
-  const managed = resources.connections.filter((connection) => connection.ownership === 'schemii');
+  // Saves replace the entire grant set, but /admin/resources only lists PostgreSQL.
+  const managed = resources.connections.filter(
+    connection => connection.ownership === 'schemii' && !isSnapshotId(connection.id),
+  );
   const key = (owner, id) => JSON.stringify([owner, id]);
   const byProfile = new Map(current.connections.map(grant => [key(grant.owner_id, grant.connection_id), grant]));
   const byDashboard = new Map(current.dashboards.map(grant => [key(grant.owner_id, grant.dashboard_id), grant]));
   const profileIndex = new Map(managed.map((connection, i) => [key(connection.owner_id, connection.id), i]));
+  const unlisted = current.connections.filter(grant =>
+    grant.owner_id === POOL && !profileIndex.has(key(grant.owner_id, grant.connection_id)),
+  );
+  const snapshots = unlisted.filter(isSnapshotGrant);
   const profiles = managed.map((connection) => {
     const grant = byProfile.get(key(connection.owner_id, connection.id));
     const preselected = !access && selectedConnection?.id === connection.id;
@@ -98,6 +110,16 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
     const chosenCapabilities = capabilities
       .filter((capability) => capability.input.checked)
       .map((capability) => capability.id);
+    if (snapshots.length && !chosenCapabilities.includes('schemii:access')) {
+      throw new Error('Keep Schemii access enabled here or remove the SQLite grants through the admin API first.');
+    }
+    if (snapshots.length && snapshots.length !== unlisted.length) {
+      throw new Error('A saved PostgreSQL profile is missing. Reload the editor or review the grants through the admin API.');
+    }
+    if (snapshots.some(grant => grant.allow_authoring !== true) ||
+        current.dashboards.some(grant => isSnapshotId(grant.connection_id))) {
+      throw new Error('This editor cannot preserve these SQLite permissions. Review them through the admin API before saving.');
+    }
     if (chosenCapabilities.includes('schemer:author') && !chosenCapabilities.includes('schemer:access')) {
       throw new Error('Schemer editing requires Schemer access in the same access set.');
     }
@@ -133,16 +155,18 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
           connection_id: profile.connection.id,
           owner_id: profile.connection.owner_id,
           allow_authoring: profile.authoring.input.checked,
-        })),
+        }))
+        .concat(snapshots),
       dashboards: chosenDashboards,
     };
   }
-  return { capabilities, profiles, dashboards, values };
+  return { capabilities, profiles, dashboards, snapshots, values };
 }
 export function roleAiScopes(role) {
   if (!role) return [];
   const scopes = new Map();
   const add = (product, connectionOwnerId, connectionId) => {
+    if (isSnapshotId(connectionId)) return;
     const scope = { product, connectionOwnerId, connectionId };
     scopes.set(scopeIdentity(scope), scope);
   };
@@ -151,7 +175,7 @@ export function roleAiScopes(role) {
     if (product === 'schemii') add(product, null, null);
     for (const grant of role.connections) {
       if (
-        grant.owner_id === 'user_schemii_connection_pool' &&
+        grant.owner_id === POOL &&
         grant.allow_authoring &&
         (product !== 'schemer' || role.capabilities.includes('schemer:author'))
       ) {
@@ -160,7 +184,7 @@ export function roleAiScopes(role) {
     }
     if (product === 'schemer')
       for (const grant of role.dashboards) {
-        if (grant.connection_owner_id === 'user_schemii_connection_pool')
+        if (grant.connection_owner_id === POOL)
           add(product, grant.connection_owner_id, grant.connection_id);
       }
   }
