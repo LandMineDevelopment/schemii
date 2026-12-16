@@ -18,6 +18,7 @@ from schemii.common.api.models import ApiModel
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal
+from schemii.common.postgres.console.models import ReportCancellation
 from schemii.common.connections import routes as connections
 from schemii.common.connections.models import PostgresConnectionCreate, PostgresConnectionUpdate
 from schemii.schemii.workspaces import routes as workspaces
@@ -180,6 +181,8 @@ def execute_action(services, owner, workspace_id, action, *, expected=None):
     else:
         principal = Principal(user_id=owner, authentication_source='local_prototype')
     value = operation.handler(request=request, principal=principal, **kwargs)
+    if parsed.operation == 'cancel_query':
+        value = ReportCancellation(id=value.id, status=value.status)
     if parsed.operation == 'list_connections':
         value.connections = [profile for profile in value.connections
                              if supports_assistant(services.connections, owner, 'schemii', profile)]

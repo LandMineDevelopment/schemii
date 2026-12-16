@@ -25,6 +25,7 @@ from schemii.common.ai.tool_schema import provider_schema
 from schemii.common.ai.results import bounded_page as _bounded_page
 from schemii.common.connections import routes as connection_routes
 from schemii.common.metadata.models import Principal
+from schemii.common.postgres.console.models import ReportCancellation
 from schemii.common.query_executions import routes as query_routes
 from . import routes
 from .models import Contract, ExploreState, ExploreUpdate, LayoutUpdate, ModelDuplicate, ModelPatch, ModelUpdate, PreviewCreate, PreviewUpdate, SelectedField
@@ -593,6 +594,8 @@ def _execute(services, owner, current_model_id, parsed, binding, read):
         tasks = BackgroundTasks()
         kwargs["background_tasks"] = tasks
     result = handler(**kwargs)
+    if name == "cancel_execution":
+        result = ReportCancellation(id=result.id, status=result.status)
     if tasks is not None:
         return _run_query(services, owner, binding, tasks, result)
     if name in {"duplicate_model", "update_model", "patch_model", "update_layout", "update_explore"}:

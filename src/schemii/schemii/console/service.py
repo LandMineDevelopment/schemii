@@ -21,6 +21,7 @@ from schemii.common.connections.operations import TargetBinding, TargetChangedEr
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.service import ConnectionService, ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.common.query_executions.activity import report_progress
 from schemii.common.query_executions.cancellation import check_query_authority
@@ -50,6 +51,7 @@ from schemii.common.postgres.console.models import (
     ConsoleExecution,
     ConsoleExecutionCreate,
     ManagedReadCreate,
+    ReportCancellation,
     ConsoleResultPage,
     ConsoleSettings,
     ConsoleTransaction,
@@ -1226,7 +1228,11 @@ class ConsoleService:
     def read_owned(
         self, owner_id: str, execution_id: str, connections: ConnectionService | ProductConnectionAccess,
     ) -> _ExecutionRead:
-        record = self._owned_record(owner_id, execution_id)
+        return self._read_record(self._owned_record(owner_id, execution_id), connections)
+
+    def _read_record(
+        self, record: ConsoleExecutionRecord, connections: ConnectionService | ProductConnectionAccess,
+    ) -> _ExecutionRead:
         # The durable origin outlives both the result lease and this process.
         if record.report_only:
             raise ConsoleServiceError(
@@ -1255,10 +1261,14 @@ class ConsoleService:
         self._authorize_record(record, self._connections)
         return record.execution
 
-    def cancel(self, owner_id: str, workspace_id: str | None, execution_id: str) -> ConsoleExecution:
+    def cancel(
+        self, owner_id: str, workspace_id: str | None, execution_id: str,
+    ) -> ConsoleExecution | ReportCancellation:
         try:
             self._workspace_record(owner_id, workspace_id, execution_id)
-            return self.cancel_owned(owner_id, execution_id).execution
+            # Workspace-less cleanup can belong to a different product.
+            access = self._connections if workspace_id is not None else None
+            return self.cancel_owned(owner_id, execution_id, access)
         except Exception:
             # Connection acquisition itself can fail before repository mapping.
             # A late reservation may have only a protection marker. If metadata
@@ -1274,8 +1284,11 @@ class ConsoleService:
                     self._interrupt_read(active)
             raise
 
-    def cancel_owned(self, owner_id: str, execution_id: str) -> ConsoleExecutionRecord:
-        """Cancel by exact owner and return the durable origin with the resulting status."""
+    def cancel_owned(
+        self, owner_id: str, execution_id: str,
+        connections: ConnectionService | ProductConnectionAccess | None = None,
+    ) -> ConsoleExecution | ReportCancellation:
+        """Interrupt by exact owner, independently of permission to see the receipt."""
         try:
             record = self._repository.request_cancel(
                 owner_id, execution_id, self._clock()
@@ -1301,8 +1314,15 @@ class ConsoleService:
             self._interrupt_read(retained)
         # A running worker can publish its terminal state while being signalled.
         if record.execution.status == "running":
-            return self._owned_record(owner_id, execution_id)
-        return record
+            record = self._owned_record(owner_id, execution_id)
+        # Only the optional receipt read may degrade to an acknowledgement.
+        # Ownership, interruption and status lookup failures still propagate.
+        if connections is not None and not record.report_only:
+            try:
+                return self._read_record(record, connections).execution
+            except (ConsoleServiceError, ApiProblem, MetadataStorageUnavailableError):
+                pass
+        return ReportCancellation(id=record.execution.id, status=record.execution.status)
 
     def _interrupt_read(self, retained: _ActiveConsoleReadSession) -> None:
         cancel_read = getattr(retained.postgres, "cancel", None)
