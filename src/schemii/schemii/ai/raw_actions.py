@@ -2,6 +2,7 @@
 from typing import Literal
 from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from schemii.common.ai.targets import check_source
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.operations import TargetOperation
 
@@ -86,6 +87,13 @@ def _copy_can_write(sql):
     return query is not None
 
 
+def _execution_metadata(receipt):
+    # Never persist a result set, plan, notice or database error with an approval.
+    fields = ("id", "sessionId", "status", "sqlstate", "elapsedMs", "transactionStatus",
+              "completedStatements", "createdAt", "resultsTruncated")
+    return {key: receipt[key] for key in fields if key in receipt}
+
+
 def execute(ai, owner, chat, action, authorized, *, expected):
     from schemii.schemii.console.raw_session import SessionCreate, SqlCreate
     from schemii.schemii.console.raw_session import build_raw_explain_sql
@@ -104,17 +112,18 @@ def execute(ai, owner, chat, action, authorized, *, expected):
         sessions = manager.list_sessions(owner, chat.workspace_id)
         check()
         return sessions
-    session = manager.get(owner, chat.workspace_id, request.sessionId, validate_target=operation not in {'close', 'cancel'})
+    session = manager.get(owner, chat.workspace_id, request.sessionId,
+                          validate_target=operation not in {'close', 'cancel'}, expected=expected)
     if operation == 'inspect':
-        result = {'session': manager.view(session), 'activity': manager.activity(session)}
-        if request.executionId:
-            receipt = session['executions'].get(request.executionId)
-            if receipt is None:
-                raise ApiProblem(404, 'console_execution_not_found', 'Execution is not in this session')
-            result['execution'] = {key: value for key, value in receipt.items() if key not in {'results', 'notices', 'errorMessage'}}
+        def inspect():
+            result = {'session': manager.view(session), 'activity': manager.activity(session)}
+            check()
+            return result
 
-        check()
-        return result
+        if not request.executionId:
+            return inspect()
+        with manager.execution_receipt(session, request.executionId) as receipt:
+            return {**inspect(), 'execution': _execution_metadata(receipt)}
     if operation == 'cancel':
         with session['signalLock']:
             if session['revision'] != request.expectedRevision or (request.executionId and session['currentExecutionId'] != request.executionId):
@@ -152,9 +161,10 @@ def execute(ai, owner, chat, action, authorized, *, expected):
         if execution["status"] == "reserved":
             execution.update(status="cancelled")
             manager.release(session)
-    # Durable operation receipts contain metadata only. Row values are inspected
-    # separately under structured_data_read and remain in the volatile session.
-    return {key: value for key, value in execution.items() if key not in {'results', 'notices', 'errorMessage'}}
+    with manager.execution_receipt(session, execution["id"]) as receipt:
+        summary = _execution_metadata(receipt)
+        check()
+        return summary
 
 class RawResults(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -166,17 +176,26 @@ def results(ai, owner, chat, arguments):
     request = RawResults.model_validate(arguments)
     if not chat.capabilities.structured_data_read:
         raise ApiProblem(403, 'ai_permission_required', 'Enable Analyze query results')
-    session = ai.raw_console.get(owner, chat.workspace_id, request.sessionId)
-    receipt = session['executions'].get(request.executionId)
-    if receipt is None:
-        raise ApiProblem(404, 'console_execution_not_found', 'The result expired; SQL was not replayed')
+    workspace = ai.services.workspaces.get(owner, chat.workspace_id)
+    binding = check_source(ai.connection_access, owner, workspace, TargetOperation.RAW_SESSION)
+    session = ai.raw_console.get(owner, chat.workspace_id, request.sessionId, expected=binding)
+    with ai.raw_console.execution_receipt(session, request.executionId) as receipt:
+        response = _sample_results(ai.policy, request, receipt)
+        current = ai.repository.get_chat(owner, chat.id)
+        if current.revision != chat.revision or not current.capabilities.structured_data_read:
+            raise ApiProblem(409, 'ai_permission_changed', 'Result access changed during inspection')
+        ai._check_delivery(binding)
+        return response
+
+
+def _sample_results(policy, request, receipt):
     import json
     response = {'sessionId': request.sessionId, 'executionId': request.executionId,
                 'status': receipt['status'], 'results': [], 'transientData': True,
                 'sampled': False, 'omittedResults': 0, 'notices': [],
                 'sampleNotice': 'Values are bounded samples from this session. SQL was not replayed.'}
-    budget = ai.policy.result_context_bytes
-    remaining = ai.policy.result_context_rows
+    budget = policy.result_context_bytes
+    remaining = policy.result_context_rows
     def fits():
         return len(json.dumps(response, ensure_ascii=False, default=str).encode()) <= budget
     for source in receipt['results']:

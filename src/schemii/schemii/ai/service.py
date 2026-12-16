@@ -890,7 +890,6 @@ class AiService:
         if name in DIRECT_TOOLS and not tool_enabled(name, chat.capabilities, arguments):
             raise AiServiceError(403, "ai_permission_required", f"Enable the action for {name} in Assistant settings")
         direct = {
-            "schemii_raw_results": TargetOperation.RAW_SESSION,
             "schemii_query_activity": TargetOperation.CONSOLE_READ,
             "schemii_list_relations": TargetOperation.INSPECT_CATALOG,
         }
@@ -904,6 +903,7 @@ class AiService:
 
     def _direct_result(self, owner, chat, name, arguments, turn_id=None):
         if name == "schemii_raw_results":
+            # Raw results check assistant access inside the receipt's delivery checks.
             from .raw_actions import results
             return results(self, owner, chat, arguments)
         if name == "schemii_query_activity":

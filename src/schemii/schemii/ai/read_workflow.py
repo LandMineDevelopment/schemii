@@ -40,6 +40,27 @@ def _references(value, key):
     return []
 
 
+def _raw_acknowledgement(operation):
+    # Historical handles let the model request a fresh, authorized inspection.
+    # Keep SQL, diagnostics and retained result details out of both resume paths.
+    def status(item):
+        return {key: item[key] for key in ("id", "sessionId", "revision", "status", "transactionStatus",
+                                           "currentExecutionId", "closed", "pendingWorkRolledBack",
+                                           "cancelRequested", "sqlExecuted")
+                if key in item}
+
+    summary = operation.result_summary or {}
+    outcome = status(summary)
+    for key in ("session", "execution"):
+        if key in summary:
+            outcome[key] = status(summary[key])
+    if "sessions" in summary:
+        outcome["sessions"] = [status(item) for item in summary["sessions"]]
+    return {"operationId": operation.id, "kind": operation.kind, "status": operation.status,
+            "error": None if operation.status == "succeeded" else "raw_operation_incomplete",
+            "outcome": outcome, "message": "Historical status only. Do not repeat completed commands."}
+
+
 def run_read_workflow(service, owner, chat, turn, system, prompt,
                       on_text, is_authorized, record_stage):
     """Execute authorized product actions, or pause with only reference IDs persisted.
@@ -80,9 +101,11 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
             pending.extend(_references(value, "proposalId"))
         return value
 
-    def operation_context(operation):
+    def operation_context(operation, *, resuming=False):
         if operation.id not in used_operations:
             used_operations.append(operation.id)
+        if resuming and operation.kind == "raw_console":
+            return _raw_acknowledgement(operation)
         if operation.kind != "data_read":
             return operation_receipt(operation)
         if operation.status != "succeeded":
@@ -116,7 +139,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                 operation = by_id.get(operation_id)
                 native_proposals = {call.get("proposalId") for call in pending_calls}
                 if operation is not None and operation.proposal_id not in native_proposals:
-                    resumed.append(operation_context(operation))
+                    resumed.append(operation_context(operation, resuming=True))
             if used_runs:
                 batch_size = getattr(policy, "maximum_read_queries_per_batch", 8)
                 for offset in range(0, len(used_runs), batch_size):
@@ -166,11 +189,13 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                 action = repository.proposal_action(owner, chat.id, proposal_id)
                 if name == "schemii_get_read_results":
                     arguments = {"runIds": call.get("runIds", []), "refresh": call.get("refresh", False)}
+                elif name == "schemii_raw_console":
+                    arguments = {"operation": action["operation"]}
                 else:
                     arguments = proposal_tool_arguments(name, proposal.summary, action)
                 operation = next((item for item in reversed(operations) if item.proposal_id == proposal_id), None)
                 if operation:
-                    result = operation_context(operation)
+                    result = operation_context(operation, resuming=True)
                 else:
                     result = {"proposalId": proposal_id, "status": proposal.status,
                               "message": "Do not repeat this request automatically; respect the recorded approval decision."}

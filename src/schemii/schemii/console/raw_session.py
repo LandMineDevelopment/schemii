@@ -281,7 +281,7 @@ class RawSessionService:
                 self.opening.discard(key)
                 self.opening_finished.notify_all()
 
-    def get(self, owner, workspace, session_id, validate_target=True):
+    def get(self, owner, workspace, session_id, validate_target=True, *, expected: TargetBinding | None = None):
         with self.lock:
             session = self.sessions.get(session_id)
         if (session is None or session["owner"] != owner or session["workspaceId"] != workspace
@@ -289,7 +289,33 @@ class RawSessionService:
             raise ApiProblem(404, "console_session_not_found", "Database session closed or expired; uncommitted work was rolled back. Open a new session.")
         if validate_target:
             self._check_access(session)
+            if expected is not None and session["binding"] != expected:
+                raise ApiProblem(409, "console_connection_changed", "Connection changed; open a new session")
         return session
+
+    @contextmanager
+    def execution_receipt(self, session, execution_id):
+        """Fence the whole receipt, including earlier results in a mixed script."""
+        with session["signalLock"]:
+            execution = session["executions"].get(execution_id)
+            if execution is None:
+                raise ApiProblem(404, "console_execution_not_found", "Execution receipt expired")
+            operation = TargetOperation.EXPLAIN if execution_id in session["plans"] else None
+
+        def check():
+            # Never hold the session lock across grant reads, monitoring or sampling.
+            with _raw_access_errors():
+                self._check_access(session, operation)
+            with session["signalLock"]:
+                if self._expire_idle(session) or session["executions"].get(execution_id) is not execution:
+                    raise ApiProblem(404, "console_execution_not_found", "Execution receipt expired")
+
+        check()
+        try:
+            # A running command can append results and notices while a poll is serialized.
+            yield dict(execution, results=list(execution["results"]), notices=list(execution["notices"]))
+        finally:
+            check()
 
     def _validate_target(self, owner, workspace, target, binding):
         current = self.console._workspace(owner, workspace)
@@ -453,14 +479,15 @@ class RawSessionService:
                          results=[], errorMessage=None, sqlstate=None, elapsedMs=0,
                          transactionStatus=session["raw"].transaction_status, notices=[],
                          completedStatements=0, createdAt=now())
-        plans = session.setdefault("plans", set())
-        while len(session["executions"]) >= 20:
-            expired, _ = session["executions"].popitem(last=False)
-            plans.discard(expired)
-        if plan:
-            plans.add(execution["id"])
-        session["executions"][execution["id"]] = execution
-        session["currentExecutionId"] = execution["id"]
+        with session["signalLock"]:
+            plans = session.setdefault("plans", set())
+            while len(session["executions"]) >= 20:
+                expired, _ = session["executions"].popitem(last=False)
+                plans.discard(expired)
+            if plan:
+                plans.add(execution["id"])
+            session["executions"][execution["id"]] = execution
+            session["currentExecutionId"] = execution["id"]
         return execution
 
     def run(self, session, execution, body, is_authorized=None, *, check_session=None):
@@ -812,12 +839,8 @@ def explain_execution(workspace_id: str, session_id: str, body: ExplainCreate, r
 def get_execution(workspace_id: str, session_id: str, execution_id: str, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
     """Poll a retained receipt without replaying commands."""
     session = owned(request, principal, workspace_id, session_id)
-    execution = session["executions"].get(execution_id)
-    if execution is None:
-        raise ApiProblem(404, "console_execution_not_found", "Execution receipt expired")
-    if execution_id in session["plans"]:
-        service(request)._check_access(session, TargetOperation.EXPLAIN)
-    return execution.copy()
+    with service(request).execution_receipt(session, execution_id) as receipt:
+        return receipt
 
 
 @router.get("/{session_id}/activity")
