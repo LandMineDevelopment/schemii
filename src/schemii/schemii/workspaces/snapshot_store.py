@@ -14,17 +14,20 @@ from schemii.common.auth.service import AuthService
 from schemii.common.backends import TargetIdentity, TargetResource
 from schemii.common.connections.operations import TargetBinding
 
+from .snapshot_design import SnapshotDesignState
 from .snapshot_models import (
     SnapshotLayoutUpdate,
     SnapshotWorkspace,
     SnapshotWorkspaceSummary,
-    catalog_evidence,
     valid_snapshot_binding,
 )
 from .store import (
     WorkspaceConflictError,
     WorkspaceNotFoundError,
     WorkspaceStorageUnavailableError,
+    require_snapshot_source,
+    saved_snapshot_design,
+    snapshot_source_names,
     validate_snapshot_layout,
 )
 
@@ -140,16 +143,21 @@ def _document(
         """,
         (current.binding.actor_id, current.id, current.revision),
     )
-    row = cursor.fetchone()
+    return _workspace(current, cursor.fetchone(), request)
+
+
+def _workspace(
+    current: SnapshotWorkspaceSummary,
+    row: dict[str, Any] | None,
+    request: SnapshotLayoutUpdate | None = None,
+) -> SnapshotWorkspace:
     if row is None:
         raise _missing()
-    fingerprint, names = catalog_evidence(current.binding, row["catalog_json"])
+    names = snapshot_source_names(current, row["catalog_json"])
     layout = SnapshotLayoutUpdate(
         expected_revision=current.revision, tables=row["tables"]
     )
-    if fingerprint != current.fingerprint or any(
-        p.name not in names for p in layout.tables
-    ):
+    if any(p.name not in names for p in layout.tables):
         raise WorkspaceStorageUnavailableError("Invalid saved snapshot document")
     if request is not None:
         validate_snapshot_layout(current.revision, request, names)
@@ -166,25 +174,121 @@ def _document(
     )
 
 
+def _locked_summary(
+    cursor: Any,
+    workspace_id: str,
+    binding: TargetBinding,
+    source_fingerprint: str,
+    *,
+    write: bool,
+    check: Callable[[], None],
+) -> SnapshotWorkspaceSummary:
+    # All writers use the same profile -> quota owner -> workspace order as
+    # import. An existing workspace always has an owner, never recreate one.
+    lock_profile(cursor, binding)
+    check()
+    if write:
+        cursor.execute(
+            "SELECT id FROM metadata.users WHERE id = %s FOR UPDATE",
+            (binding.actor_id,),
+        )
+        check()
+        if cursor.fetchone() is None:
+            raise _missing()
+    current = summary(
+        cursor,
+        binding.actor_id,
+        workspace_id,
+        lock="update" if write else "share",
+    )
+    check()
+    require_snapshot_source(current, binding, source_fingerprint)
+    _lock_grant(cursor, current.binding)
+    check()
+    return current
+
+
 def load(
     cursor: Any,
     expected: SnapshotWorkspaceSummary,
     request: SnapshotLayoutUpdate | None = None,
 ) -> SnapshotWorkspace:
-    current = summary(
+    current = _locked_summary(
         cursor,
-        expected.binding.actor_id,
         expected.id,
-        lock="update" if request is not None else "share",
+        expected.binding,
+        expected.fingerprint,
+        write=request is not None,
+        check=lambda: None,
     )
-    if (
-        current.binding != expected.binding
-        or current.fingerprint != expected.fingerprint
-    ):
-        raise _missing()
-    lock_profile(cursor, current.binding)
-    _lock_grant(cursor, current.binding)
     return _document(cursor, current, request)
+
+
+def load_design(
+    cursor: Any, expected: SnapshotWorkspaceSummary, *, check: Callable[[], None]
+) -> SnapshotDesignState:
+    current = _locked_summary(
+        cursor,
+        expected.id,
+        expected.binding,
+        expected.fingerprint,
+        write=False,
+        check=check,
+    )
+    cursor.execute(
+        """
+        SELECT catalog::text AS catalog_json, tables, desired_design::text AS design_json
+        FROM schemii.snapshot_workspaces
+        WHERE owner_id = %s AND id = %s AND revision = %s
+        """,
+        (current.binding.actor_id, current.id, current.revision),
+    )
+    row = cursor.fetchone()
+    check()
+    workspace = _workspace(current, row)
+    check()
+    return saved_snapshot_design(workspace, row["design_json"])
+
+
+def save_design(
+    cursor: Any,
+    workspace_id: str,
+    *,
+    expected_revision: int,
+    binding: TargetBinding,
+    source_fingerprint: str,
+    design_json: str,
+    check: Callable[[], None],
+) -> SnapshotDesignState:
+    current = _locked_summary(
+        cursor,
+        workspace_id,
+        binding,
+        source_fingerprint,
+        write=True,
+        check=check,
+    )
+    if current.revision != expected_revision:
+        raise WorkspaceConflictError(current.revision)
+    workspace = _document(cursor, current)
+    check()
+    cursor.execute(
+        """
+        UPDATE schemii.snapshot_workspaces
+        SET desired_design = %s::json, revision = revision + 1, updated_at = clock_timestamp()
+        WHERE owner_id = %s AND id = %s AND revision = %s
+        RETURNING revision, updated_at
+        """,
+        (design_json, binding.actor_id, workspace_id, expected_revision),
+    )
+    row = cursor.fetchone()
+    check()
+    if row is None:
+        raise _missing()
+    return SnapshotDesignState(
+        replace(workspace, revision=row["revision"], updated_at=row["updated_at"]),
+        design_json,
+    )
 
 
 def find(

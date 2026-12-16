@@ -36,6 +36,7 @@ from .models import (
     WorkspaceImportSummary,
     WorkspaceMetadataUpdate,
 )
+from .snapshot_design import SnapshotDesignState
 from .snapshot_models import (
     SnapshotAuthorizer,
     SnapshotLayoutUpdate,
@@ -61,6 +62,7 @@ from .store import (
     WorkspaceTargetExistsError,
     WorkspaceDesignBootstrap,
     prepare_snapshot,
+    prepare_snapshot_design,
     snapshot_dependency,
 )
 
@@ -847,6 +849,46 @@ class PostgresWorkspaceRepository:
         authorize(saved.binding)
         return saved
 
+    @contextmanager
+    def _snapshot_design_cursor(
+        self, binding: TargetBinding, *, authorize: SnapshotAuthorizer, check: Callable[[], None],
+    ) -> Iterator[Any]:
+        # Service authorization can need its own checkout. Only local budget
+        # checks and same-cursor access checks may run inside the transaction.
+        check()
+        authorize(binding)
+        check()
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                check()
+                yield cursor
+            check()  # Include cursor exit and any write wait before commit.
+        check()
+        authorize(binding)
+        check()
+
+    def get_snapshot_design(
+        self, owner_id: str, workspace_id: str, *,
+        authorize: SnapshotAuthorizer, check: Callable[[], None],
+    ) -> SnapshotDesignState:
+        check()
+        expected = self.get_snapshot_summary(owner_id, workspace_id)
+        with self._snapshot_design_cursor(expected.binding, authorize=authorize, check=check) as cursor:
+            return snapshot_store.load_design(cursor, expected, check=check)
+
+    def save_snapshot_design(
+        self, owner_id: str, workspace_id: str, *, expected_revision: int,
+        binding: TargetBinding, source_fingerprint: str, design_json: str,
+        authorize: SnapshotAuthorizer, check: Callable[[], None],
+    ) -> SnapshotDesignState:
+        check()
+        prepare_snapshot_design(owner_id, binding, expected_revision, design_json)
+        with self._snapshot_design_cursor(binding, authorize=authorize, check=check) as cursor:
+            return snapshot_store.save_design(
+                cursor, workspace_id, expected_revision=expected_revision, binding=binding,
+                source_fingerprint=source_fingerprint, design_json=design_json, check=check,
+            )
+
     def update_snapshot_layout(
         self, owner_id: str, workspace_id: str, request: SnapshotLayoutUpdate, *,
         authorize: SnapshotAuthorizer,
@@ -855,7 +897,6 @@ class PostgresWorkspaceRepository:
         expected = self.get_snapshot_summary(owner_id, workspace_id)
         authorize(expected.binding)
         with self._transaction() as connection, connection.cursor() as cursor:
-            ensure_local_metadata_user(cursor, owner_id)
             current = snapshot_store.load(cursor, expected, request)
             self._check_position_capacity(cursor, owner_id, workspace_id, len(request.tables))
             saved = snapshot_store.update_layout(cursor, current, request)
