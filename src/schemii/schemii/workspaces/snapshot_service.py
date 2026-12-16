@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -233,12 +233,21 @@ class SnapshotWorkspaceService:
             return self._document(saved)
 
     def load_catalog(
-        self, workspace_id: str
+        self,
+        workspace_id: str,
+        *,
+        observe: Callable[[TargetBinding], None] | None = None,
     ) -> tuple[SnapshotWorkspace, SQLiteCatalog]:
         """Load only the owner's original, validated document under its saved grant."""
-        saved = self.store.get_snapshot(
-            self.actor, workspace_id, authorize=self.authorize
-        )
+
+        def authorize(binding: TargetBinding) -> None:
+            # Associate a pending read with its saved target before a grant
+            # lookup can wait or fail. Observation never replaces authorization.
+            if observe is not None and valid_snapshot_binding(self.actor, binding):
+                observe(binding)
+            self.authorize(binding)
+
+        saved = self.store.get_snapshot(self.actor, workspace_id, authorize=authorize)
         if saved.id != workspace_id or not valid_snapshot_binding(
             self.actor, saved.binding
         ):

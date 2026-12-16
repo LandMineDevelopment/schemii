@@ -7,8 +7,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from schemii.common.backends import BackendUnavailableError, TargetOperation
-from schemii.common.connections.operations import AuthorizedSnapshot, TargetChangedError
+from schemii.common.connections.operations import (
+    AuthorizedSnapshot,
+    TargetBinding,
+    TargetChangedError,
+)
+from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.errors import MetadataStorageUnavailableError
+from schemii.common.sqlite.errors import SnapshotError
 from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
 from schemii.schemii.workspaces.snapshot_service import SnapshotWorkspaceService
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
@@ -37,6 +43,7 @@ class SnapshotReadService:
     operation: TargetOperation | None = field(default=None, init=False)
     scope: ReadScope | None = field(default=None, init=False, repr=False)
     rejected_statement: bool = field(default=False, init=False)
+    access_lost: bool = field(default=False, init=False)
 
     @property
     def actor(self) -> str:
@@ -48,36 +55,88 @@ class SnapshotReadService:
         if self.read_id is not None:
             self.reads.cancel(self.actor, self.workspace_id, self.read_id)
 
+    def _retire(self, binding: TargetBinding | None = None) -> None:
+        # Nested reader guards and the HTTP error mapper can see the same
+        # denial. Never replay it against a fresh read admitted after regrant.
+        if self.access_lost:
+            return
+        self.access_lost = True
+        lease = self.publication.lease
+        self.reads.retire_actor(
+            self.actor,
+            workspace=self.workspace_id,
+            binding=binding,
+            observer=lease[1].cancel if lease else None,
+        )
+
+    @contextmanager
+    def _access(
+        self, budget: ReadBudget | None = None
+    ) -> Iterator[Callable[[TargetBinding], None]]:
+        """Act on definitive loss before reader callbacks sanitize exceptions."""
+        binding = None
+
+        def observe(saved: TargetBinding) -> None:
+            nonlocal binding
+            binding = saved
+            if budget is not None and self.scope is None:
+                self.scope = self.reads.observe_binding(
+                    self.workspace_id, saved, budget.cancel
+                )
+
+        try:
+            yield observe
+        except WorkspaceNotFoundError:
+            self._retire()
+            raise
+        except ConnectionNotFoundError:
+            self._retire(binding)
+            raise
+        except (SnapshotError, SnapshotReadError) as error:
+            if error.code == "snapshot_stale":
+                self._retire(binding)
+            raise
+
     def guard(self, expected: ReadScope | None = None) -> None:
         """Metadata only. Safe inside a pinned reader and on failed operations."""
         self.session()
-        current = self.workspaces.store.get_snapshot_summary(
-            self.actor, self.workspace_id
-        )
-        if current.id != self.workspace_id:
-            raise WorkspaceNotFoundError("Snapshot workspace was not found")
-        self.workspaces.authorize(current.binding)
+        with self._access() as observe:
+            current = self.workspaces.store.get_snapshot_summary(
+                self.actor, self.workspace_id
+            )
+            if current.id != self.workspace_id:
+                raise WorkspaceNotFoundError("Snapshot workspace was not found")
+            observe(current.binding)
+            self.workspaces.authorize(current.binding)
         if expected is not None and (
             current.id != expected.workspace_id
             or current.binding != expected.binding
             or current.fingerprint != expected.fingerprint
         ):
+            self._retire()
             raise TargetChangedError()
         self.session()
 
     def check(self, operation: TargetOperation, budget: ReadBudget) -> ReadScope:
         self.operation = operation
         try:
-            return self._check(operation, budget)
+            with self._access(budget) as observe:
+                return self._check(operation, budget, observe)
         except (BackendUnavailableError, MetadataStorageUnavailableError):
             raise SnapshotReadError("snapshot_unavailable") from None
 
-    def _check(self, operation: TargetOperation, budget: ReadBudget) -> ReadScope:
+    def _check(
+        self,
+        operation: TargetOperation,
+        budget: ReadBudget,
+        observe: Callable[[TargetBinding], None],
+    ) -> ReadScope:
         budget.check()
         self.session()
-        saved, _ = self.workspaces.load_catalog(self.workspace_id)
+        saved, _ = self.workspaces.load_catalog(self.workspace_id, observe=observe)
         scope = ReadScope(saved.id, saved.binding, saved.fingerprint)
         if self.scope is not None and self.scope != scope:
+            self._retire()
             raise TargetChangedError()
         self.scope = scope
         budget.check()
@@ -128,7 +187,8 @@ class SnapshotReadService:
 
         def run(scope: ReadScope, budget: ReadBudget) -> RetainedRead:
             try:
-                return self._run(scope, budget, operation, statement)
+                with self._access(budget) as observe:
+                    return self._run(scope, budget, operation, statement, observe)
             except SnapshotReadError as error:
                 if error.code == "snapshot_denied":
                     self.guard(scope)
@@ -154,10 +214,14 @@ class SnapshotReadService:
         budget: ReadBudget,
         operation: TargetOperation,
         statement: str,
+        observe: Callable[[TargetBinding], None],
     ) -> RetainedRead:
         self.session()
-        saved, catalog = self.workspaces.load_catalog(self.workspace_id)
+        saved, catalog = self.workspaces.load_catalog(
+            self.workspace_id, observe=observe
+        )
         if ReadScope(saved.id, saved.binding, saved.fingerprint) != scope:
+            self._retire()
             raise TargetChangedError()
 
         def guard() -> None:

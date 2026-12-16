@@ -803,6 +803,66 @@ def test_actor_retirement_keeps_admission_until_last_send_releases(reads):
         assert retained is _DATA
 
 
+def test_lost_binding_fences_workers_and_sends_until_their_own_cleanup(
+    reads, monkeypatch
+):
+    sibling = replace(_SCOPE, workspace_id="other", fingerprint="a" * 64)
+    unrelated = replace(_changed(revision=2), workspace_id="new")
+    worker, queued = _reserve(reads), _reserve(reads, sibling)
+    sending, idle = _ready(reads, sibling), _ready(reads, unrelated)
+    publication = ReadPublication()
+    with reads.delivery(
+        _OWNER[0],
+        sibling.workspace_id,
+        sending,
+        check=lambda *_: sibling,
+        export=True,
+        publication=publication,
+    ):
+        pass
+    delivery = reads.check_publication(publication)
+    running = ReadBudget.start()
+    monkeypatch.setattr(lifecycle, "_WORKERS", (1, 2))
+    monkeypatch.setattr(lifecycle, "_DELIVERIES", (1, 2))
+
+    def execute(wait):
+        def run(*_):
+            wait()
+            return _DATA
+
+        return reads.execute(
+            *_OWNER, worker, _QUERY, check=_check, run=run, budget=running
+        )
+
+    with _blocked(execute) as job:
+        reads.retire_actor(_OWNER[0], workspace=_OWNER[1], binding=_SCOPE.binding)
+        assert queued not in reads._handles
+        for budget in (running, delivery):
+            with _fails("snapshot_cancelled"):
+                budget.check()
+        with _fails("snapshot_cancelled"):
+            reads.check_publication(publication)
+        with _fails("snapshot_busy"):
+            _reserve(reads, unrelated)
+        with (
+            _fails("snapshot_busy"),
+            reads.delivery(
+                _OWNER[0], unrelated.workspace_id, idle, check=lambda *_: unrelated
+            ),
+        ):
+            pytest.fail("a retired send still holds its permit")
+    with _fails("snapshot_cancelled"):
+        job.result()
+    reads.release(publication, sent=True)
+    reads.release(publication, sent=False)
+    assert set(reads._handles) == {idle}
+    with reads.delivery(
+        _OWNER[0], unrelated.workspace_id, idle, check=lambda *_: unrelated
+    ) as result:
+        assert result is _DATA
+    assert _ready(reads)
+
+
 def test_close_stops_all_requests_even_if_an_interrupt_fails(reads):
     class Broken(ReadCancellation):
         def cancel(self):

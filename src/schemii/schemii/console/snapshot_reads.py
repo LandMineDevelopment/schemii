@@ -106,6 +106,7 @@ class _Handle:
     operation: TargetOperation
     expires: float
     scope: ReadScope | None = None
+    pending_binding: TargetBinding | None = None
     retained: RetainedRead | None = None
     size: int = 0
     active: list[ReadCancellation] = field(default_factory=list)
@@ -251,14 +252,55 @@ class SnapshotReads:
         _interrupt(signals)
         return current
 
-    def retire_actor(self, actor_id: str) -> None:
-        """Observed loss of product access invalidates every read of that actor."""
+    def observe_binding(
+        self, workspace: str, binding: TargetBinding, signal: ReadCancellation
+    ) -> ReadScope | None:
+        """Pin a pending grant or return the scope of this already-admitted read.
+
+        Each HTTP request owns a unique signal. Match the active lease, never
+        an unverified handle supplied by the client.
+        """
+        with self._lock:
+            for handle in self._handles.values():
+                if (
+                    handle.actor == binding.actor_id
+                    and handle.workspace == workspace
+                    and any(active is signal for active in handle.active)
+                ):
+                    if handle.scope is None:
+                        handle.pending_binding = binding
+                    return handle.scope
+        raise SnapshotReadError("snapshot_cancelled")
+
+    def retire_actor(
+        self,
+        actor_id: str,
+        *,
+        workspace: str | None = None,
+        binding: TargetBinding | None = None,
+        observer: ReadCancellation | None = None,
+    ) -> None:
+        """Retire product access, or only a lost workspace and its denied grant.
+
+        Different catalogs can share a grant. Fence every affected lease under
+        one lock, then interrupt outside it. The detecting request must unwind
+        with its original denial instead of cancelling its own response.
+        """
         signals: list[ReadCancellation] = []
         with self._lock:
             for handle in list(self._handles.values()):
-                if handle.actor == actor_id:
+                if handle.actor != actor_id:
+                    continue
+                target = (
+                    handle.scope.binding if handle.scope else handle.pending_binding
+                )
+                if (
+                    (workspace is None and binding is None)
+                    or handle.workspace == workspace
+                    or (binding is not None and target == binding)
+                ):
                     signals.extend(self._retire(handle))
-        _interrupt(signals)
+        _interrupt([signal for signal in signals if signal is not observer])
 
     def prune(self) -> None:
         signals: list[ReadCancellation] = []
@@ -495,6 +537,7 @@ class SnapshotReads:
             active.check()
             if scope is not None:
                 handle.scope = scope
+                handle.pending_binding = None
                 handle.expires = monotonic() + _RESERVE_SECONDS
             elif retained is not None:
                 handle.retained = retained
