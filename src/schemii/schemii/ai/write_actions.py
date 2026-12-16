@@ -1,4 +1,5 @@
 """Explicitly authorized SQL batches use the Console's transaction boundary."""
+import logging
 from secrets import token_hex
 from pydantic import Field
 
@@ -32,7 +33,16 @@ def execute_write(services, owner, workspace_id, workspace_revision, action, *, 
         execution = console.reserve_transaction_execution(owner, workspace_id, transaction.id,
             ConsoleTransactionExecutionCreate(expected_revision=transaction.revision,
                 statements=action["statements"]))
-        check(binding)
+        try:
+            check(binding)
+        except Exception:
+            # Rollback leaves an unclaimed execution blocking the workspace.
+            # The owner can cancel this receipt even after losing target access.
+            try:
+                console.cancel_owned(owner, execution.id)
+            except Exception:
+                logging.getLogger(__name__).warning("Could not cancel the reserved assistant write")
+            raise
         console.run_transaction(owner, execution.id)
         execution = console.get(owner, workspace_id, execution.id)
         current = console.get_transaction(owner, workspace_id, transaction.id)

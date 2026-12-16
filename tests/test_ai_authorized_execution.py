@@ -140,7 +140,37 @@ def test_write_batch_uses_one_shared_transaction_and_exact_revisions():
     assert console.create_transaction.call_args.args[2].expected_workspace_revision == 5
     assert len(console.reserve_transaction_execution.call_args.args[3].statements) == 2
     assert console.commit_transaction.call_args.args[3].expected_revision == 3
+    console.cancel_owned.assert_not_called()
     console.rollback_transaction.assert_not_called()
+
+
+def test_reservation_conflict_never_cancels_another_execution():
+    services = write_fixture()
+    console = services.console
+    conflict = RuntimeError("workspace already occupied")
+    console.reserve_transaction_execution.side_effect = conflict
+    with pytest.raises(RuntimeError) as error:
+        write(services)
+    assert error.value is conflict
+    console.cancel_owned.assert_not_called()
+    console.run_transaction.assert_not_called()
+    console.rollback_transaction.assert_called_once()
+
+
+def test_failed_reservation_cleanup_preserves_denial_and_attempts_rollback():
+    services = write_fixture()
+    console = services.console
+    denied = AiServiceError(403, "ai_permission_changed", "Access revoked")
+    services.workspaces.get = Mock(side_effect=[services.workspaces.get(), denied])
+    console.cancel_owned.side_effect = RuntimeError("cancellation unavailable")
+    console.rollback_transaction.side_effect = RuntimeError("rollback unavailable")
+    with pytest.raises(AiServiceError) as error:
+        write(services)
+    assert error.value is denied
+    console.cancel_owned.assert_called_once_with("owner", "execution")
+    console.rollback_transaction.assert_called_once()
+    console.run_transaction.assert_not_called()
+    console.commit_transaction.assert_not_called()
 
 
 def test_sql_failure_rolls_back_without_commit():
@@ -148,6 +178,7 @@ def test_sql_failure_rolls_back_without_commit():
     services.console.get.return_value.status = "failed"
     with pytest.raises(AiServiceError, match="no commit"):
         write(services)
+    services.console.cancel_owned.assert_not_called()
     services.console.commit_transaction.assert_not_called()
     services.console.rollback_transaction.assert_called_once()
 
@@ -200,6 +231,7 @@ def test_uncertain_commit_is_never_retried_or_rolled_back():
     with pytest.raises(RuntimeError, match="connection lost"):
         write(services)
     services.console.commit_transaction.assert_called_once()
+    services.console.cancel_owned.assert_not_called()
     services.console.rollback_transaction.assert_not_called()
 
 
@@ -210,6 +242,8 @@ def test_uncertain_commit_receipt_does_not_claim_live_changes():
     assert result["commitOutcome"] == "uncertain"
     assert result["liveDatabaseChanged"] is None
     services.console.commit_transaction.assert_called_once()
+    services.console.cancel_owned.assert_not_called()
+    services.console.rollback_transaction.assert_not_called()
 
 
 def test_commit_error_does_not_attempt_rollback_even_if_metadata_still_says_open():
