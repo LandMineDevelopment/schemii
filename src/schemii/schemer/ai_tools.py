@@ -24,6 +24,7 @@ from schemii.schemoo.routes import ParameterValuesRequest
 from .access import available_dashboards, prepare_dashboard
 from .dashboard_models import DashboardUpdate
 from .dashboard_routes import report_planning
+from .report_decision import permitted_dashboard_ids
 from .viewer import check_viewer_parameter, parameter_lookup_errors, viewer_dashboard, viewer_planning, viewer_scopes
 from .dashboard_store import DashboardNotFoundError, DashboardConflictError
 from .streaming import viewer_plan
@@ -230,7 +231,7 @@ def zen_scope(services, owner, dashboard_id, request):
 
 
 def _dashboard_inventory(services, owner, request, keys):
-    listing = Inventory()
+    items, owned, shared = {}, {}, {}
     for key in keys:
         try:
             current = authorize(services, owner, key, request)
@@ -238,8 +239,22 @@ def _dashboard_inventory(services, owner, request, keys):
             continue
         # Project the authorized revision, never a title from an earlier library read.
         dashboard = current.dashboard
-        listing.add({"id": dashboard.id, "name": dashboard.name, "revision": dashboard.revision},
-                    fingerprint(current.target))
+        items[key] = ({"id": dashboard.id, "name": dashboard.name, "revision": dashboard.revision},
+                      fingerprint(current.target))
+        if current.target.grant:
+            shared[key] = dict(current.target.grant)
+        else:
+            identity = current.binding.identity
+            owned[key] = (identity.owner_id, identity.profile_id)
+    listing = Inventory()
+    if items:
+        # Later lookups can wait while an earlier grant is revoked. Check the
+        # complete disclosed set in one current decision, without rebinding.
+        allowed = permitted_dashboard_ids(getattr(request.app.state, "auth", None), owner,
+            getattr(request, "cookies", {}).get("schemii_session"), owned, shared)
+        for key, (item, authority) in items.items():
+            if key in allowed:
+                listing.add(item, authority)
     return listing
 
 

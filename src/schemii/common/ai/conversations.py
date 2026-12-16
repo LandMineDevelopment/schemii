@@ -36,6 +36,10 @@ class InventoryEntry:
     layout_revision: int | None = None
     explore_revision: int | None = None
 
+    @classmethod
+    def from_item(cls, item, authority):
+        return cls(authority, item["revision"], item.get("layoutRevision"), item.get("exploreRevision"))
+
 
 class Inventory(list):
     """The provider sees a JSON list. Only the server retains its evidence."""
@@ -46,8 +50,7 @@ class Inventory(list):
 
     def add(self, item, authority):
         self.append(item)
-        self.evidence[item["id"]] = InventoryEntry(
-            authority, item["revision"], item.get("layoutRevision"), item.get("exploreRevision"))
+        self.evidence[item["id"]] = InventoryEntry.from_item(item, authority)
 
 
 @dataclass
@@ -56,6 +59,11 @@ class _TurnInventory:
 
     entries: dict[str, InventoryEntry] = field(default_factory=dict)
     temporary: bool = False
+    deleted_model: str | None = None
+
+    def retain(self, key, entry):
+        if self.entries.setdefault(key, entry) != entry:
+            raise PiError("permission_changed", status=409)
 
     def observe(self, result, *, selected=()):
         if not isinstance(result, dict):
@@ -63,14 +71,26 @@ class _TurnInventory:
         for listing in result.values():
             if isinstance(listing, Inventory):
                 for key, entry in listing.evidence.items():
-                    if self.entries.setdefault(key, entry) != entry:
-                        raise PiError("permission_changed", status=409)
+                    self.retain(key, entry)
                     if key not in selected:
                         self.temporary = True
 
-    def record_revision(self, operation, result):
+    def observe_source(self, binding):
+        # Direct tools can disclose a secondary source even with both lists off.
+        self.temporary = True
+        authority = fingerprint(binding)
+        self.retain(binding.identity.profile_id, InventoryEntry(authority, binding.identity.revision))
+        return authority
+
+    def record_revision(self, operation, result, *, model_id=None, secondary=None):
         # Only a successful write by this turn can advance an observed revision.
         # Never replace other entries or unrelated revisions with a fresh list.
+        if not isinstance(result, dict):
+            return
+        if operation == "delete_model" and model_id and result.get("status") == "succeeded":
+            self.entries.pop(model_id, None)
+            self.deleted_model = model_id
+            return
         fields = {
             "update_model": ("revision", "revision"),
             "patch_model": ("revision", "revision"),
@@ -78,9 +98,13 @@ class _TurnInventory:
             "update_explore": ("explore_revision", "exploreRevision"),
             "update_dashboard": ("revision", "dashboardRevision"),
         }
-        if operation not in fields or not isinstance(result, dict):
-            return
         key = result.get("dashboardId" if operation == "update_dashboard" else "id")
+        if secondary and (operation in fields or operation in {"get_model", "create_model", "duplicate_model"}):
+            # An independent layout/definition edit must block subsequent delivery,
+            # without turning the receipt for a committed write into a failure.
+            self.entries.setdefault(key, InventoryEntry.from_item(result, secondary))
+        if operation not in fields:
+            return
         entry = self.entries.get(key)
         field, receipt = fields[operation]
         previous = getattr(entry, field, None)
@@ -277,6 +301,7 @@ class Conversations:
         current = self._current_inventory(owner, scope, keys)
         if not stream_inventory.items() <= current.items():
             value["stream"] = ""
+            targets.clear()
         for message, text, bindings, inventory in retained:
             if inventory.items() <= current.items():
                 message["text"] = text
@@ -345,9 +370,9 @@ class Conversations:
             _, (_, _, length) = self.continuations.popitem(last=False)
             total -= length
 
-    def _message(self, value, role, text, sensitive=False, owner=None):
+    def _message(self, value, role, text, sensitive=False, owner=None, *, server_receipt=False):
         message={"id":uid("msg"),"role":role,"text":text,"createdAt":now()}
-        if role == "assistant" and (sensitive or self.active[owner, value["id"]]["inventory"].temporary):
+        if role == "assistant" and not server_receipt and (sensitive or self.active[owner, value["id"]]["inventory"].temporary):
             message["transient"]=True
             with self.lock:
                 state = self.active[owner, value["id"]]
@@ -357,7 +382,7 @@ class Conversations:
                 self.transient[owner,value["id"],message["id"]]=(time.monotonic(), (text, targets, inventory, length))
                 self._prune_transient(added=True)
             message["text"]=("This response analyzed live query data and was not stored. Ask again to rerun the query; the data may have changed."
-                             if sensitive else "This response used a temporary resource list and was not stored. Ask again for the current list.")
+                             if sensitive else "This response used temporary resource data and was not stored. Ask again for current data.")
         value["messages"].append(message)
 
     def _limit(self, owner, code, name, limit, message):
@@ -549,13 +574,26 @@ class Conversations:
                 # of live connections alone would allow two sources to swap.
                 if approved and binding != state["reviewed"][index + 1]:
                     raise ApiProblem(409, "target_changed", "The reviewed source changed.")
+                inventory = state["inventory"]
+                secondary = model_id = None
                 if binding is not None:
                     with self.lock:
                         state["targets"].add(binding)
                         self._check_delivery(owner, scoped, state["targets"])
+                        if self.product == "schemoo":
+                            selected = chat[self.subject_key]
+                            model_id = action["args"].get("modelId") or selected
+                            if (binding != state["reviewed"][0] or model_id != selected
+                                    or selected and operation in {"create_model", "duplicate_model"}):
+                                secondary = inventory.observe_source(binding)
                 result=self.adapter.execute_action(scoped or self.services, owner, chat[self.subject_key],
                                                    action, **({"expected": binding} if binding else {}))
-                state["inventory"].record_revision(operation, result)
+                with self.lock:
+                    inventory.record_revision(operation, result, model_id=model_id, secondary=secondary)
+                    if inventory.deleted_model:
+                        # Discard native history after this batch. Even a prior summary or
+                        # assistant delta can contain the now-deleted model.
+                        state["stream"] = StringIO()
                 if self.product == "schemoo" and operation == "get_result_page" and isinstance(result, dict):
                     args = action.get("args", {})
                     cursor = result.get("nextCursor")
@@ -570,7 +608,8 @@ class Conversations:
                         limit_event=LimitEventNotice(f"{self.product}_ai", "ai.context_bytes", self.policy.context_bytes, result_bytes))
                     record_ai_limit(self.services.metadata.limit_events, error, self.policy, owner, f"{self.product}_ai")
                     result={"message":"Result exceeded context budget. Request fewer fields or a narrower inspection.","operationSucceeded":True}
-                state["inventory"].observe(result)
+                with self.lock:
+                    inventory.observe(result)
                 results.append({"operation":operation,"result":result})
                 status="succeeded"
             except Exception as error:
@@ -621,6 +660,8 @@ class Conversations:
                 except ApiProblem as error:
                     if error.status_code != 404: raise
             if status == "failed": break # Do not continue a dependent batch after failure.
+            if inventory.deleted_model and inventory.deleted_model == chat[self.subject_key]:
+                break  # The conversation no longer has a subject to authorize the next action.
         return results,sensitive
 
     def run(self, owner, chat_id, turn_id, approved_actions=None, rejected=False):
@@ -701,8 +742,24 @@ class Conversations:
             if scoped is not None:
                 available = self.adapter.actions_for_permissions(scoped.permissions)
                 system += "\nAvailable actions for this exact resource now: " + json.dumps(available)
+            def finish(text=None):
+                with self.lock:
+                    if not self._authorized(owner,chat_id,turn_id): return
+                    def complete(value):
+                        deleted = state["inventory"].deleted_model
+                        if deleted:
+                            receipt = ("The conversation's model was deleted. Further actions require a new conversation."
+                                       if deleted == value[self.subject_key] else
+                                       "Model deleted. See activity for the results of other actions.")
+                            self._message(value, "assistant", receipt, server_receipt=True)
+                        else:
+                            self._message(value, "assistant", text, sensitive, owner)
+                        value.update(status="idle",pending=None,error=None)
+                    self.store.update(owner,chat_id,complete)
             if approved_actions is not None:
                 result,used_rows=self._execute(owner,chat_id,turn_id,approved_actions,approved=True)
+                if state["inventory"].deleted_model:
+                    return finish()
                 sensitive |= used_rows
                 if cached:
                     summary=json.dumps({"notice":"The user declined the action batch. Do not retry it without a new request." if rejected else
@@ -778,13 +835,7 @@ class Conversations:
                     raise PiError("invalid_response","The model requested more tools after the action budget. Completed actions remain saved; inspect their receipts before continuing.")
                 if not reply.tool_calls:
                     if not reply.text.strip(): raise PiError("invalid_response","The model returned no answer. Try again or select another model.")
-                    with self.lock:
-                        if not self._authorized(owner,chat_id,turn_id): return
-                        def finish(value):
-                            self._message(value,"assistant",reply.text,sensitive,owner)
-                            value.update(status="idle",pending=None,error=None)
-                        self.store.update(owner,chat_id,finish)
-                    return
+                    return finish(reply.text)
                 if not reply.assistant_message or len(reply.tool_call_ids) != len(reply.tool_calls): raise PiError("invalid_response")
                 messages.append(reply.assistant_message)
                 for i,(name,args) in enumerate(reply.tool_calls):
@@ -827,6 +878,8 @@ class Conversations:
                             sensitive |= used_rows
                     except (ValueError,TypeError) as error:
                         result={"error":"invalid_tool_arguments","message":str(error)[:2000]}
+                    if state["inventory"].deleted_model:
+                        return finish()
                     messages.append({"role":"toolResult","toolCallId":reply.tool_call_ids[i],"toolName":name,"content":[{"type":"text","text":json.dumps(result,default=str)}],"isError":isinstance(result,dict) and "error" in result,"timestamp":int(time.time()*1000)})
             self._limit(owner,"ai_tool_round_limit","ai.maximum_tool_rounds",self.policy.maximum_tool_rounds,"The assistant reached its tool-round limit. Narrow the request and continue.")
         except Exception as error:

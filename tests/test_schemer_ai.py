@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+from threading import RLock
 from types import SimpleNamespace as NS
 
 import pytest
@@ -82,6 +83,17 @@ def report():
               connection_grants=lambda actor:[deepcopy(db_grant)] if actor == "viewer" and state["grant"] else [])
     from test_shared_report_access import report_store
     auth.store = report_store(auth)
+    def actor_roles(actor):
+        roles = {}
+        for key, grants in (("dashboards", auth.dashboard_grants(actor)),
+                            ("connections", auth.connection_grants(actor))):
+            for grant in grants:
+                role = roles.setdefault(grant["role_id"], dict(
+                    capabilities=auth.capabilities(actor), dashboards=[], connections=[]))
+                role[key].append({k:v for k,v in grant.items() if k != "role_id"})
+        return roles or {"private": dict(capabilities=auth.capabilities(actor), dashboards=[], connections=[])}
+    auth.store.lock = RLock()
+    auth.store.memory_actor_roles = actor_roles
     calls=[]
     class Console:
         def reserve_read_target(self, actor, **kwargs):

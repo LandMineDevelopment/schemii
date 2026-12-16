@@ -15,7 +15,7 @@ def _principal(actor, token):
 # profile additionally requires both rights and allow_authoring on ONE role.
 _AUTHOR = """
     WITH roles AS (
-        SELECT r.id, r.capabilities ? 'schemer:access' AS access,
+        SELECT r.id, r.capabilities, r.capabilities ? 'schemer:access' AS access,
                r.capabilities ? 'schemer:author' AS author
         FROM metadata.auth_sessions s
         JOIN metadata.auth_accounts a ON a.user_id = s.user_id
@@ -77,6 +77,83 @@ def read_owned_dashboard(store, actor, token, dashboard_id):
         dict(_principal(actor, token), dashboard=dashboard_id),
     )
     return rows[0] if rows else None
+
+
+# One statement after all per-dashboard reads. Include competing assignments
+# for the requested dashboards, but no other accounts, reports or profiles.
+_INVENTORY = _AUTHOR + """
+    SELECT r.id, r.capabilities,
+           ARRAY(SELECT to_jsonb(g) - 'role_id'
+                 FROM metadata.auth_role_dashboards g
+                 WHERE g.role_id = r.id AND g.connection_owner_id = %(pool)s
+                   AND g.dashboard_id = ANY(%(dashboards)s::text[])) AS dashboards,
+           ARRAY(SELECT to_jsonb(c) - 'role_id'
+                 FROM metadata.auth_role_connections c
+                 WHERE c.role_id = r.id AND c.owner_id = %(pool)s
+                   AND c.connection_id = ANY(%(connections)s::text[])) AS connections
+    FROM roles r
+"""
+
+
+def permitted_dashboard_ids(auth, actor, token, owned, shared):
+    """Recheck an inventory's bound viewer grants and author sources together."""
+    pool = SCHEMII_CONNECTION_OWNER_ID
+    if auth is None or not auth.enabled:
+        return set(owned)
+    store = auth.store
+    if store.factory:
+        connections = {key for owner, key in owned.values() if owner == pool}
+        connections.update(grant["connection_id"] for grant in shared.values())
+        rows = store.query(
+            _INVENTORY,
+            dict(
+                _principal(actor, token),
+                pool=pool,
+                dashboards=list(shared),
+                connections=list(connections),
+            ),
+        )
+        roles = {row["id"]: row for row in rows}
+    else:
+        with store.lock:
+            user = auth.resolve(token)
+            if not user or user["id"] != actor or user.get("disabled"):
+                return set()
+            roles = store.memory_actor_roles(actor)
+
+    capabilities, managed = set(), set()
+    allowed, ambiguous = set(), set()
+    author = {"schemer:access", "schemer:author"}
+    for role_id, role in roles.items():
+        rights = role["capabilities"]
+        capabilities.update(rights)
+        sources = {
+            c["connection_id"]: c
+            for c in role["connections"]
+            if c["owner_id"] == pool
+        }
+        if author.issubset(rights):
+            managed.update(key for key, c in sources.items() if c.get("allow_authoring"))
+        for grant in role["dashboards"]:
+            key = grant["dashboard_id"]
+            if key not in shared or grant["connection_owner_id"] != pool:
+                continue
+            bound = shared[key]
+            if grant["connection_id"] != bound["connection_id"]:
+                ambiguous.add(key)
+            elif (
+                dict(grant, role_id=role_id) == bound
+                and "schemer:access" in rights
+                and grant["connection_id"] in sources
+            ):
+                allowed.add(key)
+    if author.issubset(capabilities):
+        allowed.update(
+            key
+            for key, (owner, profile) in owned.items()
+            if owner == actor or (owner == pool and profile in managed)
+        )
+    return allowed - ambiguous
 
 
 # The same metadata database owns accounts, grants, profiles and dashboards.
