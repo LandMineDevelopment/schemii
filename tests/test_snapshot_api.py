@@ -429,15 +429,15 @@ def test_guard_covers_validation_through_direct_and_role_commit_only_for_snapsho
     events = []
 
     @contextmanager
-    def observed_guard():
-        with guard():
+    def observed_guard(**options):
+        with guard(**options) as budget:
             events.append("enter")
-            yield
+            yield budget
             events.append("release")
 
-    def observed_check(*args):
+    def observed_check(*args, **options):
         events.append("validate")
-        return check(*args)
+        return check(*args, **options)
 
     @contextmanager
     def observed_transaction(write=False):
@@ -465,6 +465,29 @@ def test_guard_covers_validation_through_direct_and_role_commit_only_for_snapsho
     access["connections"] = [_grant(managed)]
     assert admin.patch(url, json={"direct_access": access}).status_code == 200
     assert events == ["validate", "commit"]
+
+
+def test_busy_guard_rejects_snapshot_writes_but_leaves_postgres_available(
+    admin, profile
+):
+    service = admin.app.state.services.connections
+    role = dict(name="Readers", capabilities=_CAPS, connections=[_grant(profile)])
+    with service.snapshot_grant_guard():
+        # TestClient dispatches the synchronous handlers on other worker threads.
+        for response in (admin.post(_ROLES, json=role), _delete(admin, profile)):
+            assert response.status_code == 503
+            assert response.json()["error"]["code"] == "snapshot_busy"
+            assert response.json()["error"]["retryable"]
+        assert profile["id"] not in admin.get(_ROLES).text
+        managed = admin.post(_MANAGED, json=_PG).json()
+        access = dict(capabilities=_CAPS, connections=[_grant(managed)])
+        assert (
+            admin.post(
+                _ACCOUNTS, json={**_ACCOUNT, "direct_access": access}
+            ).status_code
+            == 201
+        )
+    assert admin.post(_ROLES, json=role).status_code == 201
 
 
 def test_busy_probe_blocks_grant_writes_and_recovers_after_unlock(monkeypatch, root):

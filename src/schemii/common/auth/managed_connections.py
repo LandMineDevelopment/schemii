@@ -27,7 +27,7 @@ from schemii.common.connections.store import (
     ConnectionNotFoundError,
 )
 
-from .routes import admin
+from .routes import SnapshotWriteBudget, admin
 
 
 router = APIRouter(prefix="/api/v1/admin", tags=["administration"])
@@ -188,11 +188,13 @@ def delete_snapshot(
     connection_id: str, request: Request,
     expected_revision: int = Query(alias="expectedRevision", ge=1),
     actor: str = Depends(admin),
+    budget: SnapshotWriteBudget = None,
 ):
     """Remove only the saved reference after its grants have been revoked."""
     with discovery_errors():
         try:
-            _connections(request).delete_snapshot(actor, connection_id, expected_revision)
+            options = dict(deadline=budget.deadline, cancel=budget.cancel) if budget else {}
+            _connections(request).delete_snapshot(actor, connection_id, expected_revision, **options)
         except ConnectionConflictError as error:
             raise ApiProblem(
                 409, "connection_conflict", "The snapshot profile changed in another request",

@@ -1,4 +1,5 @@
 """Password sessions and explicit, revocable role grants."""
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
 import hmac
@@ -12,6 +13,7 @@ from fastapi import HTTPException
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.connections.snapshots import is_snapshot_id
+from schemii.common.sqlite.reader import ReadBudget
 from . import sessions
 from .sessions import public_user, SESSION_SECONDS as SESSION_SECONDS
 from .store import AuthStore
@@ -116,12 +118,30 @@ class AccountGrantReview:
     """Request-local evidence for a membership addition or a partial revocation."""
     memberships: dict[str, frozenset] = field(default_factory=dict)
     direct_reduction: bool = False
+    budget: ReadBudget | None = None
 
     def check_account(self, state, actor, direct_access, user_id=None, data=None):
         if self.memberships or (direct_access and has_snapshots(direct_access)):
             require_provisioner(state, actor)
         if self.direct_reduction and not _reduces_direct_access(state, user_id, data, direct_access):
             raise HTTPException(409, 'Direct access changed. Reload the account and try again.')
+
+
+@contextmanager
+def grant_transaction(store, budget: ReadBudget | None):
+    """Check after waiting for the writer and before the store persists staged edits.
+
+    Only check the clock and stop signal under the identity lock. Once the store
+    starts flushing, a later timeout cannot establish whether it committed.
+    """
+    if budget:
+        budget.check()
+    with store.transaction(write=True) as state:
+        if budget:
+            budget.check()
+        yield state
+        if budget:
+            budget.check()
 
 
 def require_provisioner(state, actor):
@@ -284,23 +304,25 @@ class AuthService:
             return dict(enabled=True, setup_required=self.setup_required(), authenticated=False)
         return dict(enabled=True, **sessions.session_status(self.store, token))
 
-    def review_account_grants(self, user_id, data, direct_access):
+    def review_account_grants(self, user_id, data, direct_access, budget=None):
         """Detach only the roles that require probes before taking the identity write lock."""
-        can_reduce = bool(user_id and direct_access and has_snapshots(direct_access))
+        snapshots = bool(direct_access and has_snapshots(direct_access))
+        can_reduce = user_id is not None and snapshots
         if not data.role_ids and not can_reduce:
-            return AccountGrantReview(), []
+            return AccountGrantReview(budget=budget if snapshots else None), []
         with self.store.transaction() as state:
             selected = _selected_roles(state, data.role_ids or [])
             memberships = _snapshot_memberships(selected, user_id)
             reduction = can_reduce and _reduces_direct_access(state, user_id, data, direct_access)
-            return AccountGrantReview(memberships, reduction), [selected[key] for key in memberships]
+            review = AccountGrantReview(memberships, reduction, budget if snapshots or memberships else None)
+            return review, [selected[key] for key in memberships]
 
     def create_user(self, data, actor=None, setup_token=None, *, review=None):
         review = review or AccountGrantReview()
         direct = getattr(data, 'direct_access', None)
         direct_access = direct.model_dump() if direct is not None else None
         hashed = password_hash(data.password)
-        with self.store.transaction(write=True) as state:
+        with grant_transaction(self.store, review.budget) as state:
             setup = setup_token is not None
             if not setup:
                 review.check_account(state, actor, direct_access)
@@ -356,7 +378,7 @@ class AuthService:
         updates.pop('direct_access', None)
         direct_access = data.direct_access.model_dump() if data.direct_access is not None else None
         if 'password' in updates: updates['password_hash'] = password_hash(updates.pop('password'))
-        with self.store.transaction(write=True) as state:
+        with grant_transaction(self.store, review.budget) as state:
             user = state['users'].get(user_id)
             if user is None: raise HTTPException(404,'Account not found')
             review.check_account(state, actor, direct_access, user_id, data)

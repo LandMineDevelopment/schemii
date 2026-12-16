@@ -652,9 +652,9 @@ def test_admin_deletion_serializes_with_grant_validation_and_write(
     attempted = Event()
     original = service.snapshot_grant_guard
 
-    def entering_guard():
+    def entering_guard(**options):
         attempted.set()
-        return original()
+        return original(**options)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         with service.snapshot_grant_guard():
@@ -687,6 +687,36 @@ def test_active_test_keeps_the_profile_until_delivery(service, monkeypatch):
             assert not deletion.done()
             assert selected.backend.test_connection().ok
         deletion.result(timeout=2)
+    assert not service.list_managed_snapshots("admin")
+
+
+@pytest.mark.parametrize("code", ["snapshot_cancelled", "snapshot_timeout"])
+def test_late_dependency_check_cannot_delete_a_snapshot(service, monkeypatch, code):
+    saved = service.register_snapshot("admin", _KEY, 1)
+    require_unused = service._require_unused
+    now = monotonic()
+    deadline = now + 1
+    token = ReadCancellation()
+
+    def delayed(*args):
+        nonlocal now
+        require_unused(*args)
+        if code == "snapshot_cancelled":
+            token.cancel()
+        else:
+            now = deadline
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "monotonic", lambda: now)
+        patch.setattr(service, "_require_unused", delayed)
+        with pytest.raises(SnapshotReadError) as error:
+            service.delete_snapshot(
+                "admin", saved.id, 1, deadline=deadline, cancel=token
+            )
+        assert error.value.code == code
+    assert service.list_managed_snapshots("admin") == [saved]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(service.delete_snapshot, "admin", saved.id, 1).result(timeout=2)
     assert not service.list_managed_snapshots("admin")
 
 

@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Iterator, Protocol, runtime_checkable
 
 from schemii.common.backends import (
@@ -61,6 +62,21 @@ from .store import (
 
 if TYPE_CHECKING:
     from schemii.common.postgres.gateway import PostgresGateway
+
+
+@contextmanager
+def _snapshot_write_lock(lock, budget: snapshot_reads.ReadBudget, wait: float) -> Iterator[None]:
+    """Allow brief handoffs, never queue a snapshot writer behind long target work."""
+    budget.check()
+    remaining = max(0.0, budget.deadline - monotonic())
+    if not lock.acquire(timeout=min(wait, remaining)):
+        budget.check()
+        raise snapshot_reads.SnapshotReadError("snapshot_busy")
+    try:
+        budget.check()
+        yield
+    finally:
+        lock.release()
 
 
 class ConnectionDependencyProvider(Protocol):
@@ -259,30 +275,41 @@ class ConnectionService:
         return self._snapshot_store().create_snapshot(request, sha256=digest)
 
     @contextmanager
-    def snapshot_grant_guard(self) -> Iterator[None]:
+    def snapshot_grant_guard(
+        self, *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
+    ) -> Iterator[snapshot_reads.ReadBudget]:
         """Serialize snapshot assignment (validation through write) with deletion.
 
         Take this before any profile or account lock. Durable stores still use
         their own transaction guards and foreign keys across processes.
         """
-        with self._snapshot_grants:
-            yield
+        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
+        with _snapshot_write_lock(self._snapshot_grants, budget, wait=0.5):
+            yield budget
 
     def delete_snapshot(
         self, actor_id: str, connection_id: str, expected_revision: int,
+        *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
     ) -> None:
         """Delete metadata only. Never require access to a retired source file."""
         with (
-            self.snapshot_grant_guard(),
-            self._lock_for(SCHEMII_CONNECTION_OWNER_ID, connection_id),
+            self.snapshot_grant_guard(deadline=deadline, cancel=cancel) as budget,
+            # Release the global guard before unrelated waiters exhaust their handoff.
+            _snapshot_write_lock(
+                self._lock_for(SCHEMII_CONNECTION_OWNER_ID, connection_id), budget, wait=0.25,
+            ),
         ):
             self._require_admin(actor_id)
+            budget.check()
             store = self._snapshot_store()
             profile = store.get_snapshot(connection_id)
+            budget.check()
             if profile.revision != expected_revision:
                 raise ConnectionConflictError(profile.revision)
             self._require_unused(SCHEMII_CONNECTION_OWNER_ID, connection_id)
+            budget.check()
             self._require_admin(actor_id)
+            budget.check()
             store.delete_snapshot(connection_id, expected_revision)
 
     def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile:

@@ -56,10 +56,10 @@ def test_membership_rechecks_roles_after_releasing_metadata(
             state["roles"][readers] = role
         check = service.check_managed_operation
 
-        def change_after_check(*args):
+        def change_after_check(*args, **options):
             assert args == (actor, snapshot.id, TargetOperation.ASSIGN_ROLE)
             assert factory.admission_snapshot().active == 0
-            result = check(*args)
+            result = check(*args, **options)
             assert factory.admission_snapshot().active == 0
             with peer.store.transaction(write=True) as state:
                 state["roles"][readers]["capabilities"].append("schemoo:access")

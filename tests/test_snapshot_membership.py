@@ -1,16 +1,22 @@
 """Admin account and role writes against disposable, real snapshot files."""
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 import sqlite3
+from threading import Event, RLock
+from time import monotonic
 from unittest.mock import Mock
 
 import pytest
 
+from schemii.common.auth import service as auth_service
 from schemii.common.auth.service import PROVISIONER_ROLE_ID, direct_role_id
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.service import ConnectionService
+from schemii.common.sqlite import reader
 from schemii.common.sqlite.snapshots import SnapshotRegistry
 from tests.test_snapshot_api import (
     _ACCOUNT,
@@ -22,6 +28,7 @@ from tests.test_snapshot_api import (
     _REFERENCE,
     _ROLES,
     _application,
+    _client,
     _delete,
     _grant,
     admin as admin,
@@ -160,6 +167,214 @@ def pair(monkeypatch, root):
     return api, registry, first, second
 
 
+def test_deletion_does_not_stall_other_grants_on_a_postgres_stripe(pair, monkeypatch):
+    api, _, first, second = pair
+    service = api.app.state.services.connections
+    managed = api.post(_MANAGED, json=_PG).json()
+    stripe = service._lock_for(managed["ownerId"], managed["id"])
+    other = RLock()
+    attempted = Event()
+
+    def lock_for(owner, key):
+        if key == first["id"]:
+            attempted.set()
+        return other if key == second["id"] else stripe
+
+    monkeypatch.setattr(service, "_lock_for", lock_for)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with stripe:
+            removal = pool.submit(_delete, api, first)
+            assert attempted.wait(2)
+            grant = pool.submit(_role, api, second)
+            _, blocked = wait([removal, grant], timeout=2)
+            assert not blocked
+            assert grant.result()
+            busy = removal.result()
+            assert busy.status_code == 503
+            assert busy.json()["error"]["code"] == "snapshot_busy"
+            assert busy.json()["error"]["retryable"]
+            assert first["id"] not in busy.text
+    assert _delete(api, first).status_code == 204
+
+
+@pytest.mark.parametrize("write", ["create", "update", "role"])
+def test_one_deadline_covers_all_probes_and_the_write(pair, monkeypatch, write):
+    api, _, first, second = pair
+    service = api.app.state.services.connections
+    store = api.app.state.auth.store
+    role_id = _role(api, second)
+    user_id = api.post(_ACCOUNTS, json=_ACCOUNT).json()["id"]
+    before = deepcopy(store.state)
+    now = monotonic()
+    expected = now + reader._LIFETIME_SECONDS
+    check = service.check_managed_operation
+    probes = []
+
+    def slow(*args, **kwargs):
+        nonlocal now
+        probes.append((kwargs.get("deadline"), kwargs.get("cancel")))
+        result = check(*args, **kwargs)
+        now += reader._LIFETIME_SECONDS * 0.6
+        return result
+
+    monkeypatch.setattr(reader, "monotonic", lambda: now)
+    monkeypatch.setattr(service, "check_managed_operation", slow)
+    access = dict(capabilities=_CAPS, connections=[_grant(first)])
+    changes = dict(role_ids=[role_id], direct_access=access, display_name="Late")
+    if write == "create":
+        response = api.post(
+            _ACCOUNTS, json={**_ACCOUNT, **changes, "username": "new-user"}
+        )
+    elif write == "update":
+        response = api.patch(f"{_ACCOUNTS}/{user_id}", json=changes)
+    else:
+        access["connections"].append(_grant(second))
+        response = api.post(_ROLES, json=dict(name="Late", **access))
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "snapshot_timeout"
+    assert response.json()["error"]["retryable"]
+    assert store.state == before
+    assert len(probes) == 2
+    assert probes[0] == probes[1] == (expected, probes[0][1])
+    assert isinstance(probes[0][1], reader.ReadCancellation)
+    assert not reader._actors and not reader._resources
+
+
+def test_disconnect_stops_the_grant_worker_before_mutation(admin, profile, monkeypatch):
+    role_id = _role(admin, profile)
+    store = admin.app.state.auth.store
+    before = deepcopy(store.state)
+    service = admin.app.state.services.connections
+    check = service.check_managed_operation
+    probing = Event()
+
+    async def disconnect_after_body(scope, receive, send):
+        consumed = False
+
+        async def incoming():
+            nonlocal consumed
+            if not consumed:
+                message = await receive()
+                consumed = not message.get("more_body", False)
+                return message
+            assert await asyncio.to_thread(probing.wait, 2)
+            return {"type": "http.disconnect"}
+
+        await admin.app(scope, incoming, send)
+
+    def delayed(*args, **options):
+        probing.set()
+        assert options["cancel"]._stopped.wait(2)
+        return check(*args, **options)
+
+    monkeypatch.setattr(service, "check_managed_operation", delayed)
+    api = _client(disconnect_after_body)
+    api.cookies.update(admin.cookies)
+    result = api.post(_ACCOUNTS, json={**_ACCOUNT, "role_ids": [role_id]})
+    assert result.status_code == 409
+    assert result.json()["error"]["code"] == "snapshot_cancelled"
+    assert store.state == before
+    assert not reader._actors and not reader._resources
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_expired_partial_revocation_does_not_commit_after_writer_wait(
+    pair, monkeypatch, direct
+):
+    api, _, first, second = pair
+    store = api.app.state.auth.store
+    user = api.post(_ACCOUNTS, json=_ACCOUNT).json()["id"]
+    url = f"{_ACCOUNTS}/{user}"
+    if direct:
+        access = dict(capabilities=_CAPS, connections=[_grant(first), _grant(second)])
+        assert api.patch(url, json={"direct_access": access}).status_code == 200
+    else:
+        role_id = _role(api, first, second, members=[user])
+    _disable(api, monkeypatch)
+    before = deepcopy(store.state)
+    now = monotonic()
+    monkeypatch.setattr(reader, "monotonic", lambda: now)
+
+    def wait_for_writer(state):
+        nonlocal now
+        now += reader._LIFETIME_SECONDS
+
+    def reduce():
+        reduced = dict(capabilities=_CAPS, connections=[_grant(second)])
+        if direct:
+            return api.patch(url, json={"direct_access": reduced})
+        return api.put(
+            f"{_ROLES}/{role_id}", json=dict(name="Readers", user_ids=[user], **reduced)
+        )
+
+    _before_write(monkeypatch, store, wait_for_writer)
+    result = reduce()
+    assert result.status_code == 504
+    assert result.json()["error"]["code"] == "snapshot_timeout"
+    assert store.state == before
+    assert reduce().status_code == 200
+
+
+def test_expired_membership_rolls_back_staged_account_and_session_changes(
+    admin, profile, monkeypatch
+):
+    role_id = _role(admin, profile)
+    user = admin.post(_ACCOUNTS, json=_ACCOUNT).json()["id"]
+    auth = admin.app.state.auth
+    auth.login(_ACCOUNT["username"], _ACCOUNT["password"])
+    before = deepcopy(auth.store.state)
+    assign = auth_service.assign_roles
+    now = monotonic()
+
+    def expire_after_assign(*args):
+        nonlocal now
+        assign(*args)
+        now += reader._LIFETIME_SECONDS
+
+    monkeypatch.setattr(reader, "monotonic", lambda: now)
+    monkeypatch.setattr(auth_service, "assign_roles", expire_after_assign)
+    result = admin.patch(
+        f"{_ACCOUNTS}/{user}", json={"role_ids": [role_id], "disabled": True}
+    )
+    assert result.status_code == 504
+    assert result.json()["error"]["code"] == "snapshot_timeout"
+    assert auth.store.state == before
+
+
+def test_delayed_role_lookup_spends_snapshot_budget_only(admin, profile, monkeypatch):
+    user = admin.post(_ACCOUNTS, json=_ACCOUNT).json()["id"]
+    snapshot = _role(admin, profile)
+    plain = admin.post(
+        _ROLES, json=dict(name="Plain", capabilities=["schemoo:access"])
+    ).json()["id"]
+    store = admin.app.state.auth.store
+    transaction = store.transaction
+    now = monotonic()
+
+    @contextmanager
+    def slow_lookup(write=False):
+        nonlocal now
+        with transaction(write=write) as state:
+            yield state
+        if not write:
+            now += reader._LIFETIME_SECONDS
+
+    monkeypatch.setattr(reader, "monotonic", lambda: now)
+    monkeypatch.setattr(store, "transaction", slow_lookup)
+    monkeypatch.setattr(
+        admin.app.state.services.connections,
+        "check_managed_operation",
+        Mock(side_effect=AssertionError),
+    )
+    url = f"{_ACCOUNTS}/{user}"
+    result = admin.patch(url, json={"role_ids": [snapshot]})
+    assert result.status_code == 504
+    assert result.json()["error"]["code"] == "snapshot_timeout"
+    assert not store.state["roles"][snapshot]["user_ids"]
+    assert admin.patch(url, json={"role_ids": [plain]}).status_code == 200
+    assert store.state["roles"][plain]["user_ids"] == [user]
+
+
 def test_join_checks_each_snapshot_outside_metadata_and_guards_commit(
     pair, monkeypatch
 ):
@@ -192,17 +407,17 @@ def test_join_checks_each_snapshot_outside_metadata_and_guards_commit(
             in_transaction = False
 
     @contextmanager
-    def observe_guard():
-        with guard():
+    def observe_guard(**options):
+        with guard(**options) as budget:
             events.append("guard")
-            yield
+            yield budget
             events.append("release")
 
-    def observe_operation(user, key, op):
+    def observe_operation(user, key, op, **options):
         assert not in_transaction
         assert user == actor and op is TargetOperation.ASSIGN_ROLE
         events.append(key)
-        return operation(user, key, op)
+        return operation(user, key, op, **options)
 
     monkeypatch.setattr(auth.store, "transaction", observe_transaction)
     monkeypatch.setattr(service, "snapshot_grant_guard", observe_guard)
