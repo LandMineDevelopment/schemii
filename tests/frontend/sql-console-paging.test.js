@@ -93,6 +93,7 @@ function fixture(t, ids = ["one"], {
   const results = Object.assign(document.createElement("div"), { clientHeight: 200, scrollHeight: 1000, scrollTop: 0 });
   const resultTabs = document.createElement("div"), runButton = document.createElement("button");
   const queryTabs = withQueries ? document.createElement("div") : null;
+  const editorStatus = document.createElement("p");
   const draft = Object.assign(document.createElement("textarea"), { value: "SELECT 1", selectionStart: 0, selectionEnd: 0 });
   draft.setSelectionRange = (start, end) => { draft.selectionStart = start; draft.selectionEnd = end; };
   let workspace = startEmpty ? null : { id: "ws", connectionId: "connection", database: "db", namespace: "public" };
@@ -140,7 +141,7 @@ function fixture(t, ids = ["one"], {
     ...save,
     ...write, api, results, resultTabs, runButton, draft, queryTabs, getRequestedWorkspaceId,
     initialDraft: startEmpty ? link : { workspaceId: workspace.id, sql: draft.value },
-    cancelButton: document.createElement("button"), editorStatus: document.createElement("p"),
+    cancelButton: document.createElement("button"), editorStatus,
     getWorkspace: () => workspace, showToast: message => toasts.push(message), onError: error => errors.push(error), onPaneRequest: pane => panes.push(pane),
   });
   console.syncWorkspace(workspace);
@@ -150,7 +151,7 @@ function fixture(t, ids = ["one"], {
   };
   const poll = () => polls.shift().callback();
   return {
-    storage, pageEvents,
+    storage, pageEvents, editorStatus,
     save, saves,
     submitSave() { save.saveForm.dispatchEvent(new Event("submit", { cancelable: true })); return settle(); },
     open(current) { workspace = current; console.syncWorkspace(current); },
@@ -276,6 +277,167 @@ test("quota failure keeps an addressed draft until the merged tabs are durable",
     f.open(null);
     f.open(destination);
     assert.equal(f.tabs().length, 2);
+    assert.deepEqual(f.submissions, []);
+  });
+});
+
+// Bound the whole store, including the cost of retaining pending entries
+// while replacing the saved tabs. Smaller replacements and removals still fit.
+function boundedDraftStorage() {
+  const saved = { id: "mine", name: "Keep", sql: "SELECT 'keep'" };
+  const tabs = `schemii.sql.queries.${destination.id}`;
+  const pending = `schemii.sql.pending.${destination.id}`;
+  const storage = new Map([[tabs, JSON.stringify({ activeQueryId: saved.id, queries: [saved] })]]);
+  const size = () => [...storage].reduce((sum, [key, value]) => sum + key.length + value.length, 0);
+  let limit = Infinity;
+  storage.set = (key, value) => {
+    const growth = value.length + (storage.has(key) ? -storage.get(key).length : key.length);
+    if (size() + growth > limit) throw new DOMException("Storage full", "QuotaExceededError");
+    return Map.prototype.set.call(storage, key, value);
+  };
+  return {
+    saved, storage, tabs, pending,
+    fill() { limit = size() + 8; },
+    free() { limit = Infinity; },
+  };
+}
+
+test("bounded storage restores the edited linked SQL after a reload", async t => {
+  const store = boundedDraftStorage();
+  const { storage, tabs, pending, saved } = store;
+  await t.test("the pending draft fits but merged tabs exceed quota", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link });
+    store.fill();
+    f.open(destination);
+    assert.equal(f.draft.value, linkedSql);
+    assert.deepEqual(JSON.parse(storage.get(tabs)).queries, [saved]);
+    assert.equal(storage.has(pending), true);
+    f.type("SELECT 2");
+    f.pageEvents.dispatchEvent(new Event("pagehide"));
+  });
+  await t.test("reload without the link", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.open(destination);
+    assert.equal(f.draft.value, "SELECT 2");
+    assert.equal(f.tabs().length, 2);
+    assert.match(f.editorStatus.textContent, /copy.*before reloading/i);
+    store.free();
+    f.tabs()[0].click();
+    assert.equal(f.draft.value, saved.sql);
+    assert.doesNotMatch(f.editorStatus.textContent, /lost|reload/i);
+    assert.equal(storage.has(pending), false);
+    assert.deepEqual(JSON.parse(storage.get(tabs)).queries.map(q => q.sql), [saved.sql, "SELECT 2"]);
+    assert.deepEqual(f.submissions, []);
+  });
+});
+
+test("bounded storage keeps a closed pending link closed on revisit", async t => {
+  const store = boundedDraftStorage();
+  const { storage, saved } = store;
+  const second = "SELECT 'second'";
+  await t.test("close the first of two links under quota and revisit", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link });
+    f.console.receiveLinkedDraft({ ...link, sql: second });
+    store.fill();
+    f.open(destination);
+    assert.equal(f.tabs().length, 3);
+    f.queryTabs.querySelectorAll("button").find(node => node.attributes["aria-label"] === "Close Linked query").click();
+    assert.equal(f.tabs().length, 2);
+    f.open(other);
+    assert.equal(f.draft.value, "");
+    f.open(destination);
+    assert.equal(f.tabs().length, 2);
+    assert.equal(f.draft.value, second);
+  });
+  await t.test("reload with space for the surviving tabs", t => {
+    store.free();
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.open(destination);
+    assert.deepEqual(JSON.parse(storage.get(store.tabs)).queries.map(q => q.sql), [saved.sql, second]);
+    assert.equal(storage.has(store.pending), false);
+    assert.deepEqual(f.submissions, []);
+  });
+});
+
+test("bounded storage keeps smaller edits to both existing and pending tabs at their destination", async t => {
+  const store = boundedDraftStorage();
+  const { storage } = store;
+  const otherLink = { workspaceId: other.id, sql: "SELECT 'B'" };
+  await t.test("edit an existing query and the first of two links", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link });
+    f.console.receiveLinkedDraft({ ...link, sql: "SELECT 'third'" });
+    f.console.receiveLinkedDraft(otherLink);
+    store.fill();
+    f.open(destination);
+    f.tabs()[0].click();
+    f.type("SELECT 7");
+    f.tabs()[1].click();
+    f.type("SELECT 8");
+    f.open(null);
+  });
+  await t.test("recover each workspace independently", t => {
+    store.free();
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.open(other);
+    assert.equal(f.draft.value, otherLink.sql);
+    assert.equal(f.tabs().length, 1);
+    f.open(destination);
+    assert.equal(f.draft.value, "SELECT 8");
+    assert.deepEqual(JSON.parse(storage.get(store.tabs)).queries.map(q => q.sql), ["SELECT 7", "SELECT 8", "SELECT 'third'"]);
+    assert.deepEqual(f.submissions, []);
+  });
+});
+
+test("bounded storage preserves a cleared pending tab through reload and delayed starters", async t => {
+  const store = boundedDraftStorage();
+  const { storage, tabs } = store;
+  storage.delete(tabs);
+  await t.test("clear before discovery completes", async t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link });
+    store.fill();
+    f.api.listConsoleSavedQueries = async () => starters;
+    f.open(destination);
+    f.console.clearDraft();
+    await settle();
+    assert.equal(f.draft.value, "");
+  });
+  await t.test("the cleared tab stays empty", async t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.api.listConsoleSavedQueries = async () => starters;
+    f.open(destination);
+    await settle();
+    assert.equal(f.draft.value, "");
+    assert.equal(f.tabs()[0].textContent, "Linked query");
+    assert.deepEqual(f.submissions, []);
+  });
+});
+
+test("bounded storage warns about a growing edit without restoring obsolete or closed SQL", async t => {
+  const store = boundedDraftStorage();
+  const { storage, saved } = store;
+  const large = "SELECT 1".padEnd(2048, " ");
+  await t.test("one edit outgrows the pending copy", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link });
+    f.console.receiveLinkedDraft({ ...link, sql: "SELECT 'close'" });
+    f.console.receiveLinkedDraft({ ...link, sql: "SELECT 'old'" });
+    store.fill();
+    f.open(destination);
+    f.type(large);
+    f.poll();
+    f.queryTabs.querySelectorAll("button").find(node => node.attributes["aria-label"] === "Close Linked query 2").click();
+    f.open(null);
+    f.open(destination);
+    assert.equal(f.draft.value, large);
+    assert.equal(f.tabs().length, 3);
+    assert.equal(f.toasts.length, 1);
+    assert.match(f.toasts[0], /storage.*reload.*copy/i);
+    assert.match(f.editorStatus.textContent, /copy.*before reloading/i);
+  });
+  await t.test("only current SQL that fit can return after reload", t => {
+    store.free();
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.open(destination);
+    assert.deepEqual(JSON.parse(storage.get(store.tabs)).queries.map(q => q.sql), [saved.sql, linkedSql]);
     assert.deepEqual(f.submissions, []);
   });
 });

@@ -151,7 +151,7 @@ export function createSqlConsole({
   let libraryBusy = false;
   let saveReview = null;
   let starterHydrationPending = false;
-  let pendingMergeKey = null;
+  const pendingQueryIds = new Set();
   let generation = 0;
   let cancelPoll = null;
   let busy = false;
@@ -449,14 +449,23 @@ export function createSqlConsole({
     return unsavedDrafts.has(key) ? unsavedDrafts.get(key) : storedValue(key);
   }
 
-  function writeDrafts(key, items, activeId) {
-    const value = items ? JSON.stringify({
+  function serializeDrafts(items, activeId) {
+    return items?.length ? JSON.stringify({
       activeQueryId: activeId,
       queries: items.map(({ id, name, sql }) => ({ id, name, sql })),
     }) : null;
+  }
+
+  function writeDrafts(key, items, activeId) {
+    const value = serializeDrafts(items, activeId);
     const stored = storeValue(key, value);
     if (stored) unsavedDrafts.delete(key);
-    else unsavedDrafts.set(key, value);
+    else {
+      if (value && !unsavedDrafts.size) {
+        showToast("Browser storage is full or unavailable. Recent tab changes may be lost on reload. Copy important SQL first.", { error: true });
+      }
+      unsavedDrafts.set(key, value);
+    }
     return stored;
   }
 
@@ -465,33 +474,72 @@ export function createSqlConsole({
     draftTimer = null;
     if (!workspaceId || !queryTabs) return;
     starterHydrationPending = false;
-    const stored = writeDrafts(consoleStorageKey(workspaceId, "queries"), queries, activeQueryId);
-    // Keep the recoverable copy if the merged tabs only fit in memory.
-    if (stored && pendingMergeKey) {
-      writeDrafts(pendingMergeKey, null);
-      pendingMergeKey = null;
+    const key = consoleStorageKey(workspaceId, "queries");
+    const wasUnsaved = unsavedDrafts.has(key);
+    const stored = writeDrafts(key, queries, activeQueryId);
+    if (pendingQueryIds.size) {
+      if (!stored) syncExistingDrafts(key);
+      syncPendingDrafts(stored);
     }
+    if (wasUnsaved !== unsavedDrafts.has(key)) updateEditor();
   }
 
   // A PostgreSQL workspace has a fixed target. Its revision can change on
   // rename, so use its ID for both pending and open tabs across reloads.
-  function pendingQueries(key) {
-    const stored = readDrafts(key);
-    return stored ? restoreQueries(stored, "").queries.filter(query => query.sql.trim()) : [];
+  function restoredDrafts(stored) {
+    if (!stored) return null;
+    const restored = restoreQueries(stored, "");
+    // An explicitly cleared tab is valid. Ignore only a generated placeholder.
+    return restored.starterHydrationPending ? null : restored;
+  }
+
+  function syncExistingDrafts(key) {
+    // The same quota failure can hide edits to tabs that already fit before
+    // the link arrived. Update just those tabs, keeping the full set in memory.
+    const stored = storedValue(key);
+    const previous = restoredDrafts(stored);
+    if (!previous) return;
+    const ids = new Set(previous.queries.map(query => query.id));
+    const existing = queries.filter(query => ids.has(query.id));
+    const current = serializeDrafts(existing, ids.has(activeQueryId) ? activeQueryId : previous.activeQueryId);
+    if (current !== stored) storeValue(key, current);
+  }
+
+  function syncPendingDrafts(merged) {
+    const key = consoleStorageKey(workspaceId, "pending");
+    // A smaller pending copy can still fit. Track edits, clears and closures
+    // by tab identity without copying unrelated saved queries.
+    const remaining = merged ? [] : queries.filter(query => pendingQueryIds.has(query.id));
+    if (!remaining.length) pendingQueryIds.clear();
+    if (writeDrafts(key, remaining, activeQueryId) || !remaining.length) return;
+
+    // Even the pending copy grew beyond quota. Keep it in memory, but trim
+    // obsolete SQL from the durable copy without growing any stored entry.
+    const previous = restoredDrafts(storedValue(key));
+    if (!previous) return;
+    const current = new Map(remaining.map(query => [query.id, query.sql]));
+    const recoverable = [];
+    for (const { id, name, sql } of previous.queries) {
+      const edit = current.get(id);
+      if (edit !== undefined && JSON.stringify(edit).length <= JSON.stringify(sql).length) {
+        recoverable.push({ id, name, sql: edit });
+      }
+    }
+    storeValue(key, serializeDrafts(recoverable, previous.activeQueryId));
   }
 
   function queueQuery(destination, query) {
     const key = consoleStorageKey(destination, "pending");
-    writeDrafts(key, [...pendingQueries(key), query], query.id);
-    return key;
+    const pending = restoredDrafts(readDrafts(key))?.queries ?? [];
+    writeDrafts(key, [...pending, query], query.id);
   }
 
   function receiveLinkedDraft(link) {
     if (!queryTabs || !link?.workspaceId || !link.sql?.trim()) return;
     const query = createQuery("Linked query", link.sql);
-    const pendingKey = queueQuery(link.workspaceId, query);
+    queueQuery(link.workspaceId, query);
     if (workspace()?.id !== link.workspaceId) return;
-    pendingMergeKey = pendingKey;
+    pendingQueryIds.add(query.id);
     captureDraft();
     query.name = tabName(queries, query.name);
     queries.push(query);
@@ -518,20 +566,20 @@ export function createSqlConsole({
       readDrafts(consoleStorageKey(nextWorkspaceId, "queries")),
       storedValue(consoleStorageKey(nextWorkspaceId, "draft")) ?? "",
     ));
-    const pendingKey = consoleStorageKey(nextWorkspaceId, "pending");
-    const incoming = pendingQueries(pendingKey);
-    pendingMergeKey = incoming.length ? pendingKey : null;
-    if (incoming.length) {
+    pendingQueryIds.clear();
+    const incoming = restoredDrafts(readDrafts(consoleStorageKey(nextWorkspaceId, "pending")));
+    if (incoming) {
       // Only the generated, empty starter placeholder is disposable.
       if (starterHydrationPending) queries = [];
       starterHydrationPending = false;
-      for (const query of incoming) {
+      for (const query of incoming.queries) {
+        pendingQueryIds.add(query.id);
         // The previous visit may have persisted the tab but failed to clear
         // its pending entry. Keep the user's newer edits in that case.
         if (queries.some(item => item.id === query.id)) continue;
         query.name = tabName(queries, query.name);
         queries.push(query);
-        activeQueryId = query.id;
+        if (query.id === incoming.activeQueryId) activeQueryId = query.id;
       }
     }
     historyItems = [];
@@ -710,6 +758,8 @@ export function createSqlConsole({
       editorStatus.textContent = "PostgreSQL aborted this transaction. Run ROLLBACK or recover with ROLLBACK TO SAVEPOINT.";
     } else if (mode === "explicit" && transactionOpen(transaction)) {
       editorStatus.textContent = "Changes are uncommitted. Typed transaction commands and the buttons act on this same session.";
+    } else if (queryTabs && unsavedDrafts.has(consoleStorageKey(workspaceId, "queries"))) {
+      editorStatus.textContent = "Tab changes may be lost. Copy your SQL before reloading.";
     } else {
       editorStatus.textContent = draft.selectionStart !== draft.selectionEnd
         ? "Run uses the selected text" : "Run uses the statement at the cursor";
