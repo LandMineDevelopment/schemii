@@ -90,6 +90,14 @@ class ExpectedRole(ExpectedAccess):
     user_ids: MemberIds
 
 
+class ExpectedMembership(ExpectedAccess):
+    id: str
+    name: str = Field(min_length=1,max_length=128)
+
+
+ExpectedRoles = Annotated[list[ExpectedMembership], Field(max_length=1000)]
+
+
 class ExpectedAccount(Input):
     display_name: str = Field(min_length=1,max_length=128)
     is_admin: bool = Field(strict=True)
@@ -116,6 +124,7 @@ class RoleUpdate(RoleInput):
 class AccountProvision(AccountCreate):
     role_ids: MemberIds = Field(default_factory=list)
     direct_access: RoleAccess = Field(default_factory=RoleAccess)
+    expected_roles: ExpectedRoles | None = None
 
 
 class AccountUpdate(Input):
@@ -126,6 +135,7 @@ class AccountUpdate(Input):
     role_ids: MemberIds | None = None
     direct_access: RoleAccess | None = None
     expected: ExpectedAccount | None = None
+    expected_roles: ExpectedRoles | None = None
 
 
 def auth(request): return request.app.state.auth
@@ -220,6 +230,8 @@ def accounts(request:Request,actor=Depends(admin)):
 def create_account(
     data: AccountProvision, request: Request, actor=Depends(admin), budget: SnapshotWriteBudget = None,
 ):
+    if 'expected_roles' in data.model_fields_set and data.expected_roles is None:
+        raise HTTPException(422, 'Expected roles cannot be null')
     with _validated_account(request, data, actor, budget=budget) as review:
         return auth(request).create_user(data, actor=actor, review=review)
 
@@ -281,7 +293,9 @@ def _validated_account(
         yield review
 
 
-def validate_access(request, access, actor, *, reduction=False, targets=None, budget=None):
+def _validate_access_fields(access):
+    members = access.get('user_ids', ())
+    if len(set(members)) != len(members): raise HTTPException(422,'Duplicate role members')
     if len(set(access['capabilities'])) != len(access['capabilities']): raise HTTPException(422,'Duplicate capabilities')
     if SCHEMER_AUTHOR in access['capabilities'] and 'schemer:access' not in access['capabilities']:
         raise HTTPException(422,'Schemer authoring requires Schemer access in the same role')
@@ -297,6 +311,17 @@ def validate_access(request, access, actor, *, reduction=False, targets=None, bu
     if any(g['allow_authoring'] for g in access['connections']) and not any(
             c in access['capabilities'] for c in ('schemii:access','schemoo:access',SCHEMER_AUTHOR)):
         raise HTTPException(422,'Using a managed connection in product tools requires Schemii, Schemoo, or Schemer editing access in the same role')
+    for grant in access['connections']:
+        if grant['owner_id'] != SCHEMII_CONNECTION_OWNER_ID:
+            raise HTTPException(422,'Only Schemii-owned connections can be shared through roles')
+        if is_snapshot_id(grant['connection_id']) and (
+            not grant['allow_authoring'] or 'schemii:access' not in access['capabilities']
+        ):
+            raise HTTPException(422, 'Snapshot grants require whole-dataset Schemii access in the same role')
+
+
+def validate_access(request, access, actor, *, reduction=False, targets=None, budget=None):
+    _validate_access_fields(access)
     if not access['connections'] and not access['dashboards']:
         return
     services = request.app.state.services
@@ -307,12 +332,6 @@ def validate_access(request, access, actor, *, reduction=False, targets=None, bu
         for grant in access['connections']:
             if budget:
                 budget.check()
-            if grant['owner_id'] != SCHEMII_CONNECTION_OWNER_ID:
-                raise HTTPException(422,'Only Schemii-owned connections can be shared through roles')
-            if is_snapshot_id(grant['connection_id']) and (
-                not grant['allow_authoring'] or 'schemii:access' not in access['capabilities']
-            ):
-                raise HTTPException(422, 'Snapshot grants require whole-dataset Schemii access in the same role')
             if is_snapshot_id(grant['connection_id']) and (reduction or grant['connection_id'] in targets):
                 continue
             binding = services.connections.check_managed_operation(
@@ -337,9 +356,13 @@ def validate_access(request, access, actor, *, reduction=False, targets=None, bu
                 raise HTTPException(422,'Report access must use the same database target as its model')
 
 
+def _matches_role(role, expected):
+    return (role is not None and role['name'] == expected.name
+            and role_rights(role) == role_rights(expected.model_dump()))
+
+
 def _check_expected_role(previous, expected):
-    if expected is not None and (previous is None or previous['name'] != expected.name
-                                 or role_rights(previous) != role_rights(expected.model_dump())):
+    if expected is not None and not _matches_role(previous, expected):
         raise HTTPException(409, 'Role changed. Reload the role and try again.')
 
 
@@ -350,6 +373,17 @@ def save_role(request, data, actor, role_id=None, *, budget=None):
     role = data.model_dump(exclude={'expected'})
     snapshots = has_snapshots(role)
     budget = (budget or ReadBudget.start()) if snapshots else None
+    if role_id and expected is not None and _matches_role(role, expected):
+        # A follow-up policy retry only needs to confirm the previously saved role.
+        # A read-only transaction neither republishes its grants nor writes an audit.
+        _validate_access_fields(role)
+        with discovery_errors(for_grant=True), auth(request).store.transaction() as state:
+            if budget:
+                budget.check()
+                require_provisioner(state, actor)
+            previous = state['roles'].get(role_id)
+            _check_expected_role(previous, expected)
+            return previous
     reduction = False
     if role_id and (snapshots or (expected and role['connections'])):
         with auth(request).store.transaction() as state:
@@ -358,7 +392,6 @@ def save_role(request, data, actor, role_id=None, *, budget=None):
             reduction = snapshots and previous is not None and role_rights(role) < role_rights(previous)
     with discovery_errors(for_grant=True), _grant_guard(request, budget):
         validate_access(request, role, actor, reduction=reduction, budget=budget)
-        if len(set(role['user_ids'])) != len(role['user_ids']): raise HTTPException(422,'Duplicate role members')
         with grant_transaction(auth(request).store, budget) as state:
             if snapshots:
                 require_provisioner(state, actor)

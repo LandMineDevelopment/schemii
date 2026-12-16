@@ -18,7 +18,7 @@ from tests.test_snapshot_api import (
     profile as profile,
     registry as registry,
 )
-from tests.test_snapshot_membership import _before_write, _disable, _role
+from tests.test_snapshot_membership import _before_write, _disable, _role, pair as pair
 from tests.test_sqlite_snapshots import root as root
 
 
@@ -42,6 +42,191 @@ def _save(api, path, key, expected, **changes):
     body = {**expected, **changes, "expected": expected}
     url = f"{path}/{key}"
     return api.patch(url, json=body) if path == _ACCOUNTS else api.put(url, json=body)
+
+
+def _selection(api, role):
+    original = _original(api, _ROLES, role)
+    del original["user_ids"]
+    return {"id": role, **original}
+
+
+def _join(api, user, role, reviewed):
+    changes = dict(role_ids=[role], expected_roles=[reviewed], display_name="Updated")
+    if user is None:
+        return api.post(_ACCOUNTS, json={**_ACCOUNT, **changes})
+    changes["expected"] = _original(api, _ACCOUNTS, user)
+    return api.patch(f"{_ACCOUNTS}/{user}", json=changes)
+
+
+@pytest.mark.parametrize("create", [True, False])
+@pytest.mark.parametrize("initial", ["snapshot", "postgres"])
+def test_replaced_role_is_rejected_before_any_grant_probe(
+    pair, monkeypatch, create, initial
+):
+    api, _, first, second = pair
+    if initial == "postgres":
+        first = api.post(_MANAGED, json=_PG).json()
+    role = _role(api, first)
+    user = None if create else _account(api, {})
+    reviewed = _selection(api, role)
+    replacement = dict(name="Readers", capabilities=_CAPS, connections=[_grant(second)])
+    assert api.put(f"{_ROLES}/{role}", json=replacement).status_code == 200
+    store = api.app.state.auth.store
+    before = deepcopy(store.state)
+    monkeypatch.setattr(
+        api.app.state.services.connections,
+        "check_managed_operation",
+        Mock(side_effect=AssertionError),
+    )
+    assert _join(api, user, role, reviewed).status_code == 409
+    assert store.state == before
+
+
+@pytest.mark.parametrize("create", [True, False])
+@pytest.mark.parametrize("change", ["rename", "delete", "postgres"])
+def test_selected_roles_are_checked_again_inside_account_writer(
+    admin, profile, monkeypatch, change, create
+):
+    managed = admin.post(_MANAGED, json=_PG).json()
+    role = _role(admin, managed if change == "postgres" else profile)
+    reviewed = _selection(admin, role)
+    user = None if create else _account(admin, {})
+    store = admin.app.state.auth.store
+    before = deepcopy(store.state)
+
+    def compete(state):
+        if change == "delete":
+            del state["roles"][role]
+        elif change == "rename":
+            state["roles"][role]["name"] = "Different"
+        else:
+            state["roles"][role]["connections"][0]["allow_authoring"] = False
+
+    _before_write(monkeypatch, store, compete)
+    assert _join(admin, user, role, reviewed).status_code == 409
+    compete(before)
+    assert store.state == before
+
+
+def test_guarded_role_retry_compares_without_republishing_grants(pair, monkeypatch):
+    api, _, first, second = pair
+    managed = api.post(_MANAGED, json=_PG).json()
+    user = _account(api, {})
+    role = _role(api, first, second, managed, members=[user])
+    original = _original(api, _ROLES, role)
+    _disable(api, monkeypatch)
+    reduced = [_grant(second), _grant(managed)]
+    assert _save(api, _ROLES, role, original, connections=reduced).status_code == 200
+    current = _original(api, _ROLES, role)
+    store = api.app.state.auth.store
+    before = deepcopy(store.state)
+    # A policy retry sends the role it already saved. It needs a current comparison only.
+    with monkeypatch.context() as compare:
+        compare.setattr(
+            api.app.state.services.connections,
+            "check_managed_operation",
+            Mock(side_effect=AssertionError),
+        )
+        retry = _save(api, _ROLES, role, current, connections=reduced[::-1])
+    assert retry.status_code == 200
+    assert retry.json() == {"id": role, **current}
+    assert store.state == before
+    with store.transaction(write=True) as state:
+        state["roles"][role]["name"] = "Competing rename"
+    renamed = deepcopy(store.state)
+    assert _save(api, _ROLES, role, current).status_code == 409
+    assert store.state == renamed
+
+
+def test_guarded_comparison_never_authorizes_an_edit(pair, monkeypatch):
+    api, _, first, second = pair
+    user = _account(api, {})
+    role = _role(api, first)
+    current = _original(api, _ROLES, role)
+    _disable(api, monkeypatch)
+    before = deepcopy(api.app.state.auth.store.state)
+    for edit in (
+        {"name": "Renamed"},
+        {"user_ids": [user]},
+        {"capabilities": [*_CAPS, "schemoo:access"]},
+        {"connections": [_grant(first), _grant(second)]},
+    ):
+        assert _save(api, _ROLES, role, current, **edit).status_code == 503
+        # Claiming the desired edit was already saved cannot turn it into a retry.
+        assert _save(api, _ROLES, role, {**current, **edit}).status_code == 409
+    assert api.put(f"{_ROLES}/{role}", json=current).status_code == 503
+    duplicate = [_grant(first), _grant(first)]
+    assert _save(api, _ROLES, role, current, connections=duplicate).status_code == 422
+    assert api.app.state.auth.store.state == before
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_reviewed_selection_ignores_order_and_other_members_but_still_probes(
+    admin, profile, monkeypatch, create
+):
+    managed = admin.post(_MANAGED, json=_PG).json()
+    role = _role(admin, profile, managed)
+    reviewed = _selection(admin, role)
+    reviewed["connections"].reverse()
+    actor = admin.get("/api/v1/auth/me").json()["user"]["id"]
+    original = _original(admin, _ROLES, role)
+    assert _save(admin, _ROLES, role, original, user_ids=[actor]).status_code == 200
+    user = None if create else _account(admin, {})
+    with monkeypatch.context() as offline:
+        _disable(admin, offline)
+        before = deepcopy(admin.app.state.auth.store.state)
+        assert _join(admin, user, role, reviewed).status_code == 503
+        assert admin.app.state.auth.store.state == before
+    result = _join(admin, user, role, reviewed)
+    assert result.status_code == (201 if create else 200)
+    user = result.json()["id"]
+    assert "expected_roles" not in result.json()
+    assert "expected_roles" not in admin.app.state.auth.store.state["users"][user]
+    assert set(_original(admin, _ROLES, role)["user_ids"]) == {user, actor}
+
+
+def test_only_new_memberships_may_have_reviewed_roles(admin, profile, monkeypatch):
+    user = _account(admin, {})
+    retained = _role(admin, profile, members=[user])
+    first = admin.post(_ROLES, json={"name": "First"}).json()["id"]
+    second = admin.post(_ROLES, json={"name": "Second"}).json()["id"]
+    one, two, old = (_selection(admin, key) for key in (first, second, retained))
+    url = f"{_ACCOUNTS}/{user}"
+    selection = dict(
+        role_ids=[retained, first, second], expected=_original(admin, _ACCOUNTS, user)
+    )
+    _disable(admin, monkeypatch)
+    before = deepcopy(admin.app.state.auth.store.state)
+    for invalid in ([], [one], [one, one], [one, old], [old, one, two]):
+        assert (
+            admin.patch(url, json=dict(**selection, expected_roles=invalid)).status_code
+            == 409
+        )
+    for malformed in (None, [{**one, "user_ids": []}, two], [one] * 1001):
+        assert (
+            admin.patch(
+                url, json=dict(**selection, expected_roles=malformed)
+            ).status_code
+            == 422
+        )
+    assert (
+        admin.post(_ACCOUNTS, json={**_ACCOUNT, "expected_roles": None}).status_code
+        == 422
+    )
+    assert (
+        admin.patch(url, json={"expected_roles": [old], "disabled": True}).status_code
+        == 409
+    )
+    assert admin.app.state.auth.store.state == before
+    assert (
+        admin.patch(url, json=dict(**selection, expected_roles=[two, one])).status_code
+        == 200
+    )
+    current = _original(admin, _ACCOUNTS, user)
+    assert set(current["role_ids"]) == {retained, first, second}
+    assert (
+        admin.patch(url, json=dict(expected=current, disabled=True)).status_code == 200
+    )
 
 
 def test_stale_forms_cannot_reenable_account_or_restore_removed_grants(admin, profile):
@@ -107,7 +292,8 @@ def test_empty_snapshot_selection_cannot_overwrite_a_concurrent_addition(
         state["roles"][role]["connections"].append(_grant(profile))
 
     _before_write(monkeypatch, store, add_snapshot)
-    response = _save(admin, path, key, expected)
+    changes = {"name": "Renamed"} if path == _ROLES else {}
+    response = _save(admin, path, key, expected, **changes)
     assert response.status_code == 409
     add_snapshot(before)
     assert store.state == before
@@ -204,7 +390,9 @@ def test_revoked_membership_after_snapshot_probe_is_not_restored(
         state["roles"][role]["user_ids"].remove(user)
 
     _before_write(monkeypatch, store, revoke)
-    assert _save(admin, path, key, original).status_code == 409
+    # A real edit must still probe even though an unchanged guarded PUT is read-only.
+    changes = {"name": "New readers"} if path == _ROLES else {}
+    assert _save(admin, path, key, original, **changes).status_code == 409
     revoke(before)
     assert store.state == before
 

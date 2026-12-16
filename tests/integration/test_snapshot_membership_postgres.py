@@ -151,7 +151,7 @@ def test_original_edit_is_rechecked_after_an_independent_commit(
             )
             update_account(user, edit, request, actor)
         else:
-            edit = RoleUpdate(**original, expected=original)
+            edit = RoleUpdate(**{**original, "name": uuid4().hex}, expected=original)
             update_role(readers, edit, request, actor)
     assert conflict.value.status_code == 409
     with peer.store.transaction() as state:
@@ -160,4 +160,62 @@ def test_original_edit_is_rechecked_after_an_independent_commit(
         assert state["roles"][readers]["user_ids"] == (
             [actor] if target == "account" else []
         )
+    assert factory.admission_snapshot().peak_active == 1
+
+
+def test_selection_and_read_only_role_retry_see_independent_rename(
+    snapshot_membership, postgres_metadata, monkeypatch
+):
+    request, actor, user, readers, snapshot, peer = snapshot_membership
+    factory = postgres_metadata.connection_factory
+    service = request.app.state.services.connections
+    check = service.check_managed_operation
+    with peer.store.transaction() as state:
+        role = state["roles"][readers]
+        grants = {
+            key: role[key]
+            for key in ("name", "capabilities", "connections", "dashboards")
+        }
+        original = {**grants, "user_ids": role["user_ids"]}
+    retry = RoleUpdate(**original, expected=original)
+    join = AccountUpdate(
+        display_name="Reader",
+        role_ids=[readers],
+        expected_roles=[{"id": readers, **grants}],
+    )
+    renamed = uuid4().hex
+
+    def rename_after_probe(*args, **options):
+        assert args == (actor, snapshot.id, TargetOperation.ASSIGN_ROLE)
+        assert factory.admission_snapshot().active == 0
+        result = check(*args, **options)
+        assert factory.admission_snapshot().active == 0
+        with peer.store.transaction(write=True) as state:
+            state["roles"][readers]["name"] = renamed
+        return result
+
+    def no_probe(*args, **kwargs):
+        pytest.fail("A comparison or stale selection must not republish a grant")
+
+    monkeypatch.setattr(service, "check_managed_operation", no_probe)
+    assert update_role(readers, retry, request, actor)["name"] == original["name"]
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "check_managed_operation", rename_after_probe)
+        with pytest.raises(HTTPException) as conflict:
+            update_account(user, join, request, actor)
+        assert conflict.value.status_code == 409
+    with pytest.raises(HTTPException) as stale_join:
+        update_account(user, join, request, actor)
+    with pytest.raises(HTTPException) as stale_retry:
+        update_role(readers, retry, request, actor)
+    assert stale_join.value.status_code == stale_retry.value.status_code == 409
+    with peer.store.transaction() as state:
+        assert state["roles"][readers]["name"] == renamed
+        assert state["roles"][readers]["user_ids"] == [actor]
+        assert state["users"][user]["display_name"] == user
+    with factory() as db:
+        assert not db.execute(
+            "SELECT 1 FROM metadata.auth_audit WHERE actor_id=%s AND action IN ('role.save','account.update')",
+            (actor,),
+        ).fetchone()
     assert factory.admission_snapshot().peak_active == 1
