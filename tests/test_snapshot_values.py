@@ -265,6 +265,43 @@ def test_nonfinite_reals_and_empty_blob_are_unambiguous():
     ]
 
 
+def test_csv_numeric_text_is_distinct_reversible_and_charged_to_the_limit():
+    numbers = (
+        42,
+        1.25,
+        2**63 - 1,
+        -(2**63),
+        -0.0,
+        1e23,
+        1e-12,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+    )
+    labels = (
+        "42",
+        "1.25",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "-0.0",
+        "1e+23",
+        "1e-12",
+        "Infinity",
+        "-Infinity",
+        "NaN",
+    )
+    escaped = tuple("'" + label for label in labels)
+    result = ReadResult(("42", "1.25", "NaN"), tuple(zip(numbers, labels, escaped)))
+    check = ReadBudget.start().check
+    data = format_csv(result, check=check)
+    header, *rows = _records(data)
+    assert header == ["42", "1.25", "NaN"]
+    assert rows == [[text, "'" + text, "''" + text] for text in labels]
+    assert format_csv(result, check=check, max_bytes=len(data)) == data
+    with _fails("snapshot_limit"):
+        format_csv(result, check=check, max_bytes=len(data) - 1)
+
+
 def test_csv_quotes_nulls_binary_formula_headers_and_exact_byte_budget():
     result = ReadResult(
         ("=danger", " +test", "\tkey", "\nval", "a,b", 'a"b', "海"),

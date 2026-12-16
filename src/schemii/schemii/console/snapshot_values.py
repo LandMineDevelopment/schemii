@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 import csv
 import math
+import re
 
 from schemii.common.sqlite.policy import Row, Scalar, _LIMITS, size
 from schemii.common.sqlite.reader import ReadResult, SnapshotReadError, _MAX_ROWS
@@ -17,6 +18,11 @@ PAGE_LIMIT = 100
 CSV_LIMIT = 4 * 1024 * 1024
 _PREVIEW_BYTES = 32
 _Check = Callable[[], None]
+# Negative signs already receive formula protection. Match unsigned decimal
+# and exponent forms without parsing, rounding or normalizing the original text.
+_NUMERIC_TEXT = re.compile(
+    r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|Infinity|NaN"
+)
 
 
 class _Payload(dict[str, object]):
@@ -138,6 +144,8 @@ def _field(value: Scalar) -> str:
     if type(value) is bytes:
         return "\\x" + value.hex()
     if type(value) is str:
+        if _NUMERIC_TEXT.fullmatch(value):
+            return "'" + value
         return _text(value)
     if type(value) is float:
         return _real(value)
@@ -166,7 +174,9 @@ def format_csv(
     Quotes double. NULL is \N and BLOB is \x followed by full lowercase hex.
     In text (including headers), backslashes double and NUL becomes \0.
     Prefix a single quote to formula-like text, leading tabs/newlines and
-    literal leading single quotes. Numeric fields never receive that prefix.
+    literal leading single quotes. Also prefix text cells that look like
+    emitted numbers (including Infinity and NaN). Remove exactly one leading
+    quote to recover escaped text. Numeric fields never receive that prefix.
     """
     if type(max_bytes) is not int or not 1 <= max_bytes <= CSV_LIMIT:
         raise SnapshotReadError("snapshot_invalid")
