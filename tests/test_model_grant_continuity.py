@@ -207,3 +207,106 @@ def test_post_lock_grant_check_uses_the_creation_transaction(
             routes.create_model_from_source(scoped, OWNER, body)
         insert.assert_not_called()
         assert events == ["acquired", "locked", "rechecked"]
+
+
+@pytest.mark.parametrize("change", ["grant", "revision", "assistant", "none"])
+def test_assistant_save_checks_locked_model_and_profile_on_writer_cursor(
+    managed, monkeypatch, change
+):
+    from schemii.common.connections.operations import TargetOperation
+    from schemii.common.postgres.adapter import PostgresAdapter
+
+    api, connection_id, _ = managed
+    services = api.app.state.services
+    rules = {
+        "root": "people",
+        "nodes": [{"id": "people", "table": "people", "label": "People"}],
+    }
+    created = ai_tools.execute_action(
+        services,
+        OWNER,
+        None,
+        {
+            "operation": "create_model",
+            "args": {
+                "name": "Original",
+                "namespace": "public",
+                "connectionId": connection_id,
+                "definition": rules,
+            },
+        },
+    )
+    model = services.models.get(OWNER, created["id"])
+    profile = services.connections.for_product("schemoo").get(OWNER, connection_id)
+    row = profile.model_dump()
+    row["database_name"] = row.pop("database")
+    events = []
+    cursor = Mock()
+
+    def execute(sql, params):
+        if "metadata.postgres_connections" in sql:
+            assert "FOR UPDATE" in sql and params == (profile.owner_id, profile.id)
+            events.append("profile")
+            cursor.fetchone.return_value = {
+                **row,
+                "revision": profile.revision + (change == "revision"),
+            }
+        elif sql.startswith("SELECT * FROM schemoo.models"):
+            assert "FOR UPDATE" in sql and params == (OWNER, model.id)
+            events.append("model")
+            if change == "assistant":
+                monkeypatch.setattr(
+                    PostgresAdapter,
+                    "operations",
+                    PostgresAdapter.operations - {TargetOperation.AI_READ},
+                )
+            cursor.fetchone.return_value = model.model_dump()
+        elif "metadata.auth_accounts" in sql:
+            assert "FOR SHARE" in sql and OWNER in params
+            assert profile.id in params and "schemoo:access" in params
+            events.append("grant")
+            cursor.fetchone.return_value = None if change == "grant" else {"one": 1}
+        else:
+            assert sql.startswith("UPDATE schemoo.models")
+            events.append("write")
+            cursor.fetchone.return_value = {
+                **model.model_dump(),
+                "revision": 2,
+                "name": "Edited",
+            }
+
+    cursor.execute.side_effect = execute
+
+    @contextmanager
+    def writer():
+        events.append("checkout")
+        monkeypatch.setattr(
+            services.connections, "get", lambda *_: pytest.fail("nested checkout")
+        )
+        yield SimpleNamespace(cursor=lambda: nullcontext(cursor))
+
+    monkeypatch.setattr(
+        services.models, "update", PostgresModelRepository(writer).update
+    )
+    action = {
+        "operation": "patch_model",
+        "args": {"expectedRevision": 1, "name": "Edited"},
+    }
+    if change == "none":
+        result = ai_tools.execute_action(services, OWNER, model.id, action)
+        assert result["revision"] == 2 and result["catalogFingerprint"] == "native"
+    else:
+        with pytest.raises(ApiProblem) as denied:
+            ai_tools.execute_action(services, OWNER, model.id, action)
+        assert (
+            denied.value.code
+            == {
+                "grant": "model_source_not_found",
+                "assistant": "target_operation_unsupported",
+                "revision": "model_source_changed",
+            }[change]
+        )
+    assert events == ["checkout", "profile", "model", "grant"] + (
+        ["write"] if change == "none" else []
+    )
+    services.postgres.introspect.assert_not_called()

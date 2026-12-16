@@ -19,7 +19,7 @@ from .models import (Contract, ModelCreate, ModelDuplicate, ModelUpdate, ModelPa
                      ModelDefinition, ExploreState, SchemooModel, ModelSummary, DomainValues,
                      PreviewCreate, PreviewUpdate, SavedPreview)
 from .store import (ModelInUseError, ModelNotFoundError, ModelConflictError, ModelStorageUnavailableError, ModelLimitError, ModelDocumentLimitError, PreviewNameConflictError)
-from .service import (load_model, model_access, model_catalog, plan_query, execute_query, domain_query, domain_values_plan,
+from .service import (assistant_access, load_model, model_access, model_catalog, plan_query, execute_query, domain_query, domain_values_plan,
                       document, patch_model_definition, replace_model_definition, validate_draft_connections,
                       with_source_contract)
 from .domain import domain_table
@@ -147,15 +147,9 @@ def create_model(body: CreateRequest, request: Request, principal: Principal = D
         return create_model_from_source(_services(request), principal.user_id, body)
 
 
-def create_model_from_source(services, owner, body: CreateRequest, *, assistant_target: TargetBinding | None = None):
+def create_model_from_source(services, owner, body: CreateRequest):
     access = model_access(services)
-
-    def check_source(expected):
-        if assistant_target is not None:
-            access.check_operation(owner, body.connection_id, TargetOperation.AI_READ, expected=assistant_target)
-        return access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ, expected=expected)
-
-    binding = check_source(assistant_target)
+    binding = access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ)
     resource = binding.identity.resource
     # Existing PostgreSQL clients may request a new model directly. An
     # inspected generation must always carry both pieces of evidence.
@@ -176,8 +170,14 @@ def create_model_from_source(services, owner, body: CreateRequest, *, assistant_
                          definition=with_source_contract(catalog, body.definition),
                          layout=body.layout, explore=body.explore)
 
-    return services.models.create(owner, record, connection_owner_id=binding.identity.owner_id,
-                                  check_source=lambda: check_source(binding), require_account=access.requires_account)
+    def check_source():
+        return access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ, expected=binding)
+
+    approval = assistant_access(services)
+    return services.models.create(
+        owner, record, connection_owner_id=binding.identity.owner_id,
+        check_source=check_source if approval is None else None,
+        require_account=access.requires_account, approval=approval)
 
 
 @router.get("/models/{model_id}", response_model=SchemooModel)
@@ -196,7 +196,8 @@ def duplicate_model(model_id: str, body: ModelDuplicate, request: Request,
         if connection.database != source.database:
             raise ApiProblem(409, "model_source_changed", "The model's connection now targets a different database.")
         return services.models.duplicate(principal.user_id, model_id, body,
-                                         require_account=services.connections.requires_account)
+                                         require_account=services.connections.requires_account,
+                                         approval=assistant_access(services))
 
 
 @router.put("/models/{model_id}", response_model=SchemooModel)
@@ -208,7 +209,8 @@ def update_model(model_id: str, body: ModelUpdate, request: Request, principal: 
 @router.put("/models/{model_id}/layout", response_model=SchemooModel)
 def update_layout(model_id: str, body: LayoutUpdate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        return request.app.state.services.models.update_layout(principal.user_id, model_id, body)
+        services = request.app.state.services
+        return services.models.update_layout(principal.user_id, model_id, body, approval=assistant_access(services))
 
 
 @router.patch("/models/{model_id}", response_model=SchemooModel)
@@ -220,7 +222,8 @@ def patch_model(model_id: str, body: ModelPatch, request: Request, principal: Pr
 @router.put("/models/{model_id}/explore", response_model=SchemooModel)
 def update_explore(model_id: str, body: ExploreUpdate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        return request.app.state.services.models.update_explore(principal.user_id, model_id, body)
+        services = request.app.state.services
+        return services.models.update_explore(principal.user_id, model_id, body, approval=assistant_access(services))
 
 
 @router.get("/models/{model_id}/dependencies")
@@ -234,7 +237,8 @@ def model_dependencies(model_id: str, request: Request,
 def delete_model(model_id: str, request: Request, expected_revision: int = Query(ge=1),
                  principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        request.app.state.services.models.delete(principal.user_id, model_id, expected_revision)
+        services = request.app.state.services
+        services.models.delete(principal.user_id, model_id, expected_revision, approval=assistant_access(services))
         return Response(status_code=204)
 
 
@@ -247,21 +251,25 @@ def list_previews(model_id: str, request: Request, principal: Principal = Depend
 @router.post("/models/{model_id}/previews", response_model=SavedPreview, status_code=201)
 def create_preview(model_id: str, body: PreviewCreate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        return request.app.state.services.models.create_preview(principal.user_id, model_id, body)
+        services = request.app.state.services
+        return services.models.create_preview(principal.user_id, model_id, body, approval=assistant_access(services))
 
 
 @router.put("/models/{model_id}/previews/{preview_id}", response_model=SavedPreview)
 def update_preview(model_id: str, preview_id: str, body: PreviewUpdate, request: Request,
                    principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        return request.app.state.services.models.update_preview(principal.user_id, model_id, preview_id, body)
+        services = request.app.state.services
+        return services.models.update_preview(principal.user_id, model_id, preview_id, body, approval=assistant_access(services))
 
 
 @router.delete("/models/{model_id}/previews/{preview_id}", status_code=204)
 def delete_preview(model_id: str, preview_id: str, request: Request, expected_revision: int = Query(ge=1),
                    principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        request.app.state.services.models.delete_preview(principal.user_id, model_id, preview_id, expected_revision)
+        services = request.app.state.services
+        services.models.delete_preview(principal.user_id, model_id, preview_id, expected_revision,
+                                       approval=assistant_access(services))
         return Response(status_code=204)
 
 

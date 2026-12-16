@@ -1,11 +1,12 @@
 """Saved semantic rules are authoritative; exploration supplies only query inputs."""
 
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import cached_property
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.connections.operations import TargetOperation
-from schemii.common.connections.service import ProductConnectionAccess
+from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
+from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
 from pydantic import ValidationError
 from sqlglot import exp, parse_one
 from .catalog import catalog_contract, source_issues
@@ -19,7 +20,69 @@ def document(value):
     return value.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
-def model_access(services) -> ProductConnectionAccess:
+class AssistantModelAccess:
+    """One approved action, including catalog reads, Console callbacks and writes."""
+
+    product = "schemoo"
+
+    def __init__(self, connections, binding: TargetBinding, operations):
+        self._connections = connections
+        self._access = connections.for_product(self.product)
+        self.binding = binding
+        self._required = (TargetOperation.AI_READ, *operations)
+
+    @property
+    def requires_account(self):
+        return self._access.requires_account
+
+    def _check_profile(self, actor, profile, *operations):
+        # Intersect capabilities on the same freshly authorized profile. Do not
+        # look it up again between checks, especially on a writer's cursor.
+        for operation in dict.fromkeys((*self._required, *operations)):
+            self._connections.check_profile_operation(
+                actor, self.product, profile, operation, expected=self.binding)
+
+    def get(self, actor, connection_id):
+        profile = self._access.get(actor, connection_id)
+        self._check_profile(actor, profile)
+        return profile
+
+    def check_operation(self, actor, connection_id, operation, *, expected=None):
+        if expected is not None:
+            self.binding.require_current(expected)
+        self._check_profile(actor, self._access.get(actor, connection_id), operation)
+        return self.binding
+
+    @contextmanager
+    def use_operation(self, actor, connection_id, operation, gateway, *, expected=None):
+        def check():
+            return self.check_operation(actor, connection_id, operation, expected=expected)
+
+        with self._connections.use_checked_operation(check, operation, gateway) as target:
+            # Target admission may have waited. The next call can inspect the
+            # live catalog immediately, without a Console statement callback.
+            check()
+            yield target
+
+    def check_write(self, actor, model, locked: LockedConnection | None = None):
+        if locked is None:
+            profile = self.get(actor, model.connection_id)
+        else:
+            self._access.check_operation(actor, model.connection_id, TargetOperation.AI_READ,
+                                         expected=self.binding, locked=locked)
+            profile = locked.profile
+            self._check_profile(actor, profile)
+        if (model.database != profile.database or
+                (getattr(model, "connection_owner_id", profile.owner_id) or actor) != profile.owner_id):
+            raise TargetChangedError()
+
+
+def assistant_access(services) -> AssistantModelAccess | None:
+    access = services.connections
+    return access if isinstance(access, AssistantModelAccess) else None
+
+
+def model_access(services) -> ProductConnectionAccess | AssistantModelAccess:
     """Schemoo model authoring must not run with a report or console grant."""
     access = services.connections
     if access.product != "schemoo":
@@ -89,8 +152,9 @@ def validate_model_definition(catalog, definition):
         raise ApiProblem(422, "invalid_model_definition", str(error), details=getattr(error, "details", {})) from error
 
 
-def replace_model_definition(services, owner, model_id, body: ModelUpdate, *, assistant=False):
+def replace_model_definition(services, owner, model_id, body: ModelUpdate):
     """Bind one full replacement to its source and the caller's original revision."""
+    assistant = assistant_access(services)
     current, profile = _load_with_profile(services, owner, model_id, body.expected_revision)
     _check_database(current, profile.database)
     definition = body.definition
@@ -99,7 +163,8 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate, *, as
     logical = any(edge.kind == "logical" for edge in definition.edges)
     if assistant or logical or contract is None:
         catalog = services.model_catalogs.get(
-            services, owner, current.connection_id, current.namespace, fresh=True, expected_profile=profile)
+            services, owner, current.connection_id, current.namespace, fresh=True, expected_profile=profile,
+            expected=assistant.binding if assistant else None)
         _check_database(current, catalog["database"])
         if assistant:
             validate_model_definition(catalog, definition)
@@ -118,7 +183,8 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate, *, as
             raise ApiProblem(409, "model_source_changed", "The database connection changed. Reload its source.")
     return services.models.update(owner, model_id, ModelUpdate(
         expected_revision=body.expected_revision, name=body.name, definition=definition,
-        catalog_fingerprint=current.catalog_fingerprint if assistant else body.catalog_fingerprint))
+        catalog_fingerprint=current.catalog_fingerprint if assistant else body.catalog_fingerprint),
+        approval=assistant)
 
 
 def patch_model_definition(services, owner, model_id, body):
@@ -141,7 +207,8 @@ def patch_model_definition(services, owner, model_id, body):
         definition[label] = list(items.values())
     if body.root is not None:
         definition["root"] = body.root
-    catalog = model_catalog(services, owner, current)
+    assistant = assistant_access(services)
+    catalog = model_catalog(services, owner, current, fresh=assistant is not None)
     exposed = definition.get("exposedFields")
     if exposed is None and body.hide:
         # Unrestricted exposure becomes an explicit list only when something is
@@ -166,7 +233,7 @@ def patch_model_definition(services, owner, model_id, body):
     validate_model_definition(catalog, validation)
     return services.models.update(owner, model_id, ModelUpdate(
         expected_revision=body.expected_revision, name=body.name if body.name is not None else current.name,
-        definition=definition, catalog_fingerprint=current.catalog_fingerprint))
+        definition=definition, catalog_fingerprint=current.catalog_fingerprint), approval=assistant)
 
 
 class QueryPlanner:

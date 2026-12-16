@@ -20,6 +20,7 @@ from pydantic import Field, TypeAdapter, create_model
 from schemii.common.api.errors import ApiProblem
 from schemii.common.ai.targets import check_source, check_target, list_namespaces, supports_assistant
 from schemii.common.connections.operations import TargetOperation
+from schemii.common.connections.service import ProductConnectionAccess
 from schemii.common.ai.tool_schema import provider_schema
 from schemii.common.ai.results import bounded_page as _bounded_page
 from schemii.common.connections import routes as connection_routes
@@ -27,7 +28,7 @@ from schemii.common.metadata.models import Principal
 from schemii.common.query_executions import routes as query_routes
 from . import routes
 from .models import Contract, ExploreState, ExploreUpdate, LayoutUpdate, ModelDuplicate, ModelPatch, ModelUpdate, PreviewCreate, PreviewUpdate, SelectedField
-from .service import replace_model_definition
+from .service import AssistantModelAccess
 
 
 SYSTEM_PROMPT = """You are Schemoo's semantic modeling assistant. Help the user build,
@@ -411,7 +412,7 @@ def _source_metadata(services, owner, current_model_id, args, binding):
             raise ApiProblem(403, "ai_source_mismatch", "Use the current model's source connection.")
 
     if isinstance(args, CatalogArguments):
-        catalog = routes.inspect_model_source(routes.authoring_services(services), owner,
+        catalog = routes.inspect_model_source(_approved_services(services, binding, "catalog"), owner,
                                               args.connectionId, args.namespace, expected=binding)
         return {key: value for key, value in catalog.items() if key not in {"workspaceId", "positions"}}
 
@@ -441,20 +442,43 @@ def _preview_receipt(result):
             **{key: result[key] for key in ("modelId", "name", "revision")}}
 
 
+_QUERIES = {"execute_model", "explain_model", "analyze_model", "parameter_values", "domain_values"}
+
+
 def _operations(name, binding):
-    if name in {"catalog", "create_model"}:
-        return (TargetOperation.INSPECT_READABLE if binding.identity.owner_id != binding.actor_id
-                else TargetOperation.INSPECT_CATALOG,)
+    if name in _QUERIES or name in {"catalog", "create_model", "update_model", "patch_model",
+                                    "validate_model", "plan_model"}:
+        inspect = (TargetOperation.INSPECT_READABLE if binding.identity.owner_id != binding.actor_id
+                   else TargetOperation.INSPECT_CATALOG)
+        operations = (TargetOperation.MODEL_READ, inspect)
+        return (*operations, TargetOperation.EXPLAIN) if name in {"explain_model", "analyze_model"} else operations
     if name == "list_namespaces":
         return (TargetOperation.LIST_NAMESPACES,)
-    if name in {"explain_model", "analyze_model"}:
-        return (TargetOperation.MODEL_READ, TargetOperation.EXPLAIN)
     if name == "export_result":
         return (TargetOperation.MODEL_READ, TargetOperation.CSV_EXPORT)
-    if name in {"validate_model", "plan_model", "execute_model", "parameter_values", "domain_values",
-                "get_execution", "get_activity", "get_result_page"}:
-        return (TargetOperation.MODEL_READ,)
-    return ()
+    return (TargetOperation.MODEL_READ,)
+
+
+def _approved_services(services, binding, name):
+    access = AssistantModelAccess(services.connections, binding, _operations(name, binding))
+    return SimpleNamespace(**{**vars(services), "connections": access})
+
+
+class _ResultAccess(ProductConnectionAccess):
+    """The Console supplies its retained binding, including after fetch waits."""
+
+    def for_product(self, product):
+        # Reject a different product before Console interprets that mismatch
+        # as revocation and retires the original user's result.
+        if product != self.product:
+            raise ApiProblem(403, "ai_source_mismatch", "Use a Schemoo query result.")
+        return self
+
+    def get(self, actor_id, connection_id):
+        profile = super().get(actor_id, connection_id)
+        for operation in (TargetOperation.AI_READ, TargetOperation.MODEL_READ):
+            self._connections.check_profile_operation(actor_id, self.product, profile, operation)
+        return profile
 
 
 def _resolve(services, owner, model_id, parsed):
@@ -465,7 +489,7 @@ def _resolve(services, owner, model_id, parsed):
         return None, None
     read = None
     if isinstance(args, ExecutionReference):
-        read = services.console.read_owned(owner, args.execution_id, access)
+        read = services.console.read_owned(owner, args.execution_id, _ResultAccess(services.connections, "schemoo"))
         binding = read.binding
         if binding.product != "schemoo":
             raise ApiProblem(403, "ai_source_mismatch", "Use a Schemoo query result.")
@@ -510,7 +534,7 @@ def execute_action(services, owner, current_model_id, action, *, expected=None):
             with connection_routes.discovery_errors():
                 expected.require_current(binding)
         result = _execute(services, owner, current_model_id, parsed, binding, read)
-        if binding is not None and not ACTIONS[name]["mutates"]:
+        if binding is not None and not ACTIONS[name]["mutates"] and name not in _QUERIES:
             check_target(services.connections.for_product("schemoo"), owner,
                          binding.identity.profile_id, *_operations(name, binding), expected=binding)
         return result
@@ -520,9 +544,8 @@ def _execute(services, owner, current_model_id, parsed, binding, read):
     name, args = parsed.operation, parsed.args
     if isinstance(args, ConnectionArguments):
         return _source_metadata(services, owner, current_model_id, args, binding)
-    services = routes.authoring_services(services)
     if name == "create_model":
-        return _model_receipt(routes.create_model_from_source(services, owner, args, assistant_target=binding))
+        return _model_receipt(routes.create_model_from_source(_approved_services(services, binding, name), owner, args))
     if name == "get_execution":
         return _json(read.execution)
     if name == "get_activity":
@@ -540,6 +563,8 @@ def _execute(services, owner, current_model_id, parsed, binding, read):
         if not any(item.id == args.result_id for item in execution.results):
             raise ApiProblem(404, "console_result_not_found", "The result does not belong to this execution.")
         return {"effect": "browser_download", "url": f"/api/v1/common/query-executions/{args.execution_id}/results/{args.result_id}/export.csv", "filename": "query-result.csv"}
+    if binding is not None:
+        services = _approved_services(services, binding, name)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
     principal = Principal(user_id=owner, authentication_source="local_prototype")
     kwargs = {"request": request, "principal": principal}
@@ -548,9 +573,6 @@ def _execute(services, owner, current_model_id, parsed, binding, read):
         if not model_id:
             raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
         kwargs["model_id"] = model_id
-    if name == "update_model":
-        with routes.api_errors():
-            return _model_receipt(replace_model_definition(services, owner, kwargs["model_id"], args, assistant=True))
     if name in _BODIES:
         kwargs["body"] = _BODIES[name].model_validate(args.model_dump(exclude={"model_id", "preview_id"}))
     elif name == "delete_model":
@@ -567,26 +589,13 @@ def _execute(services, owner, current_model_id, parsed, binding, read):
     if handler is None:
         handler = getattr(query_routes if ACTIONS[name]["group"] == "Results" else routes, name)
     tasks = None
-    if name in {"execute_model", "explain_model", "analyze_model", "parameter_values", "domain_values"}:
+    if name in _QUERIES:
         tasks = BackgroundTasks()
         kwargs["background_tasks"] = tasks
     result = handler(**kwargs)
     if tasks is not None:
-        # These product routes reserve synchronous ConsoleService.run jobs. A
-        # tool has no HTTP response to trigger BackgroundTasks, so run each job
-        # here before reporting its actual terminal receipt. Never lose a job.
-        for task in tasks.tasks:
-            if task.is_async:
-                raise RuntimeError("Schemoo execution requires a synchronous query runner")
-            try:
-                check_target(services.connections, owner, binding.identity.profile_id,
-                             *_operations(name, binding), expected=binding)
-            except Exception:
-                services.console.cancel(owner, None, result["execution"]["id"])
-                raise
-            task.func(*task.args, **task.kwargs)
-        result["execution"] = _json(services.console.get_owned(owner, result["execution"]["id"]))
-    if name in {"duplicate_model", "patch_model", "update_layout", "update_explore"}:
+        return _run_query(services, owner, binding, tasks, result)
+    if name in {"duplicate_model", "update_model", "patch_model", "update_layout", "update_explore"}:
         return _model_receipt(result)
     result = _json(result)
     if name in {"create_preview", "update_preview"}:
@@ -594,6 +603,28 @@ def _execute(services, owner, current_model_id, parsed, binding, read):
     if name == "get_model":
         return _model_context(result)
     return result
+
+
+def _run_query(services, owner, binding, tasks, result):
+    """Join this tool's reservation once. Only deliver a still-authorized receipt."""
+    execution_id = result["execution"]["id"]
+    try:
+        task, = tasks.tasks
+        if task.is_async:
+            raise RuntimeError("Schemoo execution requires a synchronous query runner")
+        check_target(services.connections, owner, binding.identity.profile_id, expected=binding)
+    except Exception:
+        services.console.cancel(owner, None, execution_id)
+        raise
+    try:
+        task.func(*task.args, **task.kwargs)
+        result["execution"] = _json(services.console.get_owned(owner, execution_id))
+        check_target(services.connections, owner, binding.identity.profile_id, expected=binding)
+        return result
+    except Exception:
+        # A completed run may own a cursor even if receipt lookup failed.
+        services.console.retire_read_target(owner, execution_id)
+        raise
 
 
 def check_subject(services, owner, model_id):

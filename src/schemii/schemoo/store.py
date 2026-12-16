@@ -13,11 +13,14 @@ import json
 from psycopg.types.json import Jsonb
 
 from schemii.common.auth.service import AuthService
+from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.dependencies import ConnectionDependentResource
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
-from schemii.common.connections.operations import TargetBinding, TargetChangedError
+from schemii.common.connections.operations import TargetBinding
+from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
-from schemii.common.connections.store import ConnectionInUseError
+from schemii.common.connections.service import LockedConnection
+from schemii.common.connections.store import ConnectionInUseError, ConnectionNotFoundError
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.postgres.adapter import PostgresAdapter
 from .models import (ExploreUpdate, LayoutUpdate, ModelCreate, ModelDuplicate, ModelUpdate, SchemooModel,
@@ -92,23 +95,30 @@ def _check_preview_name(previews, name, replacing_id=None):
         raise PreviewNameConflictError()
 
 
+class ModelWriteApproval(Protocol):
+    binding: TargetBinding
+
+    def check_write(self, actor: str, model: ModelCreate, locked: LockedConnection | None = None) -> None: ...
+
+
 class ModelRepository(Protocol):
     dependency_name: str
     def list(self, owner_id: str) -> list[ModelSummary]: ...
     def get(self, owner_id: str, model_id: str) -> SchemooModel: ...
     def create(self, owner_id: str, request: ModelCreate, *, connection_owner_id: str | None = None,
-               check_source: Callable[[], TargetBinding] | None = None, require_account: bool = False) -> SchemooModel: ...
-    def duplicate(self, owner_id: str, model_id: str, request: ModelDuplicate,
-                  *, require_account: bool = False) -> SchemooModel: ...
-    def update(self, owner_id: str, model_id: str, request: ModelUpdate) -> SchemooModel: ...
-    def update_layout(self, owner_id: str, model_id: str, request: LayoutUpdate) -> SchemooModel: ...
-    def update_explore(self, owner_id: str, model_id: str, request: ExploreUpdate) -> SchemooModel: ...
+               check_source: Callable[[], TargetBinding] | None = None, require_account: bool = False,
+               approval: ModelWriteApproval | None = None) -> SchemooModel: ...
+    def duplicate(self, owner_id: str, model_id: str, request: ModelDuplicate, *, require_account: bool = False,
+                  approval: ModelWriteApproval | None = None) -> SchemooModel: ...
+    def update(self, owner_id: str, model_id: str, request: ModelUpdate, *, approval: ModelWriteApproval | None = None) -> SchemooModel: ...
+    def update_layout(self, owner_id: str, model_id: str, request: LayoutUpdate, *, approval: ModelWriteApproval | None = None) -> SchemooModel: ...
+    def update_explore(self, owner_id: str, model_id: str, request: ExploreUpdate, *, approval: ModelWriteApproval | None = None) -> SchemooModel: ...
     def list_previews(self, owner_id: str, model_id: str) -> list[SavedPreview]: ...
-    def create_preview(self, owner_id: str, model_id: str, request: PreviewCreate) -> SavedPreview: ...
-    def update_preview(self, owner_id: str, model_id: str, preview_id: str, request: PreviewUpdate) -> SavedPreview: ...
-    def delete_preview(self, owner_id: str, model_id: str, preview_id: str, expected_revision: int) -> None: ...
+    def create_preview(self, owner_id: str, model_id: str, request: PreviewCreate, *, approval: ModelWriteApproval | None = None) -> SavedPreview: ...
+    def update_preview(self, owner_id: str, model_id: str, preview_id: str, request: PreviewUpdate, *, approval: ModelWriteApproval | None = None) -> SavedPreview: ...
+    def delete_preview(self, owner_id: str, model_id: str, preview_id: str, expected_revision: int, *, approval: ModelWriteApproval | None = None) -> None: ...
     def dashboard_dependencies(self, owner_id: str, model_id: str) -> list[dict[str, str]]: ...
-    def delete(self, owner_id: str, model_id: str, expected_revision: int) -> None: ...
+    def delete(self, owner_id: str, model_id: str, expected_revision: int, *, approval: ModelWriteApproval | None = None) -> None: ...
     def count_for_connection(self, owner_id: str, connection_id: str) -> int: ...
     def dependencies_for_connection(self, owner_id: str, connection_id: str) -> tuple[ConnectionDependentResource, ...]: ...
 
@@ -179,7 +189,7 @@ class InMemoryModelRepository(_Dependencies):
             except KeyError as error:
                 raise ModelNotFoundError("Semantic model was not found") from error
 
-    def create(self, owner_id, request, *, connection_owner_id=None, check_source=None, require_account=False):
+    def create(self, owner_id, request, *, connection_owner_id=None, check_source=None, require_account=False, approval=None):
         request = ModelCreate.model_validate(request)
         _check_documents(request.model_dump(mode="json"), self._maximum_document_bytes)
         with self._lock:
@@ -191,10 +201,12 @@ class InMemoryModelRepository(_Dependencies):
             model = SchemooModel(**request.model_dump(), id=f"model_{secrets.token_hex(16)}",
                 owner_id=owner_id, connection_owner_id=connection_owner_id or owner_id,
                 revision=1, created_at=now, updated_at=now)
+            if approval is not None:
+                approval.check_write(owner_id, model)
             self._records[owner_id, model.id] = model.model_copy(deep=True)
             return model
 
-    def duplicate(self, owner_id, model_id, request, *, require_account=False):
+    def duplicate(self, owner_id, model_id, request, *, require_account=False, approval=None):
         request = ModelDuplicate.model_validate(request)
         with self._lock:
             source = self.get(owner_id, model_id)
@@ -202,11 +214,13 @@ class InMemoryModelRepository(_Dependencies):
                 request, self._maximum_document_bytes)
             if len(self.list(owner_id)) >= self._maximum:
                 raise ModelLimitError(self._maximum)
+            if approval is not None:
+                approval.check_write(owner_id, source)
             self._records[owner_id, model.id] = model.model_copy(deep=True)
             self._previews[owner_id, model.id] = {item.id: item.model_copy(deep=True) for item in previews}
             return model
 
-    def _update(self, owner_id, model_id, expected, revision_key, changes):
+    def _update(self, owner_id, model_id, expected, revision_key, changes, approval):
         _check_documents(changes, self._maximum_document_bytes)
         with self._lock:
             model = self.get(owner_id, model_id)
@@ -215,20 +229,22 @@ class InMemoryModelRepository(_Dependencies):
             data = model.model_dump()
             data.update(changes, **{revision_key: expected + 1}, updated_at=datetime.now(timezone.utc))
             updated = SchemooModel.model_validate(data)
+            if approval is not None:
+                approval.check_write(owner_id, model)
             self._records[owner_id, model_id] = updated.model_copy(deep=True)
             return updated
 
-    def update(self, owner_id, model_id, request):
+    def update(self, owner_id, model_id, request, *, approval=None):
         request = ModelUpdate.model_validate(request)
-        return self._update(owner_id, model_id, request.expected_revision, "revision", request.model_dump(exclude={"expected_revision"}))
+        return self._update(owner_id, model_id, request.expected_revision, "revision", request.model_dump(exclude={"expected_revision"}), approval)
 
-    def update_layout(self, owner_id, model_id, request):
+    def update_layout(self, owner_id, model_id, request, *, approval=None):
         request = LayoutUpdate.model_validate(request)
-        return self._update(owner_id, model_id, request.expected_revision, "layout_revision", {"layout": request.layout.model_dump()})
+        return self._update(owner_id, model_id, request.expected_revision, "layout_revision", {"layout": request.layout.model_dump()}, approval)
 
-    def update_explore(self, owner_id, model_id, request):
+    def update_explore(self, owner_id, model_id, request, *, approval=None):
         request = ExploreUpdate.model_validate(request)
-        return self._update(owner_id, model_id, request.expected_revision, "explore_revision", {"explore": request.explore.model_dump()})
+        return self._update(owner_id, model_id, request.expected_revision, "explore_revision", {"explore": request.explore.model_dump()}, approval)
 
     def dashboard_dependencies(self, owner_id, model_id):
         with self._lock:
@@ -237,7 +253,7 @@ class InMemoryModelRepository(_Dependencies):
                      for dashboard in self._dashboards.list(owner_id)
                      if dashboard.model_id == model_id] if self._dashboards is not None else [])
 
-    def delete(self, owner_id, model_id, expected_revision):
+    def delete(self, owner_id, model_id, expected_revision, *, approval=None):
         with self._lock:
             model = self.get(owner_id, model_id)
             if model.revision != expected_revision:
@@ -245,6 +261,8 @@ class InMemoryModelRepository(_Dependencies):
             dependencies = self.dashboard_dependencies(owner_id, model_id)
             if dependencies:
                 raise ModelInUseError(dependencies)
+            if approval is not None:
+                approval.check_write(owner_id, model)
             del self._records[owner_id, model_id]
             self._previews.pop((owner_id, model_id), None)
 
@@ -253,7 +271,7 @@ class InMemoryModelRepository(_Dependencies):
             self.get(owner_id, model_id)
             return [item.model_copy(deep=True) for item in self._previews.get((owner_id, model_id), {}).values()]
 
-    def create_preview(self, owner_id, model_id, request):
+    def create_preview(self, owner_id, model_id, request, *, approval=None):
         request = PreviewCreate.model_validate(request)
         with self._lock:
             current = self.list_previews(owner_id, model_id)
@@ -262,10 +280,12 @@ class InMemoryModelRepository(_Dependencies):
             preview = SavedPreview(**request.model_dump(), id=f"preview_{secrets.token_hex(16)}",
                 model_id=model_id, created_at=now, updated_at=now)
             _check_previews([*current, preview], self._maximum_document_bytes)
+            if approval is not None:
+                approval.check_write(owner_id, self._records[owner_id, model_id])
             self._previews.setdefault((owner_id, model_id), {})[preview.id] = preview.model_copy(deep=True)
             return preview
 
-    def update_preview(self, owner_id, model_id, preview_id, request):
+    def update_preview(self, owner_id, model_id, preview_id, request, *, approval=None):
         request = PreviewUpdate.model_validate(request)
         with self._lock:
             current = self.list_previews(owner_id, model_id)
@@ -279,10 +299,12 @@ class InMemoryModelRepository(_Dependencies):
                 **request.model_dump(exclude={"expected_revision"}), "revision": preview.revision + 1,
                 "updated_at": datetime.now(timezone.utc)})
             _check_previews([updated if item.id == preview_id else item for item in current], self._maximum_document_bytes)
+            if approval is not None:
+                approval.check_write(owner_id, self._records[owner_id, model_id])
             self._previews[owner_id, model_id][preview_id] = updated.model_copy(deep=True)
             return updated
 
-    def delete_preview(self, owner_id, model_id, preview_id, expected_revision):
+    def delete_preview(self, owner_id, model_id, preview_id, expected_revision, *, approval=None):
         with self._lock:
             current = self.list_previews(owner_id, model_id)
             preview = next((item for item in current if item.id == preview_id), None)
@@ -290,6 +312,8 @@ class InMemoryModelRepository(_Dependencies):
                 raise ModelNotFoundError("Saved preview was not found")
             if preview.revision != expected_revision:
                 raise PreviewConflictError(preview.revision)
+            if approval is not None:
+                approval.check_write(owner_id, self._records[owner_id, model_id])
             del self._previews[owner_id, model_id][preview_id]
 
 
@@ -307,7 +331,8 @@ class PostgresModelRepository(_Dependencies):
             with self._factory() as connection:
                 with connection.cursor() as cursor:
                     yield cursor
-        except (TargetChangedError, ModelNotFoundError, ModelConflictError, ModelInUseError, ModelLimitError, ModelDocumentLimitError, PreviewNameConflictError):
+        except (ConnectionNotFoundError, ConnectionTargetForbiddenError, BackendUnavailableError,
+                ModelNotFoundError, ModelConflictError, ModelInUseError, ModelLimitError, ModelDocumentLimitError, PreviewNameConflictError):
             raise
         except Exception as error:
             raise ModelStorageUnavailableError("Semantic model storage is temporarily unavailable") from error
@@ -353,38 +378,63 @@ class PostgresModelRepository(_Dependencies):
         if count:
             raise ConnectionInUseError({PostgresModelRepository.dependency_name: count})
 
-    def create(self, owner_id, request, *, connection_owner_id=None, check_source=None, require_account=False):
+    def create(self, owner_id, request, *, connection_owner_id=None, check_source=None, require_account=False, approval=None):
         request = ModelCreate.model_validate(request)
         _check_documents(request.model_dump(mode="json"), self._maximum_document_bytes)
         # Do not borrow a second metadata connection while holding a row lock.
         binding = check_source() if check_source is not None else None
         with self._transaction() as cursor:
             connection_owner_id = connection_owner_id or owner_id
-            self._lock_creation(cursor, owner_id, request, connection_owner_id, require_account, binding)
+            self._lock_creation(cursor, owner_id, request, connection_owner_id, require_account, binding,
+                                approval=approval)
             model_id = f"model_{secrets.token_hex(16)}"
             return self._insert_model(cursor, owner_id, model_id, request, connection_owner_id)
 
-    def _lock_creation(self, cursor, owner_id, request, connection_owner_id, require_account, binding=None):
-        # Keep the same lock order for every creation, including duplication.
-        cursor.execute("SELECT id FROM metadata.users WHERE id = %s FOR UPDATE", (owner_id,))
-        cursor.execute("SELECT * FROM metadata.postgres_connections WHERE owner_id = %s AND id = %s FOR UPDATE", (connection_owner_id, request.connection_id))
-        connection = cursor.fetchone()
-        if binding is not None and connection is not None:
-            profile = PostgresConnectionRepository.profile_from_row(dict(connection, credential_stored=False))
-            binding.require_current(TargetBinding(owner_id, "schemoo", PostgresAdapter.identity_for(profile)))
-        if connection is None or connection["database_name"] != request.database:
+    @staticmethod
+    def _lock_profile(cursor, connection_owner_id, connection_id):
+        cursor.execute("SELECT * FROM metadata.postgres_connections WHERE owner_id = %s AND id = %s FOR UPDATE",
+                       (connection_owner_id, connection_id))
+        row = cursor.fetchone()
+        if row is None:
             raise ModelNotFoundError("The selected connection no longer exists or its database changed")
-        # Both locks can wait through a revocation. Use the current transaction
-        # to hold the qualifying grant until insertion, without another checkout.
-        if connection_owner_id != owner_id:
-            if connection_owner_id != SCHEMII_CONNECTION_OWNER_ID or not AuthService.lock_authoring_grant(
-                    cursor, owner_id, request.connection_id, "schemoo"):
+        return LockedConnection(cursor, PostgresConnectionRepository.profile_from_row(dict(row, credential_stored=False)))
+
+    def _write_row(self, cursor, owner_id, model_id, approval):
+        # Match the profile-before-model order used by duplication. The grant
+        # check must run after both waits and on this same metadata connection.
+        if approval is None:
+            return self._row(cursor, owner_id, model_id, lock=True)
+        identity = approval.binding.identity
+        locked = self._lock_profile(cursor, identity.owner_id, identity.profile_id)
+        model = self._row(cursor, owner_id, model_id, lock=True)
+        approval.check_write(owner_id, model, locked)
+        return model
+
+    def _lock_creation(self, cursor, owner_id, request, connection_owner_id, require_account, binding=None,
+                       *, approval=None, model_id=None):
+        cursor.execute("SELECT id FROM metadata.users WHERE id = %s FOR UPDATE", (owner_id,))
+        locked = self._lock_profile(cursor, connection_owner_id, request.connection_id)
+        if model_id is not None:
+            # All preview/document writers lock this parent. Copy one snapshot.
+            request = self._row(cursor, owner_id, model_id, lock=True)
+        if (locked.profile.database != request.database or locked.profile.id != request.connection_id
+                or (getattr(request, "connection_owner_id", connection_owner_id) or owner_id) != connection_owner_id):
+            raise ModelNotFoundError("The selected connection no longer exists or its database changed")
+        if approval is not None:
+            approval.check_write(owner_id, request, locked)
+        else:
+            if binding is not None:
+                binding.require_current(TargetBinding(owner_id, "schemoo", PostgresAdapter.identity_for(locked.profile)))
+            if connection_owner_id != owner_id:
+                if connection_owner_id != SCHEMII_CONNECTION_OWNER_ID or not AuthService.lock_authoring_grant(
+                        cursor, owner_id, request.connection_id, "schemoo"):
+                    raise ModelNotFoundError("The selected connection is no longer available")
+            elif require_account and not AuthService.lock_capability(cursor, owner_id, "schemoo:access"):
                 raise ModelNotFoundError("The selected connection is no longer available")
-        elif require_account and not AuthService.lock_capability(cursor, owner_id, "schemoo:access"):
-            raise ModelNotFoundError("The selected connection is no longer available")
         cursor.execute("SELECT count(*) AS count FROM schemoo.models WHERE owner_id = %s", (owner_id,))
         if cursor.fetchone()["count"] >= self._maximum:
             raise ModelLimitError(self._maximum)
+        return request
 
     @staticmethod
     def _insert_model(cursor, owner_id, model_id, request, connection_owner_id):
@@ -396,15 +446,12 @@ class PostgresModelRepository(_Dependencies):
                  Jsonb(request.explore.model_dump(mode="json")), request.catalog_fingerprint))
         return SchemooModel.model_validate(cursor.fetchone())
 
-    def duplicate(self, owner_id, model_id, request, *, require_account=False):
+    def duplicate(self, owner_id, model_id, request, *, require_account=False, approval=None):
         request = ModelDuplicate.model_validate(request)
         with self._transaction() as cursor:
             source = self._row(cursor, owner_id, model_id)
-            self._lock_creation(cursor, owner_id, source, source.connection_owner_id or owner_id, require_account)
-            # Every document and preview writer takes this parent row lock.
-            # Re-read after acquiring it so the copied documents and previews
-            # belong to one snapshot, even when another worker is saving them.
-            source = self._row(cursor, owner_id, model_id, lock=True)
+            source = self._lock_creation(cursor, owner_id, source, source.connection_owner_id or owner_id,
+                                         require_account, approval=approval, model_id=model_id)
             model, previews = _duplicate_snapshot(source, self._preview_rows(cursor, owner_id, model_id),
                 request, self._maximum_document_bytes)
             saved = self._insert_model(cursor, owner_id, model.id, model, source.connection_owner_id or owner_id)
@@ -416,11 +463,11 @@ class PostgresModelRepository(_Dependencies):
                     preview.created_at, preview.updated_at))
             return saved
 
-    def _update(self, owner_id, model_id, expected, revision_key, changes):
+    def _update(self, owner_id, model_id, expected, revision_key, changes, approval):
         _check_documents(changes, self._maximum_document_bytes)
         # Column names are internal fixed constants, never caller-controlled SQL.
         with self._transaction() as cursor:
-            model = self._row(cursor, owner_id, model_id, lock=True)
+            model = self._write_row(cursor, owner_id, model_id, approval)
             if getattr(model, revision_key) != expected:
                 raise ModelConflictError(getattr(model, revision_key))
             names = list(changes)
@@ -429,17 +476,17 @@ class PostgresModelRepository(_Dependencies):
             cursor.execute(f"UPDATE schemoo.models SET {assignments}, {revision_key} = {revision_key} + 1, updated_at = clock_timestamp() WHERE owner_id = %s AND id = %s RETURNING *", (*values, owner_id, model_id))
             return SchemooModel.model_validate(cursor.fetchone())
 
-    def update(self, owner_id, model_id, request):
+    def update(self, owner_id, model_id, request, *, approval=None):
         request = ModelUpdate.model_validate(request)
-        return self._update(owner_id, model_id, request.expected_revision, "revision", request.model_dump(mode="json", exclude={"expected_revision"}))
+        return self._update(owner_id, model_id, request.expected_revision, "revision", request.model_dump(mode="json", exclude={"expected_revision"}), approval)
 
-    def update_layout(self, owner_id, model_id, request):
+    def update_layout(self, owner_id, model_id, request, *, approval=None):
         request = LayoutUpdate.model_validate(request)
-        return self._update(owner_id, model_id, request.expected_revision, "layout_revision", {"layout": request.layout.model_dump(mode="json")})
+        return self._update(owner_id, model_id, request.expected_revision, "layout_revision", {"layout": request.layout.model_dump(mode="json")}, approval)
 
-    def update_explore(self, owner_id, model_id, request):
+    def update_explore(self, owner_id, model_id, request, *, approval=None):
         request = ExploreUpdate.model_validate(request)
-        return self._update(owner_id, model_id, request.expected_revision, "explore_revision", {"explore": request.explore.model_dump(mode="json")})
+        return self._update(owner_id, model_id, request.expected_revision, "explore_revision", {"explore": request.explore.model_dump(mode="json")}, approval)
 
     @staticmethod
     def _dashboard_dependencies(cursor, owner_id, model_id):
@@ -452,9 +499,9 @@ class PostgresModelRepository(_Dependencies):
             self._row(cursor, owner_id, model_id)
             return self._dashboard_dependencies(cursor, owner_id, model_id)
 
-    def delete(self, owner_id, model_id, expected_revision):
+    def delete(self, owner_id, model_id, expected_revision, *, approval=None):
         with self._transaction() as cursor:
-            model = self._row(cursor, owner_id, model_id, lock=True)
+            model = self._write_row(cursor, owner_id, model_id, approval)
             if model.revision != expected_revision:
                 raise ModelConflictError(model.revision)
             # Dashboard creation locks this same parent until its insert commits.
@@ -474,11 +521,11 @@ class PostgresModelRepository(_Dependencies):
             self._row(cursor, owner_id, model_id)
             return self._preview_rows(cursor, owner_id, model_id)
 
-    def create_preview(self, owner_id, model_id, request):
+    def create_preview(self, owner_id, model_id, request, *, approval=None):
         request = PreviewCreate.model_validate(request)
         with self._transaction() as cursor:
             # Parent lock serializes the aggregate byte budget and model deletion.
-            self._row(cursor, owner_id, model_id, lock=True)
+            self._write_row(cursor, owner_id, model_id, approval)
             current = self._preview_rows(cursor, owner_id, model_id)
             _check_preview_name(current, request.name)
             now = datetime.now(timezone.utc)
@@ -491,10 +538,10 @@ class PostgresModelRepository(_Dependencies):
                 preview.name, Jsonb(preview.explore.model_dump(mode="json")), now, now))
             return preview
 
-    def update_preview(self, owner_id, model_id, preview_id, request):
+    def update_preview(self, owner_id, model_id, preview_id, request, *, approval=None):
         request = PreviewUpdate.model_validate(request)
         with self._transaction() as cursor:
-            self._row(cursor, owner_id, model_id, lock=True)
+            self._write_row(cursor, owner_id, model_id, approval)
             current = self._preview_rows(cursor, owner_id, model_id)
             preview = next((item for item in current if item.id == preview_id), None)
             if preview is None:
@@ -512,9 +559,9 @@ class PostgresModelRepository(_Dependencies):
                  updated.updated_at, owner_id, model_id, preview_id))
             return updated
 
-    def delete_preview(self, owner_id, model_id, preview_id, expected_revision):
+    def delete_preview(self, owner_id, model_id, preview_id, expected_revision, *, approval=None):
         with self._transaction() as cursor:
-            self._row(cursor, owner_id, model_id, lock=True)
+            self._write_row(cursor, owner_id, model_id, approval)
             current = self._preview_rows(cursor, owner_id, model_id)
             preview = next((item for item in current if item.id == preview_id), None)
             if preview is None:
