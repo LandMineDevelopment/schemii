@@ -1,6 +1,7 @@
 """Reopen an offline design through a second API and durable metadata session."""
 
 from schemii.common.auth.service import password_hash
+from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import ConnectionService
 from schemii.common.metadata.factory import MetadataRepositories
 from schemii.main import ApplicationServices, create_app
@@ -17,7 +18,9 @@ from tests.test_sqlite_catalog import _inspect, publish as publish
 from tests.test_sqlite_design_api import _EDIT, _MIXED
 
 
-def _offline_api(connect, profiles):
+def _offline_api(connect, fixture_profiles: PostgresConnectionRepository):
+    # Each app registers its own mutation guard against the same metadata.
+    profiles = PostgresConnectionRepository(connect, fixture_profiles._cipher)
     workspaces = PostgresWorkspaceRepository(connect)
     services = ApplicationServices(
         metadata=MetadataRepositories(connections=profiles, connection_factory=connect),
