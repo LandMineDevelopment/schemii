@@ -23,6 +23,7 @@ from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POO
 from schemii.common.connections.service import ProductConnectionAccess
 from schemii.common.sqlite import reader
 from schemii.common.sqlite.snapshots import SnapshotRegistry
+from schemii.schemii.console import snapshot_reads
 from schemii.schemii.console import snapshot_routes as routes
 from tests.test_snapshot_api import _ACCOUNTS, _ADMIN, _CAPS, _client, _grant
 from tests.test_snapshot_workspace_api import (
@@ -329,6 +330,170 @@ def test_owner_and_resource_isolation_even_with_identical_catalogs(
     assert _client(admin.app).get(second_url).status_code == 401
 
 
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_product_denial_retires_only_verified_actor_reads(
+    admin, api, profile, document, method
+):
+    assert (
+        admin.patch(f"{_ACCOUNTS}/{_actor(admin)}", json=_access(profile)).status_code
+        == 200
+    )
+    peer = _run(admin, _open(admin, profile))
+    url = _run(api, document)
+    reservation = _reserve(api, document)
+    account = f"{_ACCOUNTS}/{_actor(api)}"
+    # Neither an unauthenticated caller nor an origin failure proves access loss.
+    _hidden(_client(api.app).get(url), 401)
+    _hidden(api.delete(url, headers={"origin": "https://invalid.example"}), 403)
+    _hidden(api.get(_ACCOUNTS), 403)
+    assert api.get(url).status_code == 200
+    access = {"direct_access": {"capabilities": ["schemer:access"]}}
+    assert admin.patch(account, json=access).status_code == 200
+    _hidden(api.request(method, url), 403)
+    assert admin.patch(account, json=_access(profile)).status_code == 200
+    _hidden(api.get(url), 410)
+    _hidden(
+        api.post(reservation + "/run", json=dict(operation="query", sql=_SELECT)), 410
+    )
+    assert api.get(_run(api, document)).status_code == 200
+    assert admin.get(peer).status_code == 200
+
+
+@pytest.mark.parametrize("loss", ["delete", "prune", "grant", "file"])
+def test_formatted_response_rechecks_before_first_send(
+    api, document, registry, monkeypatch, loss
+):
+    url = _run(api, document)
+    reads = api.app.state.snapshot_reads
+    ready, release = Event(), Event()
+    original = routes._ReadResponse._work
+
+    def paused(*args):
+        response = original(*args)
+        ready.set()
+        assert release.wait(5)
+        return response
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(routes._ReadResponse, "_work", paused)
+        job = pool.submit(api.get, url + "/export.csv")
+        try:
+            assert ready.wait(5)
+            if loss == "delete":
+                assert api.delete(url).status_code == 204
+            elif loss == "prune":
+                patch.setattr(snapshot_reads, "monotonic", lambda: monotonic() + 121)
+                reads.prune()
+            elif loss == "file":
+                patch.setattr(registry, "fingerprint", Mock(return_value="e" * 64))
+            else:
+                _revoke(api)
+        finally:
+            release.set()
+        _hidden(job.result(timeout=5), 404 if loss == "grant" else 409)
+    assert not reads._handles
+
+
+def test_stalled_exports_hold_capacity_until_the_last_frame(api, document, monkeypatch):
+    url = _run(api, document)
+    reads = api.app.state.snapshot_reads
+    key = url.rsplit("/", 1)[1]
+    original = routes._ReadResponse.__call__
+    started, release = [Event(), Event()], Event()
+    tickets = iter(started)
+
+    async def delayed(self, scope, receive, send):
+        ticket = next(tickets, None)
+
+        async def slow(message):
+            if ticket and message["type"] == "http.response.body":
+                ticket.set()
+                assert await asyncio.to_thread(release.wait, 5)
+            await send(message)
+
+        await original(self, scope, receive, slow)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(routes._ReadResponse, "__call__", delayed)
+        jobs = [pool.submit(api.get, url + "/export.csv") for _ in started]
+        try:
+            assert all(event.wait(5) for event in started)
+            active = len(reads._handles[key].active)
+            third = api.get(url + "/export.csv")
+            assert (active, third.status_code) == (2, 503)
+            _hidden(third, 503, "snapshot_busy")
+            assert len(reads._handles[key].active) == 2
+        finally:
+            release.set()
+        assert [job.result(timeout=5).status_code for job in jobs] == [200, 200]
+    assert not reads._handles[key].active
+    assert api.get(url).status_code == 200
+
+
+@pytest.mark.parametrize("frame", ["http.response.start", "http.response.body"])
+@pytest.mark.parametrize("stop", ["delete", "prune"])
+def test_retirement_interrupts_a_stalled_page_send(
+    api, document, monkeypatch, frame, stop
+):
+    url = _run(api, document)
+    stalled = Event()
+    original = routes._ReadResponse.__call__
+    published = []
+
+    async def interrupted(self, scope, receive, send):
+        async def slow(message):
+            if message["type"] == frame:
+                stalled.set()
+                await anyio.sleep_forever()
+            if message["type"] == "http.response.body":
+                published.append(message["body"])
+
+        with anyio.fail_after(3) as timeout, pytest.raises(asyncio.CancelledError):
+            await original(self, scope, receive, slow)
+        assert not timeout.cancel_called
+        await routes.Response(status_code=204)(scope, receive, send)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(routes._ReadResponse, "__call__", interrupted)
+        job = pool.submit(api.get, url)
+        assert stalled.wait(5)
+        if stop == "delete":
+            assert api.delete(url).status_code == 204
+        else:
+            patch.setattr(snapshot_reads, "monotonic", lambda: monotonic() + 121)
+            api.app.state.snapshot_reads.prune()
+        assert job.result(timeout=5).status_code == 204
+    assert not published and not api.app.state.snapshot_reads._handles
+
+
+@pytest.mark.parametrize("loss", ["grant", "expiry"])
+def test_loss_after_headers_aborts_before_private_body(
+    api, document, monkeypatch, loss
+):
+    url = _run(api, document)
+    original = routes._ReadResponse.__call__
+    frames = []
+
+    async def intercepted(self, scope, receive, send):
+        async def headers(message):
+            frames.append(message["type"])
+            if loss == "grant":
+                _revoke(api)
+            else:
+                monkeypatch.setattr(
+                    snapshot_reads, "monotonic", lambda: monotonic() + 121
+                )
+
+        with pytest.raises(asyncio.CancelledError):
+            await original(self, scope, receive, headers)
+        await routes.Response(status_code=204)(scope, receive, send)
+
+    monkeypatch.setattr(routes._ReadResponse, "__call__", intercepted)
+    assert api.get(url + "/export.csv").status_code == 204
+    assert frames == ["http.response.start"]
+    assert not api.app.state.snapshot_reads._handles
+
+
 @pytest.mark.parametrize("stage", ["run", "page", "export"])
 def test_revocation_while_waiting_or_serializing_prevents_publication(
     api, document, stage, monkeypatch
@@ -573,23 +738,29 @@ def test_disconnect_after_publication_retires_even_a_new_receipt(
     _hidden(api.get(_reads(document) + "/" + receipt.read_id), 410)
 
 
+@pytest.mark.parametrize("frame", ["http.response.start", "http.response.body"])
 def test_transport_failure_retires_read_without_disclosing_body(
-    api, document, monkeypatch
+    api, document, monkeypatch, frame
 ):
     url = _run(api, document)
     call = routes._ReadResponse.__call__
+    reads = api.app.state.snapshot_reads
+    release = Mock(wraps=reads.release)
 
     async def failed(message):
-        assert message["type"] == "http.response.start"
-        raise OSError("delivery failed")
+        if message["type"] == frame:
+            raise OSError("delivery failed")
 
     async def lost(self, scope, receive, send):
         await call(self, scope, receive, failed)
 
     with monkeypatch.context() as patch:
         patch.setattr(routes._ReadResponse, "__call__", lost)
+        patch.setattr(reads, "release", release)
         with pytest.raises(OSError, match="delivery failed"):
             api.get(url + "/export.csv")
+    release.assert_called_once()
+    assert not release.call_args.kwargs["sent"] and not reads._handles
     _hidden(api.get(url), 410)
 
 

@@ -13,7 +13,13 @@ from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
 from schemii.schemii.workspaces.snapshot_service import SnapshotWorkspaceService
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
-from .snapshot_reads import ReadReceipt, ReadScope, RetainedRead, SnapshotReads
+from .snapshot_reads import (
+    ReadPublication,
+    ReadReceipt,
+    ReadScope,
+    RetainedRead,
+    SnapshotReads,
+)
 
 
 @dataclass
@@ -23,6 +29,9 @@ class SnapshotReadService:
     workspace_id: str
     session: Callable[[], None] = field(repr=False)
     read_id: str | None = None
+    publication: ReadPublication = field(
+        default_factory=ReadPublication, init=False, repr=False
+    )
     # SnapshotReads deliberately collapses all callback exceptions to fixed
     # codes. A stale handle is rejected before the first authorization call.
     operation: TargetOperation | None = field(default=None, init=False)
@@ -88,10 +97,9 @@ class SnapshotReadService:
         budget.check()
         return scope
 
-    def confirm_receipt(self, budget: ReadBudget) -> None:
-        """Receipt encoding follows publication. Fence the encoded ID before sending."""
-        assert self.operation is not None and self.scope is not None
-        self.check(self.operation, budget)
+    def confirm_publication(self) -> None:
+        """Revalidate session, saved scope, file and operations after every wait."""
+        self.publication.authorize(self.check)
 
     def reserve(
         self, operation: TargetOperation, fingerprint: str, budget: ReadBudget
@@ -103,7 +111,12 @@ class SnapshotReadService:
             return current
 
         receipt = self.reads.reserve(
-            self.actor, self.workspace_id, operation, check=checked, budget=budget
+            self.actor,
+            self.workspace_id,
+            operation,
+            check=checked,
+            budget=budget,
+            publication=self.publication,
         )
         self.read_id = receipt.read_id
         return receipt
@@ -132,6 +145,7 @@ class SnapshotReadService:
             check=self.check,
             run=run,
             budget=budget,
+            publication=self.publication,
         )
 
     def _run(
@@ -186,6 +200,7 @@ class SnapshotReadService:
             check=self.check,
             export=export,
             budget=budget,
+            publication=self.publication,
         ) as retained:
             try:
                 yield retained

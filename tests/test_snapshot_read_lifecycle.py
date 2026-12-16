@@ -24,6 +24,7 @@ from schemii.common.sqlite.reader import (
 from schemii.common.sqlite.snapshots import SnapshotRegistry
 from schemii.schemii.console import snapshot_reads as lifecycle
 from schemii.schemii.console.snapshot_reads import (
+    ReadPublication,
     ReadScope,
     RetainedRead,
     SnapshotReads,
@@ -750,6 +751,56 @@ def test_expiry_during_delivery_and_failed_postcheck_stop_other_leases(reads, cl
         with _fails("snapshot_cancelled"):
             budget.check()
     _gone(reads, key)
+
+
+def test_publication_uses_original_expiry_and_keeps_both_export_checks(reads, clock):
+    key = _ready(reads)
+    clock(lifecycle._RESULT_SECONDS - 1)
+    publication = ReadPublication()
+    with reads.delivery(
+        *_OWNER, key, check=_check, export=True, publication=publication
+    ):
+        pass
+    active = reads.check_publication(publication)
+    assert active.deadline == reader.monotonic() + 1
+    operations = []
+
+    def check(operation, budget):
+        assert budget is active
+        operations.append(operation)
+        return _SCOPE
+
+    publication.authorize(check)
+    assert operations == [_QUERY, _EXPORT]
+    clock(1)
+    with _fails("snapshot_timeout"):
+        reads.check_publication(publication)
+    reads.release(publication, sent=False)
+    assert not reads._handles
+
+
+def test_actor_retirement_keeps_admission_until_last_send_releases(reads):
+    key, peer = _ready(reads), _ready(reads, _PEER)
+    pending = _reserve(reads)
+    sends = [ReadPublication(), ReadPublication()]
+    for publication in sends:
+        with reads.delivery(*_OWNER, key, check=_check, publication=publication):
+            pass
+    active = [reads.check_publication(p) for p in sends]
+    reads.retire_actor(_OWNER[0])
+    assert pending not in reads._handles
+    for budget in active:
+        with _fails("snapshot_cancelled"):
+            budget.check()
+    reads.release(sends[0], sent=False)
+    reads.release(sends[0], sent=False)
+    assert reads._handles[key].active == [active[1].cancel]
+    reads.release(sends[1], sent=True)
+    assert set(reads._handles) == {peer}
+    with reads.delivery(
+        _PEER.binding.actor_id, _PEER.workspace_id, peer, check=lambda *_: _PEER
+    ) as retained:
+        assert retained is _DATA
 
 
 def test_close_stops_all_requests_even_if_an_interrupt_fails(reads):

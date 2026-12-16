@@ -3,7 +3,8 @@
 The HTTP caller owns the synchronous worker and its disconnect monitor. Pass
 one ReadBudget per request, including to the authorized reader and formatter.
 On disconnect stop that budget, cancel any known handle and join the worker.
-Call prune from maintenance and close on shutdown. No background jobs here.
+For HTTP, pass a fresh ReadPublication and release it after the last send or
+fault. Call prune from maintenance and close on shutdown. No background jobs here.
 """
 
 from __future__ import annotations
@@ -139,6 +140,19 @@ class _Handle:
         return current
 
 
+@dataclass(slots=True, repr=False)
+class ReadPublication:
+    """Transfer the admitted lease from a worker to its HTTP response."""
+
+    lease: tuple[_Handle, ReadBudget] | None = None
+    export: bool = False
+
+    def authorize(self, check: Check) -> None:
+        assert self.lease is not None
+        handle, active = self.lease
+        handle.authorize(check, active, export=self.export)
+
+
 _Args = ParamSpec("_Args")
 _Return = TypeVar("_Return")
 
@@ -237,6 +251,15 @@ class SnapshotReads:
         _interrupt(signals)
         return current
 
+    def retire_actor(self, actor_id: str) -> None:
+        """Observed loss of product access invalidates every read of that actor."""
+        signals: list[ReadCancellation] = []
+        with self._lock:
+            for handle in list(self._handles.values()):
+                if handle.actor == actor_id:
+                    signals.extend(self._retire(handle))
+        _interrupt(signals)
+
     def prune(self) -> None:
         signals: list[ReadCancellation] = []
         with self._lock:
@@ -259,6 +282,7 @@ class SnapshotReads:
         *,
         check: Check,
         budget: ReadBudget | None = None,
+        publication: ReadPublication | None = None,
     ) -> ReadReceipt:
         if (
             type(actor_id) is not str
@@ -275,7 +299,7 @@ class SnapshotReads:
         ) as (handle, active):
             scope = handle.authorize(check, active)
             receipt = ReadReceipt(read_id, _RESERVE_SECONDS)
-            self._finish(handle, active, scope=scope)
+            self._finish(handle, active, scope=scope, publication=publication)
             return receipt
 
     def execute(
@@ -288,6 +312,7 @@ class SnapshotReads:
         check: Check,
         run: Run,
         budget: ReadBudget | None = None,
+        publication: ReadPublication | None = None,
     ) -> ReadReceipt:
         """Run the authorized bounded reader with this exact budget and scope."""
         with self._lease(
@@ -299,7 +324,9 @@ class SnapshotReads:
             size = _result_bytes(retained)
             handle.authorize(check, active)
             receipt = ReadReceipt(read_id, _RESULT_SECONDS)
-            self._finish(handle, active, retained=retained, size=size)
+            self._finish(
+                handle, active, retained=retained, size=size, publication=publication
+            )
             return receipt
 
     @contextmanager
@@ -312,8 +339,9 @@ class SnapshotReads:
         check: Check,
         export: bool = False,
         budget: ReadBudget | None = None,
+        publication: ReadPublication | None = None,
     ) -> Iterator[RetainedRead]:
-        """Build a complete response inside. Send only after successful exit."""
+        """Format inside the lease. HTTP performs its postcheck at each send."""
         if type(export) is not bool:
             raise SnapshotReadError("snapshot_denied")
         with self._lease(actor_id, workspace_id, read_id, "delivery", None, budget) as (
@@ -323,8 +351,46 @@ class SnapshotReads:
             handle.authorize(check, active, export=export)
             assert handle.retained is not None
             yield handle.retained
-            handle.authorize(check, active, export=export)
-            self._finish(handle, active)
+            if publication is None:
+                handle.authorize(check, active, export=export)
+            else:
+                publication.export = export
+            self._finish(handle, active, publication=publication)
+
+    def check_publication(self, publication: ReadPublication) -> ReadBudget:
+        """Fence the frame even if retirement is still interrupting workers."""
+        with self._lock:
+            if publication.lease is None:
+                raise SnapshotReadError("snapshot_stale")
+            handle, active = publication.lease
+            if self._closed or handle.retired:
+                raise SnapshotReadError("snapshot_cancelled")
+            active.check()
+            if monotonic() >= handle.expires:
+                raise SnapshotReadError("snapshot_timeout")
+            return active
+
+    def release(self, publication: ReadPublication, *, sent: bool) -> None:
+        """Only after all native work and the ASGI send have unwound."""
+        with self._lock:
+            if publication.lease is None:
+                return
+            handle, active = publication.lease
+            publication.lease = None
+            handle.active.remove(active.cancel)
+            signals = []
+            try:
+                active.check()
+            except SnapshotReadError:
+                sent = False
+            if (
+                not sent
+                or handle.retired
+                or self._closed
+                or monotonic() >= handle.expires
+            ):
+                signals = self._retire(handle)
+        _interrupt(signals)
 
     @contextmanager
     def _lease(
@@ -404,11 +470,14 @@ class SnapshotReads:
         scope: ReadScope | None = None,
         retained: RetainedRead | None = None,
         size: int = 0,
+        publication: ReadPublication | None = None,
     ) -> None:
         # Last fence and publication/release are one atomic transition.
         with self._lock:
             if self._closed or handle.retired:
                 raise SnapshotReadError("snapshot_cancelled")
+            if publication is not None and publication.lease is not None:
+                raise SnapshotReadError("snapshot_denied")
             if retained is not None:
                 if size > min(_BYTES):
                     raise SnapshotReadError("snapshot_limit")
@@ -416,6 +485,13 @@ class SnapshotReads:
                     handle.actor, _RESULTS, lambda h: int(h.retained is not None)
                 )
                 self._require_room(handle.actor, _BYTES, lambda h: h.size, size)
+                if publication is not None:
+                    # Execution changes the charge from worker to result delivery.
+                    self._require_room(
+                        handle.actor,
+                        _DELIVERIES,
+                        lambda h: len(h.active) if h.retained else 0,
+                    )
             active.check()
             if scope is not None:
                 handle.scope = scope
@@ -424,4 +500,7 @@ class SnapshotReads:
                 handle.retained = retained
                 handle.size = size
                 handle.expires = monotonic() + _RESULT_SECONDS
-            handle.active.remove(active.cancel)
+            if publication is None:
+                handle.active.remove(active.cancel)
+            else:
+                publication.lease = (handle, active)

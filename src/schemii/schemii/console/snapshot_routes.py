@@ -13,7 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import Field
 from starlette.exceptions import HTTPException
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
@@ -23,7 +23,7 @@ from schemii.common.connections.operations import TargetChangedError
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.routes import discovery_errors
 from schemii.common.connections.store import ConnectionNotFoundError
-from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
+from schemii.common.sqlite.reader import ReadBudget, ReadCancellation, SnapshotReadError
 from schemii.schemii.workspaces.snapshot_routes import Service, WorkspaceId
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
@@ -145,6 +145,7 @@ def _service(
         if identity is None or identity.user["id"] != workspaces.actor:
             raise ApiProblem(401, "snapshot_denied", "Sign in required.")
         if "schemii:access" not in identity.capabilities:
+            request.app.state.snapshot_reads.retire_actor(workspaces.actor)
             raise ApiProblem(403, "snapshot_denied", "Schemii access is required.")
 
     return SnapshotReadService(
@@ -188,6 +189,26 @@ def _errors() -> Iterator[None]:
         ) from None
 
 
+class _ResponseCancellation(ReadCancellation):
+    """A DELETE or prune on another thread must also wake a stalled ASGI send."""
+
+    def __init__(self, delivery: anyio.CancelScope):
+        super().__init__()
+        self._loop = asyncio.get_running_loop()
+        self._delivery = delivery
+
+    def cancel(self) -> None:
+        try:
+            super().cancel()
+        finally:
+            try:
+                self._loop.call_soon_threadsafe(self._delivery.cancel)
+            except RuntimeError:
+                # A late interrupt can race an already closed request loop.
+                if not self._loop.is_closed():
+                    raise
+
+
 class _ReadResponse(Response):
     """Keep the request's cancellation signal alive through the final ASGI send."""
 
@@ -197,15 +218,17 @@ class _ReadResponse(Response):
         super().__init__()
         self.service = service
         self.build = build
+        self.over_capacity = False
 
-    def _work(self, budget: ReadBudget) -> Response:
+    @contextmanager
+    def _checked(self) -> Iterator[None]:
         with _errors():
             try:
-                budget.check()
-                response = self.build(budget)
-                budget.check()
-                return response
+                yield
             except SnapshotReadError as error:
+                if error.code == "snapshot_busy" and self.service.operation is None:
+                    # A rejected third request never acquired the shared result.
+                    self.over_capacity = True
                 if error.code in {
                     "snapshot_stale",
                     "snapshot_denied",
@@ -232,38 +255,76 @@ class _ReadResponse(Response):
                         ) from None
                 raise
 
+    def _work(self, budget: ReadBudget) -> Response:
+        with self._checked():
+            budget.check()
+            response = self.build(budget)
+            budget.check()
+            return response
+
+    def _confirm(self) -> None:
+        with self._checked():
+            self.service.confirm_publication()
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        budget = ReadBudget.start()
+        delivery = anyio.CancelScope()
+        budget = ReadBudget.start(cancel=_ResponseCancellation(delivery))
+        reads = self.service.reads
+        publication = self.service.publication
+        started = False
         delivered = False
-        delivery = anyio.CancelScope(deadline=budget.deadline)
+        worker: asyncio.Task[object]
 
         async def disconnect() -> None:
             try:
                 while (await receive())["type"] != "http.disconnect":
                     pass
-            except OSError:
-                # Some transports report a closed socket in place of a frame.
+            except Exception:
+                # A broken receive channel cannot confirm a live client.
                 pass
             if not delivered:
-                delivery.cancel()
                 budget.cancel.cancel()
-                self.service.cancel()
+                if not self.over_capacity:
+                    self.service.cancel()
+
+        async def checked_send(message: Message) -> None:
+            nonlocal started, worker
+            # Both the transition from the formatter and sending headers can
+            # wait. Recheck physical and logical ownership off the event loop.
+            try:
+                worker = asyncio.create_task(anyio.to_thread.run_sync(self._confirm))
+                await asyncio.shield(worker)
+                with _errors():
+                    reads.check_publication(publication)
+            except ApiProblem:
+                if started:
+                    # The status is committed. Abort instead of sending a
+                    # stale body or attempting to write another status.
+                    raise asyncio.CancelledError from None
+                raise
+            started = True
+            await send(message)
 
         monitor = asyncio.create_task(disconnect())
-        worker = asyncio.create_task(anyio.to_thread.run_sync(self._work, budget))
+        build = asyncio.create_task(anyio.to_thread.run_sync(self._work, budget))
+        worker = build
         try:
             with _errors():
-                response = await asyncio.shield(worker)
+                response = await asyncio.shield(build)
                 # Give any disconnect already queued by the transport a turn
                 # before committing the first response frame.
                 await anyio.lowlevel.checkpoint()
                 budget.check()
+                delivery.deadline = reads.check_publication(publication).deadline
             # A stalled transport must not retain a private body indefinitely.
             with delivery:
-                await response(scope, receive, send)
-                delivered = True
+                await response(scope, receive, checked_send)
             if delivery.cancel_called:
+                if not started:
+                    with _errors():
+                        reads.check_publication(publication)
                 raise asyncio.CancelledError
+            delivered = True
         finally:
             monitor.cancel()
             try:
@@ -278,13 +339,16 @@ class _ReadResponse(Response):
                             await asyncio.wait((worker, monitor))
                         except asyncio.CancelledError:
                             continue
-                if not delivered:
-                    # Reservation publication may have raced the disconnect.
-                    self.service.cancel()
-                if not worker.cancelled():
-                    worker.exception()
-                if not monitor.cancelled():
-                    monitor.result()
+                try:
+                    if not worker.cancelled():
+                        worker.exception()
+                    if not monitor.cancelled():
+                        monitor.result()
+                finally:
+                    if publication.lease is not None:
+                        reads.release(publication, sent=delivered)
+                    elif not delivered and not self.over_capacity:
+                        self.service.cancel()
 
 
 def _receipt(receipt: ReadReceipt, status: int) -> Response:
@@ -302,9 +366,7 @@ def _receipt(receipt: ReadReceipt, status: int) -> Response:
 async def reserve_read(body: ReserveRead, service: Reads) -> Response:
     def reserve(budget: ReadBudget) -> Response:
         receipt = service.reserve(_OPERATIONS[body.operation], body.fingerprint, budget)
-        response = _receipt(receipt, 201)
-        service.confirm_receipt(budget)
-        return response
+        return _receipt(receipt, 201)
 
     return _ReadResponse(service, reserve)
 
@@ -316,9 +378,7 @@ async def run_read(
     def run(budget: ReadBudget) -> Response:
         statement = body.table if isinstance(body, Browse) else body.sql
         receipt = service.execute(_OPERATIONS[body.operation], statement, budget)
-        response = _receipt(receipt, 200)
-        service.confirm_receipt(budget)
-        return response
+        return _receipt(receipt, 200)
 
     return _ReadResponse(service, run)
 
@@ -335,11 +395,9 @@ async def read_page(
             result = format_page(
                 retained.result, offset=offset, limit=limit, check=budget.check
             )
-            body = Page(
-                **result,
-                possibly_incomplete=retained.truncated,
-                stable_key=retained.stable_key,
-            )
+            result["possibly_incomplete"] = retained.truncated
+            result["stable_key"] = retained.stable_key
+            body = Page.model_validate(result)
             return Response(
                 body.model_dump_json(by_alias=True), media_type="application/json"
             )

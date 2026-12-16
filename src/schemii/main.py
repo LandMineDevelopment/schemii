@@ -517,7 +517,13 @@ def create_app(
     from schemii.common.auth.dependencies import AccountConnectionDependencies
     if application.state.auth.enabled:
         active_services.connections.register_dependency_provider(AccountConnectionDependencies(application.state.auth))
-    application.add_middleware(AuthenticationMiddleware)
+    application.state.snapshot_reads = SnapshotReads()
+
+    def on_denied(identity) -> None:
+        if "schemii:access" not in identity.capabilities:
+            application.state.snapshot_reads.retire_actor(identity.user["id"])
+
+    application.add_middleware(AuthenticationMiddleware, on_denied=on_denied)
     application.state.report_admission = ReportAdmission()
     application.add_middleware(ReportAdmissionMiddleware)
     application.include_router(auth_router)
@@ -526,7 +532,6 @@ def create_app(
     from schemii.common.auth.managed_connections import router as managed_connections_router
     application.include_router(managed_connections_router)
     application.state.services = active_services
-    application.state.snapshot_reads = SnapshotReads()
     application.state.pi_client = PiClient.from_env()
     application.state.ai_model_catalog = (
         ZenModelCatalog(

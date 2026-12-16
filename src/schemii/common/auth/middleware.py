@@ -1,4 +1,5 @@
 """Authenticate APIs and enforce product capabilities at the HTTP boundary."""
+from collections.abc import Callable
 import re
 import os
 from urllib.parse import urlsplit
@@ -84,8 +85,22 @@ def _session_identity(service, token):
 class AuthenticationMiddleware:
     """Authorize before dispatch and pass through body frames without re-streaming."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(
+        self, app: ASGIApp, *, on_denied: Callable[[SessionIdentity], None] | None = None
+    ) -> None:
         self.app = app
+        self.on_denied = on_denied
+
+    def _decision(self, service, token, path, method) -> tuple[SessionIdentity | None, bool]:
+        identity = _session_identity(service, token)
+        if not identity:
+            return None, False
+        allowed = permits_api(path, method, identity.capabilities)
+        if not allowed and self.on_denied is not None:
+            # Keep denial and invalidation in one worker. A disconnect must
+            # not drop a verified decision between two awaits.
+            self.on_denied(identity)
+        return identity, allowed
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not scope["app"].state.auth.enabled:
@@ -105,8 +120,7 @@ class AuthenticationMiddleware:
 
         await self.app(scope, receive, no_store)
 
-    @staticmethod
-    async def _authorize(request: Request) -> JSONResponse | None:
+    async def _authorize(self, request: Request) -> JSONResponse | None:
         service = request.app.state.auth
         path = request.url.path
         if request.method not in {'GET','HEAD','OPTIONS'}:
@@ -123,12 +137,14 @@ class AuthenticationMiddleware:
         if path in PUBLIC:
             return None
         try:
-            identity = await run_native(_session_identity, service, request.cookies.get(COOKIE))
+            identity, allowed = await run_native(
+                self._decision, service, request.cookies.get(COOKIE), path, request.method
+            )
         except MetadataStorageUnavailableError as error:
             return metadata_storage_error_response(request, error)
         if not identity: return JSONResponse({'detail':'Sign in required'},status_code=401)
         request.state.principal = Principal(user_id=identity.user["id"], authentication_source="session")
         request.state.session_identity = identity
-        allowed=permits_api(path,request.method,identity.capabilities)
-        if not allowed: return JSONResponse({'detail':'Your role does not permit this action'},status_code=403)
+        if not allowed:
+            return JSONResponse({'detail':'Your role does not permit this action'},status_code=403)
         return None
