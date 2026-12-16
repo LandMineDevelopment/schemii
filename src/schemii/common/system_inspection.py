@@ -40,9 +40,9 @@ _MAX_CALLS_PER_CALLABLE = 128
 # The authenticated PostgreSQL + Pi composition currently has 98 runtime field
 # bindings. Keep room for that installed graph and modest growth beyond it.
 _MAX_BINDINGS = 128
-# Keep the whole registered application visible as implemented route families grow.
-# This remains a hard bound; it is not a pagination or runtime discovery setting.
-MAX_OBJECTS = 1792
+# The configured PostgreSQL + Pi graph has 1,794 objects. Keep about 3.5%
+# headroom under a fixed limit.
+MAX_OBJECTS = 1856
 _MAX_BINDING_DEPTH = 5
 _MAX_MODELS_PER_ROUTE_ROLE = 32
 _MAX_JOURNEY_NODES = 768
