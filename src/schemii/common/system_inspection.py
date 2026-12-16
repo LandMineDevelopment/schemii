@@ -33,7 +33,8 @@ from schemii.common.source_inspection import (
 DEVELOPER_SYSTEM_PATH = "/_developer/system"
 _MAX_ROUTES = 256
 # With snapshot management, the configured PostgreSQL + Pi graph reaches
-# 1,354 callables and 1,882 objects, including deferred background work.
+# 1,361 callables, 1,890 objects and 2,562,971 source characters, including
+# deferred background work.
 _MAX_CALLABLES = 1376
 MAX_OBJECTS = 1920
 _MAX_CALL_DEPTH = 10
