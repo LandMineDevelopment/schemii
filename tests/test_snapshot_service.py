@@ -720,6 +720,52 @@ def test_late_dependency_check_cannot_delete_a_snapshot(service, monkeypatch, co
     assert not service.list_managed_snapshots("admin")
 
 
+@pytest.mark.parametrize("delete", [False, True])
+@pytest.mark.parametrize("code", ["snapshot_cancelled", "snapshot_timeout"])
+def test_snapshot_writer_rechecks_after_repository_lock(
+    service, store, monkeypatch, delete, code
+):
+    saved = service.register_snapshot("admin", _KEY, 1)
+    token = ReadCancellation()
+    now = monotonic()
+    deadline = now + 2
+    waiting = Event()
+    lock = store._lock
+
+    class ObservedLock:
+        def __enter__(self):
+            waiting.set()
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    def write(**options):
+        if delete:
+            return service.delete_snapshot("admin", saved.id, 1, **options)
+        return service.register_snapshot("admin", _KEY, 1, **options)
+
+    with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patch:
+        patch.setattr(reader, "monotonic", lambda: now)
+        # Finish the preliminary read so only the final writer has to wait.
+        patch.setattr(store, "get_snapshot", Mock(return_value=saved))
+        patch.setattr(store, "_lock", ObservedLock())
+        with lock:
+            job = pool.submit(write, deadline=deadline, cancel=token)
+            assert waiting.wait(2)
+            if code == "snapshot_cancelled":
+                token.cancel()
+            else:
+                now = deadline
+        with pytest.raises(SnapshotReadError) as error:
+            job.result(timeout=2)
+        assert error.value.code == code
+    assert service.list_managed_snapshots("admin") == [saved]
+    assert not reader._actors and not reader._resources
+    write()
+    assert len(service.list_managed_snapshots("admin")) == (0 if delete else 2)
+
+
 def _probe(service, profile, **options):
     with service.for_product("schemii").use_operation(
         "reader", profile.id, Op.TEST_CONNECTION, Mock(), **options

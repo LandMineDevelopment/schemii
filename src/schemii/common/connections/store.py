@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import secrets
 import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Protocol, runtime_checkable
 
@@ -135,10 +136,11 @@ class ConnectionRepository(Protocol):
 
 @runtime_checkable
 class ManagedSnapshotRepository(Protocol):
-    """Explicit opt-in capability. The owner is always the managed pool."""
+    """Managed pool only. Writer checks must only inspect the clock and stop signal."""
 
     def create_snapshot(
-        self, request: ManagedSnapshotMetadata, *, sha256: str
+        self, request: ManagedSnapshotMetadata, *, sha256: str,
+        check: Callable[[], None] | None = None,
     ) -> ManagedSnapshotProfile: ...
 
     def list_snapshots(self) -> list[ManagedSnapshotProfile]: ...
@@ -147,7 +149,10 @@ class ManagedSnapshotRepository(Protocol):
 
     def resolve_snapshot(self, connection_id: str) -> ResolvedManagedSnapshot: ...
 
-    def delete_snapshot(self, connection_id: str, expected_revision: int) -> None: ...
+    def delete_snapshot(
+        self, connection_id: str, expected_revision: int, *,
+        check: Callable[[], None] | None = None,
+    ) -> None: ...
 
 
 def new_snapshot(
@@ -225,15 +230,21 @@ class InMemoryConnectionRepository:
             raise ConnectionLimitError(self._max_connections_per_owner)
 
     def create_snapshot(
-        self, request: ManagedSnapshotMetadata, *, sha256: str
+        self, request: ManagedSnapshotMetadata, *, sha256: str,
+        check: Callable[[], None] | None = None,
     ) -> ManagedSnapshotProfile:
         snapshot = new_snapshot(request, sha256=sha256)
+        profile = snapshot.public_profile()
         with self._lock:
+            if check is not None:
+                check()
             self._check_capacity(snapshot.owner_id)
             if snapshot.id in self._snapshots:
                 raise ConnectionStorageUnavailableError("Snapshot identity already exists")
+            if check is not None:
+                check()
             self._snapshots[snapshot.id] = snapshot
-            return snapshot.public_profile()
+            return profile
 
     def list_snapshots(self) -> builtins.list[ManagedSnapshotProfile]:
         with self._lock:
@@ -250,11 +261,18 @@ class InMemoryConnectionRepository:
             except KeyError as error:
                 raise ConnectionNotFoundError("Managed snapshot was not found") from error
 
-    def delete_snapshot(self, connection_id: str, expected_revision: int) -> None:
+    def delete_snapshot(
+        self, connection_id: str, expected_revision: int, *,
+        check: Callable[[], None] | None = None,
+    ) -> None:
         with self._lock:
+            if check is not None:
+                check()
             current = self.resolve_snapshot(connection_id)
             if current.revision != expected_revision:
                 raise ConnectionConflictError(current.revision)
+            if check is not None:
+                check()
             del self._snapshots[connection_id]
 
     def create(

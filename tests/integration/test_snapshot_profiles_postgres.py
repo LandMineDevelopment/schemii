@@ -1,6 +1,8 @@
 """Check both repository and SQL boundaries on disposable metadata databases."""
 
+from contextlib import contextmanager
 import os
+from types import SimpleNamespace
 from uuid import uuid4
 
 from psycopg import sql
@@ -26,6 +28,7 @@ from schemii.common.connections.store import (
 from schemii.common.metadata.crypto import CredentialCipher
 from schemii.common.metadata.database import MetadataMigrator, packaged_migrations
 from schemii.common.metadata.migrations import MIGRATION_PACKAGE as COMMON
+from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
 from schemii.schemii.metadata import MIGRATION_PACKAGE as SCHEMII
 from schemii.schemer.metadata.migrations import MIGRATION_PACKAGE as SCHEMER
 from schemii.schemoo.metadata.migrations import MIGRATION_PACKAGE as SCHEMOO
@@ -42,6 +45,44 @@ _REQUEST = ManagedSnapshotMetadata(
     generation=1,
 )
 _DIGEST = "b" * 64
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_snapshot_stop_after_sql_rolls_back_before_commit(upgrade_database, delete):
+    connect = upgrade_database
+    MetadataMigrator(
+        connect, packaged_migrations((COMMON, SCHEMII, SCHEMOO, SCHEMER))
+    ).migrate()
+    cipher = CredentialCipher(os.urandom(32))
+    store = PostgresConnectionRepository(connect, cipher)
+    saved = store.create_snapshot(_REQUEST, sha256=_DIGEST)
+    budget = ReadBudget.start()
+    writer = connect()
+
+    @contextmanager
+    def cursor():
+        with writer.cursor() as current:
+            yield current
+        budget.cancel.cancel()
+
+    connection = SimpleNamespace(
+        cursor=cursor,
+        commit=writer.commit,
+        rollback=writer.rollback,
+        close=writer.close,
+    )
+    stopped = PostgresConnectionRepository(lambda: connection, cipher)
+    with pytest.raises(SnapshotReadError) as error:
+        if delete:
+            stopped.delete_snapshot(saved.id, 1, check=budget.check)
+        else:
+            stopped.create_snapshot(_REQUEST, sha256=_DIGEST, check=budget.check)
+    assert error.value.code == "snapshot_cancelled"
+    assert writer.closed and store.list_snapshots() == [saved]
+    store.delete_snapshot(saved.id, 1, check=ReadBudget.start().check)
+    assert store.create_snapshot(
+        _REQUEST, sha256=_DIGEST, check=ReadBudget.start().check
+    )
 
 
 def test_reopen_mixed_managed_pool_and_remove_snapshot_only_after_revocation(

@@ -13,6 +13,7 @@ from pydantic import SecretStr, ValidationError
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.metadata.crypto import CredentialCipher, EncryptedCredential
 from schemii.common.metadata.users import ensure_local_metadata_user
+from schemii.common.sqlite.policy import SnapshotReadError
 
 from .models import (
     SCHEMII_CONNECTION_OWNER_ID,
@@ -128,14 +129,19 @@ class PostgresConnectionRepository:
                 )
                 return [self.profile_from_row(row) for row in cursor.fetchall()]
 
-    def _lock_capacity(self, cursor: Any, owner_id: str) -> None:
+    def _lock_capacity(
+        self, cursor: Any, owner_id: str, *, check: Callable[[], None] | None = None,
+    ) -> None:
         """Serialize quota checks across both kinds of managed profiles."""
         if owner_id == SCHEMII_CONNECTION_OWNER_ID:
             cursor.execute(
                 "SELECT id FROM metadata.users WHERE id = %s FOR UPDATE",
                 (owner_id,),
             )
-            if cursor.fetchone() is None:
+            owner = cursor.fetchone()
+            if check is not None:
+                check()
+            if owner is None:
                 raise ConnectionStorageUnavailableError(
                     "Schemii-owned connection identity is unavailable"
                 )
@@ -312,11 +318,16 @@ class PostgresConnectionRepository:
         expected_revision: int,
         *,
         authorize: WriteCheck | None = None,
+        check: Callable[[], None] | None = None,
     ) -> None:
+        if check is not None:
+            check()
         if revision != expected_revision:
             raise ConnectionConflictError(revision)
         if self._mutation_guard is not None:
             self._mutation_guard(cursor, owner_id, connection_id, "delete", frozenset())
+        if check is not None:
+            check()
         if authorize is not None:
             authorize(cursor)
         cursor.execute(
@@ -328,12 +339,15 @@ class PostgresConnectionRepository:
         )
 
     def create_snapshot(
-        self, request: ManagedSnapshotMetadata, *, sha256: str
+        self, request: ManagedSnapshotMetadata, *, sha256: str,
+        check: Callable[[], None] | None = None,
     ) -> ManagedSnapshotProfile:
         snapshot = new_snapshot(request, sha256=sha256)
-        with self._transaction() as connection:
+        with self._transaction(check=check) as connection:
             with connection.cursor() as cursor:
-                self._lock_capacity(cursor, snapshot.owner_id)
+                self._lock_capacity(cursor, snapshot.owner_id, check=check)
+                if check is not None:
+                    check()
                 cursor.execute(
                     """
                     INSERT INTO metadata.postgres_connections (
@@ -374,12 +388,16 @@ class PostgresConnectionRepository:
             with connection.cursor() as cursor:
                 return self._select_snapshot(cursor, connection_id)
 
-    def delete_snapshot(self, connection_id: str, expected_revision: int) -> None:
-        with self._transaction() as connection:
+    def delete_snapshot(
+        self, connection_id: str, expected_revision: int, *,
+        check: Callable[[], None] | None = None,
+    ) -> None:
+        with self._transaction(check=check) as connection:
             with connection.cursor() as cursor:
                 current = self._select_snapshot(cursor, connection_id, lock=True)
                 self._delete_locked(
-                    cursor, current.owner_id, connection_id, current.revision, expected_revision
+                    cursor, current.owner_id, connection_id, current.revision, expected_revision,
+                    check=check,
                 )
 
     def _select_snapshot(
@@ -527,7 +545,7 @@ class PostgresConnectionRepository:
         )
 
     @contextmanager
-    def _transaction(self) -> Iterator[Any]:
+    def _transaction(self, *, check: Callable[[], None] | None = None) -> Iterator[Any]:
         try:
             connection = self._connection_factory()
         except Exception as error:
@@ -535,9 +553,15 @@ class PostgresConnectionRepository:
                 "Saved PostgreSQL connections are temporarily unavailable"
             ) from error
         try:
+            if check is not None:
+                check()
             yield connection
+            # Check after cursor cleanup while rollback is still possible.
+            # A synchronous commit already in progress cannot be cancelled here.
+            if check is not None:
+                check()
             connection.commit()
-        except (ConnectionRepositoryError, BackendUnavailableError, ConnectionTargetForbiddenError):
+        except (ConnectionRepositoryError, BackendUnavailableError, ConnectionTargetForbiddenError, SnapshotReadError):
             connection.rollback()
             raise
         except Exception as error:

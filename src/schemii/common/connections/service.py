@@ -272,7 +272,7 @@ class ConnectionService:
         )
         self._require_admin(actor_id)
         budget.check()
-        return self._snapshot_store().create_snapshot(request, sha256=digest)
+        return self._snapshot_store().create_snapshot(request, sha256=digest, check=budget.check)
 
     @contextmanager
     def snapshot_grant_guard(
@@ -310,7 +310,7 @@ class ConnectionService:
             budget.check()
             self._require_admin(actor_id)
             budget.check()
-            store.delete_snapshot(connection_id, expected_revision)
+            store.delete_snapshot(connection_id, expected_revision, check=budget.check)
 
     def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile:
         require_postgres_id(connection_id)

@@ -1,6 +1,7 @@
 """Storage boundaries for opt-in, managed snapshot profiles."""
 
 import re
+from time import monotonic
 from unittest.mock import Mock
 
 from pydantic import ValidationError
@@ -24,6 +25,7 @@ from schemii.common.connections.store import (
     InMemoryConnectionRepository,
     ManagedSnapshotRepository,
 )
+from schemii.common.sqlite import reader
 from tests.test_connection_repository import RecordingConnection
 
 
@@ -270,3 +272,53 @@ def test_durable_snapshot_delete_checks_revision_then_dependencies_under_lock():
     with pytest.raises(ConnectionInUseError):
         repository.delete_snapshot(key, 1)
     assert not cursor.deleted and connection.rollbacks == 2
+
+
+@pytest.mark.parametrize("delete", [False, True])
+@pytest.mark.parametrize("stage", ["lock", "guard", "write"])
+@pytest.mark.parametrize("code", ["snapshot_cancelled", "snapshot_timeout"])
+def test_snapshot_writer_rolls_back_on_stop(monkeypatch, delete, stage, code):
+    connection = _connection()
+    cursor = connection.cursor_instance
+    execute = cursor.execute
+    now = monotonic()
+    monkeypatch.setattr(reader, "monotonic", lambda: now)
+    budget = reader.ReadBudget.start()
+    steps = []
+
+    def reached(step):
+        nonlocal now
+        steps.append(step)
+        if stage == step:
+            if code == "snapshot_cancelled":
+                budget.cancel.cancel()
+            else:
+                now = budget.deadline
+
+    def query(sql, parameters):
+        statement = " ".join(sql.split())
+        if statement.startswith("SELECT id FROM metadata.users"):
+            cursor._result = {"id": POOL}
+        elif statement.startswith("SELECT count(*)"):
+            cursor._result = {"connection_count": 0}
+            reached("guard")
+        elif statement.startswith("INSERT INTO metadata.postgres_connections"):
+            reached("write")
+        else:
+            execute(sql, parameters)
+            if cursor.deleted:
+                reached("write")
+        if statement.endswith("FOR UPDATE"):
+            reached("lock")
+
+    monkeypatch.setattr(cursor, "execute", query)
+    store = PostgresConnectionRepository(lambda: connection, Mock())
+    store.set_mutation_guard(lambda *_: reached("guard"))
+    with pytest.raises(reader.SnapshotReadError) as error:
+        if delete:
+            store.delete_snapshot(cursor.row["id"], 1, check=budget.check)
+        else:
+            store.create_snapshot(_SNAPSHOT, sha256=_DIGEST, check=budget.check)
+    assert error.value.code == code
+    assert steps[-1] == stage
+    assert connection.closed and connection.rollbacks == 1 and not connection.commits
