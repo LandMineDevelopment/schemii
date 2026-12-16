@@ -39,6 +39,7 @@ export function snapshotDiagram(catalog) {
     const columns = object.columns || [];
     const id = card ? catalogTableId({ namespace: catalog.namespace, name: object.name })
       : JSON.stringify([object.kind, object.name]);
+    const entry = { id, name: object.name, kind: object.kind, columns, object, card };
     if (card) {
       const primary = primaryColumns(object);
       const kind = object.virtual ? "Virtual" : object.kind === "view" ? "View" : "Table";
@@ -54,27 +55,45 @@ export function snapshotDiagram(catalog) {
         uniqueConstraints: uniqueKeys(object, indexes),
       });
       relations.set(sqliteName(object.name), {
-        object, primary,
+        entry, primary,
         names: new Map(columns.map(column => [sqliteName(column.name), column.name])),
       });
     }
-    return { id, name: object.name, kind: object.kind, columns, object, card };
+    return entry;
   });
   const relationships = [];
-  for (const { object, names } of relations.values()) {
+  for (const { entry, names } of relations.values()) {
+    const { object } = entry;
+    const omitted = [];
     for (const key of object.foreign_keys || []) {
       const target = relations.get(sqliteName(key.target_table));
-      const targetColumns = key.target_columns ?? target?.primary ?? [];
+      const sourceColumns = key.source_columns.map(name => names.get(sqliteName(name)));
+      const targetColumns = key.target_columns === null
+        ? target?.primary
+        : key.target_columns.map(name => target?.names.get(sqliteName(name)));
+      // The canvas anchors an unknown endpoint at row zero. Resolve every
+      // component first, including empty quoted names, or leave the key in the inspector.
+      let reason;
+      if (target?.entry.kind !== "table") reason = "The referenced table is unavailable.";
+      else if (sourceColumns.includes(undefined)) reason = "A source column is unavailable.";
+      else if (!targetColumns.length) reason = "The referenced primary key is unavailable.";
+      else if (targetColumns.includes(undefined)) reason = "A referenced column is unavailable.";
+      else if (sourceColumns.length !== targetColumns.length) reason = "The column counts differ.";
+      if (reason) {
+        omitted.push(`Foreign key ${key.id} is not drawn. ${reason}`);
+        continue;
+      }
       relationships.push({
         name: `FK ${key.id}`,
         sourceNamespace: catalog.namespace,
         sourceTable: object.name,
-        sourceColumns: key.source_columns.map(name => names.get(sqliteName(name)) ?? name),
+        sourceColumns,
         targetNamespace: catalog.namespace,
-        targetTable: target?.object.name ?? key.target_table,
-        targetColumns: targetColumns.map(name => target?.names.get(sqliteName(name)) ?? name),
+        targetTable: target.entry.name,
+        targetColumns,
       });
     }
+    if (omitted.length) entry.object = { ...object, warnings: [...(object.warnings || []), ...omitted] };
   }
   return { namespace: catalog.namespace, tables, relationships, objects };
 }

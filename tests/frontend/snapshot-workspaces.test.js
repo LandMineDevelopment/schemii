@@ -180,6 +180,41 @@ test("saved identity and catalog binding are checked without silently accepting 
   assert.equal(mismatch.state.view, null);
 });
 
+test("session replacement cancels pending inventory, open, inspection and comparison even when reload is vetoed", async () => {
+  for (const operation of ["list", "open", "inspect", "compare"]) {
+    let resolveRequest, signal, reads = 0;
+    const late = { list: index, open: view, inspect: view, compare: { savedFingerprint: "saved", state: "current" } };
+    const session = sessionWith({
+      list: async () => { reads++; return index; },
+      [operation]: (...args) => {
+        if (operation === "list") reads++;
+        if (resolveRequest) return late[operation];
+        signal = args.at(-1).signal;
+        return new Promise(resolve => { resolveRequest = resolve; });
+      },
+    });
+    if (operation !== "list") await session.refresh();
+    if (operation === "compare") await session.open(summary);
+    const pending = operation === "list" ? session.refresh()
+      : operation === "compare" ? session.compare() : session.open(operation === "inspect" ? profile : summary);
+    session.verify();
+    session.end();
+    assert.equal(signal.aborted, true);
+    assert.equal(session.state.busy, null);
+    assert.equal(session.state.view, null);
+    resolveRequest(late[operation]);
+    await pending;
+    assert.equal(session.state.view, null);
+    assert.equal(session.state.comparison, null);
+    assert.deepEqual(session.state.profiles, []);
+    assert.deepEqual(session.state.workspaces, []);
+    session.close();
+    await session.refresh();
+    await session.verify();
+    assert.equal(reads, 1);
+  }
+});
+
 test("comparison labels preserve the saved diagram in all four states", async () => {
   for (const [state, label] of [["current", /matches/], ["changed", /changed/], ["retired", /retired/], ["unavailable", /unavailable/]]) {
     const session = await opened({ compare: async () => ({ savedFingerprint: "saved", state }) });

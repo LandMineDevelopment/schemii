@@ -56,7 +56,7 @@ test("mixed SQLite catalogs keep exact names, declaration spelling and key seman
   assert.deepEqual(catalog, original);
 });
 
-test("explicit targets preserve column order, non-ASCII case and missing dependency identity", () => {
+test("explicit targets preserve column order and only fold ASCII case when resolving names", () => {
   const diagram = snapshotDiagram({ ...catalog, objects: [
     { ...object, foreign_keys: [
       { ...key, target_table: "X.Ö", target_columns: ["B", "a"] }, { ...key, id: 1, target_table: "x.ö" },
@@ -64,8 +64,50 @@ test("explicit targets preserve column order, non-ASCII case and missing depende
   ] });
   assert.equal(diagram.relationships[0].targetTable, "x.Ö");
   assert.deepEqual(diagram.relationships[0].targetColumns, ["b", "A"]);
-  assert.equal(diagram.relationships[1].targetTable, "x.ö");
-  assert.deepEqual(diagram.relationships[1].targetColumns, []);
+  assert.equal(diagram.relationships.length, 1);
+  assert.equal(diagram.objects[0].object.foreign_keys[1].target_table, "x.ö");
+});
+
+test("unresolved keys stay inspectable with warnings and never route to the first available column", t => {
+  const get = fixture(t);
+  const source = { ...object, foreign_keys: [
+    key,
+    { ...key, id: 1, target_table: "missing" },
+    { ...key, id: 2, target_table: "no_pk" },
+    { ...key, id: 3, target_columns: ["Y", "no_such_column"] },
+    { ...key, id: 4, source_columns: ["missing_source", "B"] },
+    { ...key, id: 5, source_columns: ["A"] },
+    { ...key, id: 6, target_table: "display", target_columns: ["x", "y"] },
+    { ...key, id: 7, target_table: "unavailable", target_columns: ["x", "y"] },
+  ] };
+  const native = { ...catalog, objects: [source, catalog.objects[0],
+    { kind: "table", name: "no_pk", columns: [column("x"), column("y")] },
+    { kind: "view", name: "display", columns: [column("x"), column("y")] },
+    { kind: "table", name: "unavailable", columns: null },
+  ] };
+  const original = structuredClone(native);
+  const projection = snapshotDiagram(native);
+  assert.deepEqual(projection.relationships.map(edge => edge.name), ["FK 0"]);
+  assert.deepEqual(projection.relationships[0].targetColumns, ["Y", "x.y"]);
+  assert.deepEqual(native, original);
+  const details = get("snapshot-details");
+  renderSnapshotObject(details, projection.objects[0].object);
+  const text = details.textContent;
+  assert.match(text, /Protected constraint/);
+  for (let id = 1; id <= 7; id++) assert.ok(text.includes(`Foreign key ${id} is not drawn`));
+  assert.doesNotMatch(text, /Foreign key 0 is not drawn/);
+  for (const name of ["missing_source", "no_such_column", "no_pk", "Implicit primary key"]) assert.ok(text.includes(name));
+  assert.equal(details.querySelectorAll("pre")[0].textContent, object.sql);
+});
+
+test("quoted empty identifiers, dots and whitespace remain valid explicit endpoints without a primary key", () => {
+  const source = { ...object, foreign_keys: [{ ...key, target_table: "", target_columns: ["", " a.b "] }] };
+  const diagram = snapshotDiagram({ ...catalog, objects: [
+    source, { kind: "table", name: "", columns: [column(""), column(" A.b ")] },
+  ] });
+  assert.equal(diagram.relationships.length, 1);
+  assert.equal(diagram.relationships[0].targetTable, "");
+  assert.deepEqual(diagram.relationships[0].targetColumns, ["", " A.b "]);
 });
 
 // A small event/DOM surface for the real shared canvas, explorer and dock.
@@ -144,6 +186,99 @@ test("native inspector renders protected SQL as text with source flags, auxiliar
 });
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+for (const event of ["schemii:sessionchange", "schemii:logout"]) {
+  test(`${event} clears a dirty diagram and pending protected request even if the page stays open`, async t => {
+    const get = fixture(t);
+    const workspace = { id: "saved_1", revision: 4, name: "Library", connectionId: "sqlite_a", connectionRevision: 3,
+      generation: "10", fingerprint: catalog.fingerprint, access: "granted" };
+    const data = { workspace, tables: [], catalog };
+    let pending, signal, confirmations = 0, requests = 0;
+    t.mock.method(globalThis, "fetch", async (path, options) => {
+      requests++;
+      if (path.endsWith("snapshot-workspaces")) return Response.json({ enabled: true, profiles: [], workspaces: [workspace] });
+      if (options.method === "PUT") {
+        signal = options.signal;
+        return new Promise(resolve => { pending = resolve; });
+      }
+      return Response.json(data);
+    });
+    const manager = bindSnapshotWorkspaces({
+      openDialog(dialog) { dialog.open = true; }, askConfirmation() { confirmations++; },
+    });
+    get("workspaces-dialog").open = true;
+    await manager.refresh();
+    get("open-snapshots").click();
+    await settle();
+    get("snapshot-list").querySelectorAll("button")[0].click();
+    await settle();
+    get("snapshot-table-search").value = child;
+    get("snapshot-cards").children[1].dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowRight" }));
+    assert.ok(get("snapshot-details").textContent.includes(object.sql));
+    assert.equal(manager.hasDraft, true);
+    get("snapshot-save").click();
+    const before = requests;
+    t.after(() => pending?.(Response.json(data)));
+    assert.equal(signal.aborted, false);
+    window.dispatchEvent(new Event(event));
+    assert.equal(manager.hasDraft, false);
+    assert.equal(manager.isOpen, false);
+    assert.equal(signal.aborted, true);
+    assert.equal(confirmations, 0);
+    assert.equal(get("snapshot-table-search").value, "");
+    for (const id of ["snapshot-details", "snapshot-object", "snapshot-kind", "snapshot-lines", "snapshot-cards"]) {
+      assert.equal(get(id).textContent, "");
+      assert.equal(get(id).childElementCount, 0);
+    }
+    pending(Response.json(data));
+    get("snapshot-dialog").dispatchEvent(new Event("close"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await manager.refresh();
+    get("open-snapshots").click();
+    await settle();
+    assert.equal(requests, before);
+    assert.equal(get("open-snapshots").hidden, true);
+    assert.equal(get("snapshot-cards").childElementCount, 0);
+    for (const id of ["snapshot-title", "snapshot-list", "snapshot-table-matches", "snapshot-details"]) {
+      assert.doesNotMatch(get(id).textContent, /Library|order.detail|CREATE TABLE/);
+    }
+  });
+}
+
+test("session loss dismisses only a snapshot-owned confirmation and invalidates its callback", async t => {
+  const get = fixture(t);
+  const item = { id: "saved_1", revision: 4, access: "revoked" };
+  const confirm = get("confirm-dialog");
+  const message = get("confirm-message");
+  let callback;
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+    enabled: false, profiles: [], workspaces: [item],
+  }));
+  const manager = bindSnapshotWorkspaces({
+    openDialog(dialog) { dialog.open = true; },
+    askConfirmation(options) {
+      confirm.open = true;
+      message.textContent = options.message;
+      callback = options.callback;
+    },
+  });
+  await manager.refresh();
+  get("open-snapshots").click();
+  await settle();
+  get("snapshot-list").querySelectorAll("button")[0].click();
+  assert.match(message.textContent, /saved_1/);
+  window.dispatchEvent(new Event("schemii:sessionchange"));
+  assert.equal(confirm.open, false);
+  assert.equal(message.textContent, "");
+  assert.equal(get("snapshot-list").childElementCount, 0);
+  message.textContent = "Unrelated confirmation";
+  confirm.open = true;
+  window.dispatchEvent(new Event("schemii:logout"));
+  await callback();
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(confirm.open, true);
+  assert.equal(message.textContent, "Unrelated confirmation");
+});
 
 test("real dialog bindings restore exact layouts, draw identity-like names, move cards by keyboard, gate exit and erase revoked details", async t => {
   const get = fixture(t);

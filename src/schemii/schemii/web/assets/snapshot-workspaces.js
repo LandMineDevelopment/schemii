@@ -56,6 +56,7 @@ export function createSnapshotSession(api, render) {
   const requests = createLatestRequestController();
   let state = initialState();
   let verifyOnFinish = false;
+  let ended = false;
 
   function update(patch) {
     state = { ...state, ...patch };
@@ -105,6 +106,7 @@ export function createSnapshotSession(api, render) {
   }
 
   function refresh() {
+    if (ended) return;
     reset();
     return run("list", api.list, result => update(inventory(result)));
   }
@@ -179,6 +181,11 @@ export function createSnapshotSession(api, render) {
 
   return {
     refresh, open, verify, compare, save, remove, close: () => reset(),
+    end() {
+      ended = true;
+      reset();
+    },
+    get ended() { return ended; },
     get state() { return state; },
     move() {
       if (state.view && !state.dirty && !state.blocked && state.busy !== "save") update({ dirty: true, notice: "" });
@@ -259,13 +266,31 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
   const dialog = get("dialog");
   const list = get("list");
   let diagram = null;
+  let clearConfirmation = null;
   const session = createSnapshotSession(snapshotApi, render);
+
+  function confirmSnapshot(options) {
+    function clear() {
+      if (clearConfirmation !== clear) return;
+      clearConfirmation = null;
+      document.getElementById("confirm-message").textContent = "";
+    }
+    askConfirmation({
+      ...options, onCancel: clear,
+      callback() {
+        if (clearConfirmation !== clear) return;
+        clear();
+        return options.callback();
+      },
+    });
+    clearConfirmation = clear;
+  }
 
   function render(state) {
     const { view, busy, blocked } = state;
     const visible = view && !blocked && busy !== "verify";
     const available = state.profiles.length || state.workspaces.length;
-    entry.hidden = !dialog.open && !available && !state.notice;
+    entry.hidden = session.ended || (!dialog.open && !available && !state.notice);
     dialog.classList.toggle("has-diagram", Boolean(view));
     get("title").textContent = visible ? `${view.workspace.name} · Generation ${view.workspace.generation}` : "Snapshots";
     get("status").textContent = snapshotStatus(state);
@@ -280,7 +305,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
     get("diagram").hidden = !visible;
     list.hidden = Boolean(view);
     list.inert = Boolean(busy);
-    if (dialog.open && !view && !blocked) renderList(list, state, session, askConfirmation);
+    if (dialog.open && !session.ended && !view && !blocked) renderList(list, state, session, confirmSnapshot);
     else replace(list);
     if (visible && !diagram) diagram = createSnapshotDiagram(session.move);
     if (!view || visible) diagram?.show(view);
@@ -290,7 +315,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
   function leave(action) {
     if (get("close").disabled) return;
     if (!session.state.dirty) return action();
-    askConfirmation({
+    confirmSnapshot({
       title: "Discard unsaved layout?", message: "Your unsaved card positions will be lost. The saved diagram stays intact.",
       label: "Discard layout", cancelLabel: "Keep editing", callback: action,
     });
@@ -300,8 +325,22 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
     leave(() => dialog.close());
   }
 
+  function endSession() {
+    if (session.ended) return;
+    // An unrelated draft can veto the page reload. Purge synchronously,
+    // before the native close event or any late response can refresh the list.
+    session.end();
+    if (clearConfirmation) {
+      clearConfirmation();
+      document.getElementById("confirm-dialog").close();
+    }
+    if (dialog.open) dialog.close();
+  }
+
+  window.addEventListener("schemii:sessionchange", endSession);
+  window.addEventListener("schemii:logout", endSession);
   entry.addEventListener("click", () => {
-    if (dialog.open) return;
+    if (dialog.open || session.ended) return;
     openDialog(dialog);
     session.refresh();
   });
