@@ -602,6 +602,107 @@ def test_report_delivery_rechecks_viewer_and_closes_result(
     assert report.calls[0][2]["operation"] == Op.REPORT_READ
 
 
+@pytest.mark.parametrize(
+    ("operation", "outage"),
+    [
+        ("execute_tile", "revoked"),
+        ("drill_tile", "receipt"),
+        ("parameter_values", "receipt_and_cancel"),
+    ],
+)
+def test_assistant_report_retires_only_its_unidentified_result(
+    monkeypatch, report, operation, outage
+):
+    from test_console import RetainedReadGateway
+    from schemii.common.query_executions.errors import ConsoleServiceError
+    from schemii.schemii.console.repository import (
+        ConsoleStorageUnavailableError,
+        InMemoryConsoleRepository,
+    )
+    from schemii.schemii.console.service import ConsoleService
+
+    owner = "author" if operation == "drill_tile" else "viewer"
+    report.state["actor"] = owner
+    gateway = RetainedReadGateway()
+    repository = InMemoryConsoleRepository()
+    console = report.services.console = ConsoleService(
+        repository=repository,
+        connection_access=report.services.connections.for_product("schemii"),
+        postgres=gateway,
+        workspaces=None,
+    )
+    scope = reports.authorize(
+        report.services, owner, report.dashboard.id, report.request
+    )
+    model = scope.services.models.get(owner, report.dashboard.model_id)
+    monkeypatch.setattr(
+        reports, "tile_plan", lambda *a, **kw: (model, {"sql": "SELECT 7"})
+    )
+    args = {"tileId": "tile-1"}
+    if operation == "drill_tile":
+        args["selection"] = {"dimensions": [], "measureIndex": 0}
+    elif operation == "parameter_values":
+        args = {
+            "scopeId": "region",
+            "alternativeId": "region_one",
+            "parameterId": "region_value",
+        }
+
+    peer = scope.services.console.reserve_read_target(
+        owner,
+        connection_id=model.connection_id,
+        database=model.database,
+        namespace=model.namespace,
+        console_id="con_" + "a" * 32,
+        statements=["SELECT 1"],
+        protect_result=True,
+    )
+    scope.services.console.run(owner, peer.id)
+    (peer_result,) = console.get_owned(owner, peer.id).results
+    run = console.run
+    get_receipt = repository.get_receipt
+    failure = ConsoleStorageUnavailableError("controlled receipt outage")
+
+    def unavailable(*args):
+        if outage == "receipt":
+            monkeypatch.setattr(repository, "get_receipt", get_receipt)
+        raise failure
+
+    def run_then_interrupt(actor, execution_id, **kwargs):
+        run(actor, execution_id, **kwargs)
+        assert execution_id in console._active_read_sessions
+        if outage == "revoked":
+            report.state["grant"] = False
+        else:
+            monkeypatch.setattr(repository, "get_receipt", unavailable)
+
+    monkeypatch.setattr(console, "run", run_then_interrupt)
+    try:
+        expected = ConsoleServiceError if outage == "receipt" else ApiProblem
+        with pytest.raises(expected) as caught:
+            reports.execute_action(
+                scope,
+                owner,
+                report.dashboard.id,
+                {"operation": operation, "args": args},
+            )
+        if outage == "revoked":
+            assert caught.value.code == "report_access_revoked"
+        elif outage == "receipt":
+            assert caught.value.__cause__ is failure
+        else:
+            assert caught.value.code == "report_parameter_lookup_failed"
+            assert caught.value.status_code == 503
+        assert [s.cancelled.is_set() for s in gateway.sessions] == [False, True]
+        assert [s.closed for s in gateway.sessions] == [False, True]
+        assert list(console._active_read_sessions) == [peer.id]
+        assert list(console._transient_results) == [peer_result.id]
+        assert console._protected_results == {peer.id: owner}
+        assert not console._result_cursors
+    finally:
+        console.close()
+
+
 def test_workspace_changed_in_queue_never_reaches_provider(monkeypatch):
     from test_schemii_managed_background_connections import _application
 

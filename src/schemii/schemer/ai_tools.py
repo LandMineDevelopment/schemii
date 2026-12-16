@@ -316,8 +316,10 @@ def _sample_plan(bundle, model, plan, *, lookup=False):
         expected=binding, console_id="con_" + secrets.token_hex(16), statements=[plan["sql"]],
         protect_result=True, **options)
     result_id = None
+    run_started = False
     try:
         _report_target(bundle, expected=binding)
+        run_started = True
         services.console.run(owner, receipt.id, **options)
         _report_target(bundle, expected=binding)
         execution = services.console.get_owned(owner, receipt.id)
@@ -345,7 +347,13 @@ def _sample_plan(bundle, model, plan, *, lookup=False):
         if result_id:
             services.console.close_result(owner, None, receipt.id, result_id)
         else:
-            services.console.cancel(owner, None, receipt.id)
+            try:
+                services.console.cancel(owner, None, receipt.id)
+            finally:
+                # The synchronous run may have published a cursor before we
+                # could read its ID. Cancellation alone only interrupts it.
+                if run_started:
+                    services.console.retire_read_target(owner, receipt.id)
 
 
 def _run_parameter_values(bundle, args):
