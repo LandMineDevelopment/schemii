@@ -151,7 +151,7 @@ def execute(chat_id: str, proposal_id: str, body: SchemiiProposalExecutionCreate
         _resume(service, principal.user_id, chat_id, tasks)
         # Resuming may have waited on another approval after the action finished.
         if checks:
-            return result if checks[0]() else historical_operation(result, authorized=False)
+            return result if checks[0](delivery=True) else historical_operation(result, authorized=False)
         return historical_operation(result)
 
 

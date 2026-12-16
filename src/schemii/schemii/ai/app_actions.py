@@ -26,6 +26,7 @@ from schemii.common.connections.models import PostgresConnectionCreate, Postgres
 from schemii.schemii.workspaces import routes as workspaces
 from schemii.schemii.designs import routes as designs
 from schemii.schemii.console import routes as console
+from .source_decision import current_targets
 
 
 @dataclass(frozen=True)
@@ -100,13 +101,8 @@ def _inventories(services, owner, names):
         with connections.discovery_errors():
             access = services.connections.for_product("schemii")
             visible = access.list(owner)
-            # The picker can wait after reading grants or profile revisions.
-            # Check both in bulk. Only keep unchanged members of its selection.
-            owners = tuple(sorted({owner, *(p.owner_id for p in visible if p.owner_id)}))
-            snapshot = services.connections.metadata_snapshot(owners)
-            current = {p.id: p for p in access.list_from_snapshot(owner, None, snapshot)}
         for profile in visible:
-            if profile != current.get(profile.id) or ("list_connections" not in names and profile.id not in needed):
+            if "list_connections" not in names and profile.id not in needed:
                 continue
             try:
                 with connections.discovery_errors():
@@ -116,12 +112,17 @@ def _inventories(services, owner, names):
             except ApiProblem:
                 continue
             profiles[profile.id] = profile
-            sources[profile.id] = (fingerprint(binding), profile.created_at.isoformat())
+            sources[profile.id] = binding
 
-    def selection(name, value, identities):
+    def selection(name, value, selected):
+        # Keep the durable review digest stable. Only the delivery decision
+        # needs the per-profile evidence, including recreations under one ID.
+        targets = {binding: profiles[key].created_at for key, binding in selected.items()}
+        identities = {binding.identity.profile_id: (fingerprint(binding), created.isoformat())
+                      for binding, created in targets.items()}
         summary = value.model_dump(mode="json", by_alias=True)
         encoded = json.dumps([owner, identities, summary], sort_keys=True, separators=(",", ":")).encode()
-        return InventoryBinding(name, sha256(encoded).hexdigest()), summary
+        return InventoryBinding(name, sha256(encoded).hexdigest()), summary, targets
 
     if "list_connections" in names:
         value = connections.ConnectionListResponse(connections=list(profiles.values()))
@@ -142,19 +143,21 @@ def _inventories(services, owner, names):
 def inventory(services, owner, name, *, expected=None):
     if name not in INVENTORIES:
         raise ValueError("Unknown inventory")
-    current, summary = next(_inventories(services, owner, {name}))
-    if expected is not None and expected != current:
+    current, summary, targets = next(_inventories(services, owner, {name}))
+    if ((expected is not None and expected != current)
+            or not targets.items() <= current_targets(services.connections, owner, targets).items()):
         raise ApiProblem(409, "target_changed", "The visible inventory changed. Request a fresh list.")
     return current, summary
 
 
-def current_inventories(services, owner, bindings):
-    """A second picker wait must not invalidate the first list in the same response."""
+def inventory_targets(services, owner, bindings):
+    """Defer the final decision until all other sources on the page are known."""
     try:
         names = {item.operation for item in bindings}
-        return {binding for binding, _ in _inventories(services, owner, names)}
+        return {binding: targets for binding, _, targets in _inventories(services, owner, names)
+                if binding in bindings}
     except ApiProblem:
-        return set()
+        return {}
 
 
 def _public_connection_body(model):

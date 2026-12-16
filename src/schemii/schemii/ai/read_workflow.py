@@ -7,10 +7,12 @@ import time
 from types import SimpleNamespace
 
 from schemii.common.ai.pi import PiError, PiReply
+from schemii.common.ai.targets import fingerprint
 from schemii.common.ai.context import bounded_tool_receipt, compact_tool_context, context_size, final_response_system, final_response_messages
 from schemii.common.ai.limits import record_ai_limit
 from schemii.schemii.ai.action_policy import ActionReference, REVIEWED_ACTIONS, operation_receipt, requires_approval
-from schemii.schemii.ai.app_actions import INVENTORIES, InventoryBinding, current_inventories
+from schemii.schemii.ai.app_actions import INVENTORIES, InventoryBinding
+from schemii.schemii.ai.source_decision import DIRECT_OPERATIONS, LiveSource
 from schemii.schemii.ai.repository import AiNotFoundError
 from schemii.schemii.ai.tools import (
     DIRECT_TOOLS, permission_label, proposal_tool_arguments, tool_definitions,
@@ -65,19 +67,21 @@ def _raw_acknowledgement(operation):
 
 
 def run_read_workflow(service, owner, chat, turn, system, prompt,
-                      on_text, is_authorized, record_stage, *, sources=None):
+                      on_text, is_authorized, record_stage, *, sources=None, primary=None, state=None):
     """Execute authorized product actions, or pause with only reference IDs persisted.
 
     Approval resumes the pending native tool calls with completed results. Only
     call IDs and references are persisted; arguments come from saved proposals.
     """
     repository, policy = service.repository, service.policy
-    state = repository.continuation(owner, chat.id, turn.id) or {}
+    if state is None:
+        state = repository.continuation(owner, chat.id, turn.id) or {}
     rounds = state.get("toolRounds", 0)
     used_operations = list(dict.fromkeys(state.get("usedOperationIds", [])))
     used_runs = list(dict.fromkeys(state.get("usedRunIds", [])))
     pending = []
     delivery_checks = []
+    reviewed_bindings = {}
     if sources is None:
         sources = set()
     pending_calls = state.get("pendingCalls", [])
@@ -93,15 +97,29 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
         if isinstance(binding, InventoryBinding):
             sources.add(binding)
         else:
-            sources.add(ActionReference(proposal.id, proposal.digest))
+            reference = ActionReference(proposal.id, proposal.digest)
+            sources.add(reference)
+            reviewed_bindings[reference] = binding
             delivery_checks.append(allowed)
 
     def delivery_authorized():
         # A provider request may carry several earlier results, including ones
         # from other workspaces. Keep checking those through the final round.
-        inventories = {item for item in sources if isinstance(item, InventoryBinding)}
-        return (is_authorized() and all(allowed() for allowed in delivery_checks)
-                and (not inventories or inventories <= current_inventories(service.services, owner, inventories)))
+        if not is_authorized() or not all(allowed() for allowed in delivery_checks):
+            return False
+        # Automatic and resumed operations just rechecked their guards. Include
+        # those bindings in the same final read without refetching proposals.
+        required = {reviewed_bindings.get(source, source) for source in sources}
+        return ((not required and primary is None)
+                or service._delivery_allowed(owner, chat.id, required, primary))
+
+    def direct_result(name, arguments):
+        if primary is not None and name in DIRECT_OPERATIONS:
+            result = service._read_tool_result(owner, chat.id, name, arguments, turn.id, expected=primary)
+            sources.add(LiveSource(primary, name))
+        else:
+            result = service._read_tool_result(owner, chat.id, name, arguments, turn.id)
+        return observe(result)
 
     def check(authorized=is_authorized):
         if not authorized():
@@ -160,7 +178,8 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                         operation = operation.model_copy(update={"result_summary": summary})
                 elif saved is not None:
                     allowed = partial(service._can_resume_action, owner, chat, proposal, saved, operation)
-                    if allowed(sources=sources):
+                    if allowed(targets=reviewed_bindings):
+                        sources.update(reviewed_bindings)
                         action = saved
                         delivery_checks.append(allowed)
             if operation and action is None:
@@ -206,12 +225,15 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
 
     def pause():
         check()
-        repository.save_continuation(owner, chat.id, turn.id, {
+        continuation = {
             "pendingProposalIds": list(dict.fromkeys(pending)),
             "usedOperationIds": used_operations, "toolRounds": rounds,
             "usedRunIds": used_runs,
             "pendingCalls": pending_calls, "providerMessage": provider_message,
-        })
+        }
+        if primary is not None and any(isinstance(item, LiveSource) for item in sources):
+            continuation["liveTarget"] = fingerprint(primary)
+        repository.save_continuation(owner, chat.id, turn.id, continuation)
         repository.pause_turn(owner, chat.id, turn.id)
         record_stage("approval", "running", "Waiting for action approval")
         return ReadWorkflowReply(PiReply("", ()), paused=True, used_rows=used_rows, rerun=rerun)
@@ -259,7 +281,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                 arguments = call.get("request", {})
                 if tool_enabled(name, chat.capabilities, arguments):
                     check()
-                    result = observe(service._read_tool_result(owner, chat.id, name, arguments, turn.id))
+                    result = direct_result(name, arguments)
                 else:
                     result = {"error": "permission_denied", "requiredPermission": tool_permission_label(name, arguments),
                               "message": "Permission changed. Enable this permission in Assistant settings to inspect again."}
@@ -296,7 +318,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
         if len(encoded.encode()) > policy.context_bytes:
             limit("ai_tool_context_limit", "The combined query results exceed the assistant context limit. Request fewer rows or aggregate the queries.")
         rounds += 1
-        if delivery_checks or sources:
+        if delivery_checks or sources or primary is not None:
             check(delivery_authorized)
         reply = service.runtime.run(owner, turn.id, chat.provider_id, chat.model_id,
                                     request_system, prompt, tools,
@@ -342,7 +364,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                     elif name in DIRECT_TOOLS:
                         model = DIRECT_TOOLS[name][1]
                         request = model.model_validate(arguments).model_dump(by_alias=True) if model else {}
-                        result = observe(service._read_tool_result(owner, chat.id, name, request, turn.id))
+                        result = direct_result(name, request)
                         # Typed inspection parameters only; never persist their response.
                         call_ref["request"] = request
                     elif name in {"schemii_list_read_runs", "schemii_get_read_results"}:
