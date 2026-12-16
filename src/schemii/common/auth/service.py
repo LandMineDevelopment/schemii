@@ -49,6 +49,16 @@ def direct_role_id(user_id):
     return DIRECT_ROLE_PREFIX + user_id
 
 
+def account_grants(state, user_id, memberships):
+    """Use the same editable grants for account listings and optimistic checks."""
+    direct = state['roles'].get(direct_role_id(user_id))
+    return {
+        'role_ids': [role['id'] for role in memberships if role['id'] != PROVISIONER_ROLE_ID
+                     and not role['id'].startswith(DIRECT_ROLE_PREFIX)],
+        'direct_access': {key: direct[key] if direct else [] for key in ('capabilities', 'connections', 'dashboards')},
+    }
+
+
 def assign_direct_access(state, user_id, username, access):
     """Reuse the role authorization path for permissions assigned to one person."""
     role_id = direct_role_id(user_id)
@@ -82,6 +92,19 @@ def role_rights(role):
             if grant[permission]:
                 rights.add((permission, *key))
     return frozenset(rights)
+
+
+def _check_expected_account(state, user_id, expected):
+    if expected is None:
+        return
+    user = state['users'].get(user_id)
+    memberships = (role for role in state['roles'].values() if user_id in role['user_ids'])
+    grants = account_grants(state, user_id, memberships)
+    if (user is None or user['display_name'] != expected.display_name
+            or user['is_admin'] != expected.is_admin or user['disabled'] != expected.disabled
+            or set(grants['role_ids']) != set(expected.role_ids)
+            or role_rights(grants['direct_access']) != role_rights(expected.direct_access.model_dump())):
+        raise HTTPException(409, 'Account changed. Reload the account and try again.')
 
 
 def _reduces_direct_access(state, user_id, data, direct_access):
@@ -316,12 +339,15 @@ class AuthService:
         return dict(enabled=True, **sessions.session_status(self.store, token))
 
     def review_account_grants(self, user_id, data, direct_access, budget=None):
-        """Detach only the roles that require probes before taking the identity write lock."""
+        """Reject stale selections before probing targets that may no longer exist."""
         snapshots = bool(direct_access and has_snapshots(direct_access))
         can_reduce = user_id is not None and snapshots
-        if not data.role_ids and not can_reduce:
+        expected = getattr(data, 'expected', None)
+        precheck = expected and direct_access and direct_access['connections']
+        if not data.role_ids and not can_reduce and not precheck:
             return AccountGrantReview(budget=budget if snapshots else None), []
         with self.store.transaction() as state:
+            _check_expected_account(state, user_id, expected)
             selected = _selected_roles(state, data.role_ids or [])
             memberships = _snapshot_memberships(selected, user_id)
             reduction = can_reduce and _reduces_direct_access(state, user_id, data, direct_access)
@@ -384,12 +410,12 @@ class AuthService:
 
     def update_user(self, user_id, data, actor, *, review=None):
         review = review or AccountGrantReview()
-        updates = data.model_dump(exclude_unset=True)
-        role_ids = updates.pop('role_ids', None)
-        updates.pop('direct_access', None)
+        updates = data.model_dump(exclude_unset=True, exclude={'expected', 'role_ids', 'direct_access'})
+        role_ids = data.role_ids
         direct_access = data.direct_access.model_dump() if data.direct_access is not None else None
         if 'password' in updates: updates['password_hash'] = password_hash(updates.pop('password'))
         with grant_transaction(self.store, review.budget) as state:
+            _check_expected_account(state, user_id, data.expected)
             user = state['users'].get(user_id)
             if user is None: raise HTTPException(404,'Account not found')
             review.check_account(state, actor, direct_access, user_id, data)
