@@ -235,8 +235,11 @@ class _ReadResponse(Response):
                     "snapshot_limit",
                     "snapshot_invalid",
                 }:
-                    # The reader deliberately hides grant failures. Distinguish
-                    # lost access from rejected SQL before advising the editor.
+                    # A later regrant cannot turn an observed loss into a SQL error.
+                    if error.code == "snapshot_denied" and self.service.access_lost:
+                        raise WorkspaceNotFoundError(
+                            "Snapshot workspace was not found"
+                        ) from None
                     self.service.guard()
                     if error.code == "snapshot_stale":
                         if self.service.operation is not None:

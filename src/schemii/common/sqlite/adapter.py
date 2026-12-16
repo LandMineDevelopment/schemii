@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
@@ -18,12 +19,14 @@ from schemii.common.connections.models import (
     ManagedSnapshotProfile,
     ResolvedManagedSnapshot,
 )
-from schemii.common.connections.operations import TargetBinding
+from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 
 if TYPE_CHECKING:
     from .catalog import SQLiteCatalog
     from .reader import ReadBudget, ReadResult, SnapshotReader
+
+_CheckScope = Callable[[], AbstractContextManager[object]]
 
 
 @dataclass(frozen=True)
@@ -135,23 +138,28 @@ class SQLiteAdapter:
             cancel=self._runtime.budget.cancel,
         )
 
-    def _read_check(self, guard: Callable[[], None]) -> Callable[[], TargetBinding]:
+    def _read_check(
+        self, guard: Callable[[], None], check_scope: _CheckScope
+    ) -> Callable[[], TargetBinding]:
         def check() -> TargetBinding:
-            binding = self._runtime.check()
-            if binding.product != "schemii" or binding.identity != self.identity:
-                raise ConnectionTargetForbiddenError(
-                    "The requested operation is not authorized.",
-                    code="target_operation_forbidden",
-                )
-            # Revalidate the requesting session and original workspace at the
-            # reader's own admission, transaction and delivery checkpoints.
-            guard()
-            return binding
+            # Let the owner observe loss at every native checkpoint, before
+            # the reader strips diagnostics and before a later regrant.
+            with check_scope():
+                binding = self._runtime.check()
+                if binding.product != "schemii" or binding.identity != self.identity:
+                    raise TargetChangedError()
+                guard()
+                return binding
 
         return check
 
     def browse(
-        self, catalog: SQLiteCatalog, table: str, *, guard: Callable[[], None]
+        self,
+        catalog: SQLiteCatalog,
+        table: str,
+        *,
+        guard: Callable[[], None],
+        check_scope: _CheckScope = nullcontext,
     ) -> tuple[ReadResult, bool, bool]:
         from .browse import compile_browse
         from .reader import SnapshotReadError
@@ -161,7 +169,7 @@ class SQLiteAdapter:
             raise SnapshotReadError("snapshot_stale")
         plan = compile_browse(catalog, table)
         result = self._runtime.reader.read(
-            self._read_check(guard),
+            self._read_check(guard, check_scope),
             plan.sql,
             plan.parameters,
             expected_sha256=self._target.sha256,
@@ -170,10 +178,16 @@ class SQLiteAdapter:
         )
         return result, plan.possibly_incomplete(result), plan.stable_key
 
-    def query(self, sql: str, *, guard: Callable[[], None]) -> ReadResult:
+    def query(
+        self,
+        sql: str,
+        *,
+        guard: Callable[[], None],
+        check_scope: _CheckScope = nullcontext,
+    ) -> ReadResult:
         self._require_operation(TargetOperation.CONSOLE_READ)
         return self._runtime.reader.read(
-            self._read_check(guard),
+            self._read_check(guard, check_scope),
             sql,
             (),
             expected_sha256=self._target.sha256,

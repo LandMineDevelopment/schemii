@@ -74,7 +74,9 @@ class SnapshotReadService:
         self, budget: ReadBudget | None = None
     ) -> Iterator[Callable[[TargetBinding], None]]:
         """Act on definitive loss before reader callbacks sanitize exceptions."""
-        binding = None
+        # Native checks use the admitted scope even when the runtime grant
+        # lookup fails before the workspace guard can observe a binding.
+        binding = self.scope.binding if self.scope is not None else None
 
         def observe(saved: TargetBinding) -> None:
             nonlocal binding
@@ -92,6 +94,8 @@ class SnapshotReadService:
         except ConnectionNotFoundError:
             self._retire(binding)
             raise
+        except (BackendUnavailableError, MetadataStorageUnavailableError):
+            raise SnapshotReadError("snapshot_unavailable") from None
         except (SnapshotError, SnapshotReadError) as error:
             if error.code == "snapshot_stale":
                 self._retire(binding)
@@ -119,11 +123,8 @@ class SnapshotReadService:
 
     def check(self, operation: TargetOperation, budget: ReadBudget) -> ReadScope:
         self.operation = operation
-        try:
-            with self._access(budget) as observe:
-                return self._check(operation, budget, observe)
-        except (BackendUnavailableError, MetadataStorageUnavailableError):
-            raise SnapshotReadError("snapshot_unavailable") from None
+        with self._access(budget) as observe:
+            return self._check(operation, budget, observe)
 
     def _check(
         self,
@@ -190,12 +191,10 @@ class SnapshotReadService:
                 with self._access(budget) as observe:
                     return self._run(scope, budget, operation, statement, observe)
             except SnapshotReadError as error:
-                if error.code == "snapshot_denied":
+                if error.code == "snapshot_denied" and not self.access_lost:
                     self.guard(scope)
                     self.rejected_statement = True
                 raise
-            except (BackendUnavailableError, MetadataStorageUnavailableError):
-                raise SnapshotReadError("snapshot_unavailable") from None
 
         return self.reads.execute(
             self.actor,
@@ -247,11 +246,15 @@ class SnapshotReadService:
             guard()
             if operation is TargetOperation.BROWSE_ROWS:
                 result, truncated, stable = target.backend.browse(
-                    catalog, statement, guard=guard
+                    catalog, statement, guard=guard, check_scope=self._access
                 )
                 return RetainedRead(result, truncated=truncated, stable_key=stable)
             if operation is TargetOperation.CONSOLE_READ:
-                return RetainedRead(target.backend.query(statement, guard=guard))
+                return RetainedRead(
+                    target.backend.query(
+                        statement, guard=guard, check_scope=self._access
+                    )
+                )
             raise SnapshotReadError("snapshot_denied")
 
     @contextmanager

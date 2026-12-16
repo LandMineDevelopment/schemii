@@ -18,6 +18,7 @@ from unittest.mock import Mock
 import anyio
 import pytest
 
+from schemii.common.auth.service import direct_role_id
 from schemii.common.backends import TargetOperation as Op
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POOL
 from schemii.common.connections.service import ProductConnectionAccess
@@ -379,12 +380,9 @@ def test_product_denial_retires_only_verified_actor_reads(
     assert admin.get(peer).status_code == 200
 
 
-def test_observed_grant_loss_fences_sibling_exports_after_regrant(
-    admin, api, profile, document, registry, monkeypatch
-):
-    prior, current = _same_grant(api, profile, document)
-    actor = _actor(api)
-    account = f"{_ACCOUNTS}/{actor}"
+def _independent_reads(admin, api, profile):
+    """Same target under a different actor, and another target under this actor."""
+    account = f"{_ACCOUNTS}/{_actor(api)}"
     other = admin.post(
         _ADMIN, json=dict(snapshotId=_OTHER, generation=_GENERATION)
     ).json()
@@ -397,6 +395,16 @@ def test_observed_grant_loss_fences_sibling_exports_after_regrant(
     )
     peer = _run(admin, _open(admin, profile))
     independent = _run(api, _open(api, other))
+    return other, grants, peer, independent
+
+
+def test_observed_grant_loss_fences_sibling_exports_after_regrant(
+    admin, api, profile, document, registry, monkeypatch
+):
+    prior, current = _same_grant(api, profile, document)
+    actor = _actor(api)
+    account = f"{_ACCOUNTS}/{actor}"
+    other, grants, peer, independent = _independent_reads(admin, api, profile)
     sibling = _run(api, prior)
     reservation = _reserve(api, prior)
     urls = [_run(api, current), _run(api, current, table="items")]
@@ -457,6 +465,138 @@ def test_observed_grant_loss_fences_sibling_exports_after_regrant(
     assert _PRIVATE in admin.get(peer).text
     assert "other row" in api.get(independent).text
     assert _PRIVATE in api.get(_run(api, current) + "/export.csv").text
+
+
+@pytest.mark.parametrize("operation", ["query", "browse"])
+@pytest.mark.parametrize(
+    ("stage", "loss"),
+    [(1, "grant"), (3, "replacement"), (5, "grant")],
+    ids=["admission", "pinned", "final"],
+)
+def test_native_loss_retires_siblings_before_the_reader_unwinds(
+    admin, api, profile, document, monkeypatch, operation, stage, loss
+):
+    prior, current = _same_grant(api, profile, document)
+    _, _, peer, independent = _independent_reads(admin, api, profile)
+    sibling = _run(api, prior)
+    pending = _reserve(api, current)
+    url = _reserve(api, current, operation)
+    body = (
+        dict(operation=operation, sql=_SELECT)
+        if operation == "query"
+        else dict(operation=operation, table="items")
+    )
+    role = direct_role_id(_actor(api))
+    store = api.app.state.auth.store
+    formatted, publish, restored, unwind = Event(), Event(), Event(), Event()
+    work = routes._ReadResponse._work
+    authorize = reader._authorize
+    calls = 0
+
+    def delay_export(self, budget):
+        response = work(self, budget)
+        if self.service.publication.export:
+            formatted.set()
+            assert publish.wait(5)
+        return response
+
+    def brief_loss(*args):
+        nonlocal calls
+        calls += 1
+        if calls != stage:
+            return authorize(*args)
+        try:
+            if loss == "replacement":
+                targets = api.app.state.services.connections._snapshot_store()
+                changed = targets.resolve_snapshot(profile["id"]).model_copy(
+                    update={"revision": profile["revision"] + 1}
+                )
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        targets, "resolve_snapshot", Mock(return_value=changed)
+                    )
+                    return authorize(*args)
+            with store.transaction(write=True) as state:
+                grants = state["roles"][role]["connections"]
+                state["roles"][role]["connections"] = [
+                    grant for grant in grants if grant["connection_id"] != profile["id"]
+                ]
+            try:
+                return authorize(*args)
+            finally:
+                with store.transaction(write=True) as state:
+                    state["roles"][role]["connections"] = grants
+        finally:
+            # Publish while authority is restored but the reader has not yet
+            # returned to the service for another metadata guard.
+            restored.set()
+            assert unwind.wait(5)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(routes._ReadResponse, "_work", delay_export)
+        export = pool.submit(api.get, sibling + "/export.csv")
+        try:
+            assert formatted.wait(5)
+            patch.setattr(reader, "_authorize", brief_loss)
+            run = pool.submit(api.post, url + "/run", json=body)
+            assert restored.wait(5)
+            publish.set()
+            csv_response = export.result(timeout=5)
+            reserved = (
+                pending.rsplit("/", 1)[1] in api.app.state.snapshot_reads._handles
+            )
+        finally:
+            publish.set()
+            unwind.set()
+        response = run.result(timeout=5)
+    assert not reserved
+    if loss == "grant":
+        _hidden(response, 404, "workspace_not_found")
+    else:
+        _hidden(response, 409, "target_changed")
+    _hidden(csv_response, 409, "snapshot_cancelled")
+    assert set(api.app.state.snapshot_reads._handles) == {
+        url.rsplit("/", 1)[1] for url in (peer, independent)
+    }
+    assert _PRIVATE in admin.get(peer).text
+    assert "other row" in api.get(independent).text
+    assert _PRIVATE in api.get(_run(api, current)).text
+
+
+def test_transient_native_authorization_failure_does_not_revoke_siblings(
+    api, document, monkeypatch
+):
+    sibling = _run(api, document)
+    pending = _reserve(api, document)
+    url = _reserve(api, document)
+    authorize = reader._authorize
+    targets = api.app.state.services.connections._snapshot_store()
+
+    def outage(*args):
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                targets,
+                "resolve_snapshot",
+                Mock(side_effect=MetadataStorageUnavailableError(_PRIVATE)),
+            )
+            return authorize(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "_authorize", outage)
+        _hidden(
+            api.post(url + "/run", json=dict(operation="query", sql=_SELECT)),
+            503,
+            "snapshot_unavailable",
+        )
+    _hidden(api.get(url), 410)
+    _hidden(
+        api.post(
+            pending + "/run", json=dict(operation="query", sql="SELECT * FROM hidden")
+        ),
+        422,
+        "snapshot_denied",
+    )
+    assert _PRIVATE in api.get(sibling + "/export.csv").text
 
 
 @pytest.mark.parametrize("change", ["missing", "different_catalog"])
