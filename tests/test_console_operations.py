@@ -1,6 +1,8 @@
 """Console operations bind to the exact authorized source until final delivery."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +16,7 @@ from schemii.common.postgres.console.models import (
     ConsoleTransactionCommand,
     ConsoleTransactionCreate,
 )
+from schemii.common.postgres.errors import PostgresConsoleCancelledError
 from schemii.common.query_executions.errors import ConsoleServiceError
 from tests.test_console import (
     RetainedReadGateway,
@@ -166,6 +169,124 @@ def test_report_scope_cannot_be_replaced_with_an_author_grant(operation):
     assert not postgres.executed
     with pytest.raises(ConsoleServiceError, match="authorized report"):
         console.read_owned(OWNER, receipt.id, author)
+
+
+@pytest.mark.parametrize(
+    ("change", "denial"),
+    [
+        ("unchanged", None),
+        ("grant", "console_connection_revoked"),
+        ("generation", "console_target_changed"),
+        ("explain", "target_operation_unsupported"),
+        ("shutdown", "console_result_replay_required"),
+        ("during_monitor", "console_connection_revoked"),
+    ],
+)
+def test_active_monitor_checks_after_control_wait_and_before_delivery(
+    monkeypatch, change, denial
+):
+    app, auth, profile, _, _ = _application()
+    console = app.state.services.console
+    gateway = RetainedReadGateway()
+    console._postgres = gateway
+
+    def reserve(letter, statements):
+        return console.reserve_read_target(
+            "reader",
+            connection_id=profile.id,
+            database="reports",
+            namespace="qa",
+            console_id="con_" + letter * 32,
+            statements=statements,
+            protect_result=True,
+        )
+
+    peer = reserve("a", ["SELECT 1"])
+    console.run("reader", peer.id)
+    (peer_session,) = gateway.sessions
+    receipt = reserve("b", ["SELECT 1", "EXPLAIN SELECT 2"])
+    started, waiting, cancelled = Event(), Event(), Event()
+    monitored = []
+
+    def execute(*args, on_started, **kwargs):
+        assert on_started(1234)
+        started.set()
+        assert cancelled.wait(5)
+        raise PostgresConsoleCancelledError()
+
+    def cancel(target, pid):
+        assert target.id == profile.id and pid == 1234
+        cancelled.set()
+
+    def revoke():
+        with auth.store.transaction(write=True) as state:
+            state["roles"]["readers"]["connections"] = []
+
+    def monitor(target, pid, *, started_before):
+        monitored.append((target.id, pid))
+        if change == "during_monitor":
+            revoke()
+        return {"monitoringAvailable": True, "databaseState": "active"}
+
+    gateway.open_console_read_session = execute
+    gateway.cancel_console = cancel
+    gateway.console_activity = monitor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        worker = pool.submit(console.run, "reader", receipt.id)
+        assert started.wait(2)
+        active = console._active_targets[receipt.id]
+        lock = active.control_lock
+
+        class ObservedLock:
+            def __enter__(self):
+                if not lock.acquire(blocking=False):
+                    waiting.set()
+                    assert lock.acquire(timeout=2)
+
+            def __exit__(self, *args):
+                lock.release()
+
+        active.control_lock = ObservedLock()
+        try:
+            with lock:
+                poll = pool.submit(console.activity, "reader", receipt.id)
+                assert waiting.wait(2)
+                if change == "grant":
+                    revoke()
+                elif change == "generation":
+                    replace_resource(SimpleNamespace(app=app))
+                elif change == "explain":
+                    monkeypatch.setattr(
+                        PostgresAdapter,
+                        "operations",
+                        PostgresAdapter.operations - {TargetOperation.EXPLAIN},
+                    )
+                elif change == "shutdown":
+                    console.close()
+            if denial:
+                with pytest.raises(ConsoleServiceError) as denied:
+                    poll.result(timeout=2)
+                assert denied.value.code == denial
+                assert receipt.id not in console._execution_scopes
+            else:
+                assert poll.result(timeout=2)["databaseState"] == "active"
+            expected = (
+                [(profile.id, 1234)]
+                if change in {"unchanged", "during_monitor"}
+                else []
+            )
+            assert monitored == expected
+        finally:
+            # Revocation must not prevent the owner from stopping the active query.
+            console.cancel("reader", None, receipt.id)
+            worker.result(timeout=2)
+    assert cancelled.is_set() and active.target is None
+    assert console.get_owned("reader", receipt.id).status == "cancelled"
+    if change != "shutdown":
+        assert peer.id in console._protected_results
+        assert not peer_session.closed and not peer_session.cancelled.is_set()
+    console.close()
+    assert peer_session.closed and not console._active_targets
 
 
 @pytest.mark.parametrize("export", [False, True])

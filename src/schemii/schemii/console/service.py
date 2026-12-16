@@ -1408,6 +1408,9 @@ class ConsoleService:
                 if execution is not None:
                     with execution.control_lock:
                         if execution.target is not None:
+                            # Waiting for another control request can outlive the grant.
+                            # Recheck metadata without reacquiring the worker's target lease.
+                            self._authorize_record(record, access)
                             result.update(monitor(execution.target, backend_pid, started_before=started))
                 else:
                     with console_access_errors(), access.use_operation(
