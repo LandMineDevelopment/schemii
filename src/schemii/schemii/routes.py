@@ -12,10 +12,12 @@ from .workspaces.routes import (
     legacy_design_router,
     router as workspaces_router,
 )
+from .workspaces.snapshot_routes import router as snapshot_workspaces_router
 
 
 router = APIRouter(prefix="/api/v1/schemii", tags=["schemii"])
 router.include_router(workspaces_router)
+router.include_router(snapshot_workspaces_router)
 router.include_router(designs_router)
 router.include_router(legacy_design_router)
 router.include_router(catalog_router)

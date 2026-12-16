@@ -22,6 +22,7 @@ from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 
 if TYPE_CHECKING:
+    from .catalog import SQLiteCatalog
     from .reader import ReadBudget, SnapshotReader
 
 
@@ -57,6 +58,7 @@ class SQLiteAdapter:
             TargetOperation.ASSIGN_ROLE,
             TargetOperation.TEST_CONNECTION,
             TargetOperation.LIST_NAMESPACES,
+            TargetOperation.INSPECT_CATALOG,
         }
     )
 
@@ -93,12 +95,15 @@ class SQLiteAdapter:
     def identity(self) -> TargetIdentity:
         return self.identity_for(self._target)
 
-    def _probe(self, operation: TargetOperation) -> str:
+    def _require_operation(self, operation: TargetOperation) -> None:
         if operation is not self._runtime.operation or operation not in self.operations:
             raise ConnectionTargetForbiddenError(
                 "The requested operation is not authorized.",
                 code="target_operation_forbidden",
             )
+
+    def _probe(self, operation: TargetOperation) -> str:
+        self._require_operation(operation)
         return self._runtime.reader.probe(
             self._runtime.check,
             expected_sha256=self._target.sha256,
@@ -117,3 +122,12 @@ class SQLiteAdapter:
     def list_namespaces(self) -> tuple[SnapshotNamespace, ...]:
         self._probe(TargetOperation.LIST_NAMESPACES)
         return (SnapshotNamespace(),)
+
+    def inspect_catalog(self) -> SQLiteCatalog:
+        self._require_operation(TargetOperation.INSPECT_CATALOG)
+        return self._runtime.reader.inspect_catalog(
+            self._runtime.check,
+            expected_sha256=self._target.sha256,
+            deadline=self._runtime.budget.deadline,
+            cancel=self._runtime.budget.cancel,
+        )
