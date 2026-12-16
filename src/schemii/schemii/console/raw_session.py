@@ -6,6 +6,7 @@ import asyncio
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import cached_property
 import secrets
 import logging
 import threading
@@ -15,6 +16,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from fastapi.responses import StreamingResponse
 from pglast import split
+from pglast.parser import ParseError
 from pydantic import Field
 from psycopg import InterfaceError, OperationalError
 
@@ -44,6 +46,17 @@ class SqlCreate(ApiModel):
     expected_revision: Annotated[int, Field(strict=True, ge=1)] | None = None
     sql: str = Field(min_length=1, max_length=1024 * 1024)
     commit_mode: Literal["manual", "each_statement", "whole_run"] = "manual"
+
+    @cached_property
+    def dispatch(self) -> tuple[tuple[str, ...], str | None]:
+        """Share the exact commands or scanner failure with this request's worker."""
+        if self.commit_mode == "whole_run":
+            return (self.sql,), None
+        try:
+            return split(self.sql, with_parser=False), None
+        except ParseError as error:
+            # No command can run. The worker still publishes the normal failed receipt.
+            return (), str(error)[:2048]
 
 
 class ExplainCreate(ApiModel):
@@ -442,12 +455,14 @@ class RawSessionService:
             if session["raw"].transaction_status != "idle":
                 raise ApiProblem(409, "console_transaction_open", "Finish the current transaction before choosing an automatic commit policy")
             from pglast import parse_sql
-            try:
-                nodes = parse_sql(body.sql)
-            except Exception:
-                nodes = ()  # PostgreSQL supplies authoritative syntax diagnostics.
-            if any(type(node.stmt).__name__ == "TransactionStmt" for node in nodes):
-                raise ApiProblem(422, "console_commit_policy_conflict", "Choose Manual to run SQL containing transaction commands")
+            statements, _ = body.dispatch
+            for statement in statements:
+                try:
+                    nodes = parse_sql(statement)
+                except Exception:
+                    continue  # PostgreSQL supplies authoritative syntax diagnostics.
+                if any(type(node.stmt).__name__ == "TransactionStmt" for node in nodes):
+                    raise ApiProblem(422, "console_commit_policy_conflict", "Choose Manual to run SQL containing transaction commands")
 
     def prepare_policy(self, session, body, authorize):
         self.validate_policy(session, body)
@@ -472,7 +487,9 @@ class RawSessionService:
 
     def reserve(self, session, body):
         self.validate_policy(session, body)
-        plan = any(kind != "read" for kind in query_authorities(body.sql))
+        # A later syntax error cannot erase a plan in an independently sent command.
+        statements, _ = body.dispatch
+        plan = any(kind != "read" for statement in statements for kind in query_authorities(statement))
         self._check_access(session, TargetOperation.EXPLAIN if plan else None)
         self.claim(session, body.expected_revision, reserved=True)
         execution = dict(id="rex_" + secrets.token_hex(16), sessionId=session["id"], status="reserved",
@@ -519,9 +536,12 @@ class RawSessionService:
             if session["cancelled"].is_set() or (is_authorized and not is_authorized()):
                 execution.update(status="cancelled", errorMessage="Query cancelled before it started", sqlstate="57014")
                 return
+            statements, scan_error = body.dispatch
+            if scan_error is not None:
+                execution.update(status="failed", errorMessage=scan_error)
+                return
             if body.commit_mode == "whole_run":
                 self.prepare_policy(session, body, authorize)
-            statements = split(body.sql, with_parser=False) if body.commit_mode in {"manual", "each_statement"} else (body.sql,)
             for statement in statements:
                 if body.commit_mode == "manual":
                     self.prepare_policy(session, SqlCreate(sql=statement, commit_mode="manual"), authorize)
