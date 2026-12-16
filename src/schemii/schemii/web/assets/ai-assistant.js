@@ -74,6 +74,14 @@ async function refreshChangedDesign(chatId, operations) {
 export function setAssistantDesignSavedHandler(handler) {
   designSavedHandler = handler;
 }
+
+export function setAssistantConsoleWorkspace(id) {
+  if (id !== consoleWorkspaceId) pendingConsoleLink = null;
+  consoleWorkspaceId = id;
+}
+
+let consoleWorkspaceId = null;
+let pendingConsoleLink = null;
 let settings = null;
 let runtime = null;
 let models = [];
@@ -465,6 +473,7 @@ function clearActivity() {
 
 function resetConversation() {
   if (pendingProposal || pendingProposalBatch) closeProposalReview();
+  pendingConsoleLink = null;
   stopProgress();
   interruptedRefresh = false;
   clearActivity();
@@ -1238,10 +1247,33 @@ async function showQueryResult(operationId) {
   } catch (error) { target.innerHTML = `<p class="ai-warning">${escapeHtml(error.message)}</p>`; }
 }
 
-function openConsole(sql) {
-  const url = new URL(location.href); url.searchParams.set("workspace", workspaceId()); url.searchParams.set("layer", "sql");
+// Progress updates replace the chat object. Pin its identity and invalidate
+// outstanding requests even if the user leaves and then returns to this chat.
+function beginConsoleLink() {
+  if (!chat?.workspaceId || chat.workspaceId !== consoleWorkspaceId || chat.workspaceId !== workspaceId()) {
+    setNotice("Reopen the assistant in the original workspace to open this SQL draft.", "error");
+    return null;
+  }
+  pendingConsoleLink = { chatId: chat.id, workspaceId: chat.workspaceId };
+  return pendingConsoleLink;
+}
+
+function currentConsoleLink(link) {
+  return link === pendingConsoleLink && chat?.id === link.chatId
+    && chat.workspaceId === link.workspaceId && workspaceId() === link.workspaceId;
+}
+
+function openConsole(link, operation, proposal) {
+  if (!currentConsoleLink(link) || !proposal || proposal.actionType !== "console_script" || !proposal.details?.sql) return;
+  if (operation.kind !== "console_script" || operation.status !== "succeeded"
+    || operation.chatId !== link.chatId || proposal.chatId !== link.chatId || operation.proposalId !== proposal.id
+    || (operation.resourceId != null && operation.resourceId !== link.workspaceId)) return;
+  const url = new URL(location.href);
+  url.searchParams.set("workspace", link.workspaceId);
+  url.searchParams.set("layer", "sql");
   for (const key of ["table", "tableId", "view", "viewId", "viewKind"]) url.searchParams.delete(key);
-  url.hash = new URLSearchParams({ sql }).toString(); location.href = url.toString();
+  url.hash = new URLSearchParams({ sql: proposal.details.sql }).toString();
+  location.href = url.toString();
 }
 
 elements.button?.addEventListener("click", () => void openAssistant());
@@ -1366,6 +1398,9 @@ elements.proposalConfirm?.addEventListener("click", async () => {
   if (loadFailed || approvalState() === "executing" || !reviewStillValid(timelineProposals)) return closeProposalReview();
   if (Date.now() - proposalReviewOpenedAt < 350) return;
   const chatId = chat.id;
+  const script = proposal?.actionType === "console_script";
+  const link = script ? beginConsoleLink() : null;
+  if (script && !link) return closeProposalReview();
   elements.proposalConfirm.disabled = true;
   setAssistantStatus(elements.status, "Approving");
   try {
@@ -1377,12 +1412,14 @@ elements.proposalConfirm?.addEventListener("click", async () => {
       return;
     }
     const operation = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/proposals/${proposal.id}/executions`, { method: "POST", body: { expectedChatRevision: proposal.expectedChatRevision, expectedProposalRevision: proposal.revision, proposalDigest: proposal.digest, confirmed: true } });
-    closeProposalReview();
-    if (operation.kind === "console_script" && operation.status === "succeeded") openConsole(proposal.details.sql);
+    if (!link || proposal === pendingProposal) {
+      closeProposalReview();
+      if (link) openConsole(link, operation, proposal);
+    }
     await refreshAfterDecision(chatId);
     if (chat?.id === chatId && !loadFailed && operation.kind === "data_read") await showQueryResult(operation.id);
   } catch (error) {
-    closeProposalReview();
+    if (!link || proposal === pendingProposal) closeProposalReview();
     await reconcileDecision(chatId, error);
   }
 });
@@ -1499,11 +1536,23 @@ elements.body?.addEventListener("click", async event => {
   }
   if (operationCard && event.target.closest("[data-show-result]")) { await showQueryResult(operationCard.dataset.operationId); return; }
   if (operationCard && event.target.closest("[data-open-console]")) {
-    const list = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/proposals`); const proposal = list.proposals.find(item => item.id === operationCard.dataset.proposalId); if (proposal?.details?.sql) openConsole(proposal.details.sql); return;
+    const operation = timelineOperations.find(item => item.id === operationCard.dataset.operationId);
+    if (!operation || operation.chatId !== chat?.id) return;
+    const link = beginConsoleLink();
+    if (!link) return;
+    try {
+      const list = await requestJson(`/api/v1/schemii/ai/chats/${link.chatId}/proposals`);
+      openConsole(link, operation, list.proposals.find(item => item.id === operation.proposalId));
+    } catch (error) {
+      if (currentConsoleLink(link)) showError(error);
+    }
   }
 });
 
 document.addEventListener("visibilitychange", () => document.hidden ? pauseProgress() : resumeProgress());
-window.addEventListener("pagehide", pauseProgress);
+window.addEventListener("pagehide", () => {
+  pendingConsoleLink = null;
+  pauseProgress();
+});
 window.addEventListener("pageshow", resumeProgress);
 window.addEventListener("beforeunload", () => { pauseProgress(); globalThis.clearTimeout(loginTimer); });

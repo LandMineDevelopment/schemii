@@ -53,10 +53,14 @@ function storedValue(key) {
 
 function storeValue(key, value) {
   try {
-    if (value === null) globalThis.sessionStorage?.removeItem(key);
-    else globalThis.sessionStorage?.setItem(key, value);
+    const storage = globalThis.sessionStorage;
+    if (!storage) return false;
+    if (value === null) storage.removeItem(key);
+    else storage.setItem(key, value);
+    return true;
   } catch {
     // Browser storage is a convenience; transaction authority remains server-side.
+    return false;
   }
 }
 
@@ -123,6 +127,7 @@ export function createSqlConsole({
   onPaneRequest = null,
   onCommit = null,
   initialDraft = null,
+  getRequestedWorkspaceId = () => null,
 }) {
   const supportsWrite = Boolean(
     writeModeToggleButton && transactionStatus && commitButton && rollbackButton,
@@ -400,10 +405,9 @@ export function createSqlConsole({
   }
 
   let mode = "managed_read";
-  let pendingInitialDraft = typeof initialDraft === "string" && initialDraft.trim()
-    ? initialDraft
-    : null;
-  let hasPendingUnscopedDraft = false;
+  const unsavedDrafts = new Map();
+  let unassignedQueries = [];
+  let unassignedActiveId = null;
 
   function workspace() {
     const current = getWorkspace();
@@ -431,27 +435,101 @@ export function createSqlConsole({
   function flushDraft() {
     if (draftTimer !== null) persistQueries();
   }
-  globalThis.addEventListener?.("pagehide", flushDraft);
+  globalThis.addEventListener?.("pagehide", event => {
+    flushDraft();
+    if (queryTabs && !workspaceId && !event.persisted) leaveUnassignedEditor();
+  });
   document.addEventListener?.("visibilitychange", () => { if (document.hidden) flushDraft(); });
+
+  // Only keep an in-memory copy when session storage is unavailable or full.
+  // As in session storage, never retain result or transaction handles here.
+  function readDrafts(key) {
+    return unsavedDrafts.has(key) ? unsavedDrafts.get(key) : storedValue(key);
+  }
+
+  function writeDrafts(key, items, activeId) {
+    const value = items ? JSON.stringify({
+      activeQueryId: activeId,
+      queries: items.map(({ id, name, sql }) => ({ id, name, sql })),
+    }) : null;
+    if (storeValue(key, value)) unsavedDrafts.delete(key);
+    else unsavedDrafts.set(key, value);
+  }
 
   function persistQueries() {
     if (draftTimer !== null) clearTimeout(draftTimer);
     draftTimer = null;
     if (!workspaceId || !queryTabs) return;
-    const serializable = queries.map(({ id, name, sql }) => ({ id, name, sql }));
-    storeValue(consoleStorageKey(workspaceId, "queries"), JSON.stringify({ activeQueryId, queries: serializable }));
+    writeDrafts(consoleStorageKey(workspaceId, "queries"), queries, activeQueryId);
   }
 
-  function loadBrowserWorkspace(nextWorkspaceId, fallbackDraft = "") {
+  // A PostgreSQL workspace has a fixed target. Its revision can change on
+  // rename, so use its ID for both pending and open tabs across reloads.
+  function pendingQueries(key) {
+    const stored = readDrafts(key);
+    return stored ? restoreQueries(stored, "").queries.filter(query => query.sql.trim()) : [];
+  }
+
+  function queueQuery(destination, query) {
+    const key = consoleStorageKey(destination, "pending");
+    writeDrafts(key, [...pendingQueries(key), query], query.id);
+  }
+
+  function receiveLinkedDraft(link) {
+    if (!queryTabs || !link?.workspaceId || !link.sql?.trim()) return;
+    const query = createQuery("Linked query", link.sql);
+    if (workspace()?.id !== link.workspaceId) {
+      queueQuery(link.workspaceId, query);
+      return;
+    }
+    captureDraft();
+    query.name = tabName(queries, query.name);
+    queries.push(query);
+    if (busy || operationActive() || saveDialog?.open) {
+      persistQueries();
+      renderQueryTabs();
+    } else openQueryInEditor(query);
+  }
+
+  // Keep work typed during startup separate from the incoming link. An edit
+  // without a requested destination belongs to the no-workspace editor.
+  function leaveUnassignedEditor() {
+    unassignedQueries = [];
+    unassignedActiveId = activeQueryId;
+    for (const query of queries) {
+      if (!query.sql.trim()) continue;
+      if (query.requestedWorkspaceId) queueQuery(query.requestedWorkspaceId, query);
+      else unassignedQueries.push(query);
+    }
+  }
+
+  function loadBrowserWorkspace(nextWorkspaceId) {
     ({ queries, activeQueryId, starterHydrationPending } = restoreQueries(
-      storedValue(consoleStorageKey(nextWorkspaceId, "queries")), fallbackDraft,
+      readDrafts(consoleStorageKey(nextWorkspaceId, "queries")),
+      storedValue(consoleStorageKey(nextWorkspaceId, "draft")) ?? "",
     ));
+    const pendingKey = consoleStorageKey(nextWorkspaceId, "pending");
+    const incoming = pendingQueries(pendingKey);
+    if (incoming.length) {
+      // Only the generated, empty starter placeholder is disposable.
+      if (starterHydrationPending) queries = [];
+      starterHydrationPending = false;
+      for (const query of incoming) {
+        // The previous visit may have persisted the tab but failed to clear
+        // its pending entry. Keep the user's newer edits in that case.
+        if (queries.some(item => item.id === query.id)) continue;
+        query.name = tabName(queries, query.name);
+        queries.push(query);
+        activeQueryId = query.id;
+      }
+    }
     historyItems = [];
     savedQueryItems = [];
     libraryLoading = false;
     libraryError = null;
     draft.value = activeQuery()?.sql || "";
     persistQueries();
+    if (incoming.length) writeDrafts(pendingKey, null);
     renderQueryTabs();
     renderQueryDrawer();
     void refreshLibrary(nextWorkspaceId, generation);
@@ -482,9 +560,17 @@ export function createSqlConsole({
   }
 
   function captureDraft() {
-    if (!workspaceId) return;
-    const query = activeQuery();
+    let query = activeQuery();
+    if (!workspaceId && queryTabs && !query && draft.value.trim()) {
+      query = createQuery(nextQueryName());
+      queries.push(query);
+      activeQueryId = query.id;
+      renderQueryTabs();
+    }
     if (query) {
+      if (!workspaceId && queryTabs && !query.sql.trim()) {
+        query.requestedWorkspaceId = getRequestedWorkspaceId();
+      }
       query.sql = draft.value;
       query.selection = [draft.selectionStart, draft.selectionEnd, draft.selectionDirection];
       query.scrollTop = draft.scrollTop;
@@ -493,10 +579,10 @@ export function createSqlConsole({
   }
 
   function persistDraft() {
-    if (!workspaceId) return;
     captureDraft();
+    // The table inspector owns a transient editor. Writing it under the
+    // legacy single-draft key would seed the main console on first load.
     if (queryTabs) persistQueries();
-    else storeValue(consoleStorageKey(workspaceId, "draft"), draft.value || null);
   }
 
   function stopPolling() {
@@ -604,6 +690,8 @@ export function createSqlConsole({
 
     if (active) {
       editorStatus.textContent = `${operationExecutionId ? "Fetching / exporting" : execution.status === "reserved" ? "Queued" : "Running"} · ${mode === "explicit" ? (transactionOpen(transaction) ? "transaction" : "write session") : "read-only"}`;
+    } else if (!workspaceId && queryTabs && hasText && !activeQuery()?.requestedWorkspaceId) {
+      editorStatus.textContent = "No workspace selected. Copy this draft to use it in a workspace.";
     } else if (!available(current)) {
       editorStatus.textContent = "A database-backed workspace is required to run SQL.";
     } else if (transaction?.transactionStatus === "inerror") {
@@ -1411,6 +1499,7 @@ export function createSqlConsole({
 
   function syncWorkspace(current) {
     const nextId = current?.id || null;
+    if (nextId && nextId !== getWorkspace()?.id) return;
     if (nextId !== workspaceId) {
       flushDraft();
       toggleQueryDrawer(false);
@@ -1425,29 +1514,15 @@ export function createSqlConsole({
         ? consoleIdForWorkspace(nextId)
         : newConsoleId();
       if (queryTabs) {
-        const usePendingUnscopedDraft = nextId && hasPendingUnscopedDraft;
-        const initialWorkspaceDraft = usePendingUnscopedDraft
-          ? draft.value
-          : pendingInitialDraft;
-        const fallbackDraft = nextId
-          ? initialWorkspaceDraft ?? storedValue(consoleStorageKey(nextId, "draft")) ?? ""
-          : "";
-        if (nextId) loadBrowserWorkspace(nextId, fallbackDraft);
+        if (!previousWorkspaceId) leaveUnassignedEditor();
+        if (nextId) loadBrowserWorkspace(nextId);
         else {
           starterHydrationPending = false;
-          queries = [];
-          activeQueryId = null;
-          draft.value = "";
+          queries = unassignedQueries;
+          activeQueryId = queries.find(query => query.id === unassignedActiveId)?.id ?? queries[0]?.id ?? null;
+          draft.value = activeQuery()?.sql ?? "";
           renderQueryTabs();
           renderQueryDrawer();
-        }
-        if (nextId && initialWorkspaceDraft !== null) {
-          const query = activeQuery();
-          if (query) query.sql = initialWorkspaceDraft;
-          draft.value = initialWorkspaceDraft;
-          persistQueries();
-          if (usePendingUnscopedDraft) hasPendingUnscopedDraft = false;
-          else pendingInitialDraft = null;
         }
       } else {
         queries = nextId
@@ -1553,11 +1628,17 @@ export function createSqlConsole({
 
   explainButton.addEventListener("click", () => void run(false, false));
   analyzeButton.addEventListener("click", () => {
+    const reviewedQuery = activeQuery(), reviewedSql = selectedSource(), reviewedMode = mode;
     if (typeof confirm === "function") confirm({
       title: "Run & Analyze", message: mode === "explicit"
         ? "Execute the selected statement in your current PostgreSQL session to measure its plan? ANALYZE executes writes too, using the session's transaction state."
         : "Execute the full selected read-only statement to measure its PostgreSQL plan? This can take as long as the query itself. The analysis uses a fresh read-only snapshot.",
-      label: "Run & Analyze", tone: "primary", callback: () => run(false, true),
+      label: "Run & Analyze", tone: "primary", callback: () => {
+        if (activeQuery() !== reviewedQuery || selectedSource() !== reviewedSql || mode !== reviewedMode) {
+          return showToast("The query or SQL mode changed. Review it before running Analyze.");
+        }
+        return run(false, true);
+      },
     });
     else void run(false, true);
   });
@@ -1585,21 +1666,23 @@ export function createSqlConsole({
     draft.addEventListener(eventName, updateEditor);
   }
   draft.addEventListener("input", event => {
-    updateEditor(event);
-    if (!workspaceId) hasPendingUnscopedDraft = true;
+    if (!workspaceId) captureDraft();
     else if (queryTabs) {
       activeQuery().sql = draft.value;
       draftTimer ??= setTimeout(flushDraft, 250);
     } else persistDraft();
+    updateEditor(event);
   });
   draft.addEventListener("keydown", event => {
     if (event.isComposing || event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
     event.preventDefault();
     void run(event.shiftKey);
   });
+  receiveLinkedDraft(initialDraft);
   updateControls();
 
   return Object.freeze({
+    receiveLinkedDraft,
     syncWorkspace,
     clearDraft,
     setDraft,

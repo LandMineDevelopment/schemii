@@ -71,6 +71,7 @@ test("a SQL deep link extracts one bounded browser-local draft and cleans the fr
   assert.deepEqual(
     extractLinkedSqlDraft(`https://example.test/?workspace=${WORKSPACE}&layer=sql#${fragment}`),
     {
+      workspaceId: WORKSPACE,
       sql,
       href: `/?workspace=${WORKSPACE}&layer=sql#panel=editor`,
     },
@@ -79,6 +80,28 @@ test("a SQL deep link extracts one bounded browser-local draft and cleans the fr
     extractLinkedSqlDraft(`https://example.test/?workspace=${WORKSPACE}&layer=views#${fragment}`),
     { sql: null, href: null },
   );
+});
+
+test("SQL links clean all SQL parameters even when the first value is empty or oversized", () => {
+  const path = `/project?from=home&workspace=${WORKSPACE}&layer=sql`;
+  for (const sql of ["  ", "x".repeat(65537), "x".repeat(65536)]) {
+    const fragment = new URLSearchParams({ sql, panel: "side bar" });
+    fragment.append("sql", "SELECT 'ignored'");
+    assert.deepEqual(extractLinkedSqlDraft(`${path}#${fragment}`), {
+      workspaceId: WORKSPACE, sql: sql.length === 65536 ? sql : null, href: `${path}#panel=side+bar`,
+    });
+  }
+  assert.equal(extractLinkedSqlDraft(`${path}#sql=SELECT+1`).href, path);
+});
+
+test("a fragment ignored on arrival cannot become a SQL link for another destination", () => {
+  for (const path of ["/", "/?workspace=invalid&layer=sql", `/?workspace=${WORKSPACE}&layer=views`]) {
+    const start = `${path}#sql=SELECT+1&panel=editor`;
+    assert.deepEqual(extractLinkedSqlDraft(start), { sql: null, href: null });
+    const href = workspaceNavigationHref(start, { workspaceId: WORKSPACE, layer: "sql" });
+    assert.equal(href, `/?workspace=${WORKSPACE}&layer=sql#panel=editor`);
+    assert.equal(extractLinkedSqlDraft(href).sql, null);
+  }
 });
 
 test("invalid or absent workspace navigation safely returns the landing state", () => {

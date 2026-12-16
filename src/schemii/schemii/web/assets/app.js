@@ -3,7 +3,7 @@ import { bindSnapshotWorkspaces } from "./snapshot-workspaces.js";
 import { createConnectionManager } from "./workspace-connections.js";
 import { createDesignImpactController } from "./workspace-impact.js";
 import { createDesignAuthoring } from "./design-authoring.js";
-import { setAssistantDesignSavedHandler } from "./ai-assistant.js";
+import { setAssistantConsoleWorkspace, setAssistantDesignSavedHandler } from "./ai-assistant.js";
 import { createInspectorDataController } from "./inspector-data.js";
 import { createTableEditor } from "./table-editor.js";
 import { api } from "./api.js";
@@ -89,8 +89,12 @@ import { bindCanvasFitControl } from "./loading-controls.js";
 const byId = id => document.getElementById(id);
 const dialogFocus = createDialogFocusController(document);
 const DEFAULT_CANVAS_VIEW = Object.freeze({ x: -54, y: -56, zoom: 1 });
-const linkedSqlDraft = extractLinkedSqlDraft(window.location.href);
-if (linkedSqlDraft.href) window.history.replaceState(null, "", linkedSqlDraft.href);
+function takeLinkedSqlDraft() {
+  const link = extractLinkedSqlDraft(window.location.href);
+  if (link.href) window.history.replaceState(window.history.state, "", link.href);
+  return link;
+}
+const linkedSqlDraft = takeLinkedSqlDraft();
 
 const elements = {
   runtimeDot: byId("runtime-dot"),
@@ -629,7 +633,8 @@ const sqlConsole = createSqlConsole({
   saveDialog: elements.sqlSaveDialog,
   saveForm: elements.sqlSaveForm,
   saveName: elements.sqlSaveName,
-  initialDraft: linkedSqlDraft.sql,
+  initialDraft: linkedSqlDraft,
+  getRequestedWorkspaceId: () => readWorkspaceNavigation(window.location.href).workspaceId,
 });
 // Console setup adds activity, notices and preferences beside the results.
 const compactSqlPanes = window.matchMedia("(max-height: 680px)");
@@ -927,6 +932,7 @@ function workspaceCanvasPositions(metadata = {}) {
 }
 
 function notifyWorkspaceTransition(transition, metadata = {}) {
+  if (transition.changed.activeWorkspace) setAssistantConsoleWorkspace(state.activeWorkspace?.id ?? null);
   if (transition.changed.catalog || transition.changed.activeWorkspace) {
     tableBrowser.setCatalog(state.catalog, state.activeWorkspace?.id);
   }
@@ -3328,6 +3334,9 @@ function bindEvents() {
     event.returnValue = "";
   });
   window.addEventListener("popstate", event => {
+    // The assistant can open a second link while the SQL layer is already
+    // active. A fragment-only navigation does not reload this module.
+    sqlConsole.receiveLinkedDraft(takeLinkedSqlDraft());
     const traversal = navigationHistory.beginTraversal(event.state);
     if (!traversal) return;
     if (snapshots.isOpen) {

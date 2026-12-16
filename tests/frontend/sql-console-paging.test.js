@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "#common/http.js";
 import { createSqlConsole } from "../../src/schemii/schemii/web/assets/sql-console.js";
+import { extractLinkedSqlDraft } from "../../src/schemii/schemii/web/assets/workspace-navigation.js";
 
 // Exercise the Console, its actual event handlers, and the shared grid/scroll
 // loader. Supply only the DOM surface, frame queue and server responses.
@@ -49,15 +50,31 @@ const page = (value, nextCursor = null) => ({
   columns: [{ name: "id", dataType: "integer" }], rows: [[value]], nextCursor,
 });
 
-function fixture(t, ids = ["one"], { withQueries = false, withWrite = false } = {}) {
+function fixture(t, ids = ["one"], {
+  withQueries = false, withWrite = false, startEmpty = false, link = null, storage = new Map(),
+  getRequestedWorkspaceId = () => link?.workspaceId ?? null,
+} = {}) {
   const frames = [], polls = [], requests = [], submissions = [], errors = [], panes = [];
   const document = Object.assign(new EventTarget(), {
     createElement: tag => new TestNode(tag, document),
     createDocumentFragment: () => document.createElement("fragment"),
     createTextNode: text => Object.assign(document.createElement("text"), { textContent: text }),
   });
-  const globals = { Node: TestNode, document, requestAnimationFrame: callback => frames.push(callback) };
-  if (withWrite) globals.addEventListener = () => {};
+  const pageEvents = new EventTarget();
+  const globals = {
+    Node: TestNode, document, requestAnimationFrame: callback => frames.push(callback),
+    addEventListener: pageEvents.addEventListener.bind(pageEvents),
+  };
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  } });
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, "sessionStorage", originalStorage);
+    else delete globalThis.sessionStorage;
+  });
   for (const [name, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name);
     globalThis[name] = value;
@@ -77,7 +94,8 @@ function fixture(t, ids = ["one"], { withQueries = false, withWrite = false } = 
   const queryTabs = withQueries ? document.createElement("div") : null;
   const draft = Object.assign(document.createElement("textarea"), { value: "SELECT 1", selectionStart: 0, selectionEnd: 0 });
   draft.setSelectionRange = (start, end) => { draft.selectionStart = start; draft.selectionEnd = end; };
-  const workspace = { id: "ws", connectionId: "connection", database: "db", namespace: "public" };
+  let workspace = startEmpty ? null : { id: "ws", connectionId: "connection", database: "db", namespace: "public" };
+  if (startEmpty) draft.value = "";
   const api = {
     listConsoleSavedQueries: async () => [],
     listConsoleHistory: async () => [],
@@ -109,7 +127,8 @@ function fixture(t, ids = ["one"], { withQueries = false, withWrite = false } = 
     write.confirm = action => confirmations.push(action);
   }
   const console = createSqlConsole({
-    ...write, api, results, resultTabs, runButton, draft, queryTabs, initialDraft: draft.value,
+    ...write, api, results, resultTabs, runButton, draft, queryTabs, getRequestedWorkspaceId,
+    initialDraft: startEmpty ? link : { workspaceId: workspace.id, sql: draft.value },
     cancelButton: document.createElement("button"), editorStatus: document.createElement("p"),
     getWorkspace: () => workspace, showToast: message => toasts.push(message), onError: error => errors.push(error), onPaneRequest: pane => panes.push(pane),
   });
@@ -120,6 +139,10 @@ function fixture(t, ids = ["one"], { withQueries = false, withWrite = false } = 
   };
   const poll = () => polls.shift().callback();
   return {
+    storage, pageEvents,
+    open(current) { workspace = current; console.syncWorkspace(current); },
+    type(sql) { draft.value = sql; draft.dispatchEvent(new Event("input")); },
+    tabs: () => queryTabs.querySelectorAll("[role]"),
     write, confirmations, toasts, api, results, resultTabs, queryTabs, requests, submissions, errors, panes, draft, runButton, console, frame, poll, polls,
     activity: () => results.diagnostics.querySelector("summary").textContent,
     csvButton: () => results.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Export complete result as CSV"),
@@ -137,6 +160,216 @@ function fixture(t, ids = ["one"], { withQueries = false, withWrite = false } = 
     rows: () => results.querySelectorAll("td").map(cell => cell.textContent),
   };
 }
+
+const destination = { id: `ws_${"a".repeat(32)}`, connectionId: "pg_a", database: "db", namespace: "public" };
+const other = { ...destination, id: `ws_${"b".repeat(32)}` };
+const linkedSql = "SELECT 'linked to A'";
+const link = extractLinkedSqlDraft(`/?workspace=${destination.id}&layer=sql#${new URLSearchParams({ sql: linkedSql })}`);
+
+test("a missing linked workspace cannot deliver SQL to the next workspace", async t => {
+  const f = fixture(t, [], { withQueries: true, startEmpty: true, link });
+  f.open(null);
+  f.open(other);
+  await settle();
+  assert.equal(f.draft.value, "");
+  assert.doesNotMatch(f.storage.get(`schemii.sql.queries.${other.id}`), /linked to A/);
+  f.open(destination);
+  assert.equal(f.draft.value, linkedSql);
+  assert.deepEqual(f.submissions, []);
+});
+
+test("a matching link opens beside the active unsaved tab", t => {
+  const key = `schemii.sql.queries.${destination.id}`;
+  const original = { name: "My work", id: "mine", sql: "SELECT 'unsaved'" };
+  const storage = new Map([[key, JSON.stringify({ activeQueryId: original.id, queries: [original] })]]);
+  const f = fixture(t, [], { withQueries: true, startEmpty: true, link, storage });
+  f.open(destination);
+  assert.equal(f.draft.value, linkedSql);
+  assert.deepEqual(JSON.parse(storage.get(key)).queries[0], original);
+  f.tabs()[0].click();
+  assert.equal(f.draft.value, original.sql);
+  f.type("SELECT 'still editing'");
+  f.open({ ...destination, revision: 2, name: "Renamed" });
+  assert.equal(f.draft.value, "SELECT 'still editing'");
+  assert.equal(f.tabs().length, 2);
+});
+
+test("delayed resolution keeps early edits, a link, and the other workspace's live edits separate", async t => {
+  let requested = destination.id;
+  const f = fixture(t, [], { withQueries: true, startEmpty: true, link, getRequestedWorkspaceId: () => requested });
+  f.type("SELECT 'typed before startup'");
+  requested = other.id;
+  f.open(other);
+  f.type("SELECT 'in B'");
+  f.console.syncWorkspace(destination); // Late completion after a newer selection.
+  assert.equal(f.draft.value, "SELECT 'in B'");
+  f.open(destination);
+  await settle();
+  assert.equal(f.draft.value, "SELECT 'typed before startup'");
+  assert.equal(f.tabs().length, 2);
+  f.tabs()[0].click();
+  assert.equal(f.draft.value, linkedSql);
+  f.console.clearDraft();
+  f.open(other);
+  assert.equal(f.draft.value, "SELECT 'in B'");
+  f.open(destination);
+  assert.equal(f.draft.value, "");
+  assert.equal(f.tabs().length, 2);
+  assert.deepEqual(f.submissions, []);
+});
+
+test("typing before the requested workspace opens preserves a legacy single draft", t => {
+  const storage = new Map([[`schemii.sql.draft.${destination.id}`, "SELECT 'legacy'"]]);
+  const f = fixture(t, [], {
+    withQueries: true, startEmpty: true, storage, getRequestedWorkspaceId: () => destination.id,
+  });
+  f.type("SELECT 2468");
+  f.open(destination);
+  assert.equal(f.draft.value, "SELECT 2468");
+  f.tabs()[0].click();
+  assert.equal(f.draft.value, "SELECT 'legacy'");
+  f.open(null);
+  f.open(destination);
+  assert.equal(f.tabs().length, 2);
+  assert.equal(f.draft.value, "SELECT 'legacy'");
+});
+
+test("an unaddressed editor stays local across New query, Clear, and workspace visits", t => {
+  const f = fixture(t, [], { withQueries: true, startEmpty: true });
+  f.type("SELECT 'scratch'");
+  f.console.addQuery();
+  f.type("SELECT 'discard'");
+  assert.equal(f.console.clearDraft(), true);
+  f.open(other);
+  assert.equal(f.draft.value, "");
+  f.type("SELECT 'workspace'");
+  f.open(null);
+  assert.equal(f.draft.value, "SELECT 'scratch'");
+  assert.equal(f.tabs().length, 1);
+  assert.equal(f.runButton.disabled, true);
+  f.open(other);
+  assert.equal(f.draft.value, "SELECT 'workspace'");
+  assert.doesNotMatch([...f.storage.values()].join(" "), /scratch|discard/);
+});
+
+test("clearing an early edit leaves the link intact and closing it prevents redelivery", async t => {
+  const f = fixture(t, [], { withQueries: true, startEmpty: true, link });
+  f.api.listConsoleSavedQueries = async () => [{ starter: true, name: "Starter", sql: "SELECT 42" }];
+  f.type("SELECT 'temporary'");
+  f.console.clearDraft();
+  f.open(destination);
+  await settle();
+  assert.equal(f.draft.value, linkedSql);
+  assert.equal(f.tabs().length, 1);
+  f.queryTabs.querySelectorAll("button").find(node => node.attributes["aria-label"] === "Close Linked query").click();
+  f.open(other);
+  f.open(destination);
+  await settle();
+  assert.equal(f.draft.value, "");
+  assert.deepEqual(f.submissions, []);
+});
+
+test("a second link in the same document cannot replace the active query or trigger execution", async t => {
+  const f = fixture(t, [], { withQueries: true, startEmpty: true });
+  f.open(destination);
+  f.type("SELECT 'live'");
+  f.console.receiveLinkedDraft(link);
+  assert.equal(f.draft.value, linkedSql);
+  f.tabs()[0].click();
+  assert.equal(f.draft.value, "SELECT 'live'");
+  await f.console.run();
+  f.console.receiveLinkedDraft(link);
+  assert.equal(f.draft.value, "SELECT 'live'");
+  assert.equal(f.tabs().length, 3);
+  assert.deepEqual(f.submissions, [["SELECT 'live'"]]);
+  f.console.reset();
+});
+
+test("an outstanding Run & Analyze confirmation cannot authorize a newly linked draft", async t => {
+  const f = fixture(t, [], { withQueries: true, withWrite: true, startEmpty: true });
+  f.open(destination);
+  f.type("SELECT 'reviewed'");
+  const analyzed = [];
+  f.api.explainConsoleQuery = async (_, request) => {
+    analyzed.push(request.sql);
+    return { id: "plan", status: "running" };
+  };
+  const analyze = f.draft.actions.querySelectorAll("button").find(button => button.attributes["aria-label"] === "Run & Analyze");
+  try {
+    analyze.click();
+    f.console.receiveLinkedDraft(link);
+    await f.confirmations[0].callback();
+    assert.deepEqual(analyzed, []);
+    analyze.click();
+    await f.confirmations[1].callback();
+    assert.deepEqual(analyzed, [linkedSql]);
+  } finally { f.console.reset(); }
+});
+
+test("reloading during workspace discovery preserves the addressed edit as well as the link", async t => {
+  const storage = new Map();
+  await t.test("before discovery", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link });
+    f.type("SELECT 'before discovery'");
+    f.pageEvents.dispatchEvent(new Event("pagehide"));
+  });
+  await t.test("after reloading", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.open(other);
+    assert.equal(f.draft.value, "");
+    f.open(destination);
+    assert.equal(f.draft.value, "SELECT 'before discovery'");
+    f.tabs()[0].click();
+    assert.equal(f.draft.value, linkedSql);
+  });
+});
+
+test("inspector edits leave the main console's legacy draft intact", t => {
+  const key = "schemii.sql.draft.ws";
+  const storage = new Map([[key, "SELECT 'legacy'"]]);
+  const f = fixture(t, [], { storage });
+  f.type("SELECT 'inspector'");
+  f.console.reset();
+  assert.equal(storage.get(key), "SELECT 'legacy'");
+});
+
+test("an unresolved link survives a reload and is consumed once by the addressed workspace", async t => {
+  const storage = new Map();
+  await t.test("original visit", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link });
+    f.open(other);
+    assert.equal(f.draft.value, "");
+  });
+  await t.test("retry with a clean URL", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.open(destination);
+    assert.equal(f.draft.value, linkedSql);
+    f.type("SELECT 'edited'");
+    f.open(null);
+  });
+  await t.test("reopen the edited query", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.open(destination);
+    assert.equal(f.draft.value, "SELECT 'edited'");
+    assert.equal(f.tabs().length, 1);
+    assert.deepEqual(f.submissions, []);
+  });
+});
+
+test("a blocked session store still keeps the current page's edits at their destinations", t => {
+  const blocked = () => { throw new Error("storage unavailable"); };
+  const f = fixture(t, [], {
+    withQueries: true, startEmpty: true, link, storage: { get: blocked, set: blocked, delete: blocked },
+  });
+  f.open(other);
+  f.type("SELECT 'in B'");
+  f.open(destination);
+  assert.equal(f.draft.value, linkedSql);
+  f.open(other);
+  assert.equal(f.draft.value, "SELECT 'in B'");
+  f.open(destination);
+  assert.equal(f.tabs().length, 1);
+});
 
 test("the Run button and keyboard shortcut submit only the requested statement", async t => {
   const f = fixture(t);
@@ -607,14 +840,7 @@ test("Run all fetches in order across tab changes, reuses grids and releases eve
 test("a burst of edits flushes the latest draft on hide and before leaving the workspace", t => {
   const f = fixture(t, ["one"], { withQueries: true });
   const saved = [];
-  const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
-  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
-    setItem: (key, value) => saved.push([key, JSON.parse(value).queries[0].sql]),
-  } });
-  t.after(() => {
-    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
-    else delete globalThis.sessionStorage;
-  });
+  t.mock.method(f.storage, "set", (key, value) => saved.push([key, JSON.parse(value).queries[0].sql]));
   for (const sql of ["SELECT", "SELECT 2"]) {
     f.draft.value = sql;
     f.draft.dispatchEvent(new Event("input"));

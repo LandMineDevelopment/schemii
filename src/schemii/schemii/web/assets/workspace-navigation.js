@@ -63,6 +63,9 @@ export function readWorkspaceNavigation(urlValue) {
 
 export function workspaceNavigationHref(urlValue, navigation) {
   const url = new URL(urlValue, "https://schemii.invalid/");
+  // An ignored fragment (e.g. an invalid workspace) must never become a
+  // valid SQL link when we write a different workspace or layer into the URL.
+  removeSqlFragment(url);
   for (const name of ["workspace", "layer", "tableId", "table", "viewId", "view", "viewKind"]) {
     url.searchParams.delete(name);
   }
@@ -88,19 +91,23 @@ export function workspaceNavigationHref(urlValue, navigation) {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
+function removeSqlFragment(url) {
+  if (!url.hash) return null;
+  const parameters = new URLSearchParams(url.hash.slice(1));
+  if (!parameters.has("sql")) return null;
+  const value = parameters.get("sql");
+  parameters.delete("sql");
+  url.hash = parameters.toString();
+  return value;
+}
+
 export function extractLinkedSqlDraft(urlValue) {
   const url = new URL(urlValue, "https://schemii.invalid/");
-  const navigation = readWorkspaceNavigation(url);
-  if (!navigation.workspaceId || navigation.layer !== "sql" || !url.hash.startsWith("#")) {
-    return { sql: null, href: null };
-  }
-  const parameters = new URLSearchParams(url.hash.slice(1));
-  if (!parameters.has("sql")) return { sql: null, href: null };
-  const value = parameters.get("sql") || "";
-  parameters.delete("sql");
-  const remaining = parameters.toString();
-  url.hash = remaining ? `#${remaining}` : "";
+  const { workspaceId, layer } = readWorkspaceNavigation(url);
+  const value = workspaceId && layer === "sql" ? removeSqlFragment(url) : null;
+  if (value === null) return { sql: null, href: null };
   return {
+    workspaceId,
     sql: value.trim() && value.length <= MAX_LINKED_SQL_LENGTH ? value : null,
     href: `${url.pathname}${url.search}${url.hash}`,
   };
