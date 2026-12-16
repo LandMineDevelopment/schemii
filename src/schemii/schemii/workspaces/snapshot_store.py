@@ -1,0 +1,292 @@
+"""Snapshot operations on the workspace repository's current metadata cursor.
+
+No file access, pool checkout or service callback is allowed in these functions.
+The owner lock serializes both kinds of workspace against the same quotas.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any, Literal
+
+from schemii.common.auth.service import AuthService
+from schemii.common.backends import TargetIdentity, TargetResource
+from schemii.common.connections.operations import TargetBinding
+
+from .snapshot_models import (
+    SnapshotLayoutUpdate,
+    SnapshotWorkspace,
+    SnapshotWorkspaceSummary,
+    catalog_evidence,
+    valid_snapshot_binding,
+)
+from .store import (
+    WorkspaceConflictError,
+    WorkspaceNotFoundError,
+    WorkspaceStorageUnavailableError,
+    validate_snapshot_layout,
+)
+
+
+# The private index is safe to resolve before authorizing the saved binding.
+# Never select the document or the layout until the role check succeeds.
+_INDEX = """
+    SELECT id, owner_id, name, revision, created_at, updated_at, fingerprint,
+           connection_owner_id, connection_id, connection_revision, snapshot_id, generation
+    FROM schemii.snapshot_workspaces
+    WHERE owner_id = %s
+"""
+
+
+def _missing() -> WorkspaceNotFoundError:
+    return WorkspaceNotFoundError("Snapshot workspace was not found")
+
+
+def _summary(row: dict[str, Any]) -> SnapshotWorkspaceSummary:
+    actor = row["owner_id"]
+    identity = TargetIdentity(
+        resource=TargetResource("sqlite", (row["snapshot_id"],), row["generation"]),
+        owner_id=row["connection_owner_id"],
+        profile_id=row["connection_id"],
+        revision=row["connection_revision"],
+        role="read_only",
+    )
+    binding = TargetBinding(actor, "schemii", identity)
+    if not valid_snapshot_binding(actor, binding):
+        raise WorkspaceStorageUnavailableError("Invalid saved snapshot binding")
+    return SnapshotWorkspaceSummary(
+        id=row["id"],
+        revision=row["revision"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        name=row["name"],
+        binding=binding,
+        fingerprint=row["fingerprint"],
+    )
+
+
+def summaries(cursor: Any, owner_id: str) -> list[SnapshotWorkspaceSummary]:
+    cursor.execute(_INDEX + " ORDER BY created_at, id", (owner_id,))
+    return [_summary(row) for row in cursor.fetchall()]
+
+
+def summary(
+    cursor: Any,
+    owner_id: str,
+    workspace_id: str,
+    *,
+    lock: Literal["share", "update"] | None = None,
+) -> SnapshotWorkspaceSummary:
+    clause = {None: "", "share": " FOR SHARE", "update": " FOR UPDATE"}[lock]
+    cursor.execute(
+        _INDEX + " AND id = %s" + clause,
+        (owner_id, workspace_id),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise _missing()
+    return _summary(row)
+
+
+def lock_access(cursor: Any, binding: TargetBinding) -> None:
+    """After any owner/workspace wait, pin the profile and one complete grant.
+
+    Connection deletion checks the dependency count under its profile lock.
+    Revocation or disabling must either win before these reads, or wait until
+    this transaction has committed. No file or registry access is required.
+    """
+    identity = binding.identity
+    cursor.execute(
+        """
+        SELECT id FROM metadata.postgres_connections
+        WHERE owner_id = %s AND id = %s AND revision = %s
+          AND ownership = 'schemii' AND backend = 'sqlite' AND profile_version = 1
+          AND snapshot_id = %s AND generation = %s
+        FOR SHARE
+        """,
+        (
+            identity.owner_id,
+            identity.profile_id,
+            identity.revision,
+            identity.resource.parts[0],
+            identity.resource.generation,
+        ),
+    )
+    if cursor.fetchone() is None:
+        raise _missing()
+    # Share AuthService's same-role capability and enabled-account predicate.
+    query, values = AuthService._authoring_grant_query(binding.actor_id, "schemii")
+    cursor.execute(
+        "SELECT g.role_id "
+        + query
+        + """
+        AND g.connection_id = %s
+        ORDER BY g.role_id LIMIT 1 FOR SHARE OF a, r, ur, g
+        """,
+        (*values, identity.profile_id),
+    )
+    if cursor.fetchone() is None:
+        raise _missing()
+
+
+def _document(
+    cursor: Any,
+    current: SnapshotWorkspaceSummary,
+    request: SnapshotLayoutUpdate | None = None,
+) -> SnapshotWorkspace:
+    cursor.execute(
+        """
+        SELECT catalog::text AS catalog_json, tables FROM schemii.snapshot_workspaces
+        WHERE owner_id = %s AND id = %s AND revision = %s
+        """,
+        (current.binding.actor_id, current.id, current.revision),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise _missing()
+    fingerprint, names = catalog_evidence(current.binding, row["catalog_json"])
+    layout = SnapshotLayoutUpdate(
+        expected_revision=current.revision, tables=row["tables"]
+    )
+    if fingerprint != current.fingerprint or any(
+        p.name not in names for p in layout.tables
+    ):
+        raise WorkspaceStorageUnavailableError("Invalid saved snapshot document")
+    if request is not None:
+        validate_snapshot_layout(current.revision, request, names)
+    return SnapshotWorkspace(
+        id=current.id,
+        revision=current.revision,
+        name=current.name,
+        created_at=current.created_at,
+        updated_at=current.updated_at,
+        binding=current.binding,
+        fingerprint=current.fingerprint,
+        catalog_json=row["catalog_json"],
+        tables=layout.tables,
+    )
+
+
+def load(
+    cursor: Any,
+    expected: SnapshotWorkspaceSummary,
+    request: SnapshotLayoutUpdate | None = None,
+) -> SnapshotWorkspace:
+    current = summary(
+        cursor,
+        expected.binding.actor_id,
+        expected.id,
+        lock="update" if request is not None else "share",
+    )
+    if (
+        current.binding != expected.binding
+        or current.fingerprint != expected.fingerprint
+    ):
+        raise _missing()
+    lock_access(cursor, current.binding)
+    return _document(cursor, current, request)
+
+
+def find(
+    cursor: Any, binding: TargetBinding, fingerprint: str
+) -> SnapshotWorkspace | None:
+    """Called with the quota owner locked, before trying to consume capacity."""
+    identity = binding.identity
+    cursor.execute(
+        _INDEX
+        + """
+        AND connection_id = %s AND connection_revision = %s AND fingerprint = %s
+        FOR SHARE
+        """,
+        (binding.actor_id, identity.profile_id, identity.revision, fingerprint),
+    )
+    row = cursor.fetchone()
+    lock_access(cursor, binding)
+    if row is None:
+        return None
+    current = _summary(row)
+    if current.binding != binding:
+        raise _missing()
+    return _document(cursor, current)
+
+
+def insert(
+    cursor: Any,
+    workspace_id: str,
+    name: str,
+    binding: TargetBinding,
+    fingerprint: str,
+    catalog_json: str,
+) -> SnapshotWorkspace:
+    identity = binding.identity
+    cursor.execute(
+        """
+        INSERT INTO schemii.snapshot_workspaces (
+            id, owner_id, name, connection_owner_id, connection_id, connection_revision,
+            snapshot_id, generation, fingerprint, catalog
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::json)
+        RETURNING created_at, updated_at, revision
+        """,
+        (
+            workspace_id,
+            binding.actor_id,
+            name,
+            identity.owner_id,
+            identity.profile_id,
+            identity.revision,
+            identity.resource.parts[0],
+            identity.resource.generation,
+            fingerprint,
+            catalog_json,
+        ),
+    )
+    row = cursor.fetchone()
+    return SnapshotWorkspace(
+        id=workspace_id,
+        revision=row["revision"],
+        name=name,
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        binding=binding,
+        fingerprint=fingerprint,
+        catalog_json=catalog_json,
+        tables=(),
+    )
+
+
+def update_layout(
+    cursor: Any, current: SnapshotWorkspace, request: SnapshotLayoutUpdate
+) -> SnapshotWorkspace:
+    cursor.execute(
+        """
+        UPDATE schemii.snapshot_workspaces
+        SET tables = %s::jsonb, revision = revision + 1, updated_at = clock_timestamp()
+        WHERE owner_id = %s AND id = %s AND revision = %s
+        RETURNING revision, updated_at
+        """,
+        (
+            request.tables_json(),
+            current.binding.actor_id,
+            current.id,
+            request.expected_revision,
+        ),
+    )
+    row = cursor.fetchone()
+    return replace(
+        current,
+        revision=row["revision"],
+        updated_at=row["updated_at"],
+        tables=request.tables,
+    )
+
+
+def delete(
+    cursor: Any, owner_id: str, workspace_id: str, expected_revision: int
+) -> None:
+    current = summary(cursor, owner_id, workspace_id, lock="update")
+    if current.revision != expected_revision:
+        raise WorkspaceConflictError(current.revision)
+    cursor.execute(
+        "DELETE FROM schemii.snapshot_workspaces WHERE owner_id = %s AND id = %s",
+        (owner_id, workspace_id),
+    )

@@ -10,9 +10,11 @@ from typing import Any, Callable, Iterator, Literal
 
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.dependencies import ConnectionDependentResource
+from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import LockedConnection
+from schemii.common.connections.snapshots import is_snapshot_id
 from schemii.common.connections.store import ConnectionInUseError, ConnectionNotFoundError, WriteCancelledError
 from schemii.common.metadata.users import ensure_local_metadata_user
 from schemii.schemii.designs.store import (
@@ -22,6 +24,7 @@ from schemii.schemii.designs.store import (
     validate_design_content,
 )
 
+from . import snapshot_store
 from .models import (
     SchemiiWorkspace,
     WorkspaceCreateRecord,
@@ -31,6 +34,12 @@ from .models import (
     WorkspaceImportIssue,
     WorkspaceImportSummary,
     WorkspaceMetadataUpdate,
+)
+from .snapshot_models import (
+    SnapshotAuthorizer,
+    SnapshotLayoutUpdate,
+    SnapshotWorkspace,
+    SnapshotWorkspaceSummary,
 )
 from .store import (
     MAX_COLUMN_DISPLAY_ORDER_ENTRIES_PER_OWNER,
@@ -50,11 +59,13 @@ from .store import (
     WorkspaceTarget,
     WorkspaceTargetExistsError,
     WorkspaceDesignBootstrap,
+    prepare_snapshot,
+    snapshot_dependency,
 )
 
 
 class PostgresWorkspaceRepository:
-    """Persist local and PostgreSQL-backed editable workspaces."""
+    """Persist editable designs and separate read-only snapshot documents."""
 
     dependency_name = "schemiiWorkspaces"
 
@@ -293,6 +304,34 @@ class PostgresWorkspaceRepository:
             self._workspace_import_summary(cursor, owner_id, workspace_id),
         )
 
+    def _check_workspace_capacity(self, cursor: Any, owner_id: str) -> None:
+        cursor.execute(
+            """
+            SELECT (SELECT count(*) FROM schemii.workspaces WHERE owner_id = %s)
+                 + (SELECT count(*) FROM schemii.snapshot_workspaces WHERE owner_id = %s)
+                   AS workspace_count
+            """,
+            (owner_id, owner_id),
+        )
+        if int(cursor.fetchone()["workspace_count"]) >= self._max_workspaces_per_owner:
+            raise WorkspaceLimitError("workspace", self._max_workspaces_per_owner)
+
+    def _check_position_capacity(
+        self, cursor: Any, owner_id: str, workspace_id: str, requested: int,
+    ) -> None:
+        cursor.execute(
+            """
+            SELECT (SELECT count(*) FROM schemii.workspace_table_positions
+                    WHERE owner_id = %s AND workspace_id <> %s)
+                 + (SELECT coalesce(sum(position_count), 0) FROM schemii.snapshot_workspaces
+                    WHERE owner_id = %s AND id <> %s)
+                   AS position_count
+            """,
+            (owner_id, workspace_id, owner_id, workspace_id),
+        )
+        if int(cursor.fetchone()["position_count"]) + requested > self._max_table_positions_per_owner:
+            raise WorkspaceLimitError("table position", self._max_table_positions_per_owner)
+
     def _insert_workspace(
         self,
         cursor: Any,
@@ -304,16 +343,7 @@ class PostgresWorkspaceRepository:
         guard: WorkspaceMutationGuard | None = None,
     ) -> SchemiiWorkspace:
         ensure_local_metadata_user(cursor, owner_id)
-        cursor.execute(
-            """
-            SELECT count(*) AS workspace_count
-            FROM schemii.workspaces
-            WHERE owner_id = %s
-            """,
-            (owner_id,),
-        )
-        if int(cursor.fetchone()["workspace_count"]) >= self._max_workspaces_per_owner:
-            raise WorkspaceLimitError("workspace", self._max_workspaces_per_owner)
+        self._check_workspace_capacity(cursor, owner_id)
         if guard is not None:
             guard.check(None, cursor)
         cursor.execute(
@@ -582,23 +612,7 @@ class PostgresWorkspaceRepository:
                 if current["revision"] != request.expected_revision:
                     raise WorkspaceConflictError(current["revision"])
                 guard.check(self._workspace_target(current), locked)
-                cursor.execute(
-                    """
-                    SELECT count(*) AS position_count
-                    FROM schemii.workspace_table_positions
-                    WHERE owner_id = %s AND workspace_id <> %s
-                    """,
-                    (owner_id, workspace_id),
-                )
-                other_positions = int(cursor.fetchone()["position_count"])
-                if (
-                    other_positions + len(request.tables)
-                    > self._max_table_positions_per_owner
-                ):
-                    raise WorkspaceLimitError(
-                        "table position",
-                        self._max_table_positions_per_owner,
-                    )
+                self._check_position_capacity(cursor, owner_id, workspace_id, len(request.tables))
                 if request.column_orders is not None:
                     cursor.execute(
                         """
@@ -785,9 +799,67 @@ class PostgresWorkspaceRepository:
             raise WorkspaceMutationBlockedError(operation)
         return current
 
+    def list_snapshots(self, owner_id: str) -> list[SnapshotWorkspaceSummary]:
+        with self._transaction() as connection, connection.cursor() as cursor:
+            return snapshot_store.summaries(cursor, owner_id)
+
+    def get_snapshot_summary(self, owner_id: str, workspace_id: str) -> SnapshotWorkspaceSummary:
+        with self._transaction() as connection, connection.cursor() as cursor:
+            return snapshot_store.summary(cursor, owner_id, workspace_id)
+
+    def create_snapshot(
+        self, owner_id: str, *, name: str, binding: TargetBinding, catalog_json: str,
+        authorize: SnapshotAuthorizer,
+    ) -> SnapshotWorkspace:
+        name, fingerprint = prepare_snapshot(owner_id, name, binding, catalog_json)
+        # Service checks can acquire their own metadata connections. Keep both
+        # admission and delivery outside our transaction, even for a one-slot pool.
+        authorize(binding)
+        with self._transaction() as connection, connection.cursor() as cursor:
+            ensure_local_metadata_user(cursor, owner_id)
+            saved = snapshot_store.find(cursor, binding, fingerprint)
+            if saved is None:
+                self._check_workspace_capacity(cursor, owner_id)
+                saved = snapshot_store.insert(
+                    cursor, f"sw_{secrets.token_hex(16)}", name, binding, fingerprint, catalog_json,
+                )
+        authorize(saved.binding)
+        return saved
+
+    def get_snapshot(
+        self, owner_id: str, workspace_id: str, *, authorize: SnapshotAuthorizer,
+    ) -> SnapshotWorkspace:
+        expected = self.get_snapshot_summary(owner_id, workspace_id)
+        authorize(expected.binding)
+        with self._transaction() as connection, connection.cursor() as cursor:
+            saved = snapshot_store.load(cursor, expected)
+        authorize(saved.binding)
+        return saved
+
+    def update_snapshot_layout(
+        self, owner_id: str, workspace_id: str, request: SnapshotLayoutUpdate, *,
+        authorize: SnapshotAuthorizer,
+    ) -> SnapshotWorkspace:
+        request = SnapshotLayoutUpdate.model_validate(request)
+        expected = self.get_snapshot_summary(owner_id, workspace_id)
+        authorize(expected.binding)
+        with self._transaction() as connection, connection.cursor() as cursor:
+            ensure_local_metadata_user(cursor, owner_id)
+            current = snapshot_store.load(cursor, expected, request)
+            self._check_position_capacity(cursor, owner_id, workspace_id, len(request.tables))
+            saved = snapshot_store.update_layout(cursor, current, request)
+        authorize(saved.binding)
+        return saved
+
+    def delete_snapshot(self, owner_id: str, workspace_id: str, expected_revision: int) -> None:
+        with self._transaction() as connection, connection.cursor() as cursor:
+            snapshot_store.delete(cursor, owner_id, workspace_id, expected_revision)
+
     def count_for_connection(self, owner_id: str, connection_id: str) -> int:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
+                if is_snapshot_id(connection_id):
+                    return self._snapshot_count(cursor, owner_id, connection_id)
                 cursor.execute(
                     """
                     SELECT count(*) AS workspace_count
@@ -798,6 +870,17 @@ class PostgresWorkspaceRepository:
                 )
                 return int(cursor.fetchone()["workspace_count"])
 
+    @staticmethod
+    def _snapshot_count(cursor: Any, owner_id: str, connection_id: str) -> int:
+        cursor.execute(
+            """
+            SELECT count(*) AS workspace_count FROM schemii.snapshot_workspaces
+            WHERE connection_owner_id = %s AND connection_id = %s
+            """,
+            (owner_id, connection_id),
+        )
+        return int(cursor.fetchone()["workspace_count"])
+
     def dependencies_for_connection(
         self,
         owner_id: str,
@@ -807,6 +890,19 @@ class PostgresWorkspaceRepository:
 
         with self._transaction() as connection:
             with connection.cursor() as cursor:
+                if is_snapshot_id(connection_id):
+                    cursor.execute(
+                        """
+                        SELECT id, revision FROM schemii.snapshot_workspaces
+                        WHERE connection_owner_id = %s AND connection_id = %s
+                        ORDER BY created_at, id
+                        """,
+                        (owner_id, connection_id),
+                    )
+                    return tuple(
+                        snapshot_dependency(self.dependency_name, row["id"], row["revision"])
+                        for row in cursor.fetchall()
+                    )
                 cursor.execute(
                     """
                     SELECT workspace.id,
@@ -875,6 +971,12 @@ class PostgresWorkspaceRepository:
     ) -> None:
         """Join a connection mutation transaction to the execution lifecycle lock."""
 
+        if is_snapshot_id(connection_id):
+            # The connection row is already locked against snapshot creation.
+            count = PostgresWorkspaceRepository._snapshot_count(cursor, owner_id, connection_id)
+            if count:
+                raise ConnectionInUseError({PostgresWorkspaceRepository.dependency_name: count})
+            return
         cursor.execute(
             """
             SELECT workspace.id
