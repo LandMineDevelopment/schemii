@@ -67,7 +67,7 @@ test.beforeEach(t => {
 });
 
 function openEditor(t, kind, access, {
-  inventory = resources, roles, refreshAccess, response = () => Response.json({}),
+  inventory = resources, roles, refreshAccess, latest, response = () => Response.json({}),
   snapshotInventory, inheritedMember = false, missingMember = false, inheritedPolicies = [],
   policies = [], creating = false, inherited = { ...snapshotOnly, connections: [grant('sqlite_inherited')] },
 } = {}) {
@@ -83,7 +83,7 @@ function openEditor(t, kind, access, {
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (options.method === 'GET') {
       reads.push(url);
-      return Response.json([kind === 'role' ? role : user]);
+      return Response.json([latest ? latest() : kind === 'role' ? role : user]);
     }
     writes.push({ url, method: options.method, body: JSON.parse(options.body) });
     return typeof response === 'function' ? response(writes.at(-1)) : response;
@@ -129,6 +129,122 @@ async function stageRemoval(view) {
   await view.ai();
   view.find(node => node.tag === 'button' && node.textContent === 'Remove policy').onclick();
   assert.match(view.textContent, /Pending removal/);
+}
+
+const firstDataset = { ...snapshotOnly, connections: [snapshots[0]] };
+const otherDataset = { ...snapshotOnly, connections: [snapshots[1]] };
+
+for (const [change, before, after] of [
+  ['a replacement snapshot', firstDataset, otherDataset],
+  ['a first snapshot', pgOnly, mixed],
+  ['a role rename', pgOnly, { ...pgOnly, name: 'New name' }],
+  ['a removed role', firstDataset, null],
+]) {
+  test(`account assignments reject ${change} before applying staged policies`, async t => {
+    const reviewed = { id: 'chosen', name: 'Chosen', ...before };
+    const row = structuredClone({ ...reviewed, user_ids: ['other'], display_label: 'ignored' });
+    const current = after && { id: reviewed.id, name: reviewed.name, ...after };
+    let applied = 0;
+    const { view, input, reads, writes } = openEditor(t, 'user', pgOnly, {
+      roles: [row], snapshotInventory: available, policies: [policy],
+      response({ body }) {
+        if (body.expected_roles && !isDeepStrictEqual(body.expected_roles, [current])) return conflict();
+        applied++;
+        return Response.json({});
+      },
+    });
+    input('Chosen').checked = true;
+    await stageRemoval(view);
+    // Even a directory object updated in place must not replace the review.
+    row.name = 'Latest';
+    row.connections[0].connection_id = 'sqlite_second';
+    row.capabilities.length = 0;
+    await assert.rejects(view.save(), { status: 409, message: /reopen|reload/i });
+    assert.equal(applied, 0);
+    assert.deepEqual(reads, []);
+    assert.deepEqual(writes.map(write => write.body), [{
+      role_ids: ['chosen'], expected_roles: [reviewed], expected: account(pgOnly),
+    }]);
+    assert.equal(input('Chosen').checked, true);
+    assert.match(view.textContent, /Pending removal/);
+  });
+}
+
+test('account creation guards all selected roles and keeps the draft after a conflict', async t => {
+  const reviewed = [
+    { id: 'one', name: 'One', ...firstDataset },
+    { id: 'two', name: 'Two', ...pgOnly },
+  ];
+  const roles = [...reviewed, { id: 'three', name: 'Three', ...otherDataset }]
+    .map(role => ({ ...role, user_ids: ['other'] }));
+  const { view, input, writes, reads } = openEditor(t, 'user', null, {
+    creating: true, roles, snapshotInventory: available, response: conflict(),
+  });
+  input('Display name').value = 'New account';
+  input('Username').value = 'new-account';
+  input('Initial password').value = 'fixture-only';
+  input('One').checked = input('Two').checked = true;
+  await assert.rejects(view.save(), { status: 409, message: /reopen|reload/i });
+  assert.deepEqual(reads, []);
+  assert.equal(writes.length, 1);
+  const [{ method, body }] = writes;
+  assert.equal(method, 'POST');
+  assert.ok(!('expected' in body));
+  assert.deepEqual(body.role_ids, ['one', 'two']);
+  assert.deepEqual(body.expected_roles, reviewed);
+  assert.equal(input('One').checked && input('Two').checked, true);
+});
+
+for (const [scenario, status] of [
+  ['can finish offline', 200],
+  ['rejects a competing rename', 409],
+  ['still validates an edited role', 503],
+]) {
+  test(`a guarded policy retry after partial snapshot revocation ${scenario}`, async t => {
+    const original = team(mixed, ['reader']);
+    const remaining = { ...original, connections: [grant(pg.id), snapshots[1]] };
+    let current = original, policyAttempts = 0, changes = 0;
+    const { view, input, writes } = openEditor(t, 'role', mixed, {
+      policies: [policy], inheritedMember: true, latest: () => ({ id: 'team', ...current }),
+      response({ method, body }) {
+        if (method === 'DELETE') {
+          policyAttempts++;
+          return Response.json({}, { status: policyAttempts === 1 ? 503 : 200 });
+        }
+        const { expected, ...next } = body;
+        if (!isDeepStrictEqual(expected, current)) return conflict();
+        // The guarded PUT compares the original role first. Only an exact
+        // no-op can proceed offline without republishing the retained grant.
+        if (isDeepStrictEqual(next, current)) return Response.json({ id: 'team' });
+        if (changes) return Response.json({
+          error: { code: 'target_backend_unavailable', message: 'Snapshots offline' },
+        }, { status: 503 });
+        current = next;
+        changes++;
+        return Response.json({ id: 'team' });
+      },
+    });
+    input('Read Unavailable profile · …te_first').checked = false;
+    await stageRemoval(view);
+    await assert.rejects(view.save(), /permissions were saved.*AI changes remain/);
+    assert.deepEqual(current, remaining);
+    if (status === 409) {
+      current = { ...current, name: 'Changed by another administrator' };
+      await assert.rejects(view.save(), { status, message: /reopen|reload/i });
+    } else if (status === 503) {
+      input('Role name').value = 'Edited locally';
+      await assert.rejects(view.save(), { status, code: 'target_backend_unavailable' });
+    } else await view.save();
+    assert.equal(changes, 1);
+    assert.equal(policyAttempts, status === 200 ? 2 : 1);
+    assert.deepEqual(writes.map(w => w.method), status === 200 ? ['PUT', 'DELETE', 'PUT', 'DELETE'] : ['PUT', 'DELETE', 'PUT']);
+    assert.deepEqual(writes[0].body, { ...remaining, expected: original });
+    const retry = status === 503 ? { ...remaining, name: 'Edited locally' } : remaining;
+    assert.deepEqual(writes[2].body, { ...retry, expected: remaining });
+    assert.equal(writes[1].body.connectionId, pg.id);
+    if (status !== 200) assert.match(view.textContent, /Pending removal/);
+    else assert.deepEqual(writes[3], writes[1]);
+  });
 }
 
 for (const kind of ['user', 'role']) {
@@ -286,7 +402,10 @@ for (const kind of ['user', 'role']) {
       body: { name: 'Updated', user_ids: ['reader'], ...mixed, expected: team(mixed) },
     } : {
       url: '/api/v1/admin/accounts/reader', method: 'PATCH',
-      body: { display_name: 'Updated', role_ids: ['team'], expected: account(mixed) },
+      body: {
+        display_name: 'Updated', role_ids: ['team'], expected: account(mixed),
+        expected_roles: [{ id: 'team', name: 'Team', ...snapshotOnly, connections: [grant('sqlite_inherited')] }],
+      },
     }]);
     const saved = { id: role ? 'team' : 'reader', ...writes[0].body.expected, ...writes[0].body };
     assert.match(verify({ [role ? 'roles' : 'users']: [saved] }), /saved/);
@@ -400,6 +519,26 @@ const offline = ({ body }) => body.direct_access
   : Response.json({});
 const unrelated = { id: 'reports', name: 'Reports', user_ids: ['reader'], ...empty, capabilities: ['schemer:access'] };
 
+test('a membership edit guards only additions and leaves disabled direct and inherited grants alone', async t => {
+  const added = { id: 'books', name: 'Books team', ...pgOnly };
+  const roles = [
+    { id: 'retained', name: 'Retained', user_ids: ['reader'], ...firstDataset },
+    unrelated,
+    structuredClone({ ...added, user_ids: ['other'] }),
+  ];
+  const { view, input, writes } = openEditor(t, 'user', mixed, { roles, response: offline });
+  input('Reports').checked = false;
+  input('Books team').checked = true;
+  roles[2].dashboards[0].can_export = false;
+  await view.save();
+  assert.deepEqual(writes, [{
+    url: '/api/v1/admin/accounts/reader', method: 'PATCH',
+    body: {
+      expected: account(mixed, ['retained', 'reports']), role_ids: ['retained', 'books'], expected_roles: [added],
+    },
+  }]);
+});
+
 for (const [name, access, inventory] of [
   ['SQLite only', snapshotOnly, empty],
   ['mixed', mixed, resources],
@@ -496,7 +635,10 @@ test('a same-size role swap and grant edit are saved once even if the account re
   await view.save();
   const changed = { ...snapshotOnly, capabilities: ['schemii:access', 'schemoo:access'] };
   assert.deepEqual(writes.map(write => write.body), [
-    { expected: account(snapshotOnly, ['reports']), role_ids: ['sales'], direct_access: changed },
+    {
+      expected: account(snapshotOnly, ['reports']), role_ids: ['sales'], direct_access: changed,
+      expected_roles: [{ id: 'sales', name: 'Sales team', ...empty, capabilities: ['schemii:access'] }],
+    },
     { expected: account(changed, ['sales']) },
   ]);
 });

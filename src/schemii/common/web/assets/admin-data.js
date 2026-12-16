@@ -18,12 +18,9 @@ export const snapshotGrants = access => (access?.connections || []).filter(
   grant => grant.owner_id === POOL && isSnapshot(grant.connection_id),
 );
 
-// The comparison sent with a write is the editable state at open (or the
-// last successful save). Keep identity, credentials and derived rights out.
-export function editableSubject(kind, record) {
-  const role = kind === 'role';
-  const access = role ? record : record.direct_access;
-  const rights = {
+// Copy only grant fields, never credentials or derived rights.
+function editableAccess(access) {
+  return {
     capabilities: [...access.capabilities],
     // Match the API defaults so an omitted off switch is not a new grant edit.
     connections: access.connections.map(({ connection_id, owner_id, allow_authoring = false }) =>
@@ -32,9 +29,18 @@ export function editableSubject(kind, record) {
       dashboard_id, owner_id, connection_id, connection_owner_id, can_export = false, can_drill = false,
     }) => ({ dashboard_id, owner_id, connection_id, connection_owner_id, can_export, can_drill })),
   };
-  return role ? { name: record.name, user_ids: [...record.user_ids], ...rights } : {
+}
+
+// An account assignment depends on what this role grants, independently
+// of who else is a member. Keep the values presented when the editor opened.
+export function reviewedRole(role) {
+  return { id: role.id, name: role.name, ...editableAccess(role) };
+}
+
+export function editableSubject(kind, record) {
+  return kind === 'role' ? { name: record.name, user_ids: [...record.user_ids], ...editableAccess(record) } : {
     display_name: record.display_name, is_admin: record.is_admin, disabled: record.disabled,
-    role_ids: [...record.role_ids], direct_access: rights,
+    role_ids: [...record.role_ids], direct_access: editableAccess(record.direct_access),
   };
 }
 

@@ -4,7 +4,7 @@ import { button as btn, field, check } from './accounts-controls.js';
 import { paragraph, record, section, searchList } from './admin-components.js';
 import { accessEditor, directAccess, roleAiScopes, aiScopeLabel } from './admin-access.js';
 import {
-  POOL, accountPatch, checkSnapshotGrants, editableSubject, isSnapshot, readAdmin, snapshotGrants,
+  POOL, accountPatch, checkSnapshotGrants, editableSubject, isSnapshot, readAdmin, reviewedRole, snapshotGrants,
 } from './admin-data.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
@@ -128,7 +128,7 @@ export function editSubject(
   const originalMembers = new Set(subject?.user_ids);
   let includedActor = originalMembers.has(actor);
   const memberships = (isRole ? users : roles).map((item) => ({
-    item,
+    item: isRole ? item : reviewedRole(item),
     ...check(
       isRole ? `${item.display_name || item.username} (${item.username})` : item.name,
       isRole ? originalMembers.has(item.id) : !!subject && item.user_ids.includes(subject.id),
@@ -207,7 +207,8 @@ export function editSubject(
         activate('ai');
         throw error;
       }
-      const ids = membershipValues().map(item => item.id);
+      const selected = membershipValues();
+      const ids = selected.map(item => item.id);
       const savedName = isRole ? expected?.name : expected?.display_name;
       const nextName = name.input.value === savedName ? savedName : name.input.value.trim();
       const next = editableSubject(kind, isRole
@@ -220,6 +221,11 @@ export function editSubject(
       // unchanged assignments would unnecessarily revalidate unavailable datasets.
       const payload = !expected ? { ...next } : isRole ? { ...next, expected } : accountPatch(expected, next);
       if (!isRole) {
+        if (payload.role_ids?.length) {
+          const existing = new Set(expected?.role_ids);
+          const additions = selected.filter(role => !existing.has(role.id));
+          if (additions.length) payload.expected_roles = additions;
+        }
         if (password.input.value) payload.password = password.input.value;
         if (!savedId) {
           delete payload.disabled;
@@ -244,8 +250,9 @@ export function editSubject(
           'sqlite_unavailable', 'snapshot_unavailable'].includes(error.code)) {
           access.snapshots.invalidate();
           activate(accessTab);
-        } else if (savedId && error.status === 409) {
-          error.message += ' No AI changes were sent by this save. If the record changed, cancel and reopen it to review current permissions.';
+        } else if (error.status === 409 && (savedId || payload.expected_roles)) {
+          const source = payload.expected_roles ? 'a selected role' : 'the record';
+          error.message += ` No AI changes were sent by this save. If ${source} changed, cancel and reopen the editor to review current permissions.`;
         }
         throw error;
       }
