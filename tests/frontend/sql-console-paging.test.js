@@ -25,8 +25,9 @@ class TestNode extends EventTarget {
     if (node.className === "sql-diagnostics") this.diagnostics = node;
     if (node.className === "query-plan-actions") this.actions = node;
   }
-  showModal() {}
-  close() { this.dispatchEvent(new Event("close")); }
+  showModal() { this.open = true; }
+  close() { this.open = false; this.dispatchEvent(new Event("close")); }
+  select() {}
   remove() {}
   focus() { this.ownerDocument.activeElement = this; }
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
@@ -126,7 +127,17 @@ function fixture(t, ids = ["one"], {
     write.rollbackButton = document.createElement("button");
     write.confirm = action => confirmations.push(action);
   }
+  const saves = [];
+  const save = {
+    saveDialog: document.createElement("dialog"), saveForm: document.createElement("form"),
+    saveName: document.createElement("input"), saveQueryButton: document.createElement("button"),
+  };
+  api.createConsoleSavedQuery = async (id, body) => {
+    saves.push({ id, ...body });
+    return { id: "saved", ...body };
+  };
   const console = createSqlConsole({
+    ...save,
     ...write, api, results, resultTabs, runButton, draft, queryTabs, getRequestedWorkspaceId,
     initialDraft: startEmpty ? link : { workspaceId: workspace.id, sql: draft.value },
     cancelButton: document.createElement("button"), editorStatus: document.createElement("p"),
@@ -140,6 +151,8 @@ function fixture(t, ids = ["one"], {
   const poll = () => polls.shift().callback();
   return {
     storage, pageEvents,
+    save, saves,
+    submitSave() { save.saveForm.dispatchEvent(new Event("submit", { cancelable: true })); return settle(); },
     open(current) { workspace = current; console.syncWorkspace(current); },
     type(sql) { draft.value = sql; draft.dispatchEvent(new Event("input")); },
     tabs: () => queryTabs.querySelectorAll("[role]"),
@@ -165,6 +178,200 @@ const destination = { id: `ws_${"a".repeat(32)}`, connectionId: "pg_a", database
 const other = { ...destination, id: `ws_${"b".repeat(32)}` };
 const linkedSql = "SELECT 'linked to A'";
 const link = extractLinkedSqlDraft(`/?workspace=${destination.id}&layer=sql#${new URLSearchParams({ sql: linkedSql })}`);
+
+for (const change of ["workspace", "reopen", "query", "content"]) {
+  test(`Save rejects a stale review after a change of ${change}`, async t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true });
+    f.open(destination);
+    f.type("SELECT 'A'");
+    f.save.saveQueryButton.click();
+    assert.equal(f.save.saveDialog.open, true);
+    f.save.saveName.value = "Name for A";
+    if (change === "workspace") { f.open(other); f.type("SELECT 'B'"); }
+    if (change === "reopen") { f.open(other); f.open(destination); }
+    if (change === "query") { f.console.addQuery(); f.type("SELECT 'A'"); }
+    if (change === "content") f.type("SELECT 'edited'");
+    await f.submitSave();
+    assert.deepEqual(f.saves, []);
+    assert.equal(f.save.saveDialog.open, false);
+    f.save.saveQueryButton.click();
+    f.save.saveName.value = "Reviewed again";
+    await f.submitSave();
+    assert.deepEqual(f.saves, [{
+      id: change === "workspace" ? other.id : destination.id, name: "Reviewed again", sql: f.draft.value,
+    }]);
+    assert.deepEqual(f.submissions, []);
+  });
+}
+
+test("a late Save response cannot dismiss a new review after returning to the original workspace", async t => {
+  const f = fixture(t, [], { withQueries: true, startEmpty: true });
+  let finish;
+  f.api.createConsoleSavedQuery = () => new Promise(resolve => { finish = resolve; });
+  f.open(destination);
+  f.type("SELECT 1");
+  f.save.saveQueryButton.click();
+  await f.submitSave();
+  f.open(other);
+  f.open(destination);
+  f.save.saveQueryButton.click();
+  f.save.saveName.value = "New review";
+  finish({ id: "saved" });
+  await settle();
+  assert.equal(f.save.saveDialog.open, true);
+  assert.equal(f.save.saveName.value, "New review");
+  assert.deepEqual(f.toasts, []);
+});
+
+test("an in-flight Save blocks duplicate submits only for its own review", async t => {
+  const f = fixture(t, [], { withQueries: true, startEmpty: true });
+  const pending = [];
+  f.api.createConsoleSavedQuery = (id, body) => new Promise(resolve => pending.push({ id, body, resolve }));
+  for (const current of [destination, other]) {
+    f.open(current);
+    f.type(`SELECT '${current.id}'`);
+    f.save.saveQueryButton.click();
+    await f.submitSave();
+    await f.submitSave();
+  }
+  assert.deepEqual(pending.map(item => item.id), [destination.id, other.id]);
+  assert.equal(pending[1].body.sql, f.draft.value);
+  pending[0].resolve({ id: "first" });
+  await settle();
+  await f.submitSave();
+  assert.equal(pending.length, 2);
+  pending[1].resolve({ id: "second" });
+  await settle();
+  assert.equal(f.save.saveDialog.open, false);
+  assert.equal(f.toasts.length, 1);
+  assert.deepEqual(f.submissions, []);
+});
+
+test("quota failure keeps an addressed draft until the merged tabs are durable", async t => {
+  const tabs = `schemii.sql.queries.${destination.id}`;
+  const pending = `schemii.sql.pending.${destination.id}`;
+  const original = { name: "My query", id: "mine", sql: "SELECT 'keep'" };
+  const storage = new Map([[tabs, JSON.stringify({ activeQueryId: original.id, queries: [original] })]]);
+  await t.test("pending storage fits but the merge does not", t => {
+    const set = storage.set.bind(storage);
+    t.mock.method(storage, "set", (key, value) => {
+      if (key === tabs) throw new Error("quota");
+      return set(key, value);
+    });
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link });
+    f.open(destination);
+    assert.equal(f.draft.value, linkedSql);
+    assert.equal(f.tabs().length, 2);
+    f.open(other);
+    f.open(destination);
+    assert.equal(f.tabs().length, 2);
+    assert.equal(storage.has(pending), true);
+  });
+  await t.test("reload when space is available", t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+    f.open(destination);
+    assert.equal(f.draft.value, linkedSql);
+    assert.equal(storage.has(pending), false);
+    assert.deepEqual(JSON.parse(storage.get(tabs)).queries.map(query => query.sql), [original.sql, linkedSql]);
+    f.open(null);
+    f.open(destination);
+    assert.equal(f.tabs().length, 2);
+    assert.deepEqual(f.submissions, []);
+  });
+});
+
+test("a stale pending entry cannot duplicate a durably merged tab or undo a later edit", t => {
+  const id = "already-merged";
+  const entry = sql => JSON.stringify({ activeQueryId: id, queries: [{ id, name: "Linked query", sql }] });
+  const pending = `schemii.sql.pending.${destination.id}`;
+  const storage = new Map([
+    [pending, entry(linkedSql)],
+    [`schemii.sql.queries.${destination.id}`, entry("SELECT 'edited'")],
+  ]);
+  const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
+  f.open(destination);
+  assert.equal(f.tabs().length, 1);
+  assert.equal(f.draft.value, "SELECT 'edited'");
+  assert.equal(storage.has(pending), false);
+  assert.deepEqual(f.submissions, []);
+});
+
+test("a same-document link stays recoverable after a quota failure until an edit persists", t => {
+  const f = fixture(t, [], { withQueries: true, startEmpty: true });
+  f.open(destination);
+  f.console.setDraft("SELECT 'live'");
+  const tabs = `schemii.sql.queries.${destination.id}`;
+  const pending = `schemii.sql.pending.${destination.id}`;
+  const set = f.storage.set.bind(f.storage);
+  const write = t.mock.method(f.storage, "set", (key, value) => {
+    if (key === tabs) throw new Error("quota");
+    return set(key, value);
+  });
+  f.console.receiveLinkedDraft(link);
+  assert.equal(f.storage.has(pending), true);
+  assert.equal(f.tabs().length, 2);
+  write.mock.restore();
+  f.console.setDraft("SELECT 'updated'");
+  assert.equal(f.storage.has(pending), false);
+  assert.deepEqual(JSON.parse(f.storage.get(tabs)).queries.map(query => query.sql), ["SELECT 'live'", "SELECT 'updated'"]);
+});
+
+const starters = [{ name: "Welcome", sql: "SELECT 'starter'", starter: true }];
+
+test("starter discovery retries on return after an error and leaves a replacement tab alone", async t => {
+  const f = fixture(t, [], { withQueries: true, startEmpty: true });
+  f.api.listConsoleSavedQueries = async () => { throw new Error("temporarily unavailable"); };
+  f.open(destination);
+  await settle();
+  assert.equal(f.errors.length, 1);
+  f.open(null);
+  f.api.listConsoleSavedQueries = async () => starters;
+  f.open(destination);
+  await settle();
+  assert.equal(f.draft.value, starters[0].sql);
+  f.open(other);
+  f.console.addQuery();
+  f.queryTabs.querySelectorAll("button").find(node => node.attributes["aria-label"] === "Close Query 1").click();
+  await settle();
+  assert.equal(f.draft.value, "");
+  assert.equal(f.tabs()[0].textContent, "Query 2");
+});
+
+test("starter discovery can resume after switching away from an untouched placeholder", async t => {
+  const f = fixture(t, [], { withQueries: true, startEmpty: true });
+  const responses = [];
+  f.api.listConsoleSavedQueries = id => id === destination.id
+    ? new Promise(resolve => responses.push(resolve)) : Promise.resolve([]);
+  f.open(destination);
+  f.open(other);
+  f.type("SELECT 'B'");
+  responses[0](starters);
+  await settle();
+  assert.equal(f.draft.value, "SELECT 'B'");
+  f.open(destination);
+  responses[1](starters);
+  await settle();
+  assert.equal(f.draft.value, starters[0].sql);
+  assert.deepEqual(f.submissions, []);
+});
+
+for (const change of ["clear", "clear an empty query", "delete typed text"]) {
+  test(`starter discovery preserves the empty tab when users ${change}`, async t => {
+    const f = fixture(t, [], { withQueries: true, startEmpty: true });
+    f.api.listConsoleSavedQueries = async () => starters;
+    f.open(destination);
+    if (change !== "clear an empty query") f.type("SELECT 'temporary'");
+    if (change === "delete typed text") f.type("");
+    else f.console.clearDraft();
+    await settle();
+    assert.equal(f.draft.value, "");
+    f.open(null);
+    f.open(destination);
+    await settle();
+    assert.equal(f.draft.value, "");
+    assert.deepEqual(f.submissions, []);
+  });
+}
 
 test("a missing linked workspace cannot deliver SQL to the next workspace", async t => {
   const f = fixture(t, [], { withQueries: true, startEmpty: true, link });

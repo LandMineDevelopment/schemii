@@ -1,5 +1,6 @@
 import { populateScopedReasoningOptions, reasoningForSelection } from "#common/ai-reasoning.js";
 import { designExportReceipt, workspaceReceiptUrl } from "./ai-app-receipts.js";
+import { MAX_LINKED_SQL_LENGTH } from "./workspace-navigation.js";
 import { downloadContent, createIconElement } from "#common/ui.js";
 import { validateCopyHandoff, openCopyHandoff } from "./ai-copy-handoff.js";
 import { element } from "#common/dom.js";
@@ -76,7 +77,7 @@ export function setAssistantDesignSavedHandler(handler) {
 }
 
 export function setAssistantConsoleWorkspace(id) {
-  if (id !== consoleWorkspaceId) pendingConsoleLink = null;
+  if (id !== consoleWorkspaceId) invalidateConsoleLink();
   consoleWorkspaceId = id;
 }
 
@@ -116,6 +117,7 @@ function workspaceId() {
 }
 
 function setNotice(message, tone = "info") {
+  if (pendingConsoleLink) pendingConsoleLink.showingRecovery = false;
   elements.notice.textContent = message;
   elements.notice.dataset.tone = tone;
   elements.notice.hidden = !message;
@@ -473,7 +475,7 @@ function clearActivity() {
 
 function resetConversation() {
   if (pendingProposal || pendingProposalBatch) closeProposalReview();
-  pendingConsoleLink = null;
+  invalidateConsoleLink();
   stopProgress();
   interruptedRefresh = false;
   clearActivity();
@@ -1250,6 +1252,7 @@ async function showQueryResult(operationId) {
 // Progress updates replace the chat object. Pin its identity and invalidate
 // outstanding requests even if the user leaves and then returns to this chat.
 function beginConsoleLink() {
+  invalidateConsoleLink();
   if (!chat?.workspaceId || chat.workspaceId !== consoleWorkspaceId || chat.workspaceId !== workspaceId()) {
     setNotice("Reopen the assistant in the original workspace to open this SQL draft.", "error");
     return null;
@@ -1263,16 +1266,57 @@ function currentConsoleLink(link) {
     && chat.workspaceId === link.workspaceId && workspaceId() === link.workspaceId;
 }
 
+function invalidateConsoleLink() {
+  if (pendingConsoleLink?.showingRecovery) setNotice("");
+  pendingConsoleLink = null;
+}
+
+function offerSqlCopy(link, sql) {
+  const limit = MAX_LINKED_SQL_LENGTH.toLocaleString("en-US");
+  const explain = message => {
+    setNotice(message);
+    link.showingRecovery = true;
+  };
+  explain(`This draft exceeds the ${limit}-character link limit. Copy the full SQL and paste it into a new query in this workspace. Nothing ran.`);
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "ui-button compact";
+  copy.textContent = "Copy full SQL";
+  elements.notice.append(copy);
+  const current = () => currentConsoleLink(link) && elements.notice.contains(copy);
+  copy.onclick = async () => {
+    if (!current()) return;
+    copy.disabled = true;
+    try {
+      await navigator.clipboard.writeText(sql);
+      if (current()) explain("Full SQL copied. Paste it into a new query in this workspace and review it before running.");
+    } catch {
+      if (!current()) return;
+      explain("Clipboard access failed. Copy the selected SQL manually and paste it into a new query.");
+      const text = document.createElement("textarea");
+      text.setAttribute("aria-label", "Full SQL draft");
+      text.readOnly = true;
+      text.spellcheck = false;
+      text.value = sql;
+      elements.notice.append(text);
+      text.focus();
+      text.select();
+    }
+  };
+}
+
 function openConsole(link, operation, proposal) {
   if (!currentConsoleLink(link) || !proposal || proposal.actionType !== "console_script" || !proposal.details?.sql) return;
   if (operation.kind !== "console_script" || operation.status !== "succeeded"
     || operation.chatId !== link.chatId || proposal.chatId !== link.chatId || operation.proposalId !== proposal.id
     || (operation.resourceId != null && operation.resourceId !== link.workspaceId)) return;
+  const sql = proposal.details.sql;
+  if (sql.length > MAX_LINKED_SQL_LENGTH) return offerSqlCopy(link, sql);
   const url = new URL(location.href);
   url.searchParams.set("workspace", link.workspaceId);
   url.searchParams.set("layer", "sql");
   for (const key of ["table", "tableId", "view", "viewId", "viewKind"]) url.searchParams.delete(key);
-  url.hash = new URLSearchParams({ sql: proposal.details.sql }).toString();
+  url.hash = new URLSearchParams({ sql }).toString();
   location.href = url.toString();
 }
 
@@ -1551,7 +1595,7 @@ elements.body?.addEventListener("click", async event => {
 
 document.addEventListener("visibilitychange", () => document.hidden ? pauseProgress() : resumeProgress());
 window.addEventListener("pagehide", () => {
-  pendingConsoleLink = null;
+  invalidateConsoleLink();
   pauseProgress();
 });
 window.addEventListener("pageshow", resumeProgress);

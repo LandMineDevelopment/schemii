@@ -149,7 +149,9 @@ export function createSqlConsole({
   let libraryLoading = false;
   let libraryError = null;
   let libraryBusy = false;
+  let saveReview = null;
   let starterHydrationPending = false;
+  let pendingMergeKey = null;
   let generation = 0;
   let cancelPoll = null;
   let busy = false;
@@ -452,15 +454,23 @@ export function createSqlConsole({
       activeQueryId: activeId,
       queries: items.map(({ id, name, sql }) => ({ id, name, sql })),
     }) : null;
-    if (storeValue(key, value)) unsavedDrafts.delete(key);
+    const stored = storeValue(key, value);
+    if (stored) unsavedDrafts.delete(key);
     else unsavedDrafts.set(key, value);
+    return stored;
   }
 
   function persistQueries() {
     if (draftTimer !== null) clearTimeout(draftTimer);
     draftTimer = null;
     if (!workspaceId || !queryTabs) return;
-    writeDrafts(consoleStorageKey(workspaceId, "queries"), queries, activeQueryId);
+    starterHydrationPending = false;
+    const stored = writeDrafts(consoleStorageKey(workspaceId, "queries"), queries, activeQueryId);
+    // Keep the recoverable copy if the merged tabs only fit in memory.
+    if (stored && pendingMergeKey) {
+      writeDrafts(pendingMergeKey, null);
+      pendingMergeKey = null;
+    }
   }
 
   // A PostgreSQL workspace has a fixed target. Its revision can change on
@@ -473,15 +483,15 @@ export function createSqlConsole({
   function queueQuery(destination, query) {
     const key = consoleStorageKey(destination, "pending");
     writeDrafts(key, [...pendingQueries(key), query], query.id);
+    return key;
   }
 
   function receiveLinkedDraft(link) {
     if (!queryTabs || !link?.workspaceId || !link.sql?.trim()) return;
     const query = createQuery("Linked query", link.sql);
-    if (workspace()?.id !== link.workspaceId) {
-      queueQuery(link.workspaceId, query);
-      return;
-    }
+    const pendingKey = queueQuery(link.workspaceId, query);
+    if (workspace()?.id !== link.workspaceId) return;
+    pendingMergeKey = pendingKey;
     captureDraft();
     query.name = tabName(queries, query.name);
     queries.push(query);
@@ -510,6 +520,7 @@ export function createSqlConsole({
     ));
     const pendingKey = consoleStorageKey(nextWorkspaceId, "pending");
     const incoming = pendingQueries(pendingKey);
+    pendingMergeKey = incoming.length ? pendingKey : null;
     if (incoming.length) {
       // Only the generated, empty starter placeholder is disposable.
       if (starterHydrationPending) queries = [];
@@ -528,8 +539,9 @@ export function createSqlConsole({
     libraryLoading = false;
     libraryError = null;
     draft.value = activeQuery()?.sql || "";
-    persistQueries();
-    if (incoming.length) writeDrafts(pendingKey, null);
+    // Do not turn a temporary placeholder into a restored tab if the user
+    // switches workspaces or reloads while starter discovery is in flight.
+    if (!starterHydrationPending) persistQueries();
     renderQueryTabs();
     renderQueryDrawer();
     void refreshLibrary(nextWorkspaceId, generation);
@@ -549,7 +561,7 @@ export function createSqlConsole({
     const starters = savedQueryItems
       .filter(item => item.starter)
       .sort((left, right) => left.name.localeCompare(right.name));
-    if (!starters.length) return;
+    if (!starters.length) return persistQueries();
     queries = starters.map(item => createQuery(item.name, item.sql));
     activeQueryId = queries[0].id;
     draft.value = queries[0].sql;
@@ -705,6 +717,7 @@ export function createSqlConsole({
   }
 
   function updateControls() {
+    if (saveReview && !currentSaveReview(saveReview)) dismissSaveReview();
     updateEditor();
     const current = workspace();
     const active = operationActive();
@@ -1547,7 +1560,10 @@ export function createSqlConsole({
   }
 
   function clearDraft() {
-    if (!draft.value) return false;
+    if (!draft.value) {
+      if (starterHydrationPending) persistQueries();
+      return false;
+    }
     draft.value = "";
     persistDraft();
     updateControls();
@@ -1572,35 +1588,52 @@ export function createSqlConsole({
     }
   }
 
+  function currentSaveReview(review) {
+    return review && review === saveReview && saveDialog.open
+      && review.workspaceId === workspace()?.id && review.generation === generation
+      && review.query === activeQuery() && review.sql === draft.value;
+  }
+
+  function dismissSaveReview() {
+    saveReview = null;
+    if (saveDialog?.open) saveDialog.close();
+  }
+
   function openSaveDialog() {
-    if (!saveDialog || !draft.value.trim()) return;
-    saveName.value = activeQuery()?.name || "Query";
+    const query = activeQuery();
+    if (!saveDialog || !available() || !query || !draft.value.trim() || busy || operationActive()) return;
+    const review = { workspaceId, generation, query, sql: draft.value, saving: false };
+    saveReview = review;
+    saveName.value = query.name;
     saveDialog.showModal();
-    requestAnimationFrame(() => { saveName.focus(); saveName.select(); });
+    requestAnimationFrame(() => {
+      if (!currentSaveReview(review)) return;
+      saveName.focus();
+      saveName.select();
+    });
   }
 
   async function saveCurrentQuery(event) {
     event?.preventDefault();
+    const review = saveReview;
+    if (!currentSaveReview(review)) return dismissSaveReview();
     const name = saveName?.value.trim();
-    const sql = draft.value.trim();
-    if (!workspaceId || !name || !sql || libraryBusy) return;
-    const savingWorkspace = workspaceId;
-    libraryBusy = true;
+    if (!name || libraryBusy || review.saving) return;
+    review.saving = true;
     try {
-      const saved = await api.createConsoleSavedQuery(savingWorkspace, {
+      const saved = await api.createConsoleSavedQuery(review.workspaceId, {
         name: name.slice(0, 80),
-        sql,
+        sql: review.sql.trim(),
       });
-      if (workspaceId !== savingWorkspace) return;
+      if (!currentSaveReview(review)) return;
       savedQueryItems = [saved, ...savedQueryItems.filter(item => item.id !== saved.id)];
-      saveDialog?.close();
+      dismissSaveReview();
       toggleQueryDrawer(true);
       showToast("Query saved in Schemii metadata.");
     } catch (error) {
-      onError(error);
+      if (currentSaveReview(review)) onError(error);
     } finally {
-      libraryBusy = false;
-      renderQueryDrawer();
+      review.saving = false;
     }
   }
 
@@ -1660,12 +1693,15 @@ export function createSqlConsole({
     if (event.key === "Escape") { event.preventDefault(); dismissDrawer(); }
   });
   saveQueryButton?.addEventListener("click", openSaveDialog);
+  saveDialog?.addEventListener("close", () => { if (!saveDialog.open) saveReview = null; });
   saveForm?.addEventListener("submit", event => void saveCurrentQuery(event));
   results.tabIndex = 0;
   for (const eventName of ["select", "selectionchange"]) {
     draft.addEventListener(eventName, updateEditor);
   }
   draft.addEventListener("input", event => {
+    if (saveReview) dismissSaveReview();
+    starterHydrationPending = false;
     if (!workspaceId) captureDraft();
     else if (queryTabs) {
       activeQuery().sql = draft.value;
