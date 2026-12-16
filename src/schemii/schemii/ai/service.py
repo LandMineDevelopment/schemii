@@ -36,7 +36,6 @@ from schemii.schemii.designs.models import (
     DesignView,
     SchemiiDesignReplace,
 )
-from schemii.schemii.migrations.models import MigrationPlanCreate
 
 from .models import (
     SchemiiAiPreferencesResult,
@@ -1084,7 +1083,9 @@ class AiService:
                 summary = {"designRevision": saved.revision, "effect": "saved_to_design", "liveDatabaseChanged": False}
             elif proposal.action_type == "migration_review":
                 plan = actions.create_migration_plan(self.services, owner, chat.workspace_id,
-                    workspace.revision, design.revision, actions.MigrationPlanAction.model_validate(action))
+                    workspace.revision, design.revision, actions.MigrationPlanAction.model_validate(action),
+                    expected=binding)
+                self._check_delivery(binding, TargetOperation.MIGRATION_REVIEW)
                 resource_kind = "migrationPlan"
                 resource_id = plan.id
                 summary = plan.model_dump(mode="json", by_alias=True)

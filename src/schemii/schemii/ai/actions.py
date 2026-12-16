@@ -19,6 +19,7 @@ from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr, creat
 from psycopg import sql
 
 from schemii.common.api.models import ApiModel
+from schemii.common.connections.operations import TargetBinding
 from schemii.schemii.catalog.models import RelationRef
 from schemii.schemii.catalog.service import RelationBrowserError, RelationBrowserService
 from schemii.schemii.designs.models import (
@@ -212,13 +213,13 @@ def execute_baseline_reset(services: Any, owner: str, workspace: str, action: Ba
 def create_migration_plan(
     services: Any, owner: str, workspace: str,
     expected_workspace_revision: int, expected_design_revision: int,
-    action: MigrationPlanAction,
+    action: MigrationPlanAction, *, expected: TargetBinding | None = None,
 ) -> Any:
     request = MigrationPlanCreate(
         **action.model_dump(), expected_workspace_revision=expected_workspace_revision,
         expected_design_revision=expected_design_revision,
     )
-    return services.migrations.create_plan(owner, workspace, request)
+    return services.migrations.create_plan(owner, workspace, request, expected=expected)
 
 
 def execute_migration(services: Any, owner: str, workspace: str, action: MigrationApplyAction) -> Any:

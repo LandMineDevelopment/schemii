@@ -1,6 +1,7 @@
 """Schemii workspace lifecycle routes and retained prototype adapters."""
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
+from pydantic import Field
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
@@ -68,12 +69,31 @@ class SchemiiPostgresWorkspaceResponse(ApiModel):
     layout: SchemiiDesignLayout
 
 
+class AssistantWorkspacePrincipal(Principal):
+    """Only server-side assistant dispatch supplies evidence of the approved target."""
+
+    target: TargetBinding = Field(exclude=True, repr=False)
+
+
+def _assistant_target(principal: Principal) -> TargetBinding | None:
+    return principal.target if isinstance(principal, AssistantWorkspacePrincipal) else None
+
+
 def _workspaces(request: Request) -> WorkspaceRepository:
     return request.app.state.services.workspaces
 
 
 def _connections(request: Request) -> ProductConnectionAccess:
     return request.app.state.services.connections.for_product("schemii")
+
+
+def _check_assistant_access(request: Request, principal: Principal) -> None:
+    """Recheck assistant permission after waiting for the target and before saving."""
+    target = _assistant_target(principal)
+    if target is not None:
+        _connections(request).check_operation(
+            principal.user_id, target.identity.profile_id, TargetOperation.AI_READ, expected=target,
+        )
 
 
 def _designs(request: Request) -> DesignRepository:
@@ -95,6 +115,16 @@ def _require_workspace_target(
         or (namespace is not None and workspace.namespace != namespace)
     ):
         raise ApiProblem(409, "workspace_target_changed", "The workspace connection identity changed")
+
+
+def _recheck_catalog_access(
+    request: Request, principal: Principal, binding: TargetBinding,
+) -> None:
+    """Both the original catalog operation and assistant access must still be allowed."""
+    _connections(request).check_operation(
+        principal.user_id, binding.identity.profile_id, TargetOperation.INSPECT_CATALOG, expected=binding,
+    )
+    _check_assistant_access(request, principal)
 
 
 def _workspace_limit(error: WorkspaceLimitError) -> ApiProblem:
@@ -197,7 +227,8 @@ def open_postgres_workspace(
     operation = TargetOperation.INSPECT_CATALOG
     try:
         with discovery_errors(), access.use_operation(
-            actor, body.connection_id, operation, request.app.state.services.postgres
+            actor, body.connection_id, operation, request.app.state.services.postgres,
+            expected=_assistant_target(principal),
         ) as target:
             binding = target.binding
             database = target.connection.database
@@ -206,10 +237,11 @@ def open_postgres_workspace(
             )
             created = False
             if workspace is None:
-                access.check_operation(actor, body.connection_id, operation, expected=binding)
+                _recheck_catalog_access(request, principal, binding)
                 catalog = request.app.state.services.postgres.introspect(
                     target.connection, body.namespace
                 )
+                _check_assistant_access(request, principal)
                 migrations = request.app.state.services.migrations
                 assert migrations is not None
                 try:
@@ -233,7 +265,7 @@ def open_postgres_workspace(
             _require_workspace_target(workspace, binding, database, body.namespace)
             design = _designs(request).get(actor, workspace.id)
             layout = _designs(request).get_layout(actor, workspace.id)
-            access.check_operation(actor, body.connection_id, operation, expected=binding)
+            _recheck_catalog_access(request, principal, binding)
             return SchemiiPostgresWorkspaceResponse(
                 created=created, workspace=workspace, design=design, layout=layout
             )
@@ -313,6 +345,7 @@ def update_workspace_layout(
             workspace.connection_id,
             TargetOperation.INSPECT_CATALOG,
             request.app.state.services.postgres,
+            expected=_assistant_target(principal),
         ) as target:
             connection = target.connection
             _require_workspace_target(workspace, target.binding, connection.database)
@@ -323,14 +356,12 @@ def update_workspace_layout(
                     "The workspace connection changed before the layout could be saved",
                     details={"currentRevision": connection.revision},
                 )
+            _check_assistant_access(request, principal)
             catalog = request.app.state.services.postgres.introspect(
                 connection,
                 workspace.namespace,
             )
-            _connections(request).check_operation(
-                principal.user_id, workspace.connection_id,
-                TargetOperation.INSPECT_CATALOG, expected=target.binding,
-            )
+            _recheck_catalog_access(request, principal, target.binding)
             _require_workspace_target(workspace, target.binding, catalog.database, catalog.namespace)
             live_tables = {table.name for table in catalog.tables}
             unknown_tables = sorted(
@@ -381,10 +412,7 @@ def update_workspace_layout(
             saved = _workspaces(request).update_layout(
                 principal.user_id, workspace_id, body,
             )
-            _connections(request).check_operation(
-                principal.user_id, workspace.connection_id,
-                TargetOperation.INSPECT_CATALOG, expected=target.binding,
-            )
+            _recheck_catalog_access(request, principal, target.binding)
             return saved
     except WorkspaceNotFoundError as error:
         raise _workspace_not_found(error) from error
@@ -449,9 +477,11 @@ def get_workspace_catalog(
         workspace.connection_id,
         TargetOperation.INSPECT_CATALOG,
         request.app.state.services.postgres,
+        expected=_assistant_target(principal),
     ) as target:
         connection = target.connection
         _require_workspace_target(workspace, target.binding, connection.database)
+        _check_assistant_access(request, principal)
         catalog = request.app.state.services.postgres.introspect(
             connection,
             workspace.namespace,
@@ -469,10 +499,7 @@ def get_workspace_catalog(
         deep=True,
     )
     with discovery_errors():
-        _connections(request).check_operation(
-            principal.user_id, workspace.connection_id,
-            TargetOperation.INSPECT_CATALOG, expected=binding,
-        )
+        _recheck_catalog_access(request, principal, binding)
     return WorkspaceCatalogResponse(
         workspace=workspace,
         catalog=catalog,

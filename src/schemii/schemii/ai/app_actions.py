@@ -75,6 +75,7 @@ OPERATIONS = {
 }
 
 APP_PERMISSIONS = {item.permission: (item.label, item.group, 'app_actions', 'app_approval_required') for item in OPERATIONS.values()}
+_WORKSPACE_INSPECTIONS = {'open_postgres_workspace', 'get_catalog', 'update_browser_layout'}
 
 
 def _public_connection_body(model):
@@ -126,13 +127,13 @@ def action_target(services, owner, workspace_id, action, *, expected=None):
     """Resolve the destination named by the action, which can differ from the chat."""
     parsed = AppAction.model_validate(action).root
     name, args = parsed.operation, parsed.args
-    if name in {'get_catalog', 'update_browser_layout'}:
+    if name in _WORKSPACE_INSPECTIONS:
+        access = services.connections.for_product("schemii")
+        if name == 'open_postgres_workspace':
+            return check_target(access, owner, args.body.connection_id,
+                                TargetOperation.INSPECT_CATALOG, expected=expected)
         workspace = services.workspaces.get(owner, args.workspace_id or workspace_id)
-        return check_source(services.connections.for_product("schemii"), owner, workspace,
-                            TargetOperation.INSPECT_CATALOG, expected=expected)
-    if name == 'open_postgres_workspace':
-        return check_target(services.connections.for_product("schemii"), owner,
-                            args.body.connection_id, TargetOperation.INSPECT_CATALOG, expected=expected)
+        return check_source(access, owner, workspace, TargetOperation.INSPECT_CATALOG, expected=expected)
     if hasattr(args, 'connection_id'):
         required = {
             'test_connection': (TargetOperation.TEST_CONNECTION,),
@@ -172,7 +173,13 @@ def execute_action(services, owner, workspace_id, action, *, expected=None):
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
     if 'response' in inspect.signature(operation.handler).parameters:
         kwargs['response'] = Response()
-    value = operation.handler(request=request, principal=Principal(user_id=owner, authentication_source='local_prototype'), **kwargs)
+    if parsed.operation in _WORKSPACE_INSPECTIONS:
+        principal = workspaces.AssistantWorkspacePrincipal(
+            user_id=owner, authentication_source='local_prototype', target=binding,
+        )
+    else:
+        principal = Principal(user_id=owner, authentication_source='local_prototype')
+    value = operation.handler(request=request, principal=principal, **kwargs)
     if parsed.operation == 'list_connections':
         value.connections = [profile for profile in value.connections
                              if supports_assistant(services.connections, owner, 'schemii', profile)]
