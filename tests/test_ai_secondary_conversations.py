@@ -343,7 +343,9 @@ def test_delete_selected_subject_ends_the_batch(library):
     assert len(case.runtime.requests) == 1
 
 
-def test_actor_inventory_keeps_private_managed_and_viewer_roles_distinct(monkeypatch, report):
+def test_actor_inventory_keeps_private_managed_and_viewer_roles_distinct(
+    monkeypatch, report
+):
     auth = AuthService(enabled=True, setup_token="unused")
     connection = dict(connection_id="source", owner_id=POOL, allow_authoring=True)
     grant = dict(
@@ -384,7 +386,9 @@ def test_actor_inventory_keeps_private_managed_and_viewer_roles_distinct(monkeyp
         state["roles"]["unrelated"] = dict(id="unrelated", user_ids=["someone-else"])
 
     def current(token="session"):
-        return inventory_decision(report.services, auth, "viewer", token, owned, shared)[0]
+        return inventory_decision(
+            report.services, auth, "viewer", token, owned, shared
+        )[0]
 
     monkeypatch.setattr(
         auth, "read_snapshot", lambda: pytest.fail("unbounded account read")
