@@ -2,7 +2,9 @@ import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button as btn, field, check } from './accounts-controls.js';
 import { paragraph, record, section, searchList } from './admin-components.js';
-import { accessEditor, directAccess, roleAiScopes, aiScopeLabel, isSnapshotGrant, isSnapshotId } from './admin-access.js';
+import {
+  accessEditor, directAccess, sameAccess, roleAiScopes, aiScopeLabel, isSnapshotGrant, isSnapshotId,
+} from './admin-access.js';
 import { POOL } from './admin-data.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
@@ -145,7 +147,8 @@ export function editSubject(
     ),
   }));
   const membershipValues = () => memberships.filter((m) => m.input.checked).map((m) => m.item);
-  const originalRoles = new Set(isRole ? [] : membershipValues());
+  let savedRoles = new Set(isRole ? [] : membershipValues());
+  let savedDirect = direct;
   const getScopes = providers => {
     const own = access.values();
     const scopes = roleAiScopes(own);
@@ -199,16 +202,22 @@ export function editSubject(
         activate('ai');
         throw error;
       }
+      const selected = membershipValues();
+      const ids = selected.map(item => item.id);
       const payload = isRole
-        ? { name: name.input.value.trim(), user_ids: membershipValues().map((u) => u.id), ...values }
+        ? { name: name.input.value.trim(), user_ids: ids, ...values }
         : {
             display_name: name.input.value.trim(),
             is_admin: admin.input.checked,
-            role_ids: membershipValues().map((r) => r.id),
-            direct_access: values,
             ...(password.input.value ? { password: password.input.value } : {}),
             ...(savedId ? { disabled: disabled.input.checked } : { username: username.input.value.trim() }),
           };
+      // Each supplied PATCH field replaces its whole set and can require an online snapshot.
+      if (!isRole) {
+        if (!savedId || selected.length !== savedRoles.size || selected.some(role => !savedRoles.has(role)))
+          payload.role_ids = ids;
+        if (!savedId || !sameAccess(savedDirect, values)) payload.direct_access = values;
+      }
       const result = await requestJson(
         `${API}/${isRole ? 'roles' : 'accounts'}${savedId ? `/${encodeURIComponent(savedId)}` : ''}`,
         { method: savedId ? (isRole ? 'PUT' : 'PATCH') : 'POST', body: payload },
@@ -218,6 +227,11 @@ export function editSubject(
       password.input.required = false;
       const affectsActor = isRole ? includedActor || payload.user_ids.includes(actor) : savedId === actor;
       if (isRole) includedActor = payload.user_ids.includes(actor);
+      else {
+        // The account write is durable even if refreshing permissions or saving AI policies fails.
+        savedRoles = new Set(selected);
+        savedDirect = values;
+      }
       if (affectsActor && !signal.aborted) {
         try {
           await refreshAccess();
@@ -409,8 +423,8 @@ export function editSubject(
               aiScopeLabel(policy, resources),
               `${provider.name}${policy.modelId ? ` · ${policy.modelId} · ${reasoningLabel(policy.reasoningEffort)}` : ''}`,
               `${
-                active ? (originalRoles.has(role) ? 'Active' : 'Active after save') : 'Inactive'
-              } · Source: role ${role.name}${originalRoles.has(role) ? '' : ' · Pending role assignment'}`,
+                active ? (savedRoles.has(role) ? 'Active' : 'Active after save') : 'Inactive'
+              } · Source: role ${role.name}${savedRoles.has(role) ? '' : ' · Pending role assignment'}`,
               btn(`Edit role ${role.name}`, () => go(`roles/${encodeURIComponent(role.id)}`)),
             ),
           );

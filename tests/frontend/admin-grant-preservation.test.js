@@ -57,7 +57,9 @@ test.beforeEach(t => {
   t.after(() => { delete globalThis.document; delete globalThis.Node; });
 });
 
-function openEditor(t, kind, access, inventory = resources, response = Response.json({})) {
+function openEditor(t, kind, access, {
+  inventory = resources, roles, respond = () => Response.json({}), refreshAccess,
+} = {}) {
   const user = { id: 'reader', username: 'reader', display_name: 'Reader', direct_access: access };
   const inherited = { ...snapshotOnly, connections: [grant('sqlite_inherited')] };
   const personal = ['pg_personal', 'sqlite_unlisted'].map(connectionId => ({
@@ -67,11 +69,13 @@ function openEditor(t, kind, access, inventory = resources, response = Response.
   const view = new Control('main');
   const writes = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    writes.push({ url, method: options.method, body: JSON.parse(options.body) });
-    return response;
+    const body = JSON.parse(options.body);
+    writes.push({ url, method: options.method, body });
+    return respond(body);
   });
   editSubject({
-    users: [user], roles: [role], resources: inventory, signal: new AbortController().signal,
+    users: [user], roles: roles ?? [role], resources: inventory, signal: new AbortController().signal,
+    actor: refreshAccess ? user.id : 'admin', refreshAccess,
     dbName: g => g.connection_id, appNames: set => set.capabilities.join(', '), roleSummary: r => r.name,
     readPolicies: async () => ({
       providers: [{ path: 'zen', name: 'Zen', state: { connected: true, connections: personal } }],
@@ -88,7 +92,7 @@ function openEditor(t, kind, access, inventory = resources, response = Response.
         },
       };
     },
-  }, kind, kind === 'role' ? role : user);
+  }, kind, kind === 'role' ? role : access ? user : null);
   const input = caption => view.find(n => n.tag === 'label' && n.textContent.startsWith(caption))
     .find(n => n.tag === 'input');
   return { view, input, writes };
@@ -105,7 +109,7 @@ for (const kind of ['user', 'role']) {
       url: '/api/v1/admin/roles/team', method: 'PUT', body: { name: 'Updated', user_ids: ['reader'], ...mixed },
     } : {
       url: '/api/v1/admin/accounts/reader', method: 'PATCH',
-      body: { display_name: 'Updated', disabled: false, is_admin: false, role_ids: ['team'], direct_access: mixed },
+      body: { display_name: 'Updated', disabled: false, is_admin: false, role_ids: ['team'] },
     }]);
     const databaseAccess = view.find(node => node['aria-label'] === 'Database access');
     assert.match(databaseAccess.textContent, /2 SQLite snapshots/);
@@ -137,21 +141,59 @@ for (const kind of ['user', 'role']) {
     assert.deepEqual(writes, []);
     input('Schemii —').checked = true;
     await view.save();
-    assert.deepEqual((writes[0].body.direct_access ?? writes[0].body).connections, mixed.connections);
+    if (kind === 'role') assert.deepEqual(writes[0].body.connections, mixed.connections);
+    else assert.deepEqual(writes[0].body, { display_name: 'Reader', disabled: false, is_admin: false });
   });
 }
 
 for (const [kind, status, code] of [['role', 409, 'snapshot_stale'], ['user', 503, 'target_backend_unavailable']]) {
   test(`${code} leaves the ${kind} draft intact without retrying a reduced grant set`, async t => {
-    const response = Response.json({ error: { code, message: 'Unavailable' } }, { status });
-    const { view, input, writes } = openEditor(t, kind, snapshotOnly, empty, response);
+    const respond = () => Response.json({ error: { code, message: 'Unavailable' } }, { status });
+    const { view, input, writes } = openEditor(t, kind, snapshotOnly, { inventory: empty, respond });
     const name = input(kind === 'role' ? 'Role name' : 'Display name');
     name.value = 'New name';
+    if (kind === 'user') input('Schemoo —').checked = true;
     await assert.rejects(view.save(), { code, status });
     assert.equal(name.value, 'New name');
     assert.match(view.textContent, /operator.*admin API/);
     assert.equal(writes.length, 1);
     assert.deepEqual((writes[0].body.direct_access ?? writes[0].body).connections, snapshots);
+  });
+}
+
+const secondReport = { ...report, id: 'weekly', name: 'Weekly' };
+const reordered = {
+  capabilities: [...mixed.capabilities].reverse(),
+  connections: [...mixed.connections].reverse(),
+  dashboards: [{ ...mixed.dashboards[0], dashboard_id: secondReport.id, can_drill: true }, ...mixed.dashboards],
+};
+const account = { display_name: 'Reader', disabled: false, is_admin: false };
+const offline = body => body.direct_access
+  ? Response.json({ error: { code: 'target_backend_unavailable', message: 'Snapshots offline' } }, { status: 503 })
+  : Response.json({});
+const unrelated = { id: 'reports', name: 'Reports', user_ids: ['reader'], ...empty, capabilities: ['schemer:access'] };
+
+for (const [name, access, inventory] of [
+  ['SQLite only', snapshotOnly, empty],
+  ['mixed', mixed, resources],
+  ['reordered mixed grants', reordered, { connections: [pg], dashboards: [report, secondReport] }],
+]) {
+  test(`disabling sign-in during a snapshot outage preserves ${name} and existing memberships`, async t => {
+    const { view, input, writes } = openEditor(t, 'user', access, { inventory, roles: [unrelated], respond: offline });
+    input('Disable sign-in').checked = true;
+    await view.save();
+    assert.deepEqual(writes, [{
+      url: '/api/v1/admin/accounts/reader', method: 'PATCH', body: { ...account, disabled: true },
+    }]);
+  });
+
+  test(`removing a role during a snapshot outage preserves ${name}`, async t => {
+    const { view, input, writes } = openEditor(t, 'user', access, { inventory, roles: [unrelated], respond: offline });
+    input('Reports').checked = false;
+    await view.save();
+    assert.deepEqual(writes, [{
+      url: '/api/v1/admin/accounts/reader', method: 'PATCH', body: { ...account, role_ids: [] },
+    }]);
   });
 }
 
@@ -165,6 +207,65 @@ test('PostgreSQL grants and dashboards stay editable independently of saved snap
     editor.dashboards[0].enabled.input.checked = false;
     assert.deepEqual(editor.values(), { capabilities: mixed.capabilities, connections: retained, dashboards: [] });
   }
+});
+
+for (const [caption, group, right] of [
+  ['Use in Schemii', 'connections', 'allow_authoring'],
+  ['Allow export', 'dashboards', 'can_export'],
+  ['Allow drill-through', 'dashboards', 'can_drill'],
+]) {
+  test(`changing only ${right} sends the complete direct grant set without republishing memberships`, async t => {
+    const { view, input, writes } = openEditor(t, 'user', mixed, { roles: [unrelated] });
+    const changed = structuredClone(mixed);
+    changed[group][0][right] = !mixed[group][0][right];
+    input(caption).checked = changed[group][0][right];
+    await view.save();
+    assert.deepEqual(writes, [{
+      url: '/api/v1/admin/accounts/reader', method: 'PATCH', body: { ...account, direct_access: changed },
+    }]);
+  });
+}
+
+test('rebinding a dashboard is a direct change even when both databases were already granted', async t => {
+  const inventory = { ...resources, connections: [pg, { ...pg, id: 'archive', name: 'Archive' }] };
+  const access = { ...mixed, connections: [grant(pg.id), grant('archive'), ...snapshots] };
+  const { view, writes } = openEditor(t, 'user', access, { inventory });
+  view.find(node => node['aria-label'] === 'Database connection for Sales').value = '1';
+  await view.save();
+  const dashboards = [{ ...mixed.dashboards[0], connection_id: 'archive' }];
+  assert.deepEqual(writes[0].body, { ...account, direct_access: { ...access, dashboards } });
+});
+
+test('a same-size role swap and grant edit are saved once even if the account refresh fails', async t => {
+  const roles = [unrelated, { ...unrelated, id: 'sales', name: 'Sales team', user_ids: [] }];
+  let refreshes = 0;
+  const { view, input, writes } = openEditor(t, 'user', snapshotOnly, {
+    roles, refreshAccess: async () => { if (!refreshes++) throw new Error('refresh failed'); },
+  });
+  input('Reports').checked = false;
+  input('Sales team').checked = true;
+  input('Schemoo —').checked = true;
+  await assert.rejects(view.save(), /Permissions saved.*refresh failed/);
+  await view.save();
+  assert.deepEqual(writes.map(write => write.body), [
+    { ...account, role_ids: ['sales'], direct_access: { ...snapshotOnly, capabilities: ['schemii:access', 'schemoo:access'] } },
+    account,
+  ]);
+});
+
+test('creating an account still submits both access sets', async t => {
+  const { view, input, writes } = openEditor(t, 'user', null, { respond: () => Response.json({ id: 'new-reader' }) });
+  input('Display name').value = 'New reader';
+  input('Username').value = 'new-reader';
+  input('Initial password').value = 'fixture-only';
+  await view.save();
+  assert.deepEqual(writes, [{
+    url: '/api/v1/admin/accounts', method: 'POST',
+    body: {
+      username: 'new-reader', display_name: 'New reader', password: 'fixture-only', is_admin: false,
+      role_ids: [], direct_access: { capabilities: [], connections: [], dashboards: [] },
+    },
+  }]);
 });
 
 test('legacy removal still requires confirmation and cannot remove managed snapshots', async t => {
