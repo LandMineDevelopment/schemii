@@ -32,10 +32,9 @@ from schemii.common.source_inspection import (
 
 DEVELOPER_SYSTEM_PATH = "/_developer/system"
 _MAX_ROUTES = 256
-# Installed application-state AI components bring the graph above 1,000 objects.
-# Keep the developer map bounded with modest headroom.
-# Include deferred background execution, beyond the response/reservation path.
-_MAX_CALLABLES = 1280
+# The configured PostgreSQL + Pi graph has 1,281 callables, including deferred
+# background work. Keep about 4% headroom under a fixed limit.
+_MAX_CALLABLES = 1328
 _MAX_CALL_DEPTH = 10
 _MAX_CALLS_PER_CALLABLE = 128
 # The authenticated PostgreSQL + Pi composition currently has 98 runtime field
