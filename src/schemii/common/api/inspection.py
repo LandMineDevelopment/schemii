@@ -14,7 +14,6 @@ from pydantic import BaseModel
 from schemii.common.source_inspection import (
     DEFAULT_DOCSTRING_LIMIT,
     DEFAULT_HIGHLIGHT_SEGMENT_LIMIT,
-    DEFAULT_OBJECT_LIMIT,
     DEFAULT_SOURCE_LIMIT,
     DEFAULT_TOTAL_SOURCE_LIMIT,
     SourceAnalysis,
@@ -34,9 +33,8 @@ DEVELOPER_ROUTES_PATH = "/_developer/routes"
 _MAX_CALLS_PER_ROUTE = 24
 _MAX_DEPENDENCIES_PER_ROUTE = 24
 _MAX_MODELS_PER_ROLE = 32
-# Admin AI provider routes add two inspectable objects beyond the previous
-# 640-object bound. Retain bounded headroom for the full registered API graph.
-_MAX_OBJECTS = DEFAULT_OBJECT_LIMIT * 4 + 64
+# The installed routes, including snapshot management, reference 705 objects.
+_MAX_OBJECTS = 736
 _MAX_ROUTES = 256
 _MAX_DOCSTRING_CHARACTERS = DEFAULT_DOCSTRING_LIMIT
 _MAX_HIGHLIGHT_SEGMENTS = DEFAULT_HIGHLIGHT_SEGMENT_LIMIT
