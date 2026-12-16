@@ -26,6 +26,13 @@ ACTION_POLICIES = {
     "console_script": ActionPolicy("raw_sql_write", None, "Prepare write SQL", "DRAFT READY", "Prepares a Console draft only. No SQL is executed."),
 }
 
+# These receipts can include database metadata, SQL or migration details.
+# Reads and raw sessions have their own result and historical status policies.
+REVIEWED_ACTIONS = {
+    "app_action", "sql_write", "migration_review", "migration_apply",
+    "migration_resolve", "migration_reconcile",
+}
+
 
 def policy_kind(action_type, action):
     return "structured_query" if action_type == "data_read" and (action.get("structuredQueries") or action.get("structuredRead")) else action_type

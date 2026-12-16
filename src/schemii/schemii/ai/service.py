@@ -19,6 +19,7 @@ from schemii.common.connections.operations import TargetBinding, TargetOperation
 from schemii.common.connections.service import ProductConnectionAccess
 from schemii.common.ai.pi import PiRuntime, PiError
 from schemii.common.ai.limits import record_ai_limit
+from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.query_executions.cancellation import QueryCancellationRegistry, check_query_authority
 from schemii.common.postgres.errors import PostgresConsoleCancelledError
@@ -36,6 +37,7 @@ from schemii.schemii.designs.models import (
     DesignView,
     SchemiiDesignReplace,
 )
+from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
 from .models import (
     SchemiiAiPreferencesResult,
@@ -50,7 +52,7 @@ from .prompt import system_prompt
 from .action_context import action_context, intent_key, object_ids
 from . import reads
 from . import actions
-from .action_policy import read_capabilities, ACTION_POLICIES, disabled_action_ids, operation_receipt, required_action_ids
+from .action_policy import read_capabilities, ACTION_POLICIES, disabled_action_ids, REVIEWED_ACTIONS, required_action_ids
 from .design_permissions import design_permission_ids
 from .write_actions import execute_write
 from .tools import (
@@ -611,7 +613,7 @@ class AiService:
                 },
                 "design": design.model_dump(by_alias=True),
                 "authority": authority_manifest(chat.revision, chat.capabilities),
-                "actions": action_context(self.repository, owner, chat_id, self.policy.context_bytes // 4),
+                "actions": self._action_context(owner, chat_id),
                 "readLimits": {
                     "maximumQueriesPerBatch": self.policy.maximum_read_queries_per_batch,
                     "maximumToolRounds": self.policy.maximum_tool_rounds,
@@ -791,13 +793,41 @@ class AiService:
             canonical["target"] = fingerprint(binding)
         return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    def _reviewed_target(self, owner, chat, workspace, proposal, action):
+    def _reviewed_target(self, owner, chat, workspace, proposal, action, *, require_digest=False):
         binding = self._action_target(owner, chat, workspace, proposal.action_type, action)
-        if binding is not None and proposal.digest != self._proposal_digest(
+        if (binding is not None or require_digest) and proposal.digest != self._proposal_digest(
                 chat, proposal.expected_workspace_revision, proposal.expected_design_revision,
                 proposal.capability, proposal.action_type, action, binding):
             raise AiServiceError(409, "target_changed", "The database target changed. Request a fresh proposal.")
         return binding
+
+    def _can_resume_action(self, owner, chat, proposal, action, operation):
+        """Validate the saved action against its own current destination, without executing it."""
+        try:
+            self._authorize_action(chat.capabilities, proposal.action_type, action)
+            workspace = self.services.workspaces.get(owner, chat.workspace_id)
+            binding = self._reviewed_target(owner, chat, workspace, proposal, action, require_digest=True)
+        except (AiServiceError, ApiProblem, WorkspaceNotFoundError, ValueError, KeyError):
+            return False
+        if binding is not None:
+            return True
+        # Inventories and newly created profiles have no per-target evidence.
+        # Only local actions can be replayed from an unbound proposal.
+        if proposal.action_type != "app_action":
+            return False
+        if action["operation"] in {"get_workspace", "update_workspace", "list_workspaces"}:
+            summary = operation.result_summary or {}
+            workspaces = summary.get("workspaces") if action["operation"] == "list_workspaces" else [summary]
+            return isinstance(workspaces, list) and all(
+                isinstance(item, dict) and "connectionId" in item and item["connectionId"] is None
+                for item in workspaces
+            )
+        return action["operation"] in {
+            "create_workspace", "delete_workspace", "get_layout", "update_layout",
+            "get_design", "get_snapshot", "get_history", "deletion_impact", "export_design",
+            "analyze_column_type", "analyze_type", "analyze_view", "analyze_routine",
+            "analyze_trigger", "get_console_settings", "update_console_settings",
+        }
 
     def _read_target(self, owner, chat, operation):
         proposal = self.repository.get_proposal(owner, chat.id, operation.proposal_id)
@@ -942,12 +972,23 @@ class AiService:
                  "updatedAt": execution.updated_at.isoformat()}
                 for execution in migrations.list_executions(owner, workspace_id, 10)]
 
+    def _action_context(self, owner, chat_id):
+        # The system prompt outlives individual tool calls. Keep detailed results
+        # and caller-supplied summaries in the authorized continuation only.
+        context = action_context(self.repository, owner, chat_id, self.policy.context_bytes // 4)
+        for entry in context["entries"]:
+            if entry["kind"] in REVIEWED_ACTIONS:
+                entry.pop("summary", None)
+                if operation := entry.get("operation"):
+                    entry["operation"] = {"id": operation["id"], "status": operation["status"]}
+        return context
+
     def _refresh_tool_context(self, owner, chat, system):
         """Refresh state after our own authorized edits, not the permission policy."""
         instructions, encoded = system.split("\nCONTEXT ", 1)
         context = json.loads(encoded)
         context["design"] = self.services.designs.get(owner, chat.workspace_id).model_dump(by_alias=True)
-        context["actions"] = action_context(self.repository, owner, chat.id, self.policy.context_bytes // 4)
+        context["actions"] = self._action_context(owner, chat.id)
         context["migrationExecutions"] = self._migration_execution_context(owner, chat.workspace_id)
         workspace = self.services.workspaces.get(owner, chat.workspace_id)
         context["workspace"]["revision"] = workspace.revision
@@ -998,7 +1039,8 @@ class AiService:
                         "notAttempted": [entry.proposal_id for entry in body.items[index + 1:]]}
         return {"operations": results, "status": "completed", "notAttempted": []}
 
-    def execute(self, owner: str, chat_id: str, proposal_id: str, body: Any, *, _approved_design_revision=None) -> Any:
+    def execute(self, owner: str, chat_id: str, proposal_id: str, body: Any, *,
+                _approved_design_revision=None, _on_target_result=None) -> Any:
         chat = self.repository.get_chat(owner, chat_id)
         if chat.revision != body.expected_chat_revision:
             raise AiServiceError(
@@ -1040,8 +1082,13 @@ class AiService:
 
         try:
             with self._query_cancellation.scope(owner, chat_id, proposal.turn_id, is_authorized=authorized):
-                return self._dispatch(owner, chat, workspace, proposal, body, authorized_action,
-                                      design, candidate, binding, authorized)
+                result = self._dispatch(owner, chat, workspace, proposal, body, authorized_action,
+                                        design, candidate, binding, authorized)
+            # An automatic tool's result stays in memory across provider rounds.
+            # Retain its exact dispatch guard without retaining a target session.
+            if _on_target_result is not None and binding is not None and result.kind in REVIEWED_ACTIONS:
+                _on_target_result(authorized)
+            return result
         except PostgresConsoleCancelledError as error:
             raise AiServiceError(409, "ai_request_cancelled", "The request was stopped or its permissions changed. Remaining queries were not run.") from error
 

@@ -1,6 +1,7 @@
 """Server-owned read/tool loop. Provider messages and result rows stay in memory."""
 
 from dataclasses import dataclass
+from functools import partial
 import json
 import time
 from types import SimpleNamespace
@@ -8,7 +9,8 @@ from types import SimpleNamespace
 from schemii.common.ai.pi import PiError, PiReply
 from schemii.common.ai.context import bounded_tool_receipt, compact_tool_context, context_size, final_response_system, final_response_messages
 from schemii.common.ai.limits import record_ai_limit
-from schemii.schemii.ai.action_policy import operation_receipt, requires_approval
+from schemii.schemii.ai.action_policy import REVIEWED_ACTIONS, operation_receipt, requires_approval
+from schemii.schemii.ai.repository import AiNotFoundError
 from schemii.schemii.ai.tools import (
     DIRECT_TOOLS, permission_label, proposal_tool_arguments, tool_definitions,
     tool_enabled, tool_permission_label,
@@ -74,6 +76,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
     used_operations = list(dict.fromkeys(state.get("usedOperationIds", [])))
     used_runs = list(dict.fromkeys(state.get("usedRunIds", [])))
     pending = []
+    delivery_checks = []
     pending_calls = state.get("pendingCalls", [])
     provider_message = state.get("providerMessage", {})
     used_rows = rerun = False
@@ -83,8 +86,13 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
     round_limit_error = PiError("ai_tool_round_limit",
         "The assistant reached its tool-step limit and did not produce a final summary. No further actions were run.", status=413)
 
-    def check():
-        if not is_authorized():
+    def delivery_authorized():
+        # A provider request may carry several earlier results, including ones
+        # from other workspaces. Keep checking those through the final round.
+        return is_authorized() and all(allowed() for allowed in delivery_checks)
+
+    def check(authorized=is_authorized):
+        if not authorized():
             raise PiError("permission_changed", status=409)
         if time.monotonic() - started >= timeout:
             limit("ai_tool_timeout", "The assistant reached its tool workflow time limit. Ask a narrower question.")
@@ -101,9 +109,12 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
             pending.extend(_references(value, "proposalId"))
         return value
 
-    def operation_context(operation, *, resuming=False):
+    def operation_context(operation, *, resuming=False, status_only=False):
         if operation.id not in used_operations:
             used_operations.append(operation.id)
+        if status_only:
+            return {"operationId": operation.id, "status": operation.status,
+                    "message": "Historical status only. Do not repeat this action automatically."}
         if resuming and operation.kind == "raw_console":
             return _raw_acknowledgement(operation)
         if operation.kind != "data_read":
@@ -116,6 +127,31 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                     "requiredPermission": permission_label("structured_data_read"),
                     "message": "The read succeeded. Enable result-data access in Assistant settings to analyze its rows."}
         return observe(service._operation_read_context(owner, chat.id, operation.id))
+
+    def resume_operation(proposal, operation, *, native=False):
+        # Gate both the original tool arguments and its result with one decision.
+        action = None
+        kind = getattr(proposal, "action_type", None)
+        if kind in REVIEWED_ACTIONS or (operation and operation.kind in REVIEWED_ACTIONS):
+            if (operation and operation.kind == kind and operation.status == "succeeded"
+                    and proposal.status == "succeeded" and getattr(proposal, "digest", None)):
+                try:
+                    saved = repository.proposal_action(owner, chat.id, proposal.id)
+                except AiNotFoundError:
+                    saved = None
+                if saved is not None:
+                    allowed = partial(service._can_resume_action, owner, chat, proposal, saved, operation)
+                    if allowed():
+                        action = saved
+                        delivery_checks.append(allowed)
+            if operation and action is None:
+                return None, operation_context(operation, status_only=True)
+        elif native and proposal:
+            action = repository.proposal_action(owner, chat.id, proposal.id)
+        if operation:
+            return action, operation_context(operation, resuming=True)
+        return action, {"proposalId": proposal.id, "status": proposal.status,
+                        "message": "Do not repeat this request automatically; respect the recorded approval decision."}
 
     resumed = []
     if state:
@@ -139,7 +175,8 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                 operation = by_id.get(operation_id)
                 native_proposals = {call.get("proposalId") for call in pending_calls}
                 if operation is not None and operation.proposal_id not in native_proposals:
-                    resumed.append(operation_context(operation, resuming=True))
+                    _, receipt = resume_operation(proposals.get(operation.proposal_id), operation)
+                    resumed.append(receipt)
             if used_runs:
                 batch_size = getattr(policy, "maximum_read_queries_per_batch", 8)
                 for offset in range(0, len(used_runs), batch_size):
@@ -184,21 +221,18 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
             name, proposal_id = call["name"], call.get("proposalId")
             arguments = {}
             result = {"error": "tool_not_completed", "message": "The earlier tool did not complete. Do not claim success."}
-            if proposal_id and proposal_id in proposals:
-                proposal = proposals[proposal_id]
-                action = repository.proposal_action(owner, chat.id, proposal_id)
-                if name == "schemii_get_read_results":
-                    arguments = {"runIds": call.get("runIds", []), "refresh": call.get("refresh", False)}
-                elif name == "schemii_raw_console":
-                    arguments = {"operation": action["operation"]}
-                else:
-                    arguments = proposal_tool_arguments(name, proposal.summary, action)
+            if proposal_id:
+                proposal = proposals.get(proposal_id)
                 operation = next((item for item in reversed(operations) if item.proposal_id == proposal_id), None)
-                if operation:
-                    result = operation_context(operation, resuming=True)
-                else:
-                    result = {"proposalId": proposal_id, "status": proposal.status,
-                              "message": "Do not repeat this request automatically; respect the recorded approval decision."}
+                if proposal or (operation and operation.kind in REVIEWED_ACTIONS):
+                    action, result = resume_operation(proposal, operation, native=True)
+                    if action is not None:
+                        if name == "schemii_get_read_results":
+                            arguments = {"runIds": call.get("runIds", []), "refresh": call.get("refresh", False)}
+                        elif name == "schemii_raw_console":
+                            arguments = {"operation": action["operation"]}
+                        else:
+                            arguments = proposal_tool_arguments(name, proposal.summary, action)
             elif name in {"schemii_list_read_runs", "schemii_get_read_results"} and not call.get("failed"):
                 arguments = {"runIds": call.get("runIds", [])} if name == "schemii_get_read_results" else {}
                 result = observe(service._read_tool_result(owner, chat.id, name, arguments, turn.id))
@@ -243,19 +277,22 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
         if len(encoded.encode()) > policy.context_bytes:
             limit("ai_tool_context_limit", "The combined query results exceed the assistant context limit. Request fewer rows or aggregate the queries.")
         rounds += 1
+        if delivery_checks:
+            check(delivery_authorized)
         reply = service.runtime.run(owner, turn.id, chat.provider_id, chat.model_id,
                                     request_system, prompt, tools,
-                                    on_text=on_text, is_authorized=is_authorized, messages=messages,
+                                    on_text=on_text, is_authorized=delivery_authorized, messages=messages,
                                     reasoning_effort=getattr(chat, "reasoning_effort", "default"),
                                     zen_scope=(lambda: service._zen_scope(owner, chat.workspace_id))
                                         if chat.provider_id in {"opencode", "instance-codex"} else None)
-        check()
+        check(delivery_authorized)
         if finalizing and (reply.tool_calls or not reply.text.strip()):
             raise round_limit_error
         if not reply.tool_calls:
             return ReadWorkflowReply(reply, used_rows=used_rows, rerun=rerun)
 
         tool_results = []
+        status_only_calls = set()
         pending_calls = []
         provider_message = {key: value for key, value in (reply.assistant_message or {}).items()
                             if key in {"api", "provider", "model"} and isinstance(value, str)}
@@ -319,12 +356,20 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                                       "message": "Waiting for user approval; no action has been executed."}
                         else:
                             record_stage("query" if name == "schemii_read_query" else "action", "running", "Executing authorized action")
+                            # These mutations deliberately invalidate their own target.
+                            # Acknowledge completion without carrying the profile forward.
+                            status_only = proposal.action_type == "app_action" and action["operation"] in {
+                                "update_connection", "delete_connection",
+                            }
                             operation = service.execute(owner, chat.id, proposal.id, SimpleNamespace(
                                 expected_chat_revision=chat.revision,
                                 expected_proposal_revision=proposal.revision,
-                                proposal_digest=proposal.digest, confirmed=True))
+                                proposal_digest=proposal.digest, confirmed=True),
+                                _on_target_result=None if status_only else delivery_checks.append)
                             check()
-                            result = operation_context(operation)
+                            if status_only:
+                                status_only_calls.add(call_ref["id"])
+                            result = operation_context(operation, status_only=status_only)
                             if operation.kind not in {"data_read", "raw_console", "app_action"} and operation.status == "succeeded":
                                 system = service._refresh_tool_context(owner, chat, system)
                             record_stage("query" if name == "schemii_read_query" else "action", "completed", "Action result available")
@@ -359,7 +404,13 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
             return pause()
         if reply.assistant_message is None or len(reply.tool_call_ids) != len(reply.tool_calls):
             raise PiError("invalid_response", "The AI response omitted the tool continuation identifiers.")
-        messages.append(reply.assistant_message)
+        assistant_message = reply.assistant_message
+        if status_only_calls:
+            assistant_message = {**assistant_message, "content": [
+                {**part, "arguments": {}} if part.get("type") == "toolCall" and part.get("id") in status_only_calls
+                else part for part in assistant_message["content"]
+            ]}
+        messages.append(assistant_message)
         for index, result in enumerate(tool_results):
             messages.append({"role": "toolResult", "toolCallId": reply.tool_call_ids[index],
                              "toolName": reply.tool_calls[index][0],
