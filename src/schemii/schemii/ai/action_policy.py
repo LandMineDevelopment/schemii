@@ -70,11 +70,53 @@ def read_capabilities(action):
     return tuple(dict.fromkeys(origins))
 
 
-def historical_operation(operation):
+@dataclass(frozen=True)
+class ActionReference:
+    """Keep the exact review, without retaining arguments, results or live handles."""
+
+    proposal_id: str
+    digest: str
+
+
+def target_action(proposal):
+    if proposal.action_type == "app_action":
+        return targets_database(proposal.details.get("operation"))
+    return proposal.action_type in REVIEWED_ACTIONS
+
+
+TEMPORARY_ANSWER = "This answer used temporary database information. Ask again to check the current source."
+
+
+def historical_messages(messages, proposals, operations):
+    # Older turns may have saved a model's entire answer without its source
+    # evidence. Never reuse those answers as durable text in the next prompt.
+    results = {item.proposal_id: item.result_summary or {} for item in operations if item.kind == "app_action"}
+    protected = set()
+    for proposal in proposals:
+        if proposal.status != "succeeded":
+            continue
+        if proposal.action_type == "app_action":
+            name = proposal.details.get("operation")
+            if name in WORKSPACE_METADATA:
+                summary = results.get(proposal.id, {})
+                if "connectionId" in summary and summary["connectionId"] is None:
+                    continue
+            if name in INVENTORIES:
+                protected.add(proposal.turn_id)
+        if target_action(proposal):
+            protected.add(proposal.turn_id)
+    return [item.model_copy(update={"text": TEMPORARY_ANSWER})
+            if item.role == "assistant" and item.turn_id in protected else item
+            for item in messages]
+
+
+def historical_operation(operation, *, authorized=True):
     # Older application receipts persisted entire inventories. Never expose
     # those copies through history, progress, or delayed approval responses.
-    if operation.kind == "app_action" and {"connections", "workspaces"}.intersection(operation.result_summary or {}):
-        return operation.model_copy(update={"result_summary": None})
+    if not authorized or (operation.kind == "app_action"
+                          and {"connections", "workspaces"}.intersection(operation.result_summary or {})):
+        return operation.model_copy(update={"result_summary": None, "resource_id": None,
+                                            "resource_kind": None, "error_message": None})
     return operation
 
 
@@ -118,7 +160,7 @@ PERMISSIONS = {
 
 from .raw_actions import OPERATIONS
 PERMISSIONS.update({f"console.{op}": (op.replace("_", " ").title() + " console", "Database console", "raw_console", "raw_console_approval_required") for op in OPERATIONS})
-from .app_actions import APP_PERMISSIONS
+from .app_actions import APP_PERMISSIONS, INVENTORIES, WORKSPACE_METADATA, targets_database
 PERMISSIONS.update(APP_PERMISSIONS)
 
 

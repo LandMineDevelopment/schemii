@@ -79,6 +79,7 @@ OPERATIONS = {
 
 APP_PERMISSIONS = {item.permission: (item.label, item.group, 'app_actions', 'app_approval_required') for item in OPERATIONS.values()}
 _WORKSPACE_INSPECTIONS = {'open_postgres_workspace', 'get_catalog', 'update_browser_layout'}
+WORKSPACE_METADATA = {'get_workspace', 'update_workspace'}
 INVENTORIES = {'list_connections', 'list_workspaces'}
 
 
@@ -90,18 +91,22 @@ class InventoryBinding:
     digest: str
 
 
-def inventory(services, owner, name, *, expected=None):
-    """Read grant-scoped metadata in bulk, without resolving any credentials."""
-    if name not in INVENTORIES:
-        raise ValueError("Unknown inventory")
-    spaces = services.workspaces.list(owner) if name == "list_workspaces" else None
-    needed = {item.connection_id for item in spaces or () if item.connection_id}
+def _inventories(services, owner, names):
+    """Project both lists from one grant-scoped read, without resolving credentials."""
+    spaces = services.workspaces.list(owner) if "list_workspaces" in names else ()
+    needed = {item.connection_id for item in spaces if item.connection_id}
     profiles, sources = {}, {}
-    if spaces is None or needed:
+    if "list_connections" in names or needed:
         with connections.discovery_errors():
-            visible = services.connections.for_product("schemii").list(owner)
+            access = services.connections.for_product("schemii")
+            visible = access.list(owner)
+            # The picker can wait after reading grants or profile revisions.
+            # Check both in bulk. Only keep unchanged members of its selection.
+            owners = tuple(sorted({owner, *(p.owner_id for p in visible if p.owner_id)}))
+            snapshot = services.connections.metadata_snapshot(owners)
+            current = {p.id: p for p in access.list_from_snapshot(owner, None, snapshot)}
         for profile in visible:
-            if spaces is not None and profile.id not in needed:
+            if profile != current.get(profile.id) or ("list_connections" not in names and profile.id not in needed):
                 continue
             try:
                 with connections.discovery_errors():
@@ -113,9 +118,15 @@ def inventory(services, owner, name, *, expected=None):
             profiles[profile.id] = profile
             sources[profile.id] = (fingerprint(binding), profile.created_at.isoformat())
 
-    if spaces is None:
+    def selection(name, value, identities):
+        summary = value.model_dump(mode="json", by_alias=True)
+        encoded = json.dumps([owner, identities, summary], sort_keys=True, separators=(",", ":")).encode()
+        return InventoryBinding(name, sha256(encoded).hexdigest()), summary
+
+    if "list_connections" in names:
         value = connections.ConnectionListResponse(connections=list(profiles.values()))
-    else:
+        yield selection("list_connections", value, sources)
+    if "list_workspaces" in names:
         selected = []
         for space in spaces:
             if space.connection_id:
@@ -124,25 +135,26 @@ def inventory(services, owner, name, *, expected=None):
                         or profile.database != space.database):
                     continue
             selected.append(space)
-        value = workspaces.WorkspaceListResponse(workspaces=selected)
-        sources = {space.connection_id: sources[space.connection_id] for space in selected if space.connection_id}
-    summary = value.model_dump(mode="json", by_alias=True)
-    encoded = json.dumps([owner, sources, summary], sort_keys=True, separators=(",", ":")).encode()
-    current = InventoryBinding(name, sha256(encoded).hexdigest())
+        identities = {space.connection_id: sources[space.connection_id] for space in selected if space.connection_id}
+        yield selection("list_workspaces", workspaces.WorkspaceListResponse(workspaces=selected), identities)
+
+
+def inventory(services, owner, name, *, expected=None):
+    if name not in INVENTORIES:
+        raise ValueError("Unknown inventory")
+    current, summary = next(_inventories(services, owner, {name}))
     if expected is not None and expected != current:
         raise ApiProblem(409, "target_changed", "The visible inventory changed. Request a fresh list.")
     return current, summary
 
 
 def current_inventories(services, owner, bindings):
-    """Compare any number of cached receipts with one fresh read per list kind."""
-    current = set()
-    for name in {item.operation for item in bindings}:
-        try:
-            current.add(inventory(services, owner, name)[0])
-        except ApiProblem:
-            continue
-    return current
+    """A second picker wait must not invalidate the first list in the same response."""
+    try:
+        names = {item.operation for item in bindings}
+        return {binding for binding, _ in _inventories(services, owner, names)}
+    except ApiProblem:
+        return set()
 
 
 def _public_connection_body(model):
@@ -190,12 +202,22 @@ def permission_id(action):
     return OPERATIONS[AppAction.model_validate(action).root.operation].permission
 
 
+def targets_database(name):
+    return (name in _WORKSPACE_INSPECTIONS or name in WORKSPACE_METADATA
+            or name not in _INPUTS or "connection_id" in _INPUTS[name].model_fields)
+
+
 def action_target(services, owner, workspace_id, action, *, expected=None):
     """Resolve the destination named by the action, which can differ from the chat."""
     parsed = AppAction.model_validate(action).root
     name, args = parsed.operation, parsed.args
     if name in INVENTORIES:
         return inventory(services, owner, name, expected=expected)[0]
+    if name in WORKSPACE_METADATA:
+        workspace = services.workspaces.get(owner, args.workspace_id or workspace_id)
+        if not workspace.connection_id and expected is None:
+            return None
+        return check_source(services.connections.for_product("schemii"), owner, workspace, expected=expected)
     if name in _WORKSPACE_INSPECTIONS:
         access = services.connections.for_product("schemii")
         if name == 'open_postgres_workspace':

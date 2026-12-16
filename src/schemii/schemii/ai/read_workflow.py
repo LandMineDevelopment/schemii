@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from schemii.common.ai.pi import PiError, PiReply
 from schemii.common.ai.context import bounded_tool_receipt, compact_tool_context, context_size, final_response_system, final_response_messages
 from schemii.common.ai.limits import record_ai_limit
-from schemii.schemii.ai.action_policy import REVIEWED_ACTIONS, operation_receipt, requires_approval
+from schemii.schemii.ai.action_policy import ActionReference, REVIEWED_ACTIONS, operation_receipt, requires_approval
 from schemii.schemii.ai.app_actions import INVENTORIES, InventoryBinding, current_inventories
 from schemii.schemii.ai.repository import AiNotFoundError
 from schemii.schemii.ai.tools import (
@@ -65,7 +65,7 @@ def _raw_acknowledgement(operation):
 
 
 def run_read_workflow(service, owner, chat, turn, system, prompt,
-                      on_text, is_authorized, record_stage, *, inventories=None):
+                      on_text, is_authorized, record_stage, *, sources=None):
     """Execute authorized product actions, or pause with only reference IDs persisted.
 
     Approval resumes the pending native tool calls with completed results. Only
@@ -78,8 +78,8 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
     used_runs = list(dict.fromkeys(state.get("usedRunIds", [])))
     pending = []
     delivery_checks = []
-    if inventories is None:
-        inventories = set()
+    if sources is None:
+        sources = set()
     pending_calls = state.get("pendingCalls", [])
     provider_message = state.get("providerMessage", {})
     used_rows = rerun = False
@@ -89,15 +89,17 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
     round_limit_error = PiError("ai_tool_round_limit",
         "The assistant reached its tool-step limit and did not produce a final summary. No further actions were run.", status=413)
 
-    def track_result(allowed, binding):
+    def track_result(proposal, allowed, binding):
         if isinstance(binding, InventoryBinding):
-            inventories.add(binding)
+            sources.add(binding)
         else:
+            sources.add(ActionReference(proposal.id, proposal.digest))
             delivery_checks.append(allowed)
 
     def delivery_authorized():
         # A provider request may carry several earlier results, including ones
         # from other workspaces. Keep checking those through the final round.
+        inventories = {item for item in sources if isinstance(item, InventoryBinding)}
         return (is_authorized() and all(allowed() for allowed in delivery_checks)
                 and (not inventories or inventories <= current_inventories(service.services, owner, inventories)))
 
@@ -153,12 +155,12 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                     selection = service._resume_inventory(owner, chat, proposal, saved)
                     if selection is not None:
                         binding, summary = selection
-                        inventories.add(binding)
+                        sources.add(binding)
                         action = saved
                         operation = operation.model_copy(update={"result_summary": summary})
                 elif saved is not None:
                     allowed = partial(service._can_resume_action, owner, chat, proposal, saved, operation)
-                    if allowed():
+                    if allowed(sources=sources):
                         action = saved
                         delivery_checks.append(allowed)
             if operation and action is None:
@@ -294,7 +296,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
         if len(encoded.encode()) > policy.context_bytes:
             limit("ai_tool_context_limit", "The combined query results exceed the assistant context limit. Request fewer rows or aggregate the queries.")
         rounds += 1
-        if delivery_checks or inventories:
+        if delivery_checks or sources:
             check(delivery_authorized)
         reply = service.runtime.run(owner, turn.id, chat.provider_id, chat.model_id,
                                     request_system, prompt, tools,
@@ -382,7 +384,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                                 expected_chat_revision=chat.revision,
                                 expected_proposal_revision=proposal.revision,
                                 proposal_digest=proposal.digest, confirmed=True),
-                                _on_target_result=None if status_only else track_result)
+                                _on_target_result=None if status_only else partial(track_result, proposal))
                             check()
                             if status_only:
                                 status_only_calls.add(call_ref["id"])

@@ -112,7 +112,7 @@ class AiRepository(Protocol):
     def add_event(self, owner_id: str, chat_id: str, kind: str, payload: dict[str, Any]) -> SchemiiActivityEvent: ...
     def activity(self, owner_id: str, chat_id: str, after: int, limit: int = 200) -> list[SchemiiActivityEvent]: ...
     def create_proposal(self, owner_id: str, chat_id: str, turn_id: str, capability: str, action_type: str, summary: str, action: dict[str, Any], digest: str, workspace_revision: int, design_revision: int, destructive: bool, expires_at: datetime, chat_revision: int | None = None) -> SchemiiProposal: ...
-    def list_proposals(self, owner_id: str, chat_id: str) -> list[SchemiiProposal]: ...
+    def list_proposals(self, owner_id: str, chat_id: str, *, persist_expiry: bool = True) -> list[SchemiiProposal]: ...
     def get_proposal(self, owner_id: str, chat_id: str, proposal_id: str) -> SchemiiProposal: ...
     def proposal_action(self, owner_id: str, chat_id: str, proposal_id: str) -> dict[str, Any]: ...
     def claim_proposal(self, owner_id: str, chat_id: str, proposal_id: str, revision: int, digest: str, now: datetime) -> tuple[SchemiiProposal, dict[str, Any]]: ...
@@ -516,10 +516,10 @@ class InMemoryAiRepository:
             self._proposals[proposal.id] = (owner_id, proposal, copy.deepcopy(action))
         return proposal
 
-    def list_proposals(self, owner_id, chat_id):
+    def list_proposals(self, owner_id, chat_id, *, persist_expiry=True):
         with self._lock:
             self.get_chat(owner_id, chat_id)
-            return self._list_proposals(owner_id, chat_id, persist_expiry=True)
+            return self._list_proposals(owner_id, chat_id, persist_expiry=persist_expiry)
 
     def _list_proposals(self, owner_id, chat_id, *, persist_expiry):
         now = _now()
@@ -1129,12 +1129,13 @@ class PostgresAiRepository:
                 raise AiConflictError("The proposal's required permission is no longer enabled")
             cursor.execute("INSERT INTO schemii.ai_proposals (id,chat_id,turn_id,owner_id,capability,action_type,summary,action,digest,expected_workspace_revision,expected_design_revision,destructive,expires_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s) RETURNING *",(proposal_id,chat_id,turn_id,owner_id,capability,action_type,summary,json.dumps(action),digest,workspace_revision,design_revision,destructive,expires_at)); return self._proposal(cursor.fetchone())
 
-    def list_proposals(self, owner_id, chat_id):
+    def list_proposals(self, owner_id, chat_id, *, persist_expiry=True):
         with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE schemii.ai_proposals SET revision=revision+1,status='expired' WHERE owner_id=%s AND chat_id=%s AND status='pending' AND expires_at<=clock_timestamp()",
-                (owner_id, chat_id),
-            )
+            if persist_expiry:
+                cursor.execute(
+                    "UPDATE schemii.ai_proposals SET revision=revision+1,status='expired' WHERE owner_id=%s AND chat_id=%s AND status='pending' AND expires_at<=clock_timestamp()",
+                    (owner_id, chat_id),
+                )
             return self._list_proposals(cursor, owner_id, chat_id)
 
     def _list_proposals(self, cursor, owner_id, chat_id):

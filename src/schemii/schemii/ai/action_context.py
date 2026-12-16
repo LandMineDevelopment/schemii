@@ -31,9 +31,12 @@ def object_ids(value):
     return set()
 
 
-def action_context(repository, owner, chat_id, byte_budget):
-    proposals = repository.list_proposals(owner, chat_id)
-    operations = {item.proposal_id: item for item in repository.list_operations(owner, chat_id)}
+def action_context(repository, owner, chat_id, byte_budget, *, proposals=None, operations=None):
+    if proposals is None:
+        proposals = repository.list_proposals(owner, chat_id)
+    if operations is None:
+        operations = repository.list_operations(owner, chat_id)
+    operations = {item.proposal_id: item for item in operations}
     entries = []
     used = 0
     for proposal in reversed(proposals):
