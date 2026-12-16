@@ -222,7 +222,10 @@ def create_migration_plan(
     return services.migrations.create_plan(owner, workspace, request, expected=expected)
 
 
-def execute_migration(services: Any, owner: str, workspace: str, action: MigrationApplyAction) -> Any:
+def execute_migration(
+    services: Any, owner: str, workspace: str, action: MigrationApplyAction,
+    *, expected: TargetBinding | None = None,
+) -> Any:
     plan = services.migrations.get_plan(owner, action.plan_id)
     if plan.workspace_id != workspace:
         raise MigrationServiceError(409, "migration_workspace_mismatch", "The migration plan belongs to a different workspace")
@@ -231,6 +234,7 @@ def execute_migration(services: Any, owner: str, workspace: str, action: Migrati
     return services.migrations.create_execution(
         owner, action.plan_id,
         MigrationExecutionCreate(**action.model_dump(exclude={"plan_id"})),
+        expected=expected,
     )
 
 
@@ -257,13 +261,13 @@ def drift_review_context(services, owner, workspace, action):
             for conflict in plan.conflicts]
 
 
-def resolve_migration(services, owner, workspace, action):
+def resolve_migration(services, owner, workspace, action, *, expected: TargetBinding | None = None):
     migration_plan(services, owner, workspace, action)
     return services.migrations.resolve_drift(owner, action.plan_id,
-        MigrationDriftResolutionRequest(**action.model_dump(exclude={"plan_id"})))
+        MigrationDriftResolutionRequest(**action.model_dump(exclude={"plan_id"})), expected=expected)
 
 
-def reconcile_migration(services, owner, workspace, action):
+def reconcile_migration(services, owner, workspace, action, *, expected: TargetBinding | None = None):
     migration_status(services, owner, workspace, action)
     return services.migrations.reconcile_execution(owner, action.execution_id,
-        MigrationReconciliationRequest(**action.model_dump(exclude={"execution_id"})))
+        MigrationReconciliationRequest(**action.model_dump(exclude={"execution_id"})), expected=expected)

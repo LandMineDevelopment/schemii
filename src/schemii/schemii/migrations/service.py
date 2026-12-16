@@ -52,6 +52,7 @@ from .errors import MigrationServiceError, migration_storage_error
 from .execution import (
     TARGET_ERRORS,
     MigrationExecutionCoordinator,
+    check_assistant_target,
     check_plan_target,
     matches_plan_target,
     migration_target_error,
@@ -904,11 +905,14 @@ class MigrationService:
         owner_id: str,
         plan_id: str,
         request: MigrationDriftResolutionRequest,
+        *,
+        expected: TargetBinding | None = None,
     ) -> MigrationDriftResolution:
         record = self._plan(owner_id, plan_id)
         operation = TargetOperation.MIGRATION_REVIEW
         try:
             binding = check_plan_target(self._connections, record, operation)
+            check_assistant_target(self._connections, binding, expected)
         except TARGET_ERRORS as error:
             raise migration_target_error(error) from error
         plan = record.plan
@@ -962,6 +966,7 @@ class MigrationService:
             self._connections.check_operation(
                 owner_id, record.authority.connection_id, operation, expected=binding, locked=locked,
             )
+            check_assistant_target(self._connections, binding, expected, locked=locked)
 
         try:
             with self._connections.use_operation(
@@ -969,6 +974,7 @@ class MigrationService:
             ) as target:
                 if target.connection.database != record.authority.database:
                     raise TargetChangedError()
+                check_assistant_target(self._connections, binding, expected)
                 current_catalog = self._postgres.introspect(target.connection, record.authority.namespace)
                 authorize_drift()
         except TARGET_ERRORS as error:
@@ -1028,10 +1034,12 @@ class MigrationService:
         owner_id: str,
         plan_id: str,
         request: MigrationExecutionCreate,
+        *,
+        expected: TargetBinding | None = None,
     ) -> MigrationExecution:
         """Durably reserve one immutable plan and wake the execution worker."""
         record = self._plan(owner_id, plan_id)
-        reservation = self._execution_coordinator.reserve(owner_id, record, request)
+        reservation = self._execution_coordinator.reserve(owner_id, record, request, expected=expected)
         if self._execution_waker is not None:
             self._execution_waker()
         return reservation.record.execution
@@ -1056,11 +1064,14 @@ class MigrationService:
         owner_id: str,
         execution_id: str,
         request: MigrationReconciliationRequest,
+        *,
+        expected: TargetBinding | None = None,
     ) -> MigrationExecution:
         return self._execution_coordinator.reconcile(
             owner_id,
             execution_id,
             request,
+            expected=expected,
         )
 
     def _move_design_history(

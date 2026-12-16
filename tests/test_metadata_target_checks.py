@@ -19,6 +19,7 @@ from schemii.schemii.migrations.models import (
     MigrationDriftResolutionRequest,
     MigrationExecutionCreate,
     MigrationPlanCreate,
+    MigrationReconciliationRequest,
 )
 from schemii.schemii.migrations.repository import (
     InMemoryMigrationRepository,
@@ -67,7 +68,7 @@ def review(service, actor, workspace, revision, *, expected=None):
     )
 
 
-def resolve_conflict(service, actor, workspace):
+def resolve_conflict(service, actor, workspace, *, expected=None):
     design = service._designs.get(actor, workspace.id)
     desired = design.content.model_copy(deep=True)
     desired.tables[0].columns[0].data_type = "character varying(80)"
@@ -90,6 +91,7 @@ def resolve_conflict(service, actor, workspace):
                 for item in blocked.conflicts
             ],
         ),
+        expected=expected,
     )
 
 
@@ -165,6 +167,10 @@ def test_unauthenticated_mode_allows_only_the_actors_private_profile(managed):
     ]
     + [
         ("plan", True, "ai_read", "target_operation_unsupported"),
+        ("reserve", True, "ai_read", "target_operation_unsupported"),
+        ("reserve", True, "ai_write", "target_operation_unsupported"),
+        ("cancel", True, "ai_read", "target_operation_unsupported"),
+        ("drift", True, "ai_read", "target_operation_unsupported"),
         ("import", True, "ai_read", "target_operation_unsupported"),
         ("layout", False, "disabled", "connection_not_found"),
         ("layout", True, "revoked", "connection_not_found"),
@@ -221,8 +227,38 @@ def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change,
                 connection_owner_id=profile.owner_id,
                 connection_id=CONNECTION,
             )
+        elif statement.startswith("SELECT p.connection_owner_id, p.connection_id"):
+            cursor._row = dict(
+                connection_owner_id=profile.owner_id, connection_id=CONNECTION
+            )
+        elif (
+            "FROM schemii.migration_executions" in statement
+            and "FOR UPDATE" in statement
+        ):
+            locks.append("receipt")
+            _disable_ai(monkeypatch)
+            queued = memory.get_execution(*params)
+            cursor._row = dict(
+                queued.execution.model_dump(),
+                owner_id=ACTOR,
+                confirmed_review_digest=queued.confirmed_review_digest,
+                destructive_confirmed=False,
+                external_changes_confirmed=False,
+                target_xid=None,
+                error_detail=None,
+                intended_result=None,
+                lease_owner=None,
+                lease_expires_at=None,
+                target_identity=None,
+            )
         elif "FROM schemii.migration_plans" in statement and "FOR UPDATE" in statement:
             locks.append("plan")
+            if change == "ai_write":
+                monkeypatch.setattr(
+                    VersionedAdapter,
+                    "operations",
+                    VersionedAdapter.operations - {TargetOperation.AI_WRITE},
+                )
             record = memory.get_plan(*params)
             cursor._row = dict(
                 owner_id=ACTOR,
@@ -273,24 +309,23 @@ def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change,
         method = {
             "plan": "create_plan",
             "reserve": "reserve_execution",
+            "cancel": "transition_execution",
             "drift": "reconcile_drift",
         }[stage]
         monkeypatch.setattr(memory, method, getattr(durable, method))
 
     assistant = stage == "layout" or (stage == "import" and change == "ai_read")
+    expected = (
+        service._connections.check_operation(ACTOR, CONNECTION, TargetOperation.AI_READ)
+        if change in {"ai_read", "ai_write"} and not assistant
+        else None
+    )
     with pytest.raises(ApiProblem if assistant else MigrationServiceError) as denied:
         if assistant:
             assistant_write(service, ACTOR, profile, workspace)
         elif stage == "import":
             import_workspace(service, ACTOR, profile)
         elif stage == "plan":
-            expected = (
-                service._connections.check_operation(
-                    ACTOR, CONNECTION, TargetOperation.AI_READ
-                )
-                if change == "ai_read"
-                else None
-            )
             review(service, ACTOR, workspace, 1, expected=expected)
         elif stage == "reserve":
             plan = review(service, ACTOR, workspace, 1)
@@ -298,9 +333,25 @@ def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change,
                 ACTOR,
                 plan.id,
                 MigrationExecutionCreate(review_digest=plan.review_digest),
+                expected=expected,
+            )
+        elif stage == "cancel":
+            plan = review(service, ACTOR, workspace, 1)
+            receipt = service.create_execution(
+                ACTOR,
+                plan.id,
+                MigrationExecutionCreate(review_digest=plan.review_digest),
+            )
+            service.reconcile_execution(
+                ACTOR,
+                receipt.id,
+                MigrationReconciliationRequest(
+                    expected_execution_revision=receipt.revision
+                ),
+                expected=expected,
             )
         else:
-            resolve_conflict(service, ACTOR, workspace)
+            resolve_conflict(service, ACTOR, workspace, expected=expected)
     assert denied.value.code == error
     assert (
         locks
@@ -310,6 +361,7 @@ def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change,
             + ([] if change == "namespace" else ["grant"]),
             "plan": ["profile", "workspace", "grant"],
             "reserve": ["profile", "workspace", "plan", "grant"],
+            "cancel": ["profile", "receipt", "grant"],
             "drift": ["profile", "workspace", "plan", "history", "grant"],
         }[stage]
     )
@@ -319,6 +371,10 @@ def test_post_lock_denials_use_one_checkout(monkeypatch, stage, managed, change,
         sql.startswith(
             (
                 "INSERT INTO schemii.migration_plans",
+                "INSERT INTO schemii.migration_executions",
+                "UPDATE schemii.migration_plans",
+                "UPDATE schemii.migration_executions",
+                "INSERT INTO schemii.drift_reconciliations",
                 "DELETE FROM schemii.workspace_table_",
                 "UPDATE schemii.workspaces",
             )

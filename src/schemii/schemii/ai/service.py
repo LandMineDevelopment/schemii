@@ -892,6 +892,8 @@ class AiService:
         direct = {
             "schemii_query_activity": TargetOperation.CONSOLE_READ,
             "schemii_list_relations": TargetOperation.INSPECT_CATALOG,
+            "schemii_get_migration_plan": TargetOperation.MIGRATION_REVIEW,
+            "schemii_migration_status": TargetOperation.MIGRATION_REVIEW,
         }
         if name in direct:
             workspace = self.services.workspaces.get(owner, chat.workspace_id)
@@ -1091,19 +1093,23 @@ class AiService:
                 summary = plan.model_dump(mode="json", by_alias=True)
             elif proposal.action_type == "migration_apply":
                 execution = actions.execute_migration(self.services, owner, chat.workspace_id,
-                    actions.MigrationApplyAction.model_validate(action))
+                    actions.MigrationApplyAction.model_validate(action), expected=binding)
+                self._check_delivery(binding, TargetOperation.AI_WRITE, TargetOperation.MIGRATION_APPLY)
                 resource_kind, resource_id = "migrationExecution", execution.id
                 summary = execution.model_dump(mode="json", by_alias=True)
             elif proposal.action_type == "migration_resolve":
                 resolution = actions.resolve_migration(self.services, owner, chat.workspace_id,
-                    actions.MigrationResolveAction.model_validate({k: v for k, v in action.items() if k != "reviewContext"}))
+                    actions.MigrationResolveAction.model_validate({k: v for k, v in action.items() if k != "reviewContext"}),
+                    expected=binding)
+                self._check_delivery(binding, TargetOperation.MIGRATION_REVIEW)
                 resource_kind, resource_id = "migrationPlan", resolution.plan_id
                 summary = {"resolutionId": resolution.id, "planId": resolution.plan_id,
                     "designRevision": resolution.design_revision, "baselineRevision": resolution.baseline_revision,
                     "freshReviewRequired": True, "liveDatabaseChanged": False}
             elif proposal.action_type == "migration_reconcile":
                 execution = actions.reconcile_migration(self.services, owner, chat.workspace_id,
-                    actions.MigrationReconcileAction.model_validate(action))
+                    actions.MigrationReconcileAction.model_validate(action), expected=binding)
+                self._check_delivery(binding, TargetOperation.MIGRATION_REVIEW)
                 resource_kind, resource_id = "migrationExecution", execution.id
                 summary = execution.model_dump(mode="json", by_alias=True)
             elif proposal.action_type == "design_history":

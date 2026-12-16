@@ -17,11 +17,15 @@ from schemii.common.connections.service import ConnectionService
 from schemii.common.metadata.factory import create_metadata_repositories
 from schemii.common.postgres.adapter import PostgresAdapter
 from schemii.schemii.designs.postgres_store import PostgresDesignRepository
-from schemii.schemii.migrations.models import MigrationExecutionCreate
+from schemii.schemii.migrations.models import (
+    MigrationExecutionCreate,
+    MigrationReconciliationRequest,
+)
 from schemii.schemii.migrations.repository import PostgresMigrationRepository
 from schemii.schemii.migrations.service import MigrationService, MigrationServiceError
 from schemii.schemii.workspaces.postgres_store import PostgresWorkspaceRepository
 from tests.integration.test_metadata_runtime_limits import MIGRATION_PACKAGES
+from tests.test_ai_migration_authority import assistant_apply
 from tests.test_metadata_target_checks import (
     assistant_write,
     import_workspace,
@@ -178,6 +182,92 @@ def _wait_for_writer(peer, pending):
             return
         sleep(0.01)
     pytest.fail("Workspace writer never waited for the row lock")
+
+
+def test_assistant_reservation_rechecks_after_workspace_lock(
+    postgres_metadata, monkeypatch
+):
+    actor = postgres_metadata.owner_id
+    with _writer(postgres_metadata, managed=True) as (service, profile, _, factory):
+        workspace = import_workspace(service, actor, profile)
+        plan = review(service, actor, workspace, 1)
+        approved = assistant_apply(service, actor, plan)
+        with (
+            monkeypatch.context() as patch,
+            ThreadPoolExecutor(max_workers=1) as worker,
+        ):
+            with postgres_metadata.connection_factory() as peer:
+                peer.execute(
+                    "SELECT id FROM schemii.workspaces WHERE id=%s FOR UPDATE",
+                    (workspace.id,),
+                )
+                pending = worker.submit(approved.execute)
+                _wait_for_writer(peer, pending)
+                assert factory.admission_snapshot().active == 1
+                patch.setattr(
+                    PostgresAdapter,
+                    "operations",
+                    PostgresAdapter.operations - {TargetOperation.AI_WRITE},
+                )
+            with pytest.raises(MigrationServiceError) as denied:
+                pending.result(timeout=5)
+            assert denied.value.code == "target_operation_unsupported"
+            assert service.get_plan(actor, plan.id).status == "reviewable"
+            assert service.list_executions(actor, workspace.id, 1) == []
+            service._postgres.execute_migration.assert_not_called()
+
+        receipt = assistant_apply(service, actor, plan).execute()
+        request = MigrationExecutionCreate(review_digest=plan.review_digest)
+        assert (
+            service.create_execution(actor, plan.id, request).id == receipt.resource_id
+        )
+        queued = service._repository.get_execution(actor, receipt.resource_id)
+        assert queued.target_identity is None
+        assert queued.assistant_target == service._connections.check_operation(
+            actor, profile.id, TargetOperation.AI_READ
+        )
+
+        # Cancelling unstarted work must wait on the receipt itself. Revoke
+        # review while it is blocked and verify that the queue stays intact.
+        recovery = MigrationReconciliationRequest(
+            expected_execution_revision=queued.execution.revision
+        )
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with postgres_metadata.connection_factory() as peer:
+                peer.execute(
+                    "SELECT id FROM schemii.migration_executions WHERE id=%s FOR UPDATE",
+                    (receipt.resource_id,),
+                )
+                pending = worker.submit(
+                    service.reconcile_execution,
+                    actor,
+                    receipt.resource_id,
+                    recovery,
+                    expected=queued.assistant_target,
+                )
+                _wait_for_writer(peer, pending)
+                assert factory.admission_snapshot().active == 1
+                monkeypatch.setattr(
+                    PostgresAdapter,
+                    "operations",
+                    PostgresAdapter.operations - {TargetOperation.MIGRATION_REVIEW},
+                )
+            with pytest.raises(MigrationServiceError) as denied:
+                pending.result(timeout=5)
+            assert denied.value.code == "target_operation_unsupported"
+        assert service._repository.get_execution(actor, receipt.resource_id) == queued
+        cancelled = service.reconcile_execution(actor, receipt.resource_id, recovery)
+        assert cancelled.error_code == "migration_never_started"
+        with factory() as db:
+            assert (
+                db.execute(
+                    "SELECT 1 FROM schemii.migration_executions WHERE id=%s AND target_identity IS NOT NULL",
+                    (receipt.resource_id,),
+                ).fetchone()
+                is None
+            )
+        state = factory.admission_snapshot()
+        assert state.peak_active == 1 and state.active == state.rejected == 0
 
 
 @pytest.mark.parametrize("stage", ["import", "layout"])

@@ -6,7 +6,7 @@ import json
 import secrets
 import threading
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import (
     Any,
@@ -145,6 +145,7 @@ class ExecutionRecord:
     error_detail: dict[str, Any] | None = None
     lease_owner: str | None = None
     lease_expires_at: datetime | None = None
+    assistant_target: TargetBinding | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +319,7 @@ class MigrationRepository(Protocol):
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
+        assistant_target: TargetBinding | None = None,
         authorize: TargetCheck | None = None,
     ) -> ExecutionReservation: ...
     def claim_next_execution(
@@ -350,6 +352,7 @@ class MigrationRepository(Protocol):
         expected_revision: int,
         allowed_from: Collection[MigrationExecutionStatus],
         status: MigrationExecutionStatus,
+        authorize: TargetCheck | None = None,
         lease_owner: str | None = None,
         lease_expires_at: datetime | None = None,
         recover_expired_before: datetime | None = None,
@@ -540,6 +543,7 @@ class InMemoryMigrationRepository:
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
+        assistant_target: TargetBinding | None = None,
         authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._lock:
@@ -553,6 +557,7 @@ class InMemoryMigrationRepository:
                 confirm_destructive,
                 confirm_external_changes,
                 reserved_at=reserved_at,
+                assistant_target=assistant_target,
                 authorize=authorize,
             )
         with self._workspace_claim_guard(owner_id, workspace_id):
@@ -563,6 +568,7 @@ class InMemoryMigrationRepository:
                 confirm_destructive,
                 confirm_external_changes,
                 reserved_at=reserved_at,
+                assistant_target=assistant_target,
                 authorize=authorize,
             )
 
@@ -575,6 +581,7 @@ class InMemoryMigrationRepository:
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
+        assistant_target: TargetBinding | None = None,
         authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._lock:
@@ -627,6 +634,7 @@ class InMemoryMigrationRepository:
                 confirmed_review_digest=review_digest,
                 destructive_confirmed=confirm_destructive,
                 external_changes_confirmed=confirm_external_changes,
+                assistant_target=assistant_target,
             )
             self._execution_by_plan[(owner_id, plan_id)] = execution.id
             self._executions[(owner_id, execution.id)] = execution_record
@@ -686,15 +694,9 @@ class InMemoryMigrationRepository:
                     "updated_at": claimed_at,
                 }
             )
-            claimed = ExecutionRecord(
-                owner_id=current.owner_id,
+            claimed = replace(
+                current,
                 execution=execution,
-                confirmed_review_digest=current.confirmed_review_digest,
-                destructive_confirmed=current.destructive_confirmed,
-                external_changes_confirmed=current.external_changes_confirmed,
-                target_identity=current.target_identity,
-                intended_result=current.intended_result,
-                error_detail=current.error_detail,
                 lease_owner=lease_owner,
                 lease_expires_at=lease_expires_at,
             )
@@ -715,17 +717,11 @@ class InMemoryMigrationRepository:
                 return False
             if current.execution.status not in {"reserved", "applying", "succeeded"}:
                 return False
-            self._executions[(owner_id, execution_id)] = ExecutionRecord(
-                owner_id=current.owner_id,
+            self._executions[(owner_id, execution_id)] = replace(
+                current,
                 execution=current.execution.model_copy(
                     update={"recovery_available_at": lease_expires_at}
                 ),
-                confirmed_review_digest=current.confirmed_review_digest,
-                destructive_confirmed=current.destructive_confirmed,
-                external_changes_confirmed=current.external_changes_confirmed,
-                target_identity=current.target_identity,
-                intended_result=current.intended_result,
-                error_detail=current.error_detail,
                 lease_owner=lease_owner,
                 lease_expires_at=lease_expires_at,
             )
@@ -794,6 +790,7 @@ class InMemoryMigrationRepository:
         expected_revision: int,
         allowed_from: Collection[MigrationExecutionStatus],
         status: MigrationExecutionStatus,
+        authorize: TargetCheck | None = None,
         lease_owner: str | None = None,
         lease_expires_at: datetime | None = None,
         recover_expired_before: datetime | None = None,
@@ -814,6 +811,8 @@ class InMemoryMigrationRepository:
                 allowed_from=allowed_from,
                 status=status,
             )
+            if authorize is not None:
+                authorize(None)
             if current.lease_owner is not None:
                 lease_matches = lease_owner is not None and lease_owner == current.lease_owner
                 lease_is_stale = (
@@ -1205,6 +1204,7 @@ class PostgresMigrationRepository:
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
+        assistant_target: TargetBinding | None = None,
         authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._transaction() as connection:
@@ -1293,8 +1293,8 @@ class PostgresMigrationRepository:
                     INSERT INTO schemii.migration_executions (
                         id, plan_id, workspace_id, owner_id, status,
                         confirmed_review_digest, destructive_confirmed,
-                        external_changes_confirmed, created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, 'reserved', %s, %s, %s, %s, %s)
+                        external_changes_confirmed, target_identity, created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, 'reserved', %s, %s, %s, %s::jsonb, %s, %s)
                     RETURNING *
                     """,
                     (
@@ -1305,6 +1305,8 @@ class PostgresMigrationRepository:
                         review_digest,
                         confirm_destructive,
                         confirm_external_changes,
+                        self._json_dump({"reservedAssistantTarget": asdict(assistant_target)})
+                        if assistant_target is not None else None,
                         reserved_at,
                         reserved_at,
                     ),
@@ -1505,6 +1507,7 @@ class PostgresMigrationRepository:
         expected_revision: int,
         allowed_from: Collection[MigrationExecutionStatus],
         status: MigrationExecutionStatus,
+        authorize: TargetCheck | None = None,
         lease_owner: str | None = None,
         lease_expires_at: datetime | None = None,
         recover_expired_before: datetime | None = None,
@@ -1519,6 +1522,21 @@ class PostgresMigrationRepository:
     ) -> ExecutionRecord:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
+                if authorize is not None:
+                    # Keep the same profile-first lock order as reservation.
+                    cursor.execute(
+                        """
+                        SELECT p.connection_owner_id, p.connection_id
+                        FROM schemii.migration_plans p
+                        JOIN schemii.migration_executions e ON e.plan_id = p.id
+                        WHERE e.owner_id = %s AND e.id = %s AND p.owner_id = e.owner_id
+                        """,
+                        (owner_id, execution_id),
+                    )
+                    source = cursor.fetchone()
+                    if source is None:
+                        raise MigrationNotFoundError("Migration execution was not found")
+                    target = lock_migration_target(cursor, source["connection_owner_id"], source["connection_id"])
                 cursor.execute(
                     "SELECT * FROM schemii.migration_executions WHERE owner_id = %s AND id = %s FOR UPDATE",
                     (owner_id, execution_id),
@@ -1533,6 +1551,8 @@ class PostgresMigrationRepository:
                     allowed_from=allowed_from,
                     status=status,
                 )
+                if authorize is not None:
+                    authorize(target)
                 if current_record.lease_owner is not None:
                     lease_matches = (
                         lease_owner is not None
@@ -1586,6 +1606,9 @@ class PostgresMigrationRepository:
                         continue
                     assignments.append(f"{column} = %s")
                     parameters.append(value)
+                if current_record.assistant_target is not None and target_identity is UNSET:
+                    # A reservation that failed before on_started has no physical identity.
+                    target_identity = None
                 json_updates = (
                     ("target_identity", target_identity),
                     ("intended_result", intended_result),
@@ -2085,12 +2108,25 @@ class PostgresMigrationRepository:
         sync = cursor.fetchone()
         copied = dict(row)
         copied["sync_status"] = sync["status"] if sync else None
+        # Before on_started there is no physical transaction. Only the tagged
+        # reservation binding may occupy this slot. Never pass it to recovery,
+        # even if a stale row still contains it after the reservation ended.
+        identity = self._json_load(row["target_identity"])
+        assistant_target = None
+        if identity is not None and row["status"] == "reserved":
+            assistant_target = _BINDING.validate_json(
+                self._json_dump(identity["reservedAssistantTarget"]), strict=True,
+            )
+            identity = None
+        elif identity is not None and "reservedAssistantTarget" in identity:
+            identity = None
         return ExecutionRecord(
             owner_id=row["owner_id"], execution=self._public_execution(copied),
             confirmed_review_digest=row["confirmed_review_digest"],
             destructive_confirmed=row["destructive_confirmed"],
             external_changes_confirmed=row["external_changes_confirmed"],
-            target_identity=self._json_load(row["target_identity"]) if row["target_identity"] is not None else None,
+            target_identity=identity,
+            assistant_target=assistant_target,
             intended_result=self._json_load(row["intended_result"]) if row["intended_result"] is not None else None,
             error_detail=(
                 self._json_load(row["error_detail"])
