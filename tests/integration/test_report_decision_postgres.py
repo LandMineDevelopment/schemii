@@ -13,7 +13,8 @@ from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POO
 from schemii.common.connections.service import ConnectionService
 from schemii.common.connections.store import InMemoryConnectionRepository
 from schemii.schemer.access import ReportAccess, _shared_source, report_grant
-from schemii.schemer.report_decision import permitted_dashboard_ids
+from schemii.schemer.dashboard_store import PostgresDashboardRepository
+from schemii.schemer.report_decision import inventory_decision
 
 
 @contextmanager
@@ -190,15 +191,18 @@ def test_disclosed_dashboards_share_one_current_grant_decision(postgres_metadata
         def counted(sql, params):
             rows = query(sql, params)
             reads.append(len(rows))
+            assert len(rows[0]["roles"]) <= 2
             assert hidden not in str(rows) and unrelated not in str(rows)
             return rows
 
         store.query = counted
 
+        services = SimpleNamespace(dashboards=PostgresDashboardRepository(store.factory))
+
         def current():
             reads.clear()
-            result = permitted_dashboard_ids(auth, actor, token, owned, shared)
-            assert len(reads) == 1 and reads[0] <= 2
+            result, _ = inventory_decision(services, auth, actor, token, owned, shared)
+            assert reads == [1]
             return result
 
         assert current() == {first, second, third}

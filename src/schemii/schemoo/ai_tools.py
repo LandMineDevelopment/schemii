@@ -21,7 +21,8 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.ai.conversations import Inventory
 from schemii.common.ai.targets import check_source, check_target, fingerprint, list_namespaces
 from schemii.common.connections.operations import TargetOperation
-from schemii.common.connections.service import ConnectionMetadataSnapshot, ProductConnectionAccess
+from schemii.common.connections.service import ProductConnectionAccess
+from schemii.schemoo.ai_decision import delivery_inventory
 from schemii.common.ai.tool_schema import provider_schema
 from schemii.common.ai.results import bounded_page as _bounded_page
 from schemii.common.connections import routes as connection_routes
@@ -388,17 +389,11 @@ def _json(value):
 
 
 def _inventory(services, owner, *, models=True, keys=None):
-    library = services.models.list(owner) if models else ()
-    access = services.connections.for_product("schemoo")
-    visible = access.list(owner)
-    if keys is not None:
-        library = [model for model in library if model.id in keys]
-        needed = keys | {model.connection_id for model in library}
-        visible = [profile for profile in visible if profile.id in needed]
-        if access.requires_account:
-            # Both reads may wait. Intersect the returned profiles with live
-            # grants in one batch, without a metadata checkout per ID.
-            visible = access.list_from_snapshot(owner, None, ConnectionMetadataSnapshot(visible))
+    if keys is None:
+        library = services.models.list(owner) if models else ()
+        visible = services.connections.for_product("schemoo").list(owner)
+    else:
+        library, visible = delivery_inventory(services, owner, keys)
     connections = Inventory()
     sources = {}
     for item in visible:
@@ -474,6 +469,8 @@ def _preview_receipt(result):
 
 
 _QUERIES = {"execute_model", "explain_model", "analyze_model", "parameter_values", "domain_values"}
+LIVE_READS = _QUERIES | {"list_namespaces", "catalog", "validate_model", "plan_model",
+                         "get_execution", "get_activity", "get_result_page"}
 
 
 def _operations(name, binding):

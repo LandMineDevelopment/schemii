@@ -76,7 +76,7 @@ class _TurnInventory:
                         self.temporary = True
 
     def observe_source(self, binding):
-        # Direct tools can disclose a secondary source even with both lists off.
+        # Live source data and secondary models are temporary even with lists off.
         self.temporary = True
         authority = fingerprint(binding)
         self.retain(binding.identity.profile_id, InventoryEntry(authority, binding.identity.revision))
@@ -298,15 +298,20 @@ class Conversations:
                     retained.append((message, text, bindings, inventory))
                     keys.update(inventory)
         scoped = self._scope(owner, value[self.subject_key], scope)
+        # Individual target checks may wait. Finish with the joint decision,
+        # without another metadata lookup between that decision and disclosure.
+        denied = set()
+        for binding in targets.union(*(bindings for _, _, bindings, _ in retained)):
+            try:
+                self._check_delivery(owner, scoped, (binding,))
+            except ApiProblem:
+                denied.add(binding)
         current = self._current_inventory(owner, scope, keys)
-        if not stream_inventory.items() <= current.items():
+        if targets & denied or not stream_inventory.items() <= current.items():
             value["stream"] = ""
-            targets.clear()
         for message, text, bindings, inventory in retained:
-            if inventory.items() <= current.items():
+            if not bindings & denied and inventory.items() <= current.items():
                 message["text"] = text
-                targets.update(bindings)
-        self._check_delivery(owner, scoped, targets)
         if value["pending"]:
             value["pending"].pop("targetDigests", None)
         if scoped is not None:
@@ -584,8 +589,14 @@ class Conversations:
                             selected = chat[self.subject_key]
                             model_id = action["args"].get("modelId") or selected
                             if (binding != state["reviewed"][0] or model_id != selected
+                                    or operation in self.adapter.LIVE_READS
                                     or selected and operation in {"create_model", "duplicate_model"}):
                                 secondary = inventory.observe_source(binding)
+                    if secondary and action["args"].get("modelId") and model_id not in inventory.entries:
+                        model = self.services.models.get(owner, model_id)
+                        with self.lock:
+                            inventory.retain(model_id, InventoryEntry(secondary, model.revision,
+                                model.layout_revision, model.explore_revision))
                 result=self.adapter.execute_action(scoped or self.services, owner, chat[self.subject_key],
                                                    action, **({"expected": binding} if binding else {}))
                 with self.lock:
@@ -718,6 +729,18 @@ class Conversations:
                 messages = cached[1]["messages"]
             else:
                 context=self.adapter.context(scoped or self.services,owner,chat[self.subject_key])
+                subject = state["reviewed"][0]
+                # A selected subject can be disclosed independently of every
+                # list tool. Pin the very revision used to build this prompt.
+                if subject and scoped is not None:
+                    state["inventory"].retain(chat[self.subject_key],
+                        InventoryEntry(fingerprint(scoped.version), context["dashboardRevision"]))
+                elif subject and chat[self.subject_key]:
+                    state["inventory"].retain(chat[self.subject_key],
+                        InventoryEntry.from_item(context["model"], fingerprint(subject)))
+                elif subject:
+                    state["inventory"].retain(subject.identity.profile_id,
+                        InventoryEntry(fingerprint(subject), subject.identity.revision))
                 read_action=getattr(self.adapter,"READ_ACTION","get_model")
                 if chat["modes"].get(read_action) != "automatic" and read_action in self.adapter.ACTIONS:
                     if hasattr(self.adapter, "redact_context"):
@@ -727,7 +750,6 @@ class Conversations:
                         context["model"]={k:model[k] for k in ("id","name","revision","layoutRevision","exploreRevision") if k in model}
                 for action,key in (("list_models","models"),("list_connections","connections"),("list_dashboards","dashboards")):
                     if action in self.adapter.ACTIONS and chat["modes"].get(action) != "automatic": context.pop(key,None)
-                subject = state["reviewed"][0]
                 source = subject.identity.profile_id if subject and scoped is None else None
                 state["inventory"].observe(context, selected=(chat[self.subject_key], source))
                 messages=[{"role":"user" if m["role"] == "system" else m["role"],

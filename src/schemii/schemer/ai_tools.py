@@ -24,7 +24,7 @@ from schemii.schemoo.routes import ParameterValuesRequest
 from .access import available_dashboards, prepare_dashboard
 from .dashboard_models import DashboardUpdate
 from .dashboard_routes import report_planning
-from .report_decision import permitted_dashboard_ids
+from .report_decision import inventory_decision
 from .viewer import check_viewer_parameter, parameter_lookup_errors, viewer_dashboard, viewer_planning, viewer_scopes
 from .dashboard_store import DashboardNotFoundError, DashboardConflictError
 from .streaming import viewer_plan
@@ -182,6 +182,8 @@ def _report_target(bundle, *, expected=None):
         if ((model.connection_owner_id or owner) != (profile.owner_id or owner)
                 or model.connection_id != profile.id or model.database != profile.database):
             raise TargetChangedError()
+        if expected is None:
+            bundle.model_revision = model.revision
         binding = root.check_profile_operation(
             owner, "schemer", profile, TargetOperation.AI_READ, expected=expected)
         return root.check_profile_operation(
@@ -202,6 +204,15 @@ class _ReportScope:
             raise TargetChangedError()
 
 
+@dataclass(frozen=True)
+class _ReportVersion:
+    """Transient delivery evidence, separate from durable approval digests."""
+
+    target: _ReportScope
+    model_id: str
+    model_revision: int
+
+
 def authorize(services, owner, dashboard_id, request):
     if request is None:
         raise ApiProblem(403, "report_access_required", "Reload the report to verify access.")
@@ -217,6 +228,7 @@ def authorize(services, owner, dashboard_id, request):
     bundle.target = _ReportScope(
         bundle.binding, dashboard.id, tuple(sorted(access.grant.items())) if not permissions["edit"] else (),
         fingerprint(access.source) if not permissions["edit"] else None)
+    bundle.version = _ReportVersion(bundle.target, dashboard.model_id, bundle.model_revision)
     return bundle
 
 
@@ -230,6 +242,24 @@ def zen_scope(services, owner, dashboard_id, request):
     return ("schemer", identity.owner_id, identity.profile_id)
 
 
+def _matches_report(connections, owner, dashboard_revision, version, current):
+    if (not current or current["revision"] != dashboard_revision
+            or current["model_id"] != version.model_id or current["model_revision"] != version.model_revision
+            or current["source"].database != current["database"]):
+        return False
+    target = version.target
+    try:
+        with discovery_errors():
+            for operation in (TargetOperation.AI_READ, TargetOperation.REPORT_READ):
+                connections.check_profile_operation(owner, "schemer", current["profile"],
+                    operation, expected=target.binding)
+            source = connections.target_identity(current["source"])
+    except ApiProblem:
+        return False
+    return (fingerprint(source) == target.source if target.grant
+            else source == target.binding.identity)
+
+
 def _dashboard_inventory(services, owner, request, keys):
     items, owned, shared = {}, {}, {}
     for key in keys:
@@ -240,7 +270,7 @@ def _dashboard_inventory(services, owner, request, keys):
         # Project the authorized revision, never a title from an earlier library read.
         dashboard = current.dashboard
         items[key] = ({"id": dashboard.id, "name": dashboard.name, "revision": dashboard.revision},
-                      fingerprint(current.target))
+                      current.version)
         if current.target.grant:
             shared[key] = dict(current.target.grant)
         else:
@@ -250,11 +280,12 @@ def _dashboard_inventory(services, owner, request, keys):
     if items:
         # Later lookups can wait while an earlier grant is revoked. Check the
         # complete disclosed set in one current decision, without rebinding.
-        allowed = permitted_dashboard_ids(getattr(request.app.state, "auth", None), owner,
-            getattr(request, "cookies", {}).get("schemii_session"), owned, shared)
-        for key, (item, authority) in items.items():
-            if key in allowed:
-                listing.add(item, authority)
+        root = request.app.state.services
+        _, resources = inventory_decision(root, getattr(request.app.state, "auth", None),
+            owner, getattr(request, "cookies", {}).get("schemii_session"), owned, shared)
+        for key, (item, version) in items.items():
+            if _matches_report(root.connections, owner, item["revision"], version, resources.get(key)):
+                listing.add(item, fingerprint(version))
     return listing
 
 

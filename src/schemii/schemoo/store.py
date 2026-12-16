@@ -177,10 +177,17 @@ class InMemoryModelRepository(_Dependencies):
               if model.connection_id == connection_id
               and (model.connection_owner_id or model.owner_id) == owner_id)
 
-    def list(self, owner_id):
+    def list(self, owner_id, model_ids=None):
         with self._lock:
-            return [ModelSummary(**{key: getattr(model, key) for key in ModelSummary.model_fields})
-                for (owner, _), model in self._records.items() if owner == owner_id]
+            keys = ((owner_id, key) for key in model_ids) if model_ids is not None else (
+                pair for pair in self._records if pair[0] == owner_id)
+            return list(self.summaries_for(keys).values())
+
+    def summaries_for(self, keys):
+        """Project only requested (owner, model) pairs under the library lock."""
+        with self._lock:
+            return {key: ModelSummary(**{field: getattr(self._records[key], field) for field in ModelSummary.model_fields})
+                    for key in keys if key in self._records}
 
     def get(self, owner_id, model_id):
         with self._lock:

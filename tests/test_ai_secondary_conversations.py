@@ -12,7 +12,7 @@ from schemii.common.auth.service import AuthService
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POOL
 from schemii.schemer import ai_tools as reports
 from schemii.schemer.dashboard_models import DashboardCreate
-from schemii.schemer.report_decision import permitted_dashboard_ids
+from schemii.schemer.report_decision import inventory_decision
 from schemii.schemoo.models import ModelCreate
 from schemii.schemoo.store import ModelNotFoundError
 from test_schemoo_ai_conversations import call
@@ -343,7 +343,7 @@ def test_delete_selected_subject_ends_the_batch(library):
     assert len(case.runtime.requests) == 1
 
 
-def test_actor_inventory_keeps_private_managed_and_viewer_roles_distinct(monkeypatch):
+def test_actor_inventory_keeps_private_managed_and_viewer_roles_distinct(monkeypatch, report):
     auth = AuthService(enabled=True, setup_token="unused")
     connection = dict(connection_id="source", owner_id=POOL, allow_authoring=True)
     grant = dict(
@@ -383,8 +383,8 @@ def test_actor_inventory_keeps_private_managed_and_viewer_roles_distinct(monkeyp
         )
         state["roles"]["unrelated"] = dict(id="unrelated", user_ids=["someone-else"])
 
-    def current():
-        return permitted_dashboard_ids(auth, "viewer", "session", owned, shared)
+    def current(token="session"):
+        return inventory_decision(report.services, auth, "viewer", token, owned, shared)[0]
 
     monkeypatch.setattr(
         auth, "read_snapshot", lambda: pytest.fail("unbounded account read")
@@ -397,4 +397,4 @@ def test_actor_inventory_keeps_private_managed_and_viewer_roles_distinct(monkeyp
     with auth.store.transaction(write=True) as state:
         state["roles"]["author"]["connections"][0]["allow_authoring"] = False
     assert current() == {"private"}
-    assert not permitted_dashboard_ids(auth, "viewer", "expired", owned, shared)
+    assert not current("expired")
