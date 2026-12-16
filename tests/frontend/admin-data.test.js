@@ -89,3 +89,42 @@ test('only active policy reads resume after a credential change', async t => {
   assert.deepEqual(reads, ['zen', 'shared-codex']);
   assert.equal(access.pending('shared-codex'), undefined);
 });
+
+test('snapshot inventory is opt-in, and stays separate from PG resources and provider reads', async t => {
+  const paths = [];
+  const role = { id: 'r', connections: [{ owner_id: POOL, connection_id: 'pg_a' }] };
+  const users = [{ id: 'u', direct_access: { connections: [] } }];
+  const resources = { connections: [], dashboards: [] };
+  const data = {
+    roles: [role], accounts: users, resources, 'schemii-connections': { connections: [] },
+    'schemii-snapshots': { snapshots: [] }, 'schemii-snapshots/available': { snapshots: [] },
+  };
+  t.mock.method(globalThis, 'fetch', async url => {
+    const path = url.replace('/api/v1/admin/', '');
+    paths.push(path);
+    return Response.json(data[path]);
+  });
+  const inventory = ['schemii-snapshots', 'schemii-snapshots/available'];
+  await readSection('databases');
+  assert.deepEqual(paths.splice(0), ['schemii-connections', 'roles']);
+  await readSection('databases', 'snapshots');
+  assert.deepEqual(paths.splice(0), inventory);
+  await readSection('databases', 'snapshots', 'sqlite_a');
+  assert.deepEqual(paths.splice(0), [...inventory, 'roles', 'accounts']);
+  await readSection('roles', 'r');
+  assert.deepEqual(paths.splice(0), ['accounts', 'roles', 'resources']);
+  users[0].direct_access.connections.push({ owner_id: POOL, connection_id: 'sqlite_a' });
+  await readSection('users');
+  assert.deepEqual(paths.splice(0), ['accounts', 'roles']);
+  const editor = await readSection('users', 'u');
+  assert.deepEqual(paths.splice(0), ['accounts', 'roles', 'resources', ...inventory]);
+  assert.deepEqual(editor.resources, resources);
+  role.connections.push({ owner_id: POOL, connection_id: 'sqlite_b' });
+  await readSection('roles');
+  assert.deepEqual(paths.splice(0), ['roles', 'schemii-connections', ...inventory]);
+  role.connections.shift();
+  await readSection('roles');
+  assert.deepEqual(paths.splice(0), ['roles', ...inventory]);
+  await readSection('roles', 'new', 'sqlite_a');
+  assert.deepEqual(paths.splice(0), ['accounts', 'resources', ...inventory]);
+});

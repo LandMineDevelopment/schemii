@@ -34,7 +34,7 @@ export function databaseWorkspace({
     const policyCells = [];
     page(
       connection.name,
-      `${connection.database} · ${connection.username}@${connection.host}:${connection.port}`,
+      `PostgreSQL · ${connection.database} · ${connection.username}@${connection.host}:${connection.port}`,
       btn('Edit database profile', () => go(`databases/${encodeURIComponent(connection.id)}/edit`)),
     );
     body.prepend(btn('Databases', () => go('databases'), false, 'earlier'));
@@ -292,7 +292,7 @@ export function databaseWorkspace({
     );
     ssl.value = connection?.sslMode || 'verify-full';
     const detail = editor(
-      connection ? `Edit ${connection.name}` : 'Add database profile',
+      connection ? `Edit ${connection.name}` : 'Add PostgreSQL profile',
       'Use a PostgreSQL login with the intended privileges and row policies. Testing checks connectivity only.',
       'databases',
       connection ? 'Save profile' : 'Add profile',

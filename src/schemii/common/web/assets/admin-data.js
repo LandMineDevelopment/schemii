@@ -10,7 +10,116 @@ export function readAdmin(path, signal) {
   return requestJson(`/api/v1/admin/${path}`, { signal });
 }
 
-const denied = error => error.status === 401 || error.status === 403;
+export const denied = error => error.status === 401 || error.status === 403;
+
+// The server reserves this prefix even when the SQLite backend is disabled.
+export const isSnapshot = id => id?.startsWith('sqlite_');
+export const snapshotGrants = access => (access?.connections || []).filter(
+  grant => grant.owner_id === POOL && isSnapshot(grant.connection_id),
+);
+
+// Role and direct access writes replace the whole set. Check that a stale
+// form won't restore a revoked snapshot or discard a newly added one.
+export function checkSnapshotGrants(records, id, expected, kind) {
+  const record = records.find(item => item.id === id);
+  const saved = kind === 'role' ? record : record?.direct_access;
+  const keys = access => JSON.stringify(snapshotGrants(access).map(g => [g.connection_id, g.allow_authoring]).sort());
+  if (!saved || keys(saved) !== keys(expected) ||
+      saved.capabilities.includes('schemii:access') !== expected.capabilities.includes('schemii:access')) {
+    throw new Error('Snapshot access changed. Reopen the record and review the saved grants.');
+  }
+}
+
+const safeNumber = value => Number.isSafeInteger(value) && value > 0;
+const unsafeGeneration = 'A generation cannot be represented exactly. Ask the operator for a generation between 1 and 9,007,199,254,740,991.';
+const isReference = id => typeof id === 'string' && /^snapshot_[0-9a-f]{32}$/.test(id);
+const isProfile = item => typeof item?.id === 'string' && /^sqlite_[0-9a-f]{32}$/.test(item.id) &&
+  item.backend === 'sqlite' && item.mode === 'read_only' && item.ownership === 'schemii' &&
+  item.ownerId === POOL && safeNumber(item.revision);
+const validLabel = value => typeof value === 'string' && value.trim() &&
+  !/[\\/:\p{Cc}]/u.test(value.normalize('NFKC'));
+
+async function snapshotList(available, signal) {
+  try {
+    const result = await readAdmin(available ? 'schemii-snapshots/available' : 'schemii-snapshots', signal);
+    signal?.throwIfAborted();
+    if (!Array.isArray(result?.snapshots) || !result.snapshots.every(item =>
+      item?.mode === 'read_only' && isReference(item.snapshotId) &&
+      (available ? validLabel(item.label) : isProfile(item) && validLabel(item.name)),
+    )) throw new Error('Invalid snapshot inventory');
+    return { items: result.snapshots };
+  } catch (error) {
+    if (signal?.aborted || denied(error)) throw error;
+    if (available && ['target_backend_unavailable', 'sqlite_unavailable'].includes(error.code)) {
+      return { disabled: true, error: 'SQLite is disabled. Ask the operator to enable snapshots for this installation.' };
+    }
+    return { error: available ? 'Couldn’t check approved datasets. Refresh to check availability.'
+      : 'Couldn’t load registered profiles. Refresh before granting or registering a dataset.' };
+  }
+}
+
+export const sameDataset = (a, b) => safeNumber(a.generation) &&
+  a.snapshotId === b.snapshotId && a.generation === b.generation;
+
+// Saved references and the live registry have independent lifetimes. Never
+// infer availability from a label, or substitute a newer generation.
+export async function readSnapshotInventory(signal) {
+  const [saved, live] = await Promise.all([snapshotList(false, signal), snapshotList(true, signal)]);
+  signal?.throwIfAborted();
+  const warnings = [saved.error, live.error].filter(Boolean);
+  const approved = (live.items || []).filter(item => safeNumber(item.generation));
+  if ([...(saved.items || []), ...(live.items || [])].some(item => !safeNumber(item.generation))) {
+    warnings.push(unsafeGeneration);
+  }
+  const profiles = new Map();
+  for (const item of saved.items || []) {
+    const generation = safeNumber(item.generation) ? item.generation : null;
+    const current = approved.find(dataset => sameDataset(dataset, item));
+    const status = !generation ? 'Unsupported generation' : live.disabled ? 'Disabled'
+      : !live.items ? 'Status unknown' : current ? 'Available' : 'Retired';
+    profiles.set(item.id, { ...item, generation, status, available: !!current });
+  }
+  return { profiles, warnings, approved: saved.items ? approved : [], savedLoaded: !!saved.items };
+}
+
+export function snapshotLabel(profile) {
+  const generation = safeNumber(profile.generation) ? `generation ${profile.generation}` : 'generation unavailable';
+  return `${profile.name || profile.label} · ${generation} · …${(profile.id || profile.snapshotId).slice(-8)}`;
+}
+
+export async function registerSnapshot(dataset, signal) {
+  const { snapshotId, generation } = dataset;
+  if (!safeNumber(generation)) throw new Error(unsafeGeneration);
+  if (!isReference(snapshotId) || dataset.mode !== 'read_only') throw new Error('Choose an approved dataset.');
+  signal.throwIfAborted();
+  const profile = await requestJson('/api/v1/admin/schemii-snapshots', {
+    method: 'POST', body: { snapshotId, generation }, signal,
+  });
+  signal.throwIfAborted();
+  if (!profile || !isProfile(profile) || !sameDataset(dataset, profile)) {
+    throw new Error('Registration could not be verified. Refresh the profiles before trying again.');
+  }
+  return profile;
+}
+
+export async function removeSnapshot(profile, signal) {
+  if (!isProfile(profile)) throw new Error('Refresh the profile before removing it.');
+  signal.throwIfAborted();
+  await requestJson(`/api/v1/admin/schemii-snapshots/${profile.id}?expectedRevision=${profile.revision}`, {
+    method: 'DELETE', signal,
+  });
+  signal.throwIfAborted();
+}
+
+export async function testSnapshot(profile, signal) {
+  if (!isProfile(profile) || !safeNumber(profile.generation) || !profile.available) {
+    throw new Error('Refresh to check this generation before testing.');
+  }
+  signal.throwIfAborted();
+  const result = await requestJson(`/api/v1/admin/schemii-connections/${profile.id}/test`, { method: 'POST', signal });
+  signal.throwIfAborted();
+  if (result?.ok !== true || result.database !== profile.name) throw new Error('Couldn’t verify this snapshot.');
+}
 
 // Only descriptive labels are optional. Never mistake failed inventory
 // reads for empty permissions, a zero database count or permission to stay.
@@ -98,10 +207,12 @@ export async function readSection(tab, id, mode, signal) {
   const read = path => readAdmin(path, signal);
   if (tab === 'roles' && !id) {
     const roles = await read('roles');
-    if (roles.some(role => role.connections.some(grant => grant.owner_id === POOL))) {
-      return { roles, managed: await optionalInventory('schemii-connections', signal) };
-    }
-    return { roles };
+    const postgres = roles.some(role => role.connections.some(g => g.owner_id === POOL && !isSnapshot(g.connection_id)));
+    const sqlite = roles.some(role => snapshotGrants(role).length);
+    const [managed, snapshots] = await Promise.all([
+      postgres && optionalInventory('schemii-connections', signal), sqlite && readSnapshotInventory(signal),
+    ]);
+    return { roles, ...(postgres && { managed }), ...(sqlite && { snapshots }) };
   }
   if (tab === 'users' || tab === 'roles') {
     const [users, roles, resources] = await Promise.all([
@@ -109,9 +220,22 @@ export async function readSection(tab, id, mode, signal) {
       tab === 'roles' && id === 'new' ? undefined : read('roles'),
       id ? read('resources') : undefined,
     ]);
+    if (id) {
+      const user = tab === 'users' && users?.find(item => encodeURIComponent(item.id) === id);
+      const visible = tab === 'roles' ? roles?.filter(item => encodeURIComponent(item.id) === id) : roles;
+      if (isSnapshot(mode) || snapshotGrants(user?.direct_access).length || visible?.some(r => snapshotGrants(r).length)) {
+        return { users, roles, resources, snapshots: await readSnapshotInventory(signal) };
+      }
+    }
     return { users, roles, resources };
   }
   if (tab !== 'databases' || id === 'new') return {};
+  if (id === 'snapshots') {
+    const [snapshots, roles, users] = await Promise.all([
+      readSnapshotInventory(signal), mode ? read('roles') : undefined, mode ? read('accounts') : undefined,
+    ]);
+    return { snapshots, roles, users };
+  }
   if (id && mode === 'edit') return { profile: await read(`schemii-connections/${encodeURIComponent(decodeURIComponent(id))}`) };
   const [managed, roles, users] = await Promise.all([
     read('schemii-connections'), read('roles'), id ? read('accounts') : undefined,

@@ -59,16 +59,23 @@ test.beforeEach(t => {
 
 function openEditor(t, kind, access, {
   inventory = resources, roles, respond = () => Response.json({}), refreshAccess,
+  snapshotInventory, inheritedMember = false, missingMember = false,
 } = {}) {
   const user = { id: 'reader', username: 'reader', display_name: 'Reader', direct_access: access };
   const inherited = { ...snapshotOnly, connections: [grant('sqlite_inherited')] };
   const personal = ['pg_personal', 'sqlite_unlisted'].map(connectionId => ({
     connectionId, product: 'schemii', userId: user.id, connectionOwnerId: user.id,
   }));
-  const role = { id: 'team', name: 'Team', user_ids: [], ...(kind === 'user' ? inherited : access) };
+  const role = { id: 'team', name: 'Team', user_ids: inheritedMember ? [user.id] : [], ...(kind === 'user' ? inherited : access) };
+  user.role_ids = (roles ?? [role]).filter(r => r.user_ids.includes(user.id)).map(r => r.id);
+  if (missingMember) (kind === 'role' ? role.user_ids : user.role_ids).push('not-in-directory');
   const view = new Control('main');
-  const writes = [];
+  const writes = [], reads = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (options.method === 'GET') {
+      reads.push(url);
+      return Response.json([kind === 'role' ? role : user]);
+    }
     const body = JSON.parse(options.body);
     writes.push({ url, method: options.method, body });
     return respond(body);
@@ -76,15 +83,19 @@ function openEditor(t, kind, access, {
   editSubject({
     users: [user], roles: roles ?? [role], resources: inventory, signal: new AbortController().signal,
     actor: refreshAccess ? user.id : 'admin', refreshAccess,
+    snapshots: snapshotInventory,
     dbName: g => g.connection_id, appNames: set => set.capabilities.join(', '), roleSummary: r => r.name,
     readPolicies: async () => ({
       providers: [{ path: 'zen', name: 'Zen', state: { connected: true, connections: personal } }],
-      subjectPolicies: () => [],
+      subjectPolicies: () => [{
+        path: 'zen', product: 'schemii', connectionOwnerId: POOL, connectionId: 'sqlite_hidden',
+      }],
     }),
     editor(title, description, back, submit, save) {
       view.save = save;
       return {
         content: view,
+        markDirty() {},
         tabs(tabs, initial, activate) {
           view.append(...tabs.flatMap(([, , nodes]) => nodes));
           view.ai = () => activate('ai');
@@ -95,23 +106,36 @@ function openEditor(t, kind, access, {
   }, kind, kind === 'role' ? role : access ? user : null);
   const input = caption => view.find(n => n.tag === 'label' && n.textContent.startsWith(caption))
     .find(n => n.tag === 'input');
-  return { view, input, writes };
+  return { view, input, writes, reads };
 }
+
+// Membership additions require the selected role's exact generations to be available.
+const available = {
+  warnings: [],
+  profiles: new Map([...snapshots, grant('sqlite_inherited')].map(({ connection_id: id }) => [
+    id, { id, name: id, generation: 1, status: 'Available', available: true },
+  ])),
+};
 
 for (const kind of ['user', 'role']) {
   test(`${kind} rename and membership change keep exactly the saved snapshot grants alongside PostgreSQL`, async t => {
-    const { view, input, writes } = openEditor(t, kind, mixed);
+    const { view, input, writes, reads } = openEditor(t, kind, mixed, { snapshotInventory: available });
     const role = kind === 'role';
     input(role ? 'Role name' : 'Display name').value = 'Updated';
-    input(role ? 'Reader (' : 'Team').checked = true;
-    await view.save();
+    const membershipInput = input(role ? 'Reader (' : 'Team');
+    assert.ok(!membershipInput.disabled);
+    membershipInput.checked = true;
+    const verify = await view.save();
+    assert.deepEqual(reads, [role ? '/api/v1/admin/roles' : '/api/v1/admin/accounts']);
     assert.deepEqual(writes, [role ? {
       url: '/api/v1/admin/roles/team', method: 'PUT', body: { name: 'Updated', user_ids: ['reader'], ...mixed },
     } : {
       url: '/api/v1/admin/accounts/reader', method: 'PATCH',
       body: { display_name: 'Updated', disabled: false, is_admin: false, role_ids: ['team'] },
     }]);
-    const databaseAccess = view.find(node => node['aria-label'] === 'Database access');
+    const saved = { id: role ? 'team' : 'reader', direct_access: mixed, ...writes[0].body };
+    assert.match(verify({ [role ? 'roles' : 'users']: [saved] }), /saved/);
+    const databaseAccess = view.find(node => node['aria-label'] === 'SQLite snapshots');
     assert.match(databaseAccess.textContent, /2 SQLite snapshots/);
     assert.match(databaseAccess.textContent, /read-only access to the whole dataset/i);
     assert.match(databaseAccess.textContent, /unchanged/i);
@@ -120,9 +144,13 @@ for (const kind of ['user', 'role']) {
   });
 
   test(`${kind} snapshot grants cannot become AI scopes or dashboard databases`, async t => {
-    const { view, input } = openEditor(t, kind, mixed);
-    if (kind === 'user') input('Team').checked = true;
+    const { view, input } = openEditor(t, kind, mixed, { snapshotInventory: available });
+    if (kind === 'user') {
+      assert.ok(!input('Team').disabled);
+      input('Team').checked = true;
+    }
     await view.ai();
+    assert.doesNotMatch(view.textContent, /…hidden|AI access unavailable/);
     const scopes = view.find(n => n['aria-label'] === 'App and database scope');
     const expected = [null, 'pg', 'pg', 'pg'];
     if (kind === 'user') expected.push('pg_personal');
@@ -133,10 +161,41 @@ for (const kind of ['user', 'role']) {
     ]);
   });
 
+  test(`${kind} keeps unlisted and inherited grants unless explicitly revoked`, async t => {
+    const { view, input, writes } = openEditor(t, kind, mixed, { inheritedMember: true });
+    const role = kind === 'role';
+    const membership = input(role ? 'Reader (' : 'Team');
+    assert.equal(membership.checked, true);
+    assert.ok(!membership.disabled);
+    await view.ai();
+    const scopes = view.find(n => n['aria-label'] === 'App and database scope');
+    assert.deepEqual(scopes.children.map(option => JSON.parse(option.value)[2]),
+      role ? [null, 'pg', 'pg', 'pg'] : [null, 'pg', 'pg', 'pg', 'pg_personal']);
+    assert.doesNotMatch(view.textContent, /…hidden|AI access unavailable/);
+    const first = input('Read Unavailable profile · …te_first');
+    assert.equal(first.checked, true);
+    first.checked = false;
+    await view.save();
+    const { body } = writes[0];
+    if (role) assert.deepEqual(body.user_ids, ['reader']);
+    else assert.ok(!('role_ids' in body));
+    const saved = body.direct_access ?? body;
+    assert.deepEqual(saved.connections, [grant(pg.id), snapshots[1]]);
+    assert.deepEqual(saved.capabilities, mixed.capabilities);
+    assert.deepEqual(saved.dashboards, mixed.dashboards);
+  });
+
+  test(`${kind} refuses to replace an unrepresented membership`, async t => {
+    const { view, writes } = openEditor(t, kind, mixed, { missingMember: true });
+    await assert.rejects(view.save(), /memberships.*Reload/);
+    assert.equal(view.active, kind === 'role' ? 'members' : 'access');
+    assert.deepEqual(writes, []);
+  });
+
   test(`${kind} cannot remove Schemii access while keeping SQLite grants`, async t => {
     const { view, input, writes } = openEditor(t, kind, mixed);
     input('Schemii —').checked = false;
-    await assert.rejects(view.save(), /Keep Schemii access.*admin API/);
+    await assert.rejects(view.save(), /Keep Schemii access.*same role or direct access set.*clear the SQLite grants/);
     assert.equal(view.active, kind === 'role' ? 'permissions' : 'access');
     assert.deepEqual(writes, []);
     input('Schemii —').checked = true;
@@ -155,7 +214,9 @@ for (const [kind, status, code] of [['role', 409, 'snapshot_stale'], ['user', 50
     if (kind === 'user') input('Schemoo —').checked = true;
     await assert.rejects(view.save(), { code, status });
     assert.equal(name.value, 'New name');
-    assert.match(view.textContent, /operator.*admin API/);
+    assert.match(view.textContent, /operator.*restore.*clear their grants.*revoke access/);
+    assert.match(view.textContent, /Reload editor/);
+    assert.equal(input('Read Unavailable profile').checked, true);
     assert.equal(writes.length, 1);
     assert.deepEqual((writes[0].body.direct_access ?? writes[0].body).connections, snapshots);
   });
@@ -280,6 +341,9 @@ test('legacy removal still requires confirmation and cannot remove managed snaps
 
 test('an incomplete PostgreSQL inventory or malformed snapshot blocks a mixed replacement', () => {
   assert.throws(accessEditor(mixed, empty).values, /PostgreSQL profile is missing.*Reload/);
+  assert.throws(accessEditor(mixed, { ...resources, dashboards: [] }).values, /grants are missing.*Reload/);
+  const duplicate = { ...mixed, connections: [...mixed.connections, snapshots[0]] };
+  assert.throws(accessEditor(duplicate, resources).values, /duplicated.*Reload/);
   const malformed = { ...mixed, connections: [grant(pg.id), { ...snapshots[0], allow_authoring: false }] };
   assert.throws(accessEditor(malformed, resources).values, /admin API/);
 });
