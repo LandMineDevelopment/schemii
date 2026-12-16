@@ -283,6 +283,50 @@ def test_empty_unresolved_and_native_names_are_distinct(publish):
         assert "view_columns_unavailable" in item.warnings
 
 
+@pytest.mark.parametrize(
+    ("schema", "definitions"),
+    [
+        (
+            "CREATE TABLE other(label TEXT);"
+            "CREATE VIEW ambiguous AS SELECT id FROM base JOIN other;"
+            "ALTER TABLE other ADD COLUMN id INTEGER;",
+            {"ambiguous": "CREATE VIEW ambiguous AS SELECT id FROM base JOIN other"},
+        ),
+        (
+            'CREATE VIEW "A.loop" AS SELECT * FROM cycle;'
+            'CREATE VIEW cycle AS SELECT * FROM "A.loop";'
+            'CREATE VIEW outer_view AS SELECT * FROM "A.loop";',
+            {
+                "A.loop": 'CREATE VIEW "A.loop" AS SELECT * FROM cycle',
+                "cycle": 'CREATE VIEW cycle AS SELECT * FROM "A.loop"',
+                "outer_view": 'CREATE VIEW outer_view AS SELECT * FROM "A.loop"',
+            },
+        ),
+    ],
+    ids=["ambiguous-after-alter", "nested-cycle"],
+)
+def test_unresolvable_views_preserve_source_and_other_objects(
+    publish, schema, definitions
+):
+    store = publish(
+        "CREATE TABLE base(id INTEGER PRIMARY KEY);"
+        + schema
+        + "CREATE VIEW intact AS SELECT id FROM base;"
+    )
+    catalog = _inspect(store)
+    objects = _objects(catalog)
+    assert objects["table", "base"].primary_key == ("id",)
+    assert [col.name for col in objects["view", "intact"].columns] == ["id"]
+    assert "view_columns_unavailable" not in objects["view", "intact"].warnings
+    for name, sql in definitions.items():
+        item = objects["view", name]
+        assert item.protected and item.sql == sql and item.columns is None
+        assert item.warnings == ("view_dependencies_in_sql", "view_columns_unavailable")
+    assert "view_columns_unavailable" in catalog.warnings
+    restored = SQLiteCatalog.model_validate_json(catalog.model_dump_json())
+    assert restored == catalog == _inspect(store)
+
+
 def _observe(monkeypatch, before=None):
     connect = sqlite3.connect
     trace: list[str] = []

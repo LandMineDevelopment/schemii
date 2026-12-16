@@ -239,20 +239,26 @@ def _columns(
     except sqlite3.OperationalError as error:
         # SQLITE_ERROR also covers engine limits. Only known unresolved or
         # prohibited view dependencies can degrade to source-only coverage.
+        message = str(error)
         if (
             view
             and getattr(error, "sqlite_errorcode", None)
             == getattr(sqlite3, "SQLITE_ERROR")
             and (
-                str(error).startswith(
+                message.startswith(
                     (
+                        "ambiguous column name:",
                         "no such table:",
                         "no such column:",
                         "no such function:",
                         "unsafe use of ",
                     )
                 )
-                or str(error) == f"view {name} is circularly defined"
+                # SQLite names the cycle member even for a dependent view.
+                or (
+                    message.startswith("view ")
+                    and message.endswith(" is circularly defined")
+                )
             )
         ):
             return None
