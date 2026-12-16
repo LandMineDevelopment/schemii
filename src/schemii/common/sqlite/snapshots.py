@@ -539,8 +539,13 @@ class SnapshotRegistry:
             self._entries = entries
             self._generations.update({k: e.info.generation for k, e in entries.items()})
 
-    def list_snapshots(self) -> tuple[SnapshotInfo, ...]:
-        budget = _Budget.read(None, None)
+    def list_snapshots(
+        self,
+        *,
+        deadline: float | None = None,
+        check: Callable[[], None] | None = None,
+    ) -> tuple[SnapshotInfo, ...]:
+        budget = _Budget.read(deadline, check)
         with budget.acquire(self._lock):
             if self._directory_stamp is None:
                 raise SnapshotError("snapshot_unavailable")

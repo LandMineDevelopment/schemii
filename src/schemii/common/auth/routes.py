@@ -1,14 +1,12 @@
 """Account/session and administrator role management endpoints."""
-import asyncio
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 import os
 
-from typing import Annotated, Literal
+from typing import Literal
 from uuid import uuid4
 
-import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -17,6 +15,7 @@ from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.routes import discovery_errors
 from schemii.common.connections.snapshots import is_snapshot_id
 from schemii.common.metadata.models import get_current_principal
+from schemii.common.sqlite.http import SnapshotRequestBudget as SnapshotWriteBudget
 from schemii.common.sqlite.reader import ReadBudget
 from .service import (COOKIE, SESSION_SECONDS, PROVISIONER_ROLE_ID, PROVISION_CAPABILITY, SCHEMER_AUTHOR,
                       DIRECT_ROLE_PREFIX, direct_role_id, grant_transaction, has_snapshots, password_matches, public_user,
@@ -187,32 +186,6 @@ def accounts(request:Request,actor=Depends(admin)):
                 'direct_access':{key:direct[key] if direct else [] for key in ('capabilities','connections','dashboards')},
                 'effective_capabilities':sorted({capability for role in memberships for capability in role['capabilities']})})
         return result
-
-
-async def _snapshot_write_budget(request: Request):
-    """Watch for disconnect after body parsing, while FastAPI owns the sync worker."""
-    with discovery_errors():
-        budget = ReadBudget.start()
-
-    async def listen():
-        try:
-            while (await request.receive())["type"] != "http.disconnect":
-                continue
-        finally:
-            budget.cancel.cancel()
-
-    listener = asyncio.create_task(listen())
-    try:
-        yield budget
-    finally:
-        listener.cancel()
-        with anyio.CancelScope(shield=True):
-            await asyncio.wait({listener})
-        if not listener.cancelled():
-            listener.result()
-
-
-SnapshotWriteBudget = Annotated[ReadBudget | None, Depends(_snapshot_write_budget)]
 
 
 @router.post('/admin/accounts',status_code=201)

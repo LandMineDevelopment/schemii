@@ -17,6 +17,9 @@ from schemii.common.postgres.adapter import PostgresAdapter
 from schemii.common.postgres.errors import PostgresGatewayError
 from schemii.common.sqlite.adapter import SQLiteAdapter
 from schemii.common.sqlite.errors import SnapshotError
+from schemii.common.sqlite.http import (
+    SnapshotRequestBudget, budget_options, snapshot_budget, snapshot_problem,
+)
 from schemii.common.sqlite.reader import SnapshotReadError
 
 from .models import (
@@ -132,30 +135,13 @@ def _forbidden_target(error: ConnectionTargetForbiddenError) -> ApiProblem:
     return ApiProblem(403, error.code, str(error))
 
 
-_SNAPSHOT_ERRORS = {
-    "sqlite_unavailable": (503, "SQLite is unavailable on this installation."),
-    "snapshot_unavailable": (503, "The snapshot is unavailable."),
-    "snapshot_invalid": (422, "The snapshot did not pass validation."),
-    "snapshot_stale": (409, "The snapshot changed. Register the current generation."),
-    "snapshot_limit": (422, "The snapshot exceeds a configured limit."),
-    "snapshot_denied": (403, "The snapshot operation is not allowed."),
-    "snapshot_busy": (503, "The snapshot is busy. Try again shortly."),
-    "snapshot_cancelled": (409, "The snapshot operation was cancelled."),
-    "snapshot_timeout": (504, "The snapshot operation timed out."),
-}
-
-
 @contextmanager
 def discovery_errors(*, for_grant: bool = False) -> Iterator[None]:
     """Preserve non-disclosing errors on probes, registration and grants."""
     try:
         yield
     except (SnapshotError, SnapshotReadError) as error:
-        status_code, message = _SNAPSHOT_ERRORS[error.code]
-        raise ApiProblem(
-            status_code, error.code, message,
-            retryable=error.code in {"snapshot_busy", "snapshot_timeout"},
-        ) from error
+        raise snapshot_problem(error) from error
     except BackendUnavailableError as error:
         raise ApiProblem(503, error.code, str(error)) from error
     except TargetChangedError as error:
@@ -217,10 +203,13 @@ def list_granted_snapshots(
     request: Request,
     product: Literal["schemii"] = Query("schemii"),
     principal: Principal = Depends(get_current_principal),
+    budget: SnapshotRequestBudget = None,
 ) -> SnapshotListResponse:
     """List only the snapshots granted for this actor's Schemii access."""
     with discovery_errors():
-        profiles = _product_service(request, product).list_snapshots(principal.user_id)
+        profiles = _product_service(request, product).list_snapshots(
+            principal.user_id, **budget_options(budget),
+        )
     return SnapshotListResponse(snapshots=profiles)
 
 
@@ -270,7 +259,10 @@ def update_connection(
         ) from error
 
 
-@router.post("/{connection_id}/test", response_model=ConnectionTestResponse)
+@router.post(
+    "/{connection_id}/test", response_model=ConnectionTestResponse,
+    dependencies=[Depends(snapshot_budget)],
+)
 def test_connection(
     connection_id: str,
     request: Request,
@@ -282,6 +274,7 @@ def test_connection(
     with discovery_errors(), _product_service(request, product).use_operation(
         principal.user_id, connection_id, TargetOperation.TEST_CONNECTION,
         request.app.state.services.postgres,
+        **budget_options(getattr(request.state, "snapshot_budget", None)),
     ) as target:
         return connection_test_result(target)
 
@@ -289,6 +282,7 @@ def test_connection(
 @router.get(
     "/{connection_id}/namespaces",
     response_model=ConnectionNamespaceListResponse,
+    dependencies=[Depends(snapshot_budget)],
 )
 def list_connection_namespaces(
     connection_id: str,
@@ -301,6 +295,7 @@ def list_connection_namespaces(
     with discovery_errors(), _product_service(request, product).use_operation(
         principal.user_id, connection_id, TargetOperation.LIST_NAMESPACES,
         request.app.state.services.postgres,
+        **budget_options(getattr(request.state, "snapshot_budget", None)),
     ) as target:
         namespaces = _backend(target).list_namespaces()
     return ConnectionNamespaceListResponse(

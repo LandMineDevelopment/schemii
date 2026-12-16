@@ -234,21 +234,33 @@ class ConnectionService:
             raise BackendUnavailableError()
         return self._snapshot_registry
 
-    def list_available_snapshots(self, actor_id: str) -> tuple[SnapshotInfo, ...]:
+    def list_available_snapshots(
+        self, actor_id: str, *,
+        deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
+    ) -> tuple[SnapshotInfo, ...]:
+        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
         self._require_admin(actor_id)
-        available = self._registry().list_snapshots()
+        available = self._registry().list_snapshots(deadline=budget.deadline, check=budget.check)
         self._require_admin(actor_id)
+        budget.check()
         return available
 
     def refresh_snapshots(self, actor_id: str) -> None:
         self._require_admin(actor_id)
         self._registry().refresh()
 
-    def list_managed_snapshots(self, actor_id: str) -> builtins.list[ManagedSnapshotProfile]:
+    def list_managed_snapshots(
+        self, actor_id: str, *,
+        deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
+    ) -> builtins.list[ManagedSnapshotProfile]:
         """Retired registrations remain visible to the administrator for removal."""
+        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
         self._require_admin(actor_id)
+        budget.check()
         profiles = self._snapshot_store().list_snapshots()
+        budget.check()
         self._require_admin(actor_id)
+        budget.check()
         return profiles
 
     def register_snapshot(
@@ -783,8 +795,12 @@ class ProductConnectionAccess:
         auth = self._authority(actor_id)
         return self._listed_profiles(actor_id, auth, self._connections._repository)
 
-    def list_snapshots(self, actor_id: str) -> builtins.list[ManagedSnapshotProfile]:
+    def list_snapshots(
+        self, actor_id: str, *,
+        deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
+    ) -> builtins.list[ManagedSnapshotProfile]:
         """Granted metadata only. An inventory item never authorizes execution."""
+        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
         auth = self._connections._auth
         if (
             self.product != "schemii" or auth is None or not auth.enabled
@@ -792,7 +808,9 @@ class ProductConnectionAccess:
         ):
             return []
         profiles = self._connections._snapshot_store().list_snapshots()
+        budget.check()
         visible = auth.authorized_connection_ids(actor_id, self.product)
+        budget.check()
         return [profile for profile in profiles if profile.id in visible]
 
     def list_from_snapshot(

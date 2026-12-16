@@ -26,8 +26,9 @@ from schemii.common.connections.store import (
     ConnectionLimitError,
     ConnectionNotFoundError,
 )
+from schemii.common.sqlite.http import SnapshotRequestBudget, budget_options
 
-from .routes import SnapshotWriteBudget, admin
+from .routes import admin
 
 
 router = APIRouter(prefix="/api/v1/admin", tags=["administration"])
@@ -128,9 +129,10 @@ def update_schemii_connection(
 @router.post("/schemii-connections/{connection_id}/test")
 def test_schemii_connection(
     connection_id: str, request: Request, actor: str = Depends(admin),
+    budget: SnapshotRequestBudget = None,
 ):
     with discovery_errors(), _connections(request).use_managed_test(
-        actor, connection_id, request.app.state.services.postgres,
+        actor, connection_id, request.app.state.services.postgres, **budget_options(budget),
     ) as target:
         return connection_test_result(target)
 
@@ -154,17 +156,23 @@ def delete_schemii_connection(
 
 
 @router.get("/schemii-snapshots/available", response_model=AvailableSnapshotList)
-def available_snapshots(request: Request, actor: str = Depends(admin)):
+def available_snapshots(
+    request: Request, actor: str = Depends(admin), budget: SnapshotRequestBudget = None,
+):
     """Show only public fields of generations validated by the operator registry."""
     with discovery_errors():
-        return {"snapshots": _connections(request).list_available_snapshots(actor)}
+        available = _connections(request).list_available_snapshots(actor, **budget_options(budget))
+        return {"snapshots": available}
 
 
 @router.get("/schemii-snapshots", response_model=SnapshotListResponse)
-def managed_snapshots(request: Request, actor: str = Depends(admin)):
+def managed_snapshots(
+    request: Request, actor: str = Depends(admin), budget: SnapshotRequestBudget = None,
+):
     """Include retired references so an administrator can revoke and remove them."""
     with discovery_errors():
-        return {"snapshots": _connections(request).list_managed_snapshots(actor)}
+        profiles = _connections(request).list_managed_snapshots(actor, **budget_options(budget))
+        return {"snapshots": profiles}
 
 
 @router.post(
@@ -172,11 +180,14 @@ def managed_snapshots(request: Request, actor: str = Depends(admin)):
 )
 def register_snapshot(
     body: SnapshotRegistration, request: Request, actor: str = Depends(admin),
+    budget: SnapshotRequestBudget = None,
 ):
     """Register a whole, read-only dataset using the operator's label."""
     with discovery_errors():
         try:
-            profile = _connections(request).register_snapshot(actor, body.snapshot_id, body.generation)
+            profile = _connections(request).register_snapshot(
+                actor, body.snapshot_id, body.generation, **budget_options(budget),
+            )
         except ConnectionLimitError as error:
             raise ApiProblem(409, "connection_limit_reached", "The managed connection limit has been reached") from error
     _audit(request, actor, "schemii_snapshot.create", profile.id)
@@ -188,13 +199,14 @@ def delete_snapshot(
     connection_id: str, request: Request,
     expected_revision: int = Query(alias="expectedRevision", ge=1),
     actor: str = Depends(admin),
-    budget: SnapshotWriteBudget = None,
+    budget: SnapshotRequestBudget = None,
 ):
     """Remove only the saved reference after its grants have been revoked."""
     with discovery_errors():
         try:
-            options = dict(deadline=budget.deadline, cancel=budget.cancel) if budget else {}
-            _connections(request).delete_snapshot(actor, connection_id, expected_revision, **options)
+            _connections(request).delete_snapshot(
+                actor, connection_id, expected_revision, **budget_options(budget),
+            )
         except ConnectionConflictError as error:
             raise ApiProblem(
                 409, "connection_conflict", "The snapshot profile changed in another request",
