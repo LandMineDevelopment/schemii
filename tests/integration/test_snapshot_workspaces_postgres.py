@@ -6,7 +6,7 @@ import os
 from threading import Event
 from time import monotonic, sleep
 
-from psycopg.errors import CheckViolation, ForeignKeyViolation
+from psycopg.errors import CheckViolation, ForeignKeyViolation, RestrictViolation
 import pytest
 
 from schemii.common.auth.service import AuthService
@@ -229,11 +229,18 @@ def test_same_role_grant_profile_and_revision_are_rechecked_and_revoked_owner_ca
         )
     with connect() as db:
         db.execute("DELETE FROM metadata.auth_role_connections WHERE role_id='reader'")
-        with pytest.raises(ForeignKeyViolation), db.transaction():
+        # PostgreSQL 18 distinguishes explicit RESTRICT (23001) from NO ACTION.
+        expected = (
+            RestrictViolation
+            if db.info.server_version >= 180000
+            else ForeignKeyViolation
+        )
+        with pytest.raises(expected) as violation, db.transaction():
             db.execute(
                 "DELETE FROM metadata.postgres_connections WHERE id=%s",
                 (identity.profile_id,),
             )
+        assert violation.value.diag.table_name == "snapshot_workspaces"
     dependencies = repository.dependencies_for_connection(POOL, identity.profile_id)
     assert [item.resource_id for item in dependencies] == [saved.id]
     assert repository.count_for_connection(POOL, identity.profile_id) == 1
