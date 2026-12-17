@@ -637,6 +637,11 @@ def test_system_inspection_derives_data_shapes_and_call_argument_flow(
     ] == [
         ("owner_id", "str", "principal.user_id"),
         ("request", "PostgresConnectionCreate", "body"),
+        (
+            "authorize",
+            "Callable[[Any | None], None] | None",
+            "principal.authorize if isinstance(principal, MutationPrincipal) else None",
+        ),
     ]
     assert service_call["targetSignature"]["returnAnnotation"] == (
         "PostgresConnectionProfile"

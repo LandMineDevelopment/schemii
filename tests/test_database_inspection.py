@@ -98,7 +98,12 @@ def test_database_inspection_derives_the_runtime_contract_calls_and_queries(
     assert snapshot_id in {call["objectId"] for call in readable["calls"]}
     snapshot = callables[snapshot_id]
     call_names = [objects[item["objectId"]]["name"] for item in snapshot["calls"]]
-    assert call_names[:3] == ["_validated_namespace", "_connect", "_begin_read_only"]
+    assert call_names[:4] == [
+        "_validated_namespace",
+        "admission_check",
+        "_connect",
+        "_begin_read_only",
+    ]
     assert "_introspect_connection" in call_names
     assert call_names[-1] == "_cleanup"
 
