@@ -45,16 +45,21 @@ def _managed(store, owner):
     }
 
 
-def delivery_inventory(services, owner, keys):
+def delivery_inventory(services, owner, keys, *, cursor=None):
     """Resolve only previously disclosed IDs, never a replacement selection."""
     models = services.models
     connections = services.connections
     enabled = connections.for_product("schemoo").requires_account
     model_ids = {key for key in keys if key.startswith("model_")}
     profile_ids = set(keys) - model_ids
-    if isinstance(models, PostgresModelRepository):
-        with models._transaction() as cursor:
-            cursor.execute(
+    if cursor is not None or isinstance(models, PostgresModelRepository):
+        # After a destination lock wait, use the writer's fresh statement
+        # snapshot. Do not lock other profiles behind the locked model or
+        # borrow another metadata connection from a capacity-one pool.
+        with (
+            nullcontext(cursor) if cursor is not None else models._transaction()
+        ) as reader:
+            reader.execute(
                 _DECISION,
                 dict(
                     actor=owner,
@@ -64,7 +69,7 @@ def delivery_inventory(services, owner, keys):
                     profiles=list(profile_ids),
                 ),
             )
-            row = cursor.fetchone()
+            row = reader.fetchone()
         return (
             [ModelSummary.model_validate(m) for m in row["models"]],
             [

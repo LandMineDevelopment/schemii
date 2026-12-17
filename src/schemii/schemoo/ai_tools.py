@@ -8,7 +8,7 @@ validation, revisions, source ownership and query execution. No SQL input exists
 from __future__ import annotations
 
 from copy import deepcopy
-from functools import lru_cache, reduce
+from functools import lru_cache, partial, reduce
 from operator import or_
 import secrets
 from types import SimpleNamespace
@@ -20,7 +20,7 @@ from pydantic import Field, TypeAdapter, create_model
 from schemii.common.api.errors import ApiProblem
 from schemii.common.ai.conversations import Inventory
 from schemii.common.ai.targets import check_source, check_target, fingerprint, list_namespaces
-from schemii.common.connections.operations import TargetOperation
+from schemii.common.connections.operations import TargetChangedError, TargetOperation
 from schemii.common.connections.service import ProductConnectionAccess
 from schemii.schemoo.ai_decision import delivery_inventory
 from schemii.common.ai.tool_schema import provider_schema
@@ -388,12 +388,12 @@ def _json(value):
     return value
 
 
-def _inventory(services, owner, *, models=True, keys=None):
+def _inventory(services, owner, *, models=True, keys=None, cursor=None):
     if keys is None:
         library = services.models.list(owner) if models else ()
         visible = services.connections.for_product("schemoo").list(owner)
     else:
-        library, visible = delivery_inventory(services, owner, keys)
+        library, visible = delivery_inventory(services, owner, keys, cursor=cursor)
     connections = Inventory()
     sources = {}
     for item in visible:
@@ -420,11 +420,18 @@ def _inventory(services, owner, *, models=True, keys=None):
     return result
 
 
-def inventory_evidence(services, owner, scope, keys):
+def inventory_evidence(services, owner, scope, keys, *, cursor=None):
     # Batch both projections through the same picker and ownership rules, even
     # when a model list was shown without permission to list connections.
-    inventory = _inventory(services, owner, models=any(key.startswith("model_") for key in keys), keys=keys)
+    inventory = _inventory(services, owner, models=any(key.startswith("model_") for key in keys),
+                           keys=keys, cursor=cursor)
     return {key: entry for listing in inventory.values() for key, entry in listing.evidence.items()}
+
+
+def _check_sources(metadata, owner, sources, *, cursor=None):
+    current = inventory_evidence(metadata, owner, None, sources.keys(), cursor=cursor)
+    if not sources.items() <= current.items():
+        raise TargetChangedError()
 
 
 _NAMESPACE_LIMIT = 100
@@ -468,13 +475,13 @@ def _preview_receipt(result):
             **{key: result[key] for key in ("modelId", "name", "revision")}}
 
 
-_QUERIES = {"execute_model", "explain_model", "analyze_model", "parameter_values", "domain_values"}
-LIVE_READS = _QUERIES | {"list_namespaces", "catalog", "validate_model", "plan_model",
+COMPILED_READS = {"execute_model", "explain_model", "analyze_model", "parameter_values", "domain_values"}
+LIVE_READS = COMPILED_READS | {"list_namespaces", "catalog", "validate_model", "plan_model",
                          "get_execution", "get_activity", "get_result_page"}
 
 
 def _operations(name, binding):
-    if name in _QUERIES or name in {"catalog", "create_model", "update_model", "patch_model",
+    if name in COMPILED_READS or name in {"catalog", "create_model", "update_model", "patch_model",
                                     "validate_model", "plan_model"}:
         inspect = (TargetOperation.INSPECT_READABLE if binding.identity.owner_id != binding.actor_id
                    else TargetOperation.INSPECT_CATALOG)
@@ -487,8 +494,15 @@ def _operations(name, binding):
     return (TargetOperation.MODEL_READ,)
 
 
-def _approved_services(services, binding, name):
-    access = AssistantModelAccess(services.connections, binding, _operations(name, binding))
+def _approved_services(services, binding, name, sources=None):
+    check_sources = None
+    if sources:
+        # Console leases can outlive this turn. Keep only the metadata readers
+        # and original comparison evidence, never a conversation or prompt.
+        metadata = SimpleNamespace(connections=services.connections, models=services.models)
+        check_sources = partial(_check_sources, metadata, binding.actor_id, sources)
+    access = AssistantModelAccess(services.connections, binding, _operations(name, binding),
+                                  check_sources=check_sources)
     return SimpleNamespace(**{**vars(services), "connections": access})
 
 
@@ -548,7 +562,7 @@ def target_binding(services, owner, model_id, source_connection_id, action=None)
         return None
 
 
-def execute_action(services, owner, current_model_id, action, *, expected=None):
+def execute_action(services, owner, current_model_id, action, *, expected=None, sources=None):
     """Keep target checks separate from model, report and result permissions."""
     parsed = _ACTION.validate_python(action)
     name = parsed.operation
@@ -561,19 +575,19 @@ def execute_action(services, owner, current_model_id, action, *, expected=None):
         if expected is not None:
             with connection_routes.discovery_errors():
                 expected.require_current(binding)
-        result = _execute(services, owner, current_model_id, parsed, binding, read)
-        if binding is not None and not ACTIONS[name]["mutates"] and name not in _QUERIES:
+        result = _execute(services, owner, current_model_id, parsed, binding, read, sources)
+        if binding is not None and not ACTIONS[name]["mutates"] and name not in COMPILED_READS:
             check_target(services.connections.for_product("schemoo"), owner,
                          binding.identity.profile_id, *_operations(name, binding), expected=binding)
         return result
 
 
-def _execute(services, owner, current_model_id, parsed, binding, read):
+def _execute(services, owner, current_model_id, parsed, binding, read, sources):
     name, args = parsed.operation, parsed.args
     if isinstance(args, ConnectionArguments):
         return _source_metadata(services, owner, current_model_id, args, binding)
     if name == "create_model":
-        return _model_receipt(routes.create_model_from_source(_approved_services(services, binding, name), owner, args))
+        return _model_receipt(routes.create_model_from_source(_approved_services(services, binding, name, sources), owner, args))
     if name == "get_execution":
         return _json(read.execution)
     if name == "get_activity":
@@ -592,7 +606,7 @@ def _execute(services, owner, current_model_id, parsed, binding, read):
             raise ApiProblem(404, "console_result_not_found", "The result does not belong to this execution.")
         return {"effect": "browser_download", "url": f"/api/v1/common/query-executions/{args.execution_id}/results/{args.result_id}/export.csv", "filename": "query-result.csv"}
     if binding is not None:
-        services = _approved_services(services, binding, name)
+        services = _approved_services(services, binding, name, sources)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
     principal = Principal(user_id=owner, authentication_source="local_prototype")
     kwargs = {"request": request, "principal": principal}
@@ -617,7 +631,7 @@ def _execute(services, owner, current_model_id, parsed, binding, read):
     if handler is None:
         handler = getattr(query_routes if ACTIONS[name]["group"] == "Results" else routes, name)
     tasks = None
-    if name in _QUERIES:
+    if name in COMPILED_READS:
         tasks = BackgroundTasks()
         kwargs["background_tasks"] = tasks
     result = handler(**kwargs)
@@ -638,18 +652,24 @@ def _execute(services, owner, current_model_id, parsed, binding, read):
 def _run_query(services, owner, binding, tasks, result):
     """Join this tool's reservation once. Only deliver a still-authorized receipt."""
     execution_id = result["execution"]["id"]
+
+    def check():
+        check_target(services.connections, owner, binding.identity.profile_id, expected=binding)
+        if services.connections.check_sources is not None:
+            services.connections.check_sources()
+
     try:
         task, = tasks.tasks
         if task.is_async:
             raise RuntimeError("Schemoo execution requires a synchronous query runner")
-        check_target(services.connections, owner, binding.identity.profile_id, expected=binding)
+        check()
     except Exception:
         services.console.cancel(owner, None, execution_id)
         raise
     try:
         task.func(*task.args, **task.kwargs)
         result["execution"] = _json(services.console.get_owned(owner, execution_id))
-        check_target(services.connections, owner, binding.identity.profile_id, expected=binding)
+        check()
         return result
     except Exception:
         # A completed run may own a cursor even if receipt lookup failed.

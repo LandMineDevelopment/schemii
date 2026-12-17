@@ -246,7 +246,7 @@ def _update(model):
     }
 
 
-@pytest.mark.parametrize("concurrent_layout", [True, False])
+@pytest.mark.parametrize("concurrent_layout", ["before_save", "after_save", "none"])
 def test_secondary_edit_advances_only_its_confirmed_revision(
     library, monkeypatch, concurrent_layout
 ):
@@ -261,18 +261,29 @@ def test_secondary_edit_advances_only_its_confirmed_revision(
     update = case.services.models.update_explore
 
     def save(*args, **kwargs):
-        if concurrent_layout:
+        if concurrent_layout == "before_save":
             case.services.models.update_layout(
                 "alice", case.other.id, dict(expectedRevision=1, layout={})
             )
-        return update(*args, **kwargs)
+        result = update(*args, **kwargs)
+        if concurrent_layout == "after_save":
+            case.services.models.update_layout(
+                "alice", case.other.id, dict(expectedRevision=1, layout={})
+            )
+        return result
 
     monkeypatch.setattr(case.services.models, "update_explore", save)
     saved = inventory.decide(case, True)
-    assert case.services.models.get("alice", case.other.id).explore_revision == 2
-    assert [r["status"] for r in saved["activity"]] == ["succeeded", "succeeded"]
+    current = case.services.models.get("alice", case.other.id)
+    committed = concurrent_layout != "before_save"
+    assert current.explore_revision == 1 + committed
+    assert current.layout_revision == 1 + (concurrent_layout != "none")
+    assert [r["status"] for r in saved["activity"]] == [
+        "succeeded",
+        "succeeded" if committed else "failed",
+    ]
     assert case.other.name not in str(saved)
-    if concurrent_layout:
+    if concurrent_layout != "none":
         assert len(case.runtime.requests) == 2 and saved["status"] == "failed"
     else:
         assert len(case.runtime.requests) == 3 and saved["status"] == "idle"

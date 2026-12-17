@@ -151,6 +151,7 @@ class _ExecutionScope:
     operation: TargetOperation
     report_id: str | None
     also_explain: bool
+    check_sources: Callable[[], None] | None = field(default=None, repr=False)
 
     def check(self, record: ConsoleExecutionRecord, access) -> None:
         if self.report_id != getattr(access, "resource_id", None):
@@ -713,7 +714,8 @@ class ConsoleService:
         also_explain = operation is not TargetOperation.EXPLAIN and bool(authorities - {"read"})
         if also_explain:
             check_target(access, owner_id, target, TargetOperation.EXPLAIN, expected=binding)
-        return _ExecutionScope(binding, operation, getattr(access, "resource_id", None), also_explain)
+        check_sources = getattr(access, "check_sources", None) if binding.product == "schemoo" else None
+        return _ExecutionScope(binding, operation, getattr(access, "resource_id", None), also_explain, check_sources)
 
     def _remember_scope(self, execution_id: str, scope: _ExecutionScope, *, protect_result: bool = False) -> None:
         with self._transient_results_lock:
@@ -741,6 +743,11 @@ class ConsoleService:
             if export:
                 check_target(access, record.owner_id, record.target, TargetOperation.CSV_EXPORT,
                              expected=scope.binding)
+            # Retained reads may use ordinary product access after the original
+            # assistant is gone. The execution still depends on every source.
+            if scope.check_sources is not None:
+                with console_access_errors():
+                    scope.check_sources()
             # A peer can observe revocation while these metadata reads block.
             return self._scope(record.execution.id)
         except (ConsoleServiceError, ApiProblem):
@@ -847,6 +854,9 @@ class ConsoleService:
                 if read_session is not None:
                     read_session.close()
                 return
+            if scope.check_sources is not None:
+                # Receipt publication can wait. Recheck before exposing a lease.
+                self._authorize_record(record, access)
             self._retain_results(
                 record,
                 completed.execution,

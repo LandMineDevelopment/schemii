@@ -25,10 +25,11 @@ class AssistantModelAccess:
 
     product = "schemoo"
 
-    def __init__(self, connections, binding: TargetBinding, operations):
+    def __init__(self, connections, binding: TargetBinding, operations, *, check_sources=None):
         self._connections = connections
         self._access = connections.for_product(self.product)
         self.binding = binding
+        self.check_sources = check_sources
         self._required = (TargetOperation.AI_READ, *operations)
 
     @property
@@ -62,6 +63,8 @@ class AssistantModelAccess:
             # Target admission may have waited. The next call can inspect the
             # live catalog immediately, without a Console statement callback.
             check()
+            if self.check_sources is not None:
+                self.check_sources()
             yield target
 
     def check_write(self, actor, model, locked: LockedConnection | None = None):
@@ -75,6 +78,8 @@ class AssistantModelAccess:
         if (model.database != profile.database or
                 (getattr(model, "connection_owner_id", profile.owner_id) or actor) != profile.owner_id):
             raise TargetChangedError()
+        if self.check_sources is not None:
+            self.check_sources(cursor=locked.cursor if locked is not None else None)
 
 
 def assistant_access(services) -> AssistantModelAccess | None:

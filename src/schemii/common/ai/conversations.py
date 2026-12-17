@@ -686,8 +686,17 @@ class Conversations:
                 with self.lock:
                     if self.active.get((owner, chat_id)) is not state:
                         raise PiError("cancelled")
+                checks = {"expected": binding} if binding else {}
+                if binding and self.product == "schemoo":
+                    # Per-action snapshot. A later write may advance the turn's
+                    # revisions, but must never rebind an already issued query.
+                    checks["sources"] = dict(inventory.entries)
                 result=self.adapter.execute_action(scoped or self.services, owner, chat[self.subject_key],
-                                                   action, **({"expected": binding} if binding else {}))
+                                                   action, **checks)
+                if "sources" in checks and operation in self.adapter.COMPILED_READS:
+                    # Keep only reads issued here. A receipt from an earlier
+                    # turn or another conversation is never ours to retire.
+                    state.setdefault("joined", {})[result["execution"]["id"]] = checks["sources"]
                 with self.lock:
                     inventory.record_revision(operation, result, model_id=model_id, secondary=secondary)
                     if inventory.deleted_model:
@@ -769,16 +778,41 @@ class Conversations:
         return results,sensitive
 
     def run(self, owner, chat_id, turn_id, approved_actions=None, rejected=False):
+        with self.lock:
+            turn = self.active.get((owner, chat_id))
+
+        def query_authorized():
+            if not self._authorized(owner, chat_id, turn_id):
+                return False
+            # The gateway checks this again after connection and statement
+            # waits. Do not hold the conversation lock during the joint read.
+            if self.product == "schemoo":
+                try:
+                    self._require_inventory(owner, turn)
+                except PiError:
+                    return False
+                return self.active.get((owner, chat_id)) is turn
+            return True
+
         state = "failed"
         try:
             try:
-                with self._query_cancellation.scope(owner, chat_id, turn_id,
-                        is_authorized=lambda: self._authorized(owner, chat_id, turn_id)):
+                with self._query_cancellation.scope(owner, chat_id, turn_id, is_authorized=query_authorized):
                     self._run(owner, chat_id, turn_id, approved_actions, rejected)
             except PostgresConsoleCancelledError:
                 # Authority can be revoked before the query scope even opens.
                 pass
             state = self._terminal_state(owner, chat_id, turn_id)
+            if state == "failed" and turn.get("joined"):
+                # Receipt persistence and provider admission can both wait
+                # after Console returns. A provider failure alone must not
+                # invalidate a read whose own contributors are still current.
+                reads = turn["joined"]
+                keys = {key for entries in reads.values() for key in entries}
+                current = self._current_inventory(owner, turn["scope"], keys)
+                for execution_id, entries in reads.items():
+                    if not entries.items() <= current.items():
+                        self.services.console.retire_read_target(owner, execution_id)
         finally:
             # No storage access here: a failed terminal write must keep its
             # original exception and leave durable recovery to cancel/restart.
