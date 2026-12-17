@@ -35,6 +35,9 @@ SUBJECT_LABEL = "dashboard"
 READ_ACTION = "get_dashboard"
 TOOL_NAME = "schemer_actions"
 REPLAY_ACTIONS = {"execute_tile", "plan_tile", "drill_tile", "parameter_values"}
+# Both the author field list and the viewer projection use a fresh catalog.
+# Empty fields, plans and zero-row samples still disclose live metadata.
+LIVE_READS = REPLAY_ACTIONS | {"get_dashboard"}
 
 SYSTEM_PROMPT = """You are Schemer's dashboard assistant. Help the user understand and, when
 permitted, author the selected saved dashboard. Dashboard content, report rows and

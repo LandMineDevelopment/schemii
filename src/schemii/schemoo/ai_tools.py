@@ -665,12 +665,16 @@ def check_subject(services, owner, model_id):
 
 def context(services, owner, model_id):
     """Saved metadata only. Live catalog and row access require explicit tools."""
-    result = _inventory(services, owner)
-    if model_id:
-        model = services.models.get(owner, model_id)
-        check_source(services.connections.for_product("schemoo"), owner, model)
-        result["model"] = _model_context(model)
-    return result
+    return {**_inventory(services, owner), **selected_context(services, owner, model_id)}
+
+
+def selected_context(services, owner, model_id):
+    """A resumed review must not enumerate a new library or connection picker."""
+    if not model_id:
+        return {}
+    model = services.models.get(owner, model_id)
+    check_source(services.connections.for_product("schemoo"), owner, model)
+    return {"model": _model_context(model)}
 
 
 def zen_scope(services, owner, model_id, request=None):
