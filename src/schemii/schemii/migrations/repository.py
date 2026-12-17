@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import secrets
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import (
@@ -26,7 +26,7 @@ from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import LockedConnection
-from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.connections.store import ConnectionNotFoundError, WriteCancelledError, WriteCheck
 from schemii.common.postgres.models import PostgresCatalog
 from schemii.schemii.ai.source_decision import ApprovedSource
 from schemii.schemii.designs.history_retention import prune_postgres_history
@@ -37,6 +37,7 @@ from schemii.schemii.designs.models import (
 from schemii.schemii.designs.store import (
     DesignConflictError,
     DesignRepository,
+    InMemoryDesignRepository,
     authored_content_document,
     design_fingerprint,
     design_object_ids,
@@ -55,6 +56,19 @@ from .models import (
 _BINDING = TypeAdapter(TargetBinding)
 _SOURCES = TypeAdapter(tuple[ApprovedSource, ...])
 TargetCheck = Callable[[LockedConnection | None], None]
+
+
+def writer_authorization(authorize: TargetCheck | None, check_turn: WriteCheck | None) -> TargetCheck | None:
+    """Add a turn check at publication only, never to a worker or a delivery check."""
+    if check_turn is None:
+        return authorize
+
+    def check(locked: LockedConnection | None) -> None:
+        if authorize is not None:
+            authorize(locked)
+        check_turn(locked.cursor if locked is not None else None)
+
+    return check
 
 
 def _reservation_identity(target: TargetBinding, sources: tuple[ApprovedSource, ...]) -> dict[str, Any]:
@@ -309,6 +323,7 @@ class MigrationRepository(Protocol):
         self,
         *,
         metadata_cursor: Any | None,
+        check_turn: WriteCheck | None = None,
         owner_id: str,
         workspace_id: str,
         connection_id: str,
@@ -437,8 +452,10 @@ class InMemoryMigrationRepository:
                 for (candidate_owner, _), record in self._executions.items()
             )
 
-    def create_baseline(self, **values: Any) -> BaselineRecord:
+    def create_baseline(self, *, check_turn: WriteCheck | None = None, **values: Any) -> BaselineRecord:
         with self._lock:
+            if check_turn is not None:
+                check_turn(None)
             key = (values["owner_id"], values["workspace_id"])
             rows = self._baselines.setdefault(key, [])
             predecessor = rows[-1] if rows else None
@@ -476,6 +493,7 @@ class InMemoryMigrationRepository:
         self,
         *,
         metadata_cursor: Any | None,
+        check_turn: WriteCheck | None = None,
         owner_id: str,
         workspace_id: str,
         connection_id: str,
@@ -487,6 +505,7 @@ class InMemoryMigrationRepository:
         if metadata_cursor is not None:
             raise ValueError("In-memory imports cannot join a PostgreSQL transaction")
         return self.create_baseline(
+            check_turn=check_turn,
             owner_id=owner_id,
             workspace_id=workspace_id,
             connection_id=connection_id,
@@ -941,7 +960,10 @@ class InMemoryMigrationRepository:
         resolutions: list[dict[str, str]],
         authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution:
-        with self._lock:
+        # Ordinary design edits hold the design lock when consulting migration
+        # state. Take the same order and validate only after both waits.
+        design_lock = self._designs._lock if isinstance(self._designs, InMemoryDesignRepository) else nullcontext()
+        with design_lock, self._lock:
             if any(
                 candidate_owner == record.owner_id
                 and candidate.execution.workspace_id == record.plan.workspace_id
@@ -1078,6 +1100,7 @@ class PostgresMigrationRepository:
         self,
         *,
         metadata_cursor: Any | None,
+        check_turn: WriteCheck | None = None,
         owner_id: str,
         workspace_id: str,
         connection_id: str,
@@ -1103,8 +1126,8 @@ class PostgresMigrationRepository:
             "expected_predecessor_id": None,
         }
         if metadata_cursor is not None:
-            return self._insert_baseline(metadata_cursor, **values)
-        return self.create_baseline(**values)
+            return self._insert_baseline(metadata_cursor, check_turn=check_turn, **values)
+        return self.create_baseline(check_turn=check_turn, **values)
 
     def create_plan(
         self, record: PlanRecord, *, authorize: TargetCheck | None = None
@@ -1994,7 +2017,9 @@ class PostgresMigrationRepository:
         )
         return bool(cursor.fetchone()["active"])
 
-    def _insert_baseline(self, cursor: Any, **values: Any) -> BaselineRecord:
+    def _insert_baseline(
+        self, cursor: Any, *, check_turn: WriteCheck | None = None, **values: Any,
+    ) -> BaselineRecord:
         cursor.execute(
             "SELECT baseline_id, baseline_revision FROM schemii.workspace_schema_baseline_heads WHERE owner_id = %s AND workspace_id = %s FOR UPDATE",
             (values["owner_id"], values["workspace_id"]),
@@ -2007,6 +2032,8 @@ class PostgresMigrationRepository:
                 "The workspace synchronization baseline changed",
                 {"currentBaselineId": current_id},
             )
+        if check_turn is not None:
+            check_turn(cursor)
         revision = int(head["baseline_revision"]) + 1 if head else 1
         baseline_id = f"mbl_{secrets.token_hex(16)}"
         cursor.execute(
@@ -2204,6 +2231,7 @@ class PostgresMigrationRepository:
             connection.commit()
         except (
             MigrationRepositoryError,
+            WriteCancelledError,
             BackendUnavailableError,
             ConnectionTargetForbiddenError,
             ConnectionNotFoundError,

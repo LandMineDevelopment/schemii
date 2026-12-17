@@ -97,8 +97,9 @@ def test_recovery_forwards_approval_and_withholds_stale_receipt(
     disable(monkeypatch, TargetOperation.AI_WRITE)
     proposal = propose(f, name, arguments)
 
-    def changed(*args, expected):
+    def changed(*args, expected, check_turn):
         assert expected.actor_id == OWNER and expected.product == "schemii"
+        check_turn(None)
         if change == "generation":
             change_generation(monkeypatch)
         else:

@@ -14,6 +14,8 @@ from tests.test_migration_execution import WORKER_ID
 
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POOL
 from schemii.common.connections.models import PostgresConnectionCreate
+from schemii.schemii.ai.repository import PostgresAiRepository
+from schemii.schemii.migrations.models import MigrationReconciliationRequest
 from schemii.schemii.migrations.repository import PostgresMigrationRepository
 from schemii.schemii.migrations.service import MigrationServiceError
 
@@ -114,6 +116,85 @@ def test_inventory_at_one_checkout_then_reopened_reservation(postgres_metadata):
         )
         assert not reopened.get_execution(actor, receipt.resource_id).assistant_sources
         assert worker.claim_next(WORKER_ID) is None
+        service._postgres.execute_migration.assert_not_called()
+        state = factory.admission_snapshot()
+        assert state.peak_active == 1 and state.active == state.rejected == 0
+
+
+def turn_after_lock(metadata, factory, approve, change, *, importing=False):
+    """Stop the actual turn only after its operation is waiting on the metadata lock."""
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with metadata.connection_factory() as peer:
+            if importing:
+                peer.execute(
+                    "SELECT id FROM metadata.users WHERE id=%s FOR UPDATE",
+                    (approve.actor,),
+                )
+            else:
+                peer.execute(
+                    "SELECT id FROM schemii.workspaces WHERE owner_id=%s AND id=%s FOR UPDATE",
+                    (approve.actor, approve.chat.workspace_id),
+                )
+            pending = executor.submit(approve)
+            _wait_for_writer(peer, pending)
+            assert factory.admission_snapshot().active == 1
+            assert peer.execute(
+                "SELECT 1 FROM schemii.ai_proposals WHERE owner_id=%s AND id=%s AND status='executing'",
+                (approve.actor, approve.proposal.id),
+            ).fetchone()
+            if change == "cancel":
+                peer.execute(
+                    "UPDATE schemii.ai_turns SET status='cancelled',completed_at=clock_timestamp() WHERE owner_id=%s AND id=%s",
+                    (approve.actor, approve.turn.id),
+                )
+            elif change == "policy":
+                peer.execute(
+                    "UPDATE schemii.ai_chats SET revision=revision+1 WHERE owner_id=%s AND id=%s",
+                    (approve.actor, approve.chat.id),
+                )
+            else:
+                assert change == "unchanged"
+        return pending.result(timeout=5)
+
+
+@pytest.mark.parametrize("change", ["cancel", "policy", "unchanged"])
+def test_reservation_requires_original_turn_on_writer(postgres_metadata, change):
+    actor = postgres_metadata.owner_id
+    with writer_with_peer(postgres_metadata) as (
+        service,
+        profile,
+        secondary,
+        _,
+        factory,
+    ):
+        workspace = import_workspace(service, actor, profile)
+        plan = review(service, actor, workspace, 1)
+        approve = submission(
+            service, actor, plan, secondary, repo=PostgresAiRepository(factory)
+        )
+        if change == "unchanged":
+            receipt = turn_after_lock(postgres_metadata, factory, approve, change)
+            assert receipt.status == "succeeded"
+            approve.change("cancel")
+            record = PostgresMigrationRepository(factory).get_execution(
+                actor, receipt.resource_id
+            )
+            assert record.execution.status == "reserved" and record.assistant_sources
+            cancelled = service.reconcile_execution(
+                actor,
+                receipt.resource_id,
+                MigrationReconciliationRequest(
+                    expected_execution_revision=record.execution.revision
+                ),
+            )
+            assert cancelled.error_code == "migration_never_started"
+        else:
+            with pytest.raises(MigrationServiceError) as denied:
+                turn_after_lock(postgres_metadata, factory, approve, change)
+            assert denied.value.code == "ai_request_cancelled"
+            assert approve.receipt().status == "failed"
+            assert service.get_plan(actor, plan.id).status == "reviewable"
+            assert service.list_executions(actor, workspace.id, 1) == []
         service._postgres.execute_migration.assert_not_called()
         state = factory.admission_snapshot()
         assert state.peak_active == 1 and state.active == state.rejected == 0

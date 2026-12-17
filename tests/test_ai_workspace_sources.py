@@ -10,7 +10,7 @@ from schemii.common.connections.models import PostgresConnectionUpdate
 from schemii.schemii.workspaces.models import WorkspaceCreateRecord
 
 
-def workspace_action(service, actor, profile, secondary, stage):
+def workspace_action(service, actor, profile, secondary, stage, *, repo=None):
     if stage == "layout":
         workspace = import_workspace(service, actor, profile)
         operation = "update_browser_layout"
@@ -35,6 +35,7 @@ def workspace_action(service, actor, profile, secondary, stage):
         secondary,
         "schemii_app_action",
         {"operation": operation, "args": args},
+        repo=repo,
     )
     return workspace, approve
 
@@ -222,3 +223,48 @@ def test_memory_rename_uses_workspace_then_profiles_then_authority(monkeypatch):
     monkeypatch.setattr(auth.store, "memory_actor_roles", observed)
     assert review.execute().status == "succeeded"
     assert seen == [ACTOR]
+
+
+@pytest.mark.parametrize("stage", ["import", "layout"])
+@pytest.mark.parametrize("change", ["cancel", "policy", "unchanged"])
+def test_turn_after_workspace_wait(monkeypatch, stage, change):
+    service, profile = _service(managed=True)
+    secondary = add_peer(service, service._connections._connections._auth, "author")
+    workspace, approve = workspace_action(service, ACTOR, profile, secondary, stage)
+    before = service._workspaces.list(ACTOR)
+    baselines = dict(service._repository._baselines)
+    holder, method = (
+        (service._repository, "create_import_baseline")
+        if stage == "import"
+        else (service._workspaces, "update_layout")
+    )
+    original = getattr(holder, method)
+    attempted = []
+
+    def waited(*args, **kwargs):
+        if stage == "import":
+            attempted.append(kwargs["workspace_id"])
+        approve.change(change)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(holder, method, waited)
+    if change == "unchanged":
+        receipt = approve()
+        assert receipt.status == "succeeded"
+        if stage == "import":
+            assert service._repository.current_baseline(ACTOR, attempted[0]) is not None
+        else:
+            assert (
+                service._workspaces.get(ACTOR, workspace.id).revision
+                == workspace.revision + 1
+            )
+        return
+    with pytest.raises(ApiProblem) as denied:
+        approve()
+    assert denied.value.code == "ai_request_cancelled"
+    assert approve.receipt().status == "failed"
+    assert service._workspaces.list(ACTOR) == before
+    assert service._repository._baselines == baselines
+    if stage == "import":
+        assert attempted and (ACTOR, attempted[0]) not in service._designs._designs
+        assert (ACTOR, attempted[0]) not in service._designs._layouts

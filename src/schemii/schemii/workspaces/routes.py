@@ -8,6 +8,7 @@ from schemii.common.api.models import ApiModel
 from schemii.common.connections.operations import TargetBinding, TargetOperation
 from schemii.common.connections.routes import discovery_errors
 from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
+from schemii.common.connections.store import WriteCheck
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.postgres.models import PostgresCatalog
@@ -84,6 +85,7 @@ class AssistantWorkspacePrincipal(Principal):
 
     target: TargetBinding = Field(exclude=True, repr=False)
     sources: tuple[ApprovedSource, ...] = Field(default=(), exclude=True, repr=False)
+    check_turn: WriteCheck | None = Field(default=None, exclude=True, repr=False)
 
 
 def _assistant_target(principal: Principal) -> TargetBinding | None:
@@ -284,6 +286,7 @@ def open_postgres_workspace(
                         catalog,
                         expected=_assistant_target(principal),
                         sources=principal.sources if isinstance(principal, AssistantWorkspacePrincipal) else (),
+                        check_turn=principal.check_turn if isinstance(principal, AssistantWorkspacePrincipal) else None,
                     )
                     created = True
                     response.status_code = status.HTTP_201_CREATED
@@ -443,6 +446,7 @@ def update_workspace_layout(
                 principal.user_id, workspace_id, body,
                 guard=WorkspaceLayoutGuard(
                     target=WorkspaceTarget.from_workspace(workspace),
+                    check_turn=principal.check_turn if isinstance(principal, AssistantWorkspacePrincipal) else None,
                     authorize=lambda locked: _recheck_catalog_access(
                         request, principal, target.binding, locked=locked,
                     ),

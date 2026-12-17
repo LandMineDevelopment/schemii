@@ -1,12 +1,14 @@
 """Queued assistant migrations keep their proposal's other disclosed profiles."""
 
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from tests.test_metadata_target_checks import ACTOR, _service, import_workspace, review
+from tests.test_migration_drift_resolution import _catalog as drift_catalog
 from tests.test_migration_execution import (
     OWNER_ID,
     TARGET_IDENTITY,
@@ -34,10 +36,17 @@ from schemii.common.postgres.adapter import PostgresAdapter
 from schemii.common.postgres.errors import PostgresCommitUncertainError
 from schemii.schemii.ai.action_policy import ActionReference
 from schemii.schemii.ai.app_actions import inventory
-from schemii.schemii.ai.models import AiCapabilities, SchemiiProposalExecutionCreate
+from schemii.schemii.ai.models import (
+    AiCapabilities,
+    SchemiiChat,
+    SchemiiProposal,
+    SchemiiProposalExecutionCreate,
+    SchemiiTurn,
+)
 from schemii.schemii.ai.repository import InMemoryAiRepository
 from schemii.schemii.ai.service import AiService
 from schemii.schemii.ai.source_decision import LiveSource
+from schemii.schemii.designs.models import SchemiiDesignReplace
 from schemii.schemii.migrations.execution import (
     MigrationExecutionCoordinator,
     check_assistant_target,
@@ -55,7 +64,40 @@ from schemii.schemii.migrations.repository import (
 from schemii.schemii.migrations.service import MigrationServiceError
 
 
-def submission(service, actor, plan, secondary, *, reconcile=None, catalog=False):
+@dataclass
+class Approval:
+    ai: AiService
+    actor: str
+    chat: SchemiiChat
+    turn: SchemiiTurn
+    proposal: SchemiiProposal
+
+    def __call__(self):
+        approval = SchemiiProposalExecutionCreate(
+            expected_chat_revision=self.chat.revision,
+            expected_proposal_revision=self.proposal.revision,
+            proposal_digest=self.proposal.digest,
+            confirmed=True,
+        )
+        return self.ai.execute(self.actor, self.chat.id, self.proposal.id, approval)
+
+    def change(self, reason):
+        if reason == "cancel":
+            self.ai.cancel_turn(self.actor, self.chat.id, self.turn.id)
+        elif reason == "policy":
+            self.ai.update_chat_policy(
+                self.actor, self.chat.id, self.chat.revision, AiCapabilities()
+            )
+        else:
+            assert reason == "unchanged"
+
+    def receipt(self):
+        return self.ai.repository.list_operations(self.actor, self.chat.id)[0]
+
+
+def submission(
+    service, actor, plan, secondary, *, reconcile=None, catalog=False, repo=None
+):
     name = "schemii_apply_migration"
     arguments = {"plan_id": plan.id, "review_digest": plan.review_digest}
     if reconcile is not None:
@@ -65,12 +107,27 @@ def submission(service, actor, plan, secondary, *, reconcile=None, catalog=False
             "expected_execution_revision": reconcile.revision,
         }
     return approval_for(
-        service, actor, plan.workspace_id, secondary, name, arguments, catalog=catalog
+        service,
+        actor,
+        plan.workspace_id,
+        secondary,
+        name,
+        arguments,
+        catalog=catalog,
+        repo=repo,
     )
 
 
 def approval_for(
-    service, actor, workspace_id, secondary, name, arguments, *, catalog=False
+    service,
+    actor,
+    workspace_id,
+    secondary,
+    name,
+    arguments,
+    *,
+    catalog=False,
+    repo=None,
 ):
     services = SimpleNamespace(
         admin_config=AdminConfig(),
@@ -80,7 +137,8 @@ def approval_for(
         designs=service._designs,
         migrations=service,
     )
-    repo = InMemoryAiRepository()
+    if repo is None:
+        repo = InMemoryAiRepository()
     ai = AiService(repo, None, services)
     chat = repo.create_chat(
         actor,
@@ -93,6 +151,7 @@ def approval_for(
             action_modes={
                 "migration.apply": "ask",
                 "migration.review": "ask",
+                "migration.resolve": "ask",
                 "connection.catalog": "automatic",
                 "migration.reconcile": "ask",
                 "workspace.open": "ask",
@@ -102,18 +161,11 @@ def approval_for(
         ),
     )
     turn, _ = repo.create_turn(actor, chat.id, "Apply", None, 4, 2, 100)
-    source, selection = inventory(services, actor, "list_connections")
-    assert secondary.id in {item["id"] for item in selection["connections"]}
-    sources = {source}
-
-    def execute(proposal):
-        approval = SchemiiProposalExecutionCreate(
-            expected_chat_revision=chat.revision,
-            expected_proposal_revision=proposal.revision,
-            proposal_digest=proposal.digest,
-            confirmed=True,
-        )
-        return ai.execute(actor, chat.id, proposal.id, approval)
+    sources = set()
+    if secondary is not None:
+        source, selection = inventory(services, actor, "list_connections")
+        assert secondary.id in {item["id"] for item in selection["connections"]}
+        sources.add(source)
 
     if catalog:
         earlier = ai._save_tool_proposal(
@@ -123,7 +175,7 @@ def approval_for(
             "schemii_app_action",
             {"operation": "list_namespaces", "args": {"connectionId": secondary.id}},
         )
-        assert execute(earlier).status == "succeeded"
+        assert Approval(ai, actor, chat, turn, earlier)().status == "succeeded"
         sources.add(ActionReference(earlier.id, earlier.digest))
         profile = service._workspaces.get(actor, workspace_id).connection_id
         binding = service._connections.check_operation(
@@ -133,8 +185,9 @@ def approval_for(
     proposal = ai._save_tool_proposal(
         actor, chat, turn.id, name, arguments, sources=sources
     )
-    assert secondary.id not in proposal.model_dump_json()
-    return lambda: execute(proposal)
+    if secondary is not None:
+        assert secondary.id not in proposal.model_dump_json()
+    return Approval(ai, actor, chat, turn, proposal)
 
 
 def reopen(service, repository):
@@ -538,3 +591,190 @@ def test_secondary_grant_during_migration_connect(monkeypatch, operation, revoke
         assert not opened.executed
     else:
         assert opened.executed
+
+
+@pytest.mark.parametrize("stage", ["review", "reserve", "reconcile"])
+@pytest.mark.parametrize("change", ["cancel", "policy", "unchanged"])
+def test_turn_after_migration_lock(monkeypatch, stage, change):
+    gateway = _SuccessfulGateway()
+    service, repo, auth, plan = _managed_review(gateway)
+    secondary = add_peer(service, auth)
+    if stage == "review":
+        approve = approval_for(
+            service,
+            OWNER_ID,
+            plan.workspace_id,
+            secondary,
+            "schemii_review_migration",
+            {},
+        )
+    elif stage == "reserve":
+        approve = submission(service, OWNER_ID, plan, secondary)
+    else:
+        receipt = submission(service, OWNER_ID, plan, secondary)()
+        queued = repo.get_execution(OWNER_ID, receipt.resource_id)
+        approve = submission(
+            service, OWNER_ID, plan, secondary, reconcile=queued.execution
+        )
+
+    before = dict(repo._plans)
+    wake = Mock()
+    service.set_execution_waker(wake)
+
+    @contextmanager
+    def waited(*_):
+        approve.change(change)
+        yield
+
+    if stage == "reconcile":
+        transition = repo.transition_execution
+
+        def delayed(*args, **kwargs):
+            approve.change(change)
+            return transition(*args, **kwargs)
+
+        monkeypatch.setattr(repo, "transition_execution", delayed)
+    else:
+        repo.set_workspace_claim_guard(waited)
+
+    if change == "unchanged":
+        receipt = approve()
+        assert receipt.status == "succeeded"
+        if stage == "reserve":
+            wake.assert_called_once_with()
+            # No chat dependency survives publication, including a reopened worker.
+            approve.change("cancel")
+            worker = reopen(service, repo)
+            work = worker.claim_next(WORKER_ID)
+            assert worker.process(work).commit_outcome == "committed"
+            assert gateway.execution_calls == 1
+        elif stage == "review":
+            assert len(repo._plans) == len(before) + 1
+        else:
+            assert (
+                repo.get_execution(OWNER_ID, queued.execution.id).execution.error_code
+                == "migration_never_started"
+            )
+        return
+
+    with pytest.raises(MigrationServiceError) as denied:
+        approve()
+    assert denied.value.code == "ai_request_cancelled"
+    assert approve.receipt().status == "failed"
+    assert repo._plans == before
+    wake.assert_not_called()
+    if stage == "reconcile":
+        assert repo.get_execution(OWNER_ID, queued.execution.id) == queued
+        monkeypatch.setattr(repo, "transition_execution", transition)
+        manual = service.reconcile_execution(
+            OWNER_ID,
+            queued.execution.id,
+            MigrationReconciliationRequest(
+                expected_execution_revision=queued.execution.revision
+            ),
+        )
+        assert manual.error_code == "migration_never_started"
+    else:
+        assert not service.list_executions(OWNER_ID, plan.workspace_id, 1)
+    assert gateway.execution_calls == gateway.status_calls == 0
+
+
+@pytest.mark.parametrize("change", ["cancel", "policy", "unchanged"])
+@pytest.mark.parametrize("wait", ["workspace", "design"])
+def test_turn_after_drift_lock(change, wait, monkeypatch):
+    service, profile = _service(managed=True)
+    secondary = add_peer(service, service._connections._connections._auth, "author")
+    workspace = import_workspace(service, ACTOR, profile)
+    design = service._designs.get(ACTOR, workspace.id)
+    desired = design.content.model_copy(deep=True)
+    desired.tables[0].columns[0].data_type = "character varying(80)"
+    edited = service._designs.replace(
+        ACTOR,
+        workspace.id,
+        SchemiiDesignReplace(expected_design_revision=design.revision, content=desired),
+    )
+    service._postgres.introspect.return_value = drift_catalog("character varying(40)")
+    plan = review(service, ACTOR, workspace, edited.revision)
+    assert plan.conflicts
+    approve = approval_for(
+        service,
+        ACTOR,
+        workspace.id,
+        secondary,
+        "schemii_resolve_migration",
+        {
+            "plan_id": plan.id,
+            "review_digest": plan.review_digest,
+            "expected_design_revision": edited.revision,
+            "resolutions": [
+                {"conflict_id": c.id, "resolution": "pull_live"} for c in plan.conflicts
+            ],
+        },
+    )
+    repo = service._repository
+    baseline = repo.current_baseline(ACTOR, workspace.id)
+
+    design_lock = service._designs._lock
+
+    @contextmanager
+    def after_design_wait():
+        assert not repo._lock._is_owned()
+        with design_lock:
+            # Restore the actual reentrant lock before the checkpoint runs.
+            monkeypatch.setattr(service._designs, "_lock", design_lock)
+            approve.change(change)
+            yield
+
+    @contextmanager
+    def waited(*key):
+        with service._workspaces.execution_claim_guard(*key):
+            if wait == "workspace":
+                approve.change(change)
+            else:
+                monkeypatch.setattr(service._designs, "_lock", after_design_wait())
+            yield
+
+    repo.set_workspace_claim_guard(waited)
+    if change == "unchanged":
+        assert approve().status == "succeeded"
+        assert (
+            repo.current_baseline(ACTOR, workspace.id).revision == baseline.revision + 1
+        )
+        return
+    with pytest.raises(MigrationServiceError) as denied:
+        approve()
+    assert denied.value.code == "ai_request_cancelled"
+    assert approve.receipt().status == "failed"
+    assert repo.current_baseline(ACTOR, workspace.id) == baseline
+    assert service._designs.get(ACTOR, workspace.id) == edited
+    assert service.get_plan(ACTOR, plan.id) == plan
+
+
+@pytest.mark.parametrize("when", ["waiting", "published"])
+def test_destination_only_approval_stops_at_reservation_boundary(when):
+    gateway = _SuccessfulGateway()
+    service, repo, _, plan = _managed_review(gateway)
+    approve = submission(service, OWNER_ID, plan, None)
+    assert not approve.proposal.source_evidence
+    if when == "waiting":
+
+        @contextmanager
+        def waited(*_):
+            approve.change("cancel")
+            yield
+
+        repo.set_workspace_claim_guard(waited)
+        with pytest.raises(MigrationServiceError) as denied:
+            approve()
+        assert denied.value.code == "ai_request_cancelled"
+        assert not service.list_executions(OWNER_ID, plan.workspace_id, 1)
+        return
+
+    # Cancellation after the transaction returns cannot undo the reservation.
+    service.set_execution_waker(lambda: approve.change("cancel"))
+    assert approve().status == approve.receipt().status == "succeeded"
+    worker = reopen(service, repo)
+    work = worker.claim_next(WORKER_ID)
+    assert work.record.execution.id == approve.receipt().resource_id
+    assert worker.process(work).commit_outcome == "committed"
+    assert gateway.execution_calls == 1

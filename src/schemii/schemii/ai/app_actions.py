@@ -252,7 +252,7 @@ def action_target(services, owner, workspace_id, action, *, expected=None, selec
     return None
 
 
-def execute_action(services, owner, workspace_id, action, *, expected=None, sources=(), current_turn=None):
+def execute_action(services, owner, workspace_id, action, *, expected=None, sources=(), check_turn=None):
     parsed = AppAction.model_validate(action).root
     operation = OPERATIONS[parsed.operation]
     if parsed.operation in INVENTORIES:
@@ -293,8 +293,8 @@ def execute_action(services, owner, workspace_id, action, *, expected=None, sour
         def authorize(cursor):
             check_mutation_sources(services.connections, owner, sources, cursor=cursor,
                                    target=binding, operations=required)
-            if current_turn is not None and not current_turn(cursor):
-                raise WriteCancelledError()
+            if check_turn is not None:
+                check_turn(cursor)
 
         if parsed.operation in PROFILE_WRITES:
             principal = connections.MutationPrincipal(
@@ -308,6 +308,7 @@ def execute_action(services, owner, workspace_id, action, *, expected=None, sour
     elif parsed.operation in _WORKSPACE_INSPECTIONS:
         principal = workspaces.AssistantWorkspacePrincipal(
             user_id=owner, authentication_source='local_prototype', target=binding, sources=sources,
+            check_turn=check_turn if parsed.operation in WORKSPACE_WRITES else None,
         )
     else:
         principal = Principal(user_id=owner, authentication_source='local_prototype')

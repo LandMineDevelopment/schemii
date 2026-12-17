@@ -12,7 +12,7 @@ from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
-from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.connections.store import ConnectionNotFoundError, WriteCancelledError, WriteCheck
 from schemii.common.metadata.limit_events import (
     LimitEventNotice,
     LimitEventRecorder,
@@ -69,16 +69,19 @@ from .repository import (
     MigrationRepository,
     MigrationStorageUnavailableError,
     PlanRecord,
+    writer_authorization,
 )
 
 
 LOGGER = logging.getLogger(__name__)
 
 
-TARGET_ERRORS = (ConnectionNotFoundError, ConnectionTargetForbiddenError, BackendUnavailableError)
+TARGET_ERRORS = (ConnectionNotFoundError, ConnectionTargetForbiddenError, BackendUnavailableError, WriteCancelledError)
 
 
 def migration_target_error(error: Exception) -> MigrationServiceError:
+    if isinstance(error, WriteCancelledError):
+        return MigrationServiceError(409, "ai_request_cancelled", "The request was stopped or its permissions changed.")
     if isinstance(error, TargetChangedError):
         return MigrationServiceError(409, "connection_changed", str(error))
     if isinstance(error, ConnectionTargetForbiddenError):
@@ -195,6 +198,7 @@ class MigrationExecutionCoordinator:
         *,
         expected: TargetBinding | None = None,
         sources: tuple[ApprovedSource, ...] = (),
+        check_turn: WriteCheck | None = None,
     ) -> ExecutionReservation:
         """Persist an idempotent receipt without performing target I/O."""
 
@@ -222,7 +226,7 @@ class MigrationExecutionCoordinator:
                 reserved_at=self._clock(),
                 assistant_target=expected,
                 assistant_sources=sources,
-                authorize=authorize,
+                authorize=writer_authorization(authorize, check_turn),
             )
         except TARGET_ERRORS as error:
             raise migration_target_error(error) from error
@@ -292,6 +296,7 @@ class MigrationExecutionCoordinator:
         *,
         expected: TargetBinding | None = None,
         sources: tuple[ApprovedSource, ...] = (),
+        check_turn: WriteCheck | None = None,
     ) -> MigrationExecution:
         """Manually resolve uncertain commit evidence without replaying target SQL."""
 
@@ -354,7 +359,7 @@ class MigrationExecutionCoordinator:
                 commit_outcome="rolled_back",
                 error_code="migration_never_started",
                 recover_expired=True,
-                authorize=authorize_cancel,
+                authorize=writer_authorization(authorize_cancel, check_turn),
             ).execution
         return self._reconcile_transaction(
             owner_id,

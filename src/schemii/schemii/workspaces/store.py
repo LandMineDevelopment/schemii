@@ -75,6 +75,7 @@ class WorkspaceLayoutGuard:
 
     target: WorkspaceTarget
     authorize: Callable[[LockedConnection | None], None]
+    check_turn: WriteCheck | None = None
 
     def check(self, current: WorkspaceTarget, locked: LockedConnection | None) -> None:
         if self.target != current:
@@ -547,6 +548,8 @@ class InMemoryWorkspaceRepository:
                 },
                 deep=True,
             )
+            if guard is not None and guard.check_turn is not None:
+                guard.check_turn(None)
             self._records[owner_id][workspace_id] = SchemiiWorkspace.model_validate(updated)
             return updated.model_copy(deep=True)
 

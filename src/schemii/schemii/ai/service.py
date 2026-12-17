@@ -17,6 +17,7 @@ from typing import Any, Iterator
 from schemii.common.ai.targets import check_source, check_target, fingerprint, use_probe
 from schemii.common.connections.operations import TargetBinding, TargetOperation
 from schemii.common.connections.service import ProductConnectionAccess
+from schemii.common.connections.store import WriteCancelledError
 from schemii.common.ai.pi import PiRuntime, PiError
 from schemii.common.ai.limits import record_ai_limit
 from schemii.common.api.errors import ApiProblem
@@ -1348,6 +1349,15 @@ class AiService:
         # The repository returns the digest-bound payload; only the server's
         # effect classifier can attach design permission IDs for older proposals.
         action = authorized_action
+
+        def check_turn(cursor):
+            # This callback belongs only to the initiating metadata transaction.
+            # Queued work keeps its own durable target and source evidence.
+            if not self.repository.mutation_current(
+                owner, chat_id, proposal.turn_id, chat.revision, cursor=cursor,
+            ):
+                raise WriteCancelledError()
+
         try:
             resource_kind = None
             resource_id = None
@@ -1362,13 +1372,8 @@ class AiService:
                 resource_id = summary.get("sessionId") or summary.get("id")
             elif proposal.action_type == "app_action":
                 from .app_actions import execute_action
-                def current_turn(cursor):
-                    return self.repository.mutation_current(
-                        owner, chat_id, proposal.turn_id, chat.revision, cursor=cursor,
-                    )
-
                 summary = execute_action(self.services, owner, chat.workspace_id, action,
-                                         expected=binding, sources=sources, current_turn=current_turn)
+                                         expected=binding, sources=sources, check_turn=check_turn)
             elif proposal.action_type == "design_change":
                 saved = self._apply_design(
                     owner, chat.workspace_id, design, action, candidate=candidate
@@ -1379,21 +1384,21 @@ class AiService:
             elif proposal.action_type == "migration_review":
                 plan = actions.create_migration_plan(self.services, owner, chat.workspace_id,
                     workspace.revision, design.revision, actions.MigrationPlanAction.model_validate(action),
-                    expected=binding, sources=sources)
+                    expected=binding, sources=sources, check_turn=check_turn)
                 self._check_delivery(binding, TargetOperation.MIGRATION_REVIEW)
                 resource_kind = "migrationPlan"
                 resource_id = plan.id
                 summary = plan.model_dump(mode="json", by_alias=True)
             elif proposal.action_type == "migration_apply":
                 execution = actions.execute_migration(self.services, owner, chat.workspace_id,
-                    actions.MigrationApplyAction.model_validate(action), expected=binding, sources=sources)
+                    actions.MigrationApplyAction.model_validate(action), expected=binding, sources=sources, check_turn=check_turn)
                 self._check_delivery(binding, TargetOperation.AI_WRITE, TargetOperation.MIGRATION_APPLY)
                 resource_kind, resource_id = "migrationExecution", execution.id
                 summary = execution.model_dump(mode="json", by_alias=True)
             elif proposal.action_type == "migration_resolve":
                 resolution = actions.resolve_migration(self.services, owner, chat.workspace_id,
                     actions.MigrationResolveAction.model_validate({k: v for k, v in action.items() if k != "reviewContext"}),
-                    expected=binding, sources=sources)
+                    expected=binding, sources=sources, check_turn=check_turn)
                 self._check_delivery(binding, TargetOperation.MIGRATION_REVIEW)
                 resource_kind, resource_id = "migrationPlan", resolution.plan_id
                 summary = {"resolutionId": resolution.id, "planId": resolution.plan_id,
@@ -1401,7 +1406,7 @@ class AiService:
                     "freshReviewRequired": True, "liveDatabaseChanged": False}
             elif proposal.action_type == "migration_reconcile":
                 execution = actions.reconcile_migration(self.services, owner, chat.workspace_id,
-                    actions.MigrationReconcileAction.model_validate(action), expected=binding, sources=sources)
+                    actions.MigrationReconcileAction.model_validate(action), expected=binding, sources=sources, check_turn=check_turn)
                 self._check_delivery(binding, TargetOperation.MIGRATION_REVIEW)
                 resource_kind, resource_id = "migrationExecution", execution.id
                 summary = execution.model_dump(mode="json", by_alias=True)

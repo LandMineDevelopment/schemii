@@ -694,12 +694,15 @@ class PostgresWorkspaceRepository:
                     database_name=current["database_name"],
                     namespace=current["namespace"],
                 )
-                return self._workspace(
+                saved = self._workspace(
                     row,
                     [table.model_copy(deep=True) for table in request.tables],
                     self._workspace_column_orders(cursor, owner_id, workspace_id),
                     self._workspace_import_summary(cursor, owner_id, workspace_id),
                 )
+                if guard.check_turn is not None:
+                    guard.check_turn(cursor)
+                return saved
 
     def delete(
         self, owner_id: str, workspace_id: str, expected_revision: int,

@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
 from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
-from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.connections.store import ConnectionNotFoundError, WriteCheck
 from schemii.common.metadata.limit_events import LimitEventRecorder
 from schemii.common.postgres import PostgresGateway
 from schemii.common.postgres.errors import PostgresGatewayError
@@ -92,6 +92,7 @@ from .repository import (
     PlanAuthority,
     PlanRecord,
     lock_migration_target,
+    writer_authorization,
 )
 
 
@@ -119,6 +120,7 @@ class _AuthorizedImport:
     binding: TargetBinding
     assistant_target: TargetBinding | None
     sources: tuple[ApprovedSource, ...]
+    check_turn: WriteCheck | None
 
     def create_import_baseline(self, **values: Any) -> None:
         cursor = values["metadata_cursor"]
@@ -137,7 +139,7 @@ class _AuthorizedImport:
                 TargetOperation.AI_READ, expected=self.assistant_target, locked=locked,
             )
             check_approved_sources(self.connections, values["owner_id"], self.sources, locked=locked)
-        self.repository.create_import_baseline(**values)
+        self.repository.create_import_baseline(**values, check_turn=self.check_turn)
 
 
 def _create_import_workspace(
@@ -251,6 +253,7 @@ class MigrationService:
         *,
         expected: TargetBinding | None = None,
         sources: tuple[ApprovedSource, ...] = (),
+        check_turn: WriteCheck | None = None,
     ) -> SchemiiWorkspace:
         """Atomically persist one inspected catalog as a targeted design baseline."""
 
@@ -269,7 +272,7 @@ class MigrationService:
             )
             return _create_import_workspace(
                 self._workspaces,
-                _AuthorizedImport(self._connections, self._repository, binding, expected, sources),
+                _AuthorizedImport(self._connections, self._repository, binding, expected, sources, check_turn),
                 owner_id,
                 request,
                 binding.identity.revision,
@@ -404,6 +407,7 @@ class MigrationService:
         *,
         expected: TargetBinding | None = None,
         sources: tuple[ApprovedSource, ...] = (),
+        check_turn: WriteCheck | None = None,
     ) -> MigrationPlan:
         """An assistant-supplied binding also requires AI read access throughout review."""
         workspace = self._workspace(owner_id, workspace_id)
@@ -834,7 +838,7 @@ class MigrationService:
                         rebuild_table_ids=tuple(sorted(eligible_rebuild_ids)),
                     ),
                 ),
-                authorize=authorize_review,
+                authorize=writer_authorization(authorize_review, check_turn),
             )
             authorize_review()
             return stored
@@ -919,6 +923,7 @@ class MigrationService:
         *,
         expected: TargetBinding | None = None,
         sources: tuple[ApprovedSource, ...] = (),
+        check_turn: WriteCheck | None = None,
     ) -> MigrationDriftResolution:
         record = self._plan(owner_id, plan_id)
         operation = TargetOperation.MIGRATION_REVIEW
@@ -1029,7 +1034,7 @@ class MigrationService:
                 resolved_content=reconciliation.merged,
                 live_content=reconciliation.live,
                 resolutions=[item.model_dump(mode="json", by_alias=True) for item in request.resolutions],
-                authorize=authorize_drift,
+                authorize=writer_authorization(authorize_drift, check_turn),
             )
         except TARGET_ERRORS as error:
             raise migration_target_error(error) from error
@@ -1053,10 +1058,13 @@ class MigrationService:
         *,
         expected: TargetBinding | None = None,
         sources: tuple[ApprovedSource, ...] = (),
+        check_turn: WriteCheck | None = None,
     ) -> MigrationExecution:
         """Durably reserve one immutable plan and wake the execution worker."""
         record = self._plan(owner_id, plan_id)
-        reservation = self._execution_coordinator.reserve(owner_id, record, request, expected=expected, sources=sources)
+        reservation = self._execution_coordinator.reserve(
+            owner_id, record, request, expected=expected, sources=sources, check_turn=check_turn,
+        )
         if self._execution_waker is not None:
             self._execution_waker()
         return reservation.record.execution
@@ -1084,6 +1092,7 @@ class MigrationService:
         *,
         expected: TargetBinding | None = None,
         sources: tuple[ApprovedSource, ...] = (),
+        check_turn: WriteCheck | None = None,
     ) -> MigrationExecution:
         return self._execution_coordinator.reconcile(
             owner_id,
@@ -1091,6 +1100,7 @@ class MigrationService:
             request,
             expected=expected,
             sources=sources,
+            check_turn=check_turn,
         )
 
     def _move_design_history(
