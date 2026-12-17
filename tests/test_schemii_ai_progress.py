@@ -15,6 +15,8 @@ from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemii.ai.models import AiCapabilities
 from schemii.schemii.ai.repository import PostgresAiRepository
 from schemii.schemii.ai.routes import router
+from schemii.schemii.ai.service import AiService
+from test_assistant_target_operations import database_services
 from test_pi_chat_flow import setup_flow
 
 
@@ -102,6 +104,9 @@ def waiting_for_approval(count=1, *, expired=False):
         Mock(return_value=PiReply("Finished without running the reads.", ())),
         AiCapabilities(raw_sql_read=True, read_approval_required=True),
     )
+    services = database_services(owner, designs=service.services.designs)
+    service = AiService(repo, service.runtime, services)
+    binding = service._action_target(owner, chat, services.workspaces.get(), "data_read", {"sql": "SELECT 1"})
     repo.claim_turn(owner, chat.id, turn.id)
     expires = datetime.now(timezone.utc) + timedelta(days=-1 if expired else 1)
     proposals = [
@@ -113,7 +118,7 @@ def waiting_for_approval(count=1, *, expired=False):
             "data_read",
             "Check stock",
             {"sql": f"SELECT {i}"},
-            str(i) * 64,
+            service._proposal_digest(chat, 1, 0, "raw_sql_read", "data_read", {"sql": f"SELECT {i}"}, binding),
             1,
             0,
             False,
@@ -175,7 +180,8 @@ def test_approval_remains_in_flight_until_the_request_hands_off(count, monkeypat
         return result
 
     monkeypatch.setattr(
-        "schemii.schemii.ai.reads.execute_batch", lambda *args: {"results": []}
+        "schemii.schemii.ai.reads.execute_batch",
+        lambda *args, expected, sources: {"results": []},
     )
     monkeypatch.setattr(repo, "finish_operation", pause_after_commit)
     with client, ThreadPoolExecutor(max_workers=1) as pool:

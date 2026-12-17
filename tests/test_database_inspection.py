@@ -8,6 +8,8 @@ from schemii.main import create_app
 
 pytest_plugins = ["inspection_fixtures"]
 
+WORKSPACES = "/api/v1/schemii/workspaces"
+
 
 def test_developer_database_inspection_is_opt_in_and_hidden_from_openapi(
     inspection_http_documents,
@@ -96,7 +98,12 @@ def test_database_inspection_derives_the_runtime_contract_calls_and_queries(
     assert snapshot_id in {call["objectId"] for call in readable["calls"]}
     snapshot = callables[snapshot_id]
     call_names = [objects[item["objectId"]]["name"] for item in snapshot["calls"]]
-    assert call_names[:3] == ["_validated_namespace", "_connect", "_begin_read_only"]
+    assert call_names[:4] == [
+        "_validated_namespace",
+        "admission_check",
+        "_connect",
+        "_begin_read_only",
+    ]
     assert "_introspect_connection" in call_names
     assert call_names[-1] == "_cleanup"
 
@@ -219,3 +226,75 @@ def test_query_module_locations_are_parsed_once_per_document(monkeypatch):
             assert queries.records[key]["location"]["definitionLine"] == expected + (name == "TWO_QUERY")
         assert len(reads) == expected
         source = "\n" + source
+
+
+def test_discovery_journeys_reach_the_installed_database_operations(
+    inspection_baseline,
+):
+    documents = inspection_baseline.documents
+    routes = {route["id"]: route for route in documents["system"]["routes"]}
+    operations = {
+        op["name"]: op["implementationObjectId"]
+        for op in documents["database"]["operations"]
+    }
+    for route_id, operation in (
+        (
+            "post:/api/v1/admin/schemii-connections/{connection_id}/test",
+            "test_connection",
+        ),
+        ("post:/api/v1/connections/{connection_id}/test", "test_connection"),
+        ("get:/api/v1/connections/{connection_id}/namespaces", "list_namespaces"),
+    ):
+        journey = routes[route_id]["journey"]
+        assert journey["status"] == "complete"
+        assert any(
+            node["objectId"] == operations[operation]
+            and node["evidence"]["kind"] == "installed-postgres-gateway"
+            for node in journey["nodes"]
+        )
+
+
+def test_workspace_journeys_reach_real_gateway_operations(inspection_baseline):
+    documents = inspection_baseline.documents
+    routes = {route["id"]: route for route in documents["system"]["routes"]}
+    operations = {
+        operation["name"]: operation["implementationObjectId"]
+        for operation in documents["database"]["operations"]
+    }
+    root = WORKSPACES + "/{workspace_id}"
+    for route_id, operation in (
+        (f"post:{WORKSPACES}/postgres", "introspect"),
+        (f"put:{root}/layout", "introspect"),
+        (f"get:{root}/catalog", "introspect"),
+        (f"get:{root}/relations", "introspect"),
+        (f"get:{root}/relations/{{relation_ref}}/rows", "execute_console"),
+        (f"post:{root}/migration-plans", "introspect"),
+    ):
+        journey = routes[route_id]["journey"]
+        assert journey["status"] == "complete", route_id
+        assert any(
+            node["objectId"] == operations[operation]
+            and node["evidence"]["kind"] == "installed-postgres-gateway"
+            for node in journey["nodes"]
+        ), route_id
+
+
+def test_catalog_traces_installed_gateway_for_both_native_visibility_modes(
+    inspection_baseline,
+):
+    documents = inspection_baseline.documents
+    gateway = {
+        op["implementationObjectId"]: op["name"]
+        for op in documents["database"]["operations"]
+    }
+    routes = {route["id"]: route["journey"] for route in documents["system"]["routes"]}
+    for route in ("get:/api/v1/schemoo/catalog", "post:/api/v1/schemoo/models"):
+        journey = routes[route]
+        assert journey["status"] == "complete"
+        called = {
+            gateway[node["objectId"]]
+            for node in journey["nodes"]
+            if node["evidence"]["kind"] == "installed-postgres-gateway"
+            and node["objectId"] in gateway
+        }
+        assert {"introspect", "introspect_readable"} <= called

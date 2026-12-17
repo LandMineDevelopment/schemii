@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 from schemii.schemii.ai.models import AiCapabilities
 from schemii.schemii.ai.action_policy import disabled_action_ids, requires_approval
-from schemii.schemii.ai.raw_actions import RawConsoleAction, required_actions, results
+from schemii.schemii.ai.raw_actions import RawConsoleAction, RawResults, _sample_results, required_actions, results
 from schemii.schemii.ai.tools import normalize_tool_call, tool_enabled
 from schemii.common.api.errors import ApiProblem
 from test_raw_console import policy_fixture
@@ -83,8 +83,8 @@ def test_result_budget_covers_all_results_and_diagnostics_without_mutating_recei
     import json
     sid, eid = 'raw_'+'a'*32, 'rex_'+'b'*32
     receipt = {'status':'succeeded', 'results':[{'columns':[{'name':'v'}], 'rows':[['x'*200] for _ in range(10)]} for _ in range(4)], 'notices':[{'message':'z'*20000}], 'errorMessage':'y'*20000}
-    ai = SimpleNamespace(policy=SimpleNamespace(result_context_rows=3,result_context_bytes=1600),raw_console=SimpleNamespace(get=lambda *args:{'executions':{eid:receipt}}))
-    result = results(ai, 'owner', SimpleNamespace(workspace_id='ws',capabilities=AiCapabilities(structured_data_read=True)),{'sessionId':sid,'executionId':eid})
+    policy = SimpleNamespace(result_context_rows=3, result_context_bytes=1600)
+    result = _sample_results(policy, RawResults(sessionId=sid, executionId=eid), receipt)
     assert sum(len(item['rows']) for item in result['results']) <= 3
     assert len(json.dumps(result,ensure_ascii=False).encode()) <= 1600
     assert result['sampled']

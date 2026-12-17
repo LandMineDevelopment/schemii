@@ -85,16 +85,27 @@ def test_developer_route_inspection_derives_flow_objects_and_bounded_source(
     ordered_call_names = [
         objects[call["objectId"]]["qualname"] for call in layout["calls"]
     ]
+    assert layout["truncated"]["calls"] is False
+    assert len(ordered_call_names) <= document["analysis"]["callLimitPerRoute"] == 24
     call_names = set(ordered_call_names)
     assert "InMemoryWorkspaceRepository.get" in call_names
-    assert "ConnectionService.use" in call_names
+    assert "ProductConnectionAccess.use_operation" in call_names
     assert "PsycopgPostgresGateway.introspect" in call_names
     assert "InMemoryWorkspaceRepository.update_layout" in call_names
     assert ordered_call_names.index("_workspaces") < ordered_call_names.index(
         "InMemoryWorkspaceRepository.get"
     )
     assert ordered_call_names.index("_connections") < ordered_call_names.index(
-        "ConnectionService.use"
+        "ProductConnectionAccess.use_operation"
+    )
+    write = ordered_call_names.index("InMemoryWorkspaceRepository.update_layout")
+    assert (
+        ordered_call_names.index("ProductConnectionAccess.use_operation")
+        < ordered_call_names.index("PsycopgPostgresGateway.introspect")
+        < write
+    )
+    assert {"_workspace_not_found", "_workspace_conflict", "_workspace_limit"} <= set(
+        ordered_call_names[write + 1 :]
     )
     assert {
         objects[item]["qualname"] for item in layout["requestObjectIds"]

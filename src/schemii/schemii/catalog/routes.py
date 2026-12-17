@@ -1,14 +1,14 @@
 """Workspace-bound live database browser routes."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.api.postgres import postgres_api_problem
-from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.connections.routes import discovery_errors
 from schemii.common.metadata.models import Principal, get_current_principal
-from schemii.common.postgres.errors import PostgresGatewayError
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
 from .models import (
@@ -32,16 +32,15 @@ def _service(request: Request) -> RelationBrowserService:
     return RelationBrowserService(workspaces=services.workspaces, connections=services.connections.for_product("schemii"), postgres=services.postgres)
 
 
-def _problem(error: Exception) -> ApiProblem:
-    if isinstance(error, WorkspaceNotFoundError):
-        return ApiProblem(404, "workspace_not_found", str(error))
-    if isinstance(error, ConnectionNotFoundError):
-        return ApiProblem(404, "connection_not_found", str(error))
-    if isinstance(error, RelationBrowserError):
-        return ApiProblem(error.status, error.code, str(error))
-    if isinstance(error, PostgresGatewayError):
-        return postgres_api_problem(error)
-    raise error
+@contextmanager
+def _browser_errors() -> Iterator[None]:
+    with discovery_errors():
+        try:
+            yield
+        except WorkspaceNotFoundError as error:
+            raise ApiProblem(404, "workspace_not_found", str(error)) from error
+        except RelationBrowserError as error:
+            raise ApiProblem(error.status, error.code, str(error)) from error
 
 
 @router.get(
@@ -58,10 +57,8 @@ def list_workspace_relations(
 ) -> RelationListResponse:
     """Page relation summaries from a workspace's creation-time target."""
 
-    try:
+    with _browser_errors():
         return _service(request).list(principal.user_id, workspace_id, cursor=cursor, page_size=page_size, search=search)
-    except Exception as error:
-        raise _problem(error) from error
 
 
 @router.get(
@@ -76,10 +73,8 @@ def get_workspace_relation(
 ) -> RelationDetailResponse:
     """Resolve an opaque relation reference into a fresh detailed descriptor."""
 
-    try:
+    with _browser_errors():
         return _service(request).detail(principal.user_id, workspace_id, relation_ref)
-    except Exception as error:
-        raise _problem(error) from error
 
 
 @router.get(
@@ -94,10 +89,8 @@ def get_workspace_relation_lineage(
 ) -> RelationLineageResponse:
     """Return verified dependency and column-lineage evidence for one live relation."""
 
-    try:
+    with _browser_errors():
         return _service(request).lineage(principal.user_id, workspace_id, relation_ref)
-    except Exception as error:
-        raise _problem(error) from error
 
 
 @router.get(
@@ -114,7 +107,5 @@ def preview_workspace_relation_rows(
 ) -> RelationRowPage:
     """Read a bounded page without rerunning or broadening the selected relation."""
 
-    try:
+    with _browser_errors():
         return _service(request).rows(principal.user_id, workspace_id, relation_ref, cursor=cursor, page_size=page_size)
-    except Exception as error:
-        raise _problem(error) from error

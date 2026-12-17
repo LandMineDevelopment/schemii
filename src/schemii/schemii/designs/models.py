@@ -547,31 +547,6 @@ class DesignHistoryTransitionRequest(ApiModel):
     expected_design_revision: DesignRevision
 
 
-class DesignWorkspaceSnapshot(ApiModel):
-    """One revision-consistent design, layout, and server-owned history cursor."""
-
-    design: SchemiiDesign
-    layout: SchemiiDesignLayout
-    history: DesignHistoryState
-
-    @model_validator(mode="after")
-    def one_design_revision(self) -> "DesignWorkspaceSnapshot":
-        revisions = {
-            self.design.revision,
-            self.layout.design_revision,
-            self.history.design_revision,
-        }
-        if len(revisions) != 1:
-            raise ValueError(
-                "design snapshots must use one semantic design revision"
-            )
-        return self
-
-
-class DesignHistoryMutation(DesignWorkspaceSnapshot):
-    """Atomic semantic transition with its refreshed canonical snapshot."""
-
-
 class DesignBaselineResetPreview(ApiModel):
     """Immutable review of replacing desired state with its synchronization point."""
 
@@ -619,6 +594,31 @@ class SchemiiDesignLayout(ApiModel):
     revision: Annotated[int, Field(strict=True, ge=0)]
     design_revision: DesignRevision
     content: SchemiiDesignLayoutContent
+
+
+class DesignWorkspaceSnapshot(ApiModel):
+    """One revision-consistent design, layout, and server-owned history cursor."""
+
+    design: SchemiiDesign
+    layout: SchemiiDesignLayout
+    history: DesignHistoryState
+
+    @model_validator(mode="after")
+    def one_design_revision(self) -> "DesignWorkspaceSnapshot":
+        revisions = {
+            self.design.revision,
+            self.layout.design_revision,
+            self.history.design_revision,
+        }
+        if len(revisions) != 1:
+            raise ValueError(
+                "design snapshots must use one semantic design revision"
+            )
+        return self
+
+
+class DesignHistoryMutation(DesignWorkspaceSnapshot):
+    """Atomic semantic transition with its refreshed canonical snapshot."""
 
 
 class SchemiiDesignLayoutReplace(ApiModel):

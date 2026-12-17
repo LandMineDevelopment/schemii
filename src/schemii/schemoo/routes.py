@@ -6,17 +6,20 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Respons
 from pydantic import Field, StrictBool
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.postgres import postgres_api_problem
+from schemii.common.backends import BackendUnavailableError
+from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
+from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.postgres.errors import PostgresGatewayError
 from schemii.common.query_executions.errors import ConsoleServiceError
-from .catalog import initial_positions
+from .catalog import initial_positions, source_token, source_token_prefix
 from .models import (Contract, ModelCreate, ModelDuplicate, ModelUpdate, ModelPatch, LayoutUpdate, ExploreUpdate,
                      ModelDefinition, ExploreState, SchemooModel, ModelSummary, DomainValues,
                      PreviewCreate, PreviewUpdate, SavedPreview)
 from .store import (ModelInUseError, ModelNotFoundError, ModelConflictError, ModelStorageUnavailableError, ModelLimitError, ModelDocumentLimitError, PreviewNameConflictError)
-from .service import (load_model, model_catalog, plan_query, execute_query, domain_query, domain_values_plan,
+from .service import (assistant_access, load_model, model_access, model_catalog, plan_query, execute_query, domain_query, domain_values_plan,
                       document, patch_model_definition, replace_model_definition, validate_draft_connections,
                       with_source_contract)
 from .domain import domain_table
@@ -25,7 +28,10 @@ router = APIRouter(prefix="/api/v1/schemoo", tags=["schemoo"])
 
 
 def _services(request: Request):
-    services = request.app.state.services
+    return authoring_services(request.app.state.services)
+
+
+def authoring_services(services):
     scoped = SimpleNamespace(**vars(services))
     if hasattr(services.connections, "for_product"):
         scoped.connections = services.connections.for_product("schemoo")
@@ -34,6 +40,7 @@ def _services(request: Request):
 
 class CreateRequest(ModelCreate):
     database: str = Field(default="", max_length=63)
+    source_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class ModelList(Contract):
@@ -82,6 +89,12 @@ class AuthorDomainRequest(Contract):
 def api_errors():
     try:
         yield
+    except TargetChangedError as error:
+        raise ApiProblem(409, "model_source_changed", "The database connection changed. Reload its source.") from error
+    except ConnectionTargetForbiddenError as error:
+        raise ApiProblem(403, error.code, str(error)) from error
+    except BackendUnavailableError as error:
+        raise ApiProblem(503, error.code, str(error)) from error
     except (ModelNotFoundError, ConnectionNotFoundError) as error:
         raise ApiProblem(404, "model_source_not_found", str(error)) from error
     except ModelInUseError as error:
@@ -110,9 +123,16 @@ def get_catalog(request: Request, connection_id: str = Query(pattern=r"^pg_[0-9a
                 namespace: str = Query(min_length=1, max_length=63),
                 principal: Principal = Depends(get_current_principal)) -> dict:
     with api_errors():
-        services = _services(request)
-        return initial_positions(services, principal.user_id, services.model_catalogs.get(
-            services, principal.user_id, connection_id, namespace, fresh=True))
+        return inspect_model_source(_services(request), principal.user_id, connection_id, namespace)
+
+
+def inspect_model_source(services, owner, connection_id, namespace, *, expected: TargetBinding | None = None):
+    access = model_access(services)
+    binding = access.check_operation(owner, connection_id, TargetOperation.MODEL_READ, expected=expected)
+    catalog = initial_positions(services, owner, services.model_catalogs.get(
+        services, owner, connection_id, namespace, fresh=True, expected=binding))
+    access.check_operation(owner, connection_id, TargetOperation.MODEL_READ, expected=binding)
+    return {**catalog, "sourceToken": source_token(binding, namespace, catalog)}
 
 
 @router.get("/models", response_model=ModelList)
@@ -124,17 +144,40 @@ def list_models(request: Request, principal: Principal = Depends(get_current_pri
 @router.post("/models", response_model=SchemooModel, status_code=201)
 def create_model(body: CreateRequest, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        services = _services(request)
-        catalog = services.model_catalogs.get(services, principal.user_id, body.connection_id, body.namespace, fresh=True)
-        profile = services.connections.get(principal.user_id, body.connection_id)
-        if any(edge.kind == "logical" for edge in body.definition.edges):
-            validate_draft_connections(catalog, body.definition)
-        record = ModelCreate(name=body.name, connection_id=body.connection_id, namespace=body.namespace,
-                             database=catalog["database"], catalog_fingerprint=catalog["fingerprint"],
-                             definition=with_source_contract(catalog, body.definition),
-                             layout=body.layout, explore=body.explore)
-        return services.models.create(principal.user_id, record,
-                                      connection_owner_id=getattr(profile, "owner_id", None) or principal.user_id)
+        return create_model_from_source(_services(request), principal.user_id, body)
+
+
+def create_model_from_source(services, owner, body: CreateRequest):
+    access = model_access(services)
+    binding = access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ)
+    resource = binding.identity.resource
+    # Existing PostgreSQL clients may request a new model directly. An
+    # inspected generation must always carry both pieces of evidence.
+    if "source_token" in body.model_fields_set or resource.backend != "postgresql" or resource.generation is not None:
+        if (not body.source_token or not body.catalog_fingerprint
+                or not body.source_token.startswith(source_token_prefix(binding, body.namespace))):
+            raise TargetChangedError()
+    catalog = services.model_catalogs.get(
+        services, owner, body.connection_id, body.namespace, fresh=True, expected=binding)
+    if ((body.database and body.database != catalog["database"])
+            or (body.source_token is not None and body.source_token != source_token(binding, body.namespace, catalog))
+            or ("catalog_fingerprint" in body.model_fields_set and body.catalog_fingerprint != catalog["fingerprint"])):
+        raise ApiProblem(409, "model_source_changed", "The source schema changed. Inspect it again before creating the model.")
+    if any(edge.kind == "logical" for edge in body.definition.edges):
+        validate_draft_connections(catalog, body.definition)
+    record = ModelCreate(name=body.name, connection_id=body.connection_id, namespace=body.namespace,
+                         database=catalog["database"], catalog_fingerprint=body.catalog_fingerprint or catalog["fingerprint"],
+                         definition=with_source_contract(catalog, body.definition),
+                         layout=body.layout, explore=body.explore)
+
+    def check_source():
+        return access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ, expected=binding)
+
+    approval = assistant_access(services)
+    return services.models.create(
+        owner, record, connection_owner_id=binding.identity.owner_id,
+        check_source=check_source if approval is None else None,
+        require_account=access.requires_account, approval=approval)
 
 
 @router.get("/models/{model_id}", response_model=SchemooModel)
@@ -152,7 +195,9 @@ def duplicate_model(model_id: str, body: ModelDuplicate, request: Request,
         connection = services.connections.get(principal.user_id, source.connection_id)
         if connection.database != source.database:
             raise ApiProblem(409, "model_source_changed", "The model's connection now targets a different database.")
-        return services.models.duplicate(principal.user_id, model_id, body)
+        return services.models.duplicate(principal.user_id, model_id, body,
+                                         require_account=services.connections.requires_account,
+                                         approval=assistant_access(services))
 
 
 @router.put("/models/{model_id}", response_model=SchemooModel)
@@ -164,7 +209,8 @@ def update_model(model_id: str, body: ModelUpdate, request: Request, principal: 
 @router.put("/models/{model_id}/layout", response_model=SchemooModel)
 def update_layout(model_id: str, body: LayoutUpdate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        return request.app.state.services.models.update_layout(principal.user_id, model_id, body)
+        services = request.app.state.services
+        return services.models.update_layout(principal.user_id, model_id, body, approval=assistant_access(services))
 
 
 @router.patch("/models/{model_id}", response_model=SchemooModel)
@@ -176,7 +222,8 @@ def patch_model(model_id: str, body: ModelPatch, request: Request, principal: Pr
 @router.put("/models/{model_id}/explore", response_model=SchemooModel)
 def update_explore(model_id: str, body: ExploreUpdate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        return request.app.state.services.models.update_explore(principal.user_id, model_id, body)
+        services = request.app.state.services
+        return services.models.update_explore(principal.user_id, model_id, body, approval=assistant_access(services))
 
 
 @router.get("/models/{model_id}/dependencies")
@@ -190,7 +237,8 @@ def model_dependencies(model_id: str, request: Request,
 def delete_model(model_id: str, request: Request, expected_revision: int = Query(ge=1),
                  principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        request.app.state.services.models.delete(principal.user_id, model_id, expected_revision)
+        services = request.app.state.services
+        services.models.delete(principal.user_id, model_id, expected_revision, approval=assistant_access(services))
         return Response(status_code=204)
 
 
@@ -203,21 +251,25 @@ def list_previews(model_id: str, request: Request, principal: Principal = Depend
 @router.post("/models/{model_id}/previews", response_model=SavedPreview, status_code=201)
 def create_preview(model_id: str, body: PreviewCreate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        return request.app.state.services.models.create_preview(principal.user_id, model_id, body)
+        services = request.app.state.services
+        return services.models.create_preview(principal.user_id, model_id, body, approval=assistant_access(services))
 
 
 @router.put("/models/{model_id}/previews/{preview_id}", response_model=SavedPreview)
 def update_preview(model_id: str, preview_id: str, body: PreviewUpdate, request: Request,
                    principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        return request.app.state.services.models.update_preview(principal.user_id, model_id, preview_id, body)
+        services = request.app.state.services
+        return services.models.update_preview(principal.user_id, model_id, preview_id, body, approval=assistant_access(services))
 
 
 @router.delete("/models/{model_id}/previews/{preview_id}", status_code=204)
 def delete_preview(model_id: str, preview_id: str, request: Request, expected_revision: int = Query(ge=1),
                    principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        request.app.state.services.models.delete_preview(principal.user_id, model_id, preview_id, expected_revision)
+        services = request.app.state.services
+        services.models.delete_preview(principal.user_id, model_id, preview_id, expected_revision,
+                                       approval=assistant_access(services))
         return Response(status_code=204)
 
 
@@ -238,14 +290,21 @@ def plan_model(model_id: str, body: PlanRequest, request: Request, principal: Pr
         return plan_query(model_catalog(services, principal.user_id, model), model.definition, body.explore, model.catalog_fingerprint)
 
 
+def _execution_source(services, owner, model_id, body, operation=TargetOperation.MODEL_READ):
+    model = load_model(services, owner, model_id, body.expected_revision)
+    binding = model_access(services).check_operation(owner, model.connection_id, operation)
+    catalog = model_catalog(services, owner, model, fresh=True, expected=binding)
+    return model, catalog, binding
+
+
 @router.post("/models/{model_id}/executions", status_code=201)
 def execute_model(model_id: str, body: ExecutionRequest, request: Request, background_tasks: BackgroundTasks,
                   principal: Principal = Depends(get_current_principal)) -> dict:
     with api_errors():
         services = _services(request)
-        model = load_model(services, principal.user_id, model_id, body.expected_revision)
-        plan = plan_query(model_catalog(services, principal.user_id, model, fresh=True), model.definition, body.explore, model.catalog_fingerprint)
-        return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks)
+        model, catalog, binding = _execution_source(services, principal.user_id, model_id, body)
+        plan = plan_query(catalog, model.definition, body.explore, model.catalog_fingerprint)
+        return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks, expected=binding)
 
 
 @router.post("/models/{model_id}/explain", status_code=201)
@@ -255,10 +314,11 @@ def explain_model(model_id: str, body: ExplainRequest, request: Request, backgro
     from schemii.common.postgres.query_plans import build_explain_sql
     with api_errors():
         services = _services(request)
-        model = load_model(services, principal.user_id, model_id, body.expected_revision)
-        plan = plan_query(model_catalog(services, principal.user_id, model, fresh=True), model.definition, body.explore, model.catalog_fingerprint)
+        model, catalog, binding = _execution_source(services, principal.user_id, model_id, body, TargetOperation.EXPLAIN)
+        plan = plan_query(catalog, model.definition, body.explore, model.catalog_fingerprint)
         response = execute_query(services, principal.user_id, model, body.console_id,
-                                 {**plan, "sql": build_explain_sql(plan["sql"], body.analyze)}, background_tasks)
+                                 {**plan, "sql": build_explain_sql(plan["sql"], body.analyze)}, background_tasks,
+                                 operation=TargetOperation.EXPLAIN, expected=binding)
         response["plan"] = plan
         return response
 
@@ -268,9 +328,9 @@ def parameter_values(model_id: str, body: ParameterValuesRequest, request: Reque
                      principal: Principal = Depends(get_current_principal)) -> dict:
     with api_errors():
         services = _services(request)
-        model = load_model(services, principal.user_id, model_id, body.expected_revision)
-        catalog = model_catalog(services, principal.user_id, model, fresh=True)
-        return execute_query(services, principal.user_id, model, body.console_id, domain_query(catalog, model, body), background_tasks)
+        model, catalog, binding = _execution_source(services, principal.user_id, model_id, body)
+        return execute_query(services, principal.user_id, model, body.console_id,
+                             domain_query(catalog, model, body), background_tasks, expected=binding)
 
 
 @router.post("/models/{model_id}/domain-values", status_code=201)
@@ -279,12 +339,11 @@ def author_domain_values(model_id: str, body: AuthorDomainRequest, request: Requ
     """Browse draft bindings using the owned model's live source, without saving the draft."""
     with api_errors():
         services = _services(request)
-        model = load_model(services, principal.user_id, model_id, body.expected_revision)
-        catalog = model_catalog(services, principal.user_id, model, fresh=True)
+        model, catalog, binding = _execution_source(services, principal.user_id, model_id, body)
         domain = document(body.domain)
         try:
             table = domain_table(domain, document(body.definition)["nodes"])
         except ValueError as error:
             raise ApiProblem(422, "parameter_unbound", str(error)) from error
         plan = domain_values_plan(catalog, table, domain["column"], domain.get("labelColumn") or domain["column"], body.search)
-        return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks)
+        return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks, expected=binding)

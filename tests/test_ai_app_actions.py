@@ -77,8 +77,18 @@ def test_deleting_chat_workspace_cannot_cascade_its_approval_receipt():
 
 def test_another_workspace_can_be_deleted_with_its_reviewed_revision():
     target = 'ws_'+'b'*32
+    from schemii.schemii.workspaces.store import WorkspaceTarget
+    from schemii.common.connections.service import ConnectionService
+    from schemii.common.connections.store import InMemoryConnectionRepository
     workspaces = Mock()
-    result = execute_action(SimpleNamespace(workspaces=workspaces), 'owner-a', WORKSPACE,
+    selected = WorkspaceTarget(3, None, None, None, None)
+    workspaces.get_target.return_value = selected
+    services = SimpleNamespace(workspaces=workspaces, connections=ConnectionService(InMemoryConnectionRepository(), ()))
+    result = execute_action(services, 'owner-a', WORKSPACE,
                            {'operation':'delete_workspace','args':{'workspaceId':target,'expectedRevision':3}})
-    workspaces.delete.assert_called_once_with('owner-a', target, 3)
+    workspaces.get_target.assert_called_once_with('owner-a', target)
+    guard = workspaces.delete.call_args.kwargs['guard']
+    workspaces.delete.assert_called_once_with('owner-a', target, 3, guard=guard)
+    assert guard.target == selected
+    guard.check(selected, None)
     assert result['httpStatus'] == 204

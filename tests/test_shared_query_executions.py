@@ -241,8 +241,9 @@ def test_report_result_requires_authorized_report_route():
     api, _, service, args = setup_target()
     profile = service._connections.get(LOCAL_PROTOTYPE_USER_ID, args['connection_id'])
     assert profile.owner_id == LOCAL_PROTOTYPE_USER_ID
+    report = api.app.state.services.connections.for_product("schemer")
     access = SimpleNamespace(connection_owner_id=LOCAL_PROTOTYPE_USER_ID, resource_id='dashboard_test',
-                             get=service._connections.get, use=service._connections.use)
+                             get=report.get, check_operation=report.check_operation, use_operation=report.use_operation)
     receipt = service.reserve_read_target(LOCAL_PROTOTYPE_USER_ID, connection_access=access, **args)
     service.run(LOCAL_PROTOTYPE_USER_ID, receipt.id, connection_access=access)
     assert service.get_owned(LOCAL_PROTOTYPE_USER_ID, receipt.id).status == 'succeeded'

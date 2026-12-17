@@ -440,6 +440,36 @@ def test_direct_inspection_mixed_with_approval_replays_request_not_stored_result
     service.execute.assert_not_called()
 
 
+def test_resume_acknowledges_raw_operations_without_replaying_sql_or_diagnostics():
+    service, chat, turn = setup(replies=[PiReply("The action completed.", ())])
+    service.repository.continuation.return_value = {
+        "pendingProposalIds": ["proposal"], "usedOperationIds": ["older"],
+        "pendingCalls": [{"id": "call1", "name": "schemii_raw_console", "proposalId": "proposal"}],
+    }
+    service.repository.list_proposals.return_value = [
+        NS(id="proposal", summary="Console: explain", status="succeeded")]
+    service.repository.proposal_action.return_value = {"operation": "explain", "sql": "SELECT private_sql"}
+    service.repository.list_operations.return_value = [
+        NS(id="older", proposal_id="previous", kind="raw_console", status="succeeded",
+           resource_kind="rawConsoleSession", resource_id=None, error_code=None,
+           result_summary={"session": {"pendingStatements": [{"sql": "private_pending"}]},
+                           "execution": {"status": "succeeded", "plan": "private_plan"}}),
+        NS(id="operation", proposal_id="proposal", kind="raw_console", status="succeeded",
+           resource_kind="rawConsoleSession", resource_id="raw_" + "a" * 32, error_code=None,
+           result_summary={"status": "failed", "notices": [{"message": "private_notice"}],
+                           "errorMessage": "private_error", "results": [{"rows": [["private_row"]]}]}),
+    ]
+    assert not run(service, chat, turn).paused
+    messages = service.runtime.run.call_args.kwargs["messages"]
+    assert "older" in messages[0]["content"]
+    returned = json.loads(messages[-1]["content"][0]["text"])
+    assert returned["operationId"] == "operation" and returned["status"] == "succeeded"
+    assert returned["outcome"]["status"] == "failed"
+    assert "private_" not in json.dumps(messages)
+    service.execute.assert_not_called()
+    service._read_tool_result.assert_not_called()
+
+
 def test_explain_analyze_uses_approval_workflow_without_execution():
     service, chat, turn = setup(approval=True, replies=[tool_reply(
         "schemii_explain_query", {"sql": "SELECT 1", "analyze": True})])

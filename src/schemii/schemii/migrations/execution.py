@@ -8,8 +8,11 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from schemii.common.connections.service import ProductConnectionAccess
-from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.backends import BackendUnavailableError
+from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
+from schemii.common.connections.policy import ConnectionTargetForbiddenError
+from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
+from schemii.common.connections.store import ConnectionNotFoundError, WriteCancelledError, WriteCheck
 from schemii.common.metadata.limit_events import (
     LimitEventNotice,
     LimitEventRecorder,
@@ -25,12 +28,14 @@ from schemii.common.postgres.errors import (
     PostgresMigrationStaleError,
 )
 from schemii.common.postgres.models import PostgresCatalog
+from schemii.schemii.ai.source_decision import ApprovedSource, check_approved_sources
 from schemii.schemii.designs.models import SchemiiDesignContent, SchemiiDesignReplace
 from schemii.schemii.designs.store import (
     DesignConflictError,
     DesignRepository,
     DesignWorkspaceNotFoundError,
 )
+from schemii.schemii.workspaces.models import SchemiiWorkspace
 from schemii.schemii.workspaces.store import (
     WorkspaceNotFoundError,
     WorkspaceRepository,
@@ -55,6 +60,7 @@ from .planner import (
     preserve_column_display_order,
 )
 from .repository import (
+    BaselineRecord,
     ExecutionRecord,
     ExecutionReservation,
     ExecutionWork,
@@ -63,10 +69,84 @@ from .repository import (
     MigrationRepository,
     MigrationStorageUnavailableError,
     PlanRecord,
+    writer_authorization,
 )
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+TARGET_ERRORS = (ConnectionNotFoundError, ConnectionTargetForbiddenError, BackendUnavailableError, WriteCancelledError)
+
+
+def migration_target_error(error: Exception) -> MigrationServiceError:
+    if isinstance(error, WriteCancelledError):
+        return MigrationServiceError(409, "ai_request_cancelled", "The request was stopped or its permissions changed.")
+    if isinstance(error, TargetChangedError):
+        return MigrationServiceError(409, "connection_changed", str(error))
+    if isinstance(error, ConnectionTargetForbiddenError):
+        return MigrationServiceError(403, error.code, str(error))
+    if isinstance(error, BackendUnavailableError):
+        return MigrationServiceError(503, error.code, str(error))
+    return MigrationServiceError(404, "connection_not_found", "PostgreSQL connection was not found")
+
+
+def matches_plan_target(workspace: SchemiiWorkspace | BaselineRecord, record: PlanRecord) -> bool:
+    authority = record.authority
+    return (
+        workspace.connection_id == authority.connection_id
+        and (workspace.connection_owner_id or record.owner_id) == (authority.connection_owner_id or record.owner_id)
+        and workspace.database == authority.database
+        and workspace.namespace == authority.namespace
+    )
+
+
+def check_plan_target(
+    access: ProductConnectionAccess, record: PlanRecord, operation: TargetOperation
+) -> TargetBinding:
+    """Authorize this actor against the reviewed evidence, including older PostgreSQL plans."""
+    authority = record.authority
+    binding = access.check_operation(
+        record.owner_id, authority.connection_id, operation, expected=authority.target_binding,
+    )
+    identity = binding.identity
+    if (
+        binding.product != "schemii"
+        or identity.resource.backend != "postgresql"
+        or identity.owner_id != (authority.connection_owner_id or record.owner_id)
+        or identity.revision != authority.connection_revision
+        or authority.live_catalog.database != authority.database
+        or authority.live_catalog.namespace != authority.namespace
+    ):
+        raise TargetChangedError()
+    if authority.target_binding is None:
+        # Only unversioned PostgreSQL resources were representable before bindings.
+        # Their immutable owner/profile + revision guards also pin host and role.
+        resource = identity.resource
+        if resource.generation is not None or len(resource.parts) != 3 or resource.parts[2] != authority.database:
+            raise TargetChangedError()
+    return binding
+
+
+def check_assistant_target(
+    access: ProductConnectionAccess,
+    binding: TargetBinding,
+    expected: TargetBinding | None,
+    *operations: TargetOperation,
+    locked: LockedConnection | None = None,
+    sources: tuple[ApprovedSource, ...] = (),
+) -> None:
+    """Keep the assistant's approval scoped to the same actor and reviewed source."""
+    if expected is None:
+        if sources:
+            raise TargetChangedError()
+        return
+    expected.require_current(binding)
+    for operation in (TargetOperation.AI_READ, *operations):
+        access.check_operation(
+            binding.actor_id, binding.identity.profile_id, operation, expected=expected, locked=locked,
+        )
+    check_approved_sources(access, binding.actor_id, sources, locked=locked)
 
 
 class MigrationExecutionCoordinator:
@@ -115,10 +195,28 @@ class MigrationExecutionCoordinator:
         owner_id: str,
         record: PlanRecord,
         request: MigrationExecutionCreate,
+        *,
+        expected: TargetBinding | None = None,
+        sources: tuple[ApprovedSource, ...] = (),
+        check_turn: WriteCheck | None = None,
     ) -> ExecutionReservation:
         """Persist an idempotent receipt without performing target I/O."""
 
+        if record.owner_id != owner_id:
+            raise MigrationServiceError(404, "migration_plan_not_found", "Migration plan was not found")
         try:
+            operation = TargetOperation.MIGRATION_APPLY
+            binding = check_plan_target(self._connections, record, operation)
+            check_assistant_target(self._connections, binding, expected, TargetOperation.AI_WRITE, sources=sources)
+
+            def authorize(locked: LockedConnection | None) -> None:
+                self._connections.check_operation(
+                    owner_id, record.authority.connection_id, operation, expected=binding, locked=locked,
+                )
+                check_assistant_target(
+                    self._connections, binding, expected, TargetOperation.AI_WRITE, locked=locked, sources=sources,
+                )
+
             return self._repository.reserve_execution(
                 owner_id,
                 record.plan.id,
@@ -126,7 +224,12 @@ class MigrationExecutionCoordinator:
                 request.confirm_destructive,
                 request.confirm_external_changes,
                 reserved_at=self._clock(),
+                assistant_target=expected,
+                assistant_sources=sources,
+                authorize=writer_authorization(authorize, check_turn),
             )
+        except TARGET_ERRORS as error:
+            raise migration_target_error(error) from error
         except MigrationConflictError as error:
             raise migration_repository_conflict(error) from error
         except MigrationStorageUnavailableError as error:
@@ -190,11 +293,29 @@ class MigrationExecutionCoordinator:
         owner_id: str,
         execution_id: str,
         request: MigrationReconciliationRequest,
+        *,
+        expected: TargetBinding | None = None,
+        sources: tuple[ApprovedSource, ...] = (),
+        check_turn: WriteCheck | None = None,
     ) -> MigrationExecution:
         """Manually resolve uncertain commit evidence without replaying target SQL."""
 
         execution_record = self._execution(owner_id, execution_id)
         execution = execution_record.execution
+        plan = self._plan(owner_id, execution.plan_id) if expected is not None else None
+        if plan is not None:
+            try:
+                binding = check_plan_target(self._connections, plan, TargetOperation.MIGRATION_REVIEW)
+                check_assistant_target(self._connections, binding, expected, sources=sources)
+            except TARGET_ERRORS as error:
+                raise migration_target_error(error) from error
+
+            def authorize_cancel(locked: LockedConnection | None) -> None:
+                check_assistant_target(
+                    self._connections, binding, expected, TargetOperation.MIGRATION_REVIEW, locked=locked, sources=sources,
+                )
+        else:
+            authorize_cancel = None
         if execution.revision != request.expected_execution_revision:
             raise MigrationServiceError(
                 409,
@@ -218,8 +339,9 @@ class MigrationExecutionCoordinator:
         if execution.commit_outcome == "committed":
             return self._sync_committed(
                 owner_id,
-                self._plan(owner_id, execution.plan_id),
+                plan or self._plan(owner_id, execution.plan_id),
                 execution_record,
+                expected=expected, sources=sources,
             )
         if execution.status not in {
             "reserved",
@@ -229,18 +351,22 @@ class MigrationExecutionCoordinator:
         }:
             return execution
         if not execution.transaction_id:
+            # Cancelling queued work still requires approval after the receipt
+            # lock. Known transaction outcomes must always be recorded.
             return self._transition_execution(
                 execution_record,
                 status="failed",
                 commit_outcome="rolled_back",
                 error_code="migration_never_started",
                 recover_expired=True,
+                authorize=writer_authorization(authorize_cancel, check_turn),
             ).execution
         return self._reconcile_transaction(
             owner_id,
-            self._plan(owner_id, execution.plan_id),
+            plan or self._plan(owner_id, execution.plan_id),
             execution_record,
             automatic=False,
+            expected=expected, sources=sources,
         )
 
     def list_recoverable(self, limit: int = 100) -> list[ExecutionRecord]:
@@ -254,12 +380,7 @@ class MigrationExecutionCoordinator:
         plan = record.plan
         workspace = self._workspace(owner_id, plan.workspace_id)
         design = self._design(owner_id, plan.workspace_id)
-        if (
-            workspace.connection_id != record.authority.connection_id
-            or (getattr(workspace, "connection_owner_id", None) or owner_id) != (record.authority.connection_owner_id or owner_id)
-            or workspace.database != record.authority.database
-            or workspace.namespace != record.authority.namespace
-        ):
+        if not matches_plan_target(workspace, record):
             return self._fail_before_apply(
                 execution_record,
                 "workspace_changed",
@@ -279,6 +400,7 @@ class MigrationExecutionCoordinator:
             baseline is None
             or baseline.id != record.baseline_id
             or baseline.revision != plan.baseline_revision
+            or not matches_plan_target(baseline, record)
         ):
             return self._fail_before_apply(
                 execution_record,
@@ -324,6 +446,20 @@ class MigrationExecutionCoordinator:
             )
 
         intended: dict[str, Any] = {}
+        # Starting the transaction replaces the reservation with physical
+        # evidence. Keep its approval in this worker through the commit check.
+        assistant_target = execution_record.assistant_target
+        sources = execution_record.assistant_sources
+
+        def check_sources() -> None:
+            check_assistant_target(self._connections, binding, assistant_target, TargetOperation.AI_WRITE, sources=sources)
+
+        def authorize() -> None:
+            self._connections.check_operation(
+                owner_id, record.authority.connection_id,
+                TargetOperation.MIGRATION_APPLY, expected=binding,
+            )
+            check_sources()
 
         def on_started(transaction_id: str, target_identity: dict[str, Any]) -> None:
             # The gateway invokes this after its final catalog check and before
@@ -335,6 +471,8 @@ class MigrationExecutionCoordinator:
                 transaction_id=transaction_id,
                 target_identity=target_identity,
             )
+            # Both the target writer locks and the durable receipt can wait.
+            authorize()
 
         def on_intended(catalog: Any) -> None:
             nonlocal execution_record
@@ -394,17 +532,18 @@ class MigrationExecutionCoordinator:
                 completed_step_count=len(plan.steps),
                 intended_result=intended,
             )
+            # The gateway still owns a rollback-capable transaction here.
+            authorize()
 
         try:
-            with self._connections.use(
-                owner_id, record.authority.connection_id
-            ) as connection:
-                if connection.revision != record.authority.connection_revision or (getattr(connection, "owner_id", None) or owner_id) != (record.authority.connection_owner_id or owner_id):
-                    return self._fail_before_apply(
-                        execution_record,
-                        "connection_changed",
-                        "The PostgreSQL connection changed after the migration review",
-                    )
+            binding = check_plan_target(self._connections, record, TargetOperation.MIGRATION_APPLY)
+            with self._connections.use_operation(
+                owner_id, record.authority.connection_id, TargetOperation.MIGRATION_APPLY,
+                self._postgres, expected=binding, check_access=check_sources,
+            ) as target:
+                if target.connection.database != record.authority.database:
+                    raise TargetChangedError()
+                check_sources()
                 execution_arguments: dict[str, Any] = {
                     "on_started": on_started,
                     "on_intended": on_intended,
@@ -423,7 +562,7 @@ class MigrationExecutionCoordinator:
                         table.name for table in record.authority.live_content.tables if table.id in conversion_ids
                     )
                 result = executor(
-                    connection,
+                    target.connection,
                     record.authority.namespace,
                     record.authority.live_catalog.fingerprint,
                     [step.sql for step in plan.steps],
@@ -470,6 +609,8 @@ class MigrationExecutionCoordinator:
             raise
         except PostgresMigrationExecutionError as error:
             callback_error = error.__cause__
+            if isinstance(callback_error, TARGET_ERRORS):
+                return self._authorization_rollback(execution_record, callback_error)
             if isinstance(callback_error, MigrationServiceError):
                 if callback_error.code == "migration_result_mismatch":
                     self._transition_execution(
@@ -533,8 +674,10 @@ class MigrationExecutionCoordinator:
                 details=details,
                 retryable=True,
             ) from error
-        except (ConnectionNotFoundError, PostgresGatewayError) as error:
-            code = getattr(error, "code", "connection_not_found")
+        except TARGET_ERRORS as error:
+            return self._authorization_rollback(execution_record, error)
+        except PostgresGatewayError as error:
+            code = error.code
             self._transition_execution(
                 execution_record,
                 status="failed",
@@ -557,6 +700,18 @@ class MigrationExecutionCoordinator:
         )
         return self._sync_committed(owner_id, record, committed)
 
+    def _authorization_rollback(
+        self, execution_record: ExecutionRecord, error: Exception,
+    ) -> MigrationExecution:
+        # Only pre-commit checks enter this branch. A lost commit acknowledgement
+        # always goes through PostgresCommitUncertainError and reconciliation.
+        return self._transition_execution(
+            execution_record,
+            status="failed",
+            commit_outcome="rolled_back",
+            error_code=migration_target_error(error).code,
+        ).execution
+
     def _recover_claimed(self, execution_record: ExecutionRecord) -> MigrationExecution:
         execution = execution_record.execution
         if not execution.transaction_id:
@@ -573,6 +728,12 @@ class MigrationExecutionCoordinator:
             automatic=True,
         )
 
+    def _recovery_target(self, record: PlanRecord) -> TargetBinding:
+        workspace = self._workspace(record.owner_id, record.plan.workspace_id)
+        if not matches_plan_target(workspace, record):
+            raise TargetChangedError()
+        return check_plan_target(self._connections, record, TargetOperation.MIGRATION_APPLY)
+
     def _reconcile_transaction(
         self,
         owner_id: str,
@@ -580,6 +741,8 @@ class MigrationExecutionCoordinator:
         execution_record: ExecutionRecord,
         *,
         automatic: bool,
+        expected: TargetBinding | None = None,
+        sources: tuple[ApprovedSource, ...] = (),
     ) -> MigrationExecution:
         execution = execution_record.execution
         assert execution.transaction_id is not None
@@ -598,13 +761,35 @@ class MigrationExecutionCoordinator:
                 "The configured PostgreSQL gateway cannot reconcile transactions",
             )
         try:
-            with self._connections.use(
-                owner_id, plan.authority.connection_id
-            ) as connection:
-                if (getattr(connection, "owner_id", None) or owner_id) != (plan.authority.connection_owner_id or owner_id):
-                    raise ConnectionNotFoundError("Migration PostgreSQL identity changed")
-                recovery = status_reader(connection, execution.transaction_id)
-        except (ConnectionNotFoundError, PostgresGatewayError) as error:
+            binding = self._recovery_target(plan)
+
+            def check_sources() -> None:
+                check_assistant_target(self._connections, binding, expected, TargetOperation.MIGRATION_REVIEW, sources=sources)
+
+            with self._connections.use_operation(
+                owner_id, plan.authority.connection_id, TargetOperation.MIGRATION_APPLY,
+                self._postgres, expected=binding, check_access=check_sources,
+            ) as target:
+                if target.connection.database != plan.authority.database:
+                    raise TargetChangedError()
+                check_sources()
+                recovery = status_reader(target.connection, execution.transaction_id)
+                self._connections.check_operation(
+                    owner_id, plan.authority.connection_id,
+                    TargetOperation.MIGRATION_APPLY, expected=binding,
+                )
+                check_sources()
+        except TARGET_ERRORS as error:
+            problem = migration_target_error(error)
+            if not automatic:
+                raise problem from error
+            return self._transition_execution(
+                execution_record,
+                status="reconciliation_required",
+                commit_outcome="uncertain",
+                error_code=problem.code,
+            ).execution
+        except PostgresGatewayError as error:
             if automatic:
                 return self._transition_execution(
                     execution_record,
@@ -660,13 +845,16 @@ class MigrationExecutionCoordinator:
             error_detail=None,
             recover_expired=not automatic,
         )
-        return self._sync_committed(owner_id, plan, committed)
+        return self._sync_committed(owner_id, plan, committed, expected=expected, sources=sources)
 
     def _sync_committed(
         self,
         owner_id: str,
         record: PlanRecord,
         execution_record: ExecutionRecord,
+        *,
+        expected: TargetBinding | None = None,
+        sources: tuple[ApprovedSource, ...] = (),
     ) -> MigrationExecution:
         execution = execution_record.execution
         intended = execution_record.intended_result
@@ -677,6 +865,19 @@ class MigrationExecutionCoordinator:
                 commit_outcome="committed",
                 sync_status="failed",
                 error_code="migration_result_evidence_missing",
+            ).execution
+        try:
+            binding = self._recovery_target(record)
+            check_assistant_target(self._connections, binding, expected, TargetOperation.MIGRATION_REVIEW, sources=sources)
+        except TARGET_ERRORS as error:
+            # The target has committed. Leave metadata sync recoverable without
+            # ever scheduling the reviewed statements again.
+            return self._transition_execution(
+                execution_record,
+                status="succeeded",
+                commit_outcome="committed",
+                sync_status="failed",
+                error_code=migration_target_error(error).code,
             ).execution
         merged = SchemiiDesignContent.model_validate(intended["content"])
         catalog = PostgresCatalog.model_validate_json(
@@ -865,6 +1066,8 @@ class MigrationExecutionCoordinator:
                 recover_expired_before=self._clock() if recover_expired else None,
                 **changes,
             )
+        except TARGET_ERRORS as error:
+            raise migration_target_error(error) from error
         except MigrationConflictError as error:
             raise migration_repository_conflict(error) from error
         except MigrationStorageUnavailableError as error:

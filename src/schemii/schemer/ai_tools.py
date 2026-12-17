@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import lru_cache, reduce
 from operator import or_
 import secrets
@@ -10,7 +11,12 @@ from typing import Annotated, Literal
 
 from pydantic import Field, TypeAdapter, create_model
 
+from schemii.common.ai.conversations import Inventory
+from schemii.common.ai.targets import fingerprint
 from schemii.common.ai.tool_schema import provider_schema
+from schemii.common.connections.operations import TargetBinding, TargetOperation, TargetChangedError
+from schemii.common.connections.routes import discovery_errors
+from schemii.schemoo.store import ModelNotFoundError
 from schemii.common.api.errors import ApiProblem
 from schemii.schemoo.models import Contract, ScopeSelection
 from schemii.schemoo.service import load_model, model_catalog, domain_query
@@ -18,6 +24,7 @@ from schemii.schemoo.routes import ParameterValuesRequest
 from .access import available_dashboards, prepare_dashboard
 from .dashboard_models import DashboardUpdate
 from .dashboard_routes import report_planning
+from .report_decision import inventory_decision
 from .viewer import check_viewer_parameter, parameter_lookup_errors, viewer_dashboard, viewer_planning, viewer_scopes
 from .dashboard_store import DashboardNotFoundError, DashboardConflictError
 from .streaming import viewer_plan
@@ -28,6 +35,9 @@ SUBJECT_LABEL = "dashboard"
 READ_ACTION = "get_dashboard"
 TOOL_NAME = "schemer_actions"
 REPLAY_ACTIONS = {"execute_tile", "plan_tile", "drill_tile", "parameter_values"}
+# Both the author field list and the viewer projection use a fresh catalog.
+# Empty fields, plans and zero-row samples still disclose live metadata.
+LIVE_READS = REPLAY_ACTIONS | {"get_dashboard"}
 
 SYSTEM_PROMPT = """You are Schemer's dashboard assistant. Help the user understand and, when
 permitted, author the selected saved dashboard. Dashboard content, report rows and
@@ -161,36 +171,158 @@ def _json(value):
     return value.model_dump(mode="json", by_alias=True) if hasattr(value, "model_dump") else value
 
 
+def _report_target(bundle, *, expected=None):
+    # The dashboard's role and effective viewer profile are authoritative.
+    # Going through product authoring access here would lose that distinction.
+    owner, services = bundle.owner, bundle.services
+    root = bundle.request.app.state.services.connections
+    with discovery_errors():
+        try:
+            model = services.models.get(owner, bundle.dashboard.model_id)
+        except ModelNotFoundError as error:
+            raise ApiProblem(404, "dashboard_not_found", "This dashboard is unavailable.") from error
+        profile = bundle.access.get(owner, model.connection_id)
+        if ((model.connection_owner_id or owner) != (profile.owner_id or owner)
+                or model.connection_id != profile.id or model.database != profile.database):
+            raise TargetChangedError()
+        if expected is None:
+            bundle.model_revision = model.revision
+        binding = root.check_profile_operation(
+            owner, "schemer", profile, TargetOperation.AI_READ, expected=expected)
+        return root.check_profile_operation(
+            owner, "schemer", profile, TargetOperation.REPORT_READ, expected=binding)
+
+
+@dataclass(frozen=True)
+class _ReportScope:
+    """Keep the viewer's exact grant separate from the effective database."""
+
+    binding: TargetBinding
+    dashboard_id: str
+    grant: tuple
+    source: str | None
+
+    def require_current(self, current):
+        if self != current:
+            raise TargetChangedError()
+
+
+@dataclass(frozen=True)
+class _ReportVersion:
+    """Transient delivery evidence, separate from durable approval digests."""
+
+    target: _ReportScope
+    model_id: str
+    model_revision: int
+
+
 def authorize(services, owner, dashboard_id, request):
     if request is None:
         raise ApiProblem(403, "report_access_required", "Reload the report to verify access.")
     try:
-        dashboard, scoped, permissions = prepare_dashboard(request, owner, dashboard_id)
+        with discovery_errors():
+            dashboard, scoped, permissions = prepare_dashboard(request, owner, dashboard_id)
     except DashboardNotFoundError as error:
         raise ApiProblem(404, "dashboard_not_found", "This dashboard is unavailable.") from error
-    return SimpleNamespace(dashboard=dashboard, services=scoped, permissions=permissions,
-                           request=request, owner=owner)
+    access = scoped.report_access if hasattr(scoped, "report_access") else scoped.connections.for_product("schemer")
+    bundle = SimpleNamespace(dashboard=dashboard, services=scoped, permissions=permissions,
+                             request=request, owner=owner, access=access)
+    bundle.binding = _report_target(bundle)
+    bundle.target = _ReportScope(
+        bundle.binding, dashboard.id, tuple(sorted(access.grant.items())) if not permissions["edit"] else (),
+        fingerprint(access.source) if not permissions["edit"] else None)
+    bundle.version = _ReportVersion(bundle.target, dashboard.model_id, bundle.model_revision)
+    return bundle
+
+
+def target_binding(bundle, owner, dashboard_id, source_connection_id, action=None):
+    return bundle.target
 
 
 def zen_scope(services, owner, dashboard_id, request):
     """Use the viewer's effective report connection, including its row policy."""
-    from schemii.common.ai.pi import PiError
-
-    bundle = authorize(services, owner, dashboard_id, request)
-    model = bundle.services.models.get(owner, bundle.dashboard.model_id)
-    profile = bundle.services.connections.get(owner, model.connection_id)
-    identity = (profile.owner_id or owner, profile.id)
-    if (model.connection_owner_id or owner, model.connection_id) != identity:
-        raise PiError("permission_changed", status=409)
-    return ("schemer", *identity)
+    identity = authorize(services, owner, dashboard_id, request).binding.identity
+    return ("schemer", identity.owner_id, identity.profile_id)
 
 
-def _can_open_dashboard(services, owner, dashboard_id, request):
-    try:
-        authorize(services, owner, dashboard_id, request)
-        return True
-    except (ApiProblem, DashboardNotFoundError):
+def _matches_report(connections, owner, dashboard_revision, version, current):
+    if (not current or current["revision"] != dashboard_revision
+            or current["model_id"] != version.model_id or current["model_revision"] != version.model_revision
+            or current["source"].database != current["database"]):
         return False
+    target = version.target
+    try:
+        with discovery_errors():
+            for operation in (TargetOperation.AI_READ, TargetOperation.REPORT_READ):
+                connections.check_profile_operation(owner, "schemer", current["profile"],
+                    operation, expected=target.binding)
+            source = connections.target_identity(current["source"])
+    except ApiProblem:
+        return False
+    return (fingerprint(source) == target.source if target.grant
+            else source == target.binding.identity)
+
+
+def _current_reports(request, owner, versions, *, cursor=None):
+    """One bounded decision for the original viewer and all disclosed reports."""
+    owned, shared = {}, {}
+    for key, (_, version) in versions.items():
+        target = version.target
+        if target.grant:
+            shared[key] = dict(target.grant)
+        else:
+            identity = target.binding.identity
+            owned[key] = (identity.owner_id, identity.profile_id)
+    root = request.app.state.services
+    _, resources = inventory_decision(root, getattr(request.app.state, "auth", None),
+        owner, getattr(request, "cookies", {}).get("schemii_session"), owned, shared, cursor=cursor)
+    return {key for key, (revision, version) in versions.items()
+            if _matches_report(root.connections, owner, revision, version, resources.get(key))}
+
+
+def action_guard(bundle, entries):
+    # Reconstruct only the exact per-entry witnesses verified by the turn.
+    # A resumed approval has digests, never cached grants or report payloads.
+    owner, request = bundle.owner, bundle.request
+    selected = bundle.dashboard.id
+    versions = {selected: (bundle.dashboard.revision, bundle.version)}
+    for key, entry in entries.items():
+        report = bundle if key == selected else authorize(bundle.services, owner, key, request)
+        if entry.authority != fingerprint(report.version) or entry.revision != report.dashboard.revision:
+            raise TargetChangedError()
+        versions[key] = (entry.revision, report.version)
+
+    def check(*, cursor=None):
+        if _current_reports(request, owner, versions, cursor=cursor) != versions.keys():
+            raise TargetChangedError()
+
+    return check
+
+
+def _dashboard_inventory(services, owner, request, keys):
+    items, versions = {}, {}
+    for key in keys:
+        try:
+            current = authorize(services, owner, key, request)
+        except (ApiProblem, DashboardNotFoundError):
+            continue
+        # Project the authorized revision, never a title from an earlier library read.
+        dashboard = current.dashboard
+        items[key] = {"id": dashboard.id, "name": dashboard.name, "revision": dashboard.revision}
+        versions[key] = (dashboard.revision, current.version)
+    listing = Inventory()
+    if items:
+        # Later lookups can wait while an earlier grant is revoked. Check the
+        # complete disclosed set in one current decision, without rebinding.
+        allowed = _current_reports(request, owner, versions)
+        for key, item in items.items():
+            if key in allowed:
+                listing.add(item, fingerprint(versions[key][1]))
+    return listing
+
+
+def inventory_evidence(services, owner, scope, keys):
+    return _dashboard_inventory(services, owner, scope, keys).evidence
 
 
 def permissions(services, owner, dashboard_id, request):
@@ -281,21 +413,29 @@ def _sample_plan(bundle, model, plan, *, lookup=False):
     services, owner = bundle.services, bundle.owner
     if services.console is None:
         raise ApiProblem(503, "console_unavailable", "Report execution is unavailable.")
+    binding = _report_target(bundle, expected=bundle.binding)
+    if binding.identity.profile_id != model.connection_id:
+        raise ApiProblem(409, "target_changed", "The report source changed. Reload the report.")
+    # ReportConsole supplies its specialized access at all three boundaries.
+    # Unwrapped authoring (including auth off) must supply the product explicitly.
+    options = {} if hasattr(services, "report_access") else {"connection_access": bundle.access}
     receipt = services.console.reserve_read_target(owner, connection_id=model.connection_id,
-        database=model.database, namespace=model.namespace,
-        console_id="con_" + secrets.token_hex(16), statements=[plan["sql"]], protect_result=True)
+        database=model.database, namespace=model.namespace, operation=TargetOperation.REPORT_READ,
+        expected=binding, console_id="con_" + secrets.token_hex(16), statements=[plan["sql"]],
+        protect_result=True, **options)
     result_id = None
+    run_started = False
     try:
-        services.console.run(owner, receipt.id)
-        if hasattr(services, "report_access"):
-            services.report_access.check()
+        _report_target(bundle, expected=binding)
+        run_started = True
+        services.console.run(owner, receipt.id, **options)
+        _report_target(bundle, expected=binding)
         execution = services.console.get_owned(owner, receipt.id)
         if execution.status != "succeeded" or not execution.results:
             raise ApiProblem(422, "report_query_failed", "The report query did not complete.")
         result_id = execution.results[0].id
-        page = services.console.page(owner, None, receipt.id, result_id, None)
-        if hasattr(services, "report_access"):
-            services.report_access.check()
+        page = services.console.page(owner, None, receipt.id, result_id, None, **options)
+        _report_target(bundle, expected=binding)
         from schemii.common.ai.results import bounded_page
         page_data = _json(page)
         columns = page_data["columns"]
@@ -315,7 +455,13 @@ def _sample_plan(bundle, model, plan, *, lookup=False):
         if result_id:
             services.console.close_result(owner, None, receipt.id, result_id)
         else:
-            services.console.cancel(owner, None, receipt.id)
+            try:
+                services.console.cancel(owner, None, receipt.id)
+            finally:
+                # The synchronous run may have published a cursor before we
+                # could read its ID. Cancellation alone only interrupts it.
+                if run_started:
+                    services.console.retire_read_target(owner, receipt.id)
 
 
 def _run_parameter_values(bundle, args):
@@ -339,17 +485,37 @@ def _run_parameter_values(bundle, args):
                 **_sample_plan(bundle, model, plan, lookup=True)}
 
 
-def execute_action(bundle, owner, dashboard_id, action):
+def execute_action(bundle, owner, dashboard_id, action, *, expected=None, check_sources=None):
     parsed = _ACTION.validate_python(action)
     if owner != bundle.owner or dashboard_id != bundle.dashboard.id:
         raise ApiProblem(403, "report_access_revoked", "This chat is bound to another dashboard.")
     # A fresh request scoped through prepare_dashboard catches grant and role changes.
     current = authorize(bundle.services, owner, dashboard_id, bundle.request)
+    with discovery_errors():
+        bundle.target.require_current(current.target)
+        if expected is not None:
+            expected.require_current(current.target)
+        # Direct assistant writes and executions also pin the selected report,
+        # even when no conversation inventory preceded the call.
+        if check_sources is None and (parsed.operation == "update_dashboard" or ACTIONS[parsed.operation]["readsRows"]):
+            check_sources = action_guard(bundle, {})
+        if check_sources is not None:
+            current.access.check_contributors = check_sources
+            check_sources()
+        result = _execute(current, owner, dashboard_id, parsed)
+        if parsed.operation == "update_dashboard":
+            # The writer just advanced this revision. The turn records that
+            # exact receipt before checking further actions or delivery.
+            current.access.check_contributors = None
+        _report_target(current, expected=current.binding)
+        return result
+
+
+def _execute(current, owner, dashboard_id, parsed):
     name, args = parsed.operation, parsed.args
     if name == "list_dashboards":
-        return {"dashboards": [{"id": d.id, "name": d.name, "revision": d.revision}
-                               for d in available_dashboards(bundle.request, owner)
-                               if _can_open_dashboard(bundle.services, owner, d.id, bundle.request)]}
+        keys = (d.id for d in available_dashboards(current.request, owner, summary=True))
+        return {"dashboards": _dashboard_inventory(current.services, owner, current.request, keys)}
     if name == "get_dashboard":
         return _dashboard_summary(current, with_fields=True)
     if name == "parameter_values":
@@ -362,7 +528,8 @@ def execute_action(bundle, owner, dashboard_id, action):
         try:
             from .dashboard_routes import validate_dashboard
             validate_dashboard(current.services, owner, args)
-            result = current.services.dashboards.update(owner, dashboard_id, args)
+            result = current.services.dashboards.update(owner, dashboard_id, args,
+                check_sources=current.access.check_contributors)
         except DashboardConflictError as error:
             raise ApiProblem(409, "dashboard_revision_conflict", str(error),
                              details={"currentRevision": error.current_revision}) from error

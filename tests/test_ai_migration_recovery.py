@@ -6,7 +6,9 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
-from schemii.common.admin_config import AdminConfig
+from test_assistant_target_operations import change_generation, database_services, disable
+from schemii.common.api.errors import ApiProblem
+from schemii.common.connections.operations import TargetOperation
 from schemii.schemii.ai import actions
 from schemii.schemii.ai.action_policy import requires_approval, operation_receipt
 from schemii.schemii.ai.models import AiCapabilities
@@ -36,8 +38,8 @@ def recovery():
     migrations.get_plan.return_value = NS(workspace_id=WORKSPACE, review_digest=DIGEST,
         conflicts=[NS(id=CONFLICT, object_path="tables.projects.columns.title", summary="Changed externally")])
     migrations.get_execution.return_value = NS(workspace_id=WORKSPACE)
-    services = NS(admin_config=AdminConfig(), migrations=migrations,
-        designs=NS(get=lambda *_: NS(revision=3)), workspaces=NS(get=lambda *_: NS(revision=1)))
+    services = database_services(OWNER, migrations=migrations,
+        designs=NS(get=lambda *_: NS(revision=3)))
     return NS(repo=repo, chat=chat, turn=turn, migrations=migrations, service=AiService(repo, None, services))
 
 
@@ -48,6 +50,70 @@ def propose(f, name, arguments):
 def execute(f, proposal):
     return f.service.execute(OWNER, f.chat.id, proposal.id, NS(expected_chat_revision=f.chat.revision,
         expected_proposal_revision=proposal.revision, proposal_digest=proposal.digest))
+
+
+@pytest.mark.parametrize("name,arguments,lookup", [
+    ("schemii_get_migration_plan", {"plan_id": PLAN}, "get_plan"),
+    ("schemii_migration_status", {"execution_id": EXECUTION}, "get_execution"),
+])
+@pytest.mark.parametrize("when", ["before", "delivery"])
+@pytest.mark.parametrize("operation", [TargetOperation.AI_READ, TargetOperation.MIGRATION_REVIEW])
+def test_direct_migration_reads_require_current_authority(
+    recovery, monkeypatch, name, arguments, lookup, when, operation
+):
+    f = recovery
+    read = getattr(f.migrations, lookup)
+    read.return_value.model_dump = lambda **_: {"id": "approved"}
+
+    def run():
+        return f.service._read_tool_result(OWNER, f.chat.id, name, arguments, f.turn.id)
+
+    assert run() == {"id": "approved"}
+    read.reset_mock()
+
+    def revoke(*args):
+        disable(monkeypatch, operation)
+        return read.return_value
+
+    if when == "before":
+        revoke()
+    else:
+        read.side_effect = revoke
+    with pytest.raises(ApiProblem) as denied:
+        run()
+    assert denied.value.code == "target_operation_unsupported"
+    assert read.call_count == (0 if when == "before" else 1)
+
+
+@pytest.mark.parametrize("name,arguments,method", [
+    ("schemii_resolve_migration", RESOLVE, "resolve_drift"),
+    ("schemii_reconcile_migration", RECONCILE, "reconcile_execution"),
+])
+@pytest.mark.parametrize("change", ["generation", "review", "ai_read"])
+def test_recovery_forwards_approval_and_withholds_stale_receipt(
+    recovery, monkeypatch, name, arguments, method, change
+):
+    f = recovery
+    disable(monkeypatch, TargetOperation.AI_WRITE)
+    proposal = propose(f, name, arguments)
+
+    def changed(*args, expected, check_turn):
+        assert expected.actor_id == OWNER and expected.product == "schemii"
+        check_turn(None)
+        if change == "generation":
+            change_generation(monkeypatch)
+        else:
+            disable(monkeypatch, TargetOperation.MIGRATION_REVIEW if change == "review" else TargetOperation.AI_READ)
+        return NS(id=EXECUTION, plan_id=PLAN, design_revision=4, baseline_revision=2,
+                  model_dump=lambda **_: {"private": "withheld"})
+
+    getattr(f.migrations, method).side_effect = changed
+    with pytest.raises(ApiProblem) as denied:
+        execute(f, proposal)
+    assert denied.value.code == ("target_changed" if change == "generation" else "target_operation_unsupported")
+    (receipt,) = f.repo.list_operations(OWNER, f.chat.id)
+    assert receipt.status == "failed" and receipt.result_summary is None and receipt.resource_id is None
+    f.migrations.create_execution.assert_not_called()
 
 
 @pytest.mark.parametrize("name,arguments,kind", [

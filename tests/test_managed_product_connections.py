@@ -210,7 +210,6 @@ def test_legacy_human_owned_role_grant_is_stored_but_not_executable():
 
 def managed_export(product, postgres=None):
     from tests.test_console import ConsolePostgresGateway, console_client
-    from schemii.common.postgres.console.models import ConsoleExecutionCreate
     from schemii.schemii.workspaces.models import WorkspaceCreateRecord
 
     api, _ = console_client(postgres or ConsolePostgresGateway())
@@ -228,11 +227,20 @@ def managed_export(product, postgres=None):
                 connection_id=profile.id, allow_authoring=True)])
     service = services.console
     access = services.connections.for_product(product)
+    workspace = None
     if product == "schemii":
         workspace = services.workspaces.create("friend", WorkspaceCreateRecord(
             name="Managed export", connection_id=profile.id,
             connection_owner_id=SCHEMII_CONNECTION_OWNER_ID,
             database="analytics", namespace="public"))
+    receipt = _run_export(service, access, profile, workspace)
+    return api, auth, service, access, profile, receipt, receipt.results[0].id
+
+
+def _run_export(service, access, profile, workspace):
+    from schemii.common.postgres.console.models import ConsoleExecutionCreate
+
+    if workspace is not None:
         receipt = service.reserve("friend", workspace.id, ConsoleExecutionCreate(
             console_id="con_" + "1" * 32, expected_workspace_revision=workspace.revision,
             expected_settings_revision=1, mode="managed_read", statements=["SELECT 1"]))
@@ -243,7 +251,7 @@ def managed_export(product, postgres=None):
     service.run("friend", receipt.id, connection_access=access)
     receipt = service.get_owned("friend", receipt.id)
     assert receipt.status == "succeeded"
-    return api, auth, service, access, profile, receipt, receipt.results[0].id
+    return receipt
 
 
 @pytest.mark.parametrize("product", ["schemii", "schemoo"])
@@ -251,7 +259,7 @@ def test_common_reads_load_one_owned_receipt_and_recheck_access_before_advancing
     from unittest.mock import Mock
     from schemii.common.metadata.models import Principal, get_current_principal
 
-    api, auth, service, _, _, receipt, result_id = managed_export(product)
+    api, auth, service, access, profile, receipt, result_id = managed_export(product)
     api.app.dependency_overrides[get_current_principal] = lambda: Principal(
         user_id="friend", authentication_source="local_prototype")
     repository = service._repository
@@ -274,8 +282,16 @@ def test_common_reads_load_one_owned_receipt_and_recheck_access_before_advancing
         grants = state["roles"]["readers"]["connections"]
         state["roles"]["readers"]["connections"] = []
     assert read(page, 403, cursor=cursor)["error"]["code"] == "console_connection_revoked"
+    assert result_id not in service._transient_results and cursor not in service._result_cursors
     with auth.store.transaction(write=True) as state:
         state["roles"]["readers"]["connections"] = grants
+    assert read(page, 410, cursor=cursor)["error"]["code"] == "console_result_replay_required"
+    workspace = api.app.state.services.workspaces.get("friend", receipt.workspace_id) if receipt.workspace_id else None
+    fresh = _run_export(service, access, profile, workspace)
+    assert fresh.id != receipt.id
+    receipt = fresh
+    page = f"/api/v1/common/query-executions/{fresh.id}/results/{fresh.results[0].id}"
+    cursor = read(page)["nextCursor"]
     assert read(page, cursor=cursor)["rows"] == [[i] for i in range(100, 105)]
     assert read(page, 410, cursor=cursor)["error"]["code"] == "console_result_gone"
 
@@ -292,6 +308,7 @@ def test_csv_export_rechecks_managed_connection_grant_before_reserving_a_lease(p
     from schemii.schemii.console.routes import export_console_result_csv
 
     api, auth, service, access, _, receipt, result_id = managed_export(product)
+    retained = service._transient_results[result_id]
     with auth.store.transaction(write=True) as state:
         state["roles"]["readers"]["connections"] = []
     with pytest.raises((ConsoleServiceError, ApiProblem)) as caught:
@@ -305,7 +322,7 @@ def test_csv_export_rechecks_managed_connection_grant_before_reserving_a_lease(p
             export_result(receipt.id, result_id,
                 SimpleNamespace(app=api.app), SimpleNamespace(user_id="friend"))
     assert caught.value.code == "console_connection_revoked"
-    assert service._transient_results[result_id].active_exports == 0
+    assert retained.active_exports == 0 and result_id not in service._transient_results
 
 
 @pytest.mark.parametrize("product", ["schemii", "schemoo"])
@@ -315,6 +332,7 @@ def test_csv_export_stops_before_next_batch_after_authority_changes(product, cha
     from schemii.common.query_executions.errors import ConsoleServiceError
 
     api, auth, service, access, profile, receipt, result_id = managed_export(product)
+    retained = service._transient_results[result_id]
     stream = service.export_csv("friend", receipt.workspace_id, receipt.id, result_id,
         connection_access=access)
     assert next(stream) == b"value\r\n"
@@ -327,9 +345,9 @@ def test_csv_export_stops_before_next_batch_after_authority_changes(product, cha
     with pytest.raises(ConsoleServiceError) as caught:
         next(stream)
     assert caught.value.code == ("console_target_changed" if change == "revision" else "console_connection_revoked")
-    assert service._transient_results[result_id].active_exports == 0
+    assert retained.active_exports == 0 and result_id not in service._transient_results
     stream.close()
-    assert service._transient_results[result_id].active_exports == 0
+    assert retained.active_exports == 0
 
 
 @pytest.mark.parametrize("product", ["schemii", "schemoo"])
@@ -357,6 +375,7 @@ def test_csv_export_checks_revocation_after_database_fetch_before_emitting_rows(
 
     gateway = RetainedReadGateway()
     _, auth, service, access, _, receipt, result_id = managed_export(product, gateway)
+    retained = service._transient_results[result_id]
     stream = service.export_csv("friend", receipt.workspace_id, receipt.id, result_id,
         connection_access=access)
     assert next(stream) == b"value\r\n"
@@ -370,7 +389,8 @@ def test_csv_export_checks_revocation_after_database_fetch_before_emitting_rows(
     with pytest.raises(ConsoleServiceError) as caught:
         next(stream)
     assert caught.value.code == "console_connection_revoked"
-    assert service._transient_results[result_id].active_exports == 0
+    assert retained.active_exports == 0 and result_id not in service._transient_results
+    assert gateway.sessions[0].closed
     assert not gateway.sessions[0].cancelled.is_set()
     service.close_result("friend", receipt.workspace_id, receipt.id, result_id)
     assert gateway.sessions[0].closed

@@ -1,5 +1,7 @@
 """Shared FastAPI routes for owner-scoped PostgreSQL connections."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
@@ -18,15 +20,22 @@ from .models import (
     PostgresConnectionCreate,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
-    ResolvedPostgresConnection,
 )
+from .operations import AuthorizedTarget, TargetChangedError, TargetOperation
 from .policy import ConnectionTargetForbiddenError
 from .service import ConnectionInUseError, ConnectionService, ProductConnectionAccess
 from .store import (
     ConnectionConflictError,
     ConnectionLimitError,
     ConnectionNotFoundError,
+    WriteCheck,
 )
+
+
+class MutationPrincipal(Principal):
+    """Only trusted adapters can supply a check for the metadata writer."""
+
+    authorize: WriteCheck = Field(exclude=True, repr=False)
 
 
 class ConnectionListResponse(ApiModel):
@@ -92,11 +101,17 @@ def _product_service(request: Request, product: Literal["schemii", "schemoo", "s
     return _service(request).for_product(product)
 
 
-def _backend(request: Request, target: ResolvedPostgresConnection) -> PostgresAdapter:
-    try:
-        return _service(request).backends.resolve(target, request.app.state.services.postgres)
-    except BackendUnavailableError as error:
-        raise ApiProblem(503, "target_backend_unavailable", str(error)) from error
+def _backend(target: AuthorizedTarget) -> PostgresAdapter:
+    """Keep the bound gateway visible to source-derived route inspection."""
+    return target.backend
+
+
+def connection_test_result(target: AuthorizedTarget) -> ConnectionTestResponse:
+    """Return only the public probe fields for either authorized test route."""
+    result = _backend(target).test_connection()
+    return ConnectionTestResponse(
+        ok=result.ok, database=result.database, server_version=result.server_version,
+    )
 
 
 def _not_found(error: ConnectionNotFoundError) -> ApiProblem:
@@ -105,6 +120,23 @@ def _not_found(error: ConnectionNotFoundError) -> ApiProblem:
 
 def _forbidden_target(error: ConnectionTargetForbiddenError) -> ApiProblem:
     return ApiProblem(403, error.code, str(error))
+
+
+@contextmanager
+def discovery_errors() -> Iterator[None]:
+    """Preserve the same non-disclosing errors on all connection probes."""
+    try:
+        yield
+    except BackendUnavailableError as error:
+        raise ApiProblem(503, error.code, str(error)) from error
+    except TargetChangedError as error:
+        raise ApiProblem(409, error.code, str(error)) from error
+    except ConnectionTargetForbiddenError as error:
+        raise _forbidden_target(error) from error
+    except ConnectionNotFoundError as error:
+        raise _not_found(error) from error
+    except PostgresGatewayError as error:
+        raise postgres_api_problem(error) from error
 
 
 @router.get("", response_model=ConnectionListResponse)
@@ -129,9 +161,11 @@ def create_connection(
     """Validate and retain a new owner-scoped PostgreSQL connection profile."""
 
     try:
-        return _service(request).create(principal.user_id, body)
-    except ConnectionTargetForbiddenError as error:
-        raise _forbidden_target(error) from error
+        with discovery_errors():
+            return _service(request).create(
+                principal.user_id, body,
+                authorize=principal.authorize if isinstance(principal, MutationPrincipal) else None,
+            )
     except ConnectionLimitError as error:
         raise ApiProblem(
             409,
@@ -172,11 +206,11 @@ def update_connection(
     """Apply an optimistic revision-checked update to connection metadata."""
 
     try:
-        return _service(request).update(principal.user_id, connection_id, body)
-    except ConnectionTargetForbiddenError as error:
-        raise _forbidden_target(error) from error
-    except ConnectionNotFoundError as error:
-        raise _not_found(error) from error
+        with discovery_errors():
+            return _service(request).update(
+                principal.user_id, connection_id, body,
+                authorize=principal.authorize if isinstance(principal, MutationPrincipal) else None,
+            )
     except ConnectionConflictError as error:
         raise ApiProblem(
             409,
@@ -202,20 +236,11 @@ def test_connection(
 ) -> ConnectionTestResponse:
     """Resolve the stored credential and verify the exact PostgreSQL target."""
 
-    try:
-        with _product_service(request, product).use(principal.user_id, connection_id) as resolved:
-            result = _backend(request, resolved).test_connection()
-    except ConnectionTargetForbiddenError as error:
-        raise _forbidden_target(error) from error
-    except ConnectionNotFoundError as error:
-        raise _not_found(error) from error
-    except PostgresGatewayError as error:
-        raise postgres_api_problem(error) from error
-    return ConnectionTestResponse(
-        ok=result.ok,
-        database=result.database,
-        server_version=result.server_version,
-    )
+    with discovery_errors(), _product_service(request, product).use_operation(
+        principal.user_id, connection_id, TargetOperation.TEST_CONNECTION,
+        request.app.state.services.postgres,
+    ) as target:
+        return connection_test_result(target)
 
 
 @router.get(
@@ -230,18 +255,14 @@ def list_connection_namespaces(
 ) -> ConnectionNamespaceListResponse:
     """List bounded namespaces visible to an owner-scoped connection."""
 
-    try:
-        with _product_service(request, product).use(principal.user_id, connection_id) as resolved:
-            namespaces = _backend(request, resolved).list_namespaces()
-    except ConnectionTargetForbiddenError as error:
-        raise _forbidden_target(error) from error
-    except ConnectionNotFoundError as error:
-        raise _not_found(error) from error
-    except PostgresGatewayError as error:
-        raise postgres_api_problem(error) from error
+    with discovery_errors(), _product_service(request, product).use_operation(
+        principal.user_id, connection_id, TargetOperation.LIST_NAMESPACES,
+        request.app.state.services.postgres,
+    ) as target:
+        namespaces = _backend(target).list_namespaces()
     return ConnectionNamespaceListResponse(
-        connection_id=resolved.id,
-        connection_revision=resolved.revision,
+        connection_id=target.binding.identity.profile_id,
+        connection_revision=target.binding.identity.revision,
         namespaces=[
             PostgresNamespaceSummary(name=item.name, system=item.system)
             for item in namespaces
@@ -298,11 +319,11 @@ def delete_connection(
     """Delete an unused connection when its expected revision still matches."""
 
     try:
-        _service(request).delete(
-            principal.user_id,
-            connection_id,
-            expected_revision,
-        )
+        with discovery_errors():
+            _service(request).delete(
+                principal.user_id, connection_id, expected_revision,
+                authorize=principal.authorize if isinstance(principal, MutationPrincipal) else None,
+            )
     except ConnectionInUseError as error:
         raise ApiProblem(
             409,
@@ -310,8 +331,6 @@ def delete_connection(
             str(error),
             details={"dependencies": error.dependencies},
         ) from error
-    except ConnectionNotFoundError as error:
-        raise _not_found(error) from error
     except ConnectionConflictError as error:
         raise ApiProblem(
             409,

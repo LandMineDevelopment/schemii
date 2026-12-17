@@ -31,9 +31,12 @@ def object_ids(value):
     return set()
 
 
-def action_context(repository, owner, chat_id, byte_budget):
-    proposals = repository.list_proposals(owner, chat_id)
-    operations = {item.proposal_id: item for item in repository.list_operations(owner, chat_id)}
+def action_context(repository, owner, chat_id, byte_budget, *, proposals=None, operations=None):
+    if proposals is None:
+        proposals = repository.list_proposals(owner, chat_id)
+    if operations is None:
+        operations = repository.list_operations(owner, chat_id)
+    operations = {item.proposal_id: item for item in operations}
     entries = []
     used = 0
     for proposal in reversed(proposals):
@@ -44,7 +47,9 @@ def action_context(repository, owner, chat_id, byte_budget):
                  "expiresAt": proposal.expires_at.isoformat(),
                  "successMeaning": EFFECTS[proposal.action_type]}
         # Design actions and SQL drafts are durable intent, not result values.
-        if proposal.action_type in {"design_change", "console_script"}:
+        if getattr(proposal, "source_evidence", ()):
+            entry.pop("summary", None)
+        elif proposal.action_type in {"design_change", "console_script"}:
             entry["action"] = repository.proposal_action(owner, chat_id, proposal.id)
         if operation:
             entry["operation"] = {"id": operation.id, "status": operation.status,

@@ -361,15 +361,24 @@ def test_managed_connection_requires_same_role_product_and_authoring_grant(clien
 
 def test_provisioner_can_bind_authoring_profile_to_product_role(client,app):
     from types import SimpleNamespace
+    from schemii.common.connections.models import PostgresConnectionCreate
+    from schemii.common.connections.service import ConnectionService
+    from schemii.common.connections.store import InMemoryConnectionRepository
+
     bootstrap(client)
-    app.state.services=SimpleNamespace(connections=SimpleNamespace(get=lambda owner, connection: SimpleNamespace(ownership='schemii')))
+    connections = ConnectionService(InMemoryConnectionRepository(), ())
+    connections.set_authority(app.state.auth)
+    profile = connections.create_schemii_owned(PostgresConnectionCreate(
+        name="Organization", host="localhost", database="organization",
+        username="reader", password="test-password"))
+    app.state.services = SimpleNamespace(connections=connections)
     user=client.post('/api/v1/admin/accounts',json=dict(username='analyst',display_name='Analyst',password='analyst-password-123')).json()
     role=client.post('/api/v1/admin/roles',json=dict(
         name='Organization modeling',capabilities=['schemoo:access'],user_ids=[user['id']],
-        connections=[dict(connection_id='pg_organization',owner_id=SCHEMII_CONNECTION_OWNER_ID,allow_authoring=True)],
+        connections=[dict(connection_id=profile.id,owner_id=SCHEMII_CONNECTION_OWNER_ID,allow_authoring=True)],
     ))
     assert role.status_code==201
-    assert app.state.auth.connection_access(user['id'],'pg_organization','schemoo')['role_id']==role.json()['id']
+    assert app.state.auth.connection_access(user['id'],profile.id,'schemoo')['role_id']==role.json()['id']
 
 
 def test_admin_cannot_share_other_users_private_credentials(client,app):

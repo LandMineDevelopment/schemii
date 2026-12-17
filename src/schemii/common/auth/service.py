@@ -21,6 +21,12 @@ DIRECT_ROLE_PREFIX = 'role_personal_'
 PRODUCT_CAPABILITIES = ('schemii:access', 'schemoo:access', 'schemer:access')
 SCHEMER_AUTHOR = 'schemer:author'
 PROVISION_CAPABILITY = 'accounts:provision'
+_CAPABILITIES_QUERY = """
+    SELECT r.capabilities FROM metadata.auth_roles r
+    JOIN metadata.auth_user_roles ur ON ur.role_id=r.id
+    JOIN metadata.auth_accounts a ON a.user_id=ur.user_id
+    WHERE ur.user_id=%s AND NOT a.disabled
+"""
 
 
 def password_hash(password):
@@ -114,9 +120,24 @@ class AuthService:
     def capabilities(self, user_id):
         if not self.enabled: return sorted((*PRODUCT_CAPABILITIES, SCHEMER_AUTHOR, PROVISION_CAPABILITY))
         if self.store.factory:
-            rows=self.store.query('SELECT r.capabilities FROM metadata.auth_roles r JOIN metadata.auth_user_roles ur ON ur.role_id=r.id JOIN metadata.auth_accounts a ON a.user_id=ur.user_id WHERE ur.user_id=%s AND NOT a.disabled',(user_id,))
+            rows=self.store.query(_CAPABILITIES_QUERY, (user_id,))
             return sorted({c for row in rows for c in row['capabilities']})
         return self.store.memory_capabilities(user_id)
+
+    @staticmethod
+    def lock_capability(cursor, user_id, capability):
+        """Hold one qualifying account membership through the caller's write."""
+        cursor.execute(_CAPABILITIES_QUERY + ' AND r.capabilities ? %s LIMIT 1 FOR SHARE',
+                       (user_id, capability))
+        return cursor.fetchone() is not None
+
+    @classmethod
+    def lock_authoring_grant(cls, cursor, user_id, connection_id, product):
+        """Keep one qualifying account, membership, role and managed grant locked."""
+        query, parameters = cls._authoring_grant_query(user_id, product)
+        cursor.execute('SELECT 1' + query + ' AND g.connection_id=%s LIMIT 1 FOR SHARE',
+                       (*parameters, connection_id))
+        return cursor.fetchone() is not None
 
     def connection_access(self, user_id, connection_id, product):
         """Resolve one managed profile whose grant and product rights belong to the same role.

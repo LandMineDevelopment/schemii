@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
+from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.store import ConnectionInUseError
 from schemii.common.postgres.models import build_postgres_catalog
 from schemii.schemii.designs import importer
@@ -28,6 +29,7 @@ from schemii.schemii.workspaces.store import (
     WorkspaceNotFoundError,
     WorkspaceStorageUnavailableError,
 )
+from tests.test_workspace_operations import workspace_connections
 
 
 OWNER_ID = "owner"
@@ -155,9 +157,11 @@ def test_first_baseline_uses_one_import_and_preserves_source_warnings() -> None:
     )
     designs = InMemoryDesignRepository()
     migrations = InMemoryMigrationRepository(designs)
+    access = workspace_connections(OWNER_ID, CONNECTION_ID).for_product("schemii")
+    binding = access.check_operation(OWNER_ID, CONNECTION_ID, TargetOperation.INSPECT_CATALOG)
     service = MigrationService(
         repository=migrations,
-        connection_access=SimpleNamespace(),  # type: ignore[arg-type]
+        connection_access=access,
         postgres=SimpleNamespace(),  # type: ignore[arg-type]
         workspaces=InMemoryWorkspaceRepository(designs=designs),
         designs=designs,
@@ -165,7 +169,7 @@ def test_first_baseline_uses_one_import_and_preserves_source_warnings() -> None:
     with patch.object(
         importer, "validate_design_content", wraps=importer.validate_design_content
     ) as validate:
-        workspace = service.create_import_workspace(OWNER_ID, _request(), 1, source)
+        workspace = service.create_import_workspace(OWNER_ID, _request(), binding, source)
         validate.assert_called_once()
 
     saved = migrations.current_baseline(OWNER_ID, workspace.id)

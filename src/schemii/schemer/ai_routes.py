@@ -2,6 +2,7 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
+from schemii.common.ai.models import AiChatCancellation
 from schemii.common.metadata.models import Principal, get_current_principal
 
 router = APIRouter(prefix="/api/v1/schemer/ai", tags=["schemer-ai"])
@@ -81,8 +82,9 @@ def approval(chat_id: str, body: Approval, request: Request, background_tasks: B
     return value
 
 @router.post("/chats/{chat_id}/cancel")
-def cancel(chat_id: str, request: Request, principal: Principal = Depends(get_current_principal)):
-    return service(request).cancel(principal.user_id, chat_id, request)
+def cancel(chat_id: str, request: Request, principal: Principal = Depends(get_current_principal),
+           body: AiChatCancellation | None = None):
+    return service(request).cancel(principal.user_id, chat_id, request, condition=body)
 
 @router.delete("/chats/{chat_id}", status_code=204)
 def delete(chat_id: str, request: Request, principal: Principal = Depends(get_current_principal)):

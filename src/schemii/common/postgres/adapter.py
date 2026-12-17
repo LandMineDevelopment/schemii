@@ -2,9 +2,13 @@
 
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from typing import ClassVar
 
-from schemii.common.backends import TargetIdentity, TargetResource
-from schemii.common.connections.models import ResolvedPostgresConnection
+from schemii.common.backends import TargetIdentity, TargetOperation, TargetResource
+from schemii.common.connections.models import (
+    PostgresConnectionProfile,
+    ResolvedPostgresConnection,
+)
 
 from .console.execution import ConsoleQueryResult
 from .errors import PostgresDriverUnavailableError
@@ -15,6 +19,33 @@ from .models import PostgresCatalog, PostgresConnectionTestResult, PostgresNames
 class PostgresAdapter:
     """Bound only for the authorized use. The gateway owns all admission limits."""
 
+    profile_type: ClassVar[type] = PostgresConnectionProfile
+    resolved_type: ClassVar[type] = ResolvedPostgresConnection
+    profile_version: ClassVar[int] = 1
+    # New operations require an explicit opt-in, even on PostgreSQL.
+    operations: ClassVar[frozenset[TargetOperation]] = frozenset(
+        {
+            TargetOperation.TEST_CONNECTION,
+            TargetOperation.LIST_NAMESPACES,
+            TargetOperation.INSPECT_CATALOG,
+            TargetOperation.INSPECT_READABLE,
+            TargetOperation.BROWSE_ROWS,
+            TargetOperation.CONSOLE_READ,
+            TargetOperation.EXPLAIN,
+            TargetOperation.RAW_SESSION,
+            TargetOperation.MIGRATION_REVIEW,
+            TargetOperation.MIGRATION_APPLY,
+            TargetOperation.BULK_IMPORT,
+            TargetOperation.CSV_EXPORT,
+            TargetOperation.MODEL_READ,
+            TargetOperation.REPORT_READ,
+            TargetOperation.REPORT_EXPORT,
+            TargetOperation.AI_READ,
+            TargetOperation.AI_WRITE,
+            TargetOperation.ASSIGN_ROLE,
+        }
+    )
+
     def __init__(
         self, target: ResolvedPostgresConnection, gateway: PostgresGateway
     ) -> None:
@@ -23,7 +54,12 @@ class PostgresAdapter:
 
     @property
     def identity(self) -> TargetIdentity:
-        target = self._target
+        return self.identity_for(self._target)
+
+    @staticmethod
+    def identity_for(
+        target: PostgresConnectionProfile | ResolvedPostgresConnection,
+    ) -> TargetIdentity:
         return TargetIdentity(
             resource=TargetResource(
                 "postgresql", (target.host, target.port, target.database)

@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from starlette.requests import ClientDisconnect
 from schemii.common.admin_config import ConsoleResultPolicy
 from schemii.common.api.errors import ApiProblem
+from schemii.common.connections.operations import TargetOperation
 from schemii.schemer import delivery
 from schemii.schemer.delivery import encode
 from schemii.schemer.access import OwnerReportAccess, ReportAccess, ReportConsole
@@ -55,9 +56,10 @@ def viewer_plan(plan):
     return result
 
 
-async def reserve(services, owner, model, tiles):
+async def reserve(services, owner, model, tiles, *, operation):
     return await reserve_read(services.console, owner, model,
-                              [tile["plan"]["sql"] for tile in tiles], protect_result=True)
+                              [tile["plan"]["sql"] for tile in tiles],
+                              protect_result=True, operation=operation)
 
 
 async def _close_result(console, owner, receipt, result, close_attempts):
@@ -111,7 +113,7 @@ def _failure(error, tile_id):
                 "The report stream stopped. Refresh to try again."}
 
 
-async def events(services, owner, model, tiles, errors=(), *, export=False, check=None):
+async def events(services, owner, model, tiles, errors=(), *, export=False):
     """Every yielded batch is bounded; no source lease survives the stream."""
     snapshot_at = datetime.now(timezone.utc).isoformat()
     # The reservation below still needs the original compiled statements.
@@ -128,10 +130,13 @@ async def events(services, owner, model, tiles, errors=(), *, export=False, chec
     total_rows = 0
     failure = None
     try:
-        if check is not None and isinstance(access, OwnerReportAccess):
-            # Bind the author's current connection revision before the first
-            # send can stall. Shared viewers already have a bound ReportAccess.
-            await run_native(check)
+        operation = TargetOperation.REPORT_EXPORT if export else TargetOperation.REPORT_READ
+        if isinstance(access, (OwnerReportAccess, ReportAccess)):
+            if access.operation is not operation or owner != access.actor:
+                raise ApiProblem(403, "report_action_forbidden", "Your role does not allow this report action.")
+            # A direct stream must also match its current grant before the
+            # first frame, even when the sender has not supplied a check.
+            await run_native(_delivery_check(access, owner, model))
         yield {"type": "start", "snapshotAt": snapshot_at, "tiles": visible_tiles,
                "tileErrors": list(errors), "limits": LIMITS}
         if not tiles:
@@ -139,7 +144,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False, chec
             released = True
             yield {"type": "end"}
             return
-        receipt = await reserve(services, owner, model, tiles)
+        receipt = await reserve(services, owner, model, tiles, operation=operation)
         yield {"type": "execution", "executionId": receipt.id}
         pending = asyncio.create_task(run_native(console.run, owner, receipt.id))
         while access is not None and not pending.done():
@@ -346,7 +351,7 @@ async def _csv(source, check, page_bytes):
 
 def response(services, owner, model, tiles, errors=(), *, export=False):
     check = _delivery_check(getattr(services, "report_access", None), owner, model)
-    source = events(services, owner, model, tiles, errors, export=export, check=check)
+    source = events(services, owner, model, tiles, errors, export=export)
     policy = getattr(getattr(services, "admin_config", None), "console_results", None)
     page_bytes = (policy or ConsoleResultPolicy()).page_memory_bytes
     headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}

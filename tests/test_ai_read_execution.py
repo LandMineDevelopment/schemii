@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from schemii.common.admin_config import AdminConfig
+from test_assistant_target_operations import database_services
 from schemii.common.postgres.console.models import ConsoleResultColumn, ConsoleResultPage
 from schemii.schemii.ai.models import AiCapabilities
 from schemii.schemii.ai.repository import InMemoryAiRepository
@@ -32,7 +32,8 @@ class ReadConsole:
     def settings(self, owner):
         return SimpleNamespace(revision=1)
 
-    def reserve(self, owner, workspace, request):
+    def reserve(self, owner, workspace, request, *, expected, approved_sources=None):
+        assert expected.actor_id == owner
         self.requests.append(request)
         return SimpleNamespace(id=f"cex_{len(self.requests):032x}")
 
@@ -62,8 +63,7 @@ def reads():
     turn, _ = repo.create_turn("owner", chat.id, "Compare both", None, 4, 2, 100)
     repo.claim_turn("owner", chat.id, turn.id)
     console = ReadConsole()
-    services = SimpleNamespace(admin_config=AdminConfig(), console=console,
-        workspaces=SimpleNamespace(get=lambda *_: SimpleNamespace(revision=1)),
+    services = database_services("owner", console=console,
         designs=SimpleNamespace(get=lambda *_: SimpleNamespace(revision=0)))
     return SimpleNamespace(repo=repo, chat=chat, turn=turn, console=console,
         service=AiService(repo, None, services))

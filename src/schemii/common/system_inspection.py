@@ -32,18 +32,15 @@ from schemii.common.source_inspection import (
 
 DEVELOPER_SYSTEM_PATH = "/_developer/system"
 _MAX_ROUTES = 256
-# Installed application-state AI components bring the graph above 1,000 objects.
-# Keep the developer map bounded with modest headroom.
-# Include deferred background execution, beyond the response/reservation path.
-_MAX_CALLABLES = 1280
+# The configured PostgreSQL + Pi graph includes deferred background work
+# and uses 1,324 callables, 1,837 objects and 2,561,623 source characters.
+_MAX_CALLABLES = 1328
 _MAX_CALL_DEPTH = 10
 _MAX_CALLS_PER_CALLABLE = 128
 # The authenticated PostgreSQL + Pi composition currently has 98 runtime field
 # bindings. Keep room for that installed graph and modest growth beyond it.
 _MAX_BINDINGS = 128
-# Keep the whole registered application visible as implemented route families grow.
-# This remains a hard bound; it is not a pagination or runtime discovery setting.
-MAX_OBJECTS = 1792
+MAX_OBJECTS = 1856
 _MAX_BINDING_DEPTH = 5
 _MAX_MODELS_PER_ROUTE_ROLE = 32
 _MAX_JOURNEY_NODES = 768
@@ -907,7 +904,7 @@ def build_developer_system_document(
         SourceInspectionLimits(
             object_limit=MAX_OBJECTS,
             source_limit=128_000,
-            total_source_limit=2_560_000,
+            total_source_limit=2_660_000,
         ),
         analysis=analysis,
     )

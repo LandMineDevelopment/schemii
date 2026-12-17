@@ -10,6 +10,7 @@ from schemii.common.auth.service import PROVISIONER_ROLE_ID
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.metadata.models import Principal, get_current_principal
+from .targets import supports_assistant
 from .models import AiStatusResponse
 from .pi import PiError, role_has_instance_scope
 
@@ -149,18 +150,27 @@ def _visible_connections(request, user_id, product, *, authority=None, metadata=
         profiles.extend(access.list(user_id) if metadata is None else
                         access.list_from_snapshot(user_id, auth, metadata))
     if product == "schemer":
-        for grant in auth.dashboard_grants(user_id):
+        # Report-only viewers do not have authoring access. Match the database
+        # and product rights on the granting role before checking the profile.
+        snapshot = auth.read_snapshot() if authority is None else authority
+        for grant in snapshot.dashboard_grants(user_id):
+            role = snapshot.roles.get(grant["role_id"])
+            if not role or "schemer:access" not in role["capabilities"]:
+                continue
             try:
                 connections = services.connections if metadata is None else metadata
                 profile = connections.get(grant["connection_owner_id"], grant["connection_id"])
             except ConnectionNotFoundError:
                 continue
-            profiles.append(profile)
+            if (profile.ownership == "schemii" and profile.owner_id == SCHEMII_CONNECTION_OWNER_ID
+                    and profile.id == grant["connection_id"]):
+                profiles.append(profile)
     return [{"userId": user_id, "product": product,
              "connectionOwnerId": profile.owner_id or user_id,
              "connectionId": profile.id, "ownership": profile.ownership,
              "name": profile.name, "database": profile.database, "username": profile.username}
-            for profile in profiles]
+            for profile in profiles
+            if supports_assistant(services.connections, user_id, product, profile)]
 
 
 def _admin_instance_state(request, provider_id):
@@ -210,8 +220,10 @@ def _validate_role_grant(body, request, *, authority=None, metadata=None):
             profile = connections.get(body.connectionOwnerId, body.connectionId)
         except ConnectionNotFoundError:
             raise ApiProblem(422, "ai_role_scope_invalid", "The managed database is unavailable.") from None
-        if profile.ownership != "schemii":
-            raise ApiProblem(422, "ai_role_scope_invalid", "Role AI grants require a managed database.")
+        if (profile.ownership != "schemii" or profile.owner_id != body.connectionOwnerId
+                or profile.id != body.connectionId or not supports_assistant(
+                    request.app.state.services.connections, body.roleId, body.product, profile)):
+            raise ApiProblem(422, "ai_role_scope_invalid", "The managed database is unavailable.")
 
 
 def _role_grants_state(request, provider_id, *, authority=None, metadata=None):

@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterator
 from cryptography.exceptions import InvalidTag
 from pydantic import SecretStr, ValidationError
 
+from schemii.common.backends import BackendUnavailableError
 from schemii.common.metadata.crypto import CredentialCipher, EncryptedCredential
 from schemii.common.metadata.users import ensure_local_metadata_user
 
@@ -21,12 +22,14 @@ from .models import (
     PostgresConnectionUpdate,
     ResolvedPostgresConnection,
 )
+from .policy import ConnectionTargetForbiddenError
 from .store import (
     MAX_CONNECTIONS_PER_OWNER,
     ConnectionConflictError,
     ConnectionCredentialUnreadableError,
     ConnectionLimitError,
     ConnectionMutationGuard,
+    WriteCheck,
     ConnectionNotFoundError,
     ConnectionRepositoryError,
     ConnectionStorageUnavailableError,
@@ -117,6 +120,7 @@ class PostgresConnectionRepository:
         self,
         owner_id: str,
         request: PostgresConnectionCreate,
+        *, authorize: WriteCheck | None = None,
     ) -> PostgresConnectionProfile:
         request = PostgresConnectionCreate.model_validate(request)
         connection_id = f"pg_{secrets.token_hex(16)}"
@@ -145,6 +149,8 @@ class PostgresConnectionRepository:
                 )
                 if int(cursor.fetchone()["connection_count"]) >= self._max_connections_per_owner:
                     raise ConnectionLimitError(self._max_connections_per_owner)
+                if authorize is not None:
+                    authorize(cursor)
                 # Private writes also work against the common-only 0001 schema.
                 # 0042 defaults ownership to user, 0048 to PostgreSQL v1.
                 cursor.execute(
@@ -179,6 +185,7 @@ class PostgresConnectionRepository:
         owner_id: str,
         connection_id: str,
         request: PostgresConnectionUpdate,
+        *, authorize: WriteCheck | None = None,
     ) -> PostgresConnectionProfile:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
@@ -204,6 +211,8 @@ class PostgresConnectionRepository:
                         "update",
                         changed_fields,
                     )
+                if authorize is not None:
+                    authorize(cursor)
                 cursor.execute(
                     """
                     UPDATE metadata.postgres_connections
@@ -267,7 +276,9 @@ class PostgresConnectionRepository:
                 row["credential_stored"] = cursor.fetchone()["credential_stored"]
                 return self.profile_from_row(row)
 
-    def delete(self, owner_id: str, connection_id: str, expected_revision: int) -> None:
+    def delete(
+        self, owner_id: str, connection_id: str, expected_revision: int, *, authorize: WriteCheck | None = None,
+    ) -> None:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 current = self._select_profile(cursor, owner_id, connection_id, lock=True)
@@ -281,6 +292,8 @@ class PostgresConnectionRepository:
                         "delete",
                         frozenset(),
                     )
+                if authorize is not None:
+                    authorize(cursor)
                 cursor.execute(
                     """
                     DELETE FROM metadata.postgres_connections
@@ -408,7 +421,7 @@ class PostgresConnectionRepository:
         try:
             yield connection
             connection.commit()
-        except ConnectionRepositoryError:
+        except (ConnectionRepositoryError, BackendUnavailableError, ConnectionTargetForbiddenError):
             connection.rollback()
             raise
         except Exception as error:

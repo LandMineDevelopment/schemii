@@ -30,6 +30,7 @@ from .models import (
 from .service import ConsoleService, ConsoleServiceError
 from schemii.common.postgres.query_plans import build_explain_sql
 from schemii.common.postgres.console.execution import ConsoleStatementValidationError
+from schemii.common.postgres.console.models import ReportCancellation
 from schemii.common.query_executions.streaming import QueryExportStreamingResponse
 
 
@@ -294,15 +295,15 @@ def get_console_execution(
 
 @router.delete(
     "/workspaces/{workspace_id}/console/executions/{execution_id}",
-    response_model=ConsoleExecution,
+    response_model=ConsoleExecution | ReportCancellation,
 )
 def cancel_console_execution(
     workspace_id: str,
     execution_id: str,
     request: Request,
     principal: Principal = Depends(get_current_principal),
-) -> ConsoleExecution:
-    """Request cancellation and return the resulting execution receipt."""
+) -> ConsoleExecution | ReportCancellation:
+    """Cancel the owner's execution and include its receipt only while readable."""
     try:
         return _service(request).cancel(principal.user_id, workspace_id, execution_id)
     except ConsoleServiceError as error:

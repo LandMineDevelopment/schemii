@@ -10,9 +10,13 @@ import pytest
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.store import AuthStore
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POOL
-from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.connections.operations import TargetChangedError, TargetOperation
+from schemii.common.connections.service import ConnectionService
+from schemii.common.connections.store import ConnectionNotFoundError, InMemoryConnectionRepository
 from schemii.schemer.access import OwnerReportAccess, prepare_dashboard
 from schemii.schemer.streaming import _delivery_check
+from schemii.schemoo.models import ModelCreate
+from schemii.schemoo.store import PostgresModelRepository
 
 
 @pytest.fixture
@@ -57,7 +61,7 @@ def report(postgres_metadata):
             return nullcontext(db)
 
         services = SimpleNamespace(
-            connections=SimpleNamespace(for_product=lambda _: None),
+            connections=ConnectionService(InMemoryConnectionRepository(), ()),
             console=None,
             model_catalogs=None,
         )
@@ -68,6 +72,26 @@ def report(postgres_metadata):
         )
         access = OwnerReportAccess(services, auth, actor, "report", token)
         yield db, request, access, role, private, managed, reads
+
+
+def test_model_creation_rechecks_the_locked_source_before_insert(report):
+    db, _, access, _, private, _, _ = report
+    actor = access.actor
+    profile = access.get(actor, private)
+    binding = access.services.connections.check_profile_operation(
+        actor, "schemoo", profile, TargetOperation.MODEL_READ
+    )
+    repository = PostgresModelRepository(lambda: nullcontext(db))
+    request = ModelCreate(
+        name="Sales", connection_id=private, database="sales", namespace="public"
+    )
+    # Same database and revision, different physical server after inspection.
+    db.execute(
+        "UPDATE metadata.postgres_connections SET host='other' WHERE id=%s", (private,)
+    )
+    with pytest.raises(TargetChangedError):
+        repository.create(actor, request, check_source=lambda: binding)
+    assert repository.list(actor) == []
 
 
 def test_author_frames_check_current_actor_and_same_role_source(report):
@@ -141,12 +165,17 @@ def test_viewer_opens_exact_granted_source_and_rechecks_export(report):
     )
     assert len(reads) == 3  # owner decision, shared opening, bound recheck
     assert saved.model_id == model and scoped.report_access.profile.id == managed
+    assert scoped.report_access.operation is TargetOperation.REPORT_EXPORT
     assert permissions == {"edit": False, "export": True, "drill": False}
     db.execute(
         "UPDATE metadata.postgres_connections SET host='other' WHERE id=%s", (private,)
     )
     with pytest.raises(ApiProblem, match="must target"):
         prepare_dashboard(request, actor, dashboard)
+    reads.clear()
+    with pytest.raises(ApiProblem, match="must target"):
+        scoped.report_access.check()
+    assert len(reads) == 1
     db.execute(
         "UPDATE metadata.auth_role_dashboards SET can_export=false WHERE role_id=%s",
         (role,),

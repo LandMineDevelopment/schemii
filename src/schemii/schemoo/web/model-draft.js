@@ -1,3 +1,14 @@
+import { splitDraft } from "./model-state.js";
+
+export function modelFromCatalog(name, connectionId, namespace, catalog) {
+  if (connectionId !== catalog.connectionId || namespace !== catalog.namespace || !catalog.sourceToken || !catalog.fingerprint) {
+    throw new Error("The source changed. Choose the connection and schema again.");
+  }
+  return { name, connectionId, namespace,
+    catalogFingerprint: catalog.fingerprint, sourceToken: catalog.sourceToken,
+    ...splitDraft(importedDraft(catalog)) };
+}
+
 // Prototype examples describe model metadata only; every edge still references a live FK.
 export function importedDraft(catalog) {
   const positions = new Map((catalog.positions || []).map(position => [position.name, position]));

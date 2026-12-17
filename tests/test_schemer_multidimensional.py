@@ -16,15 +16,23 @@ DIMENSIONS = [{"table": "people", "column": name} for name in ["name", "id"]]
 MEASURE = {"table": "people", "column": "id", "aggregate": "count"}
 
 
+def result_page(console, columns, rows):
+    def page(owner, workspace, execution, result, cursor, *, connection_access):
+        assert connection_access is console.target["connection_access"]
+        assert connection_access.operation is console.target["operation"]
+        return SimpleNamespace(
+            columns=[ConsoleResultColumn(name=name, data_type=kind) for name, kind in columns],
+            rows=rows, next_cursor=None, truncated=False)
+
+    return page
+
+
 @pytest.fixture
 def multidimensional(request, monkeypatch):
     monkeypatch.setitem(report_fixtures.DEFINITION, "exposedFields", DIMENSIONS)
     client, model, console, fresh = request.getfixturevalue("setup")
-    console.page = lambda *args: SimpleNamespace(
-        columns=[ConsoleResultColumn(name=name, data_type=kind) for name, kind in
-                 [("name", "text"), ("id", "uuid"), ("count", "int8")]],
-        rows=[["Alice", "00000000-0000-0000-0000-000000000001", 2]],
-        next_cursor=None, truncated=False)
+    console.page = result_page(console, [("name", "text"), ("id", "uuid"), ("count", "int8")],
+                               [["Alice", "00000000-0000-0000-0000-000000000001", 2]])
     return client, model, console
 
 
@@ -70,10 +78,8 @@ def test_grouped_tiles_round_trip_plan_stream_export_and_drill(multidimensional,
     assert '"contributors"."field_2" = ' in response.json()["sql"]
     assert "GROUP BY" not in response.json()["sql"]
     drill_sql = response.json()["sql"]
-    console.page = lambda *args: SimpleNamespace(
-        columns=[ConsoleResultColumn(name="name", data_type="text"),
-                 ConsoleResultColumn(name="id", data_type="uuid")],
-        rows=[[None, selected[0]["value"]]], next_cursor=None, truncated=False)
+    console.page = result_page(console, [("name", "text"), ("id", "uuid")],
+                               [[None, selected[0]["value"]]])
     for action in ["executions/stream", "export"]:
         response = client.post(tile_url + "/" + action, json=payload)
         assert response.status_code == 200, response.text

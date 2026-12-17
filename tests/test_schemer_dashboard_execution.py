@@ -6,6 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from schemii.common.connections.operations import TargetOperation
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres.console import ConsoleResultColumn
 from test_schemer_routes import setup
@@ -79,11 +80,6 @@ def planning_source(request, monkeypatch):
         console.receipt.results = [SimpleNamespace(id=f"result-{i}")
                                    for i in range(len(console.target["statements"]))]
     console.run = run
-    original_reserve = console.reserve_read_target
-    def reserve(*args, **kwargs):
-        kwargs.pop("connection_access", None)
-        return original_reserve(*args, **kwargs)
-    console.reserve_read_target = reserve
     services = replace(services, postgres=PsycopgPostgresGateway(connect_factory=factory), console=console)
     route_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services, auth=auth)),
                                     cookies={"schemii_session": "test-viewer-session"})
@@ -268,7 +264,7 @@ def dashboard(setup):
                    "detailFields": [{"table": "people", "column": "name"}], "limit": 3}]})
     assert response.status_code == 201, response.text
     console.runs = []
-    def run(owner, identifier):
+    def run(owner, identifier, *, connection_access=None):
         console.runs.append(identifier)
         console.receipt.results = [SimpleNamespace(id=f"result-{i}") for i in range(len(console.target["statements"]))]
     console.run = run
@@ -414,6 +410,48 @@ def test_cannot_save_dashboard_above_grouped_execution_limit(dashboard):
     assert console.runs == []
 
 
+@pytest.mark.parametrize("outage", ["after_run", "after_page"])
+def test_materialized_receipt_outage_retires_only_its_read(monkeypatch, outage):
+    from threading import Event
+
+    from schemii.common.metadata.models import LOCAL_PROTOTYPE_USER_ID as owner
+    from schemii.common.query_executions.errors import ConsoleServiceError
+    from schemii.schemer.service import _materialize
+    from schemii.schemii.console.repository import ConsoleStorageUnavailableError
+    from test_console import BlockingReadSession, RetainedReadGateway
+    from test_shared_query_executions import setup_target
+
+    api, _, console, args = setup_target()
+    gateway = console._postgres = RetainedReadGateway()
+    peer = console.reserve_read_target(owner, **args)
+    console.run(owner, peer.id)
+    peer_result, = console.get_owned(owner, peer.id).results
+    receipt = console.reserve_read_target(owner, **{**args, "console_id": "con_" + "b" * 32})
+    failure = ConsoleStorageUnavailableError("controlled receipt outage")
+
+    def unavailable(*args):
+        raise failure
+
+    def page(session, index, offset, count):
+        monkeypatch.setattr(console._repository, "get_receipt", unavailable)
+        return ((1,),) * count  # Leave a continuation cursor when materialization stops.
+
+    monkeypatch.setattr(BlockingReadSession, "page", page)
+    if outage == "after_run":
+        monkeypatch.setattr(console._repository, "get_receipt", unavailable)
+    try:
+        with pytest.raises(ConsoleServiceError) as caught:
+            _materialize(console, owner, receipt, {}, 1, Event())
+        assert caught.value.__cause__ is failure
+        assert [session.closed for session in gateway.sessions] == [False, True]
+        assert list(console._active_read_sessions) == [peer.id]
+        assert list(console._transient_results) == [peer_result.id]
+        assert not console._result_cursors
+    finally:
+        console.retire_read_target(owner, peer.id)
+        api.close()
+
+
 def test_cancel_during_group_reservation_releases_protected_execution(monkeypatch):
     import asyncio
     import threading
@@ -424,6 +462,7 @@ def test_cancel_during_group_reservation_releases_protected_execution(monkeypatc
     receipt = SimpleNamespace(id="retained")
     def reserve(*args, **kwargs):
         assert kwargs["protect_result"] is True
+        assert kwargs["operation"] is TargetOperation.REPORT_READ
         entered.set()
         assert released.wait(2)
         return receipt
@@ -436,7 +475,8 @@ def test_cancel_during_group_reservation_releases_protected_execution(monkeypatc
     services = SimpleNamespace(console=console, admin_config=SimpleNamespace(console=SimpleNamespace(maximum_statements_per_run=20)))
     from schemii.schemer.streaming import reserve as reserve_stream
     async def scenario():
-        work = asyncio.create_task(reserve_stream(services, "owner", model, [{"plan": {"sql": "SELECT 1"}}]))
+        work = asyncio.create_task(reserve_stream(services, "owner", model, [{"plan": {"sql": "SELECT 1"}}],
+                                                   operation=TargetOperation.REPORT_READ))
         while not entered.is_set():
             await asyncio.sleep(0.001)
         work.cancel()
@@ -454,6 +494,7 @@ def test_native_form_export_streams_fresh_full_csv(dashboard):
     assert response.headers["content-type"].startswith("text/csv")
     assert response.headers["x-schemer-snapshot"] == "fresh"
     assert "attachment" in response.headers["content-disposition"]
+    assert console.target["operation"] is TargetOperation.REPORT_EXPORT
     assert "People.name" in response.text.splitlines()[0]
     assert response.text.splitlines()[1:] == ["A", "B", "C", "D"]
     assert console.closed == ["result-0"]
@@ -552,13 +593,13 @@ def test_author_source_stays_bound_through_fetch_and_delivery(planning_source, m
     from schemii.schemer.streaming import response
 
     source = planning_source
-    _, scoped, _ = prepare_dashboard(source.request, "viewer", source.dashboard.id)
+    _, scoped, _ = prepare_dashboard(source.request, "viewer", source.dashboard.id, export=change == "between_chunks")
     console, plan = source.console, {"sql": "SELECT 1"}
     fetching, resume = Event(), Event()
     page, cancel, close = console.page, console.cancel, console.close_result
 
-    def fetch(*args):
-        result = page(*args)
+    def fetch(*args, **kwargs):
+        result = page(*args, **kwargs)
         if change in {"blocked", "revision"}:
             fetching.set()
             assert resume.wait(2)

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.operations import TargetChangedError, TargetOperation
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.schemoo.store import ModelNotFoundError
@@ -60,60 +61,112 @@ def report_grant(auth, actor, token, dashboard_id, *, export=False, drill=False,
     return row
 
 
-class ReportAccess:
-    def __init__(self, services, auth, actor, grant, dashboard, model_id, profile, session_token=None):
+def _changed():
+    return ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
+
+
+def _forbidden():
+    return ApiProblem(403, "report_source_forbidden", "This report cannot use that database connection.")
+
+
+class _ReportTarget:
+    """One report request. Never retain a resolved connection or authorize by binding alone."""
+
+    product = "schemer"
+    # Only the assistant sets this on the fresh access for one action.
+    # Console reuses that access after claim and before each statement.
+    check_contributors = None
+
+    def _bind(self, profile, operation, expected=None):
+        if operation not in (self.operation, TargetOperation.INSPECT_CATALOG,
+                             TargetOperation.INSPECT_READABLE, TargetOperation.AI_READ):
+            raise _forbidden()
+        check = self.services.connections.check_profile_operation
+        try:
+            binding = check(self.actor, self.product, profile, self.operation, expected=self.binding)
+            if operation is not self.operation:
+                check(self.actor, self.product, profile, operation, expected=binding)
+            if expected is not None:
+                expected.require_current(binding)
+            if self.check_contributors is not None:
+                check(self.actor, self.product, profile, TargetOperation.AI_READ, expected=binding)
+                self.check_contributors()
+        except TargetChangedError as error:
+            raise _changed() from error
+        if self.binding is None:
+            self.binding = binding
+            self.connection_owner_id = binding.identity.owner_id
+        return binding
+
+    @contextmanager
+    def use_operation(self, actor, connection_id, operation, gateway, *, expected=None):
+        def check():
+            return self.check_operation(actor, connection_id, operation, expected=expected)
+
+        try:
+            with self.services.connections.use_checked_operation(check, operation, gateway) as target:
+                yield target
+        except TargetChangedError as error:
+            raise _changed() from error
+
+    @contextmanager
+    def use(self, actor, connection_id):
+        with self.use_operation(actor, connection_id, self.operation, self.services.postgres) as target:
+            yield target.connection
+
+
+class ReportAccess(_ReportTarget):
+    def __init__(self, services, auth, actor, grant, dashboard, profile, source, session_token=None, *, export=False):
         self.services, self.auth, self.actor = services, auth, actor
         self.grant = {key: grant[key] for key in ("role_id", "owner_id", "dashboard_id", "connection_owner_id",
                                                    "connection_id", "can_export", "can_drill")}
-        self.dashboard, self.model_id, self.profile = dashboard, model_id, profile
+        self.dashboard, self.model_id, self.profile = dashboard, dashboard.model_id, profile
         self.session_token = session_token
         self.resource_id = dashboard.id
-        self.connection_owner_id = grant["connection_owner_id"]
+        self.operation = TargetOperation.REPORT_EXPORT if export else TargetOperation.REPORT_READ
+        if export and not self.grant["can_export"]:
+            raise _forbidden()
+        self.binding = None
+        self.source = self._compare_source(profile, source, self.operation)
+
+    def _compare_source(self, profile, source, operation, expected=None):
+        if (self.grant["connection_owner_id"] != SCHEMII_CONNECTION_OWNER_ID
+                or profile.ownership != "schemii" or profile.owner_id != self.grant["connection_owner_id"]
+                or profile.id != self.grant["connection_id"]):
+            raise ApiProblem(403, "report_access_revoked", "The role no longer has a Schemii-owned database connection.")
+        binding = self._bind(profile, operation, expected)
+        original = self.services.connections.target_identity(source)
+        if original.resource != binding.identity.resource:
+            raise ApiProblem(409, "report_source_mismatch", "The assigned connection must target the report's database server and database.")
+        return original
 
     def check(self):
-        row = report_grant(self.auth, self.actor, self.session_token, self.resource_id, bound=self.grant)
-        if self.auth.store.factory:
-            if row["profile_revision"] is None:
-                raise ConnectionNotFoundError("PostgreSQL connection was not found")
-            managed = row["ownership"] == "schemii"
-            revision = row["profile_revision"]
-        else:
-            current = self.services.connections.get(self.connection_owner_id, self.grant["connection_id"])
-            managed = (current.ownership == "schemii" and current.owner_id == self.connection_owner_id
-                       and current.id == self.grant["connection_id"])
-            revision = current.revision
-        if not managed or self.connection_owner_id != SCHEMII_CONNECTION_OWNER_ID:
-            raise ApiProblem(403, "report_access_revoked", "The role no longer has a Schemii-owned database connection.")
-        if revision != self.profile.revision:
-            raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
+        self.check_operation(self.actor, self.profile.id, self.operation)
+
+    def check_operation(self, actor, connection_id, operation, *, expected=None):
+        if actor != self.actor or connection_id != self.profile.id:
+            raise _forbidden()
+        row = report_grant(self.auth, actor, self.session_token, self.resource_id, bound=self.grant)
         if self.auth.store.factory:
             dashboard_revision = row["dashboard_revision"]
             if dashboard_revision is None:
                 raise DashboardNotFoundError("Dashboard was not found")
+            profile, source = _decision_profiles(row)
+            if row["model_id"] != self.model_id:
+                raise _changed()
         else:
             dashboard_revision = self.services.dashboards.revision(self.grant["owner_id"], self.resource_id)
+            profile = self.services.connections.get(self.connection_owner_id, connection_id)
+            source = self.services.connections.get(self.source.owner_id, self.source.profile_id)
         if dashboard_revision != self.dashboard.revision:
             raise ApiProblem(409, "dashboard_revision_conflict", "The dashboard changed. Reload the report.")
-
-    def _validate(self, actor, connection_id):
-        if actor != self.actor or connection_id != self.profile.id:
-            raise ApiProblem(403, "report_source_forbidden", "This report cannot use that database connection.")
-        self.check()
+        if self._compare_source(profile, source, operation, expected) != self.source:
+            raise _changed()
+        return self.binding
 
     def get(self, actor, connection_id):
-        self._validate(actor, connection_id)
+        self.check_operation(actor, connection_id, self.operation)
         return self.profile
-
-    @contextmanager
-    def use(self, actor, connection_id):
-        self._validate(actor, connection_id)
-        with self.services.connections.use(self.grant["connection_owner_id"], connection_id) as target:
-            # Viewers use the report's same-role grants, independent of authoring.
-            self._validate(actor, connection_id)
-            if (target.id != connection_id or target.owner_id != self.connection_owner_id
-                    or target.ownership != "schemii" or target.revision != self.profile.revision):
-                raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
-            yield target
 
 
 class ReportModels:
@@ -126,6 +179,9 @@ class ReportModels:
         if actor != access.actor or model_id != access.model_id:
             raise ModelNotFoundError("The model was not found")
         current = access.services.models.get(access.grant["owner_id"], model_id)
+        if ((current.connection_owner_id or current.owner_id) != access.source.owner_id
+                or current.connection_id != access.source.profile_id or current.database != access.profile.database):
+            raise _changed()
         return current.model_copy(update={
             "connection_id": access.profile.id,
             "connection_owner_id": access.connection_owner_id,
@@ -136,15 +192,28 @@ class ReportConsole:
     def __init__(self, console, access):
         self.console, self.access = console, access
 
-    def reserve_read_target(self, owner, **kwargs):
-        if isinstance(self.access, OwnerReportAccess):
-            self.access.check_source(owner, kwargs["connection_id"], kwargs["database"])
-        else:
-            self.access.check()
-        self.access.auth.audit(owner, "report.execute", f"{self.access.resource_id}:{kwargs.get('connection_id', '')}")
-        return self.console.reserve_read_target(owner, connection_access=self.access, **kwargs)
+    def _validate(self, owner, connection_access):
+        if owner != self.access.actor or (connection_access is not None and connection_access is not self.access):
+            raise _forbidden()
 
-    def run(self, owner, execution_id):
+    def reserve_read_target(self, owner, *, connection_access=None, operation=None, expected=None, **kwargs):
+        self._validate(owner, connection_access)
+        if operation is not None and operation is not self.access.operation:
+            raise _forbidden()
+        connection_id = kwargs["connection_id"]
+        if isinstance(self.access, OwnerReportAccess):
+            binding = self.access.check_source(owner, connection_id, kwargs["database"], expected=expected)
+        else:
+            binding = self.access.check_operation(owner, connection_id, self.access.operation, expected=expected)
+            if kwargs["database"] != self.access.profile.database:
+                raise _changed()
+        if self.access.auth is not None:
+            self.access.auth.audit(owner, "report.execute", f"{self.access.resource_id}:{connection_id}")
+        return self.console.reserve_read_target(owner, connection_access=self.access,
+            operation=self.access.operation, expected=binding, **kwargs)
+
+    def run(self, owner, execution_id, *, connection_access=None):
+        self._validate(owner, connection_access)
         try:
             self.access.check()
         except Exception:
@@ -153,9 +222,10 @@ class ReportConsole:
             raise
         return self.console.run(owner, execution_id, connection_access=self.access)
 
-    def page(self, *args, **kwargs):
+    def page(self, owner, *args, connection_access=None, **kwargs):
+        self._validate(owner, connection_access)
         self.access.check()
-        result = self.console.page(*args, **kwargs)
+        result = self.console.page(owner, *args, connection_access=self.access, **kwargs)
         self.access.check()
         return result
 
@@ -183,14 +253,14 @@ def _postgres_store(auth):
     return store if store is not None and store.factory else None
 
 
-def _owned_dashboard(services, auth, actor, token, dashboard_id):
+def _owned_dashboard(services, auth, actor, token, dashboard_id, *, export):
     store = _postgres_store(auth)
     if store is not None:
         row = read_owned_dashboard(store, actor, token, dashboard_id)
         if row is None:
             return None
         dashboard = Dashboard.model_validate(row)
-        access = OwnerReportAccess(services, auth, actor, dashboard_id, token)
+        access = OwnerReportAccess(services, auth, actor, dashboard_id, token, export=export)
         return dashboard, _scope(services, access)
 
     try:
@@ -199,46 +269,48 @@ def _owned_dashboard(services, auth, actor, token, dashboard_id):
         if auth is None:
             raise
         return None
-    if auth is None:
-        return dashboard, services
-    if {"schemer:access", "schemer:author"}.issubset(auth.capabilities(actor)):
-        access = OwnerReportAccess(services, auth, actor, dashboard_id, token)
+    if auth is None or {"schemer:access", "schemer:author"}.issubset(auth.capabilities(actor)):
+        access = OwnerReportAccess(services, auth, actor, dashboard_id, token, export=export)
         access.check()
         return dashboard, _scope(services, access)
     return None
 
 
+def _decision_profiles(row):
+    if row["model_id"] is None:
+        raise ModelNotFoundError("Semantic model was not found")
+    if row["profile"] is None or row["source"] is None:
+        raise ConnectionNotFoundError("PostgreSQL connection was not found")
+    profile = PostgresConnectionRepository.profile_from_row(
+        dict(row["profile"], credential_stored=row.get("credential_stored", False)))
+    source = PostgresConnectionRepository.profile_from_row(dict(row["source"], credential_stored=False))
+    if source.database != row["model_database"]:
+        raise _changed()
+    return profile, source
+
+
 def _shared_source(services, auth, grant):
+    if grant["connection_owner_id"] != SCHEMII_CONNECTION_OWNER_ID:
+        raise ApiProblem(403, "report_access_revoked", "The role no longer has a Schemii-owned database connection.")
     if auth.store.factory:
         if grant["dashboard"] is None:
             raise DashboardNotFoundError("Dashboard was not found")
-        if grant["model_id"] is None:
-            raise ModelNotFoundError("Semantic model was not found")
-        if grant["profile"] is None or grant["host"] is None:
-            raise ConnectionNotFoundError("PostgreSQL connection was not found")
         dashboard = Dashboard.model_validate(grant["dashboard"])
-        profile = PostgresConnectionRepository.profile_from_row(
-            dict(grant["profile"], credential_stored=grant["credential_stored"])
-        )
-        endpoint = grant["host"], grant["port"], grant["database_name"]
+        profile, source = _decision_profiles(grant)
     else:
         dashboard = services.dashboards.get(grant["owner_id"], grant["dashboard_id"])
         model = services.models.get(grant["owner_id"], dashboard.model_id)
         source = services.connections.get(model.connection_owner_id or grant["owner_id"], model.connection_id)
         profile = services.connections.get(grant["connection_owner_id"], grant["connection_id"])
-        endpoint = source.host, source.port, source.database
-    if (profile.ownership != "schemii" or profile.owner_id != grant["connection_owner_id"]
-            or profile.id != grant["connection_id"]):
-        raise ApiProblem(403, "report_access_revoked", "The role no longer has a Schemii-owned database connection.")
-    if endpoint != (profile.host, profile.port, profile.database):
-        raise ApiProblem(409, "report_source_mismatch", "The assigned connection must target the report's database server and database.")
-    return dashboard, profile
+        if source.database != model.database:
+            raise _changed()
+    return dashboard, profile, source
 
 
 def _scope(services, access):
     scoped = SimpleNamespace(**vars(services))
     scoped.connections = access
-    scoped.console = ReportConsole(services.console, access)
+    scoped.console = ReportConsole(services.console, access) if services.console is not None else None
     scoped.report_access = access
     return scoped
 
@@ -246,13 +318,13 @@ def _scope(services, access):
 def prepare_dashboard(request, actor, dashboard_id, *, export=False, drill=False):
     services, auth = request.app.state.services, _enabled(request)
     token = getattr(request, "cookies", {}).get("schemii_session")
-    owned = _owned_dashboard(services, auth, actor, token, dashboard_id)
+    owned = _owned_dashboard(services, auth, actor, token, dashboard_id, export=export)
     if owned is not None:
         dashboard, scoped = owned
         return dashboard, scoped, {"edit": True, "export": True, "drill": True}
     grant = report_grant(auth, actor, token, dashboard_id, export=export, drill=drill, opening=True)
-    dashboard, profile = _shared_source(services, auth, grant)
-    access = ReportAccess(services, auth, actor, grant, dashboard, dashboard.model_id, profile, token)
+    dashboard, profile, source = _shared_source(services, auth, grant)
+    access = ReportAccess(services, auth, actor, grant, dashboard, profile, source, token, export=export)
     access.check()
     scoped = _scope(services, access)
     scoped.models = ReportModels(access)
@@ -260,18 +332,21 @@ def prepare_dashboard(request, actor, dashboard_id, *, export=False, drill=False
     return dashboard, scoped, {"edit": False, "export": grant["can_export"], "drill": grant["can_drill"]}
 
 
-class OwnerReportAccess:
-    def __init__(self, services, auth, actor, resource_id, token):
+class OwnerReportAccess(_ReportTarget):
+    def __init__(self, services, auth, actor, resource_id, token, *, export=False):
         self.services, self.auth, self.actor = services, auth, actor
         self.resource_id, self.token = resource_id, token
         self.connection_owner_id = actor
         self.connections = services.connections.for_product("schemer")
         self.store = _postgres_store(auth)
-        self._source = None
+        self.binding = None
+        self.operation = TargetOperation.REPORT_EXPORT if export else TargetOperation.REPORT_READ
 
     def _authorize(self, actor, connection_id=None, *, identity_only=False):
         if actor != self.actor:
             raise ApiProblem(403, "report_source_forbidden", "This connection belongs to another account.")
+        if self.auth is None:
+            return None
         if self.store is not None:
             row = read_author(self.store, actor, self.token, connection_id, identity_only=identity_only)
             if row is not None:
@@ -287,62 +362,41 @@ class OwnerReportAccess:
                 return None
         raise ApiProblem(403, "report_access_revoked", "Your report access has been removed. Sign in again or contact an administrator.")
 
-    def _bind(self, connection_id, owner, database, revision):
-        # One request, one source. Pin identity before starting any workers,
-        # never the authorization decision or a live connection.
-        identity = (connection_id, owner, database, revision)
-        if self._source is None:
-            self._source = identity
-            self.connection_owner_id = owner
-        elif self._source != identity:
-            raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
-
     def check(self):
-        if self._source is None:
+        if self.binding is None:
             self._authorize(self.actor)
         else:
-            self.check_source(self.actor, self._source[0])
+            self.check_source(self.actor, self.binding.identity.profile_id)
+
+    def _profile(self, actor, connection_id, *, identity_only=False):
+        row = self._authorize(actor, connection_id, identity_only=identity_only)
+        return (PostgresConnectionRepository.profile_from_row(row) if row is not None
+                else self.connections.get(actor, connection_id))
 
     def get(self, actor, connection_id):
-        row = self._authorize(actor, connection_id)
-        profile = (PostgresConnectionRepository.profile_from_row(row) if row is not None
-                   else self.connections.get(actor, connection_id))
-        self._bind(connection_id, profile.owner_id or actor, profile.database, profile.revision)
+        profile = self._profile(actor, connection_id)
+        self._bind(profile, self.operation)
         return profile
 
-    def check_source(self, actor, connection_id, database=None, owner_id=None):
+    def check_operation(self, actor, connection_id, operation, *, expected=None):
+        return self._bind(self._current_profile(actor, connection_id), operation, expected)
+
+    def _current_profile(self, actor, connection_id):
         try:
-            row = self._authorize(actor, connection_id, identity_only=True)
-            if row is not None:
-                owner, name, revision = row["owner_id"], row["database_name"], row["revision"]
-            else:
-                profile = self.connections.get(actor, connection_id)
-                owner, name, revision = profile.owner_id or actor, profile.database, profile.revision
+            return self._profile(actor, connection_id, identity_only=True)
         except ConnectionNotFoundError as error:
             raise ApiProblem(403, "report_access_revoked", "Your report access has been removed.") from error
-        if (owner_id is not None and owner != owner_id) or (database is not None and name != database):
-            raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
-        self._bind(connection_id, owner, name, revision)
 
-    @contextmanager
-    def use(self, actor, connection_id):
-        profile = self.get(actor, connection_id)
-        # The owner's lock can block. Resolve under it, then recheck the
-        # session, same-role grant and current private-first identity together.
-        owner = profile.owner_id or actor
-        with self.services.connections.use(owner, connection_id) as target:
-            self.check()
-            if (target.id != connection_id or target.owner_id != owner
-                    or target.ownership != profile.ownership or target.database != profile.database
-                    or target.revision != profile.revision):
-                raise ApiProblem(409, "report_connection_changed", "The report connection changed. Reload the report.")
-            yield target
+    def check_source(self, actor, connection_id, database=None, owner_id=None, *, expected=None):
+        profile = self._current_profile(actor, connection_id)
+        if (owner_id is not None and profile.owner_id != owner_id) or (database is not None and profile.database != database):
+            raise _changed()
+        return self._bind(profile, self.operation, expected)
 
 
-def owned_report_services(request, actor, resource_id):
+def owned_report_services(request, actor, resource_id, *, export=False):
     services, auth = request.app.state.services, _enabled(request)
-    if auth is None:
-        return services
-    access = OwnerReportAccess(services, auth, actor, resource_id, request.cookies.get('schemii_session'))
+    token = getattr(request, "cookies", {}).get("schemii_session")
+    access = OwnerReportAccess(services, auth, actor, resource_id, token, export=export)
     access.check()
     return _scope(services, access)

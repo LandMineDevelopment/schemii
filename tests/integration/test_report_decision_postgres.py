@@ -1,6 +1,6 @@
 """One current metadata row per shared dashboard check."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from types import SimpleNamespace
 from uuid import uuid4
@@ -10,12 +10,16 @@ import pytest
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.store import AuthStore
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POOL
-from schemii.schemer.access import ReportAccess, report_grant
+from schemii.common.connections.service import ConnectionService
+from schemii.common.connections.store import InMemoryConnectionRepository
+from schemii.schemer.access import ReportAccess, _shared_source, report_grant
+from schemii.schemer.dashboard_store import PostgresDashboardRepository
+from schemii.schemer.report_decision import inventory_decision
 
 
-def test_bound_grant_checks_one_row_and_all_matching_roles(postgres_metadata):
+@contextmanager
+def _viewer(postgres_metadata):
     actor, role, other, token = (uuid4().hex for _ in range(4))
-    dashboard = "dashboard_" + uuid4().hex
     with (
         postgres_metadata.connection_factory() as db,
         db.transaction(force_rollback=True),
@@ -39,10 +43,17 @@ def test_bound_grant_checks_one_row_and_all_matching_roles(postgres_metadata):
             db.execute(
                 "INSERT INTO metadata.auth_user_roles VALUES (%s,%s)", (actor, name)
             )
+        yield db, actor, role, other, token
+
+
+def test_bound_grant_checks_one_row_and_all_matching_roles(postgres_metadata):
+    dashboard = "dashboard_" + uuid4().hex
+    model = "model_" + uuid4().hex
+    with _viewer(postgres_metadata) as (db, actor, role, other, token):
         db.execute(
             """INSERT INTO schemer.dashboards(id,owner_id,name,model_id,model_revision)
                    VALUES (%s,%s,'Sales',%s,1)""",
-            (dashboard, actor, "model_" + uuid4().hex),
+            (dashboard, actor, model),
         )
         store = AuthStore(lambda: nullcontext(db))
         auth = SimpleNamespace(store=store)
@@ -79,16 +90,24 @@ def test_bound_grant_checks_one_row_and_all_matching_roles(postgres_metadata):
                 ),
             )
             if index == 0:
-                grant = report_grant(auth, actor, token, dashboard, export=True)
+                db.execute(
+                    """INSERT INTO schemoo.models
+                    (id,owner_id,connection_owner_id,connection_id,database,namespace,name,definition,layout,explore)
+                    VALUES (%s,%s,%s,%s,'sales','public','Sales','{}','{}','{}')""",
+                    (model, actor, POOL, profile),
+                )
+                services = SimpleNamespace(
+                    connections=ConnectionService(InMemoryConnectionRepository(), ())
+                )
+                grant = report_grant(auth, actor, token, dashboard, export=True, opening=True)
                 access = ReportAccess(
-                    None,
+                    services,
                     auth,
                     actor,
                     grant,
-                    SimpleNamespace(id=dashboard, revision=1),
-                    None,
-                    SimpleNamespace(id=profile, revision=1),
+                    *_shared_source(services, auth, grant),
                     token,
+                    export=True,
                 )
             if index in (0, 24):
                 reads.clear()
@@ -118,3 +137,96 @@ def test_bound_grant_checks_one_row_and_all_matching_roles(postgres_metadata):
         with pytest.raises(ApiProblem) as error:
             access.check()
         assert error.value.code == "report_access_revoked"
+
+
+def test_disclosed_dashboards_share_one_current_grant_decision(postgres_metadata):
+    publisher = uuid4().hex
+    profile, unrelated = ("pg_" + uuid4().hex for _ in range(2))
+    first, second, third, hidden = ("dashboard_" + uuid4().hex for _ in range(4))
+    with _viewer(postgres_metadata) as (db, actor, role, other, token):
+        db.execute(
+            "INSERT INTO metadata.users(id,display_name) VALUES (%s,'Publisher')",
+            (publisher,),
+        )
+        for key in (profile, unrelated):
+            db.execute(
+                """INSERT INTO metadata.postgres_connections
+                (id,owner_id,ownership,name,host,port,database_name,username,ssl_mode,connect_timeout)
+                VALUES (%s,%s,'schemii',%s,'db',5432,'sales','reader','require',5)""",
+                (key, POOL, key),
+            )
+            for member in (role, other):
+                db.execute(
+                    "INSERT INTO metadata.auth_role_connections VALUES (%s,%s,%s,true)",
+                    (member, key, POOL),
+                )
+
+        def assign(member, key, source=profile):
+            db.execute(
+                "INSERT INTO metadata.auth_role_dashboards VALUES (%s,%s,%s,%s,%s,false,true)",
+                (member, key, publisher, source, POOL),
+            )
+            return dict(
+                role_id=member,
+                dashboard_id=key,
+                owner_id=publisher,
+                connection_id=source,
+                connection_owner_id=POOL,
+                can_export=False,
+                can_drill=True,
+            )
+
+        shared = {
+            first: assign(role, first),
+            second: assign(other, second),
+            third: assign(role, third),
+        }
+        assign(other, first)  # Equally privileged, but not the bound role.
+        assign(role, hidden, unrelated)
+        owned = {"private": (actor, "private-source"), "managed": (POOL, profile)}
+        store = AuthStore(lambda: nullcontext(db))
+        auth = SimpleNamespace(enabled=True, store=store)
+        query, reads = store.query, []
+
+        def counted(sql, params):
+            rows = query(sql, params)
+            reads.append(len(rows))
+            assert len(rows[0]["roles"]) <= 2
+            assert hidden not in str(rows) and unrelated not in str(rows)
+            return rows
+
+        store.query = counted
+
+        services = SimpleNamespace(dashboards=PostgresDashboardRepository(store.factory))
+
+        def current():
+            reads.clear()
+            result, _ = inventory_decision(services, auth, actor, token, owned, shared)
+            assert reads == [1]
+            return result
+
+        assert current() == {first, second, third}
+        db.execute(
+            "DELETE FROM metadata.auth_role_dashboards WHERE role_id=%s AND dashboard_id=%s",
+            (role, first),
+        )
+        assert current() == {second, third}
+        db.execute(
+            """UPDATE metadata.auth_roles SET capabilities='["schemer:author"]' WHERE id=%s""",
+            (other,),
+        )
+        # Split access and author rights work only for a private source.
+        assert current() == {third, "private"}
+        db.execute(
+            """UPDATE metadata.auth_roles SET capabilities='["schemer:access","schemer:author"]'
+               WHERE id=%s""",
+            (other,),
+        )
+        assert current() == {second, third, "private", "managed"}
+        db.execute(
+            "DELETE FROM metadata.auth_role_connections WHERE role_id=%s AND connection_id=%s",
+            (role, profile),
+        )
+        assert current() == {second, "private", "managed"}
+        db.execute("DELETE FROM metadata.auth_sessions WHERE user_id=%s", (actor,))
+        assert not current()

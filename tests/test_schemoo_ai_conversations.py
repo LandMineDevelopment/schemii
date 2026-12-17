@@ -64,6 +64,10 @@ class Adapter:
         self.executed = []
         self.failure = None
 
+    def target_binding(self, services, owner, model_id, source_connection_id, action=None):
+        # This standalone conversation adapter has no database operations.
+        return None
+
     def context(self, services, owner, model_id):
         if owner != "alice" or model_id != MODEL:
             raise ApiProblem(404, "model_not_found", "Model not found")
@@ -511,9 +515,9 @@ class CurrentAuthorityTurn:
         self.revoked, self.writes, self.requests, self.client_calls = False, [], [], []
         original = self.services.models.update_explore
 
-        def update(owner, model_id, body):
+        def update(owner, model_id, body, *, approval=None):
             after_revocation = self.revoked
-            value = original(owner, model_id, body)
+            value = original(owner, model_id, body, approval=approval)
             self.writes.append({"afterRevocation": after_revocation, "revision": value.explore_revision})
             if boundary == "between_actions" and len(self.writes) == 1:
                 self.revoke()

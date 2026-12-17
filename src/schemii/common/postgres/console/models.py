@@ -93,6 +93,13 @@ class ConsoleExecution(ApiModel):
     updated_at: datetime
 
 
+class ReportCancellation(ApiModel):
+    """A cancellation acknowledgement without the protected receipt or result metadata."""
+
+    id: str
+    status: ConsoleExecutionStatus
+
+
 class ConsoleResultPage(ApiModel):
     """Single-advance result page retained from the original execution snapshot."""
 

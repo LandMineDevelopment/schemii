@@ -1,12 +1,12 @@
 """Saved rules, owner identity, schema drift and shared execution API contracts."""
 
-from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 from schemii.main import create_app, create_services
+from schemii.common.connections.operations import TargetOperation
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemoo.catalog import ModelCatalogs, initial_positions
 
@@ -23,7 +23,7 @@ def setup():
     services = create_services()
     catalog = deepcopy(CATALOG)
     calls = []
-    def get(services, owner, connection_id, namespace, fresh=False, expected_profile=None):
+    def get(services, owner, connection_id, namespace, fresh=False, expected_profile=None, expected=None):
         profile = services.connections.get(owner, connection_id)
         calls.append(fresh)
         return {**deepcopy(catalog), "connectionId": connection_id, "database": profile.database,
@@ -354,15 +354,22 @@ def test_execution_recompiles_fresh_and_uses_direct_shared_read(setup):
     assert response.json()["executionUrl"] == "/api/v1/common/query-executions/exec_test"
     assert calls[-1] is True
     assert reservations[0][1]["statements"] == [response.json()["plan"]["sql"]]
+    assert reservations[0][1]["operation"] is TargetOperation.MODEL_READ
+    expected = reservations[0][1]["expected"]
+    assert (expected.actor_id, expected.product, expected.identity.profile_id) == (
+        model["ownerId"], "schemoo", model["connectionId"])
     assert "workspace_id" not in reservations[0][1]
 
 
 def test_catalog_cache_is_identity_bound_and_refreshes_execution():
     counts = []
-    profile = SimpleNamespace(id="connection", owner_id=None, ownership="user", revision=1, database="warehouse")
-    @contextmanager
-    def use(owner, connection):
-        yield profile
+    from schemii.common.connections.models import PostgresConnectionCreate, PostgresConnectionUpdate
+
+    connections = create_services().connections
+    request = PostgresConnectionCreate(name="Sales", host="localhost", database="warehouse", username="reader")
+    one = connections.create("one", request)
+    two = connections.create("two", request)
+
     def introspect(connection, namespace):
         counts.append(namespace)
         return SimpleNamespace(
@@ -372,14 +379,14 @@ def test_catalog_cache_is_identity_bound_and_refreshes_execution():
             relationships=[],
             fingerprint=str(len(counts)),
         )
-    services = SimpleNamespace(connections=SimpleNamespace(get=lambda *args: profile, use=use), postgres=SimpleNamespace(introspect=introspect))
+    services = SimpleNamespace(connections=connections.for_product("schemoo"), postgres=SimpleNamespace(introspect=introspect))
     cache = ModelCatalogs(maximum_entries=2)
-    cache.get(services, "one", "connection", "public")
-    cache.get(services, "one", "connection", "public")
-    cache.get(services, "two", "connection", "public")
-    cache.get(services, "one", "connection", "public", fresh=True)
-    profile.revision = 2
-    catalog = cache.get(services, "one", "connection", "public")
+    cache.get(services, "one", one.id, "public")
+    cache.get(services, "one", one.id, "public")
+    cache.get(services, "two", two.id, "public")
+    cache.get(services, "one", one.id, "public", fresh=True)
+    profile = connections.update("one", one.id, PostgresConnectionUpdate(expected_revision=1, name="New"))
+    catalog = cache.get(services, "one", one.id, "public")
     assert len(counts) == 4
     assert len(cache._cache) == 2
     assert [table["name"] for table in catalog["tables"]] == [
@@ -387,8 +394,8 @@ def test_catalog_cache_is_identity_bound_and_refreshes_execution():
         "personnel_summary_reporting_mv",
     ]
     # Update snapshots bypass the editor cache and invalidate a changed baseline.
-    saved = cache.get(services, "one", "connection", "public", fresh=True, expected_profile=profile)
-    preview = cache.get(services, "one", "connection", "public")
+    saved = cache.get(services, "one", one.id, "public", fresh=True, expected_profile=profile)
+    preview = cache.get(services, "one", one.id, "public")
     assert (saved["fingerprint"], preview["fingerprint"]) == ("5", "6")
 
 
@@ -427,6 +434,8 @@ def test_physical_explain_uses_owned_saved_model_and_read_target(setup, analyze)
     assert response.status_code == 201, response.text
     assert calls[-1] is True
     sql = reservations[0][1]["statements"][0]
+    assert reservations[0][1]["operation"] is TargetOperation.EXPLAIN
+    assert reservations[0][1]["expected"].product == "schemoo"
     assert sql.startswith("EXPLAIN (ANALYZE " + ("TRUE" if analyze else "FALSE"))
     assert "FORMAT JSON" in sql
     assert response.json()["plan"]["sql"].startswith("SELECT")

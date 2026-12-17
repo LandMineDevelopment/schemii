@@ -10,7 +10,8 @@ const approvalHelpers = section("function updateSend(", "function updateStatus("
 function page(statuses, status = "waiting_approval", approvalInFlight = statuses.includes("executing")) {
   return {
     status, approvalInFlight, turnId: "one", events: [], nextSequence: 1, messages: [],
-    proposals: statuses.map((status, i) => ({ id: String(i), turnId: "one", status, actionType: "data_read" })),
+    proposals: statuses.map((status, i) => ({ id: String(i), turnId: "one", status, actionType: "data_read",
+      revision: 1, digest: String(i).repeat(64), details: { queries: [{ label: "Query", sql: "select " + i }] } })),
     operations: statuses.map((status, i) => ({ proposalId: String(i), status: status === "executing" ? "running" : status }))
       .filter(operation => operation.status !== "pending"),
   };
@@ -19,14 +20,17 @@ function page(statuses, status = "waiting_approval", approvalInFlight = statuses
 async function timedOutApproval(first, batch = false) {
   let timer = null, fired, next = first, click, confirm;
   const writes = [], reads = [];
+  const proposals = page(batch ? ["pending", "pending"] : ["pending"]).proposals;
   const context = {
     chat: { id: "chat", status: "waiting_approval", revision: 1 }, activityRun: { turnId: "one", stages: new Map() },
-    timelineProposals: page(["pending"]).proposals, timelineTurnId: "one", timelineOperations: [],
+    timelineProposals: proposals, timelineTurnId: "one", timelineOperations: [],
     activitySequence: 0, streamingResponse: null, loadFailed: false, pollTimer: null, elapsedTimer: null,
     document: { hidden: false }, elements: { panel: { classList: { contains: () => true } },
       messages: { querySelectorAll: () => [] }, body: { addEventListener(_, fn) { click = fn; } },
       proposalConfirm: { addEventListener(_, fn) { confirm = fn; } } },
-    pendingProposal: null, pendingProposalBatch: { chatId: "chat", items: [{}, {}] },
+    pendingProposal: null, pendingProposalBatch: batch ? { chatId: "chat", turnId: "one",
+      items: proposals.map(item => ({ proposalId: item.id, proposalDigest: item.digest,
+        expectedProposalRevision: item.revision, expectedChatRevision: 1, confirmed: true })) } : null,
     proposalReviewOpenedAt: 0, closeProposalReview() {}, AbortController, clearInterval() {},
     clearTimeout(id) { clearTimeout(id); timer = null; },
     setTimeout(fn, delay) {

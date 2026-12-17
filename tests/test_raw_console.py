@@ -1,5 +1,6 @@
 """Raw SQL protocol, transaction policies and owner transaction review regressions."""
 from collections import OrderedDict
+from contextlib import closing
 from types import SimpleNamespace
 import threading
 
@@ -7,7 +8,10 @@ import pytest
 from psycopg import pq
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.backends import TargetIdentity, TargetResource
+from schemii.common.connections.operations import TargetBinding, TargetOperation
 from schemii.common.postgres.console.raw import RawSession
+from schemii.common.postgres.errors import PostgresConsoleCancelledError
 from schemii.schemii.console.raw_session import RawSessionService, SqlCreate
 
 
@@ -77,10 +81,13 @@ class PolicyRaw:
     def __init__(self):
         self.transaction_status = "idle"
         self.sent = []
+        self.closed = False
         self.byte_limit = 4096
         self.connection = SimpleNamespace(add_notice_handler=lambda fn: None, remove_notice_handler=lambda fn: None)
     def begin_operation(self):
         pass
+    def close(self):
+        self.closed = True
     def rollback(self):
         self.execute("ROLLBACK", lambda _: None)
     def execute(self, sql, publish):
@@ -101,8 +108,19 @@ def policy_fixture():
     console = SimpleNamespace(_repository=SimpleNamespace(record_history=lambda *args: None),
                               _query_history_limit=20, _workspace=lambda *args: target)
     profile = SimpleNamespace(owner_id="me", revision=1, database="test")
-    service = RawSessionService(console, SimpleNamespace(get=lambda *args: profile), None)
+
+    def check(owner, identifier, operation, *, expected=None):
+        assert operation in {TargetOperation.RAW_SESSION, TargetOperation.EXPLAIN,
+                             TargetOperation.BULK_IMPORT, TargetOperation.CSV_EXPORT}
+        binding = TargetBinding(owner, "schemii", TargetIdentity(
+            TargetResource("postgresql", ("test",)), profile.owner_id, identifier, profile.revision, "reader"))
+        if expected is not None:
+            expected.require_current(binding)
+        return binding
+
+    service = RawSessionService(console, SimpleNamespace(get=lambda *args: profile, check_operation=check), None)
     session = dict(id="raw_test", owner="me", workspaceId="ws_test", raw=PolicyRaw(), target=target,
+                   binding=check("me", target.connection_id, TargetOperation.RAW_SESSION),
                    status="open", revision=1, operation=threading.Lock(), signalLock=threading.RLock(),
                    executions=OrderedDict(), tickets=OrderedDict(), currentExecutionId=None,
                    pendingStatements=[], pendingStatementsTruncated=False, transactionStartedAt=None)
@@ -117,7 +135,9 @@ def managed_raw():
     manager = app.state.raw_console
     _, session = policy_fixture()
     _, target = manager.console._workspace_target("reader", workspace.id, workspace.revision)
-    session.update(owner="reader", workspaceId=workspace.id, target=target, used=manager._clock())
+    binding = manager.connections.check_operation("reader", profile.id, TargetOperation.RAW_SESSION)
+    session.update(owner="reader", workspaceId=workspace.id, target=target, used=manager._clock(),
+                   binding=binding)
     manager.sessions[session["id"]] = session
     return app, auth, profile, manager, session
 
@@ -125,6 +145,160 @@ def managed_raw():
 def revoke_grant(auth):
     with auth.store.transaction(write=True) as state:
         state["roles"]["readers"]["connections"] = []
+
+
+@pytest.mark.parametrize(("action", "sql", "operation"), [
+    ("plan", "EXPLAIN SELECT 1", TargetOperation.EXPLAIN),
+    ("upload", "COPY items FROM STDIN", TargetOperation.BULK_IMPORT),
+    ("download", "COPY items TO STDOUT", TargetOperation.CSV_EXPORT),
+])
+def test_raw_secondary_operations_are_not_granted_by_session_access(managed_raw, monkeypatch, action, sql, operation):
+    from schemii.common.postgres.adapter import PostgresAdapter
+
+    _, _, _, manager, session = managed_raw
+    session["raw"].transaction_status = "intrans"
+    monkeypatch.setattr(PostgresAdapter, "operations", PostgresAdapter.operations - {operation})
+    with pytest.raises(ApiProblem) as denied:
+        if action == "plan":
+            manager.reserve(session, SqlCreate(sql=sql))
+        else:
+            manager.ticket(session, SqlCreate(sql=sql), action)
+    assert denied.value.code == "target_operation_unsupported"
+    assert not session["tickets"] and not session["executions"]
+    assert not session["operation"].locked() and not session["raw"].sent
+    assert not session["raw"].closed and session["raw"].transaction_status == "intrans"
+
+
+@pytest.mark.parametrize("change", ["grant", "revision"])
+@pytest.mark.parametrize("running", [False, True])
+def test_secondary_check_retires_session_on_target_loss(managed_raw, monkeypatch, running, change):
+    from schemii.common.connections.models import PostgresConnectionUpdate
+
+    app, auth, profile, manager, session = managed_raw
+    raw = session["raw"]
+    raw.transaction_status = "intrans"
+    if running:
+        identifier = manager.ticket(session, SqlCreate(sql="COPY items TO STDOUT"), "download")["id"]
+        ticket = session["tickets"][identifier]
+        stream = manager.download(session, ticket)
+
+    check = manager.connections.check_operation
+
+    def lose_target(owner, identifier, operation, **kwargs):
+        if operation != TargetOperation.RAW_SESSION:
+            if change == "grant":
+                revoke_grant(auth)
+            else:
+                app.state.services.connections.update_schemii_owned(
+                    profile.id, PostgresConnectionUpdate(expected_revision=profile.revision, name="Changed"))
+        return check(owner, identifier, operation, **kwargs)
+
+    monkeypatch.setattr(manager.connections, "check_operation", lose_target)
+    with pytest.raises(ApiProblem) as denied:
+        if running:
+            next(stream)
+        else:
+            manager.reserve(session, SqlCreate(sql="EXPLAIN SELECT 1"))
+    assert denied.value.code == ("console_connection_revoked" if change == "grant" else "console_connection_changed")
+    assert raw.closed and not raw.sent and not manager.sessions
+    assert session["status"] == "closed" and not session["operation"].locked()
+    if running:
+        assert ticket["status"] == "failed"
+
+
+def test_copy_download_batches_small_blocks_and_splits_large_rows_without_losing_bytes():
+    manager, session = policy_fixture()
+    blocks = [bytes(range(32))] * 4097 + [bytes(range(256)) * 1025, b"tail"]
+    session["raw"].copy_download = lambda sql: (block for block in blocks)
+    identifier = manager.ticket(session, SqlCreate(sql="COPY items TO STDOUT"), "download")["id"]
+    ticket = session["tickets"][identifier]
+    checks = []
+    stream = manager.download(session, ticket, check_session=lambda: checks.append(True))
+    chunks = list(stream)
+    assert b"".join(chunks) == b"".join(blocks)
+    assert max(map(len, chunks)) <= 64 * 1024
+    assert len(checks) == 2 + 2 * len(chunks)  # BEGIN, dispatch, delivery and resume
+    assert len(checks) < 64
+    assert ticket["status"] == "succeeded" and not session["operation"].locked()
+    assert session["raw"].transaction_status == "intrans"
+
+
+def test_copy_download_rechecks_after_backpressure_before_reading_another_batch(managed_raw):
+    _, auth, _, manager, session = managed_raw
+    fetched = []
+
+    def download(sql):
+        for i in range(4097):
+            fetched.append(i)
+            yield b"x"
+
+    session["raw"].copy_download = download
+    identifier = manager.ticket(session, SqlCreate(sql="COPY items TO STDOUT"), "download")["id"]
+    ticket = session["tickets"][identifier]
+    with closing(manager.download(session, ticket)) as stream:
+        assert next(stream) == b"x"
+        batch = next(stream)
+        assert 1 < len(batch) <= 256
+        revoke_grant(auth)
+        with pytest.raises(ApiProblem) as denied:
+            next(stream)
+    assert denied.value.code == "console_connection_revoked"
+    assert len(fetched) == 1 + len(batch)
+    assert ticket["status"] == "failed" and session["raw"].closed
+    assert not session["operation"].locked() and not manager.sessions
+
+
+def test_copy_disconnect_stops_buffering_even_if_a_native_read_returns_late():
+    manager, session = policy_fixture()
+    events = []
+
+    def download(sql):
+        try:
+            yield b"first"
+            yield b"buffered"
+            stream.cancel()
+            yield b"late"
+            pytest.fail("read after cancellation")
+        finally:
+            events.append("closed")
+
+    raw = session["raw"]
+    raw.copy_download = download
+    raw.cancel = lambda: events.append("cancelled")
+    identifier = manager.ticket(session, SqlCreate(sql="COPY items TO STDOUT"), "download")["id"]
+    ticket = session["tickets"][identifier]
+    with closing(manager.download(session, ticket)) as stream:
+        assert next(stream) == b"first"
+        with pytest.raises(PostgresConsoleCancelledError):
+            next(stream)
+    assert events == ["cancelled", "closed"]
+    assert ticket["status"] == "failed" and session["status"] == "open"
+    assert not session["operation"].locked()
+
+
+def test_copy_download_rechecks_after_fetch_and_retires_revoked_session(managed_raw):
+    _, auth, _, manager, session = managed_raw
+    raw = session["raw"]
+    closed = []
+
+    def download(sql):
+        try:
+            yield b"first row"
+            revoke_grant(auth)
+            yield b"withheld row"
+        finally:
+            closed.append(True)
+
+    raw.copy_download = download
+    identifier = manager.ticket(session, SqlCreate(sql="COPY items TO STDOUT"), "download")["id"]
+    ticket = session["tickets"][identifier]
+    stream = manager.download(session, ticket)
+    assert next(stream) == b"first row"
+    with pytest.raises(ApiProblem) as denied:
+        next(stream)
+    assert denied.value.code == "console_connection_revoked"
+    assert closed == [True] and raw.closed and ticket["status"] == "failed"
+    assert not session["operation"].locked() and not manager.sessions
 
 
 @pytest.mark.parametrize("change", ["none", "grant", "disabled", "product", "revision", "owner", "workspace"])
@@ -160,7 +334,9 @@ def test_raw_worker_rechecks_reserved_target_before_begin(managed_raw, change, m
         assert session["raw"].sent == []
         assert receipt["status"] == "failed"
         assert "revoked" in receipt["errorMessage"] or "changed" in receipt["errorMessage"]
-    assert session["status"] == "open" and session["currentExecutionId"] is None
+    assert session["status"] == ("open" if change == "none" else "closed")
+    assert session["currentExecutionId"] is None
+    assert session["raw"].closed == (change != "none")
     assert not session["operation"].locked()
 
 
@@ -192,10 +368,9 @@ def test_revocation_stops_next_dispatch_and_preserves_completed_work(managed_raw
     assert receipt["completedStatements"] == 1
     assert receipt["results"][0]["statementIndex"] == 0
     assert not session["operation"].locked() and session["currentExecutionId"] is None
-    closed = []
-    raw.close = lambda: closed.append(True)
-    manager.close_session(manager.get("reader", session["workspaceId"], session["id"], False))
-    assert closed == [True] and not manager.sessions
+    assert raw.closed and not manager.sessions
+    manager.close_session(session)
+    assert session["status"] == "closed"
 
 
 @pytest.mark.parametrize("mode", ["manual", "whole_run"])
@@ -575,7 +750,7 @@ def test_shutdown_waits_for_opening_and_late_connection_is_closed(monkeypatch):
     service.console.settings = lambda _: SimpleNamespace(row_page_size=100)
     service.console._page_memory_bytes = 4096
     resolved = SimpleNamespace(owner_id="me", revision=1, database="test")
-    service.connections = SimpleNamespace(use=lambda *args: nullcontext(resolved))
+    service.connections.use_operation = lambda *args, **kwargs: nullcontext(SimpleNamespace(connection=resolved))
     connecting = threading.Event()
     finish_connect = threading.Event()
     closed = []

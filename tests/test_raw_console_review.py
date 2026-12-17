@@ -15,6 +15,7 @@ class CopySource:
     def __init__(self, error=None):
         self.error = error
         self.closed_streams = 0
+        self.closed = False
         self.executed = []
 
     def execute(self, sql, publish):
@@ -34,6 +35,9 @@ class CopySource:
 
     def cancel(self):
         pass
+
+    def close(self):
+        self.closed = True
 
     def begin_operation(self):
         pass
@@ -67,6 +71,7 @@ def test_reserved_download_rechecks_profile_before_opening_copy():
     with pytest.raises(ApiProblem, match="Connection changed"):
         next(stream)
     assert session["raw"].executed == [] and session["raw"].closed_streams == 0
+    assert session["raw"].closed
     assert ticket["status"] == "failed" and not session["operation"].locked()
 
 

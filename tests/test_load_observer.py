@@ -164,16 +164,25 @@ def test_raw_snapshot_reads_registered_and_opening_handles_without_source_querie
 
 
 def test_raw_snapshot_does_not_wait_for_late_native_close_during_shutdown(monkeypatch):
-    from contextlib import nullcontext
-
     from schemii.common.api.errors import ApiProblem
+    from schemii.common.connections.models import PostgresConnectionCreate
+    from schemii.common.connections.service import ConnectionService
+    from schemii.common.connections.store import InMemoryConnectionRepository
     from schemii.schemii.console import raw_session as module
+    from schemii.schemii.console.repository import ConsoleTarget
 
-    target = SimpleNamespace(
-        connection_id="private-profile",
-        connection_owner_id="private-owner",
-        connection_revision=1,
-        database="unused",
+    connections = ConnectionService(InMemoryConnectionRepository(), ())
+    profile = connections.create(
+        "private-owner",
+        PostgresConnectionCreate(
+            name="Contract", host="unused", database="unused", username="unused"
+        ),
+    )
+    target = ConsoleTarget(
+        connection_id=profile.id,
+        connection_owner_id=profile.owner_id,
+        connection_revision=profile.revision,
+        database=profile.database,
         namespace="public",
     )
     console = SimpleNamespace(
@@ -184,7 +193,6 @@ def test_raw_snapshot_does_not_wait_for_late_native_close_during_shutdown(monkey
         settings=lambda _: SimpleNamespace(row_page_size=100),
         _page_memory_bytes=4096,
     )
-    resolved = SimpleNamespace(owner_id="private-owner", revision=1, database="unused")
     connecting, finish_connect, closing, finish_close, shutting_down = (
         threading.Event() for _ in range(5)
     )
@@ -204,7 +212,7 @@ def test_raw_snapshot_does_not_wait_for_late_native_close_during_shutdown(monkey
 
     owner = RawSessionService(
         console,
-        SimpleNamespace(use=lambda *_: nullcontext(resolved)),
+        connections.for_product("schemii"),
         SimpleNamespace(_connect=connect),
     )
     monkeypatch.setattr(module, "RawSession", lambda *_, **__: native)

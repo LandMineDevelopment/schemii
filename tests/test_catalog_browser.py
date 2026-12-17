@@ -1,4 +1,3 @@
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,6 +13,10 @@ from schemii.common.postgres.models import (
     build_postgres_catalog,
 )
 from schemii.schemii.catalog.service import RelationBrowserError, RelationBrowserService
+from tests.test_workspace_operations import workspace_connections
+
+
+CONNECTION = "pg_" + "1" * 32
 
 
 def catalog():
@@ -39,14 +42,10 @@ def catalog():
 class Workspaces:
     def get(self, owner_id, workspace_id):
         assert owner_id == "owner"
-        return SimpleNamespace(id=workspace_id, connection_id="pg_1", database="demo", namespace="public")
-
-
-class Connections:
-    @contextmanager
-    def use(self, owner_id, connection_id):
-        assert (owner_id, connection_id) == ("owner", "pg_1")
-        yield SimpleNamespace(database="demo")
+        return SimpleNamespace(
+            id=workspace_id, connection_id=CONNECTION, connection_owner_id="owner",
+            database="demo", namespace="public",
+        )
 
 
 class Postgres:
@@ -72,7 +71,10 @@ class Postgres:
 
 def service():
     postgres = Postgres()
-    return RelationBrowserService(workspaces=Workspaces(), connections=Connections(), postgres=postgres), postgres
+    return RelationBrowserService(
+        workspaces=Workspaces(), connections=workspace_connections("owner", CONNECTION, "demo"),
+        postgres=postgres,
+    ), postgres
 
 
 def test_relation_browser_derives_refs_details_rows_and_view_analysis():
@@ -103,7 +105,9 @@ def test_lineage_resolves_shared_targets_once_per_live_catalog():
     from tests.test_design_import import catalog as order_catalog
 
     browser, postgres = service()
-    source = order_catalog()
+    source = build_postgres_catalog(
+        **order_catalog().model_dump(exclude={"fingerprint", "database"}), database="demo",
+    )
     fk = source.relationships[0]
     postgres.value = build_postgres_catalog(
         **source.model_dump(exclude={"fingerprint", "relationships"}),
@@ -139,7 +143,7 @@ def test_relation_browser_rejects_a_changed_managed_identity_before_reading():
     browser, postgres = service()
     browser._workspaces.get = lambda owner_id, workspace_id: SimpleNamespace(
         id=workspace_id,
-        connection_id="pg_1",
+        connection_id=CONNECTION,
         connection_owner_id="role-expected",
         database="demo",
         namespace="public",

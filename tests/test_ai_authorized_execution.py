@@ -6,7 +6,9 @@ from unittest.mock import Mock
 
 import pytest
 
+from test_assistant_target_operations import database_services
 from schemii.common.admin_config import AdminConfig
+from schemii.common.connections.operations import TargetOperation
 from schemii.schemii.ai.service import AiService, AiServiceError
 from schemii.schemii.ai.write_actions import execute_write
 
@@ -120,7 +122,7 @@ def write_fixture():
     console.get.return_value = NS(id="execution", status="succeeded")
     console.get_transaction.return_value = NS(id="txn", revision=3, status="open")
     console.commit_transaction.return_value = NS(status="committed")
-    return NS(console=console)
+    return database_services("owner", revision=5, console=console)
 
 
 def write(services, **kwargs):
@@ -138,7 +140,37 @@ def test_write_batch_uses_one_shared_transaction_and_exact_revisions():
     assert console.create_transaction.call_args.args[2].expected_workspace_revision == 5
     assert len(console.reserve_transaction_execution.call_args.args[3].statements) == 2
     assert console.commit_transaction.call_args.args[3].expected_revision == 3
+    console.cancel_owned.assert_not_called()
     console.rollback_transaction.assert_not_called()
+
+
+def test_reservation_conflict_never_cancels_another_execution():
+    services = write_fixture()
+    console = services.console
+    conflict = RuntimeError("workspace already occupied")
+    console.reserve_transaction_execution.side_effect = conflict
+    with pytest.raises(RuntimeError) as error:
+        write(services)
+    assert error.value is conflict
+    console.cancel_owned.assert_not_called()
+    console.run_transaction.assert_not_called()
+    console.rollback_transaction.assert_called_once()
+
+
+def test_failed_reservation_cleanup_preserves_denial_and_attempts_rollback():
+    services = write_fixture()
+    console = services.console
+    denied = AiServiceError(403, "ai_permission_changed", "Access revoked")
+    services.workspaces.get = Mock(side_effect=[services.workspaces.get(), denied])
+    console.cancel_owned.side_effect = RuntimeError("cancellation unavailable")
+    console.rollback_transaction.side_effect = RuntimeError("rollback unavailable")
+    with pytest.raises(AiServiceError) as error:
+        write(services)
+    assert error.value is denied
+    console.cancel_owned.assert_called_once_with("owner", "execution")
+    console.rollback_transaction.assert_called_once()
+    console.run_transaction.assert_not_called()
+    console.commit_transaction.assert_not_called()
 
 
 def test_sql_failure_rolls_back_without_commit():
@@ -146,6 +178,7 @@ def test_sql_failure_rolls_back_without_commit():
     services.console.get.return_value.status = "failed"
     with pytest.raises(AiServiceError, match="no commit"):
         write(services)
+    services.console.cancel_owned.assert_not_called()
     services.console.commit_transaction.assert_not_called()
     services.console.rollback_transaction.assert_called_once()
 
@@ -198,6 +231,7 @@ def test_uncertain_commit_is_never_retried_or_rolled_back():
     with pytest.raises(RuntimeError, match="connection lost"):
         write(services)
     services.console.commit_transaction.assert_called_once()
+    services.console.cancel_owned.assert_not_called()
     services.console.rollback_transaction.assert_not_called()
 
 
@@ -208,6 +242,8 @@ def test_uncertain_commit_receipt_does_not_claim_live_changes():
     assert result["commitOutcome"] == "uncertain"
     assert result["liveDatabaseChanged"] is None
     services.console.commit_transaction.assert_called_once()
+    services.console.cancel_owned.assert_not_called()
+    services.console.rollback_transaction.assert_not_called()
 
 
 def test_commit_error_does_not_attempt_rollback_even_if_metadata_still_says_open():
@@ -237,6 +273,13 @@ def test_service_write_authorization_notices_turn_cancellation_without_policy_ch
     chat.capabilities.sql_write_execute = True
     proposal.turn_id = "originating-turn"
     action = {"statements": ["UPDATE things SET active = true"]}
+    chat.provider_id, chat.model_id, chat.reasoning_effort = "provider", "model", "default"
+    database = database_services("owner", revision=2)
+    service.services.workspaces = database.workspaces
+    service.connection_access = database.connections.for_product("schemii")
+    binding = service.connection_access.check_operation("owner", database.workspaces.get().connection_id, TargetOperation.AI_WRITE)
+    proposal.digest = service._proposal_digest(chat, 2, 5, proposal.capability, proposal.action_type, action, binding)
+    body.items[0].proposal_digest = proposal.digest
     service.repository.proposal_action.return_value = action
     service.repository.begin_operation.return_value = (NS(id="operation"), proposal, action)
     turn = NS(status="working")

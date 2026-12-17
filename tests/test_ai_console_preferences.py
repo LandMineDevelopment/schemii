@@ -1,7 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from schemii.common.admin_config import AdminConfig
+from test_assistant_target_operations import database_services
+from schemii.common.connections.operations import TargetOperation
 from schemii.schemii.ai.repository import InMemoryAiRepository
 from schemii.schemii.ai.service import AiService
 
@@ -14,10 +15,10 @@ def test_ai_query_uses_current_owner_console_preferences():
         run=Mock(),
         get=Mock(return_value=completed),
     )
-    service = AiService(InMemoryAiRepository(), None, SimpleNamespace(
-        admin_config=AdminConfig(), console=console,
-    ))
-    assert service._run_query("owner", "ws_" + "a" * 32, 3, "SELECT 1") is completed
+    services = database_services("owner", revision=3, console=console)
+    service = AiService(InMemoryAiRepository(), None, services)
+    binding = service.connection_access.check_operation("owner", services.workspaces.get().connection_id, TargetOperation.AI_READ)
+    assert service._run_query("owner", "ws_" + "a" * 32, 3, "SELECT 1", expected=binding) is completed
     console.settings.assert_called_once_with("owner")
     owner, workspace, request = console.reserve.call_args.args
     assert owner == "owner"

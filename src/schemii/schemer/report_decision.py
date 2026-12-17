@@ -1,8 +1,15 @@
 """Read one current report decision. Never reuse it across access checks."""
 
+from contextlib import nullcontext
 from hashlib import sha256
 
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.postgres_store import PostgresConnectionRepository
+from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.schemer.dashboard_store import (
+    DashboardNotFoundError,
+    PostgresDashboardRepository,
+)
 
 
 def _principal(actor, token):
@@ -15,13 +22,13 @@ def _principal(actor, token):
 # profile additionally requires both rights and allow_authoring on ONE role.
 _AUTHOR = """
     WITH roles AS (
-        SELECT r.id, r.capabilities ? 'schemer:access' AS access,
+        SELECT r.id, r.capabilities, r.capabilities ? 'schemer:access' AS access,
                r.capabilities ? 'schemer:author' AS author
         FROM metadata.auth_sessions s
         JOIN metadata.auth_accounts a ON a.user_id = s.user_id
         JOIN metadata.auth_user_roles ur ON ur.user_id = a.user_id
         JOIN metadata.auth_roles r ON r.id = ur.role_id
-        WHERE s.token_hash = %(token)s AND s.expires_at > extract(epoch FROM now())
+        WHERE s.token_hash = %(token)s AND s.expires_at > extract(epoch FROM statement_timestamp())
           AND a.user_id = %(actor)s AND NOT a.disabled
     ), authorized AS (
         SELECT 1 FROM roles HAVING bool_or(access) AND bool_or(author)
@@ -51,7 +58,9 @@ _PROFILE = """
         WHERE c.owner_id = p.owner_id AND c.connection_id = p.id
     ) AS credential_stored
 """
-_IDENTITY = "SELECT p.id, p.owner_id, p.ownership, p.database_name, p.revision"
+# Resolve the complete versioned profile even for delivery. No credential
+# lookup or additional metadata transaction is needed for identity checks.
+_IDENTITY = "SELECT p.*, false AS credential_stored"
 
 
 def read_author(store, actor, token, connection_id=None, *, identity_only=False):
@@ -77,6 +86,179 @@ def read_owned_dashboard(store, actor, token, dashboard_id):
     return rows[0] if rows else None
 
 
+# One statement after all per-dashboard reads. Include competing assignments
+# for the requested dashboards, but no other accounts, reports or profiles.
+_INVENTORY = (
+    _AUTHOR
+    + """
+    , rights AS (
+    SELECT r.id, r.capabilities,
+           ARRAY(SELECT to_jsonb(g) - 'role_id'
+                 FROM metadata.auth_role_dashboards g
+                 WHERE g.role_id = r.id AND g.connection_owner_id = %(pool)s
+                   AND g.dashboard_id = ANY(%(dashboards)s::text[])) AS dashboards,
+           ARRAY(SELECT to_jsonb(c) - 'role_id'
+                 FROM metadata.auth_role_connections c
+                 WHERE c.role_id = r.id AND c.owner_id = %(pool)s
+                   AND c.connection_id = ANY(%(connections)s::text[])) AS connections
+    FROM roles r
+    ), resources AS (
+        SELECT d.id, d.revision, m.id AS model_id, m.revision AS model_revision,
+               m.database, to_jsonb(p) AS profile, to_jsonb(source) AS source
+        FROM unnest(%(ids)s::text[], %(owners)s::text[], %(profile_owners)s::text[],
+                    %(profile_ids)s::text[]) w(id, owner_id, profile_owner, profile_id)
+        JOIN schemer.dashboards d ON d.id = w.id AND d.owner_id = w.owner_id
+        JOIN schemoo.models m ON m.id = d.model_id AND m.owner_id = d.owner_id
+        JOIN metadata.postgres_connections p
+          ON p.owner_id = w.profile_owner AND p.id = w.profile_id
+        JOIN metadata.postgres_connections source
+          ON source.owner_id = COALESCE(m.connection_owner_id, m.owner_id)
+         AND source.id = m.connection_id
+    )
+    SELECT ARRAY(SELECT to_jsonb(r) FROM rights r) AS roles,
+           ARRAY(SELECT to_jsonb(s) FROM resources s) AS resources
+"""
+)
+
+
+def _memory_resources(services, requested):
+    dashboards = {}
+    for key, (owner, _, _) in requested.items():
+        try:
+            dashboards[key] = services.dashboards._record(owner, key)
+        except DashboardNotFoundError:
+            continue
+    models = services.models.summaries_for(
+        (d.owner_id, d.model_id) for d in dashboards.values()
+    )
+    rows = []
+    for key, dashboard in dashboards.items():
+        owner, profile_owner, profile_id = requested[key]
+        model = models.get((owner, dashboard.model_id))
+        if model is None:
+            continue
+        try:
+            profile = services.connections.get(profile_owner, profile_id)
+            source = services.connections.get(
+                model.connection_owner_id or owner, model.connection_id
+            )
+        except ConnectionNotFoundError:
+            continue
+        rows.append(
+            dict(
+                id=key,
+                revision=dashboard.revision,
+                model_id=model.id,
+                model_revision=model.revision,
+                database=model.database,
+                profile=profile,
+                source=source,
+            )
+        )
+    return rows
+
+
+def inventory_decision(services, auth, actor, token, owned, shared, *, cursor=None):
+    """Read current permissions and report versions at the same point in time."""
+    pool = SCHEMII_CONNECTION_OWNER_ID
+    requested = {key: (actor, *pair) for key, pair in owned.items()}
+    requested.update(
+        {
+            key: (g["owner_id"], g["connection_owner_id"], g["connection_id"])
+            for key, g in shared.items()
+        }
+    )
+    enabled = auth is not None and auth.enabled
+    if isinstance(services.dashboards, PostgresDashboardRepository):
+        owners, profile_owners, profiles = zip(*requested.values())
+        params = dict(
+            _principal(actor, token),
+            pool=pool,
+            dashboards=list(shared),
+            connections=list(set(profiles)),
+            ids=list(requested),
+            owners=list(owners),
+            profile_owners=list(profile_owners),
+            profile_ids=list(profiles),
+        )
+        if cursor is not None:
+            # The dashboard writer already holds its row lock. Take a fresh
+            # statement snapshot after the wait, without locking contributors
+            # or borrowing another connection from the metadata pool.
+            cursor.execute(_INVENTORY, params)
+            row = cursor.fetchone()
+        elif enabled:
+            (row,) = auth.store.query(_INVENTORY, params)
+        else:
+            with services.dashboards._transaction() as cursor:
+                cursor.execute(_INVENTORY, params)
+                row = cursor.fetchone()
+        roles = {r["id"]: r for r in row["roles"]}
+        resources = row["resources"]
+        for item in resources:
+            for field in ("profile", "source"):
+                item[field] = PostgresConnectionRepository.profile_from_row(
+                    dict(item[field], credential_stored=False)
+                )
+    else:
+        # Composed memory dashboards share the model lock. Take no database
+        # checkout or target operation while copying this bounded projection.
+        with (
+            services.models._lock,
+            services.dashboards._lock,
+            services.connections._repository._lock,
+            auth.store.lock if enabled else nullcontext(),
+        ):
+            resources = _memory_resources(services, requested)
+            roles = {}
+            if enabled:
+                user = auth.resolve(token)
+                if not user or user["id"] != actor or user.get("disabled"):
+                    return set(), {}
+                roles = auth.store.memory_actor_roles(actor)
+    allowed = (
+        _permitted_dashboard_ids(actor, owned, shared, roles) if enabled else set(owned)
+    )
+    return allowed, {r["id"]: r for r in resources if r["id"] in allowed}
+
+
+def _permitted_dashboard_ids(actor, owned, shared, roles):
+    pool = SCHEMII_CONNECTION_OWNER_ID
+    capabilities, managed = set(), set()
+    allowed, ambiguous = set(), set()
+    author = {"schemer:access", "schemer:author"}
+    for role_id, role in roles.items():
+        rights = role["capabilities"]
+        capabilities.update(rights)
+        sources = {
+            c["connection_id"]: c for c in role["connections"] if c["owner_id"] == pool
+        }
+        if author.issubset(rights):
+            managed.update(
+                key for key, c in sources.items() if c.get("allow_authoring")
+            )
+        for grant in role["dashboards"]:
+            key = grant["dashboard_id"]
+            if key not in shared or grant["connection_owner_id"] != pool:
+                continue
+            bound = shared[key]
+            if grant["connection_id"] != bound["connection_id"]:
+                ambiguous.add(key)
+            elif (
+                dict(grant, role_id=role_id) == bound
+                and "schemer:access" in rights
+                and grant["connection_id"] in sources
+            ):
+                allowed.add(key)
+    if author.issubset(capabilities):
+        allowed.update(
+            key
+            for key, (owner, profile) in owned.items()
+            if owner == actor or (owner == pool and profile in managed)
+        )
+    return allowed - ambiguous
+
+
 # The same metadata database owns accounts, grants, profiles and dashboards.
 # Keep every matching role in scope for ambiguity, even on a bound recheck.
 # Only the selected role can supply the action flags and connection grant.
@@ -98,7 +280,8 @@ _DECISION = """
     )
     SELECT flags.*,
            g.*, c.role_id IS NOT NULL AS connected,
-           p.ownership, p.revision AS profile_revision, d.revision AS dashboard_revision
+           d.revision AS dashboard_revision, m.id AS model_id, m.database AS model_database,
+           to_jsonb(p) AS profile, to_jsonb(source) AS source
            {opening_columns}
     FROM metadata.auth_accounts a
     JOIN metadata.auth_sessions s ON s.user_id = a.user_id
@@ -114,30 +297,25 @@ _DECISION = """
     LEFT JOIN metadata.postgres_connections p
       ON p.owner_id = g.connection_owner_id AND p.id = g.connection_id
     LEFT JOIN schemer.dashboards d ON d.owner_id = g.owner_id AND d.id = g.dashboard_id
-    {opening_joins}
+    LEFT JOIN schemoo.models m ON m.owner_id = d.owner_id AND m.id = d.model_id
+    LEFT JOIN metadata.postgres_connections source
+      ON source.owner_id = m.connection_owner_id AND source.id = m.connection_id
     WHERE a.user_id = %(actor)s AND NOT a.disabled
       AND s.token_hash = %(token)s AND s.expires_at > extract(epoch FROM now())
 """
 
 
-# Only opening needs the dashboard document and public connection metadata.
-# Bind the model's actual database endpoint in the same snapshot as the grant.
+# Only opening needs the dashboard document and credential presence. All checks
+# compare both physical identities in the same snapshot as the role decision.
 _OPEN = _DECISION.format(
     opening_columns="""
-        , to_jsonb(d) AS dashboard, m.id AS model_id,
-          source.host, source.port, source.database_name,
-          to_jsonb(p) AS profile, EXISTS (
+        , to_jsonb(d) AS dashboard, EXISTS (
               SELECT 1 FROM metadata.postgres_connection_credentials cred
               WHERE cred.owner_id = p.owner_id AND cred.connection_id = p.id
           ) AS credential_stored
     """,
-    opening_joins="""
-        LEFT JOIN schemoo.models m ON m.owner_id = d.owner_id AND m.id = d.model_id
-        LEFT JOIN metadata.postgres_connections source
-          ON source.owner_id = m.connection_owner_id AND source.id = m.connection_id
-    """,
 )
-_CHECK = _DECISION.format(opening_columns="", opening_joins="")
+_CHECK = _DECISION.format(opening_columns="")
 
 
 def read_decision(

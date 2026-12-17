@@ -8,9 +8,12 @@
   "python": {
     "files": {
       "tests/test_database_inspection.py": [
+        "0e1ccde52b667f3131af834b5877d4f28d5ddaa0d3ec35b4d116536d457911ae",
         "14159f2d704110208ed3e41f285eaae6e41f0bc2cb8fd54900ce9b459db13aed",
+        "6304d7467e29c5e0cb26b00617bd0c6edd974df0d046a3293ad4df102a722851",
         "845c423c3d174cce114ddded16f17dee8940515c8f3d0d019df0db90670f084e",
         "94fed1bf2d5442d32e2038a5ae5fa816e2f00fe6523ba554618a26252fef1380",
+        "973133f0f60f25eafdb6add76adf308ee92699427fd5d99427363494493d9fa8",
         "dd9aef437b937dc2c5842b8d30384ed884fcff3851a3224872ccca16e17a64f4"
       ],
       "tests/test_developer_inspection.py": [

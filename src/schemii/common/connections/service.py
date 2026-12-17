@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import builtins
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager
-from typing import Any, Iterator, Protocol, runtime_checkable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Iterator, Protocol, runtime_checkable
 
-from schemii.common.backends import BackendRegistry
+from schemii.common.backends import BackendRegistry, BackendUnavailableError, TargetIdentity
+from schemii.common.postgres.admission import admission_scope
 
 from .dependencies import ConnectionDeletionImpact, ConnectionDependentResource
 from .models import (
@@ -17,16 +20,28 @@ from .models import (
     PostgresConnectionUpdate,
     ResolvedPostgresConnection,
     SCHEMII_CONNECTION_OWNER_ID,
+    ownership_for_owner,
 )
-from .policy import AllowAllConnectionTargetPolicy, ConnectionTargetPolicy
+from .operations import (
+    AuthorizedTarget,
+    TargetBinding,
+    TargetChangedError,
+    TargetOperation,
+    require_operation,
+)
+from .policy import AllowAllConnectionTargetPolicy, ConnectionTargetForbiddenError, ConnectionTargetPolicy
 from .store import (
     ConnectionInUseError,
     ConnectionMutationGuard,
+    WriteCheck,
     ConnectionMutationGuardRegistrar,
     ConnectionMutationOperation,
     ConnectionRepository,
     ConnectionNotFoundError,
 )
+
+if TYPE_CHECKING:
+    from schemii.common.postgres.gateway import PostgresGateway
 
 
 class ConnectionDependencyProvider(Protocol):
@@ -74,7 +89,7 @@ class ConnectionService:
         # The gateway package itself imports connection models during startup.
         from schemii.common.postgres.adapter import PostgresAdapter
 
-        self.backends = BackendRegistry({ResolvedPostgresConnection: PostgresAdapter})
+        self.backends = BackendRegistry({"postgresql": PostgresAdapter})
         self._repository = repository
         self._dependency_providers = dependency_providers
         self._target_policy = target_policy or AllowAllConnectionTargetPolicy()
@@ -154,6 +169,102 @@ class ConnectionService:
     def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile:
         return self._repository.get(owner_id, connection_id)
 
+    def target_identity(self, profile: PostgresConnectionProfile) -> TargetIdentity:
+        """Compare already-visible metadata without opening a target or a credential."""
+        adapter = self.backends.for_profile(profile)
+        self._target_policy.validate(profile)
+        return adapter.identity_for(profile)
+
+    def check_profile_operation(
+        self,
+        actor_id: str,
+        product: str,
+        profile: PostgresConnectionProfile,
+        operation: TargetOperation,
+        *,
+        expected: TargetBinding | None = None,
+    ) -> TargetBinding:
+        """Check a profile after the caller's product, admin or report grant check."""
+        adapter = self.backends.for_profile(profile)
+        require_operation(
+            product, operation, adapter.operations, managed=profile.ownership == "schemii",
+        )
+        self._target_policy.validate(profile)
+        binding = TargetBinding(actor_id, product, adapter.identity_for(profile))
+        if expected is not None:
+            expected.require_current(binding)
+        return binding
+
+    @contextmanager
+    def use_checked_operation(
+        self,
+        check: Callable[[], TargetBinding],
+        operation: TargetOperation,
+        gateway: PostgresGateway,
+    ) -> Iterator[AuthorizedTarget]:
+        """Bind work with a path-specific authorization check, e.g. a report.
+
+        Each check must freshly authorize this operation for the actor and
+        return the binding from check_profile_operation. A retained binding
+        alone cannot establish permission.
+        """
+        selected = check()
+        identity = selected.identity
+        if not identity.owner_id:
+            raise ConnectionNotFoundError("PostgreSQL connection was not found")
+        with self.use(identity.owner_id, identity.profile_id) as resolved:
+            # Waiting for the owner lock or resolving the credential can outlive
+            # the grant. Recheck the original selection before binding a driver.
+            selected.require_current(check())
+            adapter = self.backends.for_target(resolved)
+            require_operation(
+                selected.product, operation, adapter.operations,
+                managed=resolved.ownership == "schemii",
+            )
+            backend = self.backends.resolve(resolved, gateway)
+            if backend.identity != identity:
+                raise TargetChangedError()
+
+            def recheck() -> None:
+                selected.require_current(check())
+
+            with admission_scope(resolved, recheck):
+                yield AuthorizedTarget(selected, operation, resolved, backend)
+            # Discovery can wait on the gateway. Withhold its result if access
+            # changed during the probe. Mutations have separate outcome rules.
+            if operation in {TargetOperation.TEST_CONNECTION, TargetOperation.LIST_NAMESPACES}:
+                recheck()
+
+    def check_managed_operation(
+        self, actor_id: str, connection_id: str, operation: TargetOperation,
+    ) -> TargetBinding:
+        """Provisioners can grant or test a pool login without product access."""
+        auth = self._auth
+        if auth is None or not auth.enabled or not auth.is_admin(actor_id):
+            raise ConnectionTargetForbiddenError(
+                "Administrator access required", code="target_operation_forbidden",
+            )
+        profile = self.get_schemii_owned(connection_id)
+        if (
+            profile.id != connection_id
+            or profile.owner_id != SCHEMII_CONNECTION_OWNER_ID
+            or profile.ownership != "schemii"
+        ):
+            raise ConnectionNotFoundError("PostgreSQL connection was not found")
+        return self.check_profile_operation(actor_id, "admin", profile, operation)
+
+    @contextmanager
+    def use_managed_test(
+        self, actor_id: str, connection_id: str, gateway: PostgresGateway,
+    ) -> Iterator[AuthorizedTarget]:
+        operation = TargetOperation.TEST_CONNECTION
+        with self.use_checked_operation(
+            lambda: self.check_managed_operation(actor_id, connection_id, operation),
+            operation,
+            gateway,
+        ) as target:
+            yield target
+
     def deletion_impact(
         self,
         owner_id: str,
@@ -181,15 +292,17 @@ class ConnectionService:
         self,
         owner_id: str,
         request: PostgresConnectionCreate,
+        *, authorize: WriteCheck | None = None,
     ) -> PostgresConnectionProfile:
         self._target_policy.validate(request)
-        return self._repository.create(owner_id, request)
+        return self._repository.create(owner_id, request, authorize=authorize)
 
     def update(
         self,
         owner_id: str,
         connection_id: str,
         request: PostgresConnectionUpdate,
+        *, authorize: WriteCheck | None = None,
     ) -> PostgresConnectionProfile:
         with self._lock_for(owner_id, connection_id):
             current = self._repository.get(owner_id, connection_id)
@@ -227,7 +340,7 @@ class ConnectionService:
                 }
                 if dependencies:
                     raise ConnectionInUseError(dependencies)
-            return self._repository.update(owner_id, connection_id, request)
+            return self._repository.update(owner_id, connection_id, request, authorize=authorize)
 
     @contextmanager
     def use(
@@ -235,13 +348,25 @@ class ConnectionService:
         owner_id: str,
         connection_id: str,
     ) -> Iterator[ResolvedPostgresConnection]:
-        """Prevent mutation or deletion while one product binds live work."""
+        """Keep legacy callers on a trusted, owner-scoped PostgreSQL target."""
         with self._lock_for(owner_id, connection_id):
             resolved = self._repository.resolve(owner_id, connection_id)
+            self.backends.for_target(resolved)
+            if type(resolved) is not ResolvedPostgresConnection or resolved.backend != "postgresql":
+                raise BackendUnavailableError()
+            if (
+                resolved.id != connection_id
+                or (resolved.owner_id is None and owner_id == SCHEMII_CONNECTION_OWNER_ID)
+                or resolved.owner_id not in (None, owner_id)
+                or resolved.ownership != ownership_for_owner(owner_id)
+            ):
+                raise ConnectionNotFoundError("PostgreSQL connection was not found")
             self._target_policy.validate(resolved)
-            yield resolved
+            yield resolved if resolved.owner_id else resolved.model_copy(update={"owner_id": owner_id})
 
-    def delete(self, owner_id: str, connection_id: str, expected_revision: int) -> None:
+    def delete(
+        self, owner_id: str, connection_id: str, expected_revision: int, *, authorize: WriteCheck | None = None,
+    ) -> None:
         with self._lock_for(owner_id, connection_id):
             # Resolve first so a nonexistent connection reports not-found even
             # if a damaged product adapter contains an orphaned reference.
@@ -253,7 +378,15 @@ class ConnectionService:
             }
             if dependencies:
                 raise ConnectionInUseError(dependencies)
-            self._repository.delete(owner_id, connection_id, expected_revision)
+            self._repository.delete(owner_id, connection_id, expected_revision, authorize=authorize)
+
+
+@dataclass(frozen=True)
+class LockedConnection:
+    """Profile and cursor owned by the same metadata write transaction."""
+
+    cursor: Any
+    profile: PostgresConnectionProfile
 
 
 class ProductConnectionAccess:
@@ -268,15 +401,21 @@ class ProductConnectionAccess:
         self._connections = connections
         self.product = product
 
+    @property
+    def requires_account(self) -> bool:
+        auth = self._connections._auth
+        return auth is not None and auth.enabled
+
+    def _required_capabilities(self) -> tuple[str, ...]:
+        access = f"{self.product}:access"
+        return (access, "schemer:author") if self.product == "schemer" else (access,)
+
     def _authority(self, actor_id: str, authority: Any = None) -> Any | None:
         auth = self._connections._auth if authority is None else authority
         if auth is None or not auth.enabled:
             return None
         capabilities = set(auth.capabilities(actor_id))
-        required = {f"{self.product}:access"}
-        if self.product == "schemer":
-            required.add("schemer:author")
-        if not required.issubset(capabilities):
+        if not capabilities.issuperset(self._required_capabilities()):
             raise ConnectionNotFoundError("PostgreSQL connection was not found")
         return auth
 
@@ -288,11 +427,11 @@ class ProductConnectionAccess:
             if auth is None:
                 raise
             grant = auth.connection_access(actor_id, connection_id, self.product)
-            if grant is None:
+            if grant is None or grant["owner_id"] != SCHEMII_CONNECTION_OWNER_ID:
                 raise
             owner_id = grant["owner_id"]
             profile = self._connections.get(owner_id, connection_id)
-            if profile.ownership != "schemii":
+            if profile.ownership != "schemii" or profile.owner_id != owner_id:
                 raise ConnectionNotFoundError("PostgreSQL connection was not found")
         else:
             owner_id = actor_id
@@ -301,6 +440,65 @@ class ProductConnectionAccess:
         if profile.id != connection_id or (profile.owner_id or owner_id) != owner_id:
             raise ConnectionNotFoundError("PostgreSQL connection was not found")
         return profile.model_copy(update={"owner_id": owner_id})
+
+    def _locked_profile(
+        self, actor_id: str, connection_id: str, locked: LockedConnection,
+    ) -> PostgresConnectionProfile:
+        """Hold the current account and qualifying role through the caller's write."""
+        profile = locked.profile
+        auth = self._connections._auth
+        if profile.id != connection_id:
+            raise ConnectionNotFoundError("PostgreSQL connection was not found")
+        if profile.ownership == "user" and profile.owner_id == actor_id:
+            if auth is None or not auth.enabled or all(
+                auth.lock_capability(locked.cursor, actor_id, capability)
+                for capability in self._required_capabilities()
+            ):
+                return profile
+        elif (
+            profile.ownership == "schemii"
+            and profile.owner_id == SCHEMII_CONNECTION_OWNER_ID
+            and profile.owner_id != actor_id
+            and auth is not None and auth.enabled
+            and auth.lock_authoring_grant(locked.cursor, actor_id, connection_id, self.product)
+        ):
+            return profile
+        raise ConnectionNotFoundError("PostgreSQL connection was not found")
+
+    def check_operation(
+        self, actor_id: str, connection_id: str, operation: TargetOperation,
+        *, expected: TargetBinding | None = None, locked: LockedConnection | None = None,
+    ) -> TargetBinding:
+        """Recheck grant, policy and identity, joining a caller's transaction if supplied."""
+        profile = (
+            self.get(actor_id, connection_id)
+            if locked is None
+            else self._locked_profile(actor_id, connection_id, locked)
+        )
+        return self._connections.check_profile_operation(
+            actor_id, self.product, profile, operation, expected=expected,
+        )
+
+    @contextmanager
+    def use_operation(
+        self, actor_id: str, connection_id: str, operation: TargetOperation,
+        gateway: PostgresGateway, *, expected: TargetBinding | None = None,
+        check_access: Callable[[], None] | None = None,
+    ) -> Iterator[AuthorizedTarget]:
+        """Bind one operation, including any extra authority needed after waits.
+
+        check_access must raise on denial and release metadata before returning.
+        Recheck retained results separately via check_operation.
+        """
+
+        def check() -> TargetBinding:
+            binding = self.check_operation(actor_id, connection_id, operation, expected=expected)
+            if check_access is not None:
+                check_access()
+            return binding
+
+        with self._connections.use_checked_operation(check, operation, gateway) as target:
+            yield target
 
     def list(self, actor_id: str) -> list[PostgresConnectionProfile]:
         auth = self._authority(actor_id)
@@ -336,20 +534,18 @@ class ProductConnectionAccess:
     ) -> Iterator[ResolvedPostgresConnection]:
         selected = self.get(actor_id, connection_id)
         owner_id = selected.owner_id or actor_id
+        identity = self._connections.target_identity(selected)
         with self._connections.use(owner_id, connection_id) as resolved:
             # The wait for this owner's lock can outlive the grant or profile.
             # Re-read metadata only. Never acquire a second owner's use lock.
             current = self.get(actor_id, connection_id)
+            adapter = self._connections.backends.for_target(resolved)
             if (
-                current.owner_id != owner_id
-                or current.revision != selected.revision
-                or resolved.id != connection_id
-                or (resolved.owner_id or actor_id) != owner_id
-                or resolved.ownership != selected.ownership
-                or resolved.revision != selected.revision
+                self._connections.target_identity(current) != identity
+                or adapter.identity_for(resolved) != identity
             ):
                 raise ConnectionNotFoundError("PostgreSQL connection was not found")
-            yield resolved.model_copy(update={"owner_id": owner_id})
+            yield resolved
 
 
 class ConnectionMetadataSnapshot:

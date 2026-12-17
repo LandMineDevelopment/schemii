@@ -5,8 +5,7 @@ import { confirmModelDeletion } from "./model-deletion.js";
 export { confirmModelDeletion } from "./model-deletion.js";
 import { namedAction } from "#common/named-action.js";
 import { modelSelect, disposeSelects } from "./select.js";
-import { importedDraft } from "./model-draft.js";
-import { splitDraft } from "./model-state.js";
+import { modelFromCatalog } from "./model-draft.js";
 
 const API = "/api/v1/schemoo";
 
@@ -193,8 +192,7 @@ export async function openModelLibrary(onOpen, options = {}) {
         const catalog = await requestJson(`${API}/catalog?connection_id=${encodeURIComponent(connectionId)}&namespace=${encodeURIComponent(namespace)}`, { timeoutMs: 30000, signal });
         if (signal.aborted || !dialog.open || selection !== ticket) return;
         if (!catalog.tables.length) throw new Error("This schema has no visible tables to model.");
-        const parts = splitDraft(importedDraft(catalog));
-        const model = await requestJson(`${API}/models`, { method: "POST", body: { name: name.value.trim(), connectionId, namespace, ...parts, catalogFingerprint: catalog.fingerprint }, timeoutMs: 30000 });
+        const model = await requestJson(`${API}/models`, { method: "POST", body: modelFromCatalog(name.value.trim(), connectionId, namespace, catalog), timeoutMs: 30000 });
         name.value = "";
         if (ticket === selection) status.textContent = "";
         await showSaved(model, ticket);

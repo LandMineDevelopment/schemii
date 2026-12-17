@@ -6,21 +6,29 @@ responsible for validation, revisions and product-level ownership checks.
 """
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
+from hashlib import sha256
 import inspect
+import json
 from types import SimpleNamespace
 from typing import Annotated, Literal, Union, get_type_hints
 
 from fastapi import Response
 from fastapi.params import Param
 from pydantic import ConfigDict, Field, RootModel, create_model
+from schemii.common.ai.targets import check_source, check_target, fingerprint, list_namespaces, use_probe
 from schemii.common.api.models import ApiModel
+from schemii.common.connections.operations import TargetOperation
+from schemii.common.connections.store import WriteCancelledError
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal
+from schemii.common.postgres.console.models import ReportCancellation
 from schemii.common.connections import routes as connections
 from schemii.common.connections.models import PostgresConnectionCreate, PostgresConnectionUpdate
 from schemii.schemii.workspaces import routes as workspaces
 from schemii.schemii.designs import routes as designs
 from schemii.schemii.console import routes as console
+from .source_decision import check_approved_sources, check_mutation_sources, current_targets
 
 
 @dataclass(frozen=True)
@@ -73,6 +81,90 @@ OPERATIONS = {
 }
 
 APP_PERMISSIONS = {item.permission: (item.label, item.group, 'app_actions', 'app_approval_required') for item in OPERATIONS.values()}
+WORKSPACE_WRITES = {'open_postgres_workspace', 'update_browser_layout'}
+_WORKSPACE_INSPECTIONS = WORKSPACE_WRITES | {'get_catalog'}
+WORKSPACE_METADATA = {'get_workspace', 'update_workspace', 'delete_workspace'}
+PROFILE_WRITES = {'create_connection', 'update_connection', 'delete_connection'}
+METADATA_WRITES = PROFILE_WRITES | {'create_workspace', 'update_workspace', 'delete_workspace'}
+_CONNECTION_PROBES = {'list_namespaces', 'test_connection'}
+GUARDED_ACTIONS = METADATA_WRITES | _WORKSPACE_INSPECTIONS | _CONNECTION_PROBES
+INVENTORIES = {'list_connections', 'list_workspaces'}
+
+
+@dataclass(frozen=True)
+class InventoryBinding:
+    """Only an opaque digest of the exact visible selection survives delivery."""
+
+    operation: str
+    digest: str
+
+
+def _inventories(services, owner, names):
+    """Project both lists from one grant-scoped read, without resolving credentials."""
+    spaces = services.workspaces.list(owner) if "list_workspaces" in names else ()
+    needed = {item.connection_id for item in spaces if item.connection_id}
+    profiles, sources = {}, {}
+    if "list_connections" in names or needed:
+        with connections.discovery_errors():
+            access = services.connections.for_product("schemii")
+            visible = access.list(owner)
+        for profile in visible:
+            if "list_connections" not in names and profile.id not in needed:
+                continue
+            try:
+                with connections.discovery_errors():
+                    binding = services.connections.check_profile_operation(
+                        owner, "schemii", profile, TargetOperation.AI_READ
+                    )
+            except ApiProblem:
+                continue
+            profiles[profile.id] = profile
+            sources[profile.id] = binding
+
+    def selection(name, value, selected):
+        # Keep the durable review digest stable. Only the delivery decision
+        # needs the per-profile evidence, including recreations under one ID.
+        targets = {binding: profiles[key].created_at for key, binding in selected.items()}
+        identities = {binding.identity.profile_id: (fingerprint(binding), created.isoformat())
+                      for binding, created in targets.items()}
+        summary = value.model_dump(mode="json", by_alias=True)
+        encoded = json.dumps([owner, identities, summary], sort_keys=True, separators=(",", ":")).encode()
+        return InventoryBinding(name, sha256(encoded).hexdigest()), summary, targets
+
+    if "list_connections" in names:
+        value = connections.ConnectionListResponse(connections=list(profiles.values()))
+        yield selection("list_connections", value, sources)
+    if "list_workspaces" in names:
+        selected = []
+        for space in spaces:
+            if space.connection_id:
+                profile = profiles.get(space.connection_id)
+                if (profile is None or profile.owner_id != (space.connection_owner_id or owner)
+                        or profile.database != space.database):
+                    continue
+            selected.append(space)
+        identities = {space.connection_id: sources[space.connection_id] for space in selected if space.connection_id}
+        yield selection("list_workspaces", workspaces.WorkspaceListResponse(workspaces=selected), identities)
+
+
+def inventory(services, owner, name, *, expected=None):
+    if name not in INVENTORIES:
+        raise ValueError("Unknown inventory")
+    current, summary, targets = next(_inventories(services, owner, {name}))
+    if ((expected is not None and expected != current)
+            or not targets.items() <= current_targets(services.connections, owner, targets).items()):
+        raise ApiProblem(409, "target_changed", "The visible inventory changed. Request a fresh list.")
+    return current, summary
+
+
+def inventory_targets(services, owner, bindings):
+    """Defer the final decision until all other sources on the page are known."""
+    try:
+        names = {item.operation for item in bindings}
+        return {binding: targets for binding, _, targets in _inventories(services, owner, names)
+                if binding in bindings}
+    except ApiProblem:
+        return {}
 
 
 def _public_connection_body(model):
@@ -97,6 +189,9 @@ for name, operation in OPERATIONS.items():
             default = deepcopy(default)
         elif default is inspect.Parameter.empty:
             default = ...
+        if key == 'product':
+            # An application action cannot borrow a different product's grants.
+            annotation = Literal['schemii']
         if key == 'body' and annotation in _PUBLIC_CONNECTIONS:
             annotation = _PUBLIC_CONNECTIONS[annotation]
         if key == 'workspace_id':
@@ -117,26 +212,116 @@ def permission_id(action):
     return OPERATIONS[AppAction.model_validate(action).root.operation].permission
 
 
-def execute_action(services, owner, workspace_id, action):
+def targets_database(name):
+    return (name in _WORKSPACE_INSPECTIONS or name in WORKSPACE_METADATA
+            or name not in _INPUTS or "connection_id" in _INPUTS[name].model_fields)
+
+
+def target_operations(name):
+    if name in _WORKSPACE_INSPECTIONS:
+        return (TargetOperation.INSPECT_CATALOG,)
+    return {
+        "test_connection": (TargetOperation.TEST_CONNECTION,),
+        "list_namespaces": (TargetOperation.LIST_NAMESPACES,),
+        "update_connection": (TargetOperation.AI_WRITE,),
+        "delete_connection": (TargetOperation.AI_WRITE,),
+    }.get(name, ())
+
+
+def action_target(services, owner, workspace_id, action, *, expected=None, selected=None):
+    """Resolve the destination named by the action, which can differ from the chat."""
+    parsed = AppAction.model_validate(action).root
+    name, args = parsed.operation, parsed.args
+    if name in INVENTORIES:
+        return inventory(services, owner, name, expected=expected)[0]
+    if name in WORKSPACE_METADATA:
+        workspace = selected or services.workspaces.get(owner, args.workspace_id or workspace_id)
+        if not workspace.connection_id and expected is None:
+            return None
+        return check_source(services.connections.for_product("schemii"), owner, workspace, expected=expected)
+    if name in _WORKSPACE_INSPECTIONS:
+        access = services.connections.for_product("schemii")
+        if name == 'open_postgres_workspace':
+            return check_target(access, owner, args.body.connection_id,
+                                *target_operations(name), expected=expected)
+        workspace = services.workspaces.get(owner, args.workspace_id or workspace_id)
+        return check_source(access, owner, workspace, *target_operations(name), expected=expected)
+    if hasattr(args, 'connection_id'):
+        return check_target(services.connections.for_product("schemii"), owner,
+                            args.connection_id, *target_operations(name), expected=expected)
+    return None
+
+
+def execute_action(services, owner, workspace_id, action, *, expected=None, sources=(), check_turn=None):
     parsed = AppAction.model_validate(action).root
     operation = OPERATIONS[parsed.operation]
-    kwargs = {key: getattr(parsed.args, key) for key in type(parsed.args).model_fields}
-    if 'workspace_id' in kwargs:
-        kwargs['workspace_id'] = kwargs['workspace_id'] or workspace_id
-    if parsed.operation == 'delete_workspace' and kwargs['workspace_id'] == workspace_id:
+    if parsed.operation in INVENTORIES:
+        return inventory(services, owner, parsed.operation, expected=expected)[1]
+    if parsed.operation == 'delete_workspace' and (parsed.args.workspace_id or workspace_id) == workspace_id:
         # PostgreSQL cascades workspace deletion through this conversation's
         # proposals and operation receipts. Keep the approved action auditable;
         # another workspace's assistant can delete this workspace normally.
         raise ApiProblem(409, 'ai_current_workspace_delete',
                          'Delete this workspace from the workspace manager or from another workspace assistant. Deleting it here would also delete this conversation and its approval receipt.')
+    selected = None
+    if parsed.operation in {'update_workspace', 'delete_workspace'}:
+        selected = services.workspaces.get_target(owner, parsed.args.workspace_id or workspace_id)
+    binding = action_target(services, owner, workspace_id, action, expected=expected, selected=selected)
+    if parsed.operation in _CONNECTION_PROBES:
+        access = services.connections.for_product("schemii")
+        check_sources = partial(check_approved_sources, access, owner, sources)
+        if parsed.operation == 'list_namespaces':
+            result = list_namespaces(access, binding, services.postgres, check_sources=check_sources)
+        else:
+            with use_probe(access, binding, TargetOperation.TEST_CONNECTION,
+                           services.postgres, check_sources=check_sources) as target:
+                result = connections.connection_test_result(target)
+        return result.model_dump(mode='json', by_alias=True)
+    kwargs = {key: getattr(parsed.args, key) for key in type(parsed.args).model_fields}
+    if 'workspace_id' in kwargs:
+        kwargs['workspace_id'] = kwargs['workspace_id'] or workspace_id
     if 'body' in kwargs:
-        expected = get_type_hints(operation.handler)['body']
+        body_type = get_type_hints(operation.handler)['body']
         # Preserve omitted update fields; explicit null is never synthesized.
-        kwargs['body'] = expected.model_validate(kwargs['body'].model_dump(exclude_unset=True))
+        kwargs['body'] = body_type.model_validate(kwargs['body'].model_dump(exclude_unset=True))
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
     if 'response' in inspect.signature(operation.handler).parameters:
         kwargs['response'] = Response()
-    value = operation.handler(request=request, principal=Principal(user_id=owner, authentication_source='local_prototype'), **kwargs)
+    if parsed.operation in METADATA_WRITES:
+        required = target_operations(parsed.operation)
+
+        def authorize(cursor):
+            check_mutation_sources(services.connections, owner, sources, cursor=cursor,
+                                   target=binding, operations=required)
+            if check_turn is not None:
+                check_turn(cursor)
+
+        if parsed.operation in PROFILE_WRITES:
+            principal = connections.MutationPrincipal(
+                user_id=owner, authentication_source='local_prototype', authorize=authorize,
+            )
+        else:
+            principal = workspaces.WorkspaceMutationPrincipal(
+                user_id=owner, authentication_source='local_prototype',
+                guard=workspaces.WorkspaceMutationGuard(selected, authorize),
+            )
+    elif parsed.operation in _WORKSPACE_INSPECTIONS:
+        principal = workspaces.AssistantWorkspacePrincipal(
+            user_id=owner, authentication_source='local_prototype', target=binding, sources=sources,
+            check_turn=check_turn if parsed.operation in WORKSPACE_WRITES else None,
+        )
+    else:
+        principal = Principal(user_id=owner, authentication_source='local_prototype')
+    try:
+        value = operation.handler(request=request, principal=principal, **kwargs)
+    except WriteCancelledError as error:
+        raise ApiProblem(409, "ai_request_cancelled", "The request was stopped or its permissions changed.") from error
+    if parsed.operation == 'cancel_query':
+        value = ReportCancellation(id=value.id, status=value.status)
+    # A committed change must keep its real outcome. The assistant checks
+    # delivery separately and can withhold details after access changes.
+    if binding is not None and parsed.operation not in METADATA_WRITES:
+        action_target(services, owner, workspace_id, action, expected=binding)
     if isinstance(value, Response):
         return {'status': 'succeeded', 'operation': parsed.operation, 'httpStatus': value.status_code}
     if hasattr(value, 'model_dump'):

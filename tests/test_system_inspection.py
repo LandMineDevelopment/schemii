@@ -408,12 +408,12 @@ def test_system_inspection_joins_routes_services_repositories_and_gateway_calls(
     layout_targets = {
         objects[call["objectId"]]["qualname"]: call for call in layout_calls
     }
-    assert "ConnectionService.use" in layout_targets
+    assert "ProductConnectionAccess.use_operation" in layout_targets
     assert "PsycopgPostgresGateway.introspect" in layout_targets
     assert "InMemoryWorkspaceRepository.update_layout" in layout_targets
     assert "with" in {
         context["kind"]
-        for context in layout_targets["ConnectionService.use"]["contexts"]
+        for context in layout_targets["ProductConnectionAccess.use_operation"]["contexts"]
     }
     assert "finally" in {
         context["kind"]
@@ -637,6 +637,11 @@ def test_system_inspection_derives_data_shapes_and_call_argument_flow(
     ] == [
         ("owner_id", "str", "principal.user_id"),
         ("request", "PostgresConnectionCreate", "body"),
+        (
+            "authorize",
+            "Callable[[Any | None], None] | None",
+            "principal.authorize if isinstance(principal, MutationPrincipal) else None",
+        ),
     ]
     assert service_call["targetSignature"]["returnAnnotation"] == (
         "PostgresConnectionProfile"

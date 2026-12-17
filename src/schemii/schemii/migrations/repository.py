@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import secrets
 import threading
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import (
     Any,
@@ -19,7 +19,16 @@ from typing import (
     runtime_checkable,
 )
 
+from pydantic import TypeAdapter
+
+from schemii.common.backends import BackendUnavailableError
+from schemii.common.connections.operations import TargetBinding
+from schemii.common.connections.policy import ConnectionTargetForbiddenError
+from schemii.common.connections.postgres_store import PostgresConnectionRepository
+from schemii.common.connections.service import LockedConnection
+from schemii.common.connections.store import ConnectionNotFoundError, WriteCancelledError, WriteCheck
 from schemii.common.postgres.models import PostgresCatalog
+from schemii.schemii.ai.source_decision import ApprovedSource
 from schemii.schemii.designs.history_retention import prune_postgres_history
 from schemii.schemii.designs.models import (
     SchemiiDesignContent,
@@ -28,6 +37,7 @@ from schemii.schemii.designs.models import (
 from schemii.schemii.designs.store import (
     DesignConflictError,
     DesignRepository,
+    InMemoryDesignRepository,
     authored_content_document,
     design_fingerprint,
     design_object_ids,
@@ -41,6 +51,33 @@ from .models import (
     MigrationExternalChange,
     MigrationPlan,
 )
+
+
+_BINDING = TypeAdapter(TargetBinding)
+_SOURCES = TypeAdapter(tuple[ApprovedSource, ...])
+TargetCheck = Callable[[LockedConnection | None], None]
+
+
+def writer_authorization(authorize: TargetCheck | None, check_turn: WriteCheck | None) -> TargetCheck | None:
+    """Add a turn check at publication only, never to a worker or a delivery check."""
+    if check_turn is None:
+        return authorize
+
+    def check(locked: LockedConnection | None) -> None:
+        if authorize is not None:
+            authorize(locked)
+        check_turn(locked.cursor if locked is not None else None)
+
+    return check
+
+
+def _reservation_identity(target: TargetBinding, sources: tuple[ApprovedSource, ...]) -> dict[str, Any]:
+    # Keep legacy reservations readable. In the new shape even an older
+    # worker cannot mistake a multi-source approval for a single binding.
+    approval = asdict(target)
+    if sources:
+        approval = {"binding": approval, "sources": [asdict(source) for source in sources]}
+    return {"reservedAssistantTarget": approval}
 
 
 class MigrationRepositoryError(RuntimeError):
@@ -109,6 +146,8 @@ class PlanAuthority:
     required_empty_tables: tuple[str, ...] = ()
     rebuild_table_ids: tuple[str, ...] = ()
     connection_owner_id: str | None = None
+    # Older PostgreSQL reviews persisted only the owner, profile, revision and database.
+    target_binding: TargetBinding | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +170,8 @@ class ExecutionRecord:
     error_detail: dict[str, Any] | None = None
     lease_owner: str | None = None
     lease_expires_at: datetime | None = None
+    assistant_target: TargetBinding | None = None
+    assistant_sources: tuple[ApprovedSource, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,6 +323,7 @@ class MigrationRepository(Protocol):
         self,
         *,
         metadata_cursor: Any | None,
+        check_turn: WriteCheck | None = None,
         owner_id: str,
         workspace_id: str,
         connection_id: str,
@@ -291,7 +333,9 @@ class MigrationRepository(Protocol):
         baseline: WorkspaceImportBaseline,
     ) -> BaselineRecord: ...
 
-    def create_plan(self, record: PlanRecord) -> MigrationPlan: ...
+    def create_plan(
+        self, record: PlanRecord, *, authorize: TargetCheck | None = None
+    ) -> MigrationPlan: ...
     def get_plan(self, owner_id: str, plan_id: str) -> PlanRecord: ...
     def reserve_execution(
         self,
@@ -302,6 +346,9 @@ class MigrationRepository(Protocol):
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
+        assistant_target: TargetBinding | None = None,
+        assistant_sources: tuple[ApprovedSource, ...] = (),
+        authorize: TargetCheck | None = None,
     ) -> ExecutionReservation: ...
     def claim_next_execution(
         self,
@@ -333,6 +380,7 @@ class MigrationRepository(Protocol):
         expected_revision: int,
         allowed_from: Collection[MigrationExecutionStatus],
         status: MigrationExecutionStatus,
+        authorize: TargetCheck | None = None,
         lease_owner: str | None = None,
         lease_expires_at: datetime | None = None,
         recover_expired_before: datetime | None = None,
@@ -353,6 +401,7 @@ class MigrationRepository(Protocol):
         resolved_content: SchemiiDesignContent,
         live_content: SchemiiDesignContent,
         resolutions: list[dict[str, str]],
+        authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution: ...
 
 
@@ -403,8 +452,10 @@ class InMemoryMigrationRepository:
                 for (candidate_owner, _), record in self._executions.items()
             )
 
-    def create_baseline(self, **values: Any) -> BaselineRecord:
+    def create_baseline(self, *, check_turn: WriteCheck | None = None, **values: Any) -> BaselineRecord:
         with self._lock:
+            if check_turn is not None:
+                check_turn(None)
             key = (values["owner_id"], values["workspace_id"])
             rows = self._baselines.setdefault(key, [])
             predecessor = rows[-1] if rows else None
@@ -442,6 +493,7 @@ class InMemoryMigrationRepository:
         self,
         *,
         metadata_cursor: Any | None,
+        check_turn: WriteCheck | None = None,
         owner_id: str,
         workspace_id: str,
         connection_id: str,
@@ -453,6 +505,7 @@ class InMemoryMigrationRepository:
         if metadata_cursor is not None:
             raise ValueError("In-memory imports cannot join a PostgreSQL transaction")
         return self.create_baseline(
+            check_turn=check_turn,
             owner_id=owner_id,
             workspace_id=workspace_id,
             connection_id=connection_id,
@@ -469,14 +522,20 @@ class InMemoryMigrationRepository:
             expected_predecessor_id=None,
         )
 
-    def create_plan(self, record: PlanRecord) -> MigrationPlan:
+    def create_plan(
+        self, record: PlanRecord, *, authorize: TargetCheck | None = None
+    ) -> MigrationPlan:
         if self._workspace_claim_guard is None:
-            return self._create_plan_locked(record)
+            return self._create_plan_locked(record, authorize)
         with self._workspace_claim_guard(record.owner_id, record.plan.workspace_id):
-            return self._create_plan_locked(record)
+            return self._create_plan_locked(record, authorize)
 
-    def _create_plan_locked(self, record: PlanRecord) -> MigrationPlan:
+    def _create_plan_locked(
+        self, record: PlanRecord, authorize: TargetCheck | None
+    ) -> MigrationPlan:
         with self._lock:
+            if authorize is not None:
+                authorize(None)
             if any(
                 candidate_owner == record.owner_id
                 and candidate.execution.workspace_id == record.plan.workspace_id
@@ -516,6 +575,9 @@ class InMemoryMigrationRepository:
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
+        assistant_target: TargetBinding | None = None,
+        assistant_sources: tuple[ApprovedSource, ...] = (),
+        authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._lock:
             record = self.get_plan(owner_id, plan_id)
@@ -528,6 +590,9 @@ class InMemoryMigrationRepository:
                 confirm_destructive,
                 confirm_external_changes,
                 reserved_at=reserved_at,
+                assistant_target=assistant_target,
+                assistant_sources=assistant_sources,
+                authorize=authorize,
             )
         with self._workspace_claim_guard(owner_id, workspace_id):
             return self._reserve_execution_locked(
@@ -537,6 +602,9 @@ class InMemoryMigrationRepository:
                 confirm_destructive,
                 confirm_external_changes,
                 reserved_at=reserved_at,
+                assistant_target=assistant_target,
+                assistant_sources=assistant_sources,
+                authorize=authorize,
             )
 
     def _reserve_execution_locked(
@@ -548,6 +616,9 @@ class InMemoryMigrationRepository:
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
+        assistant_target: TargetBinding | None = None,
+        assistant_sources: tuple[ApprovedSource, ...] = (),
+        authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._lock:
             record = self.get_plan(owner_id, plan_id)
@@ -558,6 +629,8 @@ class InMemoryMigrationRepository:
                 confirm_destructive=confirm_destructive,
                 confirm_external_changes=confirm_external_changes,
             )
+            if authorize is not None:
+                authorize(None)
             existing_id = self._execution_by_plan.get((owner_id, plan_id))
             if existing_id:
                 return ExecutionReservation(
@@ -597,6 +670,8 @@ class InMemoryMigrationRepository:
                 confirmed_review_digest=review_digest,
                 destructive_confirmed=confirm_destructive,
                 external_changes_confirmed=confirm_external_changes,
+                assistant_target=assistant_target,
+                assistant_sources=assistant_sources,
             )
             self._execution_by_plan[(owner_id, plan_id)] = execution.id
             self._executions[(owner_id, execution.id)] = execution_record
@@ -656,15 +731,9 @@ class InMemoryMigrationRepository:
                     "updated_at": claimed_at,
                 }
             )
-            claimed = ExecutionRecord(
-                owner_id=current.owner_id,
+            claimed = replace(
+                current,
                 execution=execution,
-                confirmed_review_digest=current.confirmed_review_digest,
-                destructive_confirmed=current.destructive_confirmed,
-                external_changes_confirmed=current.external_changes_confirmed,
-                target_identity=current.target_identity,
-                intended_result=current.intended_result,
-                error_detail=current.error_detail,
                 lease_owner=lease_owner,
                 lease_expires_at=lease_expires_at,
             )
@@ -685,17 +754,11 @@ class InMemoryMigrationRepository:
                 return False
             if current.execution.status not in {"reserved", "applying", "succeeded"}:
                 return False
-            self._executions[(owner_id, execution_id)] = ExecutionRecord(
-                owner_id=current.owner_id,
+            self._executions[(owner_id, execution_id)] = replace(
+                current,
                 execution=current.execution.model_copy(
                     update={"recovery_available_at": lease_expires_at}
                 ),
-                confirmed_review_digest=current.confirmed_review_digest,
-                destructive_confirmed=current.destructive_confirmed,
-                external_changes_confirmed=current.external_changes_confirmed,
-                target_identity=current.target_identity,
-                intended_result=current.intended_result,
-                error_detail=current.error_detail,
                 lease_owner=lease_owner,
                 lease_expires_at=lease_expires_at,
             )
@@ -764,6 +827,7 @@ class InMemoryMigrationRepository:
         expected_revision: int,
         allowed_from: Collection[MigrationExecutionStatus],
         status: MigrationExecutionStatus,
+        authorize: TargetCheck | None = None,
         lease_owner: str | None = None,
         lease_expires_at: datetime | None = None,
         recover_expired_before: datetime | None = None,
@@ -784,6 +848,8 @@ class InMemoryMigrationRepository:
                 allowed_from=allowed_from,
                 status=status,
             )
+            if authorize is not None:
+                authorize(None)
             if current.lease_owner is not None:
                 lease_matches = lease_owner is not None and lease_owner == current.lease_owner
                 lease_is_stale = (
@@ -861,6 +927,7 @@ class InMemoryMigrationRepository:
         resolved_content: SchemiiDesignContent,
         live_content: SchemiiDesignContent,
         resolutions: list[dict[str, str]],
+        authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution:
         if self._workspace_claim_guard is None:
             return self._reconcile_drift_locked(
@@ -869,6 +936,7 @@ class InMemoryMigrationRepository:
                 resolved_content=resolved_content,
                 live_content=live_content,
                 resolutions=resolutions,
+                authorize=authorize,
             )
         with self._workspace_claim_guard(
             record.owner_id, record.plan.workspace_id
@@ -879,6 +947,7 @@ class InMemoryMigrationRepository:
                 resolved_content=resolved_content,
                 live_content=live_content,
                 resolutions=resolutions,
+                authorize=authorize,
             )
 
     def _reconcile_drift_locked(
@@ -889,8 +958,12 @@ class InMemoryMigrationRepository:
         resolved_content: SchemiiDesignContent,
         live_content: SchemiiDesignContent,
         resolutions: list[dict[str, str]],
+        authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution:
-        with self._lock:
+        # Ordinary design edits hold the design lock when consulting migration
+        # state. Take the same order and validate only after both waits.
+        design_lock = self._designs._lock if isinstance(self._designs, InMemoryDesignRepository) else nullcontext()
+        with design_lock, self._lock:
             if any(
                 candidate_owner == record.owner_id
                 and candidate.execution.workspace_id == record.plan.workspace_id
@@ -901,6 +974,8 @@ class InMemoryMigrationRepository:
                     "migration_execution_active",
                     "Finish or reconcile the current migration execution before resolving drift",
                 )
+            if authorize is not None:
+                authorize(None)
             design = self._designs.replace(
                 record.owner_id,
                 record.plan.workspace_id,
@@ -943,6 +1018,22 @@ class InMemoryMigrationRepository:
                 incorporated_external_changes=record.plan.external_changes,
                 created_at=_now(),
             )
+
+
+def lock_migration_target(cursor: Any, owner_id: str, connection_id: str) -> LockedConnection:
+    """Pin the profile before workspace locks. Grants are checked after all waits."""
+    cursor.execute(
+        "SELECT * FROM metadata.postgres_connections WHERE owner_id = %s AND id = %s FOR UPDATE",
+        (owner_id, connection_id),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise MigrationConflictError(
+            "workspace_target_changed",
+            "The migration target connection no longer exists",
+        )
+    profile = PostgresConnectionRepository.profile_from_row(dict(row, credential_stored=False))
+    return LockedConnection(cursor, profile)
 
 
 class PostgresMigrationRepository:
@@ -1009,6 +1100,7 @@ class PostgresMigrationRepository:
         self,
         *,
         metadata_cursor: Any | None,
+        check_turn: WriteCheck | None = None,
         owner_id: str,
         workspace_id: str,
         connection_id: str,
@@ -1034,14 +1126,20 @@ class PostgresMigrationRepository:
             "expected_predecessor_id": None,
         }
         if metadata_cursor is not None:
-            return self._insert_baseline(metadata_cursor, **values)
-        return self.create_baseline(**values)
+            return self._insert_baseline(metadata_cursor, check_turn=check_turn, **values)
+        return self.create_baseline(check_turn=check_turn, **values)
 
-    def create_plan(self, record: PlanRecord) -> MigrationPlan:
+    def create_plan(
+        self, record: PlanRecord, *, authorize: TargetCheck | None = None
+    ) -> MigrationPlan:
         review = record.plan.model_dump(mode="json", by_alias=False)
         authority = self._authority_document(record.authority)
         with self._transaction() as connection:
             with connection.cursor() as cursor:
+                target = lock_migration_target(
+                    cursor, record.authority.connection_owner_id or record.owner_id,
+                    record.authority.connection_id,
+                )
                 cursor.execute(
                     """
                     SELECT id
@@ -1079,6 +1177,8 @@ class PostgresMigrationRepository:
                     """,
                     (record.owner_id, record.plan.created_at),
                 )
+                if authorize is not None:
+                    authorize(target)
                 cursor.execute(
                     """
                     INSERT INTO schemii.migration_plans (
@@ -1145,6 +1245,9 @@ class PostgresMigrationRepository:
         confirm_external_changes: bool,
         *,
         reserved_at: datetime,
+        assistant_target: TargetBinding | None = None,
+        assistant_sources: tuple[ApprovedSource, ...] = (),
+        authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
@@ -1155,15 +1258,9 @@ class PostgresMigrationRepository:
                 authority_row = cursor.fetchone()
                 if authority_row is None:
                     raise MigrationNotFoundError("Migration plan was not found")
-                cursor.execute(
-                    "SELECT id FROM metadata.postgres_connections WHERE owner_id = %s AND id = %s FOR UPDATE",
-                    (authority_row["connection_owner_id"], authority_row["connection_id"]),
+                target = lock_migration_target(
+                    cursor, authority_row["connection_owner_id"], authority_row["connection_id"],
                 )
-                if cursor.fetchone() is None:
-                    raise MigrationConflictError(
-                        "workspace_target_changed",
-                        "The migration target connection no longer exists",
-                    )
                 cursor.execute(
                     "SELECT id FROM schemii.workspaces WHERE owner_id = %s AND id = %s FOR UPDATE",
                     (owner_id, authority_row["workspace_id"]),
@@ -1189,6 +1286,8 @@ class PostgresMigrationRepository:
                     (owner_id, plan_id),
                 )
                 existing = cursor.fetchone()
+                if authorize is not None:
+                    authorize(target)
                 if existing:
                     return ExecutionReservation(
                         record=self._execution(cursor, existing),
@@ -1236,8 +1335,8 @@ class PostgresMigrationRepository:
                     INSERT INTO schemii.migration_executions (
                         id, plan_id, workspace_id, owner_id, status,
                         confirmed_review_digest, destructive_confirmed,
-                        external_changes_confirmed, created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, 'reserved', %s, %s, %s, %s, %s)
+                        external_changes_confirmed, target_identity, created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, 'reserved', %s, %s, %s, %s::jsonb, %s, %s)
                     RETURNING *
                     """,
                     (
@@ -1248,6 +1347,8 @@ class PostgresMigrationRepository:
                         review_digest,
                         confirm_destructive,
                         confirm_external_changes,
+                        self._json_dump(_reservation_identity(assistant_target, assistant_sources))
+                        if assistant_target is not None else None,
                         reserved_at,
                         reserved_at,
                     ),
@@ -1448,6 +1549,7 @@ class PostgresMigrationRepository:
         expected_revision: int,
         allowed_from: Collection[MigrationExecutionStatus],
         status: MigrationExecutionStatus,
+        authorize: TargetCheck | None = None,
         lease_owner: str | None = None,
         lease_expires_at: datetime | None = None,
         recover_expired_before: datetime | None = None,
@@ -1462,6 +1564,21 @@ class PostgresMigrationRepository:
     ) -> ExecutionRecord:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
+                if authorize is not None:
+                    # Keep the same profile-first lock order as reservation.
+                    cursor.execute(
+                        """
+                        SELECT p.connection_owner_id, p.connection_id
+                        FROM schemii.migration_plans p
+                        JOIN schemii.migration_executions e ON e.plan_id = p.id
+                        WHERE e.owner_id = %s AND e.id = %s AND p.owner_id = e.owner_id
+                        """,
+                        (owner_id, execution_id),
+                    )
+                    source = cursor.fetchone()
+                    if source is None:
+                        raise MigrationNotFoundError("Migration execution was not found")
+                    target = lock_migration_target(cursor, source["connection_owner_id"], source["connection_id"])
                 cursor.execute(
                     "SELECT * FROM schemii.migration_executions WHERE owner_id = %s AND id = %s FOR UPDATE",
                     (owner_id, execution_id),
@@ -1476,6 +1593,8 @@ class PostgresMigrationRepository:
                     allowed_from=allowed_from,
                     status=status,
                 )
+                if authorize is not None:
+                    authorize(target)
                 if current_record.lease_owner is not None:
                     lease_matches = (
                         lease_owner is not None
@@ -1529,6 +1648,9 @@ class PostgresMigrationRepository:
                         continue
                     assignments.append(f"{column} = %s")
                     parameters.append(value)
+                if current_record.assistant_target is not None and target_identity is UNSET:
+                    # A reservation that failed before on_started has no physical identity.
+                    target_identity = None
                 json_updates = (
                     ("target_identity", target_identity),
                     ("intended_result", intended_result),
@@ -1599,6 +1721,7 @@ class PostgresMigrationRepository:
         resolved_content: SchemiiDesignContent,
         live_content: SchemiiDesignContent,
         resolutions: list[dict[str, str]],
+        authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution:
         serialized = self._json_dump(authored_content_document(resolved_content))
         fingerprint = design_fingerprint(resolved_content)
@@ -1607,20 +1730,10 @@ class PostgresMigrationRepository:
                 # Match execution reservation's lock order so target changes,
                 # workspace lifecycle changes, and drift resolution cannot
                 # cross after their respective authority checks.
-                cursor.execute(
-                    """
-                    SELECT id
-                    FROM metadata.postgres_connections
-                    WHERE owner_id = %s AND id = %s
-                    FOR UPDATE
-                    """,
-                    (record.authority.connection_owner_id or record.owner_id, record.authority.connection_id),
+                target = lock_migration_target(
+                    cursor, record.authority.connection_owner_id or record.owner_id,
+                    record.authority.connection_id,
                 )
-                if cursor.fetchone() is None:
-                    raise MigrationConflictError(
-                        "workspace_target_changed",
-                        "The migration target connection no longer exists",
-                    )
                 cursor.execute(
                     """
                     SELECT id
@@ -1669,6 +1782,8 @@ class PostgresMigrationRepository:
                     (record.owner_id, record.plan.workspace_id),
                 )
                 history_state = cursor.fetchone()
+                if authorize is not None:
+                    authorize(target)
                 if history_state is None:
                     current_content = SchemiiDesignContent.model_validate(
                         self._json_load(design_row["content"])
@@ -1902,7 +2017,9 @@ class PostgresMigrationRepository:
         )
         return bool(cursor.fetchone()["active"])
 
-    def _insert_baseline(self, cursor: Any, **values: Any) -> BaselineRecord:
+    def _insert_baseline(
+        self, cursor: Any, *, check_turn: WriteCheck | None = None, **values: Any,
+    ) -> BaselineRecord:
         cursor.execute(
             "SELECT baseline_id, baseline_revision FROM schemii.workspace_schema_baseline_heads WHERE owner_id = %s AND workspace_id = %s FOR UPDATE",
             (values["owner_id"], values["workspace_id"]),
@@ -1915,6 +2032,8 @@ class PostgresMigrationRepository:
                 "The workspace synchronization baseline changed",
                 {"currentBaselineId": current_id},
             )
+        if check_turn is not None:
+            check_turn(cursor)
         revision = int(head["baseline_revision"]) + 1 if head else 1
         baseline_id = f"mbl_{secrets.token_hex(16)}"
         cursor.execute(
@@ -1982,6 +2101,7 @@ class PostgresMigrationRepository:
             "namespace": authority.namespace,
             "requiredEmptyTables": list(authority.required_empty_tables),
             "rebuildTableIds": list(authority.rebuild_table_ids),
+            **({"targetBinding": asdict(authority.target_binding)} if authority.target_binding else {}),
         }
 
     def _baseline(self, row: dict[str, Any]) -> BaselineRecord:
@@ -2022,6 +2142,10 @@ class PostgresMigrationRepository:
                 database=authority["database"], namespace=authority["namespace"],
                 required_empty_tables=tuple(authority.get("requiredEmptyTables", ())),
                 rebuild_table_ids=tuple(authority.get("rebuildTableIds", ())),
+                target_binding=(
+                    _BINDING.validate_json(self._json_dump(authority["targetBinding"]), strict=True)
+                    if "targetBinding" in authority else None
+                ),
             ),
         )
 
@@ -2030,12 +2154,31 @@ class PostgresMigrationRepository:
         sync = cursor.fetchone()
         copied = dict(row)
         copied["sync_status"] = sync["status"] if sync else None
+        # Before on_started there is no physical transaction. Only the tagged
+        # reservation binding may occupy this slot. Never pass it to recovery,
+        # even if a stale row still contains it after the reservation ended.
+        identity = self._json_load(row["target_identity"])
+        assistant_target = None
+        assistant_sources = ()
+        if identity is not None and row["status"] == "reserved":
+            approval = identity["reservedAssistantTarget"]
+            if "binding" in approval:
+                assistant_sources = _SOURCES.validate_json(self._json_dump(approval.get("sources", [])), strict=True)
+                if not assistant_sources:
+                    raise MigrationStorageUnavailableError()
+                approval = approval["binding"]
+            assistant_target = _BINDING.validate_json(self._json_dump(approval), strict=True)
+            identity = None
+        elif identity is not None and "reservedAssistantTarget" in identity:
+            identity = None
         return ExecutionRecord(
             owner_id=row["owner_id"], execution=self._public_execution(copied),
             confirmed_review_digest=row["confirmed_review_digest"],
             destructive_confirmed=row["destructive_confirmed"],
             external_changes_confirmed=row["external_changes_confirmed"],
-            target_identity=self._json_load(row["target_identity"]) if row["target_identity"] is not None else None,
+            target_identity=identity,
+            assistant_target=assistant_target,
+            assistant_sources=assistant_sources,
             intended_result=self._json_load(row["intended_result"]) if row["intended_result"] is not None else None,
             error_detail=(
                 self._json_load(row["error_detail"])
@@ -2086,7 +2229,13 @@ class PostgresMigrationRepository:
         try:
             yield connection
             connection.commit()
-        except MigrationRepositoryError:
+        except (
+            MigrationRepositoryError,
+            WriteCancelledError,
+            BackendUnavailableError,
+            ConnectionTargetForbiddenError,
+            ConnectionNotFoundError,
+        ):
             connection.rollback()
             raise
         except Exception as error:

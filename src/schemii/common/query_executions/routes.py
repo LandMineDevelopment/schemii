@@ -10,10 +10,9 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.api.models import ApiModel
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres.console import ConsoleExecution, ConsoleResultPage
-from schemii.common.postgres.console.models import ConsoleExecutionStatus
+from schemii.common.postgres.console.models import ReportCancellation
 from .errors import ConsoleServiceError
 from .streaming import QueryExportStreamingResponse
 
@@ -51,25 +50,16 @@ def get_execution(
         raise _problem(error) from error
 
 
-class ReportCancellation(ApiModel):
-    """A cancellation acknowledgement without the protected receipt or result metadata."""
-    id: str
-    status: ConsoleExecutionStatus
-
-
 @router.delete("/query-executions/{execution_id}")
 def cancel_execution(
     execution_id: str, request: Request,
     principal: Principal = Depends(get_current_principal),
 ) -> ConsoleExecution | ReportCancellation:
-    """Cancel a retained execution using its original, owner-bound target."""
-    service = _service(request)
+    """Cancel the owner's execution and include its receipt only while readable."""
     try:
-        record = service.cancel_owned(principal.user_id, execution_id)
-        result = record.execution
-        if record.report_only:
-            return ReportCancellation(id=result.id, status=result.status)
-        return result
+        return _service(request).cancel_owned(
+            principal.user_id, execution_id, request.app.state.services.connections,
+        )
     except ConsoleServiceError as error:
         raise _problem(error) from error
 
