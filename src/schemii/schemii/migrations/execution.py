@@ -446,12 +446,15 @@ class MigrationExecutionCoordinator:
         assistant_target = execution_record.assistant_target
         sources = execution_record.assistant_sources
 
+        def check_sources() -> None:
+            check_assistant_target(self._connections, binding, assistant_target, TargetOperation.AI_WRITE, sources=sources)
+
         def authorize() -> None:
             self._connections.check_operation(
                 owner_id, record.authority.connection_id,
                 TargetOperation.MIGRATION_APPLY, expected=binding,
             )
-            check_assistant_target(self._connections, binding, assistant_target, TargetOperation.AI_WRITE, sources=sources)
+            check_sources()
 
         def on_started(transaction_id: str, target_identity: dict[str, Any]) -> None:
             # The gateway invokes this after its final catalog check and before
@@ -529,14 +532,13 @@ class MigrationExecutionCoordinator:
 
         try:
             binding = check_plan_target(self._connections, record, TargetOperation.MIGRATION_APPLY)
-            check_assistant_target(self._connections, binding, assistant_target, TargetOperation.AI_WRITE, sources=sources)
             with self._connections.use_operation(
                 owner_id, record.authority.connection_id, TargetOperation.MIGRATION_APPLY,
-                self._postgres, expected=binding,
+                self._postgres, expected=binding, check_access=check_sources,
             ) as target:
                 if target.connection.database != record.authority.database:
                     raise TargetChangedError()
-                check_assistant_target(self._connections, binding, assistant_target, TargetOperation.AI_WRITE, sources=sources)
+                check_sources()
                 execution_arguments: dict[str, Any] = {
                     "on_started": on_started,
                     "on_intended": on_intended,
@@ -755,20 +757,23 @@ class MigrationExecutionCoordinator:
             )
         try:
             binding = self._recovery_target(plan)
-            check_assistant_target(self._connections, binding, expected, TargetOperation.MIGRATION_REVIEW, sources=sources)
+
+            def check_sources() -> None:
+                check_assistant_target(self._connections, binding, expected, TargetOperation.MIGRATION_REVIEW, sources=sources)
+
             with self._connections.use_operation(
                 owner_id, plan.authority.connection_id, TargetOperation.MIGRATION_APPLY,
-                self._postgres, expected=binding,
+                self._postgres, expected=binding, check_access=check_sources,
             ) as target:
                 if target.connection.database != plan.authority.database:
                     raise TargetChangedError()
-                check_assistant_target(self._connections, binding, expected, TargetOperation.MIGRATION_REVIEW, sources=sources)
+                check_sources()
                 recovery = status_reader(target.connection, execution.transaction_id)
                 self._connections.check_operation(
                     owner_id, plan.authority.connection_id,
                     TargetOperation.MIGRATION_APPLY, expected=binding,
                 )
-                check_assistant_target(self._connections, binding, expected, TargetOperation.MIGRATION_REVIEW, sources=sources)
+                check_sources()
         except TARGET_ERRORS as error:
             problem = migration_target_error(error)
             if not automatic:

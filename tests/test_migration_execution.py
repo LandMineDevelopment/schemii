@@ -808,7 +808,10 @@ def test_review_reuses_conversion_connection_but_rechecks_authority_and_rolls_ba
         assert not plan.apply_capable and "private row" not in plan.model_dump_json()
     connect.assert_called_once()
     if failure != "rollback":
-        assert checks_between_queries == [(OWNER_ID, CONNECTION_ID, TargetOperation.MIGRATION_REVIEW)]
+        # A denial stops the review at its first check. Otherwise the gateway
+        # also checks before BEGIN, the settings statement and the probe.
+        expected = (OWNER_ID, CONNECTION_ID, TargetOperation.MIGRATION_REVIEW)
+        assert checks_between_queries == [expected] * (1 if failure else 4)
     assert cursor.execute.call_count == database.rollback.call_count == (1 if failure else 2)
     database.commit.assert_not_called()
     database.close.assert_called_once()

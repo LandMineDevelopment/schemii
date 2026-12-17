@@ -460,13 +460,21 @@ class MigrationService:
         if (baseline.connection_owner_id or owner_id) != (workspace.connection_owner_id or owner_id):
             raise MigrationServiceError(409, "workspace_target_changed", "The workspace PostgreSQL identity differs from its baseline")
 
+        # Admission checks run before the target is yielded and again on
+        # the resolved binding after a gateway wait.
+        binding = expected
+
         def check_assistant(locked: LockedConnection | None = None) -> None:
-            check_assistant_target(self._connections, binding, expected, locked=locked, sources=sources)
+            if binding is not None:
+                check_assistant_target(self._connections, binding, expected, locked=locked, sources=sources)
+            elif sources:
+                raise TargetChangedError()
 
         operation = TargetOperation.MIGRATION_REVIEW
         try:
             with self._connections.use_operation(
                 owner_id, workspace.connection_id, operation, self._postgres, expected=expected,
+                check_access=check_assistant,
             ) as target:
                 binding = target.binding
                 if (
@@ -528,6 +536,7 @@ class MigrationService:
             try:
                 with self._connections.use_operation(
                     owner_id, workspace.connection_id, operation, self._postgres, expected=binding,
+                    check_access=check_assistant,
                 ) as target:
                     check_assistant()
                     emptiness = self._postgres.table_emptiness(
@@ -854,6 +863,7 @@ class MigrationService:
             with (
                 self._connections.use_operation(
                     owner_id, connection_id, operation, self._postgres, expected=binding,
+                    check_access=check_assistant,
                 ) as target,
                 ColumnConversionBatch() as batch,
             ):
@@ -964,19 +974,23 @@ class MigrationService:
                 "Workspace target changed after review",
             )
 
+        def check_sources(locked: LockedConnection | None = None) -> None:
+            check_assistant_target(self._connections, binding, expected, locked=locked, sources=sources)
+
         def authorize_drift(locked: LockedConnection | None = None) -> None:
             self._connections.check_operation(
                 owner_id, record.authority.connection_id, operation, expected=binding, locked=locked,
             )
-            check_assistant_target(self._connections, binding, expected, locked=locked, sources=sources)
+            check_sources(locked)
 
         try:
             with self._connections.use_operation(
                 owner_id, record.authority.connection_id, operation, self._postgres, expected=binding,
+                check_access=check_sources,
             ) as target:
                 if target.connection.database != record.authority.database:
                     raise TargetChangedError()
-                check_assistant_target(self._connections, binding, expected, sources=sources)
+                check_sources()
                 current_catalog = self._postgres.introspect(target.connection, record.authority.namespace)
                 authorize_drift()
         except TARGET_ERRORS as error:

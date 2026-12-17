@@ -1,4 +1,4 @@
-"""Short-lived authorization for synchronous, driver-bound discovery calls."""
+"""Short-lived authorization for synchronous, driver-bound operations."""
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager

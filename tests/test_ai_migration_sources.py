@@ -31,6 +31,7 @@ from schemii.common.connections.operations import TargetChangedError, TargetOper
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import LockedConnection
 from schemii.common.postgres.adapter import PostgresAdapter
+from schemii.common.postgres.errors import PostgresCommitUncertainError
 from schemii.schemii.ai.action_policy import ActionReference
 from schemii.schemii.ai.app_actions import inventory
 from schemii.schemii.ai.models import AiCapabilities, SchemiiProposalExecutionCreate
@@ -470,3 +471,70 @@ def test_review_cannot_be_saved_after_losing_a_contributing_source():
         approve()
     assert denied.value.code == "connection_changed"
     assert repo._plans == before
+
+
+@pytest.mark.parametrize("operation", ["review", "apply", "reconcile"])
+@pytest.mark.parametrize("revoke", [True, False])
+def test_secondary_grant_during_migration_connect(monkeypatch, operation, revoke):
+    gateway, factory, _ = _migration_target()
+    monkeypatch.setattr(gateway, "_introspect_connection", lambda *_: _catalog())
+    service, repo, auth, plan = _managed_review(gateway)
+    secondary = add_peer(service, auth)
+    if operation == "review":
+        approve = approval_for(
+            service,
+            OWNER_ID,
+            plan.workspace_id,
+            secondary,
+            "schemii_review_migration",
+            {},
+        )
+    else:
+        submission(service, OWNER_ID, plan, secondary)()
+        worker = reopen(service, repo)
+        work = worker.claim_next(WORKER_ID)
+        if operation == "reconcile":
+            execute = gateway.execute_migration
+
+            def uncertain(*args, **kwargs):
+                execute(*args, **kwargs)
+                raise PostgresCommitUncertainError()
+
+            monkeypatch.setattr(gateway, "execute_migration", uncertain)
+            original = worker.process(work)
+            assert original.commit_outcome == "uncertain"
+            factory.responses["pg_xact_status"] = [{"status": "committed"}]
+            approve = submission(service, OWNER_ID, plan, secondary, reconcile=original)
+
+    def connect(**parameters):
+        opened = factory(**parameters)
+        if revoke:
+            with auth.store.transaction(write=True) as state:
+                state["roles"]["readers"]["connections"].pop()
+        return opened
+
+    before = len(factory.connections)
+    monkeypatch.setattr(gateway, "_connect_factory", connect)
+    if operation == "apply":
+        result = worker.process(work)
+        if revoke:
+            assert result.error_code == "connection_changed"
+            assert result.commit_outcome == "rolled_back"
+        else:
+            assert result.commit_outcome == "committed"
+    elif revoke:
+        with pytest.raises(MigrationServiceError) as denied:
+            approve()
+        assert denied.value.code == "connection_changed"
+        if operation == "reconcile":
+            assert repo.get_execution(OWNER_ID, original.id).execution == original
+    else:
+        assert approve().status == "succeeded"
+    assert len(factory.connections) == before + 1
+    opened = factory.connections[-1]
+    assert opened.closed
+    if revoke:
+        assert not opened.commits
+        assert not opened.executed
+    else:
+        assert opened.executed
