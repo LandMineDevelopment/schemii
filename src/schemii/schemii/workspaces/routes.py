@@ -111,6 +111,12 @@ def _check_assistant_access(
         check_approved_sources(access, principal.user_id, principal.sources, locked=locked)
 
 
+def _catalog_admission(request: Request, principal: Principal):
+    if isinstance(principal, AssistantWorkspacePrincipal):
+        return lambda: _check_assistant_access(request, principal)
+    return None
+
+
 def _designs(request: Request) -> DesignRepository:
     return request.app.state.services.designs
 
@@ -248,6 +254,7 @@ def open_postgres_workspace(
         with discovery_errors(), access.use_operation(
             actor, body.connection_id, operation, request.app.state.services.postgres,
             expected=_assistant_target(principal),
+            check_access=_catalog_admission(request, principal),
         ) as target:
             binding = target.binding
             database = target.connection.database
@@ -413,6 +420,7 @@ def update_workspace_layout(
             TargetOperation.INSPECT_CATALOG,
             request.app.state.services.postgres,
             expected=_assistant_target(principal),
+            check_access=_catalog_admission(request, principal),
         ) as target:
             connection = target.connection
             _require_workspace_target(workspace, target.binding, connection.database)
@@ -506,6 +514,7 @@ def get_workspace_catalog(
         TargetOperation.INSPECT_CATALOG,
         request.app.state.services.postgres,
         expected=_assistant_target(principal),
+        check_access=_catalog_admission(request, principal),
     ) as target:
         connection = target.connection
         _require_workspace_target(workspace, target.binding, connection.database)

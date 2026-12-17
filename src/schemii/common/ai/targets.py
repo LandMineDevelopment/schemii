@@ -67,24 +67,43 @@ def check_source(access, actor, source, *operations, expected=None) -> TargetBin
 
 
 @contextmanager
-def use_probe(access, binding: TargetBinding, operation: TargetOperation, gateway):
+def use_probe(
+    access,
+    binding: TargetBinding,
+    operation: TargetOperation,
+    gateway,
+    *,
+    check_sources=None,
+):
     """Recheck assistant authority after waiting for the target and before disclosure."""
     actor, key = binding.actor_id, binding.identity.profile_id
-    with (
-        discovery_errors(),
-        access.use_operation(
-            actor, key, operation, gateway, expected=binding
-        ) as target,
-    ):
-        check_target(access, actor, key, expected=target.binding)
-        yield target
-    check_target(access, actor, key, operation, expected=binding)
+
+    def check_access():
+        check_target(access, actor, key, expected=binding)
+        if check_sources is not None:
+            check_sources()
+
+    with discovery_errors():
+        with access.use_operation(
+            actor, key, operation, gateway, expected=binding, check_access=check_access
+        ) as target:
+            check_access()
+            yield target
+        check_target(access, actor, key, operation, expected=binding)
+        if check_sources is not None:
+            check_sources()
 
 
 def list_namespaces(
-    access, binding: TargetBinding, gateway
+    access, binding: TargetBinding, gateway, *, check_sources=None
 ) -> ConnectionNamespaceListResponse:
-    with use_probe(access, binding, TargetOperation.LIST_NAMESPACES, gateway) as target:
+    with use_probe(
+        access,
+        binding,
+        TargetOperation.LIST_NAMESPACES,
+        gateway,
+        check_sources=check_sources,
+    ) as target:
         names = target.backend.list_namespaces()
     return ConnectionNamespaceListResponse(
         connection_id=binding.identity.profile_id,

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterator, Protocol, runtime_checkable
 
 from schemii.common.backends import BackendRegistry, BackendUnavailableError, TargetIdentity
+from schemii.common.postgres.admission import admission_scope
 
 from .dependencies import ConnectionDeletionImpact, ConnectionDependentResource
 from .models import (
@@ -223,11 +224,16 @@ class ConnectionService:
             backend = self.backends.resolve(resolved, gateway)
             if backend.identity != identity:
                 raise TargetChangedError()
-            yield AuthorizedTarget(selected, operation, resolved, backend)
+
+            def recheck() -> None:
+                selected.require_current(check())
+
+            with admission_scope(resolved, recheck):
+                yield AuthorizedTarget(selected, operation, resolved, backend)
             # Discovery can wait on the gateway. Withhold its result if access
             # changed during the probe. Mutations have separate outcome rules.
             if operation in {TargetOperation.TEST_CONNECTION, TargetOperation.LIST_NAMESPACES}:
-                selected.require_current(check())
+                recheck()
 
     def check_managed_operation(
         self, actor_id: str, connection_id: str, operation: TargetOperation,
@@ -477,13 +483,21 @@ class ProductConnectionAccess:
     def use_operation(
         self, actor_id: str, connection_id: str, operation: TargetOperation,
         gateway: PostgresGateway, *, expected: TargetBinding | None = None,
+        check_access: Callable[[], None] | None = None,
     ) -> Iterator[AuthorizedTarget]:
-        """Bind one explicit operation. Recheck retained results via check_operation."""
-        with self._connections.use_checked_operation(
-            lambda: self.check_operation(actor_id, connection_id, operation, expected=expected),
-            operation,
-            gateway,
-        ) as target:
+        """Bind one operation, including any extra authority needed after waits.
+
+        check_access must raise on denial and release metadata before returning.
+        Recheck retained results separately via check_operation.
+        """
+
+        def check() -> TargetBinding:
+            binding = self.check_operation(actor_id, connection_id, operation, expected=expected)
+            if check_access is not None:
+                check_access()
+            return binding
+
+        with self._connections.use_checked_operation(check, operation, gateway) as target:
             yield target
 
     def list(self, actor_id: str) -> list[PostgresConnectionProfile]:

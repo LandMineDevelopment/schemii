@@ -18,6 +18,7 @@ from schemii.common.connections.models import (
     ResolvedPostgresConnection,
 )
 
+from .admission import admission_check
 from .errors import (
     conversion_validation_message,
     PostgresCatalogLimitError,
@@ -356,8 +357,12 @@ class _ConnectionCapacity:
 
 
 class _LeasedConnection:
-    def __init__(self, connection: Any, capacity: _ConnectionCapacity, identity: str, *, retained: bool = False) -> None:
+    def __init__(
+        self, connection: Any, capacity: _ConnectionCapacity, identity: str, *,
+        retained: bool = False, check_access: Callable[[], None] | None = None,
+    ) -> None:
         self._connection = connection
+        self.check_access = check_access
         self._capacity = capacity
         self._identity = identity
         self._retained = retained
@@ -428,7 +433,7 @@ class PsycopgPostgresGateway:
     ) -> PostgresConnectionTestResult:
         database_connection: Any | None = None
         try:
-            database_connection = self._connect(connection)
+            database_connection = self._connect(connection, check_access=admission_check(connection))
             self._begin_read_only(database_connection)
             row = self._one(self._execute_rows(database_connection, CONNECTION_TEST_QUERY))
             self._require_database(row, connection.database)
@@ -449,9 +454,10 @@ class PsycopgPostgresGateway:
         namespace: str,
     ) -> bool:
         namespace = self._validated_namespace(namespace)
+        check = admission_check(connection)
         database_connection: Any | None = None
         try:
-            database_connection = self._connect(connection)
+            database_connection = self._connect(connection, check_access=check)
             self._begin_read_only(database_connection)
             metadata = self._one(self._execute_rows(database_connection, METADATA_QUERY))
             self._require_database(metadata, connection.database)
@@ -464,9 +470,11 @@ class PsycopgPostgresGateway:
             )
             if type(row.get("namespace_exists")) is not bool:
                 raise PostgresQueryError()
-            return row["namespace_exists"]
         finally:
             self._cleanup(database_connection)
+        if check is not None:
+            check()
+        return row["namespace_exists"]
 
     def list_namespaces(
         self,
@@ -477,7 +485,7 @@ class PsycopgPostgresGateway:
         database_connection: Any | None = None
         limit = self._limits.max_namespaces
         try:
-            database_connection = self._connect(connection)
+            database_connection = self._connect(connection, check_access=admission_check(connection))
             self._begin_read_only(database_connection)
             metadata = self._one(self._execute_rows(database_connection, METADATA_QUERY))
             self._require_database(metadata, connection.database)
@@ -532,9 +540,10 @@ class PsycopgPostgresGateway:
         namespace: str,
     ) -> Iterator[tuple[Any, PostgresCatalog]]:
         namespace = self._validated_namespace(namespace)
+        check = admission_check(connection)
         database_connection: Any | None = None
         try:
-            database_connection = self._connect(connection)
+            database_connection = self._connect(connection, check_access=check)
             self._begin_read_only(database_connection, repeatable_read=True)
             catalog = self._introspect_connection(database_connection, connection, namespace)
             yield database_connection, catalog
@@ -544,6 +553,8 @@ class PsycopgPostgresGateway:
             raise PostgresCatalogValidationError() from None
         finally:
             self._cleanup(database_connection)
+        if check is not None:
+            check()
 
     def table_emptiness(
         self,
@@ -1167,7 +1178,10 @@ class PsycopgPostgresGateway:
         if reclaimer not in self._retained_connection_reclaimers:
             self._retained_connection_reclaimers.append(reclaimer)
 
-    def _connect(self, connection: ResolvedPostgresConnection, *, monitoring: bool = False, control: bool = False, retained: bool = False) -> Any:
+    def _connect(
+        self, connection: ResolvedPostgresConnection, *, monitoring: bool = False,
+        control: bool = False, retained: bool = False, check_access: Callable[[], None] | None = None,
+    ) -> Any:
         factory = self._connect_factory
         row_factory = _portable_dict_row
         if factory is None:
@@ -1216,10 +1230,18 @@ class PsycopgPostgresGateway:
         if reached is not None:
             limit_name, limit, observed = reached
             raise PostgresConnectionCapacityError(limit_name, limit, observed)
+        # Admission may have waited. Metadata checks run outside the capacity
+        # condition and driver error mapping, so denials keep their API status.
+        if check_access is not None:
+            try:
+                check_access()
+            except BaseException:
+                capacity.release(identity, retained=retained)
+                raise
         try:
             opened = factory(**parameters)
             capacity.connected()
-            return _LeasedConnection(opened, capacity, identity, retained=retained)
+            return _LeasedConnection(opened, capacity, identity, retained=retained, check_access=check_access)
         except PostgresGatewayError:
             capacity.release(identity, retained=retained)
             raise
@@ -1229,6 +1251,8 @@ class PsycopgPostgresGateway:
 
     @staticmethod
     def _execute_statement(database_connection: Any, query: str) -> None:
+        if isinstance(database_connection, _LeasedConnection) and database_connection.check_access is not None:
+            database_connection.check_access()
         cursor: Any | None = None
         try:
             cursor = database_connection.cursor()
@@ -1426,6 +1450,8 @@ class PsycopgPostgresGateway:
         maximum: int | None = None,
         row_consumer: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
+        if isinstance(database_connection, _LeasedConnection) and database_connection.check_access is not None:
+            database_connection.check_access()
         cursor: Any | None = None
         try:
             cursor = (

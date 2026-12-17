@@ -57,8 +57,8 @@ from .action_policy import (
     read_operations, restore_sources, source_evidence,
     historical_messages, historical_operation, required_action_ids, target_action,
 )
-from .app_actions import InventoryBinding, METADATA_WRITES, WORKSPACE_METADATA, WORKSPACE_WRITES, inventory_targets, inventory
-from .source_decision import DIRECT_OPERATIONS, ApprovedSource, LiveSource, current_targets
+from .app_actions import GUARDED_ACTIONS, InventoryBinding, WORKSPACE_METADATA, inventory_targets, inventory
+from .source_decision import DIRECT_OPERATIONS, ApprovedSource, LiveSource, check_approved_sources, current_targets
 from .design_permissions import design_permission_ids
 from .write_actions import execute_write
 from .tools import (
@@ -557,9 +557,15 @@ class AiService:
             check_target(self.connection_access, binding.actor_id, binding.identity.profile_id,
                          *operations, expected=binding)
 
-    def _live_catalog(self, workspace, binding):
+    def _live_catalog(self, workspace, binding, chat_id, sources):
+        actor = binding.actor_id
+        captured = []
+        if sources and not self._delivery_allowed(actor, chat_id, sources, binding, capture=captured):
+            raise AiServiceError(409, "ai_permission_changed", "A source changed. Request a fresh catalog.")
+        approved = tuple(captured)
         with use_probe(self.connection_access, binding, TargetOperation.INSPECT_CATALOG,
-                       self.services.postgres) as target:
+                       self.services.postgres, check_sources=lambda: check_approved_sources(
+                           self.connection_access, actor, approved)) as target:
             catalog = self.services.postgres.introspect(target.connection, workspace.namespace)
         return catalog.model_dump(by_alias=True)
 
@@ -802,7 +808,8 @@ class AiService:
                 "queryResult": result_context,
             }
             if chat.capabilities.live_catalog and workspace.connection_id is not None:
-                context["liveCatalog"] = self._live_catalog(workspace, binding)
+                prior = restore_sources(continuation.get("priorSources", ()))
+                context["liveCatalog"] = self._live_catalog(workspace, binding, chat.id, stream.sources.union(prior))
                 stream.sources.add(LiveSource(fingerprint(binding)))
 
             context["migrationExecutions"] = self._migration_execution_context(owner, chat.workspace_id)
@@ -1195,7 +1202,7 @@ class AiService:
                     entry["operation"] = {"id": operation["id"], "status": operation["status"]}
         return context
 
-    def _refresh_tool_context(self, owner, chat, system):
+    def _refresh_tool_context(self, owner, chat, system, *, sources=()):
         """Refresh state after our own authorized edits, not the permission policy."""
         instructions, encoded = system.split("\nCONTEXT ", 1)
         context = json.loads(encoded)
@@ -1207,7 +1214,7 @@ class AiService:
         if chat.capabilities.live_catalog and workspace.connection_id is not None:
             binding = self.connection_access.check_operation(owner, workspace.connection_id, TargetOperation.AI_READ)
             check_source(self.connection_access, owner, workspace, expected=binding)
-            context["liveCatalog"] = self._live_catalog(workspace, binding)
+            context["liveCatalog"] = self._live_catalog(workspace, binding, chat.id, sources)
         return instructions + "\nCONTEXT " + json.dumps(context, default=str, separators=(",", ":"))
 
     def _operation_read_context(self, owner, chat_id, operation_id, *, sources=None):
@@ -1276,14 +1283,12 @@ class AiService:
             )
         authorized_action, candidate = self._authorize_action(chat.capabilities, proposal.action_type, action, design)
         binding = self._reviewed_target(owner, chat, workspace, proposal, action)
-        # These writers must be able to check the same evidence inside an
-        # existing metadata transaction, even after a queue or lock wait.
-        guarded_write = proposal.action_type.startswith("migration_") or (
-            proposal.action_type == "app_action" and action["operation"] in WORKSPACE_WRITES
+        # Writers and discovery probes need the original evidence after a
+        # queue, metadata lock or target connection wait.
+        guarded = proposal.action_type.startswith("migration_") or (
+            proposal.action_type == "app_action" and action["operation"] in GUARDED_ACTIONS
         )
-        if proposal.action_type == "app_action" and action["operation"] in METADATA_WRITES:
-            guarded_write = True
-        sources = [] if guarded_write else None
+        sources = [] if guarded else None
         self._require_proposal_sources(owner, chat, proposal, binding, capture=sources)
         if binding is not None:
             self._require_instance_access(owner, chat.provider_id, chat.model_id,

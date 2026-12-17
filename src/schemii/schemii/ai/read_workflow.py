@@ -422,7 +422,8 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                                 status_only_calls.add(call_ref["id"])
                             result = operation_context(operation, status_only=status_only)
                             if operation.kind not in {"data_read", "raw_console", "app_action"} and operation.status == "succeeded":
-                                system = service._refresh_tool_context(owner, chat, system)
+                                refresh = {"sources": sources} if sources and chat.capabilities.live_catalog else {}
+                                system = service._refresh_tool_context(owner, chat, system, **refresh)
                             record_stage("query" if name == "schemii_read_query" else "action", "completed", "Action result available")
                         if name == "schemii_design_change":
                             design_result = result, proposal.id

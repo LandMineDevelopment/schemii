@@ -437,7 +437,7 @@ def _check_sources(metadata, owner, sources, *, cursor=None):
 _NAMESPACE_LIMIT = 100
 
 
-def _source_metadata(services, owner, current_model_id, args, binding):
+def _source_metadata(services, owner, current_model_id, args, binding, sources):
     if current_model_id:
         with routes.api_errors():
             _, _, connection_id = zen_scope(services, owner, current_model_id)
@@ -445,11 +445,13 @@ def _source_metadata(services, owner, current_model_id, args, binding):
             raise ApiProblem(403, "ai_source_mismatch", "Use the current model's source connection.")
 
     if isinstance(args, CatalogArguments):
-        catalog = routes.inspect_model_source(_approved_services(services, binding, "catalog"), owner,
+        catalog = routes.inspect_model_source(_approved_services(services, binding, "catalog", sources), owner,
                                               args.connectionId, args.namespace, expected=binding)
         return {key: value for key, value in catalog.items() if key not in {"workspaceId", "positions"}}
 
-    result = list_namespaces(services.connections.for_product("schemoo"), binding, services.postgres)
+    check = partial(_check_sources, services, owner, sources) if sources else None
+    result = list_namespaces(services.connections.for_product("schemoo"), binding, services.postgres,
+                             check_sources=check)
     names = [item.name for item in result.namespaces if not item.system]
     return {"connectionId": result.connection_id, "connectionRevision": result.connection_revision,
             "namespaces": names[:_NAMESPACE_LIMIT], "truncated": len(names) > _NAMESPACE_LIMIT}
@@ -586,7 +588,7 @@ def execute_action(services, owner, current_model_id, action, *, expected=None, 
 def _execute(services, owner, current_model_id, parsed, binding, read, sources):
     name, args = parsed.operation, parsed.args
     if isinstance(args, ConnectionArguments):
-        return _source_metadata(services, owner, current_model_id, args, binding)
+        return _source_metadata(services, owner, current_model_id, args, binding, sources)
     if name == "create_model":
         return _model_receipt(routes.create_model_from_source(_approved_services(services, binding, name, sources), owner, args))
     if name == "get_execution":

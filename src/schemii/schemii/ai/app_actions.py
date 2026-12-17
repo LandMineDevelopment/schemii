@@ -6,6 +6,7 @@ responsible for validation, revisions and product-level ownership checks.
 """
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 import inspect
 import json
@@ -27,7 +28,7 @@ from schemii.common.connections.models import PostgresConnectionCreate, Postgres
 from schemii.schemii.workspaces import routes as workspaces
 from schemii.schemii.designs import routes as designs
 from schemii.schemii.console import routes as console
-from .source_decision import check_mutation_sources, current_targets
+from .source_decision import check_approved_sources, check_mutation_sources, current_targets
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,8 @@ _WORKSPACE_INSPECTIONS = WORKSPACE_WRITES | {'get_catalog'}
 WORKSPACE_METADATA = {'get_workspace', 'update_workspace', 'delete_workspace'}
 PROFILE_WRITES = {'create_connection', 'update_connection', 'delete_connection'}
 METADATA_WRITES = PROFILE_WRITES | {'create_workspace', 'update_workspace', 'delete_workspace'}
+_CONNECTION_PROBES = {'list_namespaces', 'test_connection'}
+GUARDED_ACTIONS = METADATA_WRITES | _WORKSPACE_INSPECTIONS | _CONNECTION_PROBES
 INVENTORIES = {'list_connections', 'list_workspaces'}
 
 
@@ -264,13 +267,16 @@ def execute_action(services, owner, workspace_id, action, *, expected=None, sour
     if parsed.operation in {'update_workspace', 'delete_workspace'}:
         selected = services.workspaces.get_target(owner, parsed.args.workspace_id or workspace_id)
     binding = action_target(services, owner, workspace_id, action, expected=expected, selected=selected)
-    if parsed.operation == 'list_namespaces':
-        result = list_namespaces(services.connections.for_product("schemii"), binding, services.postgres)
+    if parsed.operation in _CONNECTION_PROBES:
+        access = services.connections.for_product("schemii")
+        check_sources = partial(check_approved_sources, access, owner, sources)
+        if parsed.operation == 'list_namespaces':
+            result = list_namespaces(access, binding, services.postgres, check_sources=check_sources)
+        else:
+            with use_probe(access, binding, TargetOperation.TEST_CONNECTION,
+                           services.postgres, check_sources=check_sources) as target:
+                result = connections.connection_test_result(target)
         return result.model_dump(mode='json', by_alias=True)
-    if parsed.operation == 'test_connection':
-        with use_probe(services.connections.for_product("schemii"), binding,
-                       TargetOperation.TEST_CONNECTION, services.postgres) as target:
-            return connections.connection_test_result(target).model_dump(mode='json', by_alias=True)
     kwargs = {key: getattr(parsed.args, key) for key in type(parsed.args).model_fields}
     if 'workspace_id' in kwargs:
         kwargs['workspace_id'] = kwargs['workspace_id'] or workspace_id
