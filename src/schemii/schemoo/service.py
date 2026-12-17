@@ -25,11 +25,12 @@ class AssistantModelAccess:
 
     product = "schemoo"
 
-    def __init__(self, connections, binding: TargetBinding, operations, *, check_sources=None):
+    def __init__(self, connections, binding: TargetBinding, operations, *, check_sources=None, source_entries=None):
         self._connections = connections
         self._access = connections.for_product(self.product)
         self.binding = binding
         self.check_sources = check_sources
+        self.source_entries = source_entries
         self._required = (TargetOperation.AI_READ, *operations)
 
     @property

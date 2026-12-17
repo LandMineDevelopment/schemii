@@ -682,6 +682,14 @@ class Conversations:
                         if scoped is not None and operation in self.adapter.LIVE_READS:
                             inventory.temporary = True
                     if self.product == "schemoo":
+                        if operation in self.adapter.RETAINED_READS:
+                            # A different chat can consume a lease. Its destination alone
+                            # does not identify the sources used to construct the query.
+                            entries = self.services.console.schemoo_sources(
+                                owner, action["args"]["executionId"], binding)
+                            with self.lock:
+                                for key, entry in entries:
+                                    inventory.retain(key, entry)
                         selected = chat[self.subject_key]
                         explicit = action["args"].get("modelId")
                         model_id = explicit or selected

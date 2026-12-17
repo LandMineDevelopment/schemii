@@ -12,7 +12,7 @@ import threading
 import secrets
 from contextlib import contextmanager, nullcontext
 import time
-from typing import Callable, Iterator
+from typing import Callable, Iterator, Mapping
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import BackendUnavailableError
@@ -152,6 +152,7 @@ class _ExecutionScope:
     report_id: str | None
     also_explain: bool
     check_sources: Callable[[], None] | None = field(default=None, repr=False)
+    source_entries: Mapping[str, object] | None = field(default=None, repr=False)
 
     def check(self, record: ConsoleExecutionRecord, access) -> None:
         if self.report_id != getattr(access, "resource_id", None):
@@ -715,7 +716,8 @@ class ConsoleService:
         if also_explain:
             check_target(access, owner_id, target, TargetOperation.EXPLAIN, expected=binding)
         check_sources = getattr(access, "check_sources", None) if binding.product == "schemoo" else None
-        return _ExecutionScope(binding, operation, getattr(access, "resource_id", None), also_explain, check_sources)
+        entries = access.source_entries if check_sources is not None else None
+        return _ExecutionScope(binding, operation, getattr(access, "resource_id", None), also_explain, check_sources, entries)
 
     def _remember_scope(self, execution_id: str, scope: _ExecutionScope, *, protect_result: bool = False) -> None:
         with self._transient_results_lock:
@@ -754,6 +756,17 @@ class ConsoleService:
             self._retire_local_results(record.owner_id, record.execution.workspace_id, record.execution.id,
                                        invalidate=True)
             raise
+
+    def schemoo_sources(self, owner_id: str, execution_id: str, binding: TargetBinding):
+        """Carry the exact evidence from an authorized Schemoo read into its consuming turn."""
+        scope = self._scope(execution_id)
+        if binding.product != "schemoo" or binding.actor_id != owner_id or scope.binding != binding:
+            raise ConsoleServiceError(404, "console_execution_not_found", "Console execution was not found")
+        if scope.check_sources is None:
+            return ()  # A non-assistant query has no additional contributors.
+        if not scope.source_entries:
+            raise ConsoleServiceError(410, "console_result_replay_required", "Run the query again.")
+        return scope.source_entries.items()
 
     def authorize_managed_result(self, owner_id: str, execution_id: str, connection_access) -> None:
         """Recheck a product's database grant before serving retained data."""

@@ -11,7 +11,7 @@ from copy import deepcopy
 from functools import lru_cache, partial, reduce
 from operator import or_
 import secrets
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Annotated, Literal
 
 from fastapi import BackgroundTasks, Response
@@ -476,8 +476,8 @@ def _preview_receipt(result):
 
 
 COMPILED_READS = {"execute_model", "explain_model", "analyze_model", "parameter_values", "domain_values"}
-LIVE_READS = COMPILED_READS | {"list_namespaces", "catalog", "validate_model", "plan_model",
-                         "get_execution", "get_activity", "get_result_page"}
+RETAINED_READS = {"get_execution", "get_activity", "get_result_page", "export_result"}
+LIVE_READS = COMPILED_READS | RETAINED_READS | {"list_namespaces", "catalog", "validate_model", "plan_model"}
 
 
 def _operations(name, binding):
@@ -499,10 +499,11 @@ def _approved_services(services, binding, name, sources=None):
     if sources:
         # Console leases can outlive this turn. Keep only the metadata readers
         # and original comparison evidence, never a conversation or prompt.
+        sources = MappingProxyType(dict(sources))
         metadata = SimpleNamespace(connections=services.connections, models=services.models)
         check_sources = partial(_check_sources, metadata, binding.actor_id, sources)
     access = AssistantModelAccess(services.connections, binding, _operations(name, binding),
-                                  check_sources=check_sources)
+                                  check_sources=check_sources, source_entries=sources)
     return SimpleNamespace(**{**vars(services), "connections": access})
 
 
