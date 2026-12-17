@@ -4,10 +4,15 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from tests.integration.test_ai_migration_sources_postgres import writer_with_peer
+from tests.integration.test_ai_profile_writers_postgres import (
+    WRITER_CASES,
+    check_waiting_writer,
+)
 from tests.integration.test_metadata_target_checks_postgres import _wait_for_writer
-from tests.test_ai_workspace_sources import workspace_action
+from tests.test_ai_workspace_sources import metadata_action, workspace_action
 
 from schemii.common.api.errors import ApiProblem
+from schemii.schemii.ai.repository import PostgresAiRepository
 
 
 @pytest.mark.parametrize("stage", ["import", "layout"])
@@ -66,3 +71,39 @@ def test_workspace_approval_after_writer_lock(postgres_metadata, stage, revoke):
                     )
         state = factory.admission_snapshot()
         assert state.peak_active == 1 and state.active == state.rejected == 0
+
+
+@pytest.mark.parametrize(("action", "loss"), WRITER_CASES)
+def test_workspace_metadata_after_lock(postgres_metadata, action, loss):
+    actor = postgres_metadata.owner_id
+    with writer_with_peer(postgres_metadata) as (
+        service,
+        profile,
+        secondary,
+        grant,
+        factory,
+    ):
+        target, review = metadata_action(
+            service,
+            actor,
+            profile,
+            None if loss == "disabled" else secondary,
+            action,
+            repo=PostgresAiRepository(factory),
+        )
+        before = service._workspaces.list(actor)
+        check_waiting_writer(
+            postgres_metadata, factory, review, target, grant, loss, workspace=True
+        )
+        after = service._workspaces.list(actor)
+        if loss == "unchanged":
+            assert (
+                sorted(item.name for item in after)
+                == {
+                    "create": ["Assistant", "Independent"],
+                    "update": ["Assistant", "Renamed"],
+                    "delete": ["Assistant"],
+                }[action]
+            )
+        else:
+            assert after == before

@@ -32,6 +32,7 @@ from .policy import AllowAllConnectionTargetPolicy, ConnectionTargetForbiddenErr
 from .store import (
     ConnectionInUseError,
     ConnectionMutationGuard,
+    WriteCheck,
     ConnectionMutationGuardRegistrar,
     ConnectionMutationOperation,
     ConnectionRepository,
@@ -285,15 +286,17 @@ class ConnectionService:
         self,
         owner_id: str,
         request: PostgresConnectionCreate,
+        *, authorize: WriteCheck | None = None,
     ) -> PostgresConnectionProfile:
         self._target_policy.validate(request)
-        return self._repository.create(owner_id, request)
+        return self._repository.create(owner_id, request, authorize=authorize)
 
     def update(
         self,
         owner_id: str,
         connection_id: str,
         request: PostgresConnectionUpdate,
+        *, authorize: WriteCheck | None = None,
     ) -> PostgresConnectionProfile:
         with self._lock_for(owner_id, connection_id):
             current = self._repository.get(owner_id, connection_id)
@@ -331,7 +334,7 @@ class ConnectionService:
                 }
                 if dependencies:
                     raise ConnectionInUseError(dependencies)
-            return self._repository.update(owner_id, connection_id, request)
+            return self._repository.update(owner_id, connection_id, request, authorize=authorize)
 
     @contextmanager
     def use(
@@ -355,7 +358,9 @@ class ConnectionService:
             self._target_policy.validate(resolved)
             yield resolved if resolved.owner_id else resolved.model_copy(update={"owner_id": owner_id})
 
-    def delete(self, owner_id: str, connection_id: str, expected_revision: int) -> None:
+    def delete(
+        self, owner_id: str, connection_id: str, expected_revision: int, *, authorize: WriteCheck | None = None,
+    ) -> None:
         with self._lock_for(owner_id, connection_id):
             # Resolve first so a nonexistent connection reports not-found even
             # if a damaged product adapter contains an orphaned reference.
@@ -367,7 +372,7 @@ class ConnectionService:
             }
             if dependencies:
                 raise ConnectionInUseError(dependencies)
-            self._repository.delete(owner_id, connection_id, expected_revision)
+            self._repository.delete(owner_id, connection_id, expected_revision, authorize=authorize)
 
 
 @dataclass(frozen=True)

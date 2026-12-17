@@ -120,6 +120,7 @@ class AiRepository(Protocol):
     def list_messages(self, owner_id: str, chat_id: str, limit: int) -> list[SchemiiMessage]: ...
     def create_turn(self, owner_id: str, chat_id: str, text: str, result_context_operation_id: str | None, maximum_total: int, maximum_per_owner: int, history_limit: int) -> tuple[SchemiiTurn, SchemiiMessage]: ...
     def get_turn(self, owner_id: str, chat_id: str, turn_id: str) -> SchemiiTurn: ...
+    def mutation_current(self, owner_id: str, chat_id: str, turn_id: str, revision: int, *, cursor: Any | None) -> bool: ...
     def claim_turn(self, owner_id: str, chat_id: str, turn_id: str) -> SchemiiTurn | None: ...
     def pause_turn(self, owner_id: str, chat_id: str, turn_id: str) -> SchemiiTurn: ...
     def resume_turn(self, owner_id: str, chat_id: str, turn_id: str) -> SchemiiTurn | None: ...
@@ -391,6 +392,14 @@ class InMemoryAiRepository:
             value = self._turns.get(turn_id)
             if value is None or value[0] != owner_id or value[1].chat_id != chat_id: raise AiNotFoundError("Turn was not found")
             return value[1].model_copy(deep=True)
+
+    def mutation_current(self, owner_id, chat_id, turn_id, revision, *, cursor):
+        with self._lock:
+            try:
+                return (self.get_chat(owner_id, chat_id).revision == revision
+                        and self.get_turn(owner_id, chat_id, turn_id).status != "cancelled")
+            except AiNotFoundError:
+                return False
 
     def claim_turn(self, owner_id, chat_id, turn_id):
         with self._lock:
@@ -935,6 +944,21 @@ class PostgresAiRepository:
             cursor.execute("SELECT turn.* FROM schemii.ai_turns turn JOIN schemii.ai_chats chat ON chat.id=turn.chat_id WHERE turn.owner_id=%s AND turn.chat_id=%s AND turn.id=%s AND chat.status<>'deleted'",(owner_id,chat_id,turn_id)); row=cursor.fetchone()
             if row is None: raise AiNotFoundError("Turn was not found")
             return self._turn(row)
+
+    def mutation_current(self, owner_id, chat_id, turn_id, revision, *, cursor):
+        """Check the approved turn on the metadata writer's existing checkout."""
+        if cursor is None:
+            return False
+        cursor.execute(
+            """
+            SELECT 1 FROM schemii.ai_chats c
+            JOIN schemii.ai_turns t ON t.owner_id=c.owner_id AND t.chat_id=c.id
+            WHERE c.owner_id=%s AND c.id=%s AND t.id=%s AND c.revision=%s
+              AND c.status <> 'deleted' AND t.status <> 'cancelled'
+            """,
+            (owner_id, chat_id, turn_id, revision),
+        )
+        return cursor.fetchone() is not None
 
     def claim_turn(self, owner_id, chat_id, turn_id):
         with self._transaction() as connection, connection.cursor() as cursor:

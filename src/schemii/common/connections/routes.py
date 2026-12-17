@@ -28,7 +28,14 @@ from .store import (
     ConnectionConflictError,
     ConnectionLimitError,
     ConnectionNotFoundError,
+    WriteCheck,
 )
+
+
+class MutationPrincipal(Principal):
+    """Only trusted adapters can supply a check for the metadata writer."""
+
+    authorize: WriteCheck = Field(exclude=True, repr=False)
 
 
 class ConnectionListResponse(ApiModel):
@@ -154,9 +161,11 @@ def create_connection(
     """Validate and retain a new owner-scoped PostgreSQL connection profile."""
 
     try:
-        return _service(request).create(principal.user_id, body)
-    except ConnectionTargetForbiddenError as error:
-        raise _forbidden_target(error) from error
+        with discovery_errors():
+            return _service(request).create(
+                principal.user_id, body,
+                authorize=principal.authorize if isinstance(principal, MutationPrincipal) else None,
+            )
     except ConnectionLimitError as error:
         raise ApiProblem(
             409,
@@ -197,11 +206,11 @@ def update_connection(
     """Apply an optimistic revision-checked update to connection metadata."""
 
     try:
-        return _service(request).update(principal.user_id, connection_id, body)
-    except ConnectionTargetForbiddenError as error:
-        raise _forbidden_target(error) from error
-    except ConnectionNotFoundError as error:
-        raise _not_found(error) from error
+        with discovery_errors():
+            return _service(request).update(
+                principal.user_id, connection_id, body,
+                authorize=principal.authorize if isinstance(principal, MutationPrincipal) else None,
+            )
     except ConnectionConflictError as error:
         raise ApiProblem(
             409,
@@ -310,11 +319,11 @@ def delete_connection(
     """Delete an unused connection when its expected revision still matches."""
 
     try:
-        _service(request).delete(
-            principal.user_id,
-            connection_id,
-            expected_revision,
-        )
+        with discovery_errors():
+            _service(request).delete(
+                principal.user_id, connection_id, expected_revision,
+                authorize=principal.authorize if isinstance(principal, MutationPrincipal) else None,
+            )
     except ConnectionInUseError as error:
         raise ApiProblem(
             409,
@@ -322,8 +331,6 @@ def delete_connection(
             str(error),
             details={"dependencies": error.dependencies},
         ) from error
-    except ConnectionNotFoundError as error:
-        raise _not_found(error) from error
     except ConnectionConflictError as error:
         raise ApiProblem(
             409,

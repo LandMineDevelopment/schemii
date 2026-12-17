@@ -29,6 +29,7 @@ from .models import (
 from .store import (
     WorkspaceConflictError,
     WorkspaceLayoutGuard,
+    WorkspaceMutationGuard,
     WorkspaceLimitError,
     WorkspaceNotFoundError,
     WorkspaceRepository,
@@ -70,6 +71,12 @@ class SchemiiPostgresWorkspaceResponse(ApiModel):
     workspace: SchemiiWorkspace
     design: SchemiiDesign
     layout: SchemiiDesignLayout
+
+
+class WorkspaceMutationPrincipal(Principal):
+    """Server-only guard for approved workspace metadata changes."""
+
+    guard: WorkspaceMutationGuard = Field(exclude=True, repr=False)
 
 
 class AssistantWorkspacePrincipal(Principal):
@@ -211,10 +218,12 @@ def create_workspace(
     """Create a database-independent editable design."""
 
     try:
-        return _workspaces(request).create(
-            principal.user_id,
-            WorkspaceCreateRecord(name=body.name),
-        )
+        with discovery_errors():
+            return _workspaces(request).create(
+                principal.user_id,
+                WorkspaceCreateRecord(name=body.name),
+                guard=principal.guard if isinstance(principal, WorkspaceMutationPrincipal) else None,
+            )
     except WorkspaceLimitError as error:
         raise _workspace_limit(error) from error
 
@@ -302,7 +311,11 @@ def update_workspace_metadata(
 ) -> SchemiiWorkspace:
     """Rename an owner-scoped workspace without altering its database identity."""
     try:
-        return _workspaces(request).rename(principal.user_id, workspace_id, body)
+        with discovery_errors():
+            return _workspaces(request).rename(
+                principal.user_id, workspace_id, body,
+                guard=principal.guard if isinstance(principal, WorkspaceMutationPrincipal) else None,
+            )
     except WorkspaceNotFoundError as error:
         raise _workspace_not_found(error) from error
     except WorkspaceConflictError as error:
@@ -447,11 +460,11 @@ def delete_workspace(
     """Delete a workspace when its expected revision still matches."""
 
     try:
-        _workspaces(request).delete(
-            principal.user_id,
-            workspace_id,
-            expected_revision,
-        )
+        with discovery_errors():
+            _workspaces(request).delete(
+                principal.user_id, workspace_id, expected_revision,
+                guard=principal.guard if isinstance(principal, WorkspaceMutationPrincipal) else None,
+            )
     except WorkspaceNotFoundError as error:
         raise _workspace_not_found(error) from error
     except WorkspaceConflictError as error:

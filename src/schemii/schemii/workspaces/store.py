@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 from schemii.common.connections.dependencies import ConnectionDependentResource
 from schemii.common.connections.operations import TargetChangedError
 from schemii.common.connections.service import LockedConnection
+from schemii.common.connections.store import WriteCheck
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.postgres.models import PostgresCatalog
 from schemii.schemii.designs.models import (
@@ -53,6 +54,19 @@ class WorkspaceTarget:
             database=workspace.database,
             namespace=workspace.namespace,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceMutationGuard:
+    """Pin the selected workspace even for a database-independent design."""
+
+    target: WorkspaceTarget | None
+    authorize: WriteCheck
+
+    def check(self, current: WorkspaceTarget | None, cursor: Any | None) -> None:
+        if self.target != current:
+            raise TargetChangedError()
+        self.authorize(cursor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,7 +199,10 @@ class WorkspaceRepository(Protocol):
 
     def get_target(self, owner_id: str, workspace_id: str) -> WorkspaceTarget: ...
 
-    def rename(self, owner_id: str, workspace_id: str, request: WorkspaceMetadataUpdate) -> SchemiiWorkspace: ...
+    def rename(
+        self, owner_id: str, workspace_id: str, request: WorkspaceMetadataUpdate,
+        *, guard: WorkspaceMutationGuard | None = None,
+    ) -> SchemiiWorkspace: ...
 
     def find_by_target(
         self,
@@ -202,6 +219,7 @@ class WorkspaceRepository(Protocol):
         *,
         bootstrap: WorkspaceDesignBootstrap | None = None,
         expected_connection_revision: int | None = None,
+        guard: WorkspaceMutationGuard | None = None,
     ) -> SchemiiWorkspace: ...
 
     def create_import(
@@ -223,7 +241,10 @@ class WorkspaceRepository(Protocol):
         guard: WorkspaceLayoutGuard,
     ) -> SchemiiWorkspace: ...
 
-    def delete(self, owner_id: str, workspace_id: str, expected_revision: int) -> None: ...
+    def delete(
+        self, owner_id: str, workspace_id: str, expected_revision: int,
+        *, guard: WorkspaceMutationGuard | None = None,
+    ) -> None: ...
 
     def count_for_connection(self, owner_id: str, connection_id: str) -> int: ...
 
@@ -331,6 +352,7 @@ class InMemoryWorkspaceRepository:
         *,
         bootstrap: WorkspaceDesignBootstrap | None = None,
         expected_connection_revision: int | None = None,
+        guard: WorkspaceMutationGuard | None = None,
     ) -> SchemiiWorkspace:
         del expected_connection_revision
         with self._lock:
@@ -367,6 +389,8 @@ class InMemoryWorkspaceRepository:
                     bootstrap.content,
                     bootstrap.layout,
                 )
+            if guard is not None:
+                guard.check(None, None)
             owner_records[workspace.id] = workspace
             return workspace.model_copy(deep=True)
 
@@ -450,11 +474,16 @@ class InMemoryWorkspaceRepository:
                 raise
             return workspace.model_copy(deep=True)
 
-    def rename(self, owner_id: str, workspace_id: str, request: WorkspaceMetadataUpdate) -> SchemiiWorkspace:
+    def rename(
+        self, owner_id: str, workspace_id: str, request: WorkspaceMetadataUpdate,
+        *, guard: WorkspaceMutationGuard | None = None,
+    ) -> SchemiiWorkspace:
         with self._lock:
             current = self._record(owner_id, workspace_id)
             if current.revision != request.expected_revision:
                 raise WorkspaceConflictError(current.revision)
+            if guard is not None:
+                guard.check(WorkspaceTarget.from_workspace(current), None)
             updated = current.model_copy(update={
                 "name": request.name,
                 "revision": current.revision + 1,
@@ -521,13 +550,18 @@ class InMemoryWorkspaceRepository:
             self._records[owner_id][workspace_id] = SchemiiWorkspace.model_validate(updated)
             return updated.model_copy(deep=True)
 
-    def delete(self, owner_id: str, workspace_id: str, expected_revision: int) -> None:
+    def delete(
+        self, owner_id: str, workspace_id: str, expected_revision: int,
+        *, guard: WorkspaceMutationGuard | None = None,
+    ) -> None:
         with self._lock:
             current = self._record(owner_id, workspace_id)
             if current.revision != expected_revision:
                 raise WorkspaceConflictError(current.revision)
             if self._mutation_blocked(owner_id, workspace_id):
                 raise WorkspaceMutationBlockedError("deleted")
+            if guard is not None:
+                guard.check(WorkspaceTarget.from_workspace(current), None)
             if self._designs is not None:
                 discard = getattr(self._designs, "discard_initialization", None)
                 if callable(discard):

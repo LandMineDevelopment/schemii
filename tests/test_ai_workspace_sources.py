@@ -2,6 +2,7 @@
 
 import pytest
 from tests.test_ai_migration_sources import add_peer, approval_for
+from tests.test_ai_profile_writers import approved_mutation, change_review
 from tests.test_metadata_target_checks import ACTOR, _service, import_workspace
 
 from schemii.common.api.errors import ApiProblem
@@ -103,3 +104,121 @@ def test_approved_workspace_write_after_secondary_change(monkeypatch, stage, cha
     )
     assert service._workspaces.list(ACTOR) == before
     assert service._repository._baselines == baselines
+
+
+def metadata_action(service, actor, profile, peer, action, *, repo=None):
+    workspace = None
+    if action == "create":
+        args = {"body": {"name": "Independent"}}
+    else:
+        workspace = import_workspace(service, actor, profile)
+        args = {"workspaceId": workspace.id}
+        if action == "update":
+            args["body"] = {"expectedRevision": workspace.revision, "name": "Renamed"}
+        else:
+            args["expectedRevision"] = workspace.revision
+    return workspace, approved_mutation(
+        service, actor, action + "_workspace", args, peer, repo=repo
+    )
+
+
+@pytest.mark.parametrize("action", ["create", "update", "delete"])
+@pytest.mark.parametrize(
+    "loss", ["grant", "disabled", "revision", "policy", "cancel", "unchanged"]
+)
+def test_workspace_metadata_wait(monkeypatch, action, loss):
+    service, profile = _service(managed=True)
+    connections = service._connections._connections
+    peer = add_peer(service, connections._auth, "author")
+    workspace, review = metadata_action(
+        service, ACTOR, profile, None if loss == "disabled" else peer, action
+    )
+    repo = service._workspaces
+    before = repo.list(ACTOR)
+    method = "rename" if action == "update" else action
+    original = getattr(repo, method)
+
+    def waited(*args, **kwargs):
+        change_review(review, connections, peer, loss)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(repo, method, waited)
+    if loss == "unchanged":
+        assert review.execute().status == "succeeded"
+        assert repo.list(ACTOR) != before
+        return
+    with pytest.raises(ApiProblem) as denied:
+        review.execute()
+    if loss in {"policy", "cancel"}:
+        assert denied.value.code == "ai_request_cancelled"
+    assert repo.list(ACTOR) == before
+    assert review.operations()[0].status == "failed"
+
+
+@pytest.mark.parametrize("action", ["update", "delete"])
+def test_workspace_target_revision_without_inventory(monkeypatch, action):
+    service, profile = _service(managed=True)
+    connections = service._connections._connections
+    add_peer(service, connections._auth, "author")
+    workspace, review = metadata_action(service, ACTOR, profile, None, action)
+    repo = service._workspaces
+    method = "rename" if action == "update" else action
+    original = getattr(repo, method)
+
+    def waited(*args, **kwargs):
+        connections.update_schemii_owned(
+            profile.id,
+            PostgresConnectionUpdate(
+                expected_revision=profile.revision, name=profile.name
+            ),
+        )
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(repo, method, waited)
+    with pytest.raises(ApiProblem) as denied:
+        review.execute()
+    assert denied.value.code == "target_changed"
+    assert repo.get(ACTOR, workspace.id) == workspace
+    assert review.operations()[0].status == "failed"
+
+
+def test_rename_keeps_confirmed_outcome_when_access_changes_after_save(monkeypatch):
+    service, profile = _service(managed=True)
+    auth = service._connections._connections._auth
+    peer = add_peer(service, auth, "author")
+    workspace, review = metadata_action(service, ACTOR, profile, peer, "update")
+    repo = service._workspaces
+    original = repo.rename
+
+    def committed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with auth.store.transaction(write=True) as state:
+            state["roles"]["author"]["connections"].clear()
+        return result
+
+    monkeypatch.setattr(repo, "rename", committed)
+    receipt = review.execute()
+    assert receipt.status == "succeeded" and receipt.result_summary is None
+    assert repo.get(ACTOR, workspace.id).name == "Renamed"
+    assert review.operations()[0].status == "succeeded"
+
+
+def test_memory_rename_uses_workspace_then_profiles_then_authority(monkeypatch):
+    service, profile = _service(managed=True)
+    connections = service._connections._connections
+    auth = connections._auth
+    peer = add_peer(service, auth, "author")
+    _, review = metadata_action(service, ACTOR, profile, peer, "update")
+    seen = []
+    roles = auth.store.memory_actor_roles
+
+    def observed(actor):
+        if service._workspaces._lock._is_owned():
+            assert connections._repository._lock._is_owned()
+            assert auth.store.lock._is_owned()
+            seen.append(actor)
+        return roles(actor)
+
+    monkeypatch.setattr(auth.store, "memory_actor_roles", observed)
+    assert review.execute().status == "succeeded"
+    assert seen == [ACTOR]

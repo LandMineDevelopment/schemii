@@ -6,7 +6,7 @@ import builtins
 import secrets
 import threading
 from datetime import datetime, timezone
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Callable, Literal, Protocol, runtime_checkable
 
 from pydantic import SecretStr
 
@@ -24,9 +24,17 @@ from .models import (
 
 MAX_CONNECTIONS_PER_OWNER = 100
 
+# A caller-specific check runs inside the writer after waiting for dependencies.
+# Durable stores supply the current transaction cursor. Memory stores pass None.
+WriteCheck = Callable[[Any | None], None]
+
 
 class ConnectionRepositoryError(RuntimeError):
     """Base error for connection repository operations."""
+
+
+class WriteCancelledError(ConnectionRepositoryError):
+    """The caller stopped an approved write while it waited for metadata."""
 
 
 class ConnectionNotFoundError(ConnectionRepositoryError):
@@ -104,7 +112,7 @@ class ConnectionRepository(Protocol):
     def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile: ...
 
     def create(
-        self, owner_id: str, request: PostgresConnectionCreate
+        self, owner_id: str, request: PostgresConnectionCreate, *, authorize: WriteCheck | None = None,
     ) -> PostgresConnectionProfile: ...
 
     def update(
@@ -112,9 +120,12 @@ class ConnectionRepository(Protocol):
         owner_id: str,
         connection_id: str,
         request: PostgresConnectionUpdate,
+        *, authorize: WriteCheck | None = None,
     ) -> PostgresConnectionProfile: ...
 
-    def delete(self, owner_id: str, connection_id: str, expected_revision: int) -> None: ...
+    def delete(
+        self, owner_id: str, connection_id: str, expected_revision: int, *, authorize: WriteCheck | None = None,
+    ) -> None: ...
 
     def resolve(self, owner_id: str, connection_id: str) -> ResolvedPostgresConnection: ...
 
@@ -168,7 +179,7 @@ class InMemoryConnectionRepository:
             return self._record(owner_id, connection_id).profile.model_copy(deep=True)
 
     def create(
-        self, owner_id: str, request: PostgresConnectionCreate
+        self, owner_id: str, request: PostgresConnectionCreate, *, authorize: WriteCheck | None = None,
     ) -> PostgresConnectionProfile:
         request = PostgresConnectionCreate.model_validate(request)
         with self._lock:
@@ -187,6 +198,8 @@ class InMemoryConnectionRepository:
                 created_at=now,
                 updated_at=now,
             )
+            if authorize is not None:
+                authorize(None)
             owner_records[connection_id] = _ConnectionRecord(
                 profile,
                 request.password,
@@ -198,6 +211,7 @@ class InMemoryConnectionRepository:
         owner_id: str,
         connection_id: str,
         request: PostgresConnectionUpdate,
+        *, authorize: WriteCheck | None = None,
     ) -> PostgresConnectionProfile:
         with self._lock:
             record = self._record(owner_id, connection_id)
@@ -225,15 +239,21 @@ class InMemoryConnectionRepository:
                 created_at=record.profile.created_at,
                 updated_at=datetime.now(timezone.utc),
             )
+            if authorize is not None:
+                authorize(None)
             record.profile = updated
             record.password = password
             return updated.model_copy(deep=True)
 
-    def delete(self, owner_id: str, connection_id: str, expected_revision: int) -> None:
+    def delete(
+        self, owner_id: str, connection_id: str, expected_revision: int, *, authorize: WriteCheck | None = None,
+    ) -> None:
         with self._lock:
             record = self._record(owner_id, connection_id)
             if record.profile.revision != expected_revision:
                 raise ConnectionConflictError(record.profile.revision)
+            if authorize is not None:
+                authorize(None)
             del self._records[owner_id][connection_id]
 
     def resolve(self, owner_id: str, connection_id: str) -> ResolvedPostgresConnection:

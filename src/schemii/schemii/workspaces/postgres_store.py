@@ -13,7 +13,7 @@ from schemii.common.connections.dependencies import ConnectionDependentResource
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import LockedConnection
-from schemii.common.connections.store import ConnectionInUseError, ConnectionNotFoundError
+from schemii.common.connections.store import ConnectionInUseError, ConnectionNotFoundError, WriteCancelledError
 from schemii.common.metadata.users import ensure_local_metadata_user
 from schemii.schemii.designs.store import (
     authored_content_document,
@@ -41,6 +41,7 @@ from .store import (
     WorkspaceImportBaselineStore,
     WorkspaceImportTargetChangedError,
     WorkspaceLayoutGuard,
+    WorkspaceMutationGuard,
     WorkspaceLimitError,
     WorkspaceMutationBlockedError,
     WorkspaceNotFoundError,
@@ -170,6 +171,7 @@ class PostgresWorkspaceRepository:
         *,
         bootstrap: WorkspaceDesignBootstrap | None = None,
         expected_connection_revision: int | None = None,
+        guard: WorkspaceMutationGuard | None = None,
     ) -> SchemiiWorkspace:
         self._validate_bootstrap(bootstrap)
         if request.connection_id is not None and expected_connection_revision is None:
@@ -195,6 +197,7 @@ class PostgresWorkspaceRepository:
                     workspace_id,
                     request,
                     bootstrap=bootstrap,
+                    guard=guard,
                 )
 
     def create_import(
@@ -298,6 +301,7 @@ class PostgresWorkspaceRepository:
         request: WorkspaceCreateRecord,
         *,
         bootstrap: WorkspaceDesignBootstrap | None,
+        guard: WorkspaceMutationGuard | None = None,
     ) -> SchemiiWorkspace:
         ensure_local_metadata_user(cursor, owner_id)
         cursor.execute(
@@ -310,6 +314,8 @@ class PostgresWorkspaceRepository:
         )
         if int(cursor.fetchone()["workspace_count"]) >= self._max_workspaces_per_owner:
             raise WorkspaceLimitError("workspace", self._max_workspaces_per_owner)
+        if guard is not None:
+            guard.check(None, cursor)
         cursor.execute(
             """
             INSERT INTO schemii.workspaces (id, owner_id, name)
@@ -492,9 +498,24 @@ class PostgresWorkspaceRepository:
                 current_database=current_database,
             )
 
-    def rename(self, owner_id: str, workspace_id: str, request: WorkspaceMetadataUpdate) -> SchemiiWorkspace:
+    @classmethod
+    def _lock_mutation_profile(
+        cls, cursor: Any, owner_id: str, guard: WorkspaceMutationGuard | None,
+    ) -> None:
+        # Preserve profile-before-workspace ordering. Grants and all sources
+        # are checked after the workspace and its lifecycle checks have waited.
+        target = guard.target if guard is not None else None
+        if target is not None and target.connection_id:
+            if cls._lock_profile(cursor, target.connection_owner_id or owner_id, target.connection_id) is None:
+                raise ConnectionNotFoundError("PostgreSQL connection was not found")
+
+    def rename(
+        self, owner_id: str, workspace_id: str, request: WorkspaceMetadataUpdate,
+        *, guard: WorkspaceMutationGuard | None = None,
+    ) -> SchemiiWorkspace:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
+                self._lock_mutation_profile(cursor, owner_id, guard)
                 cursor.execute(
                     "SELECT revision FROM schemii.workspaces WHERE owner_id = %s AND id = %s FOR UPDATE",
                     (owner_id, workspace_id),
@@ -504,6 +525,8 @@ class PostgresWorkspaceRepository:
                     raise WorkspaceNotFoundError("Schemii workspace was not found")
                 if current["revision"] != request.expected_revision:
                     raise WorkspaceConflictError(current["revision"])
+                if guard is not None:
+                    guard.check(self._workspace_target(self._select_workspace(cursor, owner_id, workspace_id)), cursor)
                 cursor.execute(
                     "UPDATE schemii.workspaces SET name = %s, revision = revision + 1, updated_at = clock_timestamp() WHERE owner_id = %s AND id = %s",
                     (request.name, owner_id, workspace_id),
@@ -678,9 +701,13 @@ class PostgresWorkspaceRepository:
                     self._workspace_import_summary(cursor, owner_id, workspace_id),
                 )
 
-    def delete(self, owner_id: str, workspace_id: str, expected_revision: int) -> None:
+    def delete(
+        self, owner_id: str, workspace_id: str, expected_revision: int,
+        *, guard: WorkspaceMutationGuard | None = None,
+    ) -> None:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
+                self._lock_mutation_profile(cursor, owner_id, guard)
                 current = self._lock_lifecycle_mutation(
                     cursor,
                     owner_id,
@@ -688,6 +715,8 @@ class PostgresWorkspaceRepository:
                     operation="deleted",
                     expected_revision=expected_revision,
                 )
+                if guard is not None:
+                    guard.check(self._workspace_target(self._select_workspace(cursor, owner_id, workspace_id)), cursor)
                 cursor.execute(
                     """
                     DELETE FROM schemii.workspaces
@@ -1058,6 +1087,7 @@ class PostgresWorkspaceRepository:
             connection.commit()
         except (
             WorkspaceRepositoryError,
+            WriteCancelledError,
             BackendUnavailableError,
             ConnectionTargetForbiddenError,
             ConnectionNotFoundError,

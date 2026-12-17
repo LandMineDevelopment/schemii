@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
+from typing import Any
 
 from schemii.common.ai.targets import fingerprint
 from schemii.common.api.errors import ApiProblem
@@ -21,8 +22,10 @@ from schemii.common.connections.service import (
     LockedConnection,
     ProductConnectionAccess,
 )
-from schemii.common.connections.store import InMemoryConnectionRepository
-
+from schemii.common.connections.store import (
+    ConnectionNotFoundError,
+    InMemoryConnectionRepository,
+)
 
 DIRECT_OPERATIONS = {
     "schemii_query_activity": TargetOperation.CONSOLE_READ,
@@ -178,22 +181,55 @@ def check_approved_sources(
     """
     if not sources:
         return
-    connections = access._connections
-    expected = {source.profile_id: source for source in sources}
-    profiles = _profiles(
-        connections, actor, expected.keys(), cursor=locked.cursor if locked else None
+    check_mutation_sources(
+        access._connections, actor, sources, cursor=locked.cursor if locked else None
     )
-    if len(profiles) != len(sources):
+
+
+def check_mutation_sources(
+    connections: ConnectionService,
+    actor: str,
+    sources: tuple[ApprovedSource, ...],
+    *,
+    cursor: Any | None,
+    target: TargetBinding | None = None,
+    operations: tuple[TargetOperation, ...] = (),
+) -> None:
+    """Use the writer's snapshot for actor, selected target and all other inputs."""
+    expected = {source.profile_id: source for source in sources}
+    ids = set(expected)
+    if target is not None:
+        ids.add(target.identity.profile_id)
+    if not ids:
+        # Creating a profile or detached design can have no previous sources.
+        auth = connections._auth
+        if auth is not None and auth.enabled:
+            allowed = (
+                auth.lock_capability(cursor, actor, "schemii:access")
+                if cursor is not None
+                else "schemii:access" in auth.capabilities(actor)
+            )
+            if not allowed:
+                raise ConnectionNotFoundError("PostgreSQL connection was not found")
+        return
+
+    profiles = _profiles(connections, actor, ids, cursor=cursor)
+    if len(expected) != len(sources) or len(profiles) != len(ids):
         raise TargetChangedError()
     for profile in profiles:
-        source = expected[profile.id]
         binding = connections.check_profile_operation(
             actor, "schemii", profile, TargetOperation.AI_READ
         )
-        operations = tuple(TargetOperation(key) for key in source.operations)
-        if ApprovedSource.capture(binding, profile.created_at, operations) != source:
-            raise TargetChangedError()
-        for operation in operations:
+        required = set()
+        source = expected.get(profile.id)
+        if source is not None:
+            required.update(TargetOperation(key) for key in source.operations)
+            if ApprovedSource.capture(binding, profile.created_at, required) != source:
+                raise TargetChangedError()
+        if target is not None and profile.id == target.identity.profile_id:
+            target.require_current(binding)
+            required.update(operations)
+        for operation in required:
             connections.check_profile_operation(
                 actor, "schemii", profile, operation, expected=binding
             )

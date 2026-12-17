@@ -57,7 +57,7 @@ from .action_policy import (
     read_operations, restore_sources, source_evidence,
     historical_messages, historical_operation, required_action_ids, target_action,
 )
-from .app_actions import InventoryBinding, WORKSPACE_METADATA, WORKSPACE_WRITES, inventory_targets, inventory
+from .app_actions import InventoryBinding, METADATA_WRITES, WORKSPACE_METADATA, WORKSPACE_WRITES, inventory_targets, inventory
 from .source_decision import DIRECT_OPERATIONS, ApprovedSource, LiveSource, current_targets
 from .design_permissions import design_permission_ids
 from .write_actions import execute_write
@@ -1281,6 +1281,8 @@ class AiService:
         guarded_write = proposal.action_type.startswith("migration_") or (
             proposal.action_type == "app_action" and action["operation"] in WORKSPACE_WRITES
         )
+        if proposal.action_type == "app_action" and action["operation"] in METADATA_WRITES:
+            guarded_write = True
         sources = [] if guarded_write else None
         self._require_proposal_sources(owner, chat, proposal, binding, capture=sources)
         if binding is not None:
@@ -1317,7 +1319,7 @@ class AiService:
             if _on_target_result is not None and protected:
                 _on_target_result(authorized, binding)
             if (protected and (sources or result.kind in {"raw_console", "data_read", "app_action"})
-                    and action.get("operation") not in {"update_connection", "delete_connection"}
+                    and action.get("operation") not in {"update_connection", "delete_connection", "delete_workspace"}
                     and not authorized(delivery=True)):
                 return historical_operation(result, authorized=False)
             return result
@@ -1355,7 +1357,13 @@ class AiService:
                 resource_id = summary.get("sessionId") or summary.get("id")
             elif proposal.action_type == "app_action":
                 from .app_actions import execute_action
-                summary = execute_action(self.services, owner, chat.workspace_id, action, expected=binding, sources=sources)
+                def current_turn(cursor):
+                    return self.repository.mutation_current(
+                        owner, chat_id, proposal.turn_id, chat.revision, cursor=cursor,
+                    )
+
+                summary = execute_action(self.services, owner, chat.workspace_id, action,
+                                         expected=binding, sources=sources, current_turn=current_turn)
             elif proposal.action_type == "design_change":
                 saved = self._apply_design(
                     owner, chat.workspace_id, design, action, candidate=candidate
