@@ -57,9 +57,12 @@ class ProbeDriver:
 
 
 @contextmanager
-def waiting_for_permit(monkeypatch, gateway, probe):
+def waiting_for_permit(monkeypatch, gateway, probe, *, monitor_identity=None):
     """Release the only permit once the worker has reached Condition.wait."""
-    capacity = gateway._connection_capacity
+    capacity = (
+        gateway._monitor_capacity if monitor_identity else gateway._connection_capacity
+    )
+    identity = monitor_identity or "other"
     queued = Event()
     wait = capacity._condition.wait
 
@@ -68,14 +71,14 @@ def waiting_for_permit(monkeypatch, gateway, probe):
         return wait(timeout)
 
     monkeypatch.setattr(capacity._condition, "wait", waiting)
-    assert capacity.acquire("other", 0) is None
+    assert capacity.acquire(identity, 0) is None
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(probe)
         try:
             assert queued.wait(3)
             yield future
         finally:
-            capacity.release("other")
+            capacity.release(identity)
 
 
 def probe_request(connections, gateway, actor, profile, operation):

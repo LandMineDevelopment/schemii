@@ -41,6 +41,7 @@ from schemii.common.postgres import (
     PostgresGateway,
     PostgresGatewayError,
 )
+from schemii.common.postgres.admission import admission_scope
 from schemii.common.postgres.console.execution import (
     ConsoleStatementValidationError,
     MAX_CONSOLE_STATEMENTS,
@@ -1447,23 +1448,32 @@ class ConsoleService:
             access = self._connections if access is None else access
             scope = self._authorize_record(record, access)
             started = state.get("backendObservedAt", receipt.created_at)
+
+            def check() -> None:
+                self._authorize_record(record, access)
+
+            def inspect(connection: ResolvedPostgresConnection) -> None:
+                # Polling runs outside the worker's context. Recheck the full
+                # execution (including mixed plans) after control, capacity and
+                # login waits without acquiring the worker's target lease again.
+                check()
+                with admission_scope(connection, check):
+                    result.update(monitor(connection, backend_pid, started_before=started))
+
             try:
                 if execution is not None:
                     with execution.control_lock:
                         if execution.target is not None:
-                            # Waiting for another control request can outlive the grant.
-                            # Recheck metadata without reacquiring the worker's target lease.
-                            self._authorize_record(record, access)
-                            result.update(monitor(execution.target, backend_pid, started_before=started))
+                            inspect(execution.target)
                 else:
                     with console_access_errors(), access.use_operation(
                         record.owner_id, record.target.connection_id, scope.operation,
                         self._postgres, expected=scope.binding,
                     ) as target:
-                        result.update(monitor(target.connection, backend_pid, started_before=started))
+                        inspect(target.connection)
             except PostgresGatewayError:
                 result["monitoringMessage"] = "Database activity is temporarily unavailable; execution continues."
-            self._authorize_record(record, access)
+            check()
         return result
 
     def page(self, owner_id, workspace_id, execution_id, result_id, cursor, *,

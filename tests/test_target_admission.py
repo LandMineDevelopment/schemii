@@ -1,15 +1,22 @@
 """All checked PostgreSQL operations revalidate after admission, before setup SQL."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from threading import Event
 
 import pytest
 
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.postgres.adapter import PostgresAdapter
+from schemii.common.postgres.admission import admission_check
 from schemii.common.postgres.errors import PostgresConsoleCancelledError
 from schemii.common.postgres.gateway import ColumnConversionBatch
 from schemii.common.query_executions.cancellation import QueryCancellationRegistry
-from tests.test_discovery_admission import ProbeDriver
+from schemii.common.query_executions.errors import ConsoleServiceError
+from tests.test_console import BlockingReadSession
+from tests.test_discovery_admission import ProbeDriver, waiting_for_permit
 from tests.test_migration_execution import (
     CONNECTION_ID,
     OWNER_ID,
@@ -17,6 +24,7 @@ from tests.test_migration_execution import (
     _managed_review,
 )
 from tests.test_postgres_gateway import FakeConnection, _migration_target
+from tests.test_schemii_managed_background_connections import _application, _revoke
 
 
 @pytest.mark.parametrize(
@@ -159,3 +167,108 @@ def test_stopped_assistant_turn_does_not_run_setup_after_login(monkeypatch, reta
     assert not driver.opened[0].executed
     assert driver.opened[0].closed
     assert gateway.observation_snapshot()["ordinary"]["permits"] == 0
+
+
+@contextmanager
+def monitored_read(monkeypatch, console, driver, actor, profile, *, retained=False):
+    """Poll on a different thread from the active or retained execution."""
+    gateway = driver.gateway
+    driver.responses["pg_stat_activity"] = [{"state": "active"}]
+    receipt = console.reserve_read_target(
+        actor,
+        connection_id=profile.id,
+        database=profile.database,
+        namespace="qa",
+        console_id="con_" + "b" * 32,
+        statements=["SELECT 1", "EXPLAIN SELECT 2"],
+        protect_result=True,
+    )
+    started, stopped = Event(), Event()
+    session = BlockingReadSession()
+    targets = []
+
+    def execute(connection, *args, on_started, **kwargs):
+        targets.append(connection)
+        assert on_started(session.backend_pid)
+        started.set()
+        if retained:
+            return session
+        assert stopped.wait(5)
+        raise PostgresConsoleCancelledError()
+
+    def poll():
+        try:
+            return console.activity(actor, receipt.id)
+        finally:
+            assert admission_check(targets[0]) is None
+
+    monkeypatch.setattr(gateway, "open_console_read_session", execute)
+    monkeypatch.setattr(gateway, "cancel_console", lambda *args: stopped.set())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(console.run, actor, receipt.id)
+        try:
+            assert started.wait(2)
+            if retained:
+                worker.result(timeout=2)
+                with console._operation(receipt.id, "fetching"):
+                    yield poll
+            else:
+                yield poll
+        finally:
+            if not retained:
+                console.cancel(actor, None, receipt.id)
+            worker.result(timeout=2)
+            console.close()
+    assert session.closed if retained else stopped.is_set()
+    assert gateway.observation_snapshot()["monitoring"]["permits"] == 0
+    assert all(connection.closed for connection in driver.opened)
+
+
+@pytest.mark.parametrize("retained", [False, True], ids=["worker", "cursor"])
+@pytest.mark.parametrize("change", ["permit", "login", "setup", "explain", "none"])
+def test_monitor_rechecks_execution_scope_before_sql(monkeypatch, change, retained):
+    app, auth, profile, _, _ = _application()
+    console = app.state.services.console
+    driver = ProbeDriver(profile.database)
+    console._postgres = driver.gateway
+
+    def lose_explain():
+        monkeypatch.setattr(
+            PostgresAdapter,
+            "operations",
+            PostgresAdapter.operations - {TargetOperation.EXPLAIN},
+        )
+
+    if change == "login":
+        driver.on_open = lambda: _revoke(auth)
+    elif change == "explain":
+        driver.on_open = lose_explain
+    elif change == "setup":
+        driver.on_query = lambda index: _revoke(auth) if index == 1 else None
+
+    with monitored_read(
+        monkeypatch, console, driver, "reader", profile, retained=retained
+    ) as poll:
+        if change == "none":
+            assert poll()["databaseState"] == "active"
+            assert "pg_stat_activity" in driver.opened[0].executed[-1][0]
+            return
+        if change == "permit":
+            with waiting_for_permit(
+                monkeypatch,
+                driver.gateway,
+                poll,
+                monitor_identity=f"{profile.id}:{profile.revision}",
+            ) as waiting:
+                _revoke(auth)
+            poll = waiting.result
+        with pytest.raises(ConsoleServiceError) as denied:
+            poll()
+        assert denied.value.code == (
+            "target_operation_unsupported"
+            if change == "explain"
+            else "console_connection_revoked"
+        )
+    expected = {"permit": [], "login": [0], "setup": [1], "explain": [0]}
+    counts = [len(connection.executed) for connection in driver.opened]
+    assert counts == expected[change]
