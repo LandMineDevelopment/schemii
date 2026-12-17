@@ -11,6 +11,12 @@ import { nearBottom, placeTurnActivity } from "./ai-timeline.js";
 
 
 const active = chat => ["working", "waiting_approval"].includes(chat?.status);
+function reviewableAction(action) {
+  const args = action?.args ?? action?.arguments;
+  return typeof action?.operation === "string" && action.operation.trim() !== ""
+    && args !== null && typeof args === "object" && !Array.isArray(args);
+}
+
 const el = (tag, text, className) => element(tag, { text, className });
 function button(label, action, icon) {
   const node = icon ? createIconButton({ icon, label }) : element("button", { type: "button", text: label, className: "ui-button" });
@@ -256,18 +262,35 @@ export function createProductAssistant({
     if (activityRun) content = placeTurnActivity(content, activityCard, activityRun);
     if (chat?.pending) {
       const pending = chat.pending;
-      const card = element("section", { className: "model-ai-approval", attrs: { "aria-label": "Action batch awaiting approval" } }, [el("h3", "Review action batch"), el("p", pending.summary || "Approve this batch to continue. Only the listed actions are authorized.")]);
-      for (const [index, action] of (pending.actions || []).entries()) {
-        const label = action.label || settings?.actions?.find(item => item.id === action.operation)?.label || action.operation || "Proposed action";
-        const proposal = details(label, action.args || action.arguments || action);
-        proposal.dataset.detailKey = `${pending.id}:${index}`;
-        proposal.open = expanded.get(proposal.dataset.detailKey) ?? false;
-        card.append(proposal);
+      const actions = Array.isArray(pending.actions) ? pending.actions : [];
+      const complete = actions.length > 0 && actions.every(reviewableAction);
+      const summary = pending.summary || (complete ? "Approve this batch to continue. Only the listed actions are authorized." : "Action details are unavailable. You can cancel this review.");
+      const card = element("section", { className: "model-ai-approval", attrs: { "aria-label": "Action batch awaiting approval" } }, [el("h3", "Review action batch"), el("p", summary)]);
+      const decisions = element("div", { className: "model-ai-actions" });
+      const decision = (label, endpoint, body) => {
+        const control = button(label, () => {
+          // A refresh can withdraw details without changing the pending ID or revision.
+          if (chat?.pending === pending) void act(endpoint, body);
+        });
+        control.disabled = busy;
+        decisions.append(control);
+        return control;
+      };
+      if (complete) {
+        for (const [index, action] of actions.entries()) {
+          const label = action.label || settings?.actions?.find(item => item.id === action.operation)?.label || action.operation;
+          const proposal = details(label, action.args ?? action.arguments);
+          proposal.dataset.detailKey = `${pending.id}:${index}`;
+          proposal.open = expanded.get(proposal.dataset.detailKey) ?? false;
+          card.append(proposal);
+        }
+        decision("Reject batch", "approval", { pendingId: pending.id, approved: false });
+        decision("Approve batch", "approval", { pendingId: pending.id, approved: true }).classList.add("primary");
+      } else {
+        // Even rejection resumes the provider. Stop the turn without resuming it.
+        decision("Cancel review", "cancel", {});
       }
-      const approve = button("Approve batch", () => void act("approval", { pendingId: pending.id, approved: true }));
-      const reject = button("Reject batch", () => void act("approval", { pendingId: pending.id, approved: false }));
-      approve.classList.add("primary"); approve.disabled = busy; reject.disabled = busy;
-      card.append(element("div", { className: "model-ai-actions" }, [reject, approve])); content.push(card);
+      card.append(decisions); content.push(card);
     }
     if (chat?.error && !activityRun?.error) content.push(element("section", { className: "model-ai-failure", attrs: { role: "alert" } }, [el("strong", "The assistant could not finish"), el("p", typeof chat.error === "string" ? chat.error : chat.error.message)]));
     if (!content.length) {

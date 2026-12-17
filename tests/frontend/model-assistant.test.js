@@ -33,6 +33,7 @@ class TestNode extends EventTarget {
   remove() { if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter(child => child !== this); this.parentElement = null; } }
   replaceChildren(...nodes) { for (const node of [...this.children]) node.remove(); this.append(...nodes); }
   querySelectorAll(selector) {
+    if (selector === ".model-ai-approval button") return this.querySelectorAll(".model-ai-approval").flatMap(card => card.querySelectorAll("button"));
     const matches = node => selector.startsWith(".") ? node.classList.contains(selector.slice(1))
       : selector.startsWith("[") ? Object.hasOwn(node.attributes, selector.slice(1, -1))
       : node.tagName === selector;
@@ -89,6 +90,76 @@ async function fixture(t, { existing = true, create, message, chatRead } = {}) {
     async switchTo(id) { subject = id; await assistant.subjectChanged(); },
   };
 }
+
+const listModels = { operation: "list_models", args: {} };
+const waiting = actions => ({ ...conversation("A"), status: "waiting_approval",
+  pending: { id: "batch", actions, summary: actions.length ? undefined : "Details withheld" } });
+
+for (const [actions, label, endpoint, body] of [
+  [[], "Cancel review", "cancel", { expectedRevision: 1 }],
+  [[listModels, {}], "Cancel review", "cancel", { expectedRevision: 1 }],
+  [[listModels], "Reject batch", "approval", { pendingId: "batch", approved: false, expectedRevision: 1 }],
+]) {
+  test(`${label} sends one /${endpoint} request for ${actions.length} pending entries`, async t => {
+    const decision = deferred();
+    const f = await fixture(t, { chatRead: id => id === endpoint ? decision.promise : waiting(actions) });
+    if (!actions.length) assert.match(f.document.body.querySelector(".model-ai-approval").textContent, /Details withheld/);
+    if (endpoint === "cancel") assert.ok(!f.button("Approve batch") && !f.button("Reject batch"));
+    const control = f.button(label);
+    assert.equal(control.disabled, false);
+    control.onclick();
+    assert.equal(control.disabled, true);
+    assert.equal(f.button("Stop").disabled, true);
+    control.onclick();
+    assert.deepEqual(f.requests.filter(request => request.method === "POST"),
+      [{ path: "/test/ai/chats/chat-A/" + endpoint, method: "POST", body }]);
+    decision.resolve({ ...conversation("A"), revision: 2 });
+    await until(() => !f.button(label));
+  });
+}
+
+test("an incomplete action prevents approval of the entire model batch", async t => {
+  let missing = {};
+  const f = await fixture(t, { chatRead: () => waiting([listModels, missing]) });
+  for (missing of [{}, null, { operation: "delete_model" }]) {
+    await f.assistant.open();
+    assert.ok(!f.button("Approve batch"));
+    assert.ok(!f.button("Reject batch"));
+    assert.equal(f.button("Cancel review").disabled, false);
+    assert.doesNotMatch(f.document.body.querySelector(".model-ai-approval").textContent, /Approve this batch/);
+  }
+});
+
+test("only a current, disclosed batch can be approved, including an action with empty arguments", async t => {
+  let actions = [listModels];
+  const decision = deferred();
+  const f = await fixture(t, { chatRead: id => id === "approval" ? decision.promise : waiting(actions) });
+  const old = f.button("Approve batch");
+  const reject = f.button("Reject batch");
+  assert.equal(old.disabled, false);
+  actions = [];
+  await f.assistant.open();
+  old.onclick();
+  reject.onclick();
+  assert.equal(f.requests.some(request => request.method === "POST"), false);
+  const cancel = f.button("Cancel review");
+  actions = [listModels];
+  await f.assistant.open();
+  old.onclick();
+  cancel.onclick();
+  assert.equal(f.requests.some(request => request.method === "POST"), false);
+  assert.match(f.document.body.querySelector(".model-ai-approval").textContent, /list_models/);
+  const approve = f.button("Approve batch");
+  assert.equal(approve.disabled, false);
+  approve.onclick();
+  assert.equal(approve.disabled, true);
+  assert.equal(f.button("Reject batch").disabled, true);
+  approve.onclick();
+  assert.deepEqual(f.requests.filter(request => request.method === "POST").map(request => request.body),
+    [{ pendingId: "batch", approved: true, expectedRevision: 1 }]);
+  decision.resolve({ ...conversation("A"), revision: 2 });
+  await until(() => !f.button("Approve batch"));
+});
 
 for (const existing of [true, false]) {
   test(`assistant preserves the next draft while ${existing ? "sending to an existing" : "creating the first"} conversation`, async t => {

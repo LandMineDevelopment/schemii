@@ -142,6 +142,34 @@ function approvalState() {
   return chat.approvalInFlight ? "executing" : activeApproval()?.status ?? "resolved";
 }
 
+function hasProposalDetails({ actionType, details }) {
+  const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!record(details) || !Object.keys(details).length) return false;
+  const complete = (items, check) => Array.isArray(items) && items.length > 0 && items.every(check);
+  const text = value => typeof value === "string" && value.trim() !== "";
+  if (actionType === "app_action") return text(details.operation) && record(details.args);
+  if (actionType === "data_read") {
+    if (details.structuredQueries) return complete(details.structuredQueries, query => text(query?.relation_ref ?? query?.relationRef));
+    return details.queries ? complete(details.queries, query => text(query?.sql)) : text(details.sql);
+  }
+  if (actionType === "sql_write") return complete(details.statements, text);
+  if (actionType === "console_script") return text(details.sql);
+  if (details.type === "batch") return complete(details.actions, action => text(action?.type));
+  return true;
+}
+
+function reviewStillValid(proposals) {
+  if (pendingProposalBatch) {
+    const { items, turnId } = pendingProposalBatch;
+    const pending = proposals.filter(item => item.status === "pending" && item.turnId === turnId);
+    return items.length > 1 && pending.length === items.length && pending.every((item, index) => hasProposalDetails(item)
+      && item.id === items[index].proposalId && item.revision === items[index].expectedProposalRevision
+      && item.digest === items[index].proposalDigest);
+  }
+  return pendingProposal && proposals.some(item => item.status === "pending" && item.id === pendingProposal.id
+    && item.revision === pendingProposal.revision && item.digest === pendingProposal.digest && hasProposalDetails(item));
+}
+
 function needsProgress() {
   // Stop ends the turn before an interrupted operation finishes unwinding.
   // Older servers only report individual proposal states.
@@ -316,7 +344,7 @@ function renderTimeline(messages, proposals, operations, turnId = proposals.at(-
     section.append(...userMessages.map(messageNode));
     const activitySlot = document.createElement("div"); activitySlot.className = "ai-turn__activity";
     const pending = approval === "executing" ? [] : group.proposals.filter(item => item.status === "pending");
-    if (pending.length > 1) {
+    if (pending.length > 1 && pending.every(hasProposalDetails)) {
       const batch = document.createElement("button"); batch.type = "button"; batch.className = "ui-button compact primary";
       batch.dataset.reviewBatch = group.key; batch.textContent = `Review pending batch (${pending.length})`;
       section.append(batch);
@@ -436,6 +464,7 @@ function clearActivity() {
 }
 
 function resetConversation() {
+  if (pendingProposal || pendingProposalBatch) closeProposalReview();
   stopProgress();
   interruptedRefresh = false;
   clearActivity();
@@ -481,14 +510,19 @@ function proposalWarning(kind) {
 }
 
 function renderProposalCards(items) {
-  return items.filter(item => item.status === "pending").map(proposal => `
+  return items.filter(item => item.status === "pending").map(proposal => {
+    const reviewable = hasProposalDetails(proposal);
+    const reads = reviewable && proposal.actionType === "data_read"
+      ? proposal.details.structuredQueries || proposal.details.queries || [proposal.details] : [];
+    return `
     <article class="ai-proposal${proposal.destructive ? " destructive" : ""}" data-proposal-id="${escapeHtml(proposal.id)}">
       <small>PROPOSED ${escapeHtml(proposal.actionType.replaceAll("_", " "))}</small><strong>${escapeHtml(proposal.summary)}</strong>
       ${proposal.destructive ? `<p class="ai-warning">${escapeHtml(proposalWarning(proposal.actionType))}</p>` : ""}
       ${actionPresentation(proposal.actionType).scope ? `<p>${escapeHtml(actionPresentation(proposal.actionType).scope)}</p>` : ""}
-      ${proposal.actionType === "data_read" ? `<details class="ai-read-sql"><summary>Read queries</summary>${(proposal.details?.queries || [{ sql: proposal.details?.sql }]).map(query => `<pre><code>${escapeHtml(query.sql)}</code></pre>`).join("")}</details>` : ""}
-      <footer><button class="ui-button compact" type="button" data-dismiss>Dismiss</button><button class="ui-button compact primary" type="button" data-apply>${escapeHtml(actionPresentation(proposal.actionType).review || "Review action")}</button></footer>
-    </article>`).join("");
+      ${reads.length ? `<details class="ai-read-sql"><summary>Read queries</summary>${reads.map(query => `<pre><code>${escapeHtml(query.sql ?? JSON.stringify(query, null, 2))}</code></pre>`).join("")}</details>` : ""}
+      <footer><button class="ui-button compact" type="button" data-dismiss>Dismiss</button>${reviewable ? `<button class="ui-button compact primary" type="button" data-apply>${escapeHtml(actionPresentation(proposal.actionType).review || "Review action")}</button>` : ""}</footer>
+    </article>`;
+  }).join("");
 }
 
 function proposalDetailsNode(proposal) {
@@ -635,7 +669,7 @@ function openProposalReview(proposal, invoker) {
 
 function openProposalBatchReview(proposals, invoker) {
   closeProposalReview();
-  pendingProposalBatch = { chatId: chat.id, items: proposals.map(proposal => ({
+  pendingProposalBatch = { chatId: chat.id, turnId: proposals[0].turnId, items: proposals.map(proposal => ({
     proposalId: proposal.id, expectedChatRevision: chat.revision,
     expectedProposalRevision: proposal.revision, proposalDigest: proposal.digest, confirmed: true,
   })) };
@@ -661,6 +695,7 @@ function closeProposalReview() {
   pendingProposalBatch = null;
   elements.proposalConfirm.disabled = true;
   closeDialog(elements.proposalDialog);
+  elements.proposalReview.replaceChildren();
 }
 
 function renderOperationCards(items, proposalItems) {
@@ -959,7 +994,8 @@ async function readProgress(current, snapshot, signal) {
 
 function sameActions(before, after) {
   return before.length === after.length && before.every((item, index) =>
-    item.id === after[index].id && item.revision === after[index].revision && item.status === after[index].status);
+    item.id === after[index].id && item.revision === after[index].revision && item.status === after[index].status
+    && item.digest === after[index].digest && hasProposalDetails(item) === hasProposalDetails(after[index]));
 }
 
 async function refresh({ snapshot = true } = {}) {
@@ -973,6 +1009,14 @@ async function refresh({ snapshot = true } = {}) {
   try {
     const page = await readProgress(current, snapshot, controller.signal);
     if (controller.signal.aborted || chat !== current) return;
+    // Access can change without a revision bump. Retire stale decisions before
+    // waiting for a design refresh, including a dialog which is already armed.
+    const proposalsChanged = page.proposals && !sameActions(timelineProposals, page.proposals);
+    if (proposalsChanged && (pendingProposal || pendingProposalBatch) && !reviewStillValid(page.proposals)) closeProposalReview();
+    if (proposalsChanged && timelineProposals.some(item => item.status === "pending")) {
+      timelineProposals = timelineProposals.filter(item => item.status !== "pending");
+      for (const node of elements.messages.querySelectorAll(".ai-proposal, [data-review-batch]")) node.remove();
+    }
     // Another tab may have completed one turn and begun the next between ticks.
     if (!page.messages && activityRun?.turnId && page.turnId && page.turnId !== activityRun.turnId) {
       return refresh();
@@ -983,8 +1027,7 @@ async function refresh({ snapshot = true } = {}) {
     }
     if (progressPollFailures) { setNotice(""); updateStatus(); }
     progressPollFailures = 0;
-    const regroup = page.messages || (page.proposals && (!sameActions(timelineProposals, page.proposals)
-      || !sameActions(timelineOperations, page.operations)));
+    const regroup = page.messages || proposalsChanged || (page.proposals && !sameActions(timelineOperations, page.operations));
     const activityChanged = page.events.length || page.messages || !activityRun
       || (page.turnId && activityRun.turnId !== page.turnId) || (!activityRun.turnId && page.stream?.turnId);
     const streamChanged = page.stream?.text || (streamingResponse && streamingResponse.streamId !== page.stream?.streamId);
@@ -1320,6 +1363,7 @@ for (const control of document.querySelectorAll("[data-ai-proposal-cancel]")) co
 elements.proposalConfirm?.addEventListener("click", async () => {
   const proposal = pendingProposal; const batch = pendingProposalBatch;
   if (!chat || (batch || proposal)?.chatId !== chat.id || elements.proposalConfirm.disabled) return;
+  if (loadFailed || approvalState() === "executing" || !reviewStillValid(timelineProposals)) return closeProposalReview();
   if (Date.now() - proposalReviewOpenedAt < 350) return;
   const chatId = chat.id;
   elements.proposalConfirm.disabled = true;
@@ -1384,7 +1428,7 @@ async function reconcileDecision(chatId, error) {
 }
 
 async function handleProposalAction(button) {
-  if (!chat || loadFailed || button.disabled || approvalState() === "executing") return;
+  if (!chat || loadFailed || button.disabled || button.isConnected === false || approvalState() === "executing") return;
   const chatId = chat.id;
   // Submit exactly what was rendered. The server checks the digest, revisions,
   // expiry and authority before execution. Never substitute a newer proposal.
@@ -1395,7 +1439,7 @@ async function handleProposalAction(button) {
     if (button.hasAttribute("data-review-batch")) {
       const batch = pending.filter(item => item.turnId === button.dataset.reviewBatch);
       if (batch.length < 2) await refresh();
-      else openProposalBatchReview(batch, button);
+      else if (batch.every(hasProposalDetails)) openProposalBatchReview(batch, button);
       return;
     }
     const id = button.closest("[data-proposal-id]").dataset.proposalId;
@@ -1405,6 +1449,8 @@ async function handleProposalAction(button) {
     if (button.hasAttribute("data-dismiss")) {
       setAssistantStatus(elements.status, "Dismissing");
       await requestJson(path, { method: "DELETE" });
+    } else if (!hasProposalDetails(proposal)) {
+      return;
     } else if (proposal.actionType === "data_read") {
       setAssistantStatus(elements.status, "Approving");
       await requestJson(`${path}/executions`, { method: "POST", body: { expectedChatRevision: chat.revision, expectedProposalRevision: proposal.revision, proposalDigest: proposal.digest, confirmed: true } });
