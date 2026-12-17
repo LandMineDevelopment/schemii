@@ -482,12 +482,16 @@ class ConnectionService:
         self, actor_id: str, product: str, connection_id: str, operation: TargetOperation,
         expected: TargetBinding | None = None,
         *, deadline: float | None, cancel: snapshot_reads.ReadCancellation | None,
+        check_access: Callable[[], None] | None = None,
     ) -> Iterator[AuthorizedSnapshot]:
         budget = snapshot_reads.ReadBudget.start(deadline, cancel)
 
         def select() -> tuple[TargetBinding, ResolvedManagedSnapshot]:
             budget.check()
             result = self._select_snapshot(actor_id, product, connection_id, operation, expected)
+            if check_access is not None:
+                budget.check()
+                check_access()
             # The metadata read itself can outlive a grant. Check it last,
             # including on the reader's final call immediately before delivery.
             budget.check()
@@ -777,7 +781,7 @@ class ProductConnectionAccess:
         if is_snapshot_id(connection_id):
             with self._connections._use_snapshot(
                 actor_id, self.product, connection_id, operation, expected,
-                deadline=deadline, cancel=cancel,
+                deadline=deadline, cancel=cancel, check_access=check_access,
             ) as snapshot:
                 yield snapshot
             return

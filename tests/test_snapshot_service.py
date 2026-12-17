@@ -574,6 +574,24 @@ def test_grant_revoked_after_discovery_withholds_delivery(service, auth, profile
             _revoke(auth)
 
 
+@pytest.mark.parametrize("when", ["admission", "delivery"])
+def test_snapshot_discovery_honors_additional_operation_check(service, profile, when):
+    access = service.for_product("schemii")
+    allowed = when == "delivery"
+
+    def check_access():
+        if not allowed:
+            raise ConnectionNotFoundError("Access changed")
+
+    with pytest.raises(ConnectionNotFoundError, match="Access changed"):
+        with access.use_operation(
+            "reader", profile.id, Op.LIST_NAMESPACES, Mock(), check_access=check_access
+        ) as selected:
+            assert allowed
+            assert selected.backend.list_namespaces()
+            allowed = False
+
+
 def test_reader_rechecks_before_using_a_newly_opened_handle(
     service,
     auth,
