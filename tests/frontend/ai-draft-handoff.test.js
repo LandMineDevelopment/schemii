@@ -16,15 +16,21 @@ const sql = "SELECT 'a+b & c';";
 function fixture(action) {
   let confirm, click, respond;
   const requests = [], copies = [];
-  const proposal = { id: "script", actionType: "console_script", chatId: "chat", details: { sql } };
+  const approving = action === "approval";
+  const chat = { id: "chat", workspaceId: workspace, revision: 1, status: approving ? "waiting_approval" : "idle" };
+  const proposal = {
+    id: "script", actionType: "console_script", chatId: chat.id, turnId: "turn", details: { sql },
+    status: approving ? "pending" : "succeeded", revision: 2, digest: "a".repeat(64),
+  };
   const operation = {
     id: "result", chatId: "chat", proposalId: proposal.id, kind: "console_script",
     status: "succeeded", resourceKind: "consoleDraft", resourceId: workspace,
   };
   const context = {
     URL, URLSearchParams, MAX_LINKED_SQL_LENGTH, location: { href: href(workspace) },
-    chat: { id: "chat", workspaceId: workspace }, timelineOperations: [operation],
-    pendingProposal: proposal, pendingProposalBatch: null, proposalReviewOpenedAt: 0,
+    chat, timelineTurnId: proposal.turnId, timelineProposals: [proposal], timelineOperations: approving ? [] : [operation],
+    pendingProposal: approving ? { ...proposal, expectedChatRevision: chat.revision } : null,
+    pendingProposalBatch: null, proposalReviewOpenedAt: 0, proposalArmTimer: null,
     elements: {
       notice: {
         children: [], dataset: {},
@@ -33,12 +39,14 @@ function fixture(action) {
         append(node) { this.children.push(node); },
         contains(node) { return this.children.includes(node); },
       },
-      proposalConfirm: { addEventListener(_, handler) { confirm = handler; } },
+      proposalDialog: { open: approving }, proposalReview: { replaceChildren() {} },
+      proposalConfirm: { disabled: false, addEventListener(_, handler) { confirm = handler; } },
       body: { addEventListener(_, handler) { click = handler; } },
     },
     document: { createElement: tag => ({ tag, setAttribute() {}, focus() {}, select() { this.selected = true; } }) },
     navigator: { clipboard: { writeText: async value => copies.push(value) } },
-    setAssistantStatus() {}, closeProposalReview() {}, refreshAfterDecision() {},
+    clearTimeout, closeDialog(dialog) { dialog.open = false; },
+    setAssistantStatus() {}, refreshAfterDecision() {},
     stopProgress() {}, clearActivity() {}, turns: new Map(), renderAttachment() {},
     loadFailed: false, reconcileDecision(_, error) { throw error; },
     requestJson(path, options) {
@@ -49,7 +57,9 @@ function fixture(action) {
   context.elements.messages = { replaceChildren() {} };
   runInNewContext(section("function setAssistantConsoleWorkspace(", "let settings =")
     + section("function workspaceId()", "function modelProblem(")
+    + section("function activeApproval()", "function needsProgress()")
     + section("function resetConversation()", "function escapeHtml(")
+    + section("function closeProposalReview()", "function renderOperationCards(")
     + section("function beginConsoleLink(", "elements.button?.addEventListener(")
     + section("elements.proposalConfirm?.addEventListener(", "elements.deleteConfirm?.addEventListener(")
     + section("const decisionSelector =", "document.addEventListener(\"visibilitychange\""), context);
@@ -57,12 +67,25 @@ function fixture(action) {
   const card = { dataset: { operationId: operation.id, proposalId: proposal.id } };
   return {
     context, requests, operation, proposal, copies, notice: context.elements.notice,
-    start: () => action === "approval" ? confirm() : click({ target: {
+    start: () => approving ? confirm() : click({ target: {
       closest: selector => ["[data-operation-id]", "[data-open-console]"].includes(selector) ? card : null,
     } }),
-    finish: () => respond(action === "approval" ? operation : { proposals: [proposal] }),
+    finish: () => respond(approving ? operation : { proposals: [proposal] }),
   };
 }
+
+test("approval blocks Console handoff when the current proposal withholds previously reviewed SQL", async () => {
+  const f = fixture("approval");
+  f.context.timelineProposals = [{ ...f.proposal, details: {} }];
+  assert.equal(f.context.pendingProposal.details.sql, sql);
+  const done = f.start();
+  assert.deepEqual(f.requests, []);
+  await done;
+  assert.equal(f.context.pendingProposal, null);
+  assert.equal(f.context.elements.proposalDialog.open, false);
+  assert.equal(f.context.location.href, href(workspace));
+  assert.deepEqual(f.copies, []);
+});
 
 for (const action of ["approval", "history"]) {
   test(`${action} accepts exactly 65,536 characters without truncation`, async () => {
