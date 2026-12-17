@@ -180,7 +180,8 @@ def test_approval_remains_in_flight_until_the_request_hands_off(count, monkeypat
         return result
 
     monkeypatch.setattr(
-        "schemii.schemii.ai.reads.execute_batch", lambda *args, expected: {"results": []}
+        "schemii.schemii.ai.reads.execute_batch",
+        lambda *args, expected, sources: {"results": []},
     )
     monkeypatch.setattr(repo, "finish_operation", pause_after_commit)
     with client, ThreadPoolExecutor(max_workers=1) as pool:
