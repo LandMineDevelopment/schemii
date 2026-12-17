@@ -294,8 +294,17 @@ class Conversations:
             # An unavailable decision cannot authorize disclosure of retained data.
             return {}
 
-    def _require_inventory(self, owner, state):
+    def _require_inventory(self, owner, state, *, report=None):
         expected = state["inventory"].entries
+        if report is not None:
+            # Keep the exact grant and profile for each disclosed dashboard
+            # from this admission. Later checks need just one metadata read.
+            try:
+                check = self.adapter.action_guard(report, expected)
+                check()
+                return check
+            except Exception as error:
+                raise PiError("permission_changed", status=409) from error
         current = self._current_inventory(owner, state["scope"], expected.keys())
         if not expected.items() <= current.items():
             raise PiError("permission_changed", status=409)
@@ -645,7 +654,7 @@ class Conversations:
                 if mode == "disabled" or mode == "ask" and not approved:
                     results.append({"operation":operation,"error":"permission_denied","requiredPermission":operation,"message":f"Enable {self.adapter.ACTIONS[operation]['label']} in Assistant settings, using Ask or Automatic. No action was taken."}); continue
                 self._progress(state, "tools", f"{self.adapter.ACTIONS[operation]['label']} · {index+1}/{len(actions)}")
-            self._require_inventory(owner, state)
+            report_check = self._require_inventory(owner, state, report=scoped)
             with self.lock:
                 if self.active.get((owner, chat_id)) is not state:
                     raise PiError("cancelled")
@@ -691,8 +700,16 @@ class Conversations:
                     # Per-action snapshot. A later write may advance the turn's
                     # revisions, but must never rebind an already issued query.
                     checks["sources"] = dict(inventory.entries)
-                result=self.adapter.execute_action(scoped or self.services, owner, chat[self.subject_key],
-                                                   action, **checks)
+                if report_check is not None:
+                    # Use the same request-scoped report decision in the
+                    # writer, Console and the gateway's cancellation callback.
+                    checks["check_sources"] = report_check
+                    state["report_check"] = report_check
+                try:
+                    result=self.adapter.execute_action(scoped or self.services, owner, chat[self.subject_key],
+                                                       action, **checks)
+                finally:
+                    state.pop("report_check", None)
                 if "sources" in checks and operation in self.adapter.COMPILED_READS:
                     # Keep only reads issued here. A receipt from an earlier
                     # turn or another conversation is never ours to retire.
@@ -786,13 +803,14 @@ class Conversations:
                 return False
             # The gateway checks this again after connection and statement
             # waits. Do not hold the conversation lock during the joint read.
-            if self.product == "schemoo":
-                try:
+            try:
+                if self.product == "schemoo":
                     self._require_inventory(owner, turn)
-                except PiError:
-                    return False
-                return self.active.get((owner, chat_id)) is turn
-            return True
+                elif check := turn.get("report_check"):
+                    check()
+            except Exception:
+                return False
+            return self.active.get((owner, chat_id)) is turn
 
         state = "failed"
         try:

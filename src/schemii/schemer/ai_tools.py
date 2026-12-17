@@ -263,8 +263,44 @@ def _matches_report(connections, owner, dashboard_revision, version, current):
             else source == target.binding.identity)
 
 
+def _current_reports(request, owner, versions, *, cursor=None):
+    """One bounded decision for the original viewer and all disclosed reports."""
+    owned, shared = {}, {}
+    for key, (_, version) in versions.items():
+        target = version.target
+        if target.grant:
+            shared[key] = dict(target.grant)
+        else:
+            identity = target.binding.identity
+            owned[key] = (identity.owner_id, identity.profile_id)
+    root = request.app.state.services
+    _, resources = inventory_decision(root, getattr(request.app.state, "auth", None),
+        owner, getattr(request, "cookies", {}).get("schemii_session"), owned, shared, cursor=cursor)
+    return {key for key, (revision, version) in versions.items()
+            if _matches_report(root.connections, owner, revision, version, resources.get(key))}
+
+
+def action_guard(bundle, entries):
+    # Reconstruct only the exact per-entry witnesses verified by the turn.
+    # A resumed approval has digests, never cached grants or report payloads.
+    owner, request = bundle.owner, bundle.request
+    selected = bundle.dashboard.id
+    versions = {selected: (bundle.dashboard.revision, bundle.version)}
+    for key, entry in entries.items():
+        report = bundle if key == selected else authorize(bundle.services, owner, key, request)
+        if entry.authority != fingerprint(report.version) or entry.revision != report.dashboard.revision:
+            raise TargetChangedError()
+        versions[key] = (entry.revision, report.version)
+
+    def check(*, cursor=None):
+        if _current_reports(request, owner, versions, cursor=cursor) != versions.keys():
+            raise TargetChangedError()
+
+    return check
+
+
 def _dashboard_inventory(services, owner, request, keys):
-    items, owned, shared = {}, {}, {}
+    items, versions = {}, {}
     for key in keys:
         try:
             current = authorize(services, owner, key, request)
@@ -272,23 +308,16 @@ def _dashboard_inventory(services, owner, request, keys):
             continue
         # Project the authorized revision, never a title from an earlier library read.
         dashboard = current.dashboard
-        items[key] = ({"id": dashboard.id, "name": dashboard.name, "revision": dashboard.revision},
-                      current.version)
-        if current.target.grant:
-            shared[key] = dict(current.target.grant)
-        else:
-            identity = current.binding.identity
-            owned[key] = (identity.owner_id, identity.profile_id)
+        items[key] = {"id": dashboard.id, "name": dashboard.name, "revision": dashboard.revision}
+        versions[key] = (dashboard.revision, current.version)
     listing = Inventory()
     if items:
         # Later lookups can wait while an earlier grant is revoked. Check the
         # complete disclosed set in one current decision, without rebinding.
-        root = request.app.state.services
-        _, resources = inventory_decision(root, getattr(request.app.state, "auth", None),
-            owner, getattr(request, "cookies", {}).get("schemii_session"), owned, shared)
-        for key, (item, version) in items.items():
-            if _matches_report(root.connections, owner, item["revision"], version, resources.get(key)):
-                listing.add(item, fingerprint(version))
+        allowed = _current_reports(request, owner, versions)
+        for key, item in items.items():
+            if key in allowed:
+                listing.add(item, fingerprint(versions[key][1]))
     return listing
 
 
@@ -456,7 +485,7 @@ def _run_parameter_values(bundle, args):
                 **_sample_plan(bundle, model, plan, lookup=True)}
 
 
-def execute_action(bundle, owner, dashboard_id, action, *, expected=None):
+def execute_action(bundle, owner, dashboard_id, action, *, expected=None, check_sources=None):
     parsed = _ACTION.validate_python(action)
     if owner != bundle.owner or dashboard_id != bundle.dashboard.id:
         raise ApiProblem(403, "report_access_revoked", "This chat is bound to another dashboard.")
@@ -466,7 +495,18 @@ def execute_action(bundle, owner, dashboard_id, action, *, expected=None):
         bundle.target.require_current(current.target)
         if expected is not None:
             expected.require_current(current.target)
+        # Direct assistant writes and executions also pin the selected report,
+        # even when no conversation inventory preceded the call.
+        if check_sources is None and (parsed.operation == "update_dashboard" or ACTIONS[parsed.operation]["readsRows"]):
+            check_sources = action_guard(bundle, {})
+        if check_sources is not None:
+            current.access.check_contributors = check_sources
+            check_sources()
         result = _execute(current, owner, dashboard_id, parsed)
+        if parsed.operation == "update_dashboard":
+            # The writer just advanced this revision. The turn records that
+            # exact receipt before checking further actions or delivery.
+            current.access.check_contributors = None
         _report_target(current, expected=current.binding)
         return result
 
@@ -488,7 +528,8 @@ def _execute(current, owner, dashboard_id, parsed):
         try:
             from .dashboard_routes import validate_dashboard
             validate_dashboard(current.services, owner, args)
-            result = current.services.dashboards.update(owner, dashboard_id, args)
+            result = current.services.dashboards.update(owner, dashboard_id, args,
+                check_sources=current.access.check_contributors)
         except DashboardConflictError as error:
             raise ApiProblem(409, "dashboard_revision_conflict", str(error),
                              details={"currentRevision": error.current_revision}) from error

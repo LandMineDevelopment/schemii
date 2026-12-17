@@ -73,6 +73,9 @@ class _ReportTarget:
     """One report request. Never retain a resolved connection or authorize by binding alone."""
 
     product = "schemer"
+    # Only the assistant sets this on the fresh access for one action.
+    # Console reuses that access after claim and before each statement.
+    check_contributors = None
 
     def _bind(self, profile, operation, expected=None):
         if operation not in (self.operation, TargetOperation.INSPECT_CATALOG,
@@ -85,6 +88,9 @@ class _ReportTarget:
                 check(self.actor, self.product, profile, operation, expected=binding)
             if expected is not None:
                 expected.require_current(binding)
+            if self.check_contributors is not None:
+                check(self.actor, self.product, profile, TargetOperation.AI_READ, expected=binding)
+                self.check_contributors()
         except TargetChangedError as error:
             raise _changed() from error
         if self.binding is None:

@@ -6,7 +6,10 @@ from hashlib import sha256
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.store import ConnectionNotFoundError
-from schemii.schemer.dashboard_store import DashboardNotFoundError, PostgresDashboardRepository
+from schemii.schemer.dashboard_store import (
+    DashboardNotFoundError,
+    PostgresDashboardRepository,
+)
 
 
 def _principal(actor, token):
@@ -25,7 +28,7 @@ _AUTHOR = """
         JOIN metadata.auth_accounts a ON a.user_id = s.user_id
         JOIN metadata.auth_user_roles ur ON ur.user_id = a.user_id
         JOIN metadata.auth_roles r ON r.id = ur.role_id
-        WHERE s.token_hash = %(token)s AND s.expires_at > extract(epoch FROM now())
+        WHERE s.token_hash = %(token)s AND s.expires_at > extract(epoch FROM statement_timestamp())
           AND a.user_id = %(actor)s AND NOT a.disabled
     ), authorized AS (
         SELECT 1 FROM roles HAVING bool_or(access) AND bool_or(author)
@@ -155,7 +158,7 @@ def _memory_resources(services, requested):
     return rows
 
 
-def inventory_decision(services, auth, actor, token, owned, shared):
+def inventory_decision(services, auth, actor, token, owned, shared, *, cursor=None):
     """Read current permissions and report versions at the same point in time."""
     pool = SCHEMII_CONNECTION_OWNER_ID
     requested = {key: (actor, *pair) for key, pair in owned.items()}
@@ -178,7 +181,13 @@ def inventory_decision(services, auth, actor, token, owned, shared):
             profile_owners=list(profile_owners),
             profile_ids=list(profiles),
         )
-        if enabled:
+        if cursor is not None:
+            # The dashboard writer already holds its row lock. Take a fresh
+            # statement snapshot after the wait, without locking contributors
+            # or borrowing another connection from the metadata pool.
+            cursor.execute(_INVENTORY, params)
+            row = cursor.fetchone()
+        elif enabled:
             (row,) = auth.store.query(_INVENTORY, params)
         else:
             with services.dashboards._transaction() as cursor:

@@ -5,6 +5,7 @@ from threading import RLock
 import json
 import secrets
 from psycopg.types.json import Jsonb
+from schemii.common.connections.operations import TargetChangedError
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.schemoo.store import ModelNotFoundError
 from .dashboard_models import (
@@ -98,11 +99,13 @@ class InMemoryDashboardRepository:
             self._records[owner, dashboard.id] = dashboard.model_copy(deep=True)
             return dashboard
 
-    def update(self, owner, dashboard_id, request):
+    def update(self, owner, dashboard_id, request, *, check_sources=None):
         request = DashboardUpdate.model_validate(request)
         _check(request)
         with self._lock:
             updated = _update(self.get(owner, dashboard_id), request)
+            if check_sources is not None:
+                check_sources()
             self._records[owner, dashboard_id] = updated.model_copy(deep=True)
             return updated
 
@@ -132,7 +135,8 @@ class PostgresDashboardRepository:
             with self._factory() as connection:
                 with connection.cursor() as cursor:
                     yield cursor
-        except (DashboardNotFoundError, DashboardConflictError, DashboardLimitError, ModelNotFoundError, ValueError):
+        except (DashboardNotFoundError, DashboardConflictError, DashboardLimitError, ModelNotFoundError,
+                TargetChangedError, ValueError):
             raise
         except Exception as error:
             raise DashboardStorageUnavailableError("Dashboard storage is temporarily unavailable") from error
@@ -194,11 +198,13 @@ class PostgresDashboardRepository:
                  Jsonb([t.model_dump(mode="json") for t in request.tiles])))
             return Dashboard.model_validate(cursor.fetchone())
 
-    def update(self, owner, dashboard_id, request):
+    def update(self, owner, dashboard_id, request, *, check_sources=None):
         request = DashboardUpdate.model_validate(request)
         _check(request)
         with self._transaction() as cursor:
             updated = _update(self._row(cursor, owner, dashboard_id, True), request)
+            if check_sources is not None:
+                check_sources(cursor=cursor)
             cursor.execute("""UPDATE schemer.dashboards SET name=%s,model_revision=%s,optional_filters=%s,
                 selections=%s,tiles=%s,revision=%s,updated_at=%s WHERE owner_id=%s AND id=%s RETURNING *""",
                 (updated.name, updated.model_revision, Jsonb(updated.optional_filters),
