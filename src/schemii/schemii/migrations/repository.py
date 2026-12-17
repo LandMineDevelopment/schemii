@@ -28,6 +28,7 @@ from schemii.common.connections.postgres_store import PostgresConnectionReposito
 from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.postgres.models import PostgresCatalog
+from schemii.schemii.ai.source_decision import ApprovedSource
 from schemii.schemii.designs.history_retention import prune_postgres_history
 from schemii.schemii.designs.models import (
     SchemiiDesignContent,
@@ -52,7 +53,17 @@ from .models import (
 
 
 _BINDING = TypeAdapter(TargetBinding)
+_SOURCES = TypeAdapter(tuple[ApprovedSource, ...])
 TargetCheck = Callable[[LockedConnection | None], None]
+
+
+def _reservation_identity(target: TargetBinding, sources: tuple[ApprovedSource, ...]) -> dict[str, Any]:
+    # Keep legacy reservations readable. In the new shape even an older
+    # worker cannot mistake a multi-source approval for a single binding.
+    approval = asdict(target)
+    if sources:
+        approval = {"binding": approval, "sources": [asdict(source) for source in sources]}
+    return {"reservedAssistantTarget": approval}
 
 
 class MigrationRepositoryError(RuntimeError):
@@ -146,6 +157,7 @@ class ExecutionRecord:
     lease_owner: str | None = None
     lease_expires_at: datetime | None = None
     assistant_target: TargetBinding | None = None
+    assistant_sources: tuple[ApprovedSource, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,6 +332,7 @@ class MigrationRepository(Protocol):
         *,
         reserved_at: datetime,
         assistant_target: TargetBinding | None = None,
+        assistant_sources: tuple[ApprovedSource, ...] = (),
         authorize: TargetCheck | None = None,
     ) -> ExecutionReservation: ...
     def claim_next_execution(
@@ -544,6 +557,7 @@ class InMemoryMigrationRepository:
         *,
         reserved_at: datetime,
         assistant_target: TargetBinding | None = None,
+        assistant_sources: tuple[ApprovedSource, ...] = (),
         authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._lock:
@@ -558,6 +572,7 @@ class InMemoryMigrationRepository:
                 confirm_external_changes,
                 reserved_at=reserved_at,
                 assistant_target=assistant_target,
+                assistant_sources=assistant_sources,
                 authorize=authorize,
             )
         with self._workspace_claim_guard(owner_id, workspace_id):
@@ -569,6 +584,7 @@ class InMemoryMigrationRepository:
                 confirm_external_changes,
                 reserved_at=reserved_at,
                 assistant_target=assistant_target,
+                assistant_sources=assistant_sources,
                 authorize=authorize,
             )
 
@@ -582,6 +598,7 @@ class InMemoryMigrationRepository:
         *,
         reserved_at: datetime,
         assistant_target: TargetBinding | None = None,
+        assistant_sources: tuple[ApprovedSource, ...] = (),
         authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._lock:
@@ -635,6 +652,7 @@ class InMemoryMigrationRepository:
                 destructive_confirmed=confirm_destructive,
                 external_changes_confirmed=confirm_external_changes,
                 assistant_target=assistant_target,
+                assistant_sources=assistant_sources,
             )
             self._execution_by_plan[(owner_id, plan_id)] = execution.id
             self._executions[(owner_id, execution.id)] = execution_record
@@ -1205,6 +1223,7 @@ class PostgresMigrationRepository:
         *,
         reserved_at: datetime,
         assistant_target: TargetBinding | None = None,
+        assistant_sources: tuple[ApprovedSource, ...] = (),
         authorize: TargetCheck | None = None,
     ) -> ExecutionReservation:
         with self._transaction() as connection:
@@ -1305,7 +1324,7 @@ class PostgresMigrationRepository:
                         review_digest,
                         confirm_destructive,
                         confirm_external_changes,
-                        self._json_dump({"reservedAssistantTarget": asdict(assistant_target)})
+                        self._json_dump(_reservation_identity(assistant_target, assistant_sources))
                         if assistant_target is not None else None,
                         reserved_at,
                         reserved_at,
@@ -2113,10 +2132,15 @@ class PostgresMigrationRepository:
         # even if a stale row still contains it after the reservation ended.
         identity = self._json_load(row["target_identity"])
         assistant_target = None
+        assistant_sources = ()
         if identity is not None and row["status"] == "reserved":
-            assistant_target = _BINDING.validate_json(
-                self._json_dump(identity["reservedAssistantTarget"]), strict=True,
-            )
+            approval = identity["reservedAssistantTarget"]
+            if "binding" in approval:
+                assistant_sources = _SOURCES.validate_json(self._json_dump(approval.get("sources", [])), strict=True)
+                if not assistant_sources:
+                    raise MigrationStorageUnavailableError()
+                approval = approval["binding"]
+            assistant_target = _BINDING.validate_json(self._json_dump(approval), strict=True)
             identity = None
         elif identity is not None and "reservedAssistantTarget" in identity:
             identity = None
@@ -2127,6 +2151,7 @@ class PostgresMigrationRepository:
             external_changes_confirmed=row["external_changes_confirmed"],
             target_identity=identity,
             assistant_target=assistant_target,
+            assistant_sources=assistant_sources,
             intended_result=self._json_load(row["intended_result"]) if row["intended_result"] is not None else None,
             error_detail=(
                 self._json_load(row["error_detail"])

@@ -79,7 +79,8 @@ OPERATIONS = {
 }
 
 APP_PERMISSIONS = {item.permission: (item.label, item.group, 'app_actions', 'app_approval_required') for item in OPERATIONS.values()}
-_WORKSPACE_INSPECTIONS = {'open_postgres_workspace', 'get_catalog', 'update_browser_layout'}
+WORKSPACE_WRITES = {'open_postgres_workspace', 'update_browser_layout'}
+_WORKSPACE_INSPECTIONS = WORKSPACE_WRITES | {'get_catalog'}
 WORKSPACE_METADATA = {'get_workspace', 'update_workspace'}
 INVENTORIES = {'list_connections', 'list_workspaces'}
 
@@ -210,6 +211,17 @@ def targets_database(name):
             or name not in _INPUTS or "connection_id" in _INPUTS[name].model_fields)
 
 
+def target_operations(name):
+    if name in _WORKSPACE_INSPECTIONS:
+        return (TargetOperation.INSPECT_CATALOG,)
+    return {
+        "test_connection": (TargetOperation.TEST_CONNECTION,),
+        "list_namespaces": (TargetOperation.LIST_NAMESPACES,),
+        "update_connection": (TargetOperation.AI_WRITE,),
+        "delete_connection": (TargetOperation.AI_WRITE,),
+    }.get(name, ())
+
+
 def action_target(services, owner, workspace_id, action, *, expected=None):
     """Resolve the destination named by the action, which can differ from the chat."""
     parsed = AppAction.model_validate(action).root
@@ -225,22 +237,16 @@ def action_target(services, owner, workspace_id, action, *, expected=None):
         access = services.connections.for_product("schemii")
         if name == 'open_postgres_workspace':
             return check_target(access, owner, args.body.connection_id,
-                                TargetOperation.INSPECT_CATALOG, expected=expected)
+                                *target_operations(name), expected=expected)
         workspace = services.workspaces.get(owner, args.workspace_id or workspace_id)
-        return check_source(access, owner, workspace, TargetOperation.INSPECT_CATALOG, expected=expected)
+        return check_source(access, owner, workspace, *target_operations(name), expected=expected)
     if hasattr(args, 'connection_id'):
-        required = {
-            'test_connection': (TargetOperation.TEST_CONNECTION,),
-            'list_namespaces': (TargetOperation.LIST_NAMESPACES,),
-            'update_connection': (TargetOperation.AI_WRITE,),
-            'delete_connection': (TargetOperation.AI_WRITE,),
-        }
         return check_target(services.connections.for_product("schemii"), owner,
-                            args.connection_id, *required.get(name, ()), expected=expected)
+                            args.connection_id, *target_operations(name), expected=expected)
     return None
 
 
-def execute_action(services, owner, workspace_id, action, *, expected=None):
+def execute_action(services, owner, workspace_id, action, *, expected=None, sources=()):
     parsed = AppAction.model_validate(action).root
     operation = OPERATIONS[parsed.operation]
     if parsed.operation in INVENTORIES:
@@ -271,7 +277,7 @@ def execute_action(services, owner, workspace_id, action, *, expected=None):
         kwargs['response'] = Response()
     if parsed.operation in _WORKSPACE_INSPECTIONS:
         principal = workspaces.AssistantWorkspacePrincipal(
-            user_id=owner, authentication_source='local_prototype', target=binding,
+            user_id=owner, authentication_source='local_prototype', target=binding, sources=sources,
         )
     else:
         principal = Principal(user_id=owner, authentication_source='local_prototype')

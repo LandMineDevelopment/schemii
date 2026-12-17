@@ -16,6 +16,7 @@ from schemii.common.postgres import PostgresGateway
 from schemii.common.postgres.errors import PostgresGatewayError
 from schemii.common.postgres.gateway import ColumnConversionBatch
 from schemii.common.postgres.models import PostgresCatalog
+from schemii.schemii.ai.source_decision import ApprovedSource, check_approved_sources
 from schemii.schemii.designs.importer import import_postgres_catalog
 from schemii.schemii.designs.history import design_change_summary
 from schemii.schemii.designs.models import (
@@ -117,6 +118,7 @@ class _AuthorizedImport:
     repository: MigrationRepository
     binding: TargetBinding
     assistant_target: TargetBinding | None
+    sources: tuple[ApprovedSource, ...]
 
     def create_import_baseline(self, **values: Any) -> None:
         cursor = values["metadata_cursor"]
@@ -134,6 +136,7 @@ class _AuthorizedImport:
                 values["owner_id"], values["connection_id"],
                 TargetOperation.AI_READ, expected=self.assistant_target, locked=locked,
             )
+            check_approved_sources(self.connections, values["owner_id"], self.sources, locked=locked)
         self.repository.create_import_baseline(**values)
 
 
@@ -247,6 +250,7 @@ class MigrationService:
         catalog: PostgresCatalog,
         *,
         expected: TargetBinding | None = None,
+        sources: tuple[ApprovedSource, ...] = (),
     ) -> SchemiiWorkspace:
         """Atomically persist one inspected catalog as a targeted design baseline."""
 
@@ -265,7 +269,7 @@ class MigrationService:
             )
             return _create_import_workspace(
                 self._workspaces,
-                _AuthorizedImport(self._connections, self._repository, binding, expected),
+                _AuthorizedImport(self._connections, self._repository, binding, expected, sources),
                 owner_id,
                 request,
                 binding.identity.revision,
@@ -399,6 +403,7 @@ class MigrationService:
         request: MigrationPlanCreate,
         *,
         expected: TargetBinding | None = None,
+        sources: tuple[ApprovedSource, ...] = (),
     ) -> MigrationPlan:
         """An assistant-supplied binding also requires AI read access throughout review."""
         workspace = self._workspace(owner_id, workspace_id)
@@ -456,11 +461,7 @@ class MigrationService:
             raise MigrationServiceError(409, "workspace_target_changed", "The workspace PostgreSQL identity differs from its baseline")
 
         def check_assistant(locked: LockedConnection | None = None) -> None:
-            if expected is not None:
-                self._connections.check_operation(
-                    owner_id, workspace.connection_id, TargetOperation.AI_READ,
-                    expected=expected, locked=locked,
-                )
+            check_assistant_target(self._connections, binding, expected, locked=locked, sources=sources)
 
         operation = TargetOperation.MIGRATION_REVIEW
         try:
@@ -907,12 +908,13 @@ class MigrationService:
         request: MigrationDriftResolutionRequest,
         *,
         expected: TargetBinding | None = None,
+        sources: tuple[ApprovedSource, ...] = (),
     ) -> MigrationDriftResolution:
         record = self._plan(owner_id, plan_id)
         operation = TargetOperation.MIGRATION_REVIEW
         try:
             binding = check_plan_target(self._connections, record, operation)
-            check_assistant_target(self._connections, binding, expected)
+            check_assistant_target(self._connections, binding, expected, sources=sources)
         except TARGET_ERRORS as error:
             raise migration_target_error(error) from error
         plan = record.plan
@@ -966,7 +968,7 @@ class MigrationService:
             self._connections.check_operation(
                 owner_id, record.authority.connection_id, operation, expected=binding, locked=locked,
             )
-            check_assistant_target(self._connections, binding, expected, locked=locked)
+            check_assistant_target(self._connections, binding, expected, locked=locked, sources=sources)
 
         try:
             with self._connections.use_operation(
@@ -974,7 +976,7 @@ class MigrationService:
             ) as target:
                 if target.connection.database != record.authority.database:
                     raise TargetChangedError()
-                check_assistant_target(self._connections, binding, expected)
+                check_assistant_target(self._connections, binding, expected, sources=sources)
                 current_catalog = self._postgres.introspect(target.connection, record.authority.namespace)
                 authorize_drift()
         except TARGET_ERRORS as error:
@@ -1036,10 +1038,11 @@ class MigrationService:
         request: MigrationExecutionCreate,
         *,
         expected: TargetBinding | None = None,
+        sources: tuple[ApprovedSource, ...] = (),
     ) -> MigrationExecution:
         """Durably reserve one immutable plan and wake the execution worker."""
         record = self._plan(owner_id, plan_id)
-        reservation = self._execution_coordinator.reserve(owner_id, record, request, expected=expected)
+        reservation = self._execution_coordinator.reserve(owner_id, record, request, expected=expected, sources=sources)
         if self._execution_waker is not None:
             self._execution_waker()
         return reservation.record.execution
@@ -1066,12 +1069,14 @@ class MigrationService:
         request: MigrationReconciliationRequest,
         *,
         expected: TargetBinding | None = None,
+        sources: tuple[ApprovedSource, ...] = (),
     ) -> MigrationExecution:
         return self._execution_coordinator.reconcile(
             owner_id,
             execution_id,
             request,
             expected=expected,
+            sources=sources,
         )
 
     def _move_design_history(

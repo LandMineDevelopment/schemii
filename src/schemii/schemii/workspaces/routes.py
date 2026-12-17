@@ -11,6 +11,7 @@ from schemii.common.connections.service import LockedConnection, ProductConnecti
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.postgres.models import PostgresCatalog
+from schemii.schemii.ai.source_decision import ApprovedSource, check_approved_sources
 from schemii.schemii.designs.models import SchemiiDesign, SchemiiDesignLayout
 from schemii.schemii.designs.store import DesignRepository
 from schemii.schemii.migrations.service import MigrationServiceError
@@ -75,6 +76,7 @@ class AssistantWorkspacePrincipal(Principal):
     """Only server-side assistant dispatch supplies evidence of the approved target."""
 
     target: TargetBinding = Field(exclude=True, repr=False)
+    sources: tuple[ApprovedSource, ...] = Field(default=(), exclude=True, repr=False)
 
 
 def _assistant_target(principal: Principal) -> TargetBinding | None:
@@ -93,12 +95,13 @@ def _check_assistant_access(
     request: Request, principal: Principal, *, locked: LockedConnection | None = None,
 ) -> None:
     """Recheck assistant permission after waiting for the target and before saving."""
-    target = _assistant_target(principal)
-    if target is not None:
-        _connections(request).check_operation(
-            principal.user_id, target.identity.profile_id, TargetOperation.AI_READ,
-            expected=target, locked=locked,
+    if isinstance(principal, AssistantWorkspacePrincipal):
+        access = _connections(request)
+        access.check_operation(
+            principal.user_id, principal.target.identity.profile_id, TargetOperation.AI_READ,
+            expected=principal.target, locked=locked,
         )
+        check_approved_sources(access, principal.user_id, principal.sources, locked=locked)
 
 
 def _designs(request: Request) -> DesignRepository:
@@ -264,6 +267,7 @@ def open_postgres_workspace(
                         binding,
                         catalog,
                         expected=_assistant_target(principal),
+                        sources=principal.sources if isinstance(principal, AssistantWorkspacePrincipal) else (),
                     )
                     created = True
                     response.status_code = status.HTTP_201_CREATED

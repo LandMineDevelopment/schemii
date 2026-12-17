@@ -1,16 +1,26 @@
-"""One delivery-time decision for the profiles disclosed by a Schemii response."""
+"""Decide Schemii source authority together at delivery and at approved writes."""
 
 from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from hashlib import sha256
 
+from schemii.common.ai.targets import fingerprint
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POOL
-from schemii.common.connections.operations import TargetBinding, TargetOperation
+from schemii.common.connections.operations import (
+    TargetBinding,
+    TargetChangedError,
+    TargetOperation,
+)
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.routes import discovery_errors
-from schemii.common.connections.service import ConnectionService
+from schemii.common.connections.service import (
+    ConnectionService,
+    LockedConnection,
+    ProductConnectionAccess,
+)
 from schemii.common.connections.store import InMemoryConnectionRepository
 
 
@@ -57,7 +67,7 @@ _PROFILES = """
 """
 
 
-def _profiles(connections, actor, ids):
+def _profiles(connections, actor, ids, *, cursor=None):
     repository = connections._repository
     auth = connections._auth
     store = auth.store if auth is not None and auth.enabled else None
@@ -94,7 +104,10 @@ def _profiles(connections, actor, ids):
     params = dict(
         actor=actor, ids=list(ids), pool=POOL, authenticated=store is not None
     )
-    if store:
+    if cursor is not None:
+        cursor.execute(_PROFILES, params)
+        rows = cursor.fetchall()
+    elif store:
         rows = store.query(_PROFILES, params)
     else:
         with repository._transaction() as db, db.cursor() as cursor:
@@ -123,3 +136,64 @@ def current_targets(
         if binding in expected:
             current[binding] = profile.created_at
     return current
+
+
+@dataclass(frozen=True)
+class ApprovedSource:
+    """Only the lookup key and opaque comparison evidence travel with the job."""
+
+    profile_id: str
+    digest: str
+    operations: tuple[str, ...]
+
+    @classmethod
+    def capture(
+        cls,
+        binding: TargetBinding,
+        created_at: datetime,
+        operations: Iterable[TargetOperation],
+    ):
+        keys = tuple(sorted(op.value for op in operations))
+        version = "|".join(
+            (
+                fingerprint(binding),
+                created_at.astimezone(timezone.utc).isoformat(),
+                *keys,
+            )
+        )
+        return cls(
+            binding.identity.profile_id, sha256(version.encode()).hexdigest(), keys
+        )
+
+
+def check_approved_sources(
+    access: ProductConnectionAccess,
+    actor: str,
+    sources: tuple[ApprovedSource, ...],
+    *,
+    locked: LockedConnection | None = None,
+) -> None:
+    """Recheck exactly the contributing profiles, including the destination,
+    in one snapshot after any queue or writer wait. No AI history lookup.
+    """
+    if not sources:
+        return
+    connections = access._connections
+    expected = {source.profile_id: source for source in sources}
+    profiles = _profiles(
+        connections, actor, expected.keys(), cursor=locked.cursor if locked else None
+    )
+    if len(profiles) != len(sources):
+        raise TargetChangedError()
+    for profile in profiles:
+        source = expected[profile.id]
+        binding = connections.check_profile_operation(
+            actor, "schemii", profile, TargetOperation.AI_READ
+        )
+        operations = tuple(TargetOperation(key) for key in source.operations)
+        if ApprovedSource.capture(binding, profile.created_at, operations) != source:
+            raise TargetChangedError()
+        for operation in operations:
+            connections.check_profile_operation(
+                actor, "schemii", profile, operation, expected=binding
+            )

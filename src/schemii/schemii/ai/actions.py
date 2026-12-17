@@ -20,6 +20,7 @@ from psycopg import sql
 
 from schemii.common.api.models import ApiModel
 from schemii.common.connections.operations import TargetBinding
+from schemii.schemii.ai.source_decision import ApprovedSource
 from schemii.schemii.catalog.models import RelationRef
 from schemii.schemii.catalog.service import RelationBrowserError, RelationBrowserService
 from schemii.schemii.designs.models import (
@@ -210,21 +211,27 @@ def execute_baseline_reset(services: Any, owner: str, workspace: str, action: Ba
     return services.migrations.reset_design_to_baseline(owner, workspace, action)
 
 
+def _migration_approval(expected: TargetBinding | None, sources: tuple[ApprovedSource, ...]):
+    # Destination-only approvals keep the existing service contract.
+    return {"expected": expected, "sources": sources} if sources else {"expected": expected}
+
+
 def create_migration_plan(
     services: Any, owner: str, workspace: str,
     expected_workspace_revision: int, expected_design_revision: int,
     action: MigrationPlanAction, *, expected: TargetBinding | None = None,
+    sources: tuple[ApprovedSource, ...] = (),
 ) -> Any:
     request = MigrationPlanCreate(
         **action.model_dump(), expected_workspace_revision=expected_workspace_revision,
         expected_design_revision=expected_design_revision,
     )
-    return services.migrations.create_plan(owner, workspace, request, expected=expected)
+    return services.migrations.create_plan(owner, workspace, request, **_migration_approval(expected, sources))
 
 
 def execute_migration(
     services: Any, owner: str, workspace: str, action: MigrationApplyAction,
-    *, expected: TargetBinding | None = None,
+    *, expected: TargetBinding | None = None, sources: tuple[ApprovedSource, ...] = (),
 ) -> Any:
     plan = services.migrations.get_plan(owner, action.plan_id)
     if plan.workspace_id != workspace:
@@ -234,7 +241,7 @@ def execute_migration(
     return services.migrations.create_execution(
         owner, action.plan_id,
         MigrationExecutionCreate(**action.model_dump(exclude={"plan_id"})),
-        expected=expected,
+        **_migration_approval(expected, sources),
     )
 
 
@@ -261,13 +268,23 @@ def drift_review_context(services, owner, workspace, action):
             for conflict in plan.conflicts]
 
 
-def resolve_migration(services, owner, workspace, action, *, expected: TargetBinding | None = None):
+def resolve_migration(
+    services, owner, workspace, action, *, expected: TargetBinding | None = None,
+    sources: tuple[ApprovedSource, ...] = (),
+):
     migration_plan(services, owner, workspace, action)
-    return services.migrations.resolve_drift(owner, action.plan_id,
-        MigrationDriftResolutionRequest(**action.model_dump(exclude={"plan_id"})), expected=expected)
+    return services.migrations.resolve_drift(
+        owner, action.plan_id, MigrationDriftResolutionRequest(**action.model_dump(exclude={"plan_id"})),
+        **_migration_approval(expected, sources),
+    )
 
 
-def reconcile_migration(services, owner, workspace, action, *, expected: TargetBinding | None = None):
+def reconcile_migration(
+    services, owner, workspace, action, *, expected: TargetBinding | None = None,
+    sources: tuple[ApprovedSource, ...] = (),
+):
     migration_status(services, owner, workspace, action)
-    return services.migrations.reconcile_execution(owner, action.execution_id,
-        MigrationReconciliationRequest(**action.model_dump(exclude={"execution_id"})), expected=expected)
+    return services.migrations.reconcile_execution(
+        owner, action.execution_id, MigrationReconciliationRequest(**action.model_dump(exclude={"execution_id"})),
+        **_migration_approval(expected, sources),
+    )
