@@ -813,7 +813,12 @@ class ConsoleService:
                         409, "console_target_changed",
                         "PostgreSQL connection changed before execution began",
                     )
-                with self._dispatch(execution_id, _ActiveConsoleExecution(), target):
+                # The primary operation alone does not cover mixed EXPLAIN
+                # scripts or the contributing sources of an assistant read.
+                with (
+                    self._dispatch(execution_id, _ActiveConsoleExecution(), target),
+                    admission_scope(target, lambda: authorize(0)),
+                ):
 
                     def publish(backend_pid: int) -> bool:
                         with self._active_targets_lock:

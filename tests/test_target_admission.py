@@ -272,3 +272,42 @@ def test_monitor_rechecks_execution_scope_before_sql(monkeypatch, change, retain
     expected = {"permit": [], "login": [0], "setup": [1], "explain": [0]}
     counts = [len(connection.executed) for connection in driver.opened]
     assert counts == expected[change]
+
+
+@pytest.mark.parametrize("retained", [True, False])
+def test_mixed_console_loses_explain_while_connecting(monkeypatch, retained):
+    app, _, profile, _, _ = _application()
+    console = app.state.services.console
+    driver = ProbeDriver(profile.database)
+    console._postgres = driver.gateway
+    if not retained:
+        monkeypatch.setattr(driver.gateway, "open_console_read_session", None)
+    driver.responses["pg_backend_pid() AS backend_pid"] = [
+        {"database": profile.database, "backend_pid": 4321}
+    ]
+    receipt = console.reserve_read_target(
+        "reader",
+        connection_id=profile.id,
+        database=profile.database,
+        namespace="qa",
+        console_id="con_" + "c" * 32,
+        statements=["SELECT 1", "EXPLAIN SELECT 2"],
+    )
+
+    def lose_explain():
+        monkeypatch.setattr(
+            PostgresAdapter,
+            "operations",
+            PostgresAdapter.operations - {TargetOperation.EXPLAIN},
+        )
+
+    driver.on_open = lose_explain
+    try:
+        console.run("reader", receipt.id)
+        result = console.get_owned("reader", receipt.id)
+        assert result.error_code == "target_operation_unsupported"
+        assert not driver.opened[0].executed
+        assert driver.opened[0].closed
+        assert driver.gateway.observation_snapshot()["ordinary"]["permits"] == 0
+    finally:
+        console.close()
