@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 from schemii.common.connections.operations import TargetOperation
 
-from .source_decision import LiveSource
+from .source_decision import ApprovedSource, LiveSource
 
 
 @dataclass(frozen=True)
@@ -99,7 +99,11 @@ def source_evidence(sources):
     """Flat, bounded references only. Never serialize a connection, SQL or result."""
     entries = []
     for source in sources:
-        if isinstance(source, LiveSource) and source.result is not None:
+        if isinstance(source, ApprovedSource):
+            # A retained receipt can come from a different or deleted chat.
+            # Profile IDs and operation names have no pipe delimiters.
+            entries.append(("retained", "|".join((source.profile_id, *source.operations)), source.digest))
+        elif isinstance(source, LiveSource) and source.result is not None:
             entries.append(("result", source.result.value, source.digest))
         elif isinstance(source, LiveSource):
             entries.append(("live", source.tool or "", source.digest))
@@ -115,7 +119,10 @@ def source_evidence(sources):
 def restore_sources(evidence):
     sources = set()
     for kind, key, digest in evidence:
-        if kind == "result":
+        if kind == "retained":
+            profile, *operations = key.split("|")
+            sources.add(ApprovedSource(profile, digest, tuple(operations)))
+        elif kind == "result":
             sources.add(LiveSource(digest, result=TargetOperation(key)))
         elif kind == "live":
             sources.add(LiveSource(digest, key or None))

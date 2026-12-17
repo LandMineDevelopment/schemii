@@ -32,7 +32,7 @@ class ReadConsole:
     def settings(self, owner):
         return SimpleNamespace(revision=1)
 
-    def reserve(self, owner, workspace, request, *, expected):
+    def reserve(self, owner, workspace, request, *, expected, approved_sources=None):
         assert expected.actor_id == owner
         self.requests.append(request)
         return SimpleNamespace(id=f"cex_{len(self.requests):032x}")

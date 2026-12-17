@@ -96,6 +96,10 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
         if isinstance(binding, InventoryBinding):
             sources.add(binding)
         else:
+            if proposal.action_type == "raw_console":
+                # Inspecting an execution can introduce contributors absent
+                # from the request that asked for the inspection.
+                sources.update(restore_sources(getattr(proposal, "source_evidence", ())))
             reference = ActionReference(proposal.id, proposal.digest)
             sources.add(reference)
             reviewed_bindings[reference] = binding
@@ -114,7 +118,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
 
     def direct_result(name, arguments):
         if primary is not None and name in DIRECT_OPERATIONS:
-            result = service._read_tool_result(owner, chat.id, name, arguments, turn.id, expected=primary)
+            result = service._read_tool_result(owner, chat.id, name, arguments, turn.id, expected=primary, sources=sources)
             sources.add(LiveSource(fingerprint(primary), name))
         elif name == "schemii_raw_results":
             result = service._read_tool_result(owner, chat.id, name, arguments, turn.id, sources=sources)

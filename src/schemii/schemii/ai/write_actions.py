@@ -15,7 +15,7 @@ class WriteBatch(ApiModel):
     statements: list[str] = Field(min_length=1, max_length=1000)
 
 
-def execute_write(services, owner, workspace_id, workspace_revision, action, *, expected=None, is_authorized=lambda: True):
+def execute_write(services, owner, workspace_id, workspace_revision, action, *, expected=None, is_authorized=lambda: True, sources=None):
     access = services.connections.for_product("schemii")
 
     def check(binding):
@@ -32,7 +32,7 @@ def execute_write(services, owner, workspace_id, workspace_revision, action, *, 
     try:
         execution = console.reserve_transaction_execution(owner, workspace_id, transaction.id,
             ConsoleTransactionExecutionCreate(expected_revision=transaction.revision,
-                statements=action["statements"]))
+                statements=action["statements"]), **({"approved_sources": sources} if sources is not None else {}))
         try:
             check(binding)
         except Exception:

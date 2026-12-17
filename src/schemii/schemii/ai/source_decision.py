@@ -1,5 +1,7 @@
 """Decide Schemii source authority together at delivery and at approved writes."""
 
+from __future__ import annotations
+
 from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -123,11 +125,26 @@ def current_targets(
     connections: ConnectionService, actor: str, bindings: Iterable[TargetBinding]
 ) -> dict[TargetBinding, datetime]:
     """Intersect the last metadata snapshot with current backend and product policy."""
+    return source_snapshot(connections, actor, bindings, ())[0]
+
+
+def source_snapshot(
+    connections: ConnectionService,
+    actor: str,
+    bindings: Iterable[TargetBinding],
+    retained: Iterable[ApprovedSource],
+) -> tuple[dict[TargetBinding, datetime], dict[ApprovedSource, TargetBinding]]:
+    """Resolve retained inputs and this chat's own sources in one final read."""
     expected = set(bindings)
     ids = {binding.identity.profile_id for binding in expected}
+    by_profile: dict[str, list[ApprovedSource]] = {}
+    for source in retained:
+        by_profile.setdefault(source.profile_id, []).append(source)
+    ids.update(by_profile)
     if not ids:
-        return {}
+        return {}, {}
     current = {}
+    matched = {}
     for profile in _profiles(connections, actor, ids):
         try:
             with discovery_errors():
@@ -138,7 +155,24 @@ def current_targets(
             continue
         if binding in expected:
             current[binding] = profile.created_at
-    return current
+        for source in by_profile.get(profile.id, ()):
+            try:
+                operations = {TargetOperation(key) for key in source.operations}
+                if (
+                    ApprovedSource.capture(binding, profile.created_at, operations)
+                    != source
+                ):
+                    continue
+                with discovery_errors():
+                    for operation in operations:
+                        connections.check_profile_operation(
+                            actor, "schemii", profile, operation, expected=binding
+                        )
+            except (ApiProblem, ValueError):
+                continue
+            current[binding] = profile.created_at
+            matched[source] = binding
+    return current, matched
 
 
 @dataclass(frozen=True)
@@ -167,6 +201,28 @@ class ApprovedSource:
         return cls(
             binding.identity.profile_id, sha256(version.encode()).hexdigest(), keys
         )
+
+
+def check_retained_sources(
+    access: ProductConnectionAccess,
+    binding: TargetBinding,
+    sources: tuple[ApprovedSource, ...],
+) -> None:
+    """Every assistant receipt includes its destination, even for a single source."""
+    if (
+        not isinstance(sources, tuple)
+        or not all(isinstance(source, ApprovedSource) for source in sources)
+        or not any(
+            source.profile_id == binding.identity.profile_id for source in sources
+        )
+    ):
+        raise TargetChangedError()
+    try:
+        check_mutation_sources(
+            access._connections, binding.actor_id, sources, cursor=None, target=binding
+        )
+    except ValueError as error:
+        raise TargetChangedError() from error
 
 
 def check_approved_sources(

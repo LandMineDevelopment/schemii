@@ -165,7 +165,7 @@ class ReplayConsole:
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
         )
 
-    def reserve(self, owner, workspace_id, request, *, expected):
+    def reserve(self, owner, workspace_id, request, *, expected, approved_sources=None):
         assert expected.actor_id == owner
         self.reserve_calls.append(request)
         return SimpleNamespace(id="cex_" + "2" * 32)

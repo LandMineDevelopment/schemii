@@ -112,7 +112,7 @@ def _execution_metadata(receipt):
     return {key: receipt[key] for key in fields if key in receipt}
 
 
-def execute(ai, owner, chat, action, authorized, *, expected):
+def execute(ai, owner, chat, action, authorized, *, expected, sources=None):
     from schemii.schemii.console.raw_session import SessionCreate, SqlCreate
     from schemii.schemii.console.raw_session import build_raw_explain_sql
     request = RawConsoleAction.model_validate(action)
@@ -170,7 +170,7 @@ def execute(ai, owner, chat, action, authorized, *, expected):
         base = f'/api/v1/schemii/workspaces/{chat.workspace_id}/console/sessions/{session["id"]}/copy/{direction}s/{ticket["id"]}'
         return {'effect': 'browser_copy_handoff', 'direction': direction, 'sessionId': session['id'], 'ticketId': ticket['id'], 'url': base, 'method': 'PUT' if direction == 'upload' else 'GET', 'sql': sql, 'sqlExecuted': False}
     check()
-    execution = manager.reserve(session, body)
+    execution = manager.reserve(session, body, approved_sources=sources)
     from schemii.common.query_executions.cancellation import cancellable_connection
     try:
         with cancellable_connection(session["raw"].connection):
@@ -197,7 +197,7 @@ def results(ai, owner, chat, arguments, *, sources=None):
     workspace = ai.services.workspaces.get(owner, chat.workspace_id)
     binding = check_source(ai.connection_access, owner, workspace, TargetOperation.RAW_SESSION)
     session = ai.raw_console.get(owner, chat.workspace_id, request.sessionId, expected=binding)
-    with ai.raw_console.execution_receipt(session, request.executionId) as receipt:
+    with ai.raw_console.execution_receipt(session, request.executionId, sources=sources) as receipt:
         if sources is not None:
             digest = fingerprint(binding)
             sources.add(LiveSource(digest, result=TargetOperation.RAW_SESSION))

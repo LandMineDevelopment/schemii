@@ -16,7 +16,7 @@ def _error(status, code, message):
     return AiServiceError(status, code, message)
 
 
-def execute_batch(service, owner, chat, proposal, operation, action, *, expected=None):
+def execute_batch(service, owner, chat, proposal, operation, action, *, expected=None, sources=None):
     from .actions import RelationRead, relation_read_query
     from .action_policy import read_capabilities, requires_approval
     required = read_capabilities(action)
@@ -48,7 +48,8 @@ def execute_batch(service, owner, chat, proposal, operation, action, *, expected
         workspace = service.services.workspaces.get(owner, chat.workspace_id)
         service._action_target(owner, chat, workspace, "data_read", action, expected=binding)
         try:
-            execution = service._run_query(owner, chat.workspace_id, workspace.revision, query["sql"], expected=binding)
+            execution = service._run_query(owner, chat.workspace_id, workspace.revision, query["sql"],
+                                           expected=binding, sources=sources)
             result = execution.results[0]
             rerun_ids = action.get("rerunOf", [])
             run = service.repository.create_read_run(owner, chat.id, proposal.turn_id, operation.id,

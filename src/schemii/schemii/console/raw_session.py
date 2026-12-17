@@ -27,6 +27,7 @@ from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres.console.raw import RawSession
 from schemii.common.postgres.errors import PostgresConsoleCancelledError, PostgresGatewayError
 from schemii.common.postgres.query_plans import query_authorities
+from schemii.schemii.ai.source_decision import ApprovedSource, check_retained_sources
 from .routes import worker_session_check
 from .service import ConsoleServiceError, check_target, console_access_errors, matches_target
 
@@ -307,20 +308,24 @@ class RawSessionService:
         return session
 
     @contextmanager
-    def execution_receipt(self, session, execution_id):
+    def execution_receipt(self, session, execution_id, *, sources=None):
         """Fence the whole receipt, including earlier results in a mixed script."""
         with session["signalLock"]:
             execution = session["executions"].get(execution_id)
-            if execution is None:
+            if execution is None or execution_id not in session.get("executionSources", {}):
                 raise ApiProblem(404, "console_execution_not_found", "Execution receipt expired")
+            approved = session["executionSources"][execution_id]
             operation = TargetOperation.EXPLAIN if execution_id in session["plans"] else None
 
         def check():
             # Never hold the session lock across grant reads, monitoring or sampling.
             with _raw_access_errors():
                 self._check_access(session, operation)
+                if approved is not None:
+                    check_retained_sources(self.connections, session["binding"], approved)
             with session["signalLock"]:
-                if self._expire_idle(session) or session["executions"].get(execution_id) is not execution:
+                if (self._expire_idle(session) or session["executions"].get(execution_id) is not execution
+                        or session.get("executionSources", {}).get(execution_id, False) is not approved):
                     raise ApiProblem(404, "console_execution_not_found", "Execution receipt expired")
 
         check()
@@ -329,6 +334,8 @@ class RawSessionService:
             yield dict(execution, results=list(execution["results"]), notices=list(execution["notices"]))
         finally:
             check()
+        if sources is not None and approved is not None:
+            sources.update(approved)
 
     def _validate_target(self, owner, workspace, target, binding):
         current = self.console._workspace(owner, workspace)
@@ -485,12 +492,15 @@ class RawSessionService:
                 raise ApiProblem(422, "console_begin_failed", result["errorMessage"])
             session["transactionStartedAt"] = now()
 
-    def reserve(self, session, body):
+    def reserve(self, session, body, *, approved_sources: tuple[ApprovedSource, ...] | None = None):
         self.validate_policy(session, body)
         # A later syntax error cannot erase a plan in an independently sent command.
         statements, _ = body.dispatch
         plan = any(kind != "read" for statement in statements for kind in query_authorities(statement))
         self._check_access(session, TargetOperation.EXPLAIN if plan else None)
+        if approved_sources is not None:
+            with _raw_access_errors():
+                check_retained_sources(self.connections, session["binding"], approved_sources)
         self.claim(session, body.expected_revision, reserved=True)
         execution = dict(id="rex_" + secrets.token_hex(16), sessionId=session["id"], status="reserved",
                          results=[], errorMessage=None, sqlstate=None, elapsedMs=0,
@@ -498,12 +508,17 @@ class RawSessionService:
                          completedStatements=0, createdAt=now())
         with session["signalLock"]:
             plans = session.setdefault("plans", set())
+            # Keep private comparison evidence out of every public receipt.
+            # An explicit None denotes an execution with no extra sources.
+            evidence = session.setdefault("executionSources", {})
             while len(session["executions"]) >= 20:
                 expired, _ = session["executions"].popitem(last=False)
                 plans.discard(expired)
+                evidence.pop(expired, None)
             if plan:
                 plans.add(execution["id"])
             session["executions"][execution["id"]] = execution
+            evidence[execution["id"]] = approved_sources
             session["currentExecutionId"] = execution["id"]
         return execution
 
@@ -528,11 +543,18 @@ class RawSessionService:
             self.check_dispatch(session, check_session, is_authorized=is_authorized, operation=operation)
 
         attached = False
+        private = True
         try:
+            approved = session.get("executionSources", {}).get(execution["id"], ())
+            private = approved is not None
+            if private:
+                with _raw_access_errors():
+                    check_retained_sources(self.connections, session["binding"], approved)
             raw.connection.add_notice_handler(notice)
             attached = True
-            self.console._repository.record_history(session["owner"], session["workspaceId"], body.sql,
-                                                     datetime.now(timezone.utc), self.console._query_history_limit)
+            if not private:
+                self.console._repository.record_history(session["owner"], session["workspaceId"], body.sql,
+                                                         datetime.now(timezone.utc), self.console._query_history_limit)
             if session["cancelled"].is_set() or (is_authorized and not is_authorized()):
                 execution.update(status="cancelled", errorMessage="Query cancelled before it started", sqlstate="57014")
                 return
@@ -590,11 +612,12 @@ class RawSessionService:
                 execution.update(completedStatements=len(execution["results"]),
                                  elapsedMs=round((time.monotonic() - started) * 1000),
                                  transactionStatus=raw.transaction_status)
-                self.track_pending(session, body.sql, execution["status"], execution["results"], dispatched=dispatched)
+                self.track_pending(session, body.sql, execution["status"], execution["results"],
+                                   dispatched=dispatched, private=private)
             finally:
                 self.release(session)
 
-    def track_pending(self, session, sql_text, status, results=(), *, dispatched=None):
+    def track_pending(self, session, sql_text, status, results=(), *, dispatched=None, private=False):
         if session["raw"].transaction_status not in {"intrans", "inerror"}:
             session.update(pendingStatements=[], pendingStatementsTruncated=False, transactionStartedAt=None)
             return
@@ -621,6 +644,8 @@ class RawSessionService:
             if boundary and index < len(results):
                 session.update(pendingStatements=[], pendingStatementsTruncated=False, transactionStartedAt=now())
                 continue
+            if private:
+                statement = "Assistant statement. Review the approved action before committing."
             pending = session["pendingStatements"]
             if len(pending) >= 100 or sum(len(item["sql"]) for item in pending) + len(statement) > 1024 * 1024:
                 session["pendingStatementsTruncated"] = True

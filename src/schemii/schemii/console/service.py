@@ -25,6 +25,7 @@ from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.common.query_executions.activity import report_progress
 from schemii.common.query_executions.cancellation import check_query_authority
+from schemii.schemii.ai.source_decision import ApprovedSource, check_retained_sources
 from schemii.common.metadata.limit_events import (
     LimitEventNotice,
     LimitEventRecorder,
@@ -154,6 +155,7 @@ class _ExecutionScope:
     also_explain: bool
     check_sources: Callable[[], None] | None = field(default=None, repr=False)
     source_entries: Mapping[str, object] | None = field(default=None, repr=False)
+    approved_sources: tuple[ApprovedSource, ...] | None = field(default=None, repr=False)
 
     def check(self, record: ConsoleExecutionRecord, access) -> None:
         if self.report_id != getattr(access, "resource_id", None):
@@ -584,6 +586,7 @@ class ConsoleService:
         request: ConsoleExecutionCreate,
         *,
         expected: TargetBinding | None = None,
+        approved_sources: tuple[ApprovedSource, ...] | None = None,
     ) -> ConsoleExecution:
         workspace, target = self._workspace_target(
             owner_id, workspace_id, request.expected_workspace_revision
@@ -591,6 +594,7 @@ class ConsoleService:
         return self._reserve_read(
             owner_id, workspace_id, workspace.revision, target, request,
             self._connections, TargetOperation.CONSOLE_READ, expected,
+            approved_sources=approved_sources,
         )
 
     def reserve_read_target(
@@ -655,6 +659,7 @@ class ConsoleService:
         self, owner_id: str, workspace_id: str | None, workspace_revision: int | None,
         target: ConsoleTarget, request: ManagedReadCreate, access, operation: TargetOperation,
         expected: TargetBinding | None, *, row_page_size: int | None = None, protect_result: bool = False,
+        approved_sources: tuple[ApprovedSource, ...] | None = None,
     ) -> ConsoleExecution:
         if row_page_size is not None and (type(row_page_size) is not int or not 1 <= row_page_size <= self._row_page_size):
             raise ConsoleServiceError(422, "console_page_size_limit",
@@ -686,7 +691,7 @@ class ConsoleService:
                 details=self._statement_error_details(error),
                 limit_event=self._statement_limit_event(error),
             ) from error
-        scope = self._bind_execution(access, owner_id, target, operation, statements, expected)
+        scope = self._bind_execution(access, owner_id, target, operation, statements, expected, approved_sources)
         try:
             record = self._repository.reserve(
                 owner_id,
@@ -705,7 +710,7 @@ class ConsoleService:
         return record.execution
 
     @staticmethod
-    def _bind_execution(access, owner_id, target, operation, statements, expected) -> _ExecutionScope:
+    def _bind_execution(access, owner_id, target, operation, statements, expected, approved_sources=None) -> _ExecutionScope:
         # Recognize plans submitted as SQL, including mixed scripts and ANALYZE.
         authorities = {kind for sql in statements for kind in query_authorities(sql)}
         if operation is TargetOperation.EXPLAIN and "read" in authorities:
@@ -718,7 +723,11 @@ class ConsoleService:
             check_target(access, owner_id, target, TargetOperation.EXPLAIN, expected=binding)
         check_sources = getattr(access, "check_sources", None) if binding.product == "schemoo" else None
         entries = access.source_entries if check_sources is not None else None
-        return _ExecutionScope(binding, operation, getattr(access, "resource_id", None), also_explain, check_sources, entries)
+        if approved_sources is not None:
+            with console_access_errors():
+                check_retained_sources(access, binding, approved_sources)
+        return _ExecutionScope(binding, operation, getattr(access, "resource_id", None), also_explain,
+                               check_sources, entries, approved_sources)
 
     def _remember_scope(self, execution_id: str, scope: _ExecutionScope, *, protect_result: bool = False) -> None:
         with self._transient_results_lock:
@@ -751,6 +760,9 @@ class ConsoleService:
             if scope.check_sources is not None:
                 with console_access_errors():
                     scope.check_sources()
+            if scope.approved_sources is not None:
+                with console_access_errors():
+                    check_retained_sources(self._connections, scope.binding, scope.approved_sources)
             # A peer can observe revocation while these metadata reads block.
             return self._scope(record.execution.id)
         except (ConsoleServiceError, ApiProblem):
@@ -873,7 +885,7 @@ class ConsoleService:
                 if read_session is not None:
                     read_session.close()
                 return
-            if scope.check_sources is not None:
+            if scope.check_sources is not None or scope.approved_sources is not None:
                 # Receipt publication can wait. Recheck before exposing a lease.
                 self._authorize_record(record, access)
             self._retain_results(
@@ -996,6 +1008,8 @@ class ConsoleService:
         workspace_id: str,
         transaction_id: str,
         request: ConsoleTransactionExecutionCreate,
+        *,
+        approved_sources: tuple[ApprovedSource, ...] | None = None,
     ) -> ConsoleExecution:
         try:
             script = validate_transaction_statements(
@@ -1059,7 +1073,7 @@ class ConsoleService:
                 )
             scope = self._bind_execution(
                 self._connections, owner_id, record.target, TargetOperation.RAW_SESSION,
-                script.statements, session.binding,
+                script.statements, session.binding, approved_sources,
             )
             try:
                 execution = self._repository.reserve(
@@ -1168,6 +1182,8 @@ class ConsoleService:
                     # Retire the transaction before another request can commit.
                     self._expire_live_transaction(owner_id, transaction_id, session, self._clock())
                     return
+                if self._scope(execution_id).approved_sources is not None:
+                    self._authorize_record(record, self._connections)
                 self._retain_results(record, completed.execution, results, expires_at)
         except Exception as error:
             self._record_run_failure(owner_id, execution_id, error)
@@ -1285,9 +1301,11 @@ class ConsoleService:
             raise ConsoleServiceError(404, "console_execution_not_found", "Console execution was not found")
         return record
 
-    def get(self, owner_id: str, workspace_id: str | None, execution_id: str) -> ConsoleExecution:
+    def get(self, owner_id: str, workspace_id: str | None, execution_id: str, *, sources=None) -> ConsoleExecution:
         record = self._workspace_record(owner_id, workspace_id, execution_id)
-        self._authorize_record(record, self._connections)
+        scope = self._authorize_record(record, self._connections)
+        if sources is not None and scope.approved_sources is not None:
+            sources.update(scope.approved_sources)
         return record.execution
 
     def cancel(
@@ -1712,6 +1730,9 @@ class ConsoleService:
 
     def _record_history(self, record: ConsoleExecutionRecord) -> None:
         if self._query_history_limit == 0 or record.execution.workspace_id is None:
+            return
+        if self._scope(record.execution.id).approved_sources is not None:
+            # Plain SQL history cannot enforce the assistant's contributing grants.
             return
         try:
             self._repository.record_history(
