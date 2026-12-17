@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator, Protocol
 
+from pydantic import Field
+
 from schemii.common.admin_config import AiPolicy
 
 from .models import (
@@ -24,6 +26,26 @@ from .models import (
     SchemiiReadRun,
     SchemiiTurn,
 )
+
+
+class _StoredProposal(SchemiiProposal):
+    # Comparison evidence lives beside the immutable action, never in the
+    # public action, the approval request or the provider tool arguments.
+    source_evidence: tuple[tuple[str, str, str], ...] = Field(default=(), exclude=True, repr=False)
+
+
+def stored_action(action, evidence):
+    # A protected request cannot become a legacy request just by losing
+    # its evidence. The wrapper and comparison data are private to storage.
+    return {"_request": action, "_sourceEvidence": evidence} if evidence else action
+
+
+def _action_payload(action):
+    if "_request" not in action and "_sourceEvidence" not in action:
+        return action
+    if not action.get("_sourceEvidence") or not isinstance(action.get("_request"), dict):
+        raise AiConflictError("Proposal source information is incomplete")
+    return action["_request"]
 
 
 class AiRepositoryError(RuntimeError):
@@ -111,8 +133,9 @@ class AiRepository(Protocol):
     def cancel_turn(self, owner_id: str, chat_id: str, turn_id: str) -> tuple[SchemiiTurn, str | None]: ...
     def add_event(self, owner_id: str, chat_id: str, kind: str, payload: dict[str, Any]) -> SchemiiActivityEvent: ...
     def activity(self, owner_id: str, chat_id: str, after: int, limit: int = 200) -> list[SchemiiActivityEvent]: ...
-    def create_proposal(self, owner_id: str, chat_id: str, turn_id: str, capability: str, action_type: str, summary: str, action: dict[str, Any], digest: str, workspace_revision: int, design_revision: int, destructive: bool, expires_at: datetime, chat_revision: int | None = None) -> SchemiiProposal: ...
+    def create_proposal(self, owner_id: str, chat_id: str, turn_id: str, capability: str, action_type: str, summary: str, action: dict[str, Any], digest: str, workspace_revision: int, design_revision: int, destructive: bool, expires_at: datetime, chat_revision: int | None = None, *, source_evidence=()) -> SchemiiProposal: ...
     def list_proposals(self, owner_id: str, chat_id: str, *, persist_expiry: bool = True) -> list[SchemiiProposal]: ...
+    def proposals_by_id(self, owner_id: str, chat_id: str, ids: set[str]) -> list[SchemiiProposal]: ...
     def get_proposal(self, owner_id: str, chat_id: str, proposal_id: str) -> SchemiiProposal: ...
     def proposal_action(self, owner_id: str, chat_id: str, proposal_id: str) -> dict[str, Any]: ...
     def claim_proposal(self, owner_id: str, chat_id: str, proposal_id: str, revision: int, digest: str, now: datetime) -> tuple[SchemiiProposal, dict[str, Any]]: ...
@@ -503,8 +526,8 @@ class InMemoryAiRepository:
                 lambda: self.list_operations(owner_id, chat_id), still_executing,
             )
 
-    def create_proposal(self, owner_id, chat_id, turn_id, capability, action_type, summary, action, digest, workspace_revision, design_revision, destructive, expires_at, chat_revision=None):
-        self.get_turn(owner_id, chat_id, turn_id); now = _now(); proposal = SchemiiProposal(id=f"prop_{secrets.token_hex(16)}", chat_id=chat_id, turn_id=turn_id, revision=1, capability=capability, action_type=action_type, summary=summary, details=copy.deepcopy(action), digest=digest, destructive=destructive, expected_workspace_revision=workspace_revision, expected_design_revision=design_revision, status="pending", created_at=now, expires_at=expires_at)
+    def create_proposal(self, owner_id, chat_id, turn_id, capability, action_type, summary, action, digest, workspace_revision, design_revision, destructive, expires_at, chat_revision=None, *, source_evidence=()):
+        self.get_turn(owner_id, chat_id, turn_id); now = _now(); proposal = _StoredProposal(source_evidence=source_evidence, id=f"prop_{secrets.token_hex(16)}", chat_id=chat_id, turn_id=turn_id, revision=1, capability=capability, action_type=action_type, summary=summary, details=copy.deepcopy(action), digest=digest, destructive=destructive, expected_workspace_revision=workspace_revision, expected_design_revision=design_revision, status="pending", created_at=now, expires_at=expires_at)
         with self._lock:
             chat = self.get_chat(owner_id, chat_id)
             if self.get_turn(owner_id, chat_id, turn_id).status not in {"queued", "running"}:
@@ -532,6 +555,13 @@ class InMemoryAiRepository:
                 self._proposals[key] = (owner, current, action)
             result.append(current.model_copy(deep=True))
         return result
+
+    def proposals_by_id(self, owner_id, chat_id, ids):
+        with self._lock:
+            self.get_chat(owner_id, chat_id)
+            return [proposal.model_copy(deep=True) for key in ids if key in self._proposals
+                    for owner, proposal, _ in [self._proposals[key]]
+                    if owner == owner_id and proposal.chat_id == chat_id]
 
     def get_proposal(self, owner_id, chat_id, proposal_id):
         self.get_chat(owner_id, chat_id)
@@ -712,7 +742,7 @@ class PostgresAiRepository:
 
     @staticmethod
     def _proposal(row) -> SchemiiProposal:
-        return SchemiiProposal(id=row["id"], chat_id=row["chat_id"], turn_id=row["turn_id"], revision=row["revision"], capability=row["capability"], action_type=row["action_type"], summary=row["summary"], details=row["action"], digest=row["digest"], destructive=row["destructive"], expected_workspace_revision=row["expected_workspace_revision"], expected_design_revision=row["expected_design_revision"], status=row["status"], created_at=row["created_at"], expires_at=row["expires_at"])
+        return _StoredProposal(source_evidence=row["action"].get("_sourceEvidence", ()), id=row["id"], chat_id=row["chat_id"], turn_id=row["turn_id"], revision=row["revision"], capability=row["capability"], action_type=row["action_type"], summary=row["summary"], details=_action_payload(row["action"]), digest=row["digest"], destructive=row["destructive"], expected_workspace_revision=row["expected_workspace_revision"], expected_design_revision=row["expected_design_revision"], status=row["status"], created_at=row["created_at"], expires_at=row["expires_at"])
 
     @staticmethod
     def _operation(row) -> SchemiiAiOperation:
@@ -1111,7 +1141,7 @@ class PostgresAiRepository:
                 lambda: self._list_operations(cursor, owner_id, chat_id), still_executing,
             )
 
-    def create_proposal(self, owner_id, chat_id, turn_id, capability, action_type, summary, action, digest, workspace_revision, design_revision, destructive, expires_at, chat_revision=None):
+    def create_proposal(self, owner_id, chat_id, turn_id, capability, action_type, summary, action, digest, workspace_revision, design_revision, destructive, expires_at, chat_revision=None, *, source_evidence=()):
         proposal_id=f"prop_{secrets.token_hex(16)}"
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute("SELECT revision,capabilities FROM schemii.ai_chats WHERE owner_id=%s AND id=%s AND status<>'deleted' FOR UPDATE", (owner_id, chat_id))
@@ -1127,6 +1157,7 @@ class PostgresAiRepository:
                 raise AiConflictError("Conversation permissions changed while the proposal was being prepared")
             if not getattr(capabilities, capability, False):
                 raise AiConflictError("The proposal's required permission is no longer enabled")
+            action = stored_action(action, source_evidence)
             cursor.execute("INSERT INTO schemii.ai_proposals (id,chat_id,turn_id,owner_id,capability,action_type,summary,action,digest,expected_workspace_revision,expected_design_revision,destructive,expires_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s) RETURNING *",(proposal_id,chat_id,turn_id,owner_id,capability,action_type,summary,json.dumps(action),digest,workspace_revision,design_revision,destructive,expires_at)); return self._proposal(cursor.fetchone())
 
     def list_proposals(self, owner_id, chat_id, *, persist_expiry=True):
@@ -1145,6 +1176,14 @@ class PostgresAiRepository:
         )
         return [_proposal_at(self._proposal(row), row["observed_at"]) for row in cursor.fetchall()]
 
+    def proposals_by_id(self, owner_id, chat_id, ids):
+        with self._transaction() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT * FROM schemii.ai_proposals WHERE owner_id=%s AND chat_id=%s AND id=ANY(%s)",
+                (owner_id, chat_id, list(ids)),
+            )
+            return [self._proposal(row) for row in cursor.fetchall()]
+
     def get_proposal(self, owner_id, chat_id, proposal_id):
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute("SELECT * FROM schemii.ai_proposals WHERE owner_id=%s AND chat_id=%s AND id=%s",(owner_id,chat_id,proposal_id)); row=cursor.fetchone()
@@ -1155,13 +1194,13 @@ class PostgresAiRepository:
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute("SELECT action FROM schemii.ai_proposals WHERE owner_id=%s AND chat_id=%s AND id=%s",(owner_id,chat_id,proposal_id)); row=cursor.fetchone()
             if row is None: raise AiNotFoundError("Proposal was not found")
-            return row["action"]
+            return _action_payload(row["action"])
 
     def claim_proposal(self, owner_id, chat_id, proposal_id, revision, digest, now):
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute("UPDATE schemii.ai_proposals SET revision=revision+1,status=CASE WHEN expires_at<=%s THEN 'expired' ELSE 'executing' END WHERE owner_id=%s AND chat_id=%s AND id=%s AND revision=%s AND digest=%s AND status='pending' RETURNING *",(now,owner_id,chat_id,proposal_id,revision,digest)); row=cursor.fetchone()
             if row is None or row["status"]=="expired": raise AiConflictError("Proposal changed, expired, or was already used")
-            return self._proposal(row),row["action"]
+            return self._proposal(row),_action_payload(row["action"])
 
     def dismiss_proposal(self, owner_id, chat_id, proposal_id):
         with self._transaction() as connection, connection.cursor() as cursor:
@@ -1218,7 +1257,7 @@ class PostgresAiRepository:
                     "Proposal changed, expired, was already used, or its required permission is no longer enabled"
                 )
             from .action_policy import action_modes, required_action_ids
-            required = required_actions if required_actions is not None else required_action_ids(proposal_row["action_type"], proposal_row["action"])
+            required = required_actions if required_actions is not None else required_action_ids(proposal_row["action_type"], _action_payload(proposal_row["action"]))
             modes = action_modes(AiCapabilities.model_validate(chat["capabilities"]))
             if any(modes.get(key, "disabled") == "disabled" for key in required):
                 raise AiConflictError("A required action permission is disabled; review Assistant permissions")
@@ -1226,7 +1265,7 @@ class PostgresAiRepository:
                 "INSERT INTO schemii.ai_operations (id,proposal_id,chat_id,owner_id,kind,status) VALUES (%s,%s,%s,%s,%s,'running') RETURNING *",
                 (operation_id, proposal_id, chat_id, owner_id, proposal_row["action_type"]),
             )
-            return self._operation(cursor.fetchone()), self._proposal(proposal_row), proposal_row["action"]
+            return self._operation(cursor.fetchone()), self._proposal(proposal_row), _action_payload(proposal_row["action"])
 
     def finish_operation(self, owner_id, chat_id, operation_id, **changes):
         _require_row_free_metadata(changes.get("result_summary"))
@@ -1256,7 +1295,7 @@ class PostgresAiRepository:
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute("SELECT operation.*, proposal.action FROM schemii.ai_operations operation JOIN schemii.ai_proposals proposal ON proposal.id=operation.proposal_id WHERE operation.owner_id=%s AND operation.chat_id=%s AND operation.id=%s",(owner_id,chat_id,operation_id)); row=cursor.fetchone()
             if row is None: raise AiNotFoundError("Operation was not found")
-            return self._operation(row),row["action"]
+            return self._operation(row),_action_payload(row["action"])
 
     def recover_interrupted(self):
         with self._transaction() as connection, connection.cursor() as cursor:

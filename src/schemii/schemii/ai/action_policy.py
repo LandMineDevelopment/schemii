@@ -1,6 +1,10 @@
 """Product action authority and outcome vocabulary shared by API, tools and UI."""
 from dataclasses import dataclass
 
+from schemii.common.connections.operations import TargetOperation
+
+from .source_decision import LiveSource
+
 
 @dataclass(frozen=True)
 class ActionPolicy:
@@ -70,6 +74,16 @@ def read_capabilities(action):
     return tuple(dict.fromkeys(origins))
 
 
+def read_operations(action):
+    capabilities = read_capabilities(action)
+    operations = [TargetOperation.CONSOLE_READ]
+    if "structured_query" in capabilities:
+        operations.append(TargetOperation.BROWSE_ROWS)
+    if {"explain_queries", "analyze_queries"}.intersection(capabilities):
+        operations.append(TargetOperation.EXPLAIN)
+    return operations
+
+
 @dataclass(frozen=True)
 class ActionReference:
     """Keep the exact review, without retaining arguments, results or live handles."""
@@ -78,10 +92,50 @@ class ActionReference:
     digest: str
 
 
+HISTORICAL_ACTIONS = REVIEWED_ACTIONS | {"data_read", "raw_console"}
+
+
+def source_evidence(sources):
+    """Flat, bounded references only. Never serialize a connection, SQL or result."""
+    entries = []
+    for source in sources:
+        if isinstance(source, LiveSource) and source.result is not None:
+            entries.append(("result", source.result.value, source.digest))
+        elif isinstance(source, LiveSource):
+            entries.append(("live", source.tool or "", source.digest))
+        elif isinstance(source, InventoryBinding):
+            entries.append(("inventory", source.operation, source.digest))
+        elif isinstance(source, ActionReference):
+            entries.append(("action", source.proposal_id, source.digest))
+        else:
+            raise ValueError("Unknown assistant source")
+    return tuple(sorted(entries))
+
+
+def restore_sources(evidence):
+    sources = set()
+    for kind, key, digest in evidence:
+        if kind == "result":
+            sources.add(LiveSource(digest, result=TargetOperation(key)))
+        elif kind == "live":
+            sources.add(LiveSource(digest, key or None))
+        elif kind == "inventory":
+            sources.add(InventoryBinding(key, digest))
+        elif kind == "action":
+            sources.add(ActionReference(key, digest))
+        else:
+            raise ValueError("Unknown assistant source")
+    return sources
+
+
 def target_action(proposal):
+    if getattr(proposal, "source_evidence", ()):
+        return True
+    if proposal.action_type == "raw_console":
+        return proposal.details.get("operation") not in {"close", "cancel"}
     if proposal.action_type == "app_action":
         return targets_database(proposal.details.get("operation"))
-    return proposal.action_type in REVIEWED_ACTIONS
+    return proposal.action_type in HISTORICAL_ACTIONS
 
 
 TEMPORARY_ANSWER = "This answer used temporary database information. Ask again to check the current source."
@@ -93,6 +147,9 @@ def historical_messages(messages, proposals, operations):
     results = {item.proposal_id: item.result_summary or {} for item in operations if item.kind == "app_action"}
     protected = set()
     for proposal in proposals:
+        if proposal.action_type in {"data_read", "raw_console"} or getattr(proposal, "source_evidence", ()):
+            if target_action(proposal):
+                protected.add(proposal.turn_id)
         if proposal.status != "succeeded":
             continue
         if proposal.action_type == "app_action":
@@ -113,6 +170,13 @@ def historical_messages(messages, proposals, operations):
 def historical_operation(operation, *, authorized=True):
     # Older application receipts persisted entire inventories. Never expose
     # those copies through history, progress, or delayed approval responses.
+    if operation.kind == "raw_console":
+        summary = operation.result_summary or {}
+        if not authorized or summary.get("effect") != "browser_copy_handoff":
+            return operation.model_copy(update={
+                "result_summary": raw_status(summary) if summary else None,
+                "error_message": None,
+            })
     if not authorized or (operation.kind == "app_action"
                           and {"connections", "workspaces"}.intersection(operation.result_summary or {})):
         return operation.model_copy(update={"result_summary": None, "resource_id": None,
@@ -158,9 +222,9 @@ PERMISSIONS = {
 }
 
 
-from .raw_actions import OPERATIONS
+from .raw_actions import OPERATIONS, raw_status
 PERMISSIONS.update({f"console.{op}": (op.replace("_", " ").title() + " console", "Database console", "raw_console", "raw_console_approval_required") for op in OPERATIONS})
-from .app_actions import APP_PERMISSIONS, INVENTORIES, WORKSPACE_METADATA, targets_database
+from .app_actions import APP_PERMISSIONS, INVENTORIES, InventoryBinding, WORKSPACE_METADATA, targets_database
 PERMISSIONS.update(APP_PERMISSIONS)
 
 

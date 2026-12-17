@@ -10,7 +10,7 @@ from schemii.common.ai.pi import PiError, PiReply
 from schemii.common.ai.targets import fingerprint
 from schemii.common.ai.context import bounded_tool_receipt, compact_tool_context, context_size, final_response_system, final_response_messages
 from schemii.common.ai.limits import record_ai_limit
-from schemii.schemii.ai.action_policy import ActionReference, REVIEWED_ACTIONS, operation_receipt, requires_approval
+from schemii.schemii.ai.action_policy import ActionReference, REVIEWED_ACTIONS, operation_receipt, requires_approval, restore_sources, source_evidence
 from schemii.schemii.ai.app_actions import INVENTORIES, InventoryBinding
 from schemii.schemii.ai.source_decision import DIRECT_OPERATIONS, LiveSource
 from schemii.schemii.ai.repository import AiNotFoundError
@@ -48,19 +48,8 @@ def _references(value, key):
 def _raw_acknowledgement(operation):
     # Historical handles let the model request a fresh, authorized inspection.
     # Keep SQL, diagnostics and retained result details out of both resume paths.
-    def status(item):
-        return {key: item[key] for key in ("id", "sessionId", "revision", "status", "transactionStatus",
-                                           "currentExecutionId", "closed", "pendingWorkRolledBack",
-                                           "cancelRequested", "sqlExecuted")
-                if key in item}
-
-    summary = operation.result_summary or {}
-    outcome = status(summary)
-    for key in ("session", "execution"):
-        if key in summary:
-            outcome[key] = status(summary[key])
-    if "sessions" in summary:
-        outcome["sessions"] = [status(item) for item in summary["sessions"]]
+    from .raw_actions import raw_status
+    outcome = raw_status(operation.result_summary or {})
     return {"operationId": operation.id, "kind": operation.kind, "status": operation.status,
             "error": None if operation.status == "succeeded" else "raw_operation_incomplete",
             "outcome": outcome, "message": "Historical status only. Do not repeat completed commands."}
@@ -84,6 +73,11 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
     reviewed_bindings = {}
     if sources is None:
         sources = set()
+    prior_sources = restore_sources(state.get("priorSources", ()))
+    sources.update(prior_sources)
+    if prior_sources and not service._delivery_allowed(owner, chat.id, prior_sources, primary):
+        raise PiError("permission_changed", status=409)
+    request_sources = frozenset(prior_sources)
     pending_calls = state.get("pendingCalls", [])
     provider_message = state.get("providerMessage", {})
     used_rows = rerun = False
@@ -94,6 +88,11 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
         "The assistant reached its tool-step limit and did not produce a final summary. No further actions were run.", status=413)
 
     def track_result(proposal, allowed, binding):
+        if binding is None or proposal.action_type == "data_read":
+            # A local action already has the sources of its generating request.
+            # Result inspection is independent from permission to issue SQL.
+            # The reader records its exact operations when sampling.
+            return
         if isinstance(binding, InventoryBinding):
             sources.add(binding)
         else:
@@ -116,7 +115,9 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
     def direct_result(name, arguments):
         if primary is not None and name in DIRECT_OPERATIONS:
             result = service._read_tool_result(owner, chat.id, name, arguments, turn.id, expected=primary)
-            sources.add(LiveSource(primary, name))
+            sources.add(LiveSource(fingerprint(primary), name))
+        elif name == "schemii_raw_results":
+            result = service._read_tool_result(owner, chat.id, name, arguments, turn.id, sources=sources)
         else:
             result = service._read_tool_result(owner, chat.id, name, arguments, turn.id)
         return observe(result)
@@ -156,12 +157,17 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
             return {"operationId": operation.id, "status": "succeeded",
                     "requiredPermission": permission_label("structured_data_read"),
                     "message": "The read succeeded. Enable result-data access in Assistant settings to analyze its rows."}
-        return observe(service._operation_read_context(owner, chat.id, operation.id))
+        return observe(service._operation_read_context(owner, chat.id, operation.id, sources=sources))
 
     def resume_operation(proposal, operation, *, native=False):
         # Gate both the original tool arguments and its result with one decision.
         action = None
         kind = getattr(proposal, "action_type", None)
+        dependencies = restore_sources(getattr(proposal, "source_evidence", ()))
+        if dependencies:
+            if not service._delivery_allowed(owner, chat.id, dependencies, primary):
+                raise PiError("permission_changed", status=409)
+            sources.update(dependencies)
         if kind in REVIEWED_ACTIONS or (operation and operation.kind in REVIEWED_ACTIONS):
             if (operation and operation.kind == kind and operation.status == "succeeded"
                     and proposal.status == "succeeded" and getattr(proposal, "digest", None)):
@@ -221,7 +227,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                     check()
                     resumed.append(observe(service._read_tool_result(
                         owner, chat.id, "schemii_get_read_results",
-                        {"runIds": used_runs[offset:offset + batch_size]}, turn.id)))
+                        {"runIds": used_runs[offset:offset + batch_size]}, turn.id, sources=sources)))
 
     def pause():
         check()
@@ -231,6 +237,8 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
             "usedRunIds": used_runs,
             "pendingCalls": pending_calls, "providerMessage": provider_message,
         }
+        if request_sources:
+            continuation["priorSources"] = source_evidence(request_sources)
         if primary is not None and any(isinstance(item, LiveSource) for item in sources):
             continuation["liveTarget"] = fingerprint(primary)
         repository.save_continuation(owner, chat.id, turn.id, continuation)
@@ -276,7 +284,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                             arguments = proposal_tool_arguments(name, proposal.summary, action)
             elif name in {"schemii_list_read_runs", "schemii_get_read_results"} and not call.get("failed"):
                 arguments = {"runIds": call.get("runIds", [])} if name == "schemii_get_read_results" else {}
-                result = observe(service._read_tool_result(owner, chat.id, name, arguments, turn.id))
+                result = observe(service._read_tool_result(owner, chat.id, name, arguments, turn.id, sources=sources))
             elif name in DIRECT_TOOLS and not call.get("failed"):
                 arguments = call.get("request", {})
                 if tool_enabled(name, chat.capabilities, arguments):
@@ -343,6 +351,8 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
         # save and one approval, even when the provider emits separate tool calls.
         grouped_design = None
         design_result = None
+        # Parallel calls in this reply have not seen each other's results.
+        request_sources = frozenset(sources)
         for index, (name, arguments) in enumerate(reply.tool_calls):
             check()
             call_ref = {"id": reply.tool_call_ids[index] if index < len(reply.tool_call_ids) else "",
@@ -368,7 +378,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                         # Typed inspection parameters only; never persist their response.
                         call_ref["request"] = request
                     elif name in {"schemii_list_read_runs", "schemii_get_read_results"}:
-                        result = observe(service._read_tool_result(owner, chat.id, name, arguments, turn.id))
+                        result = observe(service._read_tool_result(owner, chat.id, name, arguments, turn.id, sources=sources))
                         if result.get("approvalRequired") and result.get("proposalId"):
                             pending.append(result["proposalId"])
                             call_ref["proposalId"] = result["proposalId"]
@@ -387,7 +397,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                                 grouped_design = {"summary": "Apply related schema changes as one batch",
                                                   "action": {"type": "batch", "actions": actions}}
                             arguments = grouped_design
-                        proposal = service._save_tool_proposal(owner, chat, turn.id, name, arguments)
+                        proposal = service._save_tool_proposal(owner, chat, turn.id, name, arguments, sources=request_sources)
                         call_ref["proposalId"] = proposal.id
                         action = repository.proposal_action(owner, chat.id, proposal.id)
                         if requires_approval(chat.capabilities, proposal.action_type, action):

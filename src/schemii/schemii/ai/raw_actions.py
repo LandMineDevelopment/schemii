@@ -2,9 +2,10 @@
 from typing import Literal
 from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from schemii.common.ai.targets import check_source
+from schemii.common.ai.targets import check_source, fingerprint
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.operations import TargetOperation
+from .source_decision import LiveSource
 
 OPERATIONS = ('create', 'list', 'inspect', 'execute', 'explain', 'begin', 'commit', 'rollback', 'cancel', 'close', 'copy_upload', 'copy_download')
 
@@ -85,6 +86,23 @@ def _copy_can_write(sql):
         return True
     # Even a SELECT in a raw session can invoke a function with side effects.
     return query is not None
+
+
+def raw_status(summary):
+    """Keep only opaque handles and lifecycle information in history."""
+    def status(item):
+        return {key: item[key] for key in ("id", "sessionId", "revision", "status", "transactionStatus",
+                                           "currentExecutionId", "closed", "pendingWorkRolledBack",
+                                           "cancelRequested", "sqlExecuted")
+                if key in item}
+
+    outcome = status(summary)
+    for key in ("session", "execution"):
+        if key in summary:
+            outcome[key] = status(summary[key])
+    if "sessions" in summary:
+        outcome["sessions"] = [status(item) for item in summary["sessions"]]
+    return outcome
 
 
 def _execution_metadata(receipt):
@@ -172,7 +190,7 @@ class RawResults(BaseModel):
     executionId: str = Field(pattern=r'^rex_[0-9a-f]{32}$')
 
 
-def results(ai, owner, chat, arguments):
+def results(ai, owner, chat, arguments, *, sources=None):
     request = RawResults.model_validate(arguments)
     if not chat.capabilities.structured_data_read:
         raise ApiProblem(403, 'ai_permission_required', 'Enable Analyze query results')
@@ -180,6 +198,12 @@ def results(ai, owner, chat, arguments):
     binding = check_source(ai.connection_access, owner, workspace, TargetOperation.RAW_SESSION)
     session = ai.raw_console.get(owner, chat.workspace_id, request.sessionId, expected=binding)
     with ai.raw_console.execution_receipt(session, request.executionId) as receipt:
+        if sources is not None:
+            digest = fingerprint(binding)
+            sources.add(LiveSource(digest, result=TargetOperation.RAW_SESSION))
+            with session["signalLock"]:
+                if request.executionId in session["plans"]:
+                    sources.add(LiveSource(digest, result=TargetOperation.EXPLAIN))
         response = _sample_results(ai.policy, request, receipt)
         current = ai.repository.get_chat(owner, chat.id)
         if current.revision != chat.revision or not current.capabilities.structured_data_read:

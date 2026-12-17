@@ -24,10 +24,11 @@ DIRECT_OPERATIONS = {
 
 @dataclass(frozen=True)
 class LiveSource:
-    """An implicit catalog or a direct tool, neither of which has a proposal."""
+    """A catalog, direct tool or result with its delivery-time authority."""
 
-    binding: TargetBinding
+    digest: str
     tool: str | None = None
+    result: TargetOperation | None = None
 
 
 # Use the same private-first resolution and same-role authoring rule as

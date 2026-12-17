@@ -47,7 +47,9 @@ def action_context(repository, owner, chat_id, byte_budget, *, proposals=None, o
                  "expiresAt": proposal.expires_at.isoformat(),
                  "successMeaning": EFFECTS[proposal.action_type]}
         # Design actions and SQL drafts are durable intent, not result values.
-        if proposal.action_type in {"design_change", "console_script"}:
+        if getattr(proposal, "source_evidence", ()):
+            entry.pop("summary", None)
+        elif proposal.action_type in {"design_change", "console_script"}:
             entry["action"] = repository.proposal_action(owner, chat_id, proposal.id)
         if operation:
             entry["operation"] = {"id": operation.id, "status": operation.status,

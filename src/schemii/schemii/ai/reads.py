@@ -107,9 +107,7 @@ def _plan_sample(service, page):
     return service._bounded_rows(rows)
 
 
-def _page(service, owner, chat, run):
-    operation = service.repository.get_operation(owner, chat.id, run.operation_id)
-    binding = service._read_target(owner, chat, operation)
+def _page(service, owner, chat, run, operation, binding):
     page = service.services.console.page(owner, chat.workspace_id, run.execution_id, run.result_id, None)
     rows = service._bounded_rows(page.rows)
     compact_plan = not rows and bool(page.rows)
@@ -151,13 +149,16 @@ def _bounded_bundle(service, results):
         if "rows" in result:
             result["rows"] = kept
         result["returnedRows"] = len(kept)
-    return {"results": results, "snapshot": "Each query is a separate read-only transaction.",
+    # Column headings, counts and diagnostics disclose live data even if a
+    # query returned no rows or the entire sample exceeded the byte limit.
+    return {"transientData": True, "results": results, "snapshot": "Each query is a separate read-only transaction.",
             "sampleNotice": "Values are bounded samples. Use aggregate queries for complete counts or comparisons."}
 
 
-def operation_context(service, owner, chat_id, operation_id, *, for_model=True):
+def operation_context(service, owner, chat_id, operation_id, *, for_model=True, sources=None):
     operation = service.repository.get_operation(owner, chat_id, operation_id)
     chat = service.repository.get_chat(owner, chat_id)
+    binding, proposal = service._read_target(owner, chat, operation, sources=sources)
     results = []
     for item in (operation.result_summary or {}).get("results", []):
         if "runId" not in item:
@@ -167,23 +168,31 @@ def operation_context(service, owner, chat_id, operation_id, *, for_model=True):
             results.append({**item, "permissionRequired": "Analyze query results", "message": "Enable Analyze query results in Assistant settings to let the assistant see query values."})
             continue
         run = service.repository.get_read_run(owner, chat_id, item["runId"])
+        if run.operation_id != operation.id:
+            raise _error(409, "ai_query_result_unavailable", "The read does not match this operation.")
         try:
-            results.append(_page(service, owner, chat, run))
+            results.append(_page(service, owner, chat, run, operation, binding))
         except Exception as error:
             if getattr(error, "code", "") != "console_result_replay_required":
                 raise
             results.append({"runId": run.id, "label": run.label, "sql": run.sql,
                             "released": True, "message": "Result released. Use schemii_get_read_results to request a new execution under current approval policy."})
+    service._require_proposal_sources(owner, chat, proposal, binding)
     return {**_bounded_bundle(service, results),
             "authorization": (operation.result_summary or {}).get("authorization")}
 
 
-def tool_result(service, owner, chat_id, name, arguments, turn_id):
+def tool_result(service, owner, chat_id, name, arguments, turn_id, *, sources=None):
     chat = service.repository.get_chat(owner, chat_id)
+    if sources is None:
+        sources = set()
     if not chat.capabilities.structured_data_read:
         raise _error(403, "ai_permission_required", "Enable Analyze query results in Assistant settings")
     if name == "schemii_list_read_runs":
-        return {"runs": [run.model_dump(by_alias=True, mode="json") for run in service.repository.list_read_runs(owner, chat_id)]}
+        runs = service.repository.list_read_runs(owner, chat_id)
+        for operation_id in {run.operation_id for run in runs}:
+            service._read_target(owner, chat, service.repository.get_operation(owner, chat_id, operation_id), sources=sources)
+        return {"transientData": True, "runs": [run.model_dump(by_alias=True, mode="json") for run in runs]}
     ids = arguments.get("runIds", [])
     if not isinstance(ids, list) or not ids or len(ids) > service.policy.maximum_read_queries_per_batch or any(not isinstance(i, str) for i in ids):
         raise _error(422, "ai_read_batch_limit", f"Choose between 1 and {service.policy.maximum_read_queries_per_batch} known run IDs")
@@ -198,7 +207,9 @@ def tool_result(service, owner, chat_id, name, arguments, turn_id):
             released.append(run)
             continue
         try:
-            results.append(_page(service, owner, chat, run))
+            operation = service.repository.get_operation(owner, chat_id, run.operation_id)
+            binding, _ = service._read_target(owner, chat, operation, sources=sources)
+            results.append(_page(service, owner, chat, run, operation, binding))
         except Exception as error:
             if getattr(error, "code", "") != "console_result_replay_required":
                 raise
@@ -210,8 +221,8 @@ def tool_result(service, owner, chat_id, name, arguments, turn_id):
         binding = None
         for run in released:
             operation = service.repository.get_operation(owner, chat_id, run.operation_id)
-            binding = service._read_target(owner, chat, operation)
-            origins.update(read_capabilities(service.repository.proposal_action(owner, chat_id, operation.proposal_id)))
+            binding, original = service._read_target(owner, chat, operation, sources=sources)
+            origins.update(read_capabilities(original.details))
         missing = next((capability for capability in sorted(origins) if not getattr(chat.capabilities, capability, False)), None)
         if missing:
             return {**_bounded_bundle(service, results),
@@ -219,7 +230,7 @@ def tool_result(service, owner, chat_id, name, arguments, turn_id):
                     "message": f"Earlier results were released. Enable {permission_label(missing)} to rerun them; historical values cannot be recovered."}
         proposal = service._save_tool_proposal(owner, chat, turn_id, "schemii_read_query",
             {"summary": "Rerun earlier reads; data may have changed", "queries": [{"label": run.label, "sql": run.sql} for run in released]},
-            rerun_of=[run.id for run in released], replay_capabilities=origins, expected=binding)
+            rerun_of=[run.id for run in released], replay_capabilities=origins, expected=binding, sources=sources)
         replay_action = service.repository.proposal_action(owner, chat_id, proposal.id)
         if requires_approval(chat.capabilities, "data_read", replay_action):
             return {**_bounded_bundle(service, results), "approvalRequired": True, "proposalId": proposal.id}
