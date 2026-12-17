@@ -23,6 +23,7 @@ from psycopg import InterfaceError, OperationalError
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
 from schemii.common.connections.operations import TargetBinding, TargetOperation
+from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.postgres.console.raw import RawSession
 from schemii.common.postgres.errors import PostgresConsoleCancelledError, PostgresGatewayError
@@ -176,7 +177,8 @@ class CopyDownload:
         finally:
             try:
                 if dispatched:
-                    self.manager.track_pending(self.session, self.ticket["sql"], self.ticket["status"])
+                    self.manager.track_pending(self.session, self.ticket["sql"], self.ticket["status"],
+                                               private=self.ticket.get("approvedSources") is not None)
             finally:
                 self.finish()
 
@@ -321,8 +323,8 @@ class RawSessionService:
             # Never hold the session lock across grant reads, monitoring or sampling.
             with _raw_access_errors():
                 self._check_access(session, operation)
-                if approved is not None:
-                    check_retained_sources(self.connections, session["binding"], approved)
+            if approved is not None:
+                self._check_execution_sources(session, execution, approved)
             with session["signalLock"]:
                 if (self._expire_idle(session) or session["executions"].get(execution_id) is not execution
                         or session.get("executionSources", {}).get(execution_id, False) is not approved):
@@ -336,6 +338,22 @@ class RawSessionService:
             check()
         if sources is not None and approved is not None:
             sources.update(approved)
+
+    def _check_execution_sources(self, session, execution, approved):
+        try:
+            with _raw_access_errors():
+                check_retained_sources(self.connections, session["binding"], approved)
+        except ApiProblem as error:
+            # A definitive denial retires just this handle, even if access
+            # returns later. An unavailable metadata service can be retried.
+            if error.status_code in (403, 404, 409):
+                key = execution["id"]
+                with session["signalLock"]:
+                    if session["executions"].get(key) is execution:
+                        del session["executions"][key]
+                        session["executionSources"].pop(key, None)
+                        session["plans"].discard(key)
+            raise
 
     def _validate_target(self, owner, workspace, target, binding):
         current = self.console._workspace(owner, workspace)
@@ -539,17 +557,23 @@ class RawSessionService:
         dispatched = 0
 
         def authorize():
-            operation = TargetOperation.EXPLAIN if execution["id"] in session["plans"] else None
             self.check_dispatch(session, check_session, is_authorized=is_authorized, operation=operation)
+            if private:
+                self._check_execution_sources(session, execution, approved)
+                with session["signalLock"]:
+                    if (session["cancelled"].is_set()
+                            or session["executions"].get(execution["id"]) is not execution):
+                        raise PostgresConsoleCancelledError()
 
         attached = False
         private = True
         try:
-            approved = session.get("executionSources", {}).get(execution["id"], ())
+            with session["signalLock"]:
+                approved = session.get("executionSources", {}).get(execution["id"], ())
+                operation = TargetOperation.EXPLAIN if execution["id"] in session["plans"] else None
             private = approved is not None
             if private:
-                with _raw_access_errors():
-                    check_retained_sources(self.connections, session["binding"], approved)
+                self._check_execution_sources(session, execution, approved)
             raw.connection.add_notice_handler(notice)
             attached = True
             if not private:
@@ -691,7 +715,7 @@ class RawSessionService:
         self._check_access(session)
         return data
 
-    def ticket(self, session, body, direction):
+    def ticket(self, session, body, direction, *, is_authorized=None, approved_sources=None):
         from pglast import parse_sql
         try:
             nodes = parse_sql(body.sql)
@@ -703,20 +727,38 @@ class RawSessionService:
             raise ApiProblem(422, "console_copy_direction", "Enter exactly one COPY FROM STDIN command for upload or COPY TO STDOUT command for download")
         self._check_access(session, _copy_operation(direction))
         self.validate_policy(session, body)
-        while len(session["tickets"]) >= 20:
-            session["tickets"].popitem(last=False)
         ticket = dict(id="cpy_" + secrets.token_hex(16), sql=body.sql, direction=direction,
                       status="ready", errorMessage=None, commitMode=body.commit_mode)
-        session["tickets"][ticket["id"]] = ticket
+        if is_authorized is not None or approved_sources is not None:
+            ticket.update(isAuthorized=is_authorized, expectedRevision=body.expected_revision,
+                          approvedSources=approved_sources, binding=session["binding"])
+            self.authorize_ticket(ticket)
+        with session["signalLock"]:
+            if "expectedRevision" in ticket and session["revision"] != body.expected_revision:
+                raise ApiProblem(409, "console_session_changed", "Review the current session revision")
+            while len(session["tickets"]) >= 20:
+                session["tickets"].popitem(last=False)
+            session["tickets"][ticket["id"]] = ticket
         return self.ticket_view(ticket)
 
     @staticmethod
     def ticket_view(ticket):
         return {k: ticket[k] for k in ("id", "status", "errorMessage")}
 
-    @staticmethod
-    def authorize_ticket(ticket):
-        if ticket.get("isAuthorized") and not ticket["isAuthorized"]():
+    def authorize_ticket(self, ticket):
+        # COPY runs after the approval request ends. Check both the chat
+        # policy and its original source versions, including for diagnostics.
+        if not ticket.get("revoked") and ticket.get("approvedSources") is not None:
+            try:
+                with _raw_access_errors():
+                    check_retained_sources(self.connections, ticket["binding"], ticket["approvedSources"])
+            except ApiProblem as error:
+                if error.status_code not in (403, 404, 409):
+                    raise
+                ticket["revoked"] = True
+        if not ticket.get("revoked") and ticket.get("isAuthorized") and not ticket["isAuthorized"]():
+            ticket["revoked"] = True
+        if ticket.get("revoked"):
             raise ApiProblem(409, "ai_permission_changed", "COPY authorization was revoked or its request stopped")
 
     def find_ticket(self, session, ticket_id, direction):
@@ -727,10 +769,10 @@ class RawSessionService:
 
     def download(self, session, ticket, *, check_session=None):
         self._check_access(session, TargetOperation.CSV_EXPORT)
+        self.authorize_ticket(ticket)
         with session["signalLock"]:
             if ticket["status"] != "ready":
                 raise ApiProblem(409, "console_copy_used", "COPY transfer has already started; create another to run it again")
-            self.authorize_ticket(ticket)
             self.claim(session, ticket.get("expectedRevision"), reserved=True)
             ticket["status"] = "running"
         return CopyDownload(self, session, ticket, check_session)
@@ -919,10 +961,10 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
     def authorize():
         manager.check_dispatch(session, check_session, ticket=ticket)
 
+    await anyio.to_thread.run_sync(manager.authorize_ticket, ticket)
     with session["signalLock"]:
         if ticket["status"] != "ready":
             raise ApiProblem(409, "console_copy_used", "COPY transfer has already started")
-        manager.authorize_ticket(ticket)
         manager.claim(session, ticket.get("expectedRevision"))
         ticket["status"] = "running"
     cursor = context = None
@@ -955,8 +997,6 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
             # Cancellation must wait for this worker before COPY cleanup/release.
             await anyio.to_thread.run_sync(write_chunk, chunk)
         await anyio.to_thread.run_sync(finish_copy)
-        ticket["status"] = "succeeded"
-        return manager.ticket_view(ticket) | {"command": cursor.statusmessage, "transactionStatus": session["raw"].transaction_status}
     except BaseException as error:
         ticket.update(status="failed", errorMessage=str(error)[:2048] or "COPY upload interrupted")
         with anyio.CancelScope(shield=True):
@@ -970,15 +1010,28 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
         if isinstance(error, ApiProblem):
             raise
         if isinstance(error, Exception):
+            await anyio.to_thread.run_sync(manager.authorize_ticket, ticket)
             raise ApiProblem(422, "console_copy_failed", ticket["errorMessage"]) from error
         raise
+    else:
+        # The server accepted the upload. Never report a failed write or
+        # expose a row count if access changed during COPY completion.
+        ticket["status"] = "succeeded"
+        result = manager.ticket_view(ticket)
+        if ticket.get("isAuthorized"):
+            try:
+                await anyio.to_thread.run_sync(authorize)
+            except (ApiProblem, ConsoleServiceError, MetadataStorageUnavailableError, PostgresConsoleCancelledError):
+                return result
+        return result | {"command": cursor.statusmessage, "transactionStatus": session["raw"].transaction_status}
     finally:
         with anyio.CancelScope(shield=True):
             try:
                 if cursor is not None:
                     await anyio.to_thread.run_sync(cursor.close)
                 if dispatched:
-                    manager.track_pending(session, ticket["sql"], ticket["status"])
+                    manager.track_pending(session, ticket["sql"], ticket["status"],
+                                          private=ticket.get("approvedSources") is not None)
             finally:
                 manager.release(session)
 
@@ -993,7 +1046,11 @@ def create_download(workspace_id: str, session_id: str, body: SqlCreate, request
 def download_status(workspace_id: str, session_id: str, ticket_id: str, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
     """Read native COPY transfer completion or PostgreSQL errors."""
     session = owned(request, principal, workspace_id, session_id)
-    return service(request).ticket_view(service(request).find_ticket(session, ticket_id, "download"))
+    manager = service(request)
+    ticket = manager.find_ticket(session, ticket_id, "download")
+    result = manager.ticket_view(ticket)
+    manager.authorize_ticket(ticket)
+    return result
 
 
 @router.get("/{session_id}/copy/downloads/{ticket_id}")

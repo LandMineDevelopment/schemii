@@ -159,14 +159,8 @@ def execute(ai, owner, chat, action, authorized, *, expected, sources=None):
     if operation.startswith('copy_'):
         # A browser chooses/uploads a file or downloads the stream. Models never
         # receive file bytes or an arbitrary filesystem/network capability.
-        with session['signalLock']:
-            if session['revision'] != request.expectedRevision:
-                raise ApiProblem(409, 'console_session_changed', 'Review the current session revision')
-            check()
-            direction = 'upload' if operation == 'copy_upload' else 'download'
-            ticket = manager.ticket(session, body, direction)
-            session['tickets'][ticket['id']]['isAuthorized'] = authorized
-            session['tickets'][ticket['id']]['expectedRevision'] = request.expectedRevision
+        direction = 'upload' if operation == 'copy_upload' else 'download'
+        ticket = manager.ticket(session, body, direction, is_authorized=authorized, approved_sources=sources)
         base = f'/api/v1/schemii/workspaces/{chat.workspace_id}/console/sessions/{session["id"]}/copy/{direction}s/{ticket["id"]}'
         return {'effect': 'browser_copy_handoff', 'direction': direction, 'sessionId': session['id'], 'ticketId': ticket['id'], 'url': base, 'method': 'PUT' if direction == 'upload' else 'GET', 'sql': sql, 'sqlExecuted': False}
     check()

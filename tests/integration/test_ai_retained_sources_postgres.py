@@ -6,6 +6,7 @@ import pytest
 from tests.integration.test_ai_migration_sources_postgres import writer_with_peer
 from tests.test_ai_retained_sources import (
     chat_for,
+    copy_ticket,
     execute,
     page,
     produce,
@@ -77,6 +78,8 @@ def test_authority_after_origin_chat_deletion(postgres_metadata, raw, revoke):
                     actor, chat.id, saved.id
                 )
                 assert secondary.id not in later.model_dump_json()
+                ticket = copy_ticket(case, "download")
+                ai.raw_console.authorize_ticket(ticket)
             else:
                 cursor = page(case, result).next_cursor
                 assert cursor
@@ -93,6 +96,23 @@ def test_authority_after_origin_chat_deletion(postgres_metadata, raw, revoke):
                     with pytest.raises(AiServiceError):
                         execute(case, chat, later)
                     assert not gateway.executed
+                    with pytest.raises(ApiProblem) as blocked:
+                        ai.raw_console.authorize_ticket(ticket)
+                    assert blocked.value.code == "ai_permission_changed"
+                    with factory() as db:
+                        db.execute(
+                            "UPDATE metadata.auth_role_connections SET allow_authoring=true WHERE role_id=%s AND connection_id=%s AND owner_id=%s",
+                            grant,
+                        )
+                    with pytest.raises(ApiProblem) as expired:
+                        raw_http(case, result)
+                    assert expired.value.code == "console_execution_not_found"
+                    with pytest.raises(ApiProblem):
+                        ai.raw_console.authorize_ticket(ticket)
+                    assert (
+                        ai.raw_console.get(actor, workspace.id, session["id"])
+                        is session
+                    )
                 else:
                     assert raw_http(case, result)["results"]
                     assert execute(case, chat, later).status == "succeeded"

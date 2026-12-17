@@ -5,6 +5,7 @@ from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
+import anyio
 import pytest
 from tests.test_ai_app_lifecycle import approve
 from tests.test_ai_migration_sources import add_peer
@@ -27,10 +28,16 @@ from schemii.schemii.ai.action_policy import ActionReference
 from schemii.schemii.ai.app_actions import inventory
 from schemii.schemii.ai.models import AiCapabilities
 from schemii.schemii.ai.service import AiServiceError
-from schemii.schemii.console.raw_session import SqlCreate, get_execution, now
+from schemii.schemii.console.raw_session import (
+    SqlCreate,
+    download_status,
+    get_execution,
+    now,
+    upload_copy,
+)
 
 
-def chat_for(ai, actor, workspace, *, inspect_mode="ask"):
+def chat_for(ai, actor, workspace, *, inspect_mode="ask", modes=None):
     chat = ai.repository.create_chat(
         actor,
         workspace.id,
@@ -48,6 +55,7 @@ def chat_for(ai, actor, workspace, *, inspect_mode="ask"):
                 "console.inspect": inspect_mode,
                 "query.read": "ask",
                 "query.write": "ask",
+                **(modes or {}),
             },
         ),
     )
@@ -141,8 +149,8 @@ def change_source(case, change):
         assert change == "stable"
 
 
-def produce(case, *, raw=False, direct=False, sql="SELECT 7"):
-    chat, turn = chat_for(case.ai, case.owner, case.workspace)
+def produce(case, *, raw=False, direct=False, sql="SELECT 7", modes=None):
+    chat, turn = chat_for(case.ai, case.owner, case.workspace, modes=modes)
     if direct:
         source = save(
             case,
@@ -587,3 +595,252 @@ def test_raw_evidence_expires_with_its_receipt(case):
     assert retained.keys() == case.session["executions"].keys()
     assert args["executionId"] not in retained
     assert not any(retained.values())
+
+
+def revoke_peer(case):
+    with case.auth.store.transaction(write=True) as state:
+        role = state["roles"]["readers"]
+        peer = next(
+            g for g in role["connections"] if g["connection_id"] == case.secondary.id
+        )
+        role["connections"].remove(peer)
+
+    def restore():
+        with case.auth.store.transaction(write=True) as state:
+            state["roles"]["readers"]["connections"].append(peer)
+
+    return restore
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("plan", [False, True])
+def test_raw_denial_expires_only_the_affected_receipt_after_regrant(case, late, plan):
+    args = produce(
+        case,
+        raw=True,
+        sql="EXPLAIN SELECT 7" if plan else "SELECT 7",
+        modes={"query.explain": "ask"},
+    )
+    key = args["executionId"]
+    assert (key in case.session["plans"]) == plan
+    body = SqlCreate(sql="SELECT 88")
+    human = case.manager.reserve(case.session, body)
+    case.manager.run(case.session, human, body)
+    if late:
+        with pytest.raises(ApiProblem):
+            with case.manager.execution_receipt(case.session, key) as receipt:
+                assert receipt["results"]
+                restore = revoke_peer(case)
+    else:
+        restore = revoke_peer(case)
+        with pytest.raises(ApiProblem):
+            raw_http(case, args)
+    restore()
+    sent = list(case.session["raw"].sent)
+    with pytest.raises(ApiProblem) as expired:
+        raw_http(case, args)
+    assert expired.value.code == "console_execution_not_found"
+    assert all(
+        key not in case.session[k] for k in ("executions", "plans", "executionSources")
+    )
+    assert raw_http(case, dict(args, executionId=human["id"]))["results"]
+    assert case.session["raw"].sent == sent
+    assert not case.session["raw"].closed
+
+
+def test_source_outage_blocks_raw_disclosure_without_destroying_the_receipt(
+    case, monkeypatch
+):
+    from schemii.common.backends import BackendUnavailableError
+    from schemii.schemii.console import raw_session
+
+    args = produce(case, raw=True)
+    with monkeypatch.context() as changes:
+        changes.setattr(
+            raw_session,
+            "check_retained_sources",
+            Mock(side_effect=BackendUnavailableError()),
+        )
+        with pytest.raises(ApiProblem) as outage:
+            raw_http(case, args)
+        assert outage.value.status_code == 503
+    assert raw_http(case, args)["results"]
+
+
+def copy_ticket(case, direction):
+    action = "copy_" + direction
+    chat, turn = chat_for(
+        case.ai, case.owner, case.workspace, modes={"console." + action: "ask"}
+    )
+    source, _ = inventory(case.ai.services, case.owner, "list_connections")
+    sql = "COPY contributor_only " + (
+        "FROM STDIN" if direction == "upload" else "TO STDOUT"
+    )
+    proposal = save(
+        case,
+        chat,
+        turn,
+        "schemii_raw_console",
+        dict(
+            operation=action,
+            sessionId=case.session["id"],
+            expectedRevision=case.session["revision"],
+            sql=sql,
+        ),
+        {source},
+    )
+    receipt = execute(case, chat, proposal)
+    assert receipt.status == "succeeded"
+    ticket = case.session["tickets"][receipt.result_summary["ticketId"]]
+    case.manager.authorize_ticket(ticket)
+    return ticket
+
+
+def upload(case, ticket, write, *, finish=None):
+    from unittest.mock import MagicMock
+
+    cursor = MagicMock(statusmessage="COPY 1")
+    cursor.copy.return_value.__enter__.return_value.write.side_effect = write
+    cursor.copy.return_value.__exit__.side_effect = finish
+    case.session["raw"].cursor = lambda: cursor
+    case.request.app.state.auth = NS(enabled=False)
+
+    async def stream():
+        yield b"row\n"
+
+    case.request.stream = stream
+    return anyio.run(
+        upload_copy,
+        case.workspace.id,
+        case.session["id"],
+        ticket["id"],
+        case.request,
+        case.principal,
+    )
+
+
+@pytest.mark.parametrize("direction", ["download", "upload"])
+def test_assistant_copy_never_publishes_private_pending_sql(case, direction):
+    ticket = copy_ticket(case, direction)
+    if direction == "download":
+        case.session["raw"].copy_download = lambda sql: (row for row in [b"row\n"])
+        assert b"".join(case.manager.download(case.session, ticket)) == b"row\n"
+    else:
+        assert upload(case, ticket, lambda chunk: None)["status"] == "succeeded"
+    change_source(case, "grant")
+    with pytest.raises(ApiProblem) as denied:
+        case.manager.authorize_ticket(ticket)
+    assert denied.value.code == "ai_permission_changed"
+    chat, turn = chat_for(
+        case.ai, case.owner, case.workspace, modes={"console.list": "ask"}
+    )
+    listed = execute(
+        case, chat, save(case, chat, turn, "schemii_raw_console", {"operation": "list"})
+    )
+    assert listed.status == "succeeded"
+    for view in (case.manager.view(case.session), listed.result_summary["sessions"][0]):
+        assert view["transactionStatus"] == "intrans"
+        assert view["pendingStatements"][0]["status"] == "succeeded"
+        assert "contributor_only" not in str(view)
+    case.manager.close_session(case.session)
+
+
+def test_copy_status_withholds_revoked_diagnostic_and_does_not_revive(case):
+    ticket = copy_ticket(case, "download")
+    case.session["raw"].copy_download = Mock(
+        side_effect=ValueError("private diagnostic")
+    )
+    with pytest.raises(ValueError, match="private diagnostic"):
+        next(case.manager.download(case.session, ticket))
+
+    def status():
+        return download_status(
+            case.workspace.id,
+            case.session["id"],
+            ticket["id"],
+            case.request,
+            case.principal,
+        )
+
+    assert status()["errorMessage"] == "private diagnostic"
+    restore = revoke_peer(case)
+    with pytest.raises(ApiProblem) as denied:
+        status()
+    assert "private diagnostic" not in str(denied.value)
+    restore()
+    with pytest.raises(ApiProblem):
+        status()
+    assert not case.session["operation"].locked()
+
+
+def test_copy_upload_rechecks_before_disclosing_a_driver_failure(case):
+    ticket = copy_ticket(case, "upload")
+
+    def write(chunk):
+        change_source(case, "grant")
+        raise ValueError("private diagnostic")
+
+    with pytest.raises(ApiProblem) as denied:
+        upload(case, ticket, write)
+    assert "private diagnostic" not in str(denied.value)
+    assert ticket["status"] == "failed"
+    assert not case.session["operation"].locked()
+    assert "contributor_only" not in str(case.manager.view(case.session))
+
+
+def test_upload_finishing_after_access_loss_reports_only_confirmed_status(case):
+    ticket = copy_ticket(case, "upload")
+
+    def finish(*error):
+        assert not any(error)
+        change_source(case, "grant")
+
+    result = upload(case, ticket, lambda chunk: None, finish=finish)
+    assert result == {"id": ticket["id"], "status": "succeeded", "errorMessage": None}
+    assert not case.session["operation"].locked()
+    assert case.session["pendingStatements"][0]["status"] == "succeeded"
+    assert "contributor_only" not in str(case.manager.view(case.session))
+
+
+def test_denied_ticket_cannot_be_dispatched_after_regrant(case):
+    ticket = copy_ticket(case, "download")
+    restore = revoke_peer(case)
+    with pytest.raises(ApiProblem):
+        case.manager.download(case.session, ticket)
+    restore()
+    with pytest.raises(ApiProblem):
+        case.manager.download(case.session, ticket)
+    assert not case.session["raw"].sent
+    assert not case.session["operation"].locked()
+
+
+def test_receipt_cannot_be_returned_by_a_reader_that_overlapped_retirement(case):
+    args = produce(case, raw=True)
+    with pytest.raises(ApiProblem) as expired:
+        with case.manager.execution_receipt(case.session, args["executionId"]):
+            restore = revoke_peer(case)
+            with pytest.raises(ApiProblem):
+                raw_http(case, args)
+            restore()
+    assert expired.value.code == "console_execution_not_found"
+
+
+@pytest.mark.parametrize("direction", ["upload", "download"])
+def test_human_copy_preserves_pending_work_and_diagnostics(case, direction):
+    sql = "COPY ordinary " + ("FROM STDIN" if direction == "upload" else "TO STDOUT")
+    key = case.manager.ticket(case.session, SqlCreate(sql=sql), direction)["id"]
+    ticket = case.session["tickets"][key]
+    change_source(case, "grant")
+    if direction == "download":
+        case.session["raw"].copy_download = Mock(
+            side_effect=ValueError("human diagnostic")
+        )
+        with pytest.raises(ValueError, match="human diagnostic"):
+            next(case.manager.download(case.session, ticket))
+        status = download_status(
+            case.workspace.id, case.session["id"], key, case.request, case.principal
+        )
+        assert status["errorMessage"] == "human diagnostic"
+    else:
+        assert upload(case, ticket, lambda chunk: None)["command"] == "COPY 1"
+    assert sql in str(case.manager.view(case.session)["pendingStatements"])
