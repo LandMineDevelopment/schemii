@@ -15,6 +15,7 @@ import time
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.limit_events import LimitEventNotice
+from schemii.common.ai.models import AiChatCancellation
 from schemii.common.ai.pi import PiError
 from schemii.common.ai.targets import check_target, fingerprint
 from schemii.common.connections.routes import discovery_errors
@@ -531,10 +532,21 @@ class Conversations:
         if value["status"] == "working" and self.runtime: self.runtime.cancel(owner,value.get("turnId"))
         return self._activity(owner, scope, updated)
 
-    def cancel(self, owner, chat_id, scope=None):
+    def cancel(self, owner, chat_id, scope=None, *, condition: AiChatCancellation | None = None):
         self._get(owner,chat_id,scope)
+        expected = condition.expected_revision if condition else None
+
+        def stop(current):
+            # Check the review under the same store lock as the revision, before
+            # releasing any in-memory continuation or signalling a running turn.
+            if condition and condition.pending_id is not None:
+                if (current["status"] != "waiting_approval"
+                        or (current["pending"] or {}).get("id") != condition.pending_id):
+                    raise ApiProblem(409, "ai_approval_stale", "This approval is no longer pending.")
+            current.update(status="idle", pending=None, error=None)
+
         with self.lock:
-            value=self.store.update(owner,chat_id,lambda v:v.update(status="idle",pending=None,error=None))
+            value = self.store.update(owner, chat_id, stop, expected)
             self._release_turn(owner, chat_id, value.get("turnId"), "cancelled")
             self.continuations.pop((owner,chat_id),None)
         self._query_cancellation.cancel(owner, chat_id, value.get("turnId"))

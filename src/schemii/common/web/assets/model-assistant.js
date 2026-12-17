@@ -58,7 +58,7 @@ export function createProductAssistant({
   const input = element("textarea", { attrs: { rows: 3, placeholder: `Ask about this ${subjectLabel} or describe a change…`, "aria-label": `Message to ${title.toLowerCase()}` } });
   const send = createIconButton({ icon: "later", label: "Send", className: "primary" });
   send.type = "submit";
-  const cancel = button("Stop", () => void act("cancel", {}), "stop");
+  const cancel = button("Stop", () => void act("cancel", { pendingId: chat?.pending?.id }), "stop");
   const settingsButton = button("Assistant settings", () => void showSettings(), "settings");
   const permissionsCopy = el("strong", "No actions enabled");
   const permissions = element("button", { type: "button", className: "model-ai-permissions-summary", attrs: { "aria-label": "Assistant permissions" } }, [createIconElement("administration"), el("span", "Permissions"), permissionsCopy]);
@@ -288,7 +288,7 @@ export function createProductAssistant({
         decision("Approve batch", "approval", { pendingId: pending.id, approved: true }).classList.add("primary");
       } else {
         // Even rejection resumes the provider. Stop the turn without resuming it.
-        decision("Cancel review", "cancel", {});
+        decision("Cancel review", "cancel", { pendingId: pending.id });
       }
       card.append(decisions); content.push(card);
     }

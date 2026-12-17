@@ -1,10 +1,15 @@
-"""Provider authentication and availability contracts shared by products."""
+"""Provider and conversation contracts shared by products."""
 
 from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, field_validator
 
 from schemii.common.api.models import ApiModel
+
+
+class AiChatCancellation(ApiModel):
+    expected_revision: Annotated[int, Field(strict=True, ge=1)]
+    pending_id: str | None = Field(default=None, pattern=r"^approval_[0-9a-f]{32}$")
 
 
 class AiProviderAuthOption(ApiModel):

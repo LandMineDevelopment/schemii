@@ -96,15 +96,16 @@ const waiting = actions => ({ ...conversation("A"), status: "waiting_approval",
   pending: { id: "batch", actions, summary: actions.length ? undefined : "Details withheld" } });
 
 for (const [actions, label, endpoint, body] of [
-  [[], "Cancel review", "cancel", { expectedRevision: 1 }],
-  [[listModels, {}], "Cancel review", "cancel", { expectedRevision: 1 }],
+  [[], "Cancel review", "cancel", { pendingId: "batch", expectedRevision: 1 }],
+  [[listModels, {}], "Cancel review", "cancel", { pendingId: "batch", expectedRevision: 1 }],
+  [[listModels], "Stop", "cancel", { pendingId: "batch", expectedRevision: 1 }],
   [[listModels], "Reject batch", "approval", { pendingId: "batch", approved: false, expectedRevision: 1 }],
 ]) {
   test(`${label} sends one /${endpoint} request for ${actions.length} pending entries`, async t => {
     const decision = deferred();
     const f = await fixture(t, { chatRead: id => id === endpoint ? decision.promise : waiting(actions) });
     if (!actions.length) assert.match(f.document.body.querySelector(".model-ai-approval").textContent, /Details withheld/);
-    if (endpoint === "cancel") assert.ok(!f.button("Approve batch") && !f.button("Reject batch"));
+    if (label === "Cancel review") assert.ok(!f.button("Approve batch") && !f.button("Reject batch"));
     const control = f.button(label);
     assert.equal(control.disabled, false);
     control.onclick();
@@ -114,7 +115,7 @@ for (const [actions, label, endpoint, body] of [
     assert.deepEqual(f.requests.filter(request => request.method === "POST"),
       [{ path: "/test/ai/chats/chat-A/" + endpoint, method: "POST", body }]);
     decision.resolve({ ...conversation("A"), revision: 2 });
-    await until(() => !f.button(label));
+    await until(() => label === "Stop" ? f.button(label).hidden : !f.button(label));
   });
 }
 
