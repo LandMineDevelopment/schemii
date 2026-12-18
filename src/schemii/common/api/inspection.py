@@ -33,7 +33,7 @@ DEVELOPER_ROUTES_PATH = "/_developer/routes"
 _MAX_CALLS_PER_ROUTE = 24
 _MAX_DEPENDENCIES_PER_ROUTE = 24
 _MAX_MODELS_PER_ROLE = 32
-# The 237 routes through SQLite workspace support reference 737 direct objects.
+# The 237 routes with SQLite workspaces reach the previous 736-object limit.
 _MAX_OBJECTS = 768
 _MAX_ROUTES = 256
 _MAX_DOCSTRING_CHARACTERS = DEFAULT_DOCSTRING_LIMIT
