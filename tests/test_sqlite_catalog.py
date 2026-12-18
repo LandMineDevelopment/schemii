@@ -293,6 +293,13 @@ def test_empty_unresolved_and_native_names_are_distinct(publish):
             {"ambiguous": "CREATE VIEW ambiguous AS SELECT id FROM base JOIN other"},
         ),
         (
+            "CREATE TABLE other(id INTEGER);"
+            "CREATE VIEW joined AS SELECT * FROM base JOIN other USING(id);"
+            "DROP TABLE other;"
+            "CREATE TABLE other(label TEXT);",
+            {"joined": "CREATE VIEW joined AS SELECT * FROM base JOIN other USING(id)"},
+        ),
+        (
             'CREATE VIEW "A.loop" AS SELECT * FROM cycle;'
             'CREATE VIEW cycle AS SELECT * FROM "A.loop";'
             'CREATE VIEW outer_view AS SELECT * FROM "A.loop";',
@@ -303,7 +310,7 @@ def test_empty_unresolved_and_native_names_are_distinct(publish):
             },
         ),
     ],
-    ids=["ambiguous-after-alter", "nested-cycle"],
+    ids=["ambiguous-after-alter", "missing-using-column", "nested-cycle"],
 )
 def test_unresolvable_views_preserve_source_and_other_objects(
     publish, schema, definitions

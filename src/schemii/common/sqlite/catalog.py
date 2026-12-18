@@ -254,6 +254,10 @@ def _columns(
                         "unsafe use of ",
                     )
                 )
+                or (
+                    message.startswith("cannot join using column ")
+                    and message.endswith(" - column not present in both tables")
+                )
                 # SQLite names the cycle member even for a dependent view.
                 or (
                     message.startswith("view ")
