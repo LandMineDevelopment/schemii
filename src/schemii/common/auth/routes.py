@@ -4,7 +4,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import os
 
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -18,7 +18,7 @@ from schemii.common.metadata.models import get_current_principal
 from schemii.common.sqlite.http import SnapshotRequestBudget as SnapshotWriteBudget
 from schemii.common.sqlite.reader import ReadBudget
 from .service import (COOKIE, SESSION_SECONDS, PROVISIONER_ROLE_ID, PROVISION_CAPABILITY, SCHEMER_AUTHOR,
-                      DIRECT_ROLE_PREFIX, direct_role_id, grant_transaction, has_snapshots, password_matches, public_user,
+                      DIRECT_ROLE_PREFIX, account_grants, grant_transaction, has_snapshots, password_matches, public_user,
                       require_provisioner, role_rights)
 
 router = APIRouter(prefix='/api/v1')
@@ -71,20 +71,60 @@ class DashboardGrant(Input):
     can_drill: bool = False
 
 
+Capabilities = Annotated[
+    list[Literal['schemii:access','schemoo:access','schemer:access','schemer:author']], Field(max_length=4)
+]
+Connections = Annotated[list[ConnectionGrant], Field(max_length=1000)]
+Dashboards = Annotated[list[DashboardGrant], Field(max_length=1000)]
+MemberIds = Annotated[list[str], Field(max_length=1000)]
+
+
+class ExpectedAccess(Input):
+    capabilities: Capabilities
+    connections: Connections
+    dashboards: Dashboards
+
+
+class ExpectedRole(ExpectedAccess):
+    name: str = Field(min_length=1,max_length=128)
+    user_ids: MemberIds
+
+
+class ExpectedMembership(ExpectedAccess):
+    id: str
+    name: str = Field(min_length=1,max_length=128)
+
+
+ExpectedRoles = Annotated[list[ExpectedMembership], Field(max_length=1000)]
+
+
+class ExpectedAccount(Input):
+    display_name: str = Field(min_length=1,max_length=128)
+    is_admin: bool = Field(strict=True)
+    disabled: bool = Field(strict=True)
+    role_ids: MemberIds
+    direct_access: ExpectedAccess
+
+
 class RoleAccess(Input):
-    capabilities: list[Literal['schemii:access','schemoo:access','schemer:access','schemer:author']] = Field(default_factory=list,max_length=4)
-    connections: list[ConnectionGrant] = Field(default_factory=list,max_length=1000)
-    dashboards: list[DashboardGrant] = Field(default_factory=list,max_length=1000)
+    capabilities: Capabilities = Field(default_factory=list)
+    connections: Connections = Field(default_factory=list)
+    dashboards: Dashboards = Field(default_factory=list)
 
 
 class RoleInput(RoleAccess):
     name: str = Field(min_length=1,max_length=128)
-    user_ids: list[str] = Field(default_factory=list,max_length=1000)
+    user_ids: MemberIds = Field(default_factory=list)
+
+
+class RoleUpdate(RoleInput):
+    expected: ExpectedRole | None = None
 
 
 class AccountProvision(AccountCreate):
-    role_ids: list[str] = Field(default_factory=list,max_length=1000)
+    role_ids: MemberIds = Field(default_factory=list)
     direct_access: RoleAccess = Field(default_factory=RoleAccess)
+    expected_roles: ExpectedRoles | None = None
 
 
 class AccountUpdate(Input):
@@ -92,8 +132,10 @@ class AccountUpdate(Input):
     password: str | None = Field(default=None,min_length=12,max_length=256)
     is_admin: bool | None = None
     disabled: bool | None = None
-    role_ids: list[str] | None = Field(default=None,max_length=1000)
+    role_ids: MemberIds | None = None
     direct_access: RoleAccess | None = None
+    expected: ExpectedAccount | None = None
+    expected_roles: ExpectedRoles | None = None
 
 
 def auth(request): return request.app.state.auth
@@ -179,11 +221,7 @@ def accounts(request:Request,actor=Depends(admin)):
         result=[]
         for user in state['users'].values():
             memberships=[role for role in state['roles'].values() if user['id'] in role['user_ids']]
-            direct=state['roles'].get(direct_role_id(user['id']))
-            result.append({**public_user(user),
-                'role_ids':[role['id'] for role in memberships if role['id'] != PROVISIONER_ROLE_ID
-                            and not role['id'].startswith(DIRECT_ROLE_PREFIX)],
-                'direct_access':{key:direct[key] if direct else [] for key in ('capabilities','connections','dashboards')},
+            result.append({**public_user(user), **account_grants(state, user['id'], memberships),
                 'effective_capabilities':sorted({capability for role in memberships for capability in role['capabilities']})})
         return result
 
@@ -192,6 +230,8 @@ def accounts(request:Request,actor=Depends(admin)):
 def create_account(
     data: AccountProvision, request: Request, actor=Depends(admin), budget: SnapshotWriteBudget = None,
 ):
+    if 'expected_roles' in data.model_fields_set and data.expected_roles is None:
+        raise HTTPException(422, 'Expected roles cannot be null')
     with _validated_account(request, data, actor, budget=budget) as review:
         return auth(request).create_user(data, actor=actor, review=review)
 
@@ -201,7 +241,13 @@ def update_account(
     user_id: str, data: AccountUpdate, request: Request, actor=Depends(admin),
     budget: SnapshotWriteBudget = None,
 ):
-    if any(value is None for value in data.model_dump(exclude_unset=True).values()): raise HTTPException(422,'Account fields cannot be null')
+    if any(getattr(data, key) is None for key in data.model_fields_set): raise HTTPException(422,'Account fields cannot be null')
+    # A full-form disable can leave unchanged direct grants untouched even offline.
+    # The writer still compares the original access under the identity lock.
+    expected = data.expected
+    if (expected and not expected.disabled and data.disabled and data.direct_access is not None
+            and role_rights(data.direct_access.model_dump()) == role_rights(expected.direct_access.model_dump())):
+        data = data.model_copy(update={'direct_access': None})
     with _validated_account(request, data, actor, user_id, budget=budget) as review:
         return auth(request).update_user(user_id, data, actor, review=review)
 
@@ -247,7 +293,9 @@ def _validated_account(
         yield review
 
 
-def validate_access(request, access, actor, *, reduction=False, targets=None, budget=None):
+def _validate_access_fields(access):
+    members = access.get('user_ids', ())
+    if len(set(members)) != len(members): raise HTTPException(422,'Duplicate role members')
     if len(set(access['capabilities'])) != len(access['capabilities']): raise HTTPException(422,'Duplicate capabilities')
     if SCHEMER_AUTHOR in access['capabilities'] and 'schemer:access' not in access['capabilities']:
         raise HTTPException(422,'Schemer authoring requires Schemer access in the same role')
@@ -263,6 +311,17 @@ def validate_access(request, access, actor, *, reduction=False, targets=None, bu
     if any(g['allow_authoring'] for g in access['connections']) and not any(
             c in access['capabilities'] for c in ('schemii:access','schemoo:access',SCHEMER_AUTHOR)):
         raise HTTPException(422,'Using a managed connection in product tools requires Schemii, Schemoo, or Schemer editing access in the same role')
+    for grant in access['connections']:
+        if grant['owner_id'] != SCHEMII_CONNECTION_OWNER_ID:
+            raise HTTPException(422,'Only Schemii-owned connections can be shared through roles')
+        if is_snapshot_id(grant['connection_id']) and (
+            not grant['allow_authoring'] or 'schemii:access' not in access['capabilities']
+        ):
+            raise HTTPException(422, 'Snapshot grants require whole-dataset Schemii access in the same role')
+
+
+def validate_access(request, access, actor, *, reduction=False, targets=None, budget=None):
+    _validate_access_fields(access)
     if not access['connections'] and not access['dashboards']:
         return
     services = request.app.state.services
@@ -273,12 +332,6 @@ def validate_access(request, access, actor, *, reduction=False, targets=None, bu
         for grant in access['connections']:
             if budget:
                 budget.check()
-            if grant['owner_id'] != SCHEMII_CONNECTION_OWNER_ID:
-                raise HTTPException(422,'Only Schemii-owned connections can be shared through roles')
-            if is_snapshot_id(grant['connection_id']) and (
-                not grant['allow_authoring'] or 'schemii:access' not in access['capabilities']
-            ):
-                raise HTTPException(422, 'Snapshot grants require whole-dataset Schemii access in the same role')
             if is_snapshot_id(grant['connection_id']) and (reduction or grant['connection_id'] in targets):
                 continue
             binding = services.connections.check_managed_operation(
@@ -303,23 +356,46 @@ def validate_access(request, access, actor, *, reduction=False, targets=None, bu
                 raise HTTPException(422,'Report access must use the same database target as its model')
 
 
+def _matches_role(role, expected):
+    return (role is not None and role['name'] == expected.name
+            and role_rights(role) == role_rights(expected.model_dump()))
+
+
+def _check_expected_role(previous, expected):
+    if expected is not None and not _matches_role(previous, expected):
+        raise HTTPException(409, 'Role changed. Reload the role and try again.')
+
+
 def save_role(request, data, actor, role_id=None, *, budget=None):
     if role_id == PROVISIONER_ROLE_ID or (role_id and role_id.startswith(DIRECT_ROLE_PREFIX)):
         raise HTTPException(403,'Reserved application role cannot be edited')
-    role = data.model_dump()
+    expected = getattr(data, 'expected', None)
+    role = data.model_dump(exclude={'expected'})
     snapshots = has_snapshots(role)
     budget = (budget or ReadBudget.start()) if snapshots else None
+    if role_id and expected is not None and _matches_role(role, expected):
+        # A follow-up policy retry only needs to confirm the previously saved role.
+        # A read-only transaction neither republishes its grants nor writes an audit.
+        _validate_access_fields(role)
+        with discovery_errors(for_grant=True), auth(request).store.transaction() as state:
+            if budget:
+                budget.check()
+                require_provisioner(state, actor)
+            previous = state['roles'].get(role_id)
+            _check_expected_role(previous, expected)
+            return previous
     reduction = False
-    if role_id and snapshots:
+    if role_id and (snapshots or (expected and role['connections'])):
         with auth(request).store.transaction() as state:
             previous = state['roles'].get(role_id)
-            reduction = previous is not None and role_rights(role) < role_rights(previous)
+            _check_expected_role(previous, expected)
+            reduction = snapshots and previous is not None and role_rights(role) < role_rights(previous)
     with discovery_errors(for_grant=True), _grant_guard(request, budget):
         validate_access(request, role, actor, reduction=reduction, budget=budget)
-        if len(set(role['user_ids'])) != len(role['user_ids']): raise HTTPException(422,'Duplicate role members')
         with grant_transaction(auth(request).store, budget) as state:
             if snapshots:
                 require_provisioner(state, actor)
+            _check_expected_role(state['roles'].get(role_id), expected)
             if role_id is not None and role_id not in state['roles']: raise HTTPException(404,'Role not found')
             if reduction and not role_rights(role) < role_rights(state['roles'][role_id]):
                 raise HTTPException(409, 'Role access changed. Reload the role and try again.')
@@ -340,9 +416,11 @@ def create_role(
 
 @router.put('/admin/roles/{role_id}')
 def update_role(
-    role_id: str, data: RoleInput, request: Request, actor=Depends(admin),
+    role_id: str, data: RoleUpdate, request: Request, actor=Depends(admin),
     budget: SnapshotWriteBudget = None,
 ):
+    if 'expected' in data.model_fields_set and data.expected is None:
+        raise HTTPException(422, 'Expected role cannot be null')
     return save_role(request, data, actor, role_id, budget=budget)
 
 

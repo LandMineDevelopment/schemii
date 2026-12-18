@@ -245,6 +245,8 @@ test("snapshot data controls live in the read-only dialog without PostgreSQL or 
   const html = readFileSync("src/schemii/schemii/web/index.html", "utf8");
   const dialog = html.match(/<dialog [^>]*id="snapshot-dialog"[\s\S]*?<\/dialog>/)[0];
   assert.match(dialog, /SQLite · Read only/);
+  assert.match(dialog, /aria-labelledby="snapshot-title snapshot-generation"/);
+  assert.match(dialog, /<small>SQLite · Read only<span id="snapshot-generation"><\/span><\/small>/);
   assert.match(dialog, /snapshot-fit/);
   assert.match(dialog, /snapshot-explore/);
   assert.match(dialog, /id="snapshot-query"[^>]+aria-controls="snapshot-data" hidden/);

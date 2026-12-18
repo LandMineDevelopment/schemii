@@ -8,9 +8,9 @@ The [September 29 project audit](docs/audits/2026-09-29-project-audit.md) provid
 
 ## Scope
 
-Schemii is a local, self-hosted PostgreSQL design and analytics workbench made up of three connected products:
+Schemii is a local, self-hosted workbench for PostgreSQL design and analytics, with optional read-only access to [managed SQLite snapshots](docs/sqlite-snapshots.md). Three products share the same installation.
 
-- **Schemii** manages saved PostgreSQL connection profiles, editable schema designs, live catalog inspection, Console queries, and migration review.
+- **Schemii** manages saved PostgreSQL connection profiles, editable schema designs, live catalog inspection, Console queries, and migration review. Its SQLite workspaces let readers inspect a schema, save a diagram layout, browse rows, run a bounded `SELECT` and export results as CSV. SQLite snapshots do not support writes, migrations, models, dashboards or AI.
 - **Schemoo** defines durable semantic models over an explicit saved connection and schema, including relationships, derived fields, and required or optional model scopes.
 - **Schemer** turns a Schemoo model into saved dashboards. Dashboard authors select the model scopes they expose; report users can activate those optional filters, explore streamed results, and drill into contributing rows cached in their browser.
 
@@ -104,7 +104,8 @@ src/schemii/
 The application API authenticates users and applies role permissions:
 
 - `GET /api/v1/session` returns the authenticated principal. `/login`, `/account`, and `/admin` provide account setup, sign-in, password changes, and role management.
-- `/api/v1/connections` manages owner-owned profiles and lists role-managed profiles for the selected product; only the profile owner can edit or delete one.
+- `/api/v1/connections` manages personal PostgreSQL profiles and lists role-managed PostgreSQL profiles for the selected product. Only the profile owner can edit or delete one.
+- `/api/v1/admin/schemii-snapshots` manages SQLite registrations. `/api/v1/connections/snapshots` lists granted profiles and `/api/v1/schemii/snapshot-workspaces` manages personal SQLite diagrams.
 - `/api/v1/schemii/workspaces` manages each user's durable local and PostgreSQL-backed designs plus presentation preferences.
 - `POST /api/v1/schemii/workspaces/postgres` opens the user's existing design for one exact saved connection and namespace, or imports it once from a bounded PostgreSQL catalog snapshot when none exists.
 - `PATCH /api/v1/schemii/workspaces/{id}` renames the owner's saved workspace with a revision check, without renaming its PostgreSQL database/schema or changing its saved design.
@@ -185,11 +186,13 @@ identity; durable deployments containing accounts refuse unauthenticated startup
 
 Connection profiles, workspaces, desired designs, import provenance, creation-time target identities, and presentation preferences survive application rebuilds and restarts in the deployment's private PostgreSQL volume. Passwords are accepted only by write models, represented as `SecretStr`, authenticated-encrypted before entering metadata PostgreSQL, omitted from profiles and errors, and decrypted only while opening the selected target. The persistent encryption key lives outside PostgreSQL under `.schemii/secrets`; losing that key makes stored passwords unrecoverable.
 
-Each profile targets exactly one PostgreSQL host. TLS certificate and hostname verification (`verify-full`) is the default; weaker libpq SSL modes must be selected explicitly for environments that require them.
+Each PostgreSQL profile targets exactly one host. TLS certificate and hostname verification (`verify-full`) is the default; weaker libpq SSL modes must be selected explicitly for environments that require them.
 
-Both `internal-only` and authenticated `external` target modes admit connection profiles only when their normalized host is listed in the operator-owned `SCHEMII_ALLOWED_TARGET_HOSTS` setting. The list contains operator-approved host identities, not user-entered patterns or inferred address ranges, and is checked when a profile is created, updated, and every time its credential is resolved for use. The metadata PostgreSQL identity is denied independently. Deployments must therefore control DNS for each allowed alias; an alternate alias or literal address is rejected unless the operator explicitly adds it.
+Both `internal-only` and authenticated `external` target modes admit PostgreSQL connection profiles only when their normalized host is listed in the operator-owned `SCHEMII_ALLOWED_TARGET_HOSTS` setting. The list contains operator-approved host identities, not user-entered patterns or inferred address ranges, and is checked when a profile is created, updated, and every time its credential is resolved for use. The metadata PostgreSQL identity is denied independently. Deployments must therefore control DNS for each allowed alias; an alternate alias or literal address is rejected unless the operator explicitly adds it.
 
-A workspace is either a database-independent editable design or a new editable design imported from PostgreSQL. Targets cannot be attached, replaced, or detached after creation. A PostgreSQL import atomically records the catalog baseline, design revision, layout, provenance, and lossiness report, so existing local work cannot be overwritten. The saved connection's PostgreSQL grants—not a Schemii workspace mode—determine which database operations are permitted. Local designs can be exported as SQL for use outside Schemii. Database-backed workspaces inspect columns, constraints, relationships, indexes, triggers, functions, views, materialized views, enums, and domains from bounded PostgreSQL snapshots. Capabilities that remain planned are registered for review in the API map and return an explicit `501 planned_capability`.
+A design workspace starts with a database-independent editable design or a new editable design imported from PostgreSQL. Targets cannot be attached, replaced, or detached after creation. A PostgreSQL import atomically records the catalog baseline, design revision, layout, provenance, and lossiness report, so existing local work cannot be overwritten. The saved connection's PostgreSQL grants—not a Schemii workspace mode—determine which database operations are permitted. Local designs can be exported as SQL for use outside Schemii. PostgreSQL workspaces inspect columns, constraints, relationships, indexes, triggers, functions, views, materialized views, enums, and domains from bounded PostgreSQL snapshots. Capabilities that remain planned are registered for review in the API map and return an explicit `501 planned_capability`.
+
+A managed SQLite profile identifies one generation of an operator-provisioned dataset. Each reader's SQLite workspace saves the catalog and diagram layout in metadata. Live reads require access to that exact generation. See [Register a snapshot and grant access](docs/sqlite-snapshots.md#register-a-snapshot-and-grant-access).
 
 ## Schemii frontend
 
@@ -199,7 +202,7 @@ Shared frontend primitives used across product surfaces live in `src/schemii/com
 
 Promote a frontend implementation into the shared UI layer when multiple real page consumers need the same contract or when one central implementation is required for accessibility or interaction correctness. Keep page-specific code local rather than adding speculative variants. Schemii and Schemoo share the HTTP client, DOM helpers, graph viewport, and result grid directly through `#common/*` imports. HTML import maps resolve that alias to `/assets/common/`; the Node package imports map resolves it to the same source files for tests. The common frontend installer owns that asset mount, independently of product frontends. Do not add product-owned copies or compatibility wrappers for these primitives.
 
-Desired designs support durable schema authoring independently of a backing database. Database-backed designs can be reviewed and applied through server-authoritative migration plans with drift detection, explicit conflict resolution, durable execution recovery, and PostgreSQL-enforced permissions. General SQL execution and the workspace assistant use separate server-authoritative contracts. Example restoration and application shutdown are deliberately excluded from the rewrite API.
+Desired designs support durable schema authoring independently of a backing database. PostgreSQL-backed designs can be reviewed and applied through server-authoritative migration plans with drift detection, explicit conflict resolution, durable execution recovery, and PostgreSQL-enforced permissions. General SQL execution and the workspace assistant use separate server-authoritative contracts. Example restoration and application shutdown are deliberately excluded from the rewrite API.
 
 Migration review blocks edits that change an existing routine's name, kind, input
 argument types, or return type, and edits that rename a view or change its kind.
@@ -235,7 +238,7 @@ Runtime configuration is grouped at the top of `start.sh` and may also be suppli
 
 Non-secret administrator policy is loaded once at startup from the absolute path in `SCHEMII_CONFIG_FILE`; the local stack mounts [`dev/schemii.toml`](dev/schemii.toml). The file owns process connection admission, bounded catalog materialization, operation timeouts, Console statement/session/memory policy, query-history and saved-query retention, migration review/lease timing, and per-user metadata resource limits. Invalid, unknown, or internally conflicting settings fail startup instead of being silently ignored. These are Schemii safety ceilings; PostgreSQL permissions and stricter database-side limits remain authoritative.
 
-Query history stores only normalized SQL and its run timestamp. Result rows are never written to the metadata database or a Schemii filesystem spool; interactive pages stay transient and full CSV downloads stream from PostgreSQL. When a configured limit rejects an action or evicts a transient result session, Schemii returns an actionable error where a request is still active and writes a bounded `metadata.limit_events` record containing only the limit identity, configured and observed values, outcome, request identity, user/workspace context, and timestamp. SQL, credentials, parameters, and row data are deliberately absent from that journal.
+PostgreSQL Console query history stores only normalized SQL and its run timestamp. Result rows are never written to the metadata database or a Schemii filesystem spool. Interactive pages stay transient and full Console CSV downloads stream from PostgreSQL. [SQLite exports](docs/sqlite-snapshots.md#export-the-retained-rows) include only the retained rows. When a configured limit rejects an action or evicts a transient result session, Schemii returns an actionable error where a request is still active and writes a bounded `metadata.limit_events` record containing only the limit identity, configured and observed values, outcome, request identity, user/workspace context, and timestamp. SQL, credentials, parameters, and row data are deliberately absent from that journal.
 
 ## Workspace assistant
 

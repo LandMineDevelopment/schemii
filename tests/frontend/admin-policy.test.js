@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { policyChanges, policyRequest, scopeIdentity } from '../../src/schemii/common/web/assets/admin-policy.js';
+import { roleAiScopes } from '#common/admin-access.js';
+import { POOL } from '#common/admin-data.js';
 const policy = { path: 'shared-codex', product: 'schemii', connectionOwnerId: 'owner', connectionId: 'east', modelId: 'gpt-6-luna', reasoningEffort: 'default' };
 test('policy diffs preserve sibling model, reasoning and database access', () => {
   const sibling = {...policy,reasoningEffort:'high'};
@@ -28,4 +30,15 @@ test('role and Zen policy requests retain separate ownership and routes', () => 
   const zen = {path:'zen',product:'schemer',connectionOwnerId:'owner',connectionId:'east'};
   assert.equal(policyRequest(zen,'user','viewer').options.method,'PUT');
   assert.equal(policyRequest(zen,'user','viewer',true).url,'/api/v1/admin/ai/zen/grants');
+});
+
+test('whole-dataset SQLite grants never become AI scopes for any product', () => {
+  const access = {
+    capabilities: ['schemii:access', 'schemoo:access', 'schemer:access', 'schemer:author'],
+    connections: ['pg_a', 'sqlite_b'].map(connection_id => ({ connection_id, owner_id: POOL, allow_authoring: true })),
+    dashboards: [{ connection_owner_id: POOL, connection_id: 'sqlite_c' }],
+  };
+  assert.deepEqual(roleAiScopes(access).map(scope => [scope.product, scope.connectionId]), [
+    ['schemii', null], ['schemii', 'pg_a'], ['schemoo', 'pg_a'], ['schemer', 'pg_a'],
+  ]);
 });

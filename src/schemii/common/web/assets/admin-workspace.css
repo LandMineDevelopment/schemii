@@ -136,6 +136,14 @@
 .admin-ai-composer [role=status] { color: var(--muted); }
 
 /* Per-database access */
+.admin-database-actions { justify-content: flex-end; }
+.admin-snapshot-warning { margin-bottom: 16px; }
+.admin-snapshot-picker {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 14px; align-items: end;
+}
+.admin-snapshot-picker small { grid-column: 1 / -1; }
+.admin-snapshot-picker small:empty, .admin-snapshot-status:empty { display: none; }
+.admin-card .admin-record-list .account-row + .account-row { margin-top: 8px; }
 .admin-table-wrap { overflow: auto; }
 .admin-access-table { width: 100%; border-collapse: collapse; text-align: left; }
 .admin-access-table th, .admin-access-table td { padding: 12px; vertical-align: top; border-bottom: 1px solid var(--line); }
@@ -192,6 +200,10 @@
   .admin-page-heading { margin-bottom: 16px; gap: 10px; flex-wrap: wrap; }
   .admin-page-heading h2 { font-size: 23px; }
   .admin-page-heading p { font-size: 13px; }
+  .admin-database-actions { justify-content: flex-start; }
+  .admin-snapshot-picker { grid-template-columns: minmax(0, 1fr); }
+  .admin-snapshot-picker small { grid-row: 2; }
+  .admin-snapshot-picker .ui-button, .admin-database-actions .ui-button { min-height: 44px; }
   .admin-search { gap: 8px; }
   .admin-content > .admin-results > .admin-search { padding: 12px; }
   .admin-search:has(.admin-filter) > span { position: absolute; clip-path: inset(50%); }

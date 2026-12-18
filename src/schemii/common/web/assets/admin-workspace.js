@@ -1,10 +1,13 @@
 import { element as el } from './dom.js';
 import { currentAccount } from './accounts-session.js';
 import { loginUrl } from './login-return.js';
-import { POOL, createProviderAccess, readSection, readLegacyProfiles, readPolicies, rolesByUser } from './admin-data.js';
+import {
+  POOL, createProviderAccess, denied, isSnapshot, readSection, readLegacyProfiles, readPolicies,
+  readSnapshotInventory, rolesByUser, snapshotGrants, snapshotLabel,
+} from './admin-data.js';
 import { confirmAction } from './confirmation.js';
 import { button, icon } from './accounts-controls.js';
-import { directoryRow, editButton, editorTabs, paragraph, record, searchList, section } from './admin-components.js';
+import { directoryRow, editButton, editorTabs, paragraph, record, searchList } from './admin-components.js';
 import { directAccess } from './admin-access.js';
 
 const APPS = { 'schemii:access': 'Schemii', 'schemoo:access': 'Schemoo', 'schemer:access': 'Schemer viewer', 'schemer:author': 'Schemer author' };
@@ -140,11 +143,11 @@ export async function loadAdministration(main, account, updateNavigation) {
       status.textContent = 'Saving changes…';
       error.textContent = '';
       try {
-        await onSave();
-        await finish(returnTo, { users: 'User saved.', roles: 'Role saved.', databases: 'Database profile saved.' }[returnTo]);
+        const verify = await onSave();
+        await finish(returnTo, verify || { users: 'User saved.', roles: 'Role saved.', databases: 'Database profile saved.' }[returnTo]);
       } catch (e) {
         if (disposed) return;
-        if (e.status === 401) return leaveAdministration(401);
+        if (e.status === 401 || (e.status === 403 && returnTo !== 'databases')) return leaveAdministration(e.status);
         dirty = true;
         error.textContent = e.message;
         status.textContent = 'Save incomplete — review and retry';
@@ -184,7 +187,7 @@ export async function loadAdministration(main, account, updateNavigation) {
     const [tab, id, mode] = route.split('/');
     currentRoute = route;
     dirty = false;
-    message = result;
+    message = typeof result === 'string' ? result : '';
     for (const anchor of navigation.children) {
       if (anchor.dataset.section === tab) anchor.setAttribute('aria-current', 'page');
       else anchor.removeAttribute('aria-current');
@@ -195,30 +198,33 @@ export async function loadAdministration(main, account, updateNavigation) {
       const [data, module] = await Promise.all([
         readSection(tab, id, mode, signal),
         tab === 'ai' ? import('./admin-providers.js')
+          : tab === 'databases' && id === 'snapshots' ? import('./admin-snapshots.js')
           : id && tab === 'databases' ? import('./admin-databases.js')
           : id && (tab === 'users' || tab === 'roles') ? import('./admin-subjects.js') : null,
         navigationStale && refreshAccess(),
       ]);
       if (signal.aborted) return;
+      if (typeof result === 'function') message = result(data);
       const { users, roles, managed } = data;
       const totals = { users: users?.length, roles: roles?.length, databases: managed?.connections.length };
       for (const anchor of navigation.children) {
         const total = totals[anchor.dataset.section];
         if (total == null) continue;
         anchor.querySelector('span')?.remove();
-        anchor.append(el('span', { text: total }));
+        anchor.append(el('span', { text: anchor.dataset.section === 'databases' ? `${total} PG` : total }));
       }
       await show(tab, id, mode, data, module, signal);
     } catch (error) {
       if (signal.aborted) return;
       controller.abort();
       if (error.status === 401 || error.status === 403) return leaveAdministration(error.status);
-      page(`${name} unavailable`, error.message, button('Try again', () => render(route, result), false, 'refresh'));
+      message = '';
+      page(`${name} unavailable`, error.message, button('Try again', () => render(route), false, 'refresh'));
     }
   }
 
   async function show(tab, id, mode, data, module, signal) {
-    const { users = [], roles = [], managed, resources, profile } = data;
+    const { users = [], roles = [], managed, resources, profile, snapshots } = data;
     const connections = managed?.connections || [];
     const profiles = new Map();
     const key = (owner, id) => JSON.stringify([owner, id]);
@@ -238,22 +244,62 @@ export async function loadAdministration(main, account, updateNavigation) {
     }
     const dbName = grant => {
       const { connection_id: id, owner_id: owner } = grant;
+      if (owner === POOL && isSnapshot(id)) {
+        const snapshot = snapshots?.profiles.get(id);
+        return snapshot ? `SQLite · ${snapshotLabel(snapshot)} · ${snapshot.status} · read-only`
+          : `SQLite · unavailable profile · …${id.slice(-8)}`;
+      }
       const profile = profiles.get(key(owner, id));
       if (profile) return `${profile.name || profile.database}${owner !== POOL ? ' · inactive personal profile' : ''}`;
       return `Unavailable ${owner === POOL ? 'managed' : 'private'} profile · …${(id || '').slice(-6)}`;
     };
     const roleSummary = role => `${appNames(role) || 'No apps'} · ${role.connections.map(dbName).join(', ') || 'No database'}`;
-    const context = { users, roles, resources, body, page, editor, go, dbName, roleSummary, appNames,
+    const context = { users, roles, resources, snapshots, body, page, editor, go, dbName, roleSummary, appNames,
+      reload: () => discard(() => render(currentRoute)),
+      leaveAdministration,
+      async loadSnapshots() {
+        try {
+          return await readSnapshotInventory(signal);
+        } catch (error) {
+          if (signal.aborted) return;
+          if (denied(error)) return leaveAdministration(error.status);
+          throw error;
+        }
+      },
+      async saveSnapshot(confirmation, operation) {
+        if (signal.aborted || saving) return;
+        let result, attempted = false;
+        await confirmAction({ ...confirmation, onConfirm: async () => {
+          if (signal.aborted) return;
+          attempted = saving = true;
+          try {
+            result = await operation();
+          } catch (error) {
+            if (denied(error)) return leaveAdministration(error.status);
+            throw new Error(`${error.message} Close to refresh and review the saved profiles.`);
+          } finally {
+            saving = false;
+          }
+        } });
+        if (signal.aborted || !attempted) return;
+        if (result) await finish(result.route, result.message);
+        else await render(currentRoute);
+      },
       readPolicies: () => readPolicies(signal, providerAccess),
       signal, actor: account.user.id, refreshAccess, removed: (...args) => !signal.aborted && finish(...args) };
     const unavailable = () => page('Record unavailable', 'Choose another record or reload the list.', button('Reload', () => render(currentRoute)));
     if (id && (tab === 'users' || tab === 'roles')) {
       if (subject === undefined) return unavailable();
-      const selected = resources.connections.find(c => c.ownership === 'schemii' && encodeURIComponent(c.id) === mode);
+      const access = tab === 'users' ? directAccess(subject) : subject;
+      // A failed profile lookup must still let a grant holder revoke by ID.
+      const selected = isSnapshot(mode)
+        ? snapshots?.profiles.get(mode) || (snapshotGrants(access).some(g => g.connection_id === mode) && { id: mode })
+        : resources.connections.find(c => c.ownership === 'schemii' && encodeURIComponent(c.id) === mode);
       if (mode && mode !== 'members' && !selected) return unavailable();
       return module.editSubject(context, tab === 'users' ? 'user' : 'role', subject, selected, mode === 'members' ? mode : null);
     }
     if (tab === 'databases' && id) {
+      if (id === 'snapshots') return module.snapshotPage(context, mode);
       const { editConnection, databasePage } = module.databaseWorkspace(context);
       if (id === 'new') return editConnection();
       const connection = profile || connections.find(c => encodeURIComponent(c.id) === id);
@@ -270,7 +316,12 @@ export async function loadAdministration(main, account, updateNavigation) {
         action: editButton(role.name, () => go(`roles/${encodeURIComponent(role.id)}`)),
       })), 'No roles yet. Create a role to share permissions with a team.'));
     } else if (tab === 'databases') {
-      page('Databases', 'Manage access to installation-owned PostgreSQL profiles.', button('Add database profile', () => go('databases/new'), true, 'add'));
+      page('Databases', 'Manage PostgreSQL logins here or open read-only SQLite snapshots.', el('div', {
+        className: 'account-actions admin-database-actions',
+      }, [
+        button('SQLite snapshots', () => go('databases/snapshots'), false, 'database'),
+        button('Add PostgreSQL profile', () => go('databases/new'), true, 'add'),
+      ]));
       const roleCounts = new Map();
       for (const role of roles) {
         for (const grant of role.connections) {
@@ -279,10 +330,10 @@ export async function loadAdministration(main, account, updateNavigation) {
       }
       body.append(searchList('databases', connections.map(c => directoryRow({
         name: c.name, subtitle: `${c.database} · ${c.username}@${c.host}`, glyph: 'database',
-        detail: count(roleCounts.get(c.id) || 0, 'role'),
+        detail: `PostgreSQL · ${count(roleCounts.get(c.id) || 0, 'role')}`,
         status: c.credentialStored ? 'Credential stored' : 'Credential missing', warning: !c.credentialStored,
         action: button('Manage access', () => go(`databases/${encodeURIComponent(c.id)}`)),
-      })), 'No database profiles yet. Add an existing PostgreSQL login to share it with users.'));
+      })), 'No PostgreSQL profiles yet. Add an existing login to share it with users.'));
     } else if (tab === 'ai') {
       page('AI Connections', 'Connect a provider here, then grant access through a user or role. App and database permissions still apply.');
       body.append(module.providerPanels(signal, providerAccess));

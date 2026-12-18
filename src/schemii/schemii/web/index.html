@@ -382,11 +382,14 @@
       </div>
     </dialog>
 
-    <dialog class="ui-dialog" id="snapshot-dialog" aria-labelledby="snapshot-title">
+    <dialog class="ui-dialog" id="snapshot-dialog" aria-labelledby="snapshot-title snapshot-generation">
       <div class="ui-dialog__shell">
         <header class="ui-dialog__head">
           <button class="ui-icon-button" id="snapshot-back" type="button" data-ui-icon="earlier" aria-label="Back to snapshots" hidden></button>
-          <div><small>SQLite · Read only</small><h2 id="snapshot-title">Snapshots</h2></div>
+          <div>
+            <small>SQLite · Read only<span id="snapshot-generation"></span></small>
+            <h2 id="snapshot-title">Snapshots</h2>
+          </div>
           <button class="ui-icon-button" id="snapshot-reload" type="button" data-ui-icon="refresh" aria-label="Reload snapshots"></button>
           <button class="ui-icon-button" id="snapshot-close" type="button" data-ui-icon="close" aria-label="Close snapshots"></button>
         </header>

@@ -4,8 +4,10 @@ A normal `./start.sh` launch keeps PostgreSQL metadata and target behavior uncha
 Use `--sqlite-snapshots` **on each start or rebuild** that should expose the
 selected instance's approved snapshots. Provisioning and mounting grant no user
 access. A managed read grant covers the **whole dataset**. Only provision data
-suitable for that scope. The launcher provides no upload, live-file, SQL console
-or database-editing workflow.
+suitable for that scope. Readers use a saved diagram in Schemii to query the
+copy. They cannot upload a file, connect to a live database file or change the
+schema or data. Migrations, Schemoo models, Schemer dashboards and AI are
+unavailable for SQLite.
 
 ## Prepare a trusted copy
 
@@ -68,6 +70,81 @@ limits and authorizer on a pinned read-only connection and runs
 probe stops the launch.
 Resolve the reported prerequisite and keep the previous deployment intact.
 Wait for successful launcher health checks before relying on the new state.
+
+## Register a snapshot and grant access
+
+1. As an administrator, open **Databases** → **SQLite snapshots**. Under
+   **Approved dataset**, match the label and generation to the operator's
+   listing. Choose **Register snapshot**, then **Register**. The profile
+   needs no path or password. For an existing profile, choose **Manage access**.
+2. Choose **Test connection** to confirm read-only access to that generation.
+   If the test fails, check the mount and use **Refresh** before sharing.
+3. Choose a role or user under **Grant access through**, then **Review access**.
+   You can also choose **Create role**. In the role's **Permissions** or the
+   user's **Access**, enable **Schemii — schema design and SQL**. Under
+   **SQLite snapshots**, check **Read** for the intended generation.
+4. Review **Members** before choosing **Save role**. Every member gets read
+   access to the whole dataset. For direct access, choose **Save user**.
+
+Keep both permissions in the **same role** or give both directly to the user.
+Permissions split across roles or between role and direct grants do not combine.
+
+## Open a diagram and read rows
+
+In Schemii, open **Workspaces** → **SQLite snapshots**. If that option or the
+profile is missing, ask the administrator to check the generation's availability
+and both permissions. Under **Available profiles**, check the generation and
+choose **Inspect** to read the `main` schema and create or reuse your diagram.
+Move cards and choose **Save layout**.
+
+Under **Saved diagrams**, **Open** loads the saved catalog and layout even
+when the mount is disabled, provided you still have access. No rows are saved.
+**Compare** checks the schema against the original generation without changing
+the diagram. If the schema changed, inspect again to save a separate diagram.
+
+Live reads require access to that exact generation on the current mount.
+
+- In **Explorer**, select an eligible table and choose **Browse rows**. You
+  may see only part of the table. Without a stable key, row order can change
+  on reload.
+- In **Query**, enter one supported `SELECT` (up to 8 KiB of UTF-8) and
+  choose **Run**. Try `SELECT * FROM "orders" LIMIT 50` with your table
+  name. Use **Cancel** to stop a read. Leaving the diagram discards the draft.
+
+Results are limited to 1,000 rows and 1 MiB including column names. If a query
+exceeds either limit, select fewer columns or lower the `LIMIT`. Pages show
+up to 50 rows. Results expire within two minutes. Paging does not extend the
+time shown by **Expires at**. Use **Run** or **Reload rows** to read again.
+
+## Export the retained rows
+
+**Export CSV** includes the header and all retained rows across pages. If the
+file exceeds 4 MiB, run a smaller query. The UTF-8 file uses commas, CRLF line
+endings and double quotes around every field. Embedded quotes are doubled.
+After parsing the CSV, `\N` means NULL and `\x` introduces the full BLOB in
+lowercase hex.
+
+In text, backslashes double and NUL becomes `\0`. The exporter prefixes
+formula-like text and text starting with a tab, newline or apostrophe with
+one apostrophe. It also prefixes text cells matching the numeric output
+format, including `Infinity` and `NaN`. Text `42` becomes `'42` while the
+number `42` stays `42`. Remove exactly one leading apostrophe from escaped
+text before decoding backslashes.
+
+## Revoke access or remove a profile
+
+Disabling the mount or retiring a generation leaves saved grants in place.
+Use **Manage access** → **Edit role** or **Edit user**, clear the generation's
+**Read** checkbox and save. Check every direct and role grant. Clearing a role
+grant affects all members. You can still revoke access while a generation is
+unavailable. Save revocations separately and grant access only to available
+generations. If access changed while editing, reopen the record and review
+the current grants before saving.
+
+After revocation, a reader who still has Schemii access can delete the
+**Access revoked** entry but cannot open it. Before using **Remove profile**,
+revoke all grants and have each owner delete their diagrams for that profile
+with **Delete diagram**. The operator's copy stays intact.
 
 ## Refresh or retire
 

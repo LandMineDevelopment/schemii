@@ -53,10 +53,14 @@ function storedValue(key) {
 
 function storeValue(key, value) {
   try {
-    if (value === null) globalThis.sessionStorage?.removeItem(key);
-    else globalThis.sessionStorage?.setItem(key, value);
+    const storage = globalThis.sessionStorage;
+    if (!storage) return false;
+    if (value === null) storage.removeItem(key);
+    else storage.setItem(key, value);
+    return true;
   } catch {
     // Browser storage is a convenience; transaction authority remains server-side.
+    return false;
   }
 }
 
@@ -123,6 +127,7 @@ export function createSqlConsole({
   onPaneRequest = null,
   onCommit = null,
   initialDraft = null,
+  getRequestedWorkspaceId = () => null,
 }) {
   const supportsWrite = Boolean(
     writeModeToggleButton && transactionStatus && commitButton && rollbackButton,
@@ -144,7 +149,9 @@ export function createSqlConsole({
   let libraryLoading = false;
   let libraryError = null;
   let libraryBusy = false;
+  let saveReview = null;
   let starterHydrationPending = false;
+  const pendingQueryIds = new Set();
   let generation = 0;
   let cancelPoll = null;
   let busy = false;
@@ -400,10 +407,9 @@ export function createSqlConsole({
   }
 
   let mode = "managed_read";
-  let pendingInitialDraft = typeof initialDraft === "string" && initialDraft.trim()
-    ? initialDraft
-    : null;
-  let hasPendingUnscopedDraft = false;
+  const unsavedDrafts = new Map();
+  let unassignedQueries = [];
+  let unassignedActiveId = null;
 
   function workspace() {
     const current = getWorkspace();
@@ -431,27 +437,186 @@ export function createSqlConsole({
   function flushDraft() {
     if (draftTimer !== null) persistQueries();
   }
-  globalThis.addEventListener?.("pagehide", flushDraft);
+  globalThis.addEventListener?.("pagehide", event => {
+    flushDraft();
+    if (queryTabs && !workspaceId && !event.persisted) leaveUnassignedEditor();
+  });
   document.addEventListener?.("visibilitychange", () => { if (document.hidden) flushDraft(); });
+
+  // Only keep an in-memory copy when session storage is unavailable or full.
+  // As in session storage, never retain result or transaction handles here.
+  function readDrafts(key) {
+    return unsavedDrafts.has(key) ? unsavedDrafts.get(key) : storedValue(key);
+  }
+
+  function serializeDrafts(items, activeId) {
+    return items?.length ? JSON.stringify({
+      activeQueryId: activeId,
+      queries: items.map(({ id, name, sql }) => ({ id, name, sql })),
+    }) : null;
+  }
+
+  function writeDrafts(key, items, activeId) {
+    const value = serializeDrafts(items, activeId);
+    const stored = storeValue(key, value);
+    if (stored) unsavedDrafts.delete(key);
+    else {
+      if (value && !unsavedDrafts.size) {
+        showToast("Browser storage is full or unavailable. Recent tab changes may be lost on reload. Copy important SQL first.", { error: true });
+      }
+      unsavedDrafts.set(key, value);
+    }
+    return stored;
+  }
 
   function persistQueries() {
     if (draftTimer !== null) clearTimeout(draftTimer);
     draftTimer = null;
     if (!workspaceId || !queryTabs) return;
-    const serializable = queries.map(({ id, name, sql }) => ({ id, name, sql }));
-    storeValue(consoleStorageKey(workspaceId, "queries"), JSON.stringify({ activeQueryId, queries: serializable }));
+    starterHydrationPending = false;
+    const key = consoleStorageKey(workspaceId, "queries");
+    const wasUnsaved = unsavedDrafts.has(key);
+    const stored = writeDrafts(key, queries, activeQueryId);
+    if (pendingQueryIds.size) {
+      const pendingKey = consoleStorageKey(workspaceId, "pending");
+      const before = stored ? null : storedValue(pendingKey);
+      if (!stored) syncExistingDrafts(key);
+      const remaining = stored ? [] : queries.filter(query => pendingQueryIds.has(query.id));
+      if (!remaining.length) pendingQueryIds.clear();
+      if (!writeDrafts(pendingKey, remaining, activeQueryId) && remaining.length) {
+        storePendingSubset(pendingKey, remaining, restoredDrafts(before));
+      }
+      // A smaller pending copy can free enough space for the entire workspace,
+      // including edits that no longer fit in the pending copy. Retry once.
+      if (before && (storedValue(pendingKey)?.length ?? 0) < before.length) {
+        if (writeDrafts(key, queries, activeQueryId)) {
+          pendingQueryIds.clear();
+          if (remaining.length) writeDrafts(pendingKey, [], activeQueryId);
+        } else if (remaining.length) syncExistingDrafts(key);
+      }
+    }
+    if (wasUnsaved !== unsavedDrafts.has(key)) updateEditor();
   }
 
-  function loadBrowserWorkspace(nextWorkspaceId, fallbackDraft = "") {
+  // A PostgreSQL workspace has a fixed target. Its revision can change on
+  // rename, so use its ID for both pending and open tabs across reloads.
+  function restoredDrafts(stored) {
+    if (!stored) return null;
+    const restored = restoreQueries(stored, "");
+    // An explicitly cleared tab is valid. Ignore only a generated placeholder.
+    return restored.starterHydrationPending ? null : restored;
+  }
+
+  function syncExistingDrafts(key) {
+    // The same quota failure can hide edits to tabs that already fit before
+    // the link arrived. Update just those tabs, keeping the full set in memory.
+    const stored = storedValue(key);
+    const previous = restoredDrafts(stored);
+    if (!previous) return;
+    const ids = new Set(previous.queries.map(query => query.id));
+    const existing = queries.filter(query => ids.has(query.id));
+    const current = serializeDrafts(existing, ids.has(activeQueryId) ? activeQueryId : previous.activeQueryId);
+    if (current !== stored) storeValue(key, current);
+  }
+
+  function storePendingSubset(key, remaining, previous) {
+    // Protect surviving drafts that already fit. Give their growing edits
+    // priority over new links. The complete set stays in unsavedDrafts.
+    const prior = new Map(previous?.queries.map(query => [query.id, query]));
+    const retained = [], growing = [], added = [];
+    for (const [index, { id, name, sql }] of remaining.entries()) {
+      const old = prior.get(id);
+      const draft = { id, name: old?.name ?? name, sql };
+      const item = { ...draft, index, size: JSON.stringify(draft).length };
+      if (!old) added.push(item);
+      else if (sql === old.sql || JSON.stringify(sql).length <= JSON.stringify(old.sql).length) retained.push(item);
+      else growing.push(item);
+    }
+
+    // Only a storage write can tell us what fits. Try smaller records first
+    // with logarithmically many writes, serializing each subset in tab order.
+    function save(items) {
+      items.sort((left, right) => left.index - right.index);
+      return storeValue(key, serializeDrafts(items, activeQueryId));
+    }
+    let saved = false;
+    for (const candidates of [growing, added]) {
+      candidates.sort((left, right) => left.size - right.size);
+      let low = 0, high = candidates.length;
+      while (low < high) {
+        const count = Math.ceil((low + high) / 2);
+        if (save(retained.concat(candidates.slice(0, count)))) {
+          low = count;
+          saved = true;
+        } else high = count - 1;
+      }
+      retained.push(...candidates.slice(0, low));
+    }
+    if (!saved) save(retained);
+  }
+
+  function queueQuery(destination, query) {
+    const key = consoleStorageKey(destination, "pending");
+    const pending = restoredDrafts(readDrafts(key))?.queries ?? [];
+    writeDrafts(key, [...pending, query], query.id);
+  }
+
+  function receiveLinkedDraft(link) {
+    if (!queryTabs || !link?.workspaceId || !link.sql?.trim()) return;
+    const query = createQuery("Linked query", link.sql);
+    queueQuery(link.workspaceId, query);
+    if (workspace()?.id !== link.workspaceId) return;
+    pendingQueryIds.add(query.id);
+    captureDraft();
+    query.name = tabName(queries, query.name);
+    queries.push(query);
+    if (busy || operationActive() || saveDialog?.open) {
+      persistQueries();
+      renderQueryTabs();
+    } else openQueryInEditor(query);
+  }
+
+  // Keep work typed during startup separate from the incoming link. An edit
+  // without a requested destination belongs to the no-workspace editor.
+  function leaveUnassignedEditor() {
+    unassignedQueries = [];
+    unassignedActiveId = activeQueryId;
+    for (const query of queries) {
+      if (!query.sql.trim()) continue;
+      if (query.requestedWorkspaceId) queueQuery(query.requestedWorkspaceId, query);
+      else unassignedQueries.push(query);
+    }
+  }
+
+  function loadBrowserWorkspace(nextWorkspaceId) {
     ({ queries, activeQueryId, starterHydrationPending } = restoreQueries(
-      storedValue(consoleStorageKey(nextWorkspaceId, "queries")), fallbackDraft,
+      readDrafts(consoleStorageKey(nextWorkspaceId, "queries")),
+      storedValue(consoleStorageKey(nextWorkspaceId, "draft")) ?? "",
     ));
+    pendingQueryIds.clear();
+    const incoming = restoredDrafts(readDrafts(consoleStorageKey(nextWorkspaceId, "pending")));
+    if (incoming) {
+      // Only the generated, empty starter placeholder is disposable.
+      if (starterHydrationPending) queries = [];
+      starterHydrationPending = false;
+      for (const query of incoming.queries) {
+        pendingQueryIds.add(query.id);
+        // The previous visit may have persisted the tab but failed to clear
+        // its pending entry. Keep the user's newer edits in that case.
+        if (queries.some(item => item.id === query.id)) continue;
+        query.name = tabName(queries, query.name);
+        queries.push(query);
+        if (query.id === incoming.activeQueryId) activeQueryId = query.id;
+      }
+    }
     historyItems = [];
     savedQueryItems = [];
     libraryLoading = false;
     libraryError = null;
     draft.value = activeQuery()?.sql || "";
-    persistQueries();
+    // Do not turn a temporary placeholder into a restored tab if the user
+    // switches workspaces or reloads while starter discovery is in flight.
+    if (!starterHydrationPending) persistQueries();
     renderQueryTabs();
     renderQueryDrawer();
     void refreshLibrary(nextWorkspaceId, generation);
@@ -471,7 +636,7 @@ export function createSqlConsole({
     const starters = savedQueryItems
       .filter(item => item.starter)
       .sort((left, right) => left.name.localeCompare(right.name));
-    if (!starters.length) return;
+    if (!starters.length) return persistQueries();
     queries = starters.map(item => createQuery(item.name, item.sql));
     activeQueryId = queries[0].id;
     draft.value = queries[0].sql;
@@ -482,9 +647,17 @@ export function createSqlConsole({
   }
 
   function captureDraft() {
-    if (!workspaceId) return;
-    const query = activeQuery();
+    let query = activeQuery();
+    if (!workspaceId && queryTabs && !query && draft.value.trim()) {
+      query = createQuery(nextQueryName());
+      queries.push(query);
+      activeQueryId = query.id;
+      renderQueryTabs();
+    }
     if (query) {
+      if (!workspaceId && queryTabs && !query.sql.trim()) {
+        query.requestedWorkspaceId = getRequestedWorkspaceId();
+      }
       query.sql = draft.value;
       query.selection = [draft.selectionStart, draft.selectionEnd, draft.selectionDirection];
       query.scrollTop = draft.scrollTop;
@@ -493,10 +666,10 @@ export function createSqlConsole({
   }
 
   function persistDraft() {
-    if (!workspaceId) return;
     captureDraft();
+    // The table inspector owns a transient editor. Writing it under the
+    // legacy single-draft key would seed the main console on first load.
     if (queryTabs) persistQueries();
-    else storeValue(consoleStorageKey(workspaceId, "draft"), draft.value || null);
   }
 
   function stopPolling() {
@@ -604,12 +777,16 @@ export function createSqlConsole({
 
     if (active) {
       editorStatus.textContent = `${operationExecutionId ? "Fetching / exporting" : execution.status === "reserved" ? "Queued" : "Running"} · ${mode === "explicit" ? (transactionOpen(transaction) ? "transaction" : "write session") : "read-only"}`;
+    } else if (!workspaceId && queryTabs && hasText && !activeQuery()?.requestedWorkspaceId) {
+      editorStatus.textContent = "No workspace selected. Copy this draft to use it in a workspace.";
     } else if (!available(current)) {
       editorStatus.textContent = "A database-backed workspace is required to run SQL.";
     } else if (transaction?.transactionStatus === "inerror") {
       editorStatus.textContent = "PostgreSQL aborted this transaction. Run ROLLBACK or recover with ROLLBACK TO SAVEPOINT.";
     } else if (mode === "explicit" && transactionOpen(transaction)) {
       editorStatus.textContent = "Changes are uncommitted. Typed transaction commands and the buttons act on this same session.";
+    } else if (queryTabs && unsavedDrafts.has(consoleStorageKey(workspaceId, "queries"))) {
+      editorStatus.textContent = "Tab changes may be lost. Copy your SQL before reloading.";
     } else {
       editorStatus.textContent = draft.selectionStart !== draft.selectionEnd
         ? "Run uses the selected text" : "Run uses the statement at the cursor";
@@ -617,6 +794,7 @@ export function createSqlConsole({
   }
 
   function updateControls() {
+    if (saveReview && !currentSaveReview(saveReview)) dismissSaveReview();
     updateEditor();
     const current = workspace();
     const active = operationActive();
@@ -1411,6 +1589,7 @@ export function createSqlConsole({
 
   function syncWorkspace(current) {
     const nextId = current?.id || null;
+    if (nextId && nextId !== getWorkspace()?.id) return;
     if (nextId !== workspaceId) {
       flushDraft();
       toggleQueryDrawer(false);
@@ -1425,29 +1604,15 @@ export function createSqlConsole({
         ? consoleIdForWorkspace(nextId)
         : newConsoleId();
       if (queryTabs) {
-        const usePendingUnscopedDraft = nextId && hasPendingUnscopedDraft;
-        const initialWorkspaceDraft = usePendingUnscopedDraft
-          ? draft.value
-          : pendingInitialDraft;
-        const fallbackDraft = nextId
-          ? initialWorkspaceDraft ?? storedValue(consoleStorageKey(nextId, "draft")) ?? ""
-          : "";
-        if (nextId) loadBrowserWorkspace(nextId, fallbackDraft);
+        if (!previousWorkspaceId) leaveUnassignedEditor();
+        if (nextId) loadBrowserWorkspace(nextId);
         else {
           starterHydrationPending = false;
-          queries = [];
-          activeQueryId = null;
-          draft.value = "";
+          queries = unassignedQueries;
+          activeQueryId = queries.find(query => query.id === unassignedActiveId)?.id ?? queries[0]?.id ?? null;
+          draft.value = activeQuery()?.sql ?? "";
           renderQueryTabs();
           renderQueryDrawer();
-        }
-        if (nextId && initialWorkspaceDraft !== null) {
-          const query = activeQuery();
-          if (query) query.sql = initialWorkspaceDraft;
-          draft.value = initialWorkspaceDraft;
-          persistQueries();
-          if (usePendingUnscopedDraft) hasPendingUnscopedDraft = false;
-          else pendingInitialDraft = null;
         }
       } else {
         queries = nextId
@@ -1472,7 +1637,10 @@ export function createSqlConsole({
   }
 
   function clearDraft() {
-    if (!draft.value) return false;
+    if (!draft.value) {
+      if (starterHydrationPending) persistQueries();
+      return false;
+    }
     draft.value = "";
     persistDraft();
     updateControls();
@@ -1497,35 +1665,52 @@ export function createSqlConsole({
     }
   }
 
+  function currentSaveReview(review) {
+    return review && review === saveReview && saveDialog.open
+      && review.workspaceId === workspace()?.id && review.generation === generation
+      && review.query === activeQuery() && review.sql === draft.value;
+  }
+
+  function dismissSaveReview() {
+    saveReview = null;
+    if (saveDialog?.open) saveDialog.close();
+  }
+
   function openSaveDialog() {
-    if (!saveDialog || !draft.value.trim()) return;
-    saveName.value = activeQuery()?.name || "Query";
+    const query = activeQuery();
+    if (!saveDialog || !available() || !query || !draft.value.trim() || busy || operationActive()) return;
+    const review = { workspaceId, generation, query, sql: draft.value, saving: false };
+    saveReview = review;
+    saveName.value = query.name;
     saveDialog.showModal();
-    requestAnimationFrame(() => { saveName.focus(); saveName.select(); });
+    requestAnimationFrame(() => {
+      if (!currentSaveReview(review)) return;
+      saveName.focus();
+      saveName.select();
+    });
   }
 
   async function saveCurrentQuery(event) {
     event?.preventDefault();
+    const review = saveReview;
+    if (!currentSaveReview(review)) return dismissSaveReview();
     const name = saveName?.value.trim();
-    const sql = draft.value.trim();
-    if (!workspaceId || !name || !sql || libraryBusy) return;
-    const savingWorkspace = workspaceId;
-    libraryBusy = true;
+    if (!name || libraryBusy || review.saving) return;
+    review.saving = true;
     try {
-      const saved = await api.createConsoleSavedQuery(savingWorkspace, {
+      const saved = await api.createConsoleSavedQuery(review.workspaceId, {
         name: name.slice(0, 80),
-        sql,
+        sql: review.sql.trim(),
       });
-      if (workspaceId !== savingWorkspace) return;
+      if (!currentSaveReview(review)) return;
       savedQueryItems = [saved, ...savedQueryItems.filter(item => item.id !== saved.id)];
-      saveDialog?.close();
+      dismissSaveReview();
       toggleQueryDrawer(true);
       showToast("Query saved in Schemii metadata.");
     } catch (error) {
-      onError(error);
+      if (currentSaveReview(review)) onError(error);
     } finally {
-      libraryBusy = false;
-      renderQueryDrawer();
+      review.saving = false;
     }
   }
 
@@ -1553,11 +1738,17 @@ export function createSqlConsole({
 
   explainButton.addEventListener("click", () => void run(false, false));
   analyzeButton.addEventListener("click", () => {
+    const reviewedQuery = activeQuery(), reviewedSql = selectedSource(), reviewedMode = mode;
     if (typeof confirm === "function") confirm({
       title: "Run & Analyze", message: mode === "explicit"
         ? "Execute the selected statement in your current PostgreSQL session to measure its plan? ANALYZE executes writes too, using the session's transaction state."
         : "Execute the full selected read-only statement to measure its PostgreSQL plan? This can take as long as the query itself. The analysis uses a fresh read-only snapshot.",
-      label: "Run & Analyze", tone: "primary", callback: () => run(false, true),
+      label: "Run & Analyze", tone: "primary", callback: () => {
+        if (activeQuery() !== reviewedQuery || selectedSource() !== reviewedSql || mode !== reviewedMode) {
+          return showToast("The query or SQL mode changed. Review it before running Analyze.");
+        }
+        return run(false, true);
+      },
     });
     else void run(false, true);
   });
@@ -1579,27 +1770,32 @@ export function createSqlConsole({
     if (event.key === "Escape") { event.preventDefault(); dismissDrawer(); }
   });
   saveQueryButton?.addEventListener("click", openSaveDialog);
+  saveDialog?.addEventListener("close", () => { if (!saveDialog.open) saveReview = null; });
   saveForm?.addEventListener("submit", event => void saveCurrentQuery(event));
   results.tabIndex = 0;
   for (const eventName of ["select", "selectionchange"]) {
     draft.addEventListener(eventName, updateEditor);
   }
   draft.addEventListener("input", event => {
-    updateEditor(event);
-    if (!workspaceId) hasPendingUnscopedDraft = true;
+    if (saveReview) dismissSaveReview();
+    starterHydrationPending = false;
+    if (!workspaceId) captureDraft();
     else if (queryTabs) {
       activeQuery().sql = draft.value;
       draftTimer ??= setTimeout(flushDraft, 250);
     } else persistDraft();
+    updateEditor(event);
   });
   draft.addEventListener("keydown", event => {
     if (event.isComposing || event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
     event.preventDefault();
     void run(event.shiftKey);
   });
+  receiveLinkedDraft(initialDraft);
   updateControls();
 
   return Object.freeze({
+    receiveLinkedDraft,
     syncWorkspace,
     clearDraft,
     setDraft,

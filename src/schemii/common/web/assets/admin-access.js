@@ -1,7 +1,8 @@
 import { element as el } from './dom.js';
-import { POOL } from './admin-data.js';
 import { scopeIdentity } from './admin-policy.js';
-import { check, label } from './accounts-controls.js';
+import { button, check, label } from './accounts-controls.js';
+import { searchList, section } from './admin-components.js';
+import { POOL, isSnapshot, snapshotGrants, snapshotLabel } from './admin-data.js';
 
 const AI_PRODUCTS = [
   ['schemii', 'Schemii'],
@@ -14,31 +15,9 @@ const ACCESS_CAPABILITIES = [
   ['schemer:access', 'Schemer — view granted dashboards'],
   ['schemer:author', 'Schemer — create and edit dashboards'],
 ];
-// The server reserves this prefix even when the snapshot registry is disabled.
-export const isSnapshotId = id => id?.startsWith('sqlite_');
-export const isSnapshotGrant = grant => grant.owner_id === POOL && isSnapshotId(grant.connection_id);
-
 export function directAccess(user) {
   return user?.direct_access || { capabilities: [], connections: [], dashboards: [] };
 }
-
-// The editor uses inventory order. Match the rights in each grant independently of row order.
-export function sameAccess(saved, draft) {
-  function sameItems(before, after, key) {
-    if (before.length !== after.length) return false;
-    const remaining = new Set(before.map(key));
-    return after.every(item => remaining.delete(key(item)));
-  }
-  return sameItems(saved.capabilities, draft.capabilities, id => id) &&
-    sameItems(saved.connections, draft.connections, grant => JSON.stringify([
-      grant.owner_id, grant.connection_id, grant.allow_authoring ?? false,
-    ])) &&
-    sameItems(saved.dashboards, draft.dashboards, grant => JSON.stringify([
-      grant.owner_id, grant.dashboard_id, grant.connection_owner_id, grant.connection_id,
-      grant.can_export ?? false, grant.can_drill ?? false,
-    ]));
-}
-
 // A collapsed native select cannot wrap a long option label.
 export function wrappingChoice(caption, select) {
   const value = el('span', { attrs: { 'aria-hidden': 'true' } });
@@ -46,24 +25,108 @@ export function wrappingChoice(caption, select) {
   select.addEventListener('change', sync);
   return { node: label(caption, el('span', { className: 'admin-choice' }, [select, value])), sync };
 }
-export function accessEditor(access, resources, { selectedConnection = null } = {}) {
+export const snapshotHelp = 'Enable Schemii in the same role or direct access set. Each checked snapshot grants read-only access to the whole dataset. Changes, models, dashboards and AI are unavailable for snapshots.';
+
+function snapshotEditor(current, { snapshots, selectedConnection, loadSnapshots, reload }) {
+  const saved = new Map(snapshotGrants(current).map(grant => [grant.connection_id, grant]));
+  const card = section('SQLite snapshots', snapshotHelp);
+  if (saved.size) card.append(el('p', {
+    text: `${saved.size} SQLite snapshot${saved.size === 1 ? '' : 's'} saved. Grants stay unchanged unless you clear or add a selection.`,
+  }));
+  const list = el('div', { className: 'account-list' });
+  const status = el('p', { className: 'admin-snapshot-status', attrs: { role: 'status', tabindex: '-1' } });
+  const choose = button('Choose SQLite snapshots', async () => {
+    choose.disabled = true;
+    status.textContent = 'Checking snapshots…';
+    try {
+      const inventory = await loadSnapshots();
+      if (!inventory) return;
+      show(inventory);
+      if (document.activeElement === document.body || document.activeElement === choose) status.focus();
+    } catch (error) {
+      status.textContent = error.message;
+      choose.disabled = false;
+    }
+  });
+  card.append(status, list, choose);
+  let items = [];
+  function show(inventory) {
+    // A failed inventory must never turn an existing grant into a deletion.
+    const ids = new Set([...saved.keys(), ...inventory.profiles.keys()]);
+    items = [...ids].map(id => {
+      const profile = inventory.profiles.get(id);
+      const grant = saved.get(id);
+      const name = profile ? snapshotLabel(profile) : `Unavailable profile · …${id.slice(-8)}`;
+      const choice = check(`Read ${name}`, !!grant);
+      choice.input.disabled = !grant && !profile?.available;
+      const details = [profile?.status || 'Status unknown', grant && 'Clear to revoke on save'];
+      const hint = el('small', { text: details.filter(Boolean).join(' · ') });
+      const node = el('div', { className: 'account-grant' }, [choice.node, hint]);
+      return { id, profile, grant, node, hint, input: choice.input };
+    });
+    items.sort((a, b) => Number(b.id === selectedConnection?.id) - Number(a.id === selectedConnection?.id));
+    const selected = items.find(item => item.id === selectedConnection?.id);
+    if (selected) selected.node.prepend(el('strong', { text: 'Review this snapshot' }));
+    const rows = items.map(item => item.node);
+    list.replaceChildren(...(rows.length > 5 ? [searchList('snapshots', rows)] : rows));
+    status.textContent = inventory.warnings.join(' ') || (items.length
+      ? 'Only checked profiles are shared.' : 'No snapshots registered. Choose SQLite snapshots in Databases to register one.');
+    choose.hidden = !inventory.warnings.length;
+    choose.disabled = false;
+    choose.textContent = 'Retry snapshot inventory';
+    if (snapshots || items.length) choose.onclick = reload;
+  }
+  if (snapshots) show(snapshots);
+  else if (saved.size) show({ profiles: new Map(), warnings: ['Refresh to check saved snapshots.'] });
+  function invalidate() {
+    status.textContent = 'Availability changed. Reload to review the current snapshots. Ask the operator to restore unavailable datasets or clear their grants here to revoke access.';
+    for (const item of items) {
+      item.hint.textContent = item.grant ? 'Status unknown · Clear to revoke on save' : 'Refresh required';
+      if (item.grant) continue;
+      item.profile = null;
+      item.input.disabled = !item.input.checked;
+      item.input.onchange = () => { item.input.disabled = !item.input.checked; };
+    }
+    choose.hidden = false;
+    choose.textContent = 'Reload editor';
+    choose.onclick = reload;
+  }
+  function values(capabilities) {
+    return items.filter(item => item.input.checked).map(({ profile, id, grant }) => {
+      if (!capabilities.includes('schemii:access')) {
+        throw new Error('Keep Schemii access enabled in the same role or direct access set, or clear the SQLite grants to revoke them.');
+      }
+      if (grant && grant.allow_authoring !== true) {
+        throw new Error('This SQLite grant is invalid. Clear it to revoke access or review it through the admin API.');
+      }
+      if (grant) return grant;
+      if (!profile?.available) throw new Error('Refresh and select an available SQLite generation.');
+      // The API calls permission to use a database in app tools allow_authoring.
+      // For SQLite this authorizes only whole-dataset reads.
+      return { connection_id: id, owner_id: POOL, allow_authoring: true };
+    });
+  }
+  return { card, values, invalidate };
+}
+
+export function accessEditor(access, resources, options = {}) {
+  const { selectedConnection } = options;
   const current = access || { capabilities: [], connections: [], dashboards: [] };
+  const snapshots = snapshotEditor(current, options);
   const capabilities = ACCESS_CAPABILITIES.map(([id, label]) => ({
     id,
     ...check(label, current.capabilities.includes(id)),
   }));
   // Saves replace the entire grant set, but /admin/resources only lists PostgreSQL.
-  const managed = resources.connections.filter(
-    connection => connection.ownership === 'schemii' && !isSnapshotId(connection.id),
-  );
+  const managed = resources.connections.filter(c => c.ownership === 'schemii' && !isSnapshot(c.id));
   const key = (owner, id) => JSON.stringify([owner, id]);
   const byProfile = new Map(current.connections.map(grant => [key(grant.owner_id, grant.connection_id), grant]));
   const byDashboard = new Map(current.dashboards.map(grant => [key(grant.owner_id, grant.dashboard_id), grant]));
   const profileIndex = new Map(managed.map((connection, i) => [key(connection.owner_id, connection.id), i]));
-  const unlisted = current.connections.filter(grant =>
-    grant.owner_id === POOL && !profileIndex.has(key(grant.owner_id, grant.connection_id)),
+  const missingProfile = current.connections.some(grant =>
+    grant.owner_id === POOL && !isSnapshot(grant.connection_id) && !profileIndex.has(key(grant.owner_id, grant.connection_id)),
   );
-  const snapshots = unlisted.filter(isSnapshotGrant);
+  const dashboardKeys = new Set(resources.dashboards.map(dashboard => key(dashboard.owner_id, dashboard.id)));
   const profiles = managed.map((connection) => {
     const grant = byProfile.get(key(connection.owner_id, connection.id));
     const preselected = !access && selectedConnection?.id === connection.id;
@@ -84,9 +147,8 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
     };
   });
   const dashboards = resources.dashboards.map((dashboard) => {
-    const saved = byDashboard.get(key(dashboard.owner_id, dashboard.id));
-    const index = saved && profileIndex.get(key(saved.connection_owner_id, saved.connection_id));
-    const grant = index === undefined ? null : saved;
+    const grant = byDashboard.get(key(dashboard.owner_id, dashboard.id));
+    const index = grant && profileIndex.get(key(grant.connection_owner_id, grant.connection_id));
     const enabled = check(dashboard.name || dashboard.id, !!grant);
     const exp = check('Allow export', grant?.can_export),
       drill = check('Allow drill-through', grant?.can_drill);
@@ -101,7 +163,7 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
           text: `Schemii-owned · ${connection.name || connection.id}`, attrs: { value: String(i) },
         })),
       );
-      if (grant) select.value = String(index);
+      if (index !== undefined) select.value = String(index);
       connectionField.sync();
     }
     if (grant) populate();
@@ -128,16 +190,17 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
     const chosenCapabilities = capabilities
       .filter((capability) => capability.input.checked)
       .map((capability) => capability.id);
-    if (snapshots.length && !chosenCapabilities.includes('schemii:access')) {
-      throw new Error('Keep Schemii access enabled here or remove the SQLite grants through the admin API first.');
-    }
-    if (snapshots.length && snapshots.length !== unlisted.length) {
+    if (missingProfile) {
       throw new Error('A saved PostgreSQL profile is missing. Reload the editor or review the grants through the admin API.');
     }
-    if (snapshots.some(grant => grant.allow_authoring !== true) ||
-        current.dashboards.some(grant => isSnapshotId(grant.connection_id))) {
-      throw new Error('This editor cannot preserve these SQLite permissions. Review them through the admin API before saving.');
+    if (current.dashboards.some(grant => isSnapshot(grant.connection_id))) {
+      throw new Error('A dashboard cannot use a SQLite snapshot. Review the binding through the admin API before saving.');
     }
+    if (byProfile.size !== current.connections.length || byDashboard.size !== current.dashboards.length ||
+        [...byDashboard.keys()].some(key => !dashboardKeys.has(key))) {
+      throw new Error('Some saved grants are missing or duplicated. Reload the editor or review them through the admin API.');
+    }
+    const chosenSnapshots = snapshots.values(chosenCapabilities);
     if (chosenCapabilities.includes('schemer:author') && !chosenCapabilities.includes('schemer:access')) {
       throw new Error('Schemer editing requires Schemer access in the same access set.');
     }
@@ -167,14 +230,14 @@ export function accessEditor(access, resources, { selectedConnection = null } = 
     }
     return {
       capabilities: chosenCapabilities,
-      connections: profiles
-        .filter((profile) => profile.input.checked)
-        .map((profile) => ({
+      connections: [
+        ...profiles.filter(profile => profile.input.checked).map(profile => ({
           connection_id: profile.connection.id,
           owner_id: profile.connection.owner_id,
           allow_authoring: profile.authoring.input.checked,
-        }))
-        .concat(snapshots),
+        })),
+        ...chosenSnapshots,
+      ],
       dashboards: chosenDashboards,
     };
   }
@@ -184,7 +247,7 @@ export function roleAiScopes(role) {
   if (!role) return [];
   const scopes = new Map();
   const add = (product, connectionOwnerId, connectionId) => {
-    if (isSnapshotId(connectionId)) return;
+    if (isSnapshot(connectionId)) return;
     const scope = { product, connectionOwnerId, connectionId };
     scopes.set(scopeIdentity(scope), scope);
   };
