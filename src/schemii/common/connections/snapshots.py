@@ -88,7 +88,7 @@ def authorized_snapshot(
     select: Callable[[], tuple[TargetBinding, ResolvedManagedSnapshot]],
     budget: ReadBudget,
 ) -> Iterator[AuthorizedSnapshot]:
-    """Bind only a discovery operation. The reader checks grants again at admission."""
+    """Bind one operation. The reader checks grants again at admission."""
     from schemii.common.sqlite.adapter import SQLiteAdapter, SnapshotRuntime
 
     selected, target = select()

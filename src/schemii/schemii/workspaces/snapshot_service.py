@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -232,10 +232,26 @@ class SnapshotWorkspaceService:
                 raise TargetChangedError()
             return self._document(saved)
 
-    def _load(self, workspace_id: str) -> tuple[SnapshotWorkspace, SQLiteCatalog]:
-        saved = self.store.get_snapshot(
-            self.actor, workspace_id, authorize=self.authorize
-        )
+    def load_catalog(
+        self,
+        workspace_id: str,
+        *,
+        observe: Callable[[TargetBinding], None] | None = None,
+    ) -> tuple[SnapshotWorkspace, SQLiteCatalog]:
+        """Load only the owner's original, validated document under its saved grant."""
+
+        def authorize(binding: TargetBinding) -> None:
+            # Associate a pending read with its saved target before a grant
+            # lookup can wait or fail. Observation never replaces authorization.
+            if observe is not None and valid_snapshot_binding(self.actor, binding):
+                observe(binding)
+            self.authorize(binding)
+
+        saved = self.store.get_snapshot(self.actor, workspace_id, authorize=authorize)
+        if saved.id != workspace_id or not valid_snapshot_binding(
+            self.actor, saved.binding
+        ):
+            raise WorkspaceNotFoundError("Snapshot workspace was not found")
         catalog = _validated_catalog(
             saved.binding, saved.catalog_json, saved.fingerprint
         )
@@ -263,11 +279,11 @@ class SnapshotWorkspaceService:
         return document
 
     def get(self, workspace_id: str) -> str:
-        return self._document(*self._load(workspace_id))
+        return self._document(*self.load_catalog(workspace_id))
 
     def layout(self, workspace_id: str, request: SnapshotLayoutUpdate) -> str:
         # Validate the immutable source before mutating even presentation state.
-        saved, catalog = self._load(workspace_id)
+        saved, catalog = self.load_catalog(workspace_id)
         updated = self.store.update_snapshot_layout(
             self.actor, workspace_id, request, authorize=self.authorize
         )
@@ -281,7 +297,7 @@ class SnapshotWorkspaceService:
 
     def compare(self, workspace_id: str, budget: ReadBudget) -> SnapshotComparison:
         budget.check()
-        saved, _ = self._load(workspace_id)
+        saved, _ = self.load_catalog(workspace_id)
         budget.check()
         state: Literal["retired", "unavailable"] = "unavailable"
         try:

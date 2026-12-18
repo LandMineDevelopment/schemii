@@ -18,11 +18,19 @@ def _lock_identity(cursor):
 class AuthStore:
     def __init__(self, connection_factory=None):
         self.factory = connection_factory
+        self.on_grant_change = None
         self.lock = RLock()
         self.state = {"users": {}, "sessions": {}, "roles": {}, "attempts": {}, "audit": []}
         self.user_ids_by_name = {}
         self._role_ids_by_user = None
         self._expiry_after = {"auth_sessions": "", "auth_login_attempts": ""}
+
+    def _grant_change(self, before, after):
+        if self.on_grant_change is None:
+            return None
+        if before["roles"] == after["roles"] and before["users"] == after["users"]:
+            return None
+        return self.on_grant_change(before, after)
 
     @contextmanager
     def transaction(self, write=False):
@@ -38,9 +46,12 @@ class AuthStore:
                     for key, role in state["roles"].items():
                         for member in role["user_ids"]:
                             memberships.setdefault(member, []).append(key)
+                    committed = self._grant_change(self.state, state)
                     self.user_ids_by_name = users
                     self._role_ids_by_user = memberships
                     self.state = state
+                    if committed:
+                        committed()
             return
         with self.factory() as connection:
             with connection.cursor() as cursor:
@@ -116,6 +127,11 @@ class AuthStore:
                                            (role['id'],*[grant[column] for column in columns]))
                 for audit in state['audit']:
                     cursor.execute('INSERT INTO metadata.auth_audit(actor_id,action,target_id) VALUES(%s,%s,%s)',audit)
+                # The identity writer still owns the advisory lock here. The
+                # previous grants are committed; the replacement can roll back.
+                committed = self._grant_change(before, state)
+        if committed:
+            committed()
 
     @contextmanager
     def session_writer(self):

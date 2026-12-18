@@ -181,6 +181,17 @@ class AuthService:
         if self.enabled and not self.setup_token and self.setup_required():
             raise ValueError('First account requires SCHEMII_SETUP_TOKEN_FILE')
 
+    def watch_snapshot_grants(self, on_change):
+        # Reuse the same-role check without another checkout or a file probe.
+        def grants(state, actors):
+            snapshot = _AuthReadSnapshot(self.enabled, state)
+            return {actor: snapshot.authorized_connection_ids(actor, 'schemii') for actor in actors}
+
+        def changed(before, after):
+            return on_change(lambda actors: grants(before, actors), lambda actors: grants(after, actors))
+
+        self.store.on_grant_change = changed
+
     def setup_required(self):
         if self.store.factory:
             return not self.store.query("SELECT 1 FROM metadata.auth_accounts LIMIT 1")

@@ -1,0 +1,190 @@
+"""Format private, immutable SnapshotReader results without a database handle.
+
+Names are labels only. Both pages and CSV preserve column positions, including
+duplicate aliases. The caller checks ownership and expiry before delivery.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+import csv
+import math
+import re
+
+from schemii.common.sqlite.policy import Row, Scalar, _LIMITS, size
+from schemii.common.sqlite.reader import ReadResult, SnapshotReadError, _MAX_ROWS
+
+PAGE_LIMIT = 100
+CSV_LIMIT = 4 * 1024 * 1024
+_PREVIEW_BYTES = 32
+_Check = Callable[[], None]
+# Negative signs already receive formula protection. Match unsigned decimal
+# and exponent forms without parsing, rounding or normalizing the original text.
+_NUMERIC_TEXT = re.compile(
+    r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|Infinity|NaN"
+)
+
+
+class _Payload(dict[str, object]):
+    def __repr__(self) -> str:
+        return "<private snapshot data>"
+
+
+class _CSV(bytes):
+    def __repr__(self) -> str:
+        return "<private snapshot CSV>"
+
+    __str__ = __repr__
+
+
+def _validate(value: Scalar) -> None:
+    try:
+        if size(value) > _LIMITS["LENGTH"]:
+            raise SnapshotReadError("snapshot_limit")
+    except UnicodeError:
+        raise SnapshotReadError("snapshot_invalid") from None
+    if type(value) is int and not -(2**63) <= value < 2**63:
+        raise SnapshotReadError("snapshot_invalid")
+
+
+def _columns(result: ReadResult, check: _Check) -> tuple[str, ...]:
+    check()
+    if (
+        type(result) is not ReadResult
+        or type(result.rows) is not tuple
+        or type(result.columns) is not tuple
+        or not result.columns
+    ):
+        raise SnapshotReadError("snapshot_invalid")
+    if len(result.rows) > _MAX_ROWS or len(result.columns) > _LIMITS["COLUMN"]:
+        raise SnapshotReadError("snapshot_limit")
+    for name in result.columns:
+        check()
+        if type(name) is not str:
+            raise SnapshotReadError("snapshot_invalid")
+        _validate(name)
+    return result.columns
+
+
+def _values(row: Row, width: int, check: _Check) -> Iterator[Scalar]:
+    if type(row) is not tuple or len(row) != width:
+        raise SnapshotReadError("snapshot_invalid")
+    for value in row:
+        check()
+        _validate(value)
+        yield value
+
+
+def _real(value: float) -> str:
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "Infinity" if value > 0 else "-Infinity"
+    return repr(value)
+
+
+def _cell(value: Scalar) -> _Payload:
+    if value is None:
+        return _Payload(storage_class="null", value=None)
+    if type(value) is bytes:
+        return _Payload(
+            storage_class="blob",
+            preview_hex=value[:_PREVIEW_BYTES].hex(),
+            byte_length=len(value),
+            truncated=len(value) > _PREVIEW_BYTES,
+        )
+    if type(value) is int:
+        return _Payload(storage_class="integer", value=str(value))
+    if type(value) is float:
+        return _Payload(storage_class="real", value=_real(value))
+    return _Payload(storage_class="text", value=value)
+
+
+def format_page(
+    result: ReadResult, *, offset: int, limit: int, check: _Check
+) -> dict[str, object]:
+    """Return a positional JSON page. Counts and has_more cover retained rows only."""
+    columns = _columns(result, check)
+    total = len(result.rows)
+    if (
+        type(offset) is not int
+        or not 0 <= offset <= total
+        or type(limit) is not int
+        or not 1 <= limit <= PAGE_LIMIT
+    ):
+        raise SnapshotReadError("snapshot_invalid")
+    rows = [
+        [_cell(value) for value in _values(row, len(columns), check)]
+        for row in result.rows[offset : offset + limit]
+    ]
+    check()
+    return _Payload(
+        columns=list(columns),
+        rows=rows,
+        offset=offset,
+        limit=limit,
+        total_rows=total,
+        has_more=offset + len(rows) < total,
+    )
+
+
+def _text(value: str) -> str:
+    # Protect formulas even behind leading whitespace, BOMs and controls.
+    start = value.lstrip()
+    protect = value.startswith(("'", "\t", "\r", "\n")) or (
+        start and (not start[0].isprintable() or start[0] in "=+-@＝＋－＠")
+    )
+    escaped = value.replace("\\", "\\\\").replace("\0", "\\0")
+    return "'" + escaped if protect else escaped
+
+
+def _field(value: Scalar) -> str:
+    if value is None:
+        return "\\N"
+    if type(value) is bytes:
+        return "\\x" + value.hex()
+    if type(value) is str:
+        if _NUMERIC_TEXT.fullmatch(value):
+            return "'" + value
+        return _text(value)
+    if type(value) is float:
+        return _real(value)
+    return str(value)
+
+
+class _Buffer:
+    """csv.writer sends one complete record to write at a time."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.data = bytearray()
+
+    def write(self, record: str) -> None:
+        encoded = record.encode("utf-8")
+        if len(self.data) + len(encoded) > self.limit:
+            raise SnapshotReadError("snapshot_limit")
+        self.data.extend(encoded)
+
+
+def format_csv(
+    result: ReadResult, *, check: _Check, max_bytes: int = CSV_LIMIT
+) -> bytes:
+    r"""Encode all retained rows or raise. UTF-8, comma, CRLF, all fields quoted.
+
+    Quotes double. NULL is \N and BLOB is \x followed by full lowercase hex.
+    In text (including headers), backslashes double and NUL becomes \0.
+    Prefix a single quote to formula-like text, leading tabs/newlines and
+    literal leading single quotes. Also prefix text cells that look like
+    emitted numbers (including Infinity and NaN). Remove exactly one leading
+    quote to recover escaped text. Numeric fields never receive that prefix.
+    """
+    if type(max_bytes) is not int or not 1 <= max_bytes <= CSV_LIMIT:
+        raise SnapshotReadError("snapshot_invalid")
+    columns = _columns(result, check)
+    output = _Buffer(max_bytes)
+    writer = csv.writer(output, quoting=csv.QUOTE_ALL, lineterminator="\r\n")
+    writer.writerow(_text(name) for name in columns)
+    for row in result.rows:
+        writer.writerow(_field(value) for value in _values(row, len(columns), check))
+    check()
+    return _CSV(output.data)

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { snapshotApi } from "../../src/schemii/schemii/web/assets/api.js";
-import { createSnapshotSession, snapshotStatus } from "../../src/schemii/schemii/web/assets/snapshot-workspaces.js";
+import { canReadSnapshot, createSnapshotSession, snapshotStatus } from "../../src/schemii/schemii/web/assets/snapshot-workspaces.js";
 
 const generation = "9223372036854775807";
 const profile = { id: "sqlite_one", name: "Library", revision: 7, generation };
@@ -94,6 +94,7 @@ test("disabled engine hides live choices but allows a freshly granted saved view
     },
   });
   assert.match(snapshotStatus(session.state), /unavailable/);
+  assert.equal(canReadSnapshot(session.state), false);
   await session.compare();
   await session.open(profile);
   assert.equal(live, 0);
@@ -204,6 +205,8 @@ test("session replacement cancels pending inventory, open, inspection and compar
     assert.equal(session.state.view, null);
     resolveRequest(late[operation]);
     await pending;
+    session.invalidateRead("changed");
+    await session.invalidateRead("verify");
     assert.equal(session.state.view, null);
     assert.equal(session.state.comparison, null);
     assert.deepEqual(session.state.profiles, []);
@@ -238,13 +241,53 @@ test("conflicts and uncertain writes keep unsaved positions and block blind retr
   }
 });
 
-test("snapshot dialog provides no design, browse, SQL, assistant, migration or export controls", () => {
+test("snapshot data controls live in the read-only dialog without PostgreSQL or design actions", () => {
   const html = readFileSync("src/schemii/schemii/web/index.html", "utf8");
   const dialog = html.match(/<dialog [^>]*id="snapshot-dialog"[\s\S]*?<\/dialog>/)[0];
   assert.match(dialog, /SQLite · Read only/);
   assert.match(dialog, /snapshot-fit/);
   assert.match(dialog, /snapshot-explore/);
-  assert.doesNotMatch(dialog, /data-(?:layer|tool|change|unavailable)|\b(?:sql|assistant|migration|export|apply|rows|edit|undo|redo)\b/i);
+  assert.match(dialog, /id="snapshot-query"[^>]+aria-controls="snapshot-data" hidden/);
+  assert.match(dialog, /id="snapshot-data" aria-labelledby="snapshot-data-title" hidden/);
+  assert.match(dialog, /id="snapshot-sql"[^>]+autocomplete="off"[^>]+aria-label="SQLite query"/);
+  assert.match(dialog, /id="snapshot-run"[^>]+aria-keyshortcuts="Control\+Enter Meta\+Enter" disabled/);
+  assert.match(dialog, /id="snapshot-read-status" role="status"/);
+  assert.match(dialog, /id="snapshot-grid" role="region"[^>]+tabindex="0"/);
+  for (const id of ["previous", "next"]) assert.match(dialog, new RegExp(`id="snapshot-${id}"[^>]+aria-label="[^"]+" aria-controls="snapshot-grid"`));
+  assert.doesNotMatch(dialog, /data-(?:layer|tool|change|unavailable)|\b(?:assistant|migration|transaction|apply|edit|undo|redo|commit|ddl|postgresql)\b/i);
+});
+
+test("live reads require an exact granted profile, independent of saved diagram availability", async () => {
+  for (const profiles of [[], [{ ...profile, revision: 8 }], [{ ...profile, id: "another" }],
+    [{ ...profile, generation: "9223372036854775806" }]]) {
+    const session = await opened({ list: async () => ({ ...index, profiles }) });
+    assert.equal(canReadSnapshot(session.state), false);
+    assert.equal(session.state.view, view);
+  }
+  let available = true;
+  const session = await opened({ list: async () => ({ ...index, profiles: available ? [profile] : [] }) });
+  assert.equal(canReadSnapshot(session.state), true);
+  const verify = session.verify();
+  assert.equal(canReadSnapshot(session.state), false);
+  await verify;
+  assert.equal(canReadSnapshot(session.state), true);
+  available = false;
+  await session.verify();
+  assert.equal(canReadSnapshot(session.state), false);
+});
+
+test("changed, retired, failed or unavailable comparisons block reads until an explicit successful comparison", async () => {
+  for (const reason of ["changed", "retired", "unavailable", "error"]) {
+    let state = reason;
+    const session = await opened({ compare: () => state === "error" ? rejected(503)()
+      : { savedFingerprint: summary.fingerprint, state } });
+    await session.compare();
+    await session.verify();
+    assert.equal(canReadSnapshot(session.state), false);
+    state = "current";
+    await session.compare();
+    assert.equal(canReadSnapshot(session.state), true);
+  }
 });
 
 test("returning while saving rechecks access after the single write, even when the old response succeeds", async () => {

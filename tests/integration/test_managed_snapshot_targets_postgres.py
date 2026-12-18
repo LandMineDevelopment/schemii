@@ -177,9 +177,23 @@ def test_granted_discovery_and_split_role_isolation(targets, assembled_source_da
         (namespace,) = selected.backend.list_namespaces()
         assert (namespace.name, namespace.system) == ("main", False)
 
+    with access.use_operation(
+        targets.reader, saved.id, Op.CONSOLE_READ, gateway
+    ) as selected:
+        result = selected.backend.query(
+            "SELECT value FROM main.items", guard=lambda: None
+        )
+        assert result.rows == (("A",),)
+    for operation in (Op.BROWSE_ROWS, Op.CONSOLE_READ, Op.CSV_EXPORT):
+        assert (
+            access.check_operation(targets.reader, saved.id, operation)
+            == selected.binding
+        )
+        with pytest.raises(ConnectionNotFoundError):
+            access.check_operation(targets.peer, saved.id, operation)
     with pytest.raises(ConnectionTargetForbiddenError) as denied:
-        with access.use_operation(targets.reader, saved.id, Op.CONSOLE_READ, gateway):
-            pytest.fail("discovery enabled snapshot SQL execution")
+        with access.use_operation(targets.reader, saved.id, Op.RAW_SESSION, gateway):
+            pytest.fail("managed snapshot reads enabled a raw session")
     assert denied.value.code == "target_operation_unsupported"
     assert not access.list_snapshots(targets.peer)
     assert not access.list(targets.peer)
