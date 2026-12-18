@@ -35,7 +35,8 @@ _MAX_ROUTES = 256
 # With SQLite snapshot reads, the configured PostgreSQL + Pi graph uses
 # 1,436 callables, 2,000 objects and about 2.75 million source characters.
 _MAX_CALLABLES = 1440
-MAX_OBJECTS = 2000
+# The packaged application adds runtime objects beyond the configured fixture.
+MAX_OBJECTS = 2048
 _MAX_CALL_DEPTH = 10
 _MAX_CALLS_PER_CALLABLE = 128
 # The authenticated PostgreSQL + Pi composition currently has 99 runtime field
