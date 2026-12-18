@@ -1,0 +1,119 @@
+"""Discovery for one authorized, immutable SQLite snapshot."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, ClassVar
+
+from pydantic import ValidationError
+
+from schemii.common.backends import (
+    BackendUnavailableError,
+    TargetIdentity,
+    TargetOperation,
+    TargetResource,
+)
+from schemii.common.connections.models import (
+    ManagedSnapshotProfile,
+    ResolvedManagedSnapshot,
+)
+from schemii.common.connections.operations import TargetBinding
+from schemii.common.connections.policy import ConnectionTargetForbiddenError
+
+if TYPE_CHECKING:
+    from .reader import ReadBudget, SnapshotReader
+
+
+@dataclass(frozen=True)
+class SnapshotRuntime:
+    reader: SnapshotReader
+    operation: TargetOperation
+    check: Callable[[], TargetBinding]
+    budget: ReadBudget
+
+
+@dataclass(frozen=True)
+class SnapshotTestResult:
+    database: str
+    server_version: str
+    ok: bool = True
+
+
+@dataclass(frozen=True)
+class SnapshotNamespace:
+    name: str = "main"
+    system: bool = False
+
+
+class SQLiteAdapter:
+    """The reader owns admission, the pinned transaction and its cleanup."""
+
+    profile_type: ClassVar[type] = ManagedSnapshotProfile
+    resolved_type: ClassVar[type] = ResolvedManagedSnapshot
+    profile_version: ClassVar[int] = 1
+    operations: ClassVar[frozenset[TargetOperation]] = frozenset(
+        {
+            TargetOperation.ASSIGN_ROLE,
+            TargetOperation.TEST_CONNECTION,
+            TargetOperation.LIST_NAMESPACES,
+        }
+    )
+
+    def __init__(
+        self, target: ResolvedManagedSnapshot, runtime: SnapshotRuntime
+    ) -> None:
+        if type(runtime) is not SnapshotRuntime:
+            raise BackendUnavailableError()
+        self._target = target
+        self._runtime = runtime
+
+    @staticmethod
+    def identity_for(
+        profile: ManagedSnapshotProfile | ResolvedManagedSnapshot,
+    ) -> TargetIdentity:
+        if type(profile) not in (ManagedSnapshotProfile, ResolvedManagedSnapshot):
+            raise BackendUnavailableError()
+        try:
+            # Even frozen models can be copied with unchecked field updates.
+            profile = type(profile).model_validate(profile)
+        except ValidationError:
+            raise BackendUnavailableError() from None
+        return TargetIdentity(
+            resource=TargetResource(
+                "sqlite", (profile.snapshot_id,), profile.generation
+            ),
+            owner_id=profile.owner_id,
+            profile_id=profile.id,
+            revision=profile.revision,
+            role=profile.mode,
+        )
+
+    @property
+    def identity(self) -> TargetIdentity:
+        return self.identity_for(self._target)
+
+    def _probe(self, operation: TargetOperation) -> str:
+        if operation is not self._runtime.operation or operation not in self.operations:
+            raise ConnectionTargetForbiddenError(
+                "The requested operation is not authorized.",
+                code="target_operation_forbidden",
+            )
+        return self._runtime.reader.probe(
+            self._runtime.check,
+            expected_sha256=self._target.sha256,
+            deadline=self._runtime.budget.deadline,
+            cancel=self._runtime.budget.cancel,
+        )
+
+    def test_connection(self) -> SnapshotTestResult:
+        version = self._probe(TargetOperation.TEST_CONNECTION)
+        return SnapshotTestResult(self._target.name, version)
+
+    def validate_grant(self) -> None:
+        # A readable file may still be locked or unavailable to SQLite.
+        self._probe(TargetOperation.ASSIGN_ROLE)
+
+    def list_namespaces(self) -> tuple[SnapshotNamespace, ...]:
+        self._probe(TargetOperation.LIST_NAMESPACES)
+        return (SnapshotNamespace(),)

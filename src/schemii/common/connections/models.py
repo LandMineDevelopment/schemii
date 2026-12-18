@@ -5,9 +5,11 @@ from __future__ import annotations
 from datetime import datetime
 from enum import Enum
 from typing import Annotated, Literal
+import unicodedata
 
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -86,11 +88,6 @@ class _ConnectionModel(BaseModel):
 class _TargetMetadata(_ConnectionModel):
     name: ConnectionName
 
-    @field_validator("name", mode="before")
-    @classmethod
-    def normalize_name(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
-
 
 class PostgresConnectionMetadata(_TargetMetadata):
     """Keep the flat PostgreSQL contract for legacy and explicitly tagged input."""
@@ -110,9 +107,9 @@ class PostgresConnectionMetadata(_TargetMetadata):
             raise ValueError("backend and profileVersion must be supplied together")
         return self
 
-    @field_validator("host", mode="before")
+    @field_validator("name", "host", mode="before")
     @classmethod
-    def normalize_host(cls, value: object) -> object:
+    def normalize_metadata_text(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
 
     @field_validator("host")
@@ -131,12 +128,56 @@ class PostgresConnectionMetadata(_TargetMetadata):
 class ManagedSnapshotMetadata(_TargetMetadata):
     """Operator-managed reference only. No file locations or connection credentials."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, revalidate_instances="always")
 
     backend: Literal["sqlite"]
     profile_version: ProfileVersion
-    snapshot_id: str = Field(pattern=r"^snapshot_[0-9a-f]{32}$")
+    snapshot_id: str = Field(strict=True, pattern=r"^snapshot_[0-9a-f]{32}$")
     generation: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+
+    @field_validator("name")
+    @classmethod
+    def public_label(cls, value: str) -> str:
+        normalized = unicodedata.normalize("NFKC", value).casefold()
+        if (
+            not value.isprintable()
+            or value != value.strip()
+            or normalized in {".", ".."}
+            or any(char in normalized for char in "/\\:")
+        ):
+            raise ValueError("snapshot name must be a public label")
+        return value
+
+
+class ManagedSnapshotProfile(ManagedSnapshotMetadata):
+    """Public metadata for one immutable, Schemii-owned snapshot binding."""
+
+    id: str = Field(strict=True, pattern=r"^sqlite_[0-9a-f]{32}$")
+    owner_id: str
+    ownership: Literal["schemii"]
+    revision: Annotated[int, Field(strict=True, ge=1)]
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    mode: Literal["read_only"] = "read_only"
+
+    @model_validator(mode="after")
+    def valid_binding(self) -> "ManagedSnapshotProfile":
+        if self.owner_id != SCHEMII_CONNECTION_OWNER_ID:
+            raise ValueError("snapshots require the managed connection owner")
+        if self.updated_at < self.created_at:
+            raise ValueError("updated_at cannot be earlier than created_at")
+        return self
+
+
+class ResolvedManagedSnapshot(ManagedSnapshotProfile):
+    """Internal identity for comparison with the operator registry on every use."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    sha256: str = Field(strict=True, pattern=r"^[0-9a-f]{64}$", repr=False, exclude=True)
+
+    def public_profile(self) -> ManagedSnapshotProfile:
+        return ManagedSnapshotProfile.model_validate(self.model_dump())
 
 
 # A tagged, non-secret contract. Only PostgreSQL has a create/update API.

@@ -1096,3 +1096,106 @@ def test_canonical_compose_contract_offline(port_launcher, monkeypatch):
         assert f"      SCHEMII_TRUSTED_ORIGINS: {CANONICAL_ORIGINS}\n" in rendered
         assert '      - "127.0.0.1:8001:8443"\n' in rendered
         assert "host=metadata-postgres port=5432 dbname=schemii_test user=schemii_metadata_app" in rendered
+
+
+@pytest.fixture
+def snapshot_launcher(port_launcher):
+    """A separate mock runner path for operator actions, never a real mount."""
+    import sqlite3
+    from contextlib import closing
+
+    primary, checkout, log, environment = port_launcher
+    for helper in ("sqlite-snapshots.sh", "sqlite-snapshots.py", "compose.snapshots.yaml"):
+        shutil.copy2(ROOT / "dev" / helper, checkout / "dev" / helper)
+    mock = checkout.parent / "mock-bin/docker"
+    mock.write_text(mock.read_text() + """
+case "$*" in
+    *label=org.schemii.sqlite-snapshots=enabled*) printf '%s' "$FAKE_SNAPSHOT_CONTAINER" ;;
+    *' run --rm --no-deps -T schemii python -')
+        cat >/dev/null
+        printf 'mounted=%s|gid=%s\\n' "$SCHEMII_SNAPSHOT_DIRECTORY" "$SCHEMII_SNAPSHOT_READER_GID" >> "$COMMAND_LOG"
+        exit "${FAKE_PROBE_STATUS:-0}" ;;
+esac
+""")
+    source = primary.parent / "snapshot source.sqlite3"
+    with closing(sqlite3.connect(source)) as db:
+        db.execute("CREATE TABLE example (id INTEGER)")
+    environment.update(
+        SCHEMII_SNAPSHOT_DIRECTORY=str(source.parent),
+        SCHEMII_SNAPSHOT_READER_GID="1",
+        SCHEMII_PRIMARY_WORKTREE_ROOT=str(checkout),
+    )
+    yield primary, checkout, log, environment, str(source)
+    # The helper seals published sets read-only. Let pytest clean up this
+    # fixture's directories without traversing any symbolic links.
+    for _, _, _, fd in os.fwalk(primary, follow_symlinks=False):
+        os.fchmod(fd, 0o700)
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_snapshot_actions_are_offline_and_mount_requires_explicit_start(snapshot_launcher, named):
+    primary, checkout, log, env, source = snapshot_launcher
+    selector = ("--name", "alpha") if named else ()
+    if named:
+        (primary / ".schemii/isolated/alpha").mkdir(parents=True)
+    else:
+        env["SCHEMII_SECRET_DIRECTORY"] = str(checkout / ".schemii/secrets")
+    added = _run_mocked_launcher(checkout, env, *selector, "--snapshot-add", source, "Demo")
+    assert added.returncode == 0, added.stderr
+    key = added.stdout.split("Published ")[1].split()[0]
+    assert " build " not in log.read_text() and " up " not in log.read_text()
+    assert source not in added.stdout + added.stderr + log.read_text()
+    before_list = log.read_bytes()
+    listed = _run_mocked_launcher(checkout, env, *selector, "--snapshot-list")
+    assert listed.returncode == 0 and key in listed.stdout
+    assert log.read_bytes() == before_list
+    assert not (checkout / ".schemii/sqlite-snapshots").exists()
+    root, = (primary / ".schemii/sqlite-snapshots").rglob("manifest.json")
+    if named:
+        assert root.parent.parent.name.startswith("alpha-")
+    else:
+        assert root.parent.parent.name == "canonical"
+    enabled = _run_mocked_launcher(checkout, env, *selector, "--sqlite-snapshots")
+    assert enabled.returncode == 0, enabled.stderr
+    commands = log.read_text()
+    assert f"--file {checkout}/dev/compose.snapshots.yaml" in commands
+    assert f"mounted={root.parent}|gid={root.stat().st_gid}" in commands
+    assert commands.index(" build ") < commands.index(" run --rm --no-deps ") < commands.index(" rm --stop ")
+    refused = _run_mocked_launcher(
+        checkout, {**env, "FAKE_SNAPSHOT_CONTAINER": "active"}, *selector, "--snapshot-retire", key,
+    )
+    assert refused.returncode != 0 and "disable snapshots" in refused.stderr
+    assert (root.parent / f"{key}.1.sqlite3").is_file()
+    log.write_text("")
+    ordinary = _run_mocked_launcher(checkout, env, *selector)
+    assert ordinary.returncode == 0, ordinary.stderr
+    assert "compose.snapshots.yaml" not in log.read_text()
+    assert " run --rm --no-deps " not in log.read_text()
+    if named:
+        destroyed = _run_mocked_launcher(checkout, env, *selector, "--stop", "--destroy-data", "--yes")
+        assert destroyed.returncode == 0, destroyed.stderr
+        assert not (primary / ".schemii/isolated/alpha").exists()
+        assert (root.parent / f"{key}.1.sqlite3").is_file()
+
+
+def test_snapshot_probe_failure_keeps_existing_application(snapshot_launcher):
+    _, checkout, log, env, source = snapshot_launcher
+    result = _run_mocked_launcher(checkout, env, "--snapshot-add", source, "Fixture")
+    assert result.returncode == 0, result.stderr
+    result = _run_mocked_launcher(checkout, {**env, "FAKE_PROBE_STATUS": "1"}, "--sqlite-snapshots")
+    assert result.returncode != 0 and "SQLite image preflight failed" in result.stderr
+    assert " run --rm --no-deps " in log.read_text()
+    assert " rm --stop " not in log.read_text() and " up --detach " not in log.read_text()
+
+
+@pytest.mark.parametrize("args", [
+    ("--sqlite-snapshots", "--port", "auto"),
+    ("--snapshot-list", "--port", "8123"),
+    ("--sqlite-snapshots", "--demo"),
+    ("--snapshot-retire",),
+    ("--snapshot-list", "--name", "unknown"),
+])
+def test_snapshot_selector_errors_precede_runtime(port_launcher, args):
+    _, checkout, log, env = port_launcher
+    result = _run_mocked_launcher(checkout, env, *args)
+    assert result.returncode and not log.exists()

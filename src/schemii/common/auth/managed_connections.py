@@ -1,31 +1,67 @@
-"""Provisioner-only lifecycle for Schemii-owned PostgreSQL read-only identities."""
+"""Provisioner-only lifecycle for managed PostgreSQL logins and snapshot references."""
+
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
+from pydantic import Field, model_validator
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.api.models import ApiModel
 from schemii.common.connections.models import (
+    ManagedSnapshotProfile,
     Password,
     PostgresConnectionCreate,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
 )
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
-from schemii.common.connections.routes import connection_test_result, discovery_errors
+from schemii.common.connections.routes import (
+    SnapshotListResponse,
+    connection_test_result,
+    discovery_errors,
+)
 from schemii.common.connections.store import (
     ConnectionConflictError,
     ConnectionInUseError,
     ConnectionLimitError,
     ConnectionNotFoundError,
 )
+from schemii.common.sqlite.http import SnapshotRequestBudget, budget_options
 
 from .routes import admin
 
 
-router = APIRouter(prefix="/api/v1/admin/schemii-connections", tags=["administration"])
+router = APIRouter(prefix="/api/v1/admin", tags=["administration"])
 
 
 class SchemiiConnectionCreate(PostgresConnectionCreate):
     password: Password
+
+
+class SnapshotRegistration(ApiModel):
+    snapshot_id: str = Field(strict=True, pattern=r"^snapshot_[0-9a-f]{32}$")
+    generation: int = Field(strict=True, ge=1, le=2**63 - 1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def only_reference_fields(cls, data):
+        # The shared validation envelope includes unknown field names. Never
+        # return a client-supplied location, even when it was used as a key.
+        if isinstance(data, dict) and data.keys() - {"snapshotId", "snapshot_id", "generation"}:
+            raise ValueError("Only a snapshot ID and generation are accepted")
+        return data
+
+
+class AvailableSnapshot(ApiModel):
+    snapshot_id: str
+    generation: int
+    label: str
+    refreshed_at: str
+    mode: Literal["read_only"]
+
+
+class AvailableSnapshotList(ApiModel):
+    snapshots: list[AvailableSnapshot]
 
 
 def _connections(request: Request):
@@ -44,13 +80,13 @@ def _profile(request: Request, connection_id: str) -> PostgresConnectionProfile:
         raise ApiProblem(404, "connection_not_found", str(error)) from error
 
 
-@router.get("")
+@router.get("/schemii-connections")
 def list_schemii_connections(request: Request, actor: str = Depends(admin)):
     """List only Schemii-owned profiles; never enumerate personal credentials."""
     return {"connections": _connections(request).list_schemii_owned()}
 
 
-@router.post("", response_model=PostgresConnectionProfile, status_code=status.HTTP_201_CREATED)
+@router.post("/schemii-connections", response_model=PostgresConnectionProfile, status_code=status.HTTP_201_CREATED)
 def create_schemii_connection(
     body: SchemiiConnectionCreate, request: Request, actor: str = Depends(admin),
 ):
@@ -64,14 +100,14 @@ def create_schemii_connection(
     return profile
 
 
-@router.get("/{connection_id}", response_model=PostgresConnectionProfile)
+@router.get("/schemii-connections/{connection_id}", response_model=PostgresConnectionProfile)
 def get_schemii_connection(
     connection_id: str, request: Request, actor: str = Depends(admin),
 ):
     return _profile(request, connection_id)
 
 
-@router.patch("/{connection_id}", response_model=PostgresConnectionProfile)
+@router.patch("/schemii-connections/{connection_id}", response_model=PostgresConnectionProfile)
 def update_schemii_connection(
     connection_id: str, body: PostgresConnectionUpdate,
     request: Request, actor: str = Depends(admin),
@@ -90,17 +126,18 @@ def update_schemii_connection(
     return profile
 
 
-@router.post("/{connection_id}/test")
+@router.post("/schemii-connections/{connection_id}/test")
 def test_schemii_connection(
     connection_id: str, request: Request, actor: str = Depends(admin),
+    budget: SnapshotRequestBudget = None,
 ):
     with discovery_errors(), _connections(request).use_managed_test(
-        actor, connection_id, request.app.state.services.postgres,
+        actor, connection_id, request.app.state.services.postgres, **budget_options(budget),
     ) as target:
         return connection_test_result(target)
 
 
-@router.delete("/{connection_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/schemii-connections/{connection_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_schemii_connection(
     connection_id: str, request: Request,
     expected_revision: int = Query(alias="expectedRevision", ge=1),
@@ -115,4 +152,70 @@ def delete_schemii_connection(
     except ConnectionInUseError as error:
         raise ApiProblem(409, "connection_in_use", str(error), details={"dependencies": error.dependencies}) from error
     _audit(request, actor, "schemii_connection.delete", connection_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/schemii-snapshots/available", response_model=AvailableSnapshotList)
+def available_snapshots(
+    request: Request, actor: str = Depends(admin), budget: SnapshotRequestBudget = None,
+):
+    """Show only public fields of generations validated by the operator registry."""
+    with discovery_errors():
+        available = _connections(request).list_available_snapshots(actor, **budget_options(budget))
+        return {"snapshots": available}
+
+
+@router.get("/schemii-snapshots", response_model=SnapshotListResponse)
+def managed_snapshots(
+    request: Request, actor: str = Depends(admin), budget: SnapshotRequestBudget = None,
+):
+    """Include retired references so an administrator can revoke and remove them."""
+    with discovery_errors():
+        profiles = _connections(request).list_managed_snapshots(actor, **budget_options(budget))
+        return {"snapshots": profiles}
+
+
+@router.post(
+    "/schemii-snapshots", response_model=ManagedSnapshotProfile, status_code=status.HTTP_201_CREATED,
+)
+def register_snapshot(
+    body: SnapshotRegistration, request: Request, actor: str = Depends(admin),
+    budget: SnapshotRequestBudget = None,
+):
+    """Register a whole, read-only dataset using the operator's label."""
+    with discovery_errors():
+        try:
+            profile = _connections(request).register_snapshot(
+                actor, body.snapshot_id, body.generation, **budget_options(budget),
+            )
+        except ConnectionLimitError as error:
+            raise ApiProblem(409, "connection_limit_reached", "The managed connection limit has been reached") from error
+    _audit(request, actor, "schemii_snapshot.create", profile.id)
+    return profile
+
+
+@router.delete("/schemii-snapshots/{connection_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_snapshot(
+    connection_id: str, request: Request,
+    expected_revision: int = Query(alias="expectedRevision", ge=1),
+    actor: str = Depends(admin),
+    budget: SnapshotRequestBudget = None,
+):
+    """Remove only the saved reference after its grants have been revoked."""
+    with discovery_errors():
+        try:
+            _connections(request).delete_snapshot(
+                actor, connection_id, expected_revision, **budget_options(budget),
+            )
+        except ConnectionConflictError as error:
+            raise ApiProblem(
+                409, "connection_conflict", "The snapshot profile changed in another request",
+                details={"currentRevision": error.current_revision},
+            ) from error
+        except ConnectionInUseError as error:
+            raise ApiProblem(
+                409, "connection_in_use", "Remove the snapshot grants before deleting this profile",
+                details={"dependencies": error.dependencies},
+            ) from error
+    _audit(request, actor, "schemii_snapshot.delete", connection_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

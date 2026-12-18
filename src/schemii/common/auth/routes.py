@@ -1,4 +1,5 @@
 """Account/session and administrator role management endpoints."""
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 import os
@@ -7,16 +8,18 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from schemii.common.api.errors import ApiProblem
-from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.connections.operations import TargetOperation
-from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.connections.routes import discovery_errors
+from schemii.common.connections.snapshots import is_snapshot_id
 from schemii.common.metadata.models import get_current_principal
+from schemii.common.sqlite.http import SnapshotRequestBudget as SnapshotWriteBudget
+from schemii.common.sqlite.reader import ReadBudget
 from .service import (COOKIE, SESSION_SECONDS, PROVISIONER_ROLE_ID, PROVISION_CAPABILITY, SCHEMER_AUTHOR,
-                      DIRECT_ROLE_PREFIX, direct_role_id, password_matches, public_user)
+                      DIRECT_ROLE_PREFIX, direct_role_id, grant_transaction, has_snapshots, password_matches, public_user,
+                      require_provisioner, role_rights)
 
 router = APIRouter(prefix='/api/v1')
 
@@ -50,6 +53,13 @@ class ConnectionGrant(Input):
     connection_id: str
     owner_id: str
     allow_authoring: bool = False
+
+    @field_validator("allow_authoring", mode="before")
+    @classmethod
+    def explicit_snapshot_access(cls, value, info):
+        if is_snapshot_id(info.data.get("connection_id", "")) and type(value) is not bool:
+            raise ValueError("Snapshot access requires an explicit boolean")
+        return value
 
 
 class DashboardGrant(Input):
@@ -179,16 +189,21 @@ def accounts(request:Request,actor=Depends(admin)):
 
 
 @router.post('/admin/accounts',status_code=201)
-def create_account(data:AccountProvision,request:Request,actor=Depends(admin)):
-    validate_access(request,data.direct_access.model_dump(),actor)
-    return auth(request).create_user(data,actor=actor)
+def create_account(
+    data: AccountProvision, request: Request, actor=Depends(admin), budget: SnapshotWriteBudget = None,
+):
+    with _validated_account(request, data, actor, budget=budget) as review:
+        return auth(request).create_user(data, actor=actor, review=review)
 
 
 @router.patch('/admin/accounts/{user_id}')
-def update_account(user_id:str,data:AccountUpdate,request:Request,actor=Depends(admin)):
+def update_account(
+    user_id: str, data: AccountUpdate, request: Request, actor=Depends(admin),
+    budget: SnapshotWriteBudget = None,
+):
     if any(value is None for value in data.model_dump(exclude_unset=True).values()): raise HTTPException(422,'Account fields cannot be null')
-    if data.direct_access is not None: validate_access(request,data.direct_access.model_dump(),actor)
-    return auth(request).update_user(user_id,data,actor)
+    with _validated_account(request, data, actor, user_id, budget=budget) as review:
+        return auth(request).update_user(user_id, data, actor, review=review)
 
 
 @router.delete('/admin/accounts/{user_id}',status_code=204)
@@ -203,13 +218,44 @@ def roles(request:Request,actor=Depends(admin)):
                 and not role['id'].startswith(DIRECT_ROLE_PREFIX)]
 
 
-def validate_access(request, access, actor):
+def _grant_guard(request, budget):
+    if budget:
+        return request.app.state.services.connections.snapshot_grant_guard(
+            deadline=budget.deadline, cancel=budget.cancel,
+        )
+    return nullcontext()
+
+
+@contextmanager
+def _validated_account(
+    request: Request, data: AccountProvision | AccountUpdate, actor: str, user_id=None, *, budget=None,
+):
+    """Release the metadata read before probing. The writer compares the reviewed roles."""
+    direct = data.direct_access.model_dump() if data.direct_access is not None else None
+    review, roles = auth(request).review_account_grants(user_id, data, direct, budget or ReadBudget.start())
+    with discovery_errors(for_grant=True), _grant_guard(request, review.budget):
+        targets = {}
+        if direct is not None:
+            validate_access(request, direct, actor, reduction=review.direct_reduction, targets=targets,
+                            budget=review.budget)
+        for role in roles:
+            # Joining a mixed role does not republish its PostgreSQL or report grants.
+            access = {key: [g for g in role[key] if is_snapshot_id(g['connection_id'])]
+                      for key in ('connections', 'dashboards')}
+            access['capabilities'] = role['capabilities']
+            validate_access(request, access, actor, targets=targets, budget=review.budget)
+        yield review
+
+
+def validate_access(request, access, actor, *, reduction=False, targets=None, budget=None):
     if len(set(access['capabilities'])) != len(access['capabilities']): raise HTTPException(422,'Duplicate capabilities')
     if SCHEMER_AUTHOR in access['capabilities'] and 'schemer:access' not in access['capabilities']:
         raise HTTPException(422,'Schemer authoring requires Schemer access in the same role')
     for key,id_key in [('connections','connection_id'),('dashboards','dashboard_id')]:
         if len({g[id_key] for g in access[key]}) != len(access[key]): raise HTTPException(422,'Duplicate grants')
     for grant in access['dashboards']:
+        if is_snapshot_id(grant['connection_id']):
+            raise HTTPException(422, 'Snapshots cannot be shared through dashboards')
         if 'schemer:access' not in access['capabilities']:
             raise HTTPException(422,'Shared dashboards require Schemer access in the same role')
         if not any(c['connection_id']==grant['connection_id'] and c['owner_id']==grant['connection_owner_id'] for c in access['connections']):
@@ -220,53 +266,84 @@ def validate_access(request, access, actor):
     if not access['connections'] and not access['dashboards']:
         return
     services = request.app.state.services
-    targets = {}
-    try:
+    if targets is None:
+        targets = {}
+    options = dict(deadline=budget.deadline, cancel=budget.cancel) if budget else {}
+    with discovery_errors(for_grant=True):
         for grant in access['connections']:
+            if budget:
+                budget.check()
             if grant['owner_id'] != SCHEMII_CONNECTION_OWNER_ID:
                 raise HTTPException(422,'Only Schemii-owned connections can be shared through roles')
-            profile = services.connections.get(grant['owner_id'], grant['connection_id'])
-            if (profile.ownership != 'schemii' or profile.owner_id != grant['owner_id']
-                    or profile.id != grant['connection_id']):
-                raise HTTPException(422,'Only Schemii-owned connections can be shared through roles')
-            binding = services.connections.check_profile_operation(
-                actor, "admin", profile, TargetOperation.ASSIGN_ROLE,
+            if is_snapshot_id(grant['connection_id']) and (
+                not grant['allow_authoring'] or 'schemii:access' not in access['capabilities']
+            ):
+                raise HTTPException(422, 'Snapshot grants require whole-dataset Schemii access in the same role')
+            if is_snapshot_id(grant['connection_id']) and (reduction or grant['connection_id'] in targets):
+                continue
+            binding = services.connections.check_managed_operation(
+                actor, grant['connection_id'], TargetOperation.ASSIGN_ROLE, **options,
             )
-            targets[profile.id] = binding.identity.resource
+            if budget:
+                budget.check()
+            targets[grant['connection_id']] = binding.identity.resource
         for grant in access['dashboards']:
+            if budget:
+                budget.check()
             dashboard = services.dashboards.get(grant['owner_id'], grant['dashboard_id'])
+            if budget:
+                budget.check()
             model = services.models.get(grant['owner_id'], dashboard.model_id)
+            if budget:
+                budget.check()
             source = services.connections.get(model.connection_owner_id or grant['owner_id'], model.connection_id)
+            if budget:
+                budget.check()
             if services.connections.target_identity(source).resource != targets[grant['connection_id']]:
                 raise HTTPException(422,'Report access must use the same database target as its model')
-    except ConnectionNotFoundError as error:
-        raise HTTPException(422, 'The selected database connection is unavailable') from error
-    except BackendUnavailableError as error:
-        raise ApiProblem(503, error.code, str(error)) from error
 
 
-def save_role(request,data,actor,role_id=None):
+def save_role(request, data, actor, role_id=None, *, budget=None):
     if role_id == PROVISIONER_ROLE_ID or (role_id and role_id.startswith(DIRECT_ROLE_PREFIX)):
         raise HTTPException(403,'Reserved application role cannot be edited')
-    role=data.model_dump()
-    validate_access(request,role,actor)
-    if len(set(role['user_ids'])) != len(role['user_ids']): raise HTTPException(422,'Duplicate role members')
-    with auth(request).store.transaction(write=True) as state:
-        if role_id is not None and role_id not in state['roles']: raise HTTPException(404,'Role not found')
-        if any(u not in state['users'] for u in role['user_ids']): raise HTTPException(422,'Unknown role member')
-        if any(r['id'] != role_id and r['name']==role['name'] for r in state['roles'].values()): raise HTTPException(409,'Role name already exists')
-        role['id']=role_id or 'role_'+uuid4().hex
-        state['roles'][role['id']]=role
-        state['audit'].append((actor,'role.save',role['id']))
+    role = data.model_dump()
+    snapshots = has_snapshots(role)
+    budget = (budget or ReadBudget.start()) if snapshots else None
+    reduction = False
+    if role_id and snapshots:
+        with auth(request).store.transaction() as state:
+            previous = state['roles'].get(role_id)
+            reduction = previous is not None and role_rights(role) < role_rights(previous)
+    with discovery_errors(for_grant=True), _grant_guard(request, budget):
+        validate_access(request, role, actor, reduction=reduction, budget=budget)
+        if len(set(role['user_ids'])) != len(role['user_ids']): raise HTTPException(422,'Duplicate role members')
+        with grant_transaction(auth(request).store, budget) as state:
+            if snapshots:
+                require_provisioner(state, actor)
+            if role_id is not None and role_id not in state['roles']: raise HTTPException(404,'Role not found')
+            if reduction and not role_rights(role) < role_rights(state['roles'][role_id]):
+                raise HTTPException(409, 'Role access changed. Reload the role and try again.')
+            if any(u not in state['users'] for u in role['user_ids']): raise HTTPException(422,'Unknown role member')
+            if any(r['id'] != role_id and r['name']==role['name'] for r in state['roles'].values()): raise HTTPException(409,'Role name already exists')
+            role['id']=role_id or 'role_'+uuid4().hex
+            state['roles'][role['id']]=role
+            state['audit'].append((actor,'role.save',role['id']))
     return role
 
 
 @router.post('/admin/roles',status_code=201)
-def create_role(data:RoleInput,request:Request,actor=Depends(admin)): return save_role(request,data,actor)
+def create_role(
+    data: RoleInput, request: Request, actor=Depends(admin), budget: SnapshotWriteBudget = None,
+):
+    return save_role(request, data, actor, budget=budget)
 
 
 @router.put('/admin/roles/{role_id}')
-def update_role(role_id:str,data:RoleInput,request:Request,actor=Depends(admin)): return save_role(request,data,actor,role_id)
+def update_role(
+    role_id: str, data: RoleInput, request: Request, actor=Depends(admin),
+    budget: SnapshotWriteBudget = None,
+):
+    return save_role(request, data, actor, role_id, budget=budget)
 
 
 @router.delete('/admin/roles/{role_id}',status_code=204)

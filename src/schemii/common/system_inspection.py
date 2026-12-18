@@ -32,15 +32,15 @@ from schemii.common.source_inspection import (
 
 DEVELOPER_SYSTEM_PATH = "/_developer/system"
 _MAX_ROUTES = 256
-# The configured PostgreSQL + Pi graph includes deferred background work
-# and uses 1,324 callables, 1,837 objects and 2,561,623 source characters.
-_MAX_CALLABLES = 1328
+# With snapshot writer authorization, the configured PostgreSQL + Pi graph
+# uses 1,393 callables, 1,927 objects and just over 2.66 million characters.
+_MAX_CALLABLES = 1440
+MAX_OBJECTS = 2000
 _MAX_CALL_DEPTH = 10
 _MAX_CALLS_PER_CALLABLE = 128
 # The authenticated PostgreSQL + Pi composition currently has 98 runtime field
 # bindings. Keep room for that installed graph and modest growth beyond it.
 _MAX_BINDINGS = 128
-MAX_OBJECTS = 1856
 _MAX_BINDING_DEPTH = 5
 _MAX_MODELS_PER_ROUTE_ROLE = 32
 _MAX_JOURNEY_NODES = 768
@@ -904,7 +904,7 @@ def build_developer_system_document(
         SourceInspectionLimits(
             object_limit=MAX_OBJECTS,
             source_limit=128_000,
-            total_source_limit=2_660_000,
+            total_source_limit=2_760_000,
         ),
         analysis=analysis,
     )

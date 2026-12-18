@@ -13,13 +13,17 @@ from pydantic import SecretStr, ValidationError
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.metadata.crypto import CredentialCipher, EncryptedCredential
 from schemii.common.metadata.users import ensure_local_metadata_user
+from schemii.common.sqlite.policy import SnapshotReadError
 
 from .models import (
     SCHEMII_CONNECTION_OWNER_ID,
+    ManagedSnapshotMetadata,
+    ManagedSnapshotProfile,
     PostgresConnectionCreate,
     PostgresConnectionMetadata,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
+    ResolvedManagedSnapshot,
     ResolvedPostgresConnection,
 )
 from .policy import ConnectionTargetForbiddenError
@@ -33,8 +37,14 @@ from .store import (
     ConnectionNotFoundError,
     ConnectionRepositoryError,
     ConnectionStorageUnavailableError,
+    new_snapshot,
 )
 
+_NETWORK_COLUMNS = {"host", "port", "database_name", "username", "ssl_mode", "connect_timeout"}
+_SNAPSHOT_COLUMNS = {"snapshot_id", "generation", "snapshot_sha256"}
+
+# The ID namespace is enforced by both 0001 and 0049. PostgreSQL-only queries
+# must also run against the common package, which has no backend column.
 _PROFILE_SELECT = """
     SELECT connection.*, EXISTS (
         SELECT 1 FROM metadata.postgres_connection_credentials AS credential
@@ -75,6 +85,7 @@ class PostgresConnectionRepository:
                 cursor.execute(
                     _PROFILE_SELECT + """
                     WHERE connection.owner_id = %s
+                      AND connection.id ~ '^pg_'
                     ORDER BY lower(connection.name), connection.id
                     """,
                     (owner_id,),
@@ -89,8 +100,9 @@ class PostgresConnectionRepository:
             with connection.cursor() as cursor:
                 cursor.execute(
                     _PROFILE_SELECT + """
-                    WHERE connection.owner_id = %s
-                       OR (connection.owner_id = %s AND connection.id = ANY(%s))
+                    WHERE (connection.owner_id = %s
+                       OR (connection.owner_id = %s AND connection.id = ANY(%s)))
+                      AND connection.id ~ '^pg_'
                     """,
                     (actor_id, SCHEMII_CONNECTION_OWNER_ID, list(managed_ids)),
                 )
@@ -110,11 +122,41 @@ class PostgresConnectionRepository:
                 cursor.execute(
                     _PROFILE_SELECT + """
                     WHERE connection.owner_id = ANY(%s)
+                      AND connection.id ~ '^pg_'
                     ORDER BY connection.owner_id, lower(connection.name), connection.id
                     """,
                     (list(dict.fromkeys(owner_ids)),),
                 )
                 return [self.profile_from_row(row) for row in cursor.fetchall()]
+
+    def _lock_capacity(
+        self, cursor: Any, owner_id: str, *, check: Callable[[], None] | None = None,
+    ) -> None:
+        """Serialize quota checks across both kinds of managed profiles."""
+        if owner_id == SCHEMII_CONNECTION_OWNER_ID:
+            cursor.execute(
+                "SELECT id FROM metadata.users WHERE id = %s FOR UPDATE",
+                (owner_id,),
+            )
+            owner = cursor.fetchone()
+            if check is not None:
+                check()
+            if owner is None:
+                raise ConnectionStorageUnavailableError(
+                    "Schemii-owned connection identity is unavailable"
+                )
+        else:
+            ensure_local_metadata_user(cursor, owner_id)
+        cursor.execute(
+            """
+            SELECT count(*) AS connection_count
+            FROM metadata.postgres_connections
+            WHERE owner_id = %s
+            """,
+            (owner_id,),
+        )
+        if int(cursor.fetchone()["connection_count"]) >= self._max_connections_per_owner:
+            raise ConnectionLimitError(self._max_connections_per_owner)
 
     def create(
         self,
@@ -128,27 +170,7 @@ class PostgresConnectionRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 managed = owner_id == SCHEMII_CONNECTION_OWNER_ID
-                if managed:
-                    cursor.execute(
-                        "SELECT id FROM metadata.users WHERE id = %s FOR UPDATE",
-                        (owner_id,),
-                    )
-                    if cursor.fetchone() is None:
-                        raise ConnectionStorageUnavailableError(
-                            "Schemii-owned connection identity is unavailable"
-                        )
-                else:
-                    ensure_local_metadata_user(cursor, owner_id)
-                cursor.execute(
-                    """
-                    SELECT count(*) AS connection_count
-                    FROM metadata.postgres_connections
-                    WHERE owner_id = %s
-                    """,
-                    (owner_id,),
-                )
-                if int(cursor.fetchone()["connection_count"]) >= self._max_connections_per_owner:
-                    raise ConnectionLimitError(self._max_connections_per_owner)
+                self._lock_capacity(cursor, owner_id)
                 if authorize is not None:
                     authorize(cursor)
                 # Private writes also work against the common-only 0001 schema.
@@ -282,25 +304,139 @@ class PostgresConnectionRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 current = self._select_profile(cursor, owner_id, connection_id, lock=True)
-                if current.revision != expected_revision:
-                    raise ConnectionConflictError(current.revision)
-                if self._mutation_guard is not None:
-                    self._mutation_guard(
-                        cursor,
-                        owner_id,
-                        connection_id,
-                        "delete",
-                        frozenset(),
-                    )
+                self._delete_locked(
+                    cursor, owner_id, connection_id, current.revision, expected_revision,
+                    authorize=authorize,
+                )
+
+    def _delete_locked(
+        self,
+        cursor: Any,
+        owner_id: str,
+        connection_id: str,
+        revision: int,
+        expected_revision: int,
+        *,
+        authorize: WriteCheck | None = None,
+        check: Callable[[], None] | None = None,
+    ) -> None:
+        if check is not None:
+            check()
+        if revision != expected_revision:
+            raise ConnectionConflictError(revision)
+        if self._mutation_guard is not None:
+            self._mutation_guard(cursor, owner_id, connection_id, "delete", frozenset())
+        if authorize is not None:
+            authorize(cursor)
+        if check is not None:
+            check()
+        cursor.execute(
+            """
+            DELETE FROM metadata.postgres_connections
+            WHERE owner_id = %s AND id = %s
+            """,
+            (owner_id, connection_id),
+        )
+
+    def create_snapshot(
+        self, request: ManagedSnapshotMetadata, *, sha256: str,
+        check: Callable[[], None] | None = None,
+        authorize: WriteCheck | None = None,
+    ) -> ManagedSnapshotProfile:
+        snapshot = new_snapshot(request, sha256=sha256)
+        with self._transaction(check=check) as connection:
+            with connection.cursor() as cursor:
+                self._lock_capacity(cursor, snapshot.owner_id, check=check)
                 if authorize is not None:
                     authorize(cursor)
+                if check is not None:
+                    check()
                 cursor.execute(
                     """
-                    DELETE FROM metadata.postgres_connections
-                    WHERE owner_id = %s AND id = %s
+                    INSERT INTO metadata.postgres_connections (
+                        id, owner_id, ownership, name, backend, profile_version,
+                        snapshot_id, generation, snapshot_sha256, created_at, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
-                    (owner_id, connection_id),
+                    (
+                        snapshot.id, snapshot.owner_id, snapshot.ownership,
+                        snapshot.name, snapshot.backend, snapshot.profile_version,
+                        snapshot.snapshot_id, snapshot.generation, snapshot.sha256,
+                        snapshot.created_at, snapshot.updated_at,
+                    ),
                 )
+                return snapshot.public_profile()
+
+    def list_snapshots(self) -> builtins.list[ManagedSnapshotProfile]:
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    _PROFILE_SELECT + """
+                    WHERE connection.owner_id = %s AND connection.backend = 'sqlite'
+                    ORDER BY lower(connection.name), connection.id
+                    """,
+                    (SCHEMII_CONNECTION_OWNER_ID,),
+                )
+                return [
+                    self._snapshot_from_row(row).public_profile()
+                    for row in cursor.fetchall()
+                ]
+
+    def get_snapshot(self, connection_id: str) -> ManagedSnapshotProfile:
+        return self.resolve_snapshot(connection_id).public_profile()
+
+    def resolve_snapshot(self, connection_id: str) -> ResolvedManagedSnapshot:
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                return self._select_snapshot(cursor, connection_id)
+
+    def delete_snapshot(
+        self, connection_id: str, expected_revision: int, *,
+        check: Callable[[], None] | None = None,
+        authorize: WriteCheck | None = None,
+    ) -> None:
+        with self._transaction(check=check) as connection:
+            with connection.cursor() as cursor:
+                current = self._select_snapshot(cursor, connection_id, lock=True)
+                self._delete_locked(
+                    cursor, current.owner_id, connection_id, current.revision, expected_revision,
+                    check=check, authorize=authorize,
+                )
+
+    def _select_snapshot(
+        self, cursor: Any, connection_id: str, *, lock: bool = False
+    ) -> ResolvedManagedSnapshot:
+        cursor.execute(
+            _PROFILE_SELECT
+            + " WHERE connection.owner_id = %s AND connection.id = %s"
+            + " AND connection.backend = 'sqlite'"
+            + (" FOR UPDATE" if lock else ""),
+            (SCHEMII_CONNECTION_OWNER_ID, connection_id),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise ConnectionNotFoundError("Managed snapshot was not found")
+        return self._snapshot_from_row(row)
+
+    @staticmethod
+    def _snapshot_from_row(row: dict[str, Any]) -> ResolvedManagedSnapshot:
+        if (
+            row.get("credential_stored") is not False
+            or not _NETWORK_COLUMNS <= row.keys()
+            or any(row[key] is not None for key in _NETWORK_COLUMNS)
+            or not _SNAPSHOT_COLUMNS <= row.keys()
+            or "sha256" in row
+        ):
+            raise ConnectionStorageUnavailableError("Saved snapshot metadata is invalid")
+        fields = {key: row[key] for key in row.keys() - _NETWORK_COLUMNS - {"credential_stored"}}
+        fields["sha256"] = fields.pop("snapshot_sha256")
+        try:
+            return ResolvedManagedSnapshot.model_validate(fields)
+        except ValidationError:
+            raise ConnectionStorageUnavailableError(
+                "Saved snapshot metadata is invalid or unsupported"
+            ) from None
 
     def resolve(self, owner_id: str, connection_id: str) -> ResolvedPostgresConnection:
         with self._transaction() as connection:
@@ -316,6 +452,7 @@ class PostgresConnectionRepository:
                       ON credential.owner_id = connection.owner_id
                      AND credential.connection_id = connection.id
                     WHERE connection.owner_id = %s AND connection.id = %s
+                      AND connection.id ~ '^pg_'
                     """,
                     (owner_id, connection_id),
                 )
@@ -360,6 +497,7 @@ class PostgresConnectionRepository:
         cursor.execute(
             _PROFILE_SELECT
             + " WHERE connection.owner_id = %s AND connection.id = %s"
+            + " AND connection.id ~ '^pg_'"
             + (" FOR UPDATE" if lock else ""),
             (owner_id, connection_id),
         )
@@ -411,7 +549,7 @@ class PostgresConnectionRepository:
         )
 
     @contextmanager
-    def _transaction(self) -> Iterator[Any]:
+    def _transaction(self, *, check: Callable[[], None] | None = None) -> Iterator[Any]:
         try:
             connection = self._connection_factory()
         except Exception as error:
@@ -419,9 +557,15 @@ class PostgresConnectionRepository:
                 "Saved PostgreSQL connections are temporarily unavailable"
             ) from error
         try:
+            if check is not None:
+                check()
             yield connection
+            # Check after cursor cleanup while rollback is still possible.
+            # A synchronous commit already in progress cannot be cancelled here.
+            if check is not None:
+                check()
             connection.commit()
-        except (ConnectionRepositoryError, BackendUnavailableError, ConnectionTargetForbiddenError):
+        except (ConnectionRepositoryError, BackendUnavailableError, ConnectionTargetForbiddenError, SnapshotReadError):
             connection.rollback()
             raise
         except Exception as error:
@@ -438,12 +582,19 @@ class PostgresConnectionRepository:
         # untagged legacy rows may use the pre-0042 private ownership default.
         if (
             not row.get("owner_id")
-            or not {"database_name", "port", "connect_timeout", "ssl_mode"} <= row.keys()
+            or not _NETWORK_COLUMNS <= row.keys()
             or "database" in row
             or ("backend" in row and "ownership" not in row)
         ):
             raise ConnectionStorageUnavailableError("Saved connection metadata is incomplete")
         fields = dict(row)
+        if (
+            "backend" in fields
+            and _SNAPSHOT_COLUMNS <= fields.keys()
+            and all(fields[key] is None for key in _SNAPSHOT_COLUMNS)
+        ):
+            for key in _SNAPSHOT_COLUMNS:
+                del fields[key]
         fields["database"] = fields.pop("database_name")
         try:
             return PostgresConnectionProfile.model_validate(fields)

@@ -383,7 +383,16 @@ def test_provisioner_can_bind_authoring_profile_to_product_role(client,app):
 
 def test_admin_cannot_share_other_users_private_credentials(client,app):
     from types import SimpleNamespace
-    app.state.services=SimpleNamespace(connections=SimpleNamespace(get=lambda *args: SimpleNamespace(ownership='user')))
+    from schemii.common.connections.service import ConnectionService
+    from schemii.common.connections.store import InMemoryConnectionRepository
+
+    repository = InMemoryConnectionRepository()
+    connections = ConnectionService(repository, ())
+    connections.set_authority(app.state.auth)
+    app.state.services = SimpleNamespace(connections=connections)
+    repository.get = lambda owner, identifier: SimpleNamespace(
+        id=identifier, owner_id=owner, ownership='user',
+    )
     bootstrap(client)
     private=dict(connection_id='pg_private',owner_id='another_user')
     response=client.post('/api/v1/admin/roles',json=dict(name='Private access',connections=[private]))

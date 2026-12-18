@@ -83,7 +83,7 @@ def waiting_for_permit(monkeypatch, gateway, probe, *, monitor_identity=None):
 
 def probe_request(connections, gateway, actor, profile, operation):
     services = NS(connections=connections, postgres=gateway)
-    request = NS(app=NS(state=NS(services=services)))
+    request = NS(app=NS(state=NS(services=services)), state=NS())
     handler = (
         routes.list_connection_namespaces
         if operation == "namespaces"
