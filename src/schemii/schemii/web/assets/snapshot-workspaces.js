@@ -87,7 +87,11 @@ export function createSnapshotSession(api, render) {
       } else if (busy === "verify") {
         update({ blocked: true, notice: "Could not check access. Reload to try again." });
       } else if (busy === "save") {
-        const conflict = error.status === 409 || !error.status || error.status >= 500;
+        if (error.status === 409 && error.code === "workspace_limit_reached") {
+          update({ notice: "Saved position limit reached. Free space in another workspace or ask an administrator to raise the limit, then try again." });
+          return;
+        }
+        const conflict = error.code === "invalid_response" || error.status === 409 || !error.status || error.status >= 500;
         update({ conflict, notice: conflict ? "" : "Layout could not be saved. Your changes are still here." });
       } else if (busy === "compare") {
         update({ comparison: null, notice: "Could not compare. Showing the saved diagram." });

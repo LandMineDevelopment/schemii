@@ -187,6 +187,49 @@ test("native inspector renders protected SQL as text with source flags, auxiliar
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+for (const [outcome, response, retry] of [
+  ["position limit", () => Response.json({ error: { code: "workspace_limit_reached" } }, { status: 409 }), true],
+  ["revision conflict", () => Response.json({ error: { code: "workspace_conflict" } }, { status: 409 }), false],
+  ["unreadable success", () => new Response("{", { status: 200 }), false],
+]) {
+  test(`layout save keeps moved cards after ${outcome} and only retries a confirmed rejection`, async t => {
+    const get = fixture(t);
+    const workspace = { id: "saved_1", revision: 4, name: "Library", connectionId: "sqlite_a", connectionRevision: 3,
+      generation: "10", fingerprint: catalog.fingerprint, access: "granted" };
+    const writes = [];
+    t.mock.method(globalThis, "fetch", async (path, options) => {
+      if (path.endsWith("snapshot-workspaces")) return Response.json({ enabled: true, profiles: [], workspaces: [workspace] });
+      if (options.method !== "PUT") return Response.json({ workspace, catalog, tables: [{ name: child, x: 10, y: 11 }] });
+      writes.push(JSON.parse(options.body));
+      if (writes.length === 1) return response();
+      return Response.json({ workspace: { ...workspace, revision: 5 }, catalog, tables: writes[1].tables });
+    });
+    const manager = bindSnapshotWorkspaces({ openDialog(dialog) { dialog.open = true; } });
+    await manager.refresh();
+    get("open-snapshots").click();
+    await settle();
+    get("snapshot-list").querySelectorAll("button")[0].click();
+    await settle();
+    const card = get("snapshot-cards").children[1];
+    card.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowRight" }));
+    const save = get("snapshot-save");
+    save.click();
+    await settle();
+    assert.equal(manager.hasDraft, true);
+    assert.equal(get("snapshot-cards").children[1], card);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].expectedRevision, 4);
+    assert.deepEqual(writes[0].tables[1], { name: child, x: 18, y: 11 });
+    assert.equal(save.disabled, !retry);
+    assert.match(get("snapshot-status").textContent, retry ? /limit.*try again/i : /Reopen/);
+    save.click();
+    await settle();
+    assert.equal(writes.length, retry ? 2 : 1);
+    if (retry) assert.deepEqual(writes[1], writes[0]);
+    assert.equal(manager.hasDraft, !retry);
+  });
+}
+
 for (const event of ["schemii:sessionchange", "schemii:logout"]) {
   test(`${event} clears a dirty diagram and pending protected request even if the page stays open`, async t => {
     const get = fixture(t);
