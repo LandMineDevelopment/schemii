@@ -7,7 +7,7 @@ import secrets
 import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import SecretStr
 
@@ -136,11 +136,12 @@ class ConnectionRepository(Protocol):
 
 @runtime_checkable
 class ManagedSnapshotRepository(Protocol):
-    """Managed pool only. Writer checks must only inspect the clock and stop signal."""
+    """Check the budget across waits and authorize inside the final writer lock."""
 
     def create_snapshot(
         self, request: ManagedSnapshotMetadata, *, sha256: str,
         check: Callable[[], None] | None = None,
+        authorize: WriteCheck | None = None,
     ) -> ManagedSnapshotProfile: ...
 
     def list_snapshots(self) -> list[ManagedSnapshotProfile]: ...
@@ -152,6 +153,7 @@ class ManagedSnapshotRepository(Protocol):
     def delete_snapshot(
         self, connection_id: str, expected_revision: int, *,
         check: Callable[[], None] | None = None,
+        authorize: WriteCheck | None = None,
     ) -> None: ...
 
 
@@ -232,6 +234,7 @@ class InMemoryConnectionRepository:
     def create_snapshot(
         self, request: ManagedSnapshotMetadata, *, sha256: str,
         check: Callable[[], None] | None = None,
+        authorize: WriteCheck | None = None,
     ) -> ManagedSnapshotProfile:
         snapshot = new_snapshot(request, sha256=sha256)
         profile = snapshot.public_profile()
@@ -241,6 +244,8 @@ class InMemoryConnectionRepository:
             self._check_capacity(snapshot.owner_id)
             if snapshot.id in self._snapshots:
                 raise ConnectionStorageUnavailableError("Snapshot identity already exists")
+            if authorize is not None:
+                authorize(None)
             if check is not None:
                 check()
             self._snapshots[snapshot.id] = snapshot
@@ -264,6 +269,7 @@ class InMemoryConnectionRepository:
     def delete_snapshot(
         self, connection_id: str, expected_revision: int, *,
         check: Callable[[], None] | None = None,
+        authorize: WriteCheck | None = None,
     ) -> None:
         with self._lock:
             if check is not None:
@@ -271,6 +277,8 @@ class InMemoryConnectionRepository:
             current = self.resolve_snapshot(connection_id)
             if current.revision != expected_revision:
                 raise ConnectionConflictError(current.revision)
+            if authorize is not None:
+                authorize(None)
             if check is not None:
                 check()
             del self._snapshots[connection_id]

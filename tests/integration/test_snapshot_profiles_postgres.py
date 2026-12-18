@@ -1,5 +1,6 @@
 """Check both repository and SQL boundaries on disposable metadata databases."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import os
 from types import SimpleNamespace
@@ -10,13 +11,14 @@ from psycopg.errors import CheckViolation, ForeignKeyViolation
 import pytest
 
 from schemii.common.auth.dependencies import AccountConnectionDependencies
-from schemii.common.auth.service import AuthService
+from schemii.common.auth.service import AuthService, PROVISION_CAPABILITY
 from schemii.common.connections.models import (
     SCHEMII_CONNECTION_OWNER_ID as POOL,
     ManagedSnapshotMetadata,
     PostgresConnectionCreate,
     PostgresConnectionUpdate,
 )
+from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import ConnectionService
 from schemii.common.connections.store import (
@@ -29,12 +31,16 @@ from schemii.common.metadata.crypto import CredentialCipher
 from schemii.common.metadata.database import MetadataMigrator, packaged_migrations
 from schemii.common.metadata.migrations import MIGRATION_PACKAGE as COMMON
 from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
+from schemii.common.sqlite.snapshots import SnapshotRegistry
 from schemii.schemii.metadata import MIGRATION_PACKAGE as SCHEMII
 from schemii.schemer.metadata.migrations import MIGRATION_PACKAGE as SCHEMER
 from schemii.schemoo.metadata.migrations import MIGRATION_PACKAGE as SCHEMOO
+from tests.integration.test_metadata_target_checks_postgres import _wait_for_writer
 from tests.integration.test_target_profiles_postgres import (
     upgrade_database as upgrade_database,
 )
+from tests.test_snapshot_service import _role, _service
+from tests.test_sqlite_snapshots import _KEY, _publish, root as root
 
 
 _REQUEST = ManagedSnapshotMetadata(
@@ -45,6 +51,65 @@ _REQUEST = ManagedSnapshotMetadata(
     generation=1,
 )
 _DIGEST = "b" * 64
+
+
+@pytest.mark.parametrize("delete", [False, True])
+@pytest.mark.parametrize("change", ["demoted", "disabled", "unchanged"])
+def test_snapshot_provisioning_after_writer_wait(
+    upgrade_database, root, delete, change
+):
+    connect = upgrade_database
+    MetadataMigrator(
+        connect, packaged_migrations((COMMON, SCHEMII, SCHEMOO, SCHEMER))
+    ).migrate()
+    _publish(root)
+    auth = AuthService(connect, enabled=True, setup_token="unused")
+    actor, role = uuid4().hex, uuid4().hex
+    with auth.store.transaction(write=True) as state:
+        state["users"][actor] = dict(
+            id=actor,
+            username=actor,
+            display_name=actor,
+            password_hash="unused",
+            is_admin=False,
+            disabled=False,
+        )
+        state["roles"][role] = _role(role, actor, PROVISION_CAPABILITY)
+    store = PostgresConnectionRepository(connect, CredentialCipher(os.urandom(32)))
+    service = _service(auth, store, SnapshotRegistry(root))
+    saved = service.register_snapshot(actor, _KEY, 1)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with connect() as peer:
+            if delete:
+                peer.execute(
+                    "SELECT id FROM metadata.postgres_connections WHERE id=%s FOR UPDATE",
+                    (saved.id,),
+                )
+                pending = pool.submit(service.delete_snapshot, actor, saved.id, 1)
+            else:
+                peer.execute(
+                    "SELECT id FROM metadata.users WHERE id=%s FOR UPDATE", (POOL,)
+                )
+                pending = pool.submit(service.register_snapshot, actor, _KEY, 1)
+            _wait_for_writer(peer, pending)
+            if change == "demoted":
+                peer.execute(
+                    "DELETE FROM metadata.auth_user_roles WHERE user_id=%s AND role_id=%s",
+                    (actor, role),
+                )
+            elif change == "disabled":
+                peer.execute(
+                    "UPDATE metadata.auth_accounts SET disabled=true WHERE user_id=%s",
+                    (actor,),
+                )
+        if change == "unchanged":
+            pending.result(timeout=5)
+            assert len(store.list_snapshots()) == (0 if delete else 2)
+        else:
+            with pytest.raises(ConnectionTargetForbiddenError) as error:
+                pending.result(timeout=5)
+            assert error.value.code == "target_operation_forbidden"
+            assert store.list_snapshots() == [saved]
 
 
 @pytest.mark.parametrize("delete", [False, True])

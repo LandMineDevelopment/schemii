@@ -326,10 +326,10 @@ class PostgresConnectionRepository:
             raise ConnectionConflictError(revision)
         if self._mutation_guard is not None:
             self._mutation_guard(cursor, owner_id, connection_id, "delete", frozenset())
-        if check is not None:
-            check()
         if authorize is not None:
             authorize(cursor)
+        if check is not None:
+            check()
         cursor.execute(
             """
             DELETE FROM metadata.postgres_connections
@@ -341,11 +341,14 @@ class PostgresConnectionRepository:
     def create_snapshot(
         self, request: ManagedSnapshotMetadata, *, sha256: str,
         check: Callable[[], None] | None = None,
+        authorize: WriteCheck | None = None,
     ) -> ManagedSnapshotProfile:
         snapshot = new_snapshot(request, sha256=sha256)
         with self._transaction(check=check) as connection:
             with connection.cursor() as cursor:
                 self._lock_capacity(cursor, snapshot.owner_id, check=check)
+                if authorize is not None:
+                    authorize(cursor)
                 if check is not None:
                     check()
                 cursor.execute(
@@ -391,13 +394,14 @@ class PostgresConnectionRepository:
     def delete_snapshot(
         self, connection_id: str, expected_revision: int, *,
         check: Callable[[], None] | None = None,
+        authorize: WriteCheck | None = None,
     ) -> None:
         with self._transaction(check=check) as connection:
             with connection.cursor() as cursor:
                 current = self._select_snapshot(cursor, connection_id, lock=True)
                 self._delete_locked(
                     cursor, current.owner_id, connection_id, current.revision, expected_revision,
-                    check=check,
+                    check=check, authorize=authorize,
                 )
 
     def _select_snapshot(

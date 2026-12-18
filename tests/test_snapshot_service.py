@@ -739,9 +739,11 @@ def test_late_dependency_check_cannot_delete_a_snapshot(service, monkeypatch, co
 
 
 @pytest.mark.parametrize("delete", [False, True])
-@pytest.mark.parametrize("code", ["snapshot_cancelled", "snapshot_timeout"])
+@pytest.mark.parametrize(
+    "change", ["snapshot_cancelled", "snapshot_timeout", "demoted", "disabled"]
+)
 def test_snapshot_writer_rechecks_after_repository_lock(
-    service, store, monkeypatch, delete, code
+    service, store, auth, monkeypatch, delete, change
 ):
     saved = service.register_snapshot("admin", _KEY, 1)
     token = ReadCancellation()
@@ -771,13 +773,27 @@ def test_snapshot_writer_rechecks_after_repository_lock(
         with lock:
             job = pool.submit(write, deadline=deadline, cancel=token)
             assert waiting.wait(2)
-            if code == "snapshot_cancelled":
+            if change == "snapshot_cancelled":
                 token.cancel()
-            else:
+            elif change == "snapshot_timeout":
                 now = deadline
-        with pytest.raises(SnapshotReadError) as error:
-            job.result(timeout=2)
-        assert error.value.code == code
+            else:
+                with auth.store.transaction(write=True) as state:
+                    if change == "demoted":
+                        state["roles"]["admins"]["user_ids"].clear()
+                    else:
+                        state["users"]["admin"]["disabled"] = True
+        if change in ("demoted", "disabled"):
+            with pytest.raises(ConnectionTargetForbiddenError) as denied:
+                job.result(timeout=2)
+            assert denied.value.code == "target_operation_forbidden"
+            with auth.store.transaction(write=True) as state:
+                state["roles"]["admins"]["user_ids"] = ["admin"]
+                state["users"]["admin"]["disabled"] = False
+        else:
+            with pytest.raises(SnapshotReadError) as error:
+                job.result(timeout=2)
+            assert error.value.code == change
     assert service.list_managed_snapshots("admin") == [saved]
     assert not reader._actors and not reader._resources
     write()

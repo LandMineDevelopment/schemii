@@ -5,7 +5,7 @@ from __future__ import annotations
 import builtins
 import threading
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Iterator, Protocol, runtime_checkable
@@ -217,12 +217,34 @@ class ConnectionService:
     def delete_schemii_owned(self, connection_id: str, expected_revision: int) -> None:
         self.delete(SCHEMII_CONNECTION_OWNER_ID, connection_id, expected_revision)
 
-    def _require_admin(self, actor_id: str) -> None:
+    def _require_admin(self, actor_id: str, *, cursor: Any | None = None) -> None:
+        from schemii.common.auth.service import PROVISION_CAPABILITY
+
         auth = self._auth
-        if auth is None or not auth.enabled or not auth.is_admin(actor_id):
+        if auth is None or not auth.enabled or not (
+            auth.is_admin(actor_id) if cursor is None
+            else auth.lock_capability(cursor, actor_id, PROVISION_CAPABILITY)
+        ):
             raise ConnectionTargetForbiddenError(
                 "Administrator access required", code="target_operation_forbidden",
             )
+
+    @contextmanager
+    def _snapshot_writer(
+        self, actor_id: str, budget: snapshot_reads.ReadBudget,
+    ) -> Iterator[WriteCheck]:
+        self._require_admin(actor_id)
+        budget.check()
+        with ExitStack() as locks:
+            def authorize(cursor: Any | None) -> None:
+                budget.check()
+                # Acquire in repository -> account order. PostgreSQL holds the
+                # membership through commit. In memory, hold it through publication.
+                if cursor is None and self._auth is not None:
+                    locks.enter_context(_snapshot_write_lock(self._auth.store.lock, budget, wait=0.25))
+                self._require_admin(actor_id, cursor=cursor)
+
+            yield authorize
 
     def _snapshot_store(self) -> ManagedSnapshotRepository:
         if not isinstance(self._repository, ManagedSnapshotRepository):
@@ -282,9 +304,10 @@ class ConnectionService:
             backend="sqlite", profile_version=1, name=info.label,
             snapshot_id=info.snapshot_id, generation=info.generation,
         )
-        self._require_admin(actor_id)
-        budget.check()
-        return self._snapshot_store().create_snapshot(request, sha256=digest, check=budget.check)
+        with self._snapshot_writer(actor_id, budget) as authorize:
+            return self._snapshot_store().create_snapshot(
+                request, sha256=digest, check=budget.check, authorize=authorize,
+            )
 
     @contextmanager
     def snapshot_grant_guard(
@@ -320,9 +343,10 @@ class ConnectionService:
                 raise ConnectionConflictError(profile.revision)
             self._require_unused(SCHEMII_CONNECTION_OWNER_ID, connection_id)
             budget.check()
-            self._require_admin(actor_id)
-            budget.check()
-            store.delete_snapshot(connection_id, expected_revision, check=budget.check)
+            with self._snapshot_writer(actor_id, budget) as authorize:
+                store.delete_snapshot(
+                    connection_id, expected_revision, check=budget.check, authorize=authorize,
+                )
 
     def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile:
         require_postgres_id(connection_id)
