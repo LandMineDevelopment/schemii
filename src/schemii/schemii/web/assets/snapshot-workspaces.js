@@ -328,7 +328,8 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
     const available = state.profiles.length || state.workspaces.length;
     entry.hidden = session.ended || (!dialog.open && !available && !state.notice);
     dialog.classList.toggle("has-diagram", Boolean(view));
-    get("title").textContent = visible ? `${view.workspace.name} · Generation ${view.workspace.generation}` : "Snapshots";
+    get("title").textContent = visible ? view.workspace.name : "Snapshots";
+    get("generation").textContent = visible ? ` · Generation ${view.workspace.generation}` : "";
     get("status").textContent = snapshotStatus(state);
     get("reload").hidden = Boolean(view) && !blocked;
     get("reload").disabled = Boolean(busy);

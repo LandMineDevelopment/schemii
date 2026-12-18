@@ -394,6 +394,7 @@ test("real dialog bindings restore exact layouts, draw identity-like names, move
   revoked = true;
   document.dispatchEvent(new Event("visibilitychange"));
   await settle();
+  assert.equal(get("snapshot-generation").textContent, "");
   for (const id of ["snapshot-details", "snapshot-table-matches", "snapshot-title", "snapshot-cards", "snapshot-object"]) {
     assert.doesNotMatch(get(id).textContent, /private|Library|order.detail|CREATE TABLE/);
   }
@@ -531,7 +532,10 @@ test("the query stays local through editing, cancellation, browsing and guarded 
   const f = await dataFixture(t);
   const { get, manager, requests } = f;
   const sql = get("snapshot-sql");
+  assert.equal(get("snapshot-title").textContent, "Library");
+  assert.equal(get("snapshot-generation").textContent, " · Generation 10");
   get("snapshot-query").click();
+  assert.equal(get("snapshot-generation").textContent, " · Generation 10");
   assert.equal(document.activeElement, sql);
   assert.equal(get("snapshot-run").disabled, true);
   edit(sql, "DROP TABLE x");
