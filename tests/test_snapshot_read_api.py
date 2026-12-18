@@ -398,6 +398,109 @@ def _independent_reads(admin, api, profile):
     return other, grants, peer, independent
 
 
+@pytest.mark.parametrize(
+    "change", ["direct", "membership", "grant", "delete", "covered"]
+)
+def test_unobserved_grant_loss_ends_original_reads(
+    admin, api, profile, document, change
+):
+    prior, current = _same_grant(api, profile, document)
+    account = f"{_ACCOUNTS}/{_actor(api)}"
+    other, grants, peer, independent = _independent_reads(admin, api, profile)
+    page = _run(api, prior)
+    export = _run(api, current, table="items")
+    reservation = _reserve(api, current)
+    role = dict(
+        name="Readers",
+        user_ids=[_actor(api)],
+        capabilities=_CAPS,
+        connections=[_grant(profile)],
+    )
+
+    if change != "direct":
+        added = admin.post(_ROLES, json=role)
+        assert added.status_code == 201
+        path = f"{_ROLES}/{added.json()['id']}"
+    if change != "covered":
+        assert admin.patch(account, json=_access(other)).status_code == 200
+
+    # No read, cancellation, maintenance tick or authorization probe between
+    # dropping the last qualifying path and granting the same target again.
+    if change == "direct":
+        assert admin.patch(account, json=grants).status_code == 200
+    elif change == "delete":
+        assert admin.delete(path).status_code == 204
+        assert admin.post(_ROLES, json=role).status_code == 201
+    else:
+        field = "user_ids" if change == "membership" else "connections"
+        assert admin.put(path, json={**role, field: []}).status_code == 200
+        assert admin.put(path, json=role).status_code == 200
+
+    outcomes = [
+        api.get(page),
+        api.get(export + "/export.csv"),
+        api.post(reservation + "/run", json=dict(operation="query", sql=_SELECT)),
+    ]
+    if change == "covered":
+        assert [r.status_code for r in outcomes] == [200, 200, 200]
+    else:
+        assert [r.status_code for r in outcomes] == [410, 410, 410]
+        for response in outcomes:
+            _hidden(response, 410, "snapshot_stale")
+        assert _PRIVATE in api.get(_run(api, current)).text
+    assert _PRIVATE in admin.get(peer).text
+    assert "other row" in api.get(independent).text
+
+
+def test_regrant_during_export_cannot_publish_a_previously_formatted_body(
+    admin, api, profile, document, monkeypatch
+):
+    path = _run(api, document)
+    account = f"{_ACCOUNTS}/{_actor(api)}"
+    ready, release = Event(), Event()
+    original = routes._ReadResponse._work
+
+    def paused(*args):
+        body = original(*args)
+        ready.set()
+        assert release.wait(5)
+        return body
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(routes._ReadResponse, "_work", paused)
+        job = pool.submit(api.get, path + "/export.csv")
+        try:
+            assert ready.wait(5)
+            revoked = {"direct_access": {"capabilities": _CAPS}}
+            assert admin.patch(account, json=revoked).status_code == 200
+            assert admin.patch(account, json=_access(profile)).status_code == 200
+        finally:
+            release.set()
+        _hidden(job.result(timeout=5), 409, "snapshot_cancelled")
+    assert not api.app.state.snapshot_reads._handles
+    assert _PRIVATE in api.get(_run(api, document)).text
+
+
+def test_lost_grant_releases_capacity_without_waiting_for_a_read(
+    admin, api, profile, document
+):
+    account = f"{_ACCOUNTS}/{_actor(api)}"
+    for _ in range(4):
+        _run(api, document)
+    actor = _actor(api)
+    with pytest.raises(RuntimeError, match="rollback"):
+        with api.app.state.auth.store.transaction(write=True) as state:
+            state["roles"][direct_role_id(actor)]["connections"] = []
+            raise RuntimeError("rollback")
+    reads = api.app.state.snapshot_reads
+    assert len(reads._handles) == 4
+    revoked = {"direct_access": {"capabilities": _CAPS}}
+    assert admin.patch(account, json=revoked).status_code == 200
+    assert not reads._handles
+    assert admin.patch(account, json=_access(profile)).status_code == 200
+    assert _PRIVATE in api.get(_run(api, document)).text
+
+
 def test_observed_grant_loss_fences_sibling_exports_after_regrant(
     admin, api, profile, document, registry, monkeypatch
 ):

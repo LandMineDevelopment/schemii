@@ -61,6 +61,7 @@ class RetainedRead:
     stable_key: bool = False
 
 
+Grants = Callable[[set[str]], dict[str, set[str]]]
 Check = Callable[[TargetOperation, ReadBudget], ReadScope]
 Run = Callable[[ReadScope, ReadBudget], RetainedRead]
 
@@ -111,6 +112,10 @@ class _Handle:
     size: int = 0
     active: list[ReadCancellation] = field(default_factory=list)
     retired: bool = False
+
+    @property
+    def binding(self) -> TargetBinding | None:
+        return self.scope.binding if self.scope else self.pending_binding
 
     def authorize(
         self, check: Check, budget: ReadBudget, *, export: bool = False
@@ -291,16 +296,59 @@ class SnapshotReads:
             for handle in list(self._handles.values()):
                 if handle.actor != actor_id:
                     continue
-                target = (
-                    handle.scope.binding if handle.scope else handle.pending_binding
-                )
                 if (
                     (workspace is None and binding is None)
                     or handle.workspace == workspace
-                    or (binding is not None and target == binding)
+                    or (binding is not None and handle.binding == binding)
                 ):
                     signals.extend(self._retire(handle))
         _interrupt([signal for signal in signals if signal is not observer])
+
+    def grants_changing(
+        self, before: Grants, after: Grants
+    ) -> Callable[[], None] | None:
+        """Fence a regrant under the identity writer, even without a denied read.
+
+        Remove idle reads on commit. Active requests check authority at every
+        publication and retain their original denial. Before any writer can
+        restore access, interrupt even those requests still waiting to check.
+        """
+        with self._lock:
+            targets = {
+                key: binding
+                for key, handle in self._handles.items()
+                if not handle.retired and (binding := handle.binding) is not None
+            }
+        if not targets:
+            return None
+
+        actors = {binding.actor_id for binding in targets.values()}
+        previous = before(actors)
+        current = after(actors)
+        signals = []
+        lost: list[str] = []
+        with self._lock:
+            for key, binding in targets.items():
+                handle = self._handles.get(key)
+                if handle is None or handle.retired:
+                    continue
+                profile = binding.identity.profile_id
+                if profile not in previous[binding.actor_id]:
+                    signals.extend(self._retire(handle))
+                elif profile not in current[binding.actor_id]:
+                    lost.append(key)
+        _interrupt(signals)
+
+        def committed() -> None:
+            # A later edit might already have committed. Touch only IDs from
+            # this transition, never a fresh read admitted under a new grant.
+            with self._lock:
+                for key in lost:
+                    handle = self._handles.get(key)
+                    if handle is not None and not handle.active:
+                        self._retire(handle)
+
+        return committed if lost else None
 
     def prune(self) -> None:
         signals: list[ReadCancellation] = []

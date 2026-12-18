@@ -518,6 +518,7 @@ def create_app(
     if application.state.auth.enabled:
         active_services.connections.register_dependency_provider(AccountConnectionDependencies(application.state.auth))
     application.state.snapshot_reads = SnapshotReads()
+    application.state.auth.watch_snapshot_grants(application.state.snapshot_reads.grants_changing)
 
     def on_denied(identity) -> None:
         if "schemii:access" not in identity.capabilities:
