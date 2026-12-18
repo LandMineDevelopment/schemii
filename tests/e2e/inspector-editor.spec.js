@@ -76,7 +76,7 @@ test("Explorer and table fields keep one rounded focus indicator on the active c
     await page.keyboard.press("/");
     const search = page.getByRole("searchbox", { name: "Find a table or column" });
     await expect(search).toBeFocused();
-    await expect(page.locator(".table-search")).toHaveCSS("box-shadow", "none");
+    await expect(page.locator(".table-search", { has: search })).toHaveCSS("box-shadow", "none");
     const first = page.getByRole("button", { name: "Locate editor_alpha" });
     await expect(first).toHaveCSS("border-top-width", "0px");
     await expect(first).toHaveCSS("outline-style", "none");
