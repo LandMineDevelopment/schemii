@@ -5,12 +5,12 @@ from __future__ import annotations
 import secrets
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 
 from schemii.common.connections.dependencies import ConnectionDependentResource
-from schemii.common.connections.operations import TargetChangedError
+from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import WriteCheck
 from schemii.common.errors import MetadataStorageUnavailableError
@@ -23,11 +23,20 @@ from schemii.schemii.designs.store import DesignRepository
 
 from .models import (
     SchemiiWorkspace,
+    SchemiiWorkspaceCreate,
     WorkspaceCreateRecord,
     SchemiiWorkspaceLayoutUpdate,
     TableColumnDisplayOrder,
     WorkspaceImportSummary,
     WorkspaceMetadataUpdate,
+)
+from .snapshot_models import (
+    SnapshotAuthorizer,
+    SnapshotLayoutUpdate,
+    SnapshotWorkspace,
+    SnapshotWorkspaceSummary,
+    catalog_evidence,
+    valid_snapshot_binding,
 )
 
 MAX_WORKSPACES_PER_OWNER = 1_000
@@ -128,6 +137,10 @@ class WorkspaceNotFoundError(WorkspaceRepositoryError):
     """The requested workspace does not exist for this owner."""
 
 
+class SnapshotLayoutError(WorkspaceRepositoryError):
+    """The submitted positions do not belong to this immutable snapshot."""
+
+
 class WorkspaceConflictError(WorkspaceRepositoryError):
     """The workspace changed after it was read."""
 
@@ -190,6 +203,36 @@ class WorkspaceTargetExistsError(WorkspaceRepositoryError):
         super().__init__("The PostgreSQL workspace already exists")
 
 
+def prepare_snapshot(
+    owner_id: str, name: str, binding: TargetBinding, catalog_json: str,
+) -> tuple[str, str]:
+    if not valid_snapshot_binding(owner_id, binding):
+        raise WorkspaceNotFoundError("Snapshot workspace was not found")
+    name = SchemiiWorkspaceCreate(name=name).name
+    if "\x00" in name:
+        raise ValueError("Invalid workspace name")
+    fingerprint, _ = catalog_evidence(binding, catalog_json)
+    return name, fingerprint
+
+
+def validate_snapshot_layout(
+    revision: int, request: SnapshotLayoutUpdate, names: set[str],
+) -> None:
+    if revision != request.expected_revision:
+        raise WorkspaceConflictError(revision)
+    if any(position.name not in names for position in request.tables):
+        raise SnapshotLayoutError("Positions must refer to saved tables or views")
+
+
+def snapshot_dependency(provider: str, workspace_id: str, revision: int) -> ConnectionDependentResource:
+    # A profile administrator need not have access to the owner's saved source.
+    return ConnectionDependentResource(
+        provider=provider, kind="snapshot_workspace", resource_id=workspace_id,
+        revision=revision, name="Saved snapshot diagram", deletion_blocked=True,
+        blocking_reason="Remove the saved snapshot diagram before deleting this profile.",
+    )
+
+
 @runtime_checkable
 class WorkspaceRepository(Protocol):
     dependency_name: str
@@ -247,6 +290,26 @@ class WorkspaceRepository(Protocol):
         *, guard: WorkspaceMutationGuard | None = None,
     ) -> None: ...
 
+    def list_snapshots(self, owner_id: str) -> list[SnapshotWorkspaceSummary]: ...
+
+    def get_snapshot_summary(self, owner_id: str, workspace_id: str) -> SnapshotWorkspaceSummary: ...
+
+    def create_snapshot(
+        self, owner_id: str, *, name: str, binding: TargetBinding, catalog_json: str,
+        authorize: SnapshotAuthorizer, check: Callable[[], None],
+    ) -> SnapshotWorkspace: ...
+
+    def get_snapshot(
+        self, owner_id: str, workspace_id: str, *, authorize: SnapshotAuthorizer,
+    ) -> SnapshotWorkspace: ...
+
+    def update_snapshot_layout(
+        self, owner_id: str, workspace_id: str, request: SnapshotLayoutUpdate, *,
+        authorize: SnapshotAuthorizer,
+    ) -> SnapshotWorkspace: ...
+
+    def delete_snapshot(self, owner_id: str, workspace_id: str, expected_revision: int) -> None: ...
+
     def count_for_connection(self, owner_id: str, connection_id: str) -> int: ...
 
     def dependencies_for_connection(
@@ -278,6 +341,7 @@ class InMemoryWorkspaceRepository:
         ):
             raise ValueError("workspace limits must be positive")
         self._records: dict[str, dict[str, SchemiiWorkspace]] = {}
+        self._snapshots: dict[str, dict[str, SnapshotWorkspace]] = {}
         self._lock = threading.RLock()
         self._max_workspaces_per_owner = max_workspaces_per_owner
         self._max_table_positions_per_owner = max_table_positions_per_owner
@@ -300,6 +364,21 @@ class InMemoryWorkspaceRepository:
 
     def _mutation_blocked(self, owner_id: str, workspace_id: str) -> bool:
         return any(guard(owner_id, workspace_id) for guard in self._mutation_guards)
+
+    def _check_workspace_capacity(self, owner_id: str) -> None:
+        count = len(self._records.get(owner_id, {})) + len(self._snapshots.get(owner_id, {}))
+        if count >= self._max_workspaces_per_owner:
+            raise WorkspaceLimitError("workspace", self._max_workspaces_per_owner)
+
+    def _check_position_capacity(self, owner_id: str, workspace_id: str, requested: int) -> None:
+        others = sum(
+            len(workspace.tables)
+            for records in (self._records, self._snapshots)
+            for candidate_id, workspace in records.get(owner_id, {}).items()
+            if candidate_id != workspace_id
+        )
+        if others + requested > self._max_table_positions_per_owner:
+            raise WorkspaceLimitError("table position", self._max_table_positions_per_owner)
 
     @contextmanager
     def execution_claim_guard(
@@ -358,8 +437,7 @@ class InMemoryWorkspaceRepository:
         del expected_connection_revision
         with self._lock:
             owner_records = self._records.setdefault(owner_id, {})
-            if len(owner_records) >= self._max_workspaces_per_owner:
-                raise WorkspaceLimitError("workspace", self._max_workspaces_per_owner)
+            self._check_workspace_capacity(owner_id)
             now = datetime.now(timezone.utc)
             workspace = SchemiiWorkspace(
                 id=f"ws_{secrets.token_hex(16)}",
@@ -426,8 +504,7 @@ class InMemoryWorkspaceRepository:
             )
             if existing is not None:
                 raise WorkspaceTargetExistsError(existing)
-            if len(owner_records) >= self._max_workspaces_per_owner:
-                raise WorkspaceLimitError("workspace", self._max_workspaces_per_owner)
+            self._check_workspace_capacity(owner_id)
             now = datetime.now(timezone.utc)
             workspace = SchemiiWorkspace(
                 id=f"ws_{secrets.token_hex(16)}",
@@ -507,16 +584,7 @@ class InMemoryWorkspaceRepository:
                 raise WorkspaceConflictError(current.revision)
             if guard is not None:
                 guard.check(WorkspaceTarget.from_workspace(current), None)
-            other_position_count = sum(
-                len(workspace.tables)
-                for candidate_id, workspace in self._records[owner_id].items()
-                if candidate_id != workspace_id
-            )
-            if other_position_count + len(request.tables) > self._max_table_positions_per_owner:
-                raise WorkspaceLimitError(
-                    "table position",
-                    self._max_table_positions_per_owner,
-                )
+            self._check_position_capacity(owner_id, workspace_id, len(request.tables))
             column_orders = current.column_orders
             if request.column_orders is not None:
                 other_order_entries = sum(
@@ -571,6 +639,86 @@ class InMemoryWorkspaceRepository:
                     discard(owner_id, workspace_id)
             del self._records[owner_id][workspace_id]
 
+    def _snapshot(self, owner_id: str, workspace_id: str) -> SnapshotWorkspace:
+        try:
+            return self._snapshots[owner_id][workspace_id]
+        except KeyError:
+            raise WorkspaceNotFoundError("Snapshot workspace was not found") from None
+
+    def list_snapshots(self, owner_id: str) -> list[SnapshotWorkspaceSummary]:
+        with self._lock:
+            return [item.summary() for item in self._snapshots.get(owner_id, {}).values()]
+
+    def get_snapshot_summary(self, owner_id: str, workspace_id: str) -> SnapshotWorkspaceSummary:
+        with self._lock:
+            return self._snapshot(owner_id, workspace_id).summary()
+
+    def create_snapshot(
+        self, owner_id: str, *, name: str, binding: TargetBinding, catalog_json: str,
+        authorize: SnapshotAuthorizer, check: Callable[[], None],
+    ) -> SnapshotWorkspace:
+        name, fingerprint = prepare_snapshot(owner_id, name, binding, catalog_json)
+        with self._lock:
+            check()
+            authorize(binding)
+            check()
+            for current in self._snapshots.get(owner_id, {}).values():
+                if current.binding == binding and current.fingerprint == fingerprint:
+                    return current
+            self._check_workspace_capacity(owner_id)
+            now = datetime.now(timezone.utc)
+            saved = SnapshotWorkspace(
+                id=f"sw_{secrets.token_hex(16)}", name=name, revision=1,
+                binding=binding, fingerprint=fingerprint, catalog_json=catalog_json,
+                tables=(), created_at=now, updated_at=now,
+            )
+            check()
+            self._snapshots.setdefault(owner_id, {})[saved.id] = saved
+            return saved
+
+    def get_snapshot(
+        self, owner_id: str, workspace_id: str, *, authorize: SnapshotAuthorizer,
+    ) -> SnapshotWorkspace:
+        with self._lock:
+            current = self._snapshot(owner_id, workspace_id)
+            authorize(current.binding)
+            return current
+
+    def update_snapshot_layout(
+        self, owner_id: str, workspace_id: str, request: SnapshotLayoutUpdate, *,
+        authorize: SnapshotAuthorizer,
+    ) -> SnapshotWorkspace:
+        request = SnapshotLayoutUpdate.model_validate(request)
+        with self._lock:
+            current = self._snapshot(owner_id, workspace_id)
+            authorize(current.binding)
+            _, names = catalog_evidence(current.binding, current.catalog_json)
+            validate_snapshot_layout(current.revision, request, names)
+            self._check_position_capacity(owner_id, workspace_id, len(request.tables))
+            authorize(current.binding)
+            updated = replace(
+                current, revision=current.revision + 1, updated_at=datetime.now(timezone.utc),
+                tables=request.tables,
+            )
+            self._snapshots[owner_id][workspace_id] = updated
+            return updated
+
+    def delete_snapshot(self, owner_id: str, workspace_id: str, expected_revision: int) -> None:
+        with self._lock:
+            current = self._snapshot(owner_id, workspace_id)
+            if current.revision != expected_revision:
+                raise WorkspaceConflictError(current.revision)
+            del self._snapshots[owner_id][workspace_id]
+
+    def _profile_snapshots(
+        self, owner_id: str, connection_id: str,
+    ) -> Iterator[SnapshotWorkspace]:
+        for workspaces in self._snapshots.values():
+            for workspace in workspaces.values():
+                identity = workspace.binding.identity
+                if identity.owner_id == owner_id and identity.profile_id == connection_id:
+                    yield workspace
+
     def count_for_connection(self, owner_id: str, connection_id: str) -> int:
         with self._lock:
             return sum(
@@ -578,7 +726,7 @@ class InMemoryWorkspaceRepository:
                 and (getattr(workspace, "connection_owner_id", None) or actor_id) == owner_id
                 for actor_id, workspaces in self._records.items()
                 for workspace in workspaces.values()
-            )
+            ) + sum(1 for _ in self._profile_snapshots(owner_id, connection_id))
 
     def dependencies_for_connection(
         self,
@@ -615,6 +763,10 @@ class InMemoryWorkspaceRepository:
                             ),
                         )
                     )
+            resources.extend(
+                snapshot_dependency(self.dependency_name, workspace.id, workspace.revision)
+                for workspace in self._profile_snapshots(owner_id, connection_id)
+            )
             return tuple(resources)
 
     def _record(self, owner_id: str, workspace_id: str) -> SchemiiWorkspace:

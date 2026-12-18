@@ -33,8 +33,8 @@ DEVELOPER_ROUTES_PATH = "/_developer/routes"
 _MAX_CALLS_PER_ROUTE = 24
 _MAX_DEPENDENCIES_PER_ROUTE = 24
 _MAX_MODELS_PER_ROLE = 32
-# The installed routes, including snapshot management, reference 705 objects.
-_MAX_OBJECTS = 736
+# The 237 routes with SQLite workspaces reach the previous 736-object limit.
+_MAX_OBJECTS = 768
 _MAX_ROUTES = 256
 _MAX_DOCSTRING_CHARACTERS = DEFAULT_DOCSTRING_LIMIT
 _MAX_HIGHLIGHT_SEGMENTS = DEFAULT_HIGHLIGHT_SEGMENT_LIMIT

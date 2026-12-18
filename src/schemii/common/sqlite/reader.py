@@ -11,15 +11,18 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from math import isfinite
 import re
 from threading import Event, Lock
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from schemii.common.backends import TargetIdentity
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 
 from . import policy
+from .catalog import SQLiteCatalog, _inspect
 from .errors import SnapshotError
 from .policy import Row, Scope, SnapshotReadError as SnapshotReadError
 from .snapshots import SnapshotRegistry
@@ -43,6 +46,9 @@ _RESOURCE_LIMIT = 4
 class ReadResult:
     columns: tuple[str, ...] = field(repr=False)
     rows: tuple[Row, ...] = field(repr=False)
+
+
+_Query = Callable[[str, Row], ReadResult]
 
 
 class ReadCancellation:
@@ -90,6 +96,12 @@ class ReadBudget:
     def start(
         cls, deadline: float | None = None, cancel: ReadCancellation | None = None
     ) -> ReadBudget:
+        if (
+            deadline is not None
+            and type(deadline) is not int
+            and (type(deadline) is not float or not isfinite(deadline))
+        ):
+            raise SnapshotReadError("snapshot_timeout")
         limit = monotonic() + _LIFETIME_SECONDS
         budget = cls(
             limit if deadline is None else min(limit, deadline),
@@ -168,50 +180,67 @@ def _authorize(check: Check, selected: TargetBinding | None = None) -> TargetBin
     raise SnapshotReadError("snapshot_denied")
 
 
-def _execute(
+@contextmanager
+def _execution(
     connection: sqlite3.Connection,
     scope: Scope,
-    sql: str,
-    parameters: Row,
     cancel: ReadCancellation,
     deadline: float,
-) -> ReadResult:
+) -> Iterator[_Query]:
     import sqlite3
 
     steps = 0
+    # SQLite resets its progress interval for each statement. Count even
+    # short metadata queries against the same operation-wide budget.
+    interval = 1 if scope is Scope.INSPECT else _PROGRESS_INTERVAL
+    rows_left = _MAX_ROWS
+    remaining = _MAX_BYTES
 
     def progress() -> int:
         nonlocal steps
-        steps += _PROGRESS_INTERVAL
+        steps += interval
         return int(
             steps >= _MAX_STEPS or cancel._stopped.is_set() or monotonic() >= deadline
         )
 
-    try:
+    def query(sql: str, parameters: Row) -> ReadResult:
+        nonlocal rows_left, remaining
         cancel._check(deadline)
-        try:
-            connection.set_progress_handler(progress, _PROGRESS_INTERVAL)
-            policy.install(connection, scope)
-        except sqlite3.Error:
-            cancel._check(deadline)
-            raise SnapshotReadError("sqlite_unavailable") from None
         if scope is Scope.READ:
             policy.check_plan(connection, sql, parameters)
         cancel._check(deadline)
         with closing(connection.execute(sql, parameters)) as cursor:
+            if cursor.description is None:
+                raise SnapshotReadError("sqlite_unavailable")
             columns = tuple(column[0] for column in cursor.description)
-            remaining = _MAX_BYTES - sum(map(policy.size, columns))
+            remaining -= sum(map(policy.size, columns))
             if remaining < 0:
                 raise SnapshotReadError("snapshot_limit")
             rows: list[Row] = []
             for row in cursor:
                 cancel._check(deadline)
                 remaining -= sum(map(policy.size, row))
-                if len(rows) >= _MAX_ROWS or remaining < 0:
+                rows_left -= 1
+                if rows_left < 0 or remaining < 0:
                     raise SnapshotReadError("snapshot_limit")
                 rows.append(row)
             cancel._check(deadline)
             return ReadResult(columns, tuple(rows))
+
+    try:
+        cancel._check(deadline)
+        try:
+            connection.set_progress_handler(progress, interval)
+            policy.install(connection, scope)
+        except sqlite3.Error:
+            cancel._check(deadline)
+            if steps >= _MAX_STEPS:
+                raise SnapshotReadError("snapshot_limit") from None
+            raise SnapshotReadError("sqlite_unavailable") from None
+        yield query
+        cancel._check(deadline)
+        if steps >= _MAX_STEPS:
+            raise SnapshotReadError("snapshot_limit")
     except sqlite3.Error as error:
         cancel._check(deadline)
         code = getattr(error, "sqlite_errorcode", 0) & 0xFF
@@ -276,6 +305,25 @@ class SnapshotReader:
             ReadBudget.start(deadline, cancel),
         )
 
+    def inspect_catalog(
+        self,
+        check: Check,
+        *,
+        expected_sha256: str,
+        cancel: ReadCancellation | None = None,
+        deadline: float | None = None,
+    ) -> SQLiteCatalog:
+        """Inspect granted main within an optional absolute monotonic deadline."""
+        budget = ReadBudget.start(deadline, cancel)
+        with self._session(check, Scope.INSPECT, expected_sha256, budget) as (
+            identity,
+            query,
+        ):
+            catalog = _inspect(identity, query)
+            if len(catalog.model_dump_json().encode()) > _MAX_BYTES:
+                raise SnapshotReadError("snapshot_limit")
+            return catalog
+
     def read(
         self,
         check: Check,
@@ -304,8 +352,25 @@ class SnapshotReader:
         expected_sha256: str,
         budget: ReadBudget,
     ) -> ReadResult:
+        with self._session(check, scope, expected_sha256, budget, sql, parameters) as (
+            _,
+            query,
+        ):
+            return query(sql, parameters)
+
+    @contextmanager
+    def _session(
+        self,
+        check: Check,
+        scope: Scope,
+        expected_sha256: str,
+        budget: ReadBudget,
+        sql: str = "",
+        parameters: Row = (),
+    ) -> Iterator[tuple[TargetIdentity, _Query]]:
+        checkpoint = budget.check
         selected = _authorize(check)
-        budget.check()
+        checkpoint()
         resource = selected.identity.resource
         generation = resource.generation
         if (
@@ -319,9 +384,9 @@ class SnapshotReader:
         snapshot = resource.parts[0]
 
         def recheck() -> None:
-            budget.check()
+            checkpoint()
             _authorize(check, selected)
-            budget.check()
+            checkpoint()
 
         try:
             if scope is Scope.READ:
@@ -334,33 +399,26 @@ class SnapshotReader:
                     generation,
                     expected_sha256=expected_sha256,
                     deadline=budget.deadline,
-                    check=budget.check,
+                    check=checkpoint,
                 ) as connection:
                     recheck()
                     with budget.cancel._attach(connection):
-                        result = _execute(
+                        with _execution(
                             connection,
                             scope,
-                            sql,
-                            parameters,
                             budget.cancel,
                             min(budget.deadline, monotonic() + _QUERY_SECONDS),
-                        )
+                        ) as query:
+                            yield selected.identity, query
                 # Context exit revalidated and closed the handle. Fence delivery
                 # against changes during either the close or the grant lookup.
                 recheck()
-                if (
-                    self._registry.fingerprint(
-                        snapshot,
-                        generation,
-                        deadline=budget.deadline,
-                        check=budget.check,
-                    )
-                    != expected_sha256
-                ):
+                digest = self._registry.fingerprint(
+                    snapshot, generation, deadline=budget.deadline, check=checkpoint
+                )
+                if digest != expected_sha256:
                     raise SnapshotReadError("snapshot_stale")
                 recheck()
-                return result
         except SnapshotReadError:
             raise
         except SnapshotError as error:

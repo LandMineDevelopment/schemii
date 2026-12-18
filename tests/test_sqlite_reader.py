@@ -150,6 +150,10 @@ def test_distinct_scopes_and_bounded_native_values(store, root):
         "PRAGMA query_only=OFF",
         "PRAGMA table_info(items)",
         "SELECT * FROM pragma_table_info('items')",
+        "SELECT * FROM pragma_table_xinfo('items')",
+        "SELECT * FROM pragma_index_list('items')",
+        "SELECT * FROM pragma_foreign_key_list('items')",
+        "SELECT sql FROM main.sqlite_schema",
         "ATTACH ':memory:' AS other",
         "DETACH other",
         "VACUUM INTO 'private.db'",
@@ -196,11 +200,17 @@ def test_engine_authorizer_is_independent_of_statement_validation(root, scope):
             "ATTACH ':memory:' AS memory",
             "DELETE FROM items",
             "SELECT random()",
-            "SELECT sql FROM sqlite_master",
+            "PRAGMA main.table_info('items')",
+            "PRAGMA temp.table_xinfo('items')",
+            "PRAGMA main.writable_schema=ON",
         ]
         if scope is not policy.Scope.READ:
             denied.append("SELECT label FROM items")
-        if scope is not policy.Scope.CATALOG:
+        if scope is not policy.Scope.INSPECT:
+            denied.extend(
+                ["SELECT sql FROM sqlite_master", "PRAGMA main.table_xinfo('items')"]
+            )
+        if scope not in (policy.Scope.CATALOG, policy.Scope.INSPECT):
             denied.append("SELECT name FROM sqlite_master")
         for sql in denied:
             with pytest.raises(sqlite3.DatabaseError) as caught:
@@ -273,6 +283,7 @@ def test_no_digest_fallback_after_restart_or_rebinding(store, tmp_path):
             for method, args in (
                 (worker.probe, ()),
                 (worker.catalog, ()),
+                (worker.inspect_catalog, ()),
                 (worker.read, ("SELECT 1",)),
             ):
                 with _fails("snapshot_stale"):
@@ -550,7 +561,7 @@ def test_deadline_interrupt_and_late_authorization_discard_results(store, monkey
     assert worker.probe(_binding, expected_sha256=digest)
 
 
-@pytest.mark.parametrize("method", ["probe", "catalog", "read"])
+@pytest.mark.parametrize("method", ["probe", "catalog", "inspect_catalog", "read"])
 def test_inherited_deadline_includes_first_authorization(store, method, monkeypatch):
     worker, digest = store
     now = monotonic()
@@ -575,10 +586,11 @@ def test_inherited_deadline_includes_first_authorization(store, method, monkeypa
     assert calls == 1
 
 
+@pytest.mark.parametrize("method", ["probe", "inspect_catalog"])
 @pytest.mark.parametrize("stage", ["open", "close", "fingerprint"])
 @pytest.mark.parametrize("reason", ["snapshot_cancelled", "snapshot_timeout"])
 def test_registry_and_delivery_share_remaining_budget(
-    store, stage, reason, monkeypatch
+    store, method, stage, reason, monkeypatch
 ):
     worker, digest = store
     registry = worker._registry
@@ -618,7 +630,7 @@ def test_registry_and_delivery_share_remaining_budget(
         patch.setattr(registry, "open_readonly", opening)
         patch.setattr(registry, "fingerprint", fingerprint)
         with _fails(reason):
-            worker.probe(
+            getattr(worker, method)(
                 _binding, expected_sha256=digest, cancel=cancel, deadline=deadline
             )
     assert observed[-1] == (stage, deadline)

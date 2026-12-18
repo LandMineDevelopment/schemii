@@ -1,4 +1,5 @@
 import { createTableBrowser } from "./workspace-browser.js";
+import { bindSnapshotWorkspaces } from "./snapshot-workspaces.js";
 import { createConnectionManager } from "./workspace-connections.js";
 import { createDesignImpactController } from "./workspace-impact.js";
 import { createDesignAuthoring } from "./design-authoring.js";
@@ -1465,6 +1466,7 @@ function openWorkspaces() {
   populateWorkspaceConnections();
   updateWorkspaceMode();
   openDialog(elements.workspacesDialog);
+  void snapshots.refresh();
 }
 
 function populateWorkspaceConnections() {
@@ -3090,7 +3092,7 @@ function bindEvents() {
     });
   }, true);
   document.addEventListener("keydown", event => {
-    if (event.defaultPrevented) return;
+    if (event.defaultPrevented || snapshots.isOpen) return;
     if (event.key === "Escape" && authoring.active) authoring.cancelColumnAuthoring();
     const target = event.target;
     const nativeEditor = target instanceof HTMLElement && (
@@ -3178,6 +3180,7 @@ function bindEvents() {
   document.querySelectorAll("[data-layer]").forEach(button => button.addEventListener("click", () => setLayer(button.dataset.layer)));
 
   elements.reloadWorkspacesButton.addEventListener("click", loadWorkspaces);
+  elements.reloadWorkspacesButton.addEventListener("click", snapshots.refresh);
   elements.workspaceConnection.addEventListener("change", () => void updateWorkspaceDatabase());
   elements.workspaceMode.addEventListener("change", updateWorkspaceMode);
   elements.workspaceForm.addEventListener("submit", submitWorkspace);
@@ -3320,13 +3323,18 @@ function bindEvents() {
   });
   window.addEventListener("pagehide", persistCanvasView);
   window.addEventListener("beforeunload", event => {
-    if (!tableEditor.hasDraft && !designEditors.hasDraft && !sqlConsole.hasOpenTransaction()) return;
+    if (!snapshots.hasDraft && !tableEditor.hasDraft && !designEditors.hasDraft && !sqlConsole.hasOpenTransaction()) return;
     event.preventDefault();
     event.returnValue = "";
   });
   window.addEventListener("popstate", event => {
     const traversal = navigationHistory.beginTraversal(event.state);
     if (!traversal) return;
+    if (snapshots.isOpen) {
+      navigationHistory.cancelTraversal(traversal, workspaceNavigationHref(window.location.href, currentWorkspaceNavigation()));
+      if (!elements.confirmDialog.open) snapshots.close();
+      return;
+    }
     restoreWorkspaceNavigation(readWorkspaceNavigation(window.location.href)).then(restored => {
       if (restored) navigationHistory.commitTraversal(traversal);
       else navigationHistory.cancelTraversal(traversal,
@@ -3381,6 +3389,7 @@ const tableBrowser = createTableBrowser({
   },
 });
 
+const snapshots = bindSnapshotWorkspaces({ openDialog, askConfirmation });
 const connections = createConnectionManager({
   api, state, elements, connectionById, stateCard, openDialog, askConfirmation,
   showToast, errorToast, flushLayoutBeforeTransition, invalidateActiveCatalog,

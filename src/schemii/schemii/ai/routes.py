@@ -5,6 +5,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from schemii.common.api.errors import ApiProblem
 from schemii.common.ai.limits import limit_notice, record_ai_limit
 from schemii.common.metadata.models import Principal, get_current_principal
+from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 from .models import (
     SchemiiBatchApproval,
     SchemiiActivityPage,
@@ -55,6 +56,8 @@ def continue_turn(chat_id: str, tasks: BackgroundTasks, request: Request, princi
     return {"resumed": turn is not None}
 def _call(function, *args, **kwargs):
     try: return function(*args, **kwargs)
+    except WorkspaceNotFoundError as error:
+        raise ApiProblem(404, "workspace_not_found", "Schemii workspace was not found") from error
     except AiNotFoundError as error: raise ApiProblem(404, "ai_not_found", str(error)) from error
     except AiCapacityError as error: raise ApiProblem(429, "ai_capacity_reached", str(error), retryable=True, limit_event=limit_notice(error, None)) from error
     except AiConflictError as error: raise ApiProblem(409, "ai_conflict", str(error)) from error

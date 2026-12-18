@@ -344,11 +344,15 @@ def test_no_legacy_use_personal_access_or_postgres_mutations(
     assert not gateway.mock_calls
 
 
-def test_only_admin_grant_and_test_or_schemii_test_and_main(service, profile):
+def test_only_admin_grant_and_test_or_schemii_discovery(service, profile):
     access = service.for_product("schemii")
     gateway = Mock()
     for operation in (*Op, "test_connection", None):
-        if operation not in (Op.TEST_CONNECTION, Op.LIST_NAMESPACES):
+        if operation not in (
+            Op.TEST_CONNECTION,
+            Op.LIST_NAMESPACES,
+            Op.INSPECT_CATALOG,
+        ):
             with pytest.raises(ConnectionTargetForbiddenError):
                 with access.use_operation("reader", profile.id, operation, gateway):
                     pytest.fail("unsupported product operation")
@@ -361,6 +365,88 @@ def test_only_admin_grant_and_test_or_schemii_test_and_main(service, profile):
         with pytest.raises(ConnectionNotFoundError):
             other.check_operation("reader", profile.id, Op.TEST_CONNECTION)
     assert not gateway.mock_calls
+
+
+def test_catalog_is_bound_to_one_schemii_operation_and_lifetime(service, profile):
+    gateway = Mock()
+    access = service.for_product("schemii")
+    for operation in (Op.TEST_CONNECTION, Op.LIST_NAMESPACES):
+        with access.use_operation("reader", profile.id, operation, gateway) as target:
+            with pytest.raises(ConnectionTargetForbiddenError):
+                target.backend.inspect_catalog()
+    for product in ("schemoo", "schemer"):
+        with pytest.raises(ConnectionNotFoundError):
+            with service.for_product(product).use_operation(
+                "reader", profile.id, Op.INSPECT_CATALOG, gateway
+            ):
+                pytest.fail("unexpected catalog access")
+    with access.use_operation(
+        "reader", profile.id, Op.INSPECT_CATALOG, gateway
+    ) as target:
+        assert isinstance(target, AuthorizedSnapshot)
+        catalog = target.backend.inspect_catalog()
+        assert catalog.identity == target.binding.identity
+        assert [item.name for item in catalog.objects] == ["items"]
+        for denied in (
+            target.backend.validate_grant,
+            target.backend.test_connection,
+            target.backend.list_namespaces,
+        ):
+            with pytest.raises(ConnectionTargetForbiddenError):
+                denied()
+    with pytest.raises(SnapshotReadError, match="binding changed"):
+        target.backend.inspect_catalog()
+    assert not gateway.mock_calls
+
+
+def test_offline_metadata_check_requires_the_exact_saved_grant(
+    service, profile, auth, store, monkeypatch
+):
+    binding = service.for_product("schemii").check_operation(
+        "reader", profile.id, Op.INSPECT_CATALOG
+    )
+    offline = _service(auth, store)
+    access = offline.for_product("schemii")
+    assert access.snapshot_workspace_inventory("reader") == (False, [], {binding})
+    with pytest.raises(BackendUnavailableError):
+        access.snapshot_workspace_profile("reader", profile.id)
+    assert access.snapshot_workspace_profile(
+        "reader", profile.id, expected=binding
+    ) == (binding, profile.name)
+    for different in (
+        replace(binding, actor_id="stranger"),
+        replace(binding, product="schemoo"),
+        replace(binding, identity=replace(binding.identity, revision=2)),
+        replace(
+            binding,
+            identity=replace(
+                binding.identity,
+                resource=TargetResource(
+                    "sqlite",
+                    (_KEY,),
+                    2,
+                ),
+            ),
+        ),
+    ):
+        with pytest.raises(TargetChangedError):
+            access.snapshot_workspace_profile("reader", profile.id, expected=different)
+    for product in ("schemoo", "schemer"):
+        with pytest.raises(ConnectionNotFoundError):
+            offline.for_product(product).snapshot_workspace_profile(
+                "reader", profile.id, expected=binding
+            )
+    original = store.get_snapshot
+
+    def revoke_during_lookup(identifier):
+        result = original(identifier)
+        _revoke(auth)
+        return result
+
+    monkeypatch.setattr(store, "get_snapshot", revoke_during_lookup)
+    with pytest.raises(ConnectionNotFoundError):
+        access.snapshot_workspace_profile("reader", profile.id, expected=binding)
+    assert access.snapshot_workspace_inventory("reader") == (False, [], set())
 
 
 @pytest.mark.parametrize("who", ["stranger", "reader", "disabled", "off", "missing"])
@@ -421,6 +507,15 @@ def test_grant_requires_live_account_and_whole_file_role(
                 role["connections"][0]["owner_id"] = "reader"
     access = service.for_product("schemii")
     assert not access.list_snapshots("reader")
+    monkeypatch.setattr(
+        service._snapshot_registry, "list_snapshots", Mock(side_effect=AssertionError)
+    )
+    if change in ("off", "missing"):
+        with pytest.raises(ConnectionNotFoundError):
+            access.snapshot_workspace_inventory("reader")
+    else:
+        assert access.snapshot_workspace_inventory("reader") == (True, [], set())
+    service._snapshot_registry.list_snapshots.assert_not_called()
     monkeypatch.setattr(store, "resolve_snapshot", Mock(side_effect=AssertionError))
     with pytest.raises(ConnectionNotFoundError):
         access.check_operation("reader", profile.id, Op.TEST_CONNECTION)

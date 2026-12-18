@@ -44,9 +44,11 @@ from .operations import (
 from .policy import AllowAllConnectionTargetPolicy, ConnectionTargetForbiddenError, ConnectionTargetPolicy
 from .snapshots import (
     authorized_snapshot,
+    available_generations,
     is_snapshot_id,
     require_current_file,
     require_postgres_id,
+    snapshot_binding,
 )
 from .store import (
     ConnectionConflictError,
@@ -840,6 +842,55 @@ class ProductConnectionAccess:
         visible = auth.authorized_connection_ids(actor_id, self.product)
         budget.check()
         return [profile for profile in profiles if profile.id in visible]
+
+    def snapshot_workspace_inventory(
+        self, actor_id: str,
+    ) -> tuple[bool, builtins.list[ManagedSnapshotProfile], set[TargetBinding]]:
+        """Separate live picker entries from grants that still cover saved work."""
+        auth = self._connections._auth
+        if self.product != "schemii" or auth is None or not auth.enabled:
+            raise ConnectionNotFoundError("Managed snapshot was not found")
+        registry = self._connections._snapshot_registry
+        if registry is None:
+            profiles = self._connections._snapshot_store().list_snapshots()
+            live: set[tuple[str, int]] = set()
+        else:
+            # Do not touch the mount for accounts without a snapshot grant.
+            profiles = self.list_snapshots(actor_id)
+            if not profiles:
+                return True, [], set()
+            live = available_generations(registry)
+        # Recheck the whole owner index after waiting for the registry.
+        visible = auth.authorized_connection_ids(actor_id, self.product)
+        granted = [profile for profile in profiles if profile.id in visible]
+        return (
+            registry is not None,
+            [p for p in granted if (p.snapshot_id, p.generation) in live],
+            {snapshot_binding(actor_id, p) for p in granted},
+        )
+
+    def snapshot_workspace_profile(
+        self, actor_id: str, connection_id: str, *, expected: TargetBinding | None = None,
+    ) -> tuple[TargetBinding, str]:
+        """Authorize saved metadata only. New selections require live support.
+
+        The caller supplies the signed-in actor separately from the saved
+        binding. This cannot authorize a file read or return a credential.
+        """
+        if self.product != "schemii" or not is_snapshot_id(connection_id):
+            raise ConnectionNotFoundError("Managed snapshot was not found")
+        service = self._connections
+        service._authorize_snapshot(actor_id, self.product, connection_id)
+        if expected is None:
+            service._registry()
+        profile = service._snapshot_store().get_snapshot(connection_id)
+        service._authorize_snapshot(actor_id, self.product, connection_id)
+        binding = snapshot_binding(actor_id, profile)
+        if profile.id != connection_id:
+            raise TargetChangedError()
+        if expected is not None:
+            expected.require_current(binding)
+        return binding, profile.name
 
     def list_from_snapshot(
         self, actor_id: str, authority: Any, metadata: ConnectionMetadataSnapshot,

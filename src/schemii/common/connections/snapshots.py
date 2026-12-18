@@ -16,7 +16,7 @@ from schemii.common.backends import (
 from schemii.common.sqlite.errors import SnapshotError
 from schemii.common.sqlite.snapshots import SnapshotRegistry
 
-from .models import ResolvedManagedSnapshot
+from .models import ManagedSnapshotProfile, ResolvedManagedSnapshot
 from .operations import AuthorizedSnapshot, TargetBinding, TargetChangedError
 from .store import ConnectionNotFoundError
 
@@ -42,6 +42,23 @@ def is_snapshot_id(connection_id: str) -> bool:
 def require_postgres_id(connection_id: str) -> None:
     if is_snapshot_id(connection_id):
         raise ConnectionNotFoundError("PostgreSQL connection was not found")
+
+
+def snapshot_binding(actor_id: str, profile: ManagedSnapshotProfile) -> TargetBinding:
+    """Compare saved evidence without installing the live adapter or opening a file."""
+    from schemii.common.sqlite.adapter import SQLiteAdapter
+
+    return TargetBinding(actor_id, "schemii", SQLiteAdapter.identity_for(profile))
+
+
+def available_generations(registry: SnapshotRegistry) -> set[tuple[str, int]]:
+    """Picker hints only. A stale mount must not prevent reopening saved work."""
+    try:
+        return {
+            (item.snapshot_id, item.generation) for item in registry.list_snapshots()
+        }
+    except SnapshotError:
+        return set()
 
 
 def require_current_file(

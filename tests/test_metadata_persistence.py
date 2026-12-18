@@ -245,9 +245,10 @@ def test_composed_metadata_history_preserves_deployed_names_and_checksums() -> N
         "0047_workspace_import_safety.sql": "0f164c4990be15053bfd6b55509a4403a963a0e8e25222470bd5ff07b0a98349",
         "0048_target_profiles.sql": "58a40fef8e59f449c853c95310dc3e48d4df4eb797708cf2777e40a2ead70ff2",
         "0049_managed_snapshots.sql": "98873de506debb823fe4d998e60459f6b38c64724e9e12357548b61b39ba07c2",
+        "0050_snapshot_workspaces.sql": "9ca48d791591a822abff8feba22d35086351a1b8237d1d1de5a57e10c41b757d",
         "0034_ai_console_app_actions.sql": "507abfedba95dbfcede1f994af7823a7b596edd9a2973cbfd4927c50cbd0eff0",
     }
-    assert [migration.version for migration in migrations] == list(range(1, 50))
+    assert [migration.version for migration in migrations] == list(range(1, 51))
     assert [(migration.name, migration.checksum) for migration in migrations] == sorted(
         expected_checksums.items()
     )
@@ -267,7 +268,7 @@ def test_metadata_migration_accepts_only_matching_deployed_prefixes() -> None:
     report_last = dict(rows[45], version=47, name="0047_console_report_origin.sql")
     alternate = [*rows[:45], safety_first, report_last, *rows[47:]]
     for ledger in (rows, alternate):
-        for version in (47, 48):
+        for version in (47, 48, 49):
             previous = MetadataMigrator(lambda: None, migrations[:version])
             assert previous._pending_migrations(ledger[:version]) == ()
             assert migrator._pending_migrations(ledger[:version]) == migrations[version:]
@@ -294,6 +295,7 @@ def test_metadata_migration_accepts_only_matching_deployed_prefixes() -> None:
         [*alternate[:46], dict(report_last, checksum="0" * 64)],
         [*alternate[:47], dict(rows[47], checksum="0" * 64)],
         [*alternate[:48], dict(rows[48], checksum="0" * 64)],
+        [*alternate[:49], dict(rows[49], checksum="0" * 64)],
         [*rows[:45], rows[46]],
         [*alternate, dict(report_last, version=len(rows) + 1)],
     ):
