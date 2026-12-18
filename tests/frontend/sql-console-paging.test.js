@@ -432,7 +432,7 @@ for (const fits of [true, false]) {
     const first = { ...link, sql: "SELECT 1".padEnd(fits ? 580 : 8, " ") };
     const survivors = ["SELECT 2", "SELECT 3"];
     const expected = [saved.sql, ...survivors];
-    await t.test("the pending copy stays until a complete write", t => {
+    await t.test(fits ? "a complete write clears the pending copy" : "a failed write preserves the pending copy", t => {
       const f = fixture(t, [], { withQueries: true, startEmpty: true, storage, link: first });
       for (const sql of survivors) f.console.receiveLinkedDraft({ ...link, sql });
       store.fill();
@@ -452,7 +452,7 @@ for (const fits of [true, false]) {
         assert.match(f.editorStatus.textContent, /copy.*before reloading/i);
       }
     });
-    await t.test("reload restores only surviving tabs in order", t => {
+    await t.test(`reload restores surviving tabs in order from ${fits ? "merged" : "pending"} storage`, t => {
       store.free();
       const f = fixture(t, [], { withQueries: true, startEmpty: true, storage });
       f.open(destination);
