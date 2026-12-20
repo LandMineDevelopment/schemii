@@ -15,7 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from schemii.common.sqlite.catalog import SQLiteCatalog, SQLiteObject
+from schemii.common.sqlite.catalog import SQLiteCatalog, SQLiteObject, _fold, _resolve
 
 from .sqlite_definitions import (
     SQLiteDefinition,
@@ -56,7 +56,6 @@ _BLOCKERS = (
     "unresolved_foreign_key",
     "internal_table",
 )
-_ASCII = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
 def _eligibility(ordinal: int, item: SQLiteObject) -> SQLiteEligibility:
@@ -84,7 +83,7 @@ def _eligibility(ordinal: int, item: SQLiteObject) -> SQLiteEligibility:
             if item.sql is not None:
                 return protected("ambiguous_index")
             return SQLiteEligibility(ordinal, "auxiliary", "automatic_index")
-    if item.name.translate(_ASCII).startswith("sqlite_"):
+    if _fold(item.name).startswith("SQLITE_"):
         return protected("internal_object")
     if not item.sql or not item.sql.strip() or "\0" in item.sql:
         return protected("definition_unavailable")
@@ -124,7 +123,7 @@ class SQLiteDesignDocument(BaseModel):
         seen = set()
         for item in self.objects:
             # Tables, views and indexes share a namespace. Triggers have their own.
-            key = (item.kind == "trigger", item.name.translate(_ASCII))
+            key = (item.kind == "trigger", _fold(item.name))
             if key in seen or "\0" in item.name or "\0" in item.table_name:
                 raise ValueError("Ambiguous SQLite identity")
             seen.add(key)
@@ -210,6 +209,47 @@ def sqlite_document_from_catalog(catalog: SQLiteCatalog) -> SQLiteDesignDocument
         raise SQLiteDesignError("invalid_catalog") from None
 
 
+def _resolved_references(
+    child: SQLiteObject, tables: dict[str, SQLiteObject]
+) -> dict[tuple[tuple[str, ...], str, tuple[str, ...] | None], tuple[str, ...] | None]:
+    # SQLite numbers foreign keys in reverse declaration order. Match the
+    # reference itself, independent of those numbers, actions and other edits.
+    targets = {}
+    for key in child.foreign_keys or ():
+        name = _fold(key.target_table)
+        parent = tables.get(name)
+        declared = (
+            tuple(map(_fold, key.source_columns)),
+            name,
+            tuple(map(_fold, key.target_columns)) if key.target_columns else None,
+        )
+        targets[declared] = _resolve(key, parent.columns if parent else None)
+    return targets
+
+
+def _index_evidence(
+    item: SQLiteObject, tables: dict[str, SQLiteObject], ordinal: int
+) -> dict:
+    # Ignore a derived ordinal only when it still identifies the named column
+    # on that side. Preserve rowid (-1), expression (-2) and all other evidence.
+    owner = tables.get(_fold(item.table_name))
+    if not owner or not owner.columns:
+        raise SQLiteDesignError("unintended_change", ordinal)
+    evidence = item.model_dump(exclude={"fingerprint"})
+    for term in evidence["index"]["terms"]:
+        cid = term["cid"]
+        if cid < 0:
+            continue
+        if (
+            cid >= len(owner.columns)
+            or owner.columns[cid].cid != cid
+            or owner.columns[cid].name != term["name"]
+        ):
+            raise SQLiteDesignError("unintended_change", ordinal)
+        del term["cid"]
+    return evidence
+
+
 def _check_recreation(
     original: SQLiteDesignDocument,
     recreated: SQLiteDesignDocument,
@@ -217,15 +257,19 @@ def _check_recreation(
 ) -> None:
     # A key edit can add or remove automatic indexes (including a WITHOUT
     # ROWID primary index) and SQLite's one shared AUTOINCREMENT table.
-    tables = {
+    changed_tables = {
         original.objects[i].name for i in changes if original.objects[i].kind == "table"
     }
+    old_tables = {_fold(o.name): o for o in original.objects if o.kind == "table"}
+    new_tables = {_fold(o.name): o for o in recreated.objects if o.kind == "table"}
 
     def retained(document: SQLiteDesignDocument) -> Iterator[tuple[int, SQLiteObject]]:
         for i, item in enumerate(document.objects):
             if (
-                tables
-                and (item.table_name in tables or item.name == "sqlite_sequence")
+                changed_tables
+                and (
+                    item.table_name in changed_tables or item.name == "sqlite_sequence"
+                )
                 and _eligibility(i, item).role == "auxiliary"
             ):
                 continue
@@ -238,9 +282,26 @@ def _check_recreation(
         _, new = after
         if (old.kind, old.name, old.table_name) != (new.kind, new.name, new.table_name):
             raise SQLiteDesignError("identity_mismatch", ordinal)
-        if ordinal not in changes:
-            if old != new:
+        if old.foreign_keys:
+            # An implicit REFERENCES stores no parent columns. Even identical
+            # child SQL can now point at a different ordered primary key.
+            previous = _resolved_references(old, old_tables)
+            current = _resolved_references(new, new_tables)
+            if any(
+                previous[key] is None or previous[key] != current[key]
+                for key in previous.keys() & current.keys()
+            ):
                 raise SQLiteDesignError("unintended_change", ordinal)
+        retained_index = old.kind == "index" and old.sql == new.sql
+        if retained_index and old.table_name in changed_tables:
+            # Even identical index records can carry stale column positions.
+            if _index_evidence(old, old_tables, ordinal) != _index_evidence(
+                new, new_tables, ordinal
+            ):
+                raise SQLiteDesignError("unintended_change", ordinal)
+        elif (ordinal not in changes or retained_index) and old != new:
+            raise SQLiteDesignError("unintended_change", ordinal)
+        if ordinal not in changes:
             continue
         # Native SQL can retain trailing spaces before a terminator. Compare
         # the entire retained source before tolerating an optional delimiter.

@@ -1,0 +1,264 @@
+"""Check dependency meaning across native, independently inspected schemas."""
+
+import pytest
+
+from schemii.common.sqlite.catalog import SQLiteCatalog, SQLiteObject
+from schemii.schemii.designs.sqlite_definitions import SQLiteDesignError, SQLiteEdit
+from schemii.schemii.designs.sqlite_document import (
+    edit_sqlite_document,
+    sqlite_document_from_catalog,
+)
+from schemii.schemii.designs.sqlite_export import export_sqlite_sql
+from schemii.schemii.designs.sqlite_validation import validate_sqlite_definitions
+from tests.test_sqlite_design_validation import _reference
+
+
+def _document(*sql):
+    return sqlite_document_from_catalog(_reference(sql))
+
+
+def _edit(document, **tables):
+    return edit_sqlite_document(
+        document,
+        tuple(
+            SQLiteEdit(kind="table", name=name, sql=sql) for name, sql in tables.items()
+        ),
+        validate=validate_sqlite_definitions,
+    )
+
+
+_PARENT = "CREATE TABLE p(a TEXT, b TEXT, PRIMARY KEY(a,b))"
+_SWAP = "CREATE TABLE p(a TEXT, b TEXT, PRIMARY KEY(b,a))"
+_CHILD = "CREATE TABLE c(x, y, FOREIGN KEY(x,y) REFERENCES p)"
+
+
+@pytest.mark.parametrize(
+    "resubmitted",
+    [
+        {},
+        {"c": _CHILD},
+        {"c": "CREATE TABLE c(x, y, note, FOREIGN KEY(x,y) REFERENCES P)"},
+    ],
+)
+def test_implicit_composite_reference_cannot_silently_follow_a_reordered_key(
+    resubmitted,
+):
+    original = _document(_PARENT, _CHILD)
+    assert original.objects[2].name == "c"
+    assert original.objects[2].foreign_keys[0].target_columns is None
+    with pytest.raises(SQLiteDesignError) as caught:
+        _edit(original, p=_SWAP, **resubmitted)
+    assert (caught.value.code, caught.value.ordinal) == ("unintended_change", 2)
+
+
+def test_inserted_column_updates_only_the_native_index_positions():
+    table = "CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT)"
+    index = "CREATE INDEX ix ON t(label)"
+    updated = "CREATE TABLE t(id INTEGER PRIMARY KEY, note, label TEXT)"
+    original = _document(table, index)
+    edited = _edit(original, t=updated)
+    assert original.objects[1].index.terms[0].cid == 1
+    assert edited.objects[1].index.terms[0].cid == 2
+    assert edited == _document(updated, index)
+    assert export_sqlite_sql(edited, validate=validate_sqlite_definitions) == (
+        updated + ";\n" + index + ";\n"
+    )
+
+
+@pytest.mark.parametrize("columns", ["(a,b)", "(b,a)"])
+def test_deliberately_named_targets_allow_a_parent_key_reorder(columns):
+    explicit = _CHILD.replace("REFERENCES p", "REFERENCES P" + columns)
+    desired = _edit(_document(_PARENT, _CHILD), p=_SWAP, c=explicit)
+    assert desired == _document(_SWAP, explicit)
+    assert export_sqlite_sql(desired, validate=validate_sqlite_definitions) == (
+        _SWAP + ";\n" + explicit + ";\n"
+    )
+    assert _edit(_document(_PARENT, explicit), p=_SWAP) == desired
+
+
+def test_every_affected_child_must_change_its_reference():
+    second = "CREATE TABLE d(i, j, FOREIGN KEY(i,j) REFERENCES p)"
+    original = _document(_PARENT, _CHILD, second)
+    explicit = _CHILD.replace("REFERENCES p", "REFERENCES p(a,b)")
+    with pytest.raises(SQLiteDesignError) as caught:
+        _edit(original, p=_SWAP, c=explicit)
+    assert (caught.value.code, caught.value.ordinal) == ("unintended_change", 3)
+    reordered = second.replace("KEY(i,j)", "KEY(j,i)")
+    assert _edit(original, p=_SWAP, c=explicit, d=reordered) == _document(
+        _SWAP, explicit, reordered
+    )
+
+
+def test_retained_reference_is_compared_across_action_and_foreign_key_id_changes():
+    child = "CREATE TABLE c(x, y, FOREIGN KEY(x,y) REFERENCES P ON DELETE CASCADE)"
+    updated = (
+        "CREATE TABLE c(x, y, FOREIGN KEY(X,Y) REFERENCES p ON DELETE SET NULL, "
+        "FOREIGN KEY(y,x) REFERENCES p(b,a))"
+    )
+    original = _document(_PARENT, child)
+    assert _edit(original, c=updated) == _document(_PARENT, updated)
+    with pytest.raises(SQLiteDesignError) as caught:
+        _edit(original, p=_SWAP, c=updated)
+    assert (caught.value.code, caught.value.ordinal) == ("unintended_change", 2)
+
+
+def test_self_references_require_a_deliberate_relationship_change():
+    table = (
+        "CREATE TABLE p(a, b, x, y, PRIMARY KEY(a,b), "
+        "FOREIGN KEY(x,y) REFERENCES p) WITHOUT ROWID"
+    )
+    swapped = table.replace("PRIMARY KEY(a,b)", "PRIMARY KEY(b,a)")
+    original = _document(table)
+    with pytest.raises(SQLiteDesignError) as caught:
+        _edit(original, p=swapped)
+    assert (caught.value.code, caught.value.ordinal) == ("unintended_change", 0)
+    explicit = swapped.replace("REFERENCES p", "REFERENCES p(a,b)")
+    assert _edit(original, p=explicit) == _document(explicit)
+
+
+def test_exact_names_use_sqlite_ascii_matching_and_forward_references():
+    parent = 'CREATE TABLE "Ä.P" ("A.1", "b""2", PRIMARY KEY ("A.1", "b""2"))'
+    swapped = parent.replace('KEY ("A.1", "b""2")', 'KEY ("b""2", "A.1")')
+    other = parent.replace("Ä", "ä")
+    changed_other = swapped.replace("Ä", "ä")
+    child = 'CREATE TABLE c(x, y, FOREIGN KEY(x,y) REFERENCES "Ä.p")'
+    original = _document(child, parent, other)
+    assert _edit(original, **{"ä.P": changed_other}) == _document(
+        child, parent, changed_other
+    )
+    with pytest.raises(SQLiteDesignError) as caught:
+        _edit(original, **{"Ä.P": swapped})
+    assert (caught.value.code, caught.value.ordinal) == ("unintended_change", 0)
+    explicit = child.replace('"Ä.p"', '"Ä.p"("a.1", "B""2")')
+    assert _edit(original, **{"Ä.P": swapped, "c": explicit}) == _document(
+        explicit, swapped, other
+    )
+
+
+def test_single_column_implicit_key_cannot_switch_to_another_unique_column():
+    parent = "CREATE TABLE p(a INTEGER PRIMARY KEY, b INTEGER UNIQUE)"
+    child = "CREATE TABLE c(x REFERENCES p)"
+    updated = "CREATE TABLE p(a INTEGER UNIQUE, b INTEGER PRIMARY KEY)"
+    with pytest.raises(SQLiteDesignError) as caught:
+        _edit(_document(parent, child), p=updated)
+    assert (caught.value.code, caught.value.ordinal) == ("unintended_change", 2)
+
+
+def test_index_reordering_table_columns_keeps_named_and_auxiliary_term_identity():
+    table = 'CREATE TABLE t("id.p" TEXT PRIMARY KEY, label TEXT) WITHOUT ROWID'
+    index = (
+        'CREATE UNIQUE INDEX "i.x" ON t(lower(label) DESC, label COLLATE NOCASE) '
+        'WHERE "id.p" IS NOT NULL'
+    )
+    updated = 'CREATE TABLE t(label TEXT, extra, "id.p" TEXT PRIMARY KEY) WITHOUT ROWID'
+    original = _document(table, index)
+    edited = _edit(original, t=updated)
+    assert [term.cid for term in original.objects[1].index.terms] == [-2, 1, 0]
+    assert [term.cid for term in edited.objects[1].index.terms] == [-2, 0, 2]
+    assert edited.objects[1].index.terms[-1].key is False
+    assert edited == _document(updated, index)
+    assert (
+        export_sqlite_sql(edited, validate=validate_sqlite_definitions)
+        == updated + ";\n" + index + ";\n"
+    )
+
+
+@pytest.mark.parametrize("resubmit", [False, True])
+def test_unchanged_index_cannot_inherit_a_new_collation(resubmit):
+    table = "CREATE TABLE t(id, label TEXT)"
+    index = "CREATE INDEX ix ON t(label)"
+    updated = "CREATE TABLE t(id, note, label TEXT COLLATE NOCASE)"
+    edits = [SQLiteEdit(kind="table", name="t", sql=updated)]
+    if resubmit:
+        edits.append(SQLiteEdit(kind="index", name="ix", sql=index))
+    with pytest.raises(SQLiteDesignError) as caught:
+        edit_sqlite_document(
+            _document(table, index), tuple(edits), validate=validate_sqlite_definitions
+        )
+    assert (caught.value.code, caught.value.ordinal) == ("unintended_change", 1)
+
+
+def test_explicit_index_edit_can_change_key_semantics_with_column_movement():
+    table = "CREATE TABLE t(id, label TEXT)"
+    updated = "CREATE TABLE t(id, note, label TEXT COLLATE NOCASE)"
+    changed = "CREATE UNIQUE INDEX ix ON t(label DESC)"
+    edited = edit_sqlite_document(
+        _document(table, "CREATE INDEX ix ON t(label)"),
+        (
+            SQLiteEdit(kind="table", name="t", sql=updated),
+            SQLiteEdit(kind="index", name="ix", sql=changed),
+        ),
+        validate=validate_sqlite_definitions,
+    )
+    assert edited == _document(updated, changed)
+    assert edited.objects[1].index.terms[0].collation == "NOCASE"
+    assert export_sqlite_sql(edited, validate=validate_sqlite_definitions) == (
+        updated + ";\n" + changed + ";\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "CREATE UNIQUE INDEX ix ON t(label, id)",
+        "CREATE INDEX ix ON t(id, label)",
+        "CREATE INDEX ix ON t(label DESC, id)",
+        "CREATE INDEX ix ON t(lower(label), id)",
+        "CREATE INDEX ix ON t(label, id) WHERE id > 0",
+    ],
+)
+def test_reinspection_may_not_substitute_an_index_during_a_cid_shift(changed):
+    table = "CREATE TABLE t(id, label TEXT)"
+    updated = "CREATE TABLE t(extra, id, label TEXT)"
+    original = _document(table, "CREATE INDEX ix ON t(label, id)")
+    edit = SQLiteEdit(kind="table", name="t", sql=updated)
+
+    def different_index(batch):
+        return validate_sqlite_definitions(
+            (batch[0], batch[1].model_copy(update={"sql": changed}))
+        )
+
+    with pytest.raises(SQLiteDesignError) as caught:
+        edit_sqlite_document(original, (edit,), validate=different_index)
+    assert (caught.value.code, caught.value.ordinal) == ("unintended_change", 1)
+
+
+@pytest.mark.parametrize("edit_table", [False, True])
+@pytest.mark.parametrize(
+    ("position", "change"),
+    [
+        (0, {"cid": 0}),  # new column, not label
+        (0, {"cid": 100}),
+        (0, {"key": False}),
+        (0, {"descending": True}),
+        (0, {"seqno": 1}),
+        (1, {"cid": -1}),  # expression vs rowid
+        (2, {"cid": -2}),
+    ],
+)
+def test_same_index_sql_does_not_hide_mismatched_native_terms(
+    position, change, edit_table
+):
+    table = "CREATE TABLE t(note, label TEXT)"
+    index_sql = "CREATE INDEX ix ON t(label, lower(label))"
+    if edit_table:
+        original = _document("CREATE TABLE t(label TEXT)", index_sql)
+        edit = SQLiteEdit(kind="table", name="t", sql=table)
+    else:
+        original = _document(table, index_sql)
+        edit = SQLiteEdit(kind="index", name="ix", sql=index_sql)
+
+    def inconsistent_evidence(batch):
+        fresh = validate_sqlite_definitions(batch)
+        table, index = fresh.objects
+        fields = index.model_dump(exclude={"fingerprint"})
+        fields["index"]["terms"][position].update(change)
+        return SQLiteCatalog(
+            identity=fresh.identity,
+            objects=(table, SQLiteObject.model_validate(fields)),
+            warnings=fresh.warnings,
+        )
+
+    with pytest.raises(SQLiteDesignError) as caught:
+        edit_sqlite_document(original, (edit,), validate=inconsistent_evidence)
+    assert (caught.value.code, caught.value.ordinal) == ("unintended_change", 1)
