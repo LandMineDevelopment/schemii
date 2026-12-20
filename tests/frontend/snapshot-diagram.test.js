@@ -878,6 +878,56 @@ test("blocked designs explain protection, export JSON without a live mount and u
   assert.equal(release.mock.callCount(), 1);
 });
 
+test("a locked design identifies the validator's object as text and still allows JSON", async t => {
+  const f = await designFixture(t);
+  const { get, version } = f;
+  version.document.objects[1].name = 'my "<script>"';
+  Object.assign(version, { canEdit: false, canExportSql: false, unavailableReason: "unresolved_dependency", unavailableOrdinal: 1 });
+  await f.openDesign();
+  const status = get("snapshot-design-status");
+  assert.match(status.textContent, /Object 2.*trigger.*<script>.*references.*JSON/);
+  assert.equal(status.querySelectorAll("script").length, 0);
+  assert.match(get("snapshot-design-object").textContent, /2\. trigger/);
+  assert.equal(get("snapshot-design-editor").readOnly, true);
+  assert.equal(get("snapshot-design-json").disabled, false);
+  assert.equal(get("snapshot-design-sql").disabled, true);
+  for (const ordinal of [null, -1, 3, "1"]) {
+    version.unavailableOrdinal = ordinal;
+    get("snapshot-design-reload").click();
+    await settle();
+    assert.doesNotMatch(status.textContent, /Object \d|<script>/);
+    assert.match(status.textContent, /references.*JSON/);
+  }
+});
+
+test("uncertain line endings require a visible choice before keyboard or button save", async t => {
+  const f = await designFixture(t);
+  const { get, version, requests } = f;
+  version.document.objects[0].sql = `CREATE TABLE "order.detail" (a DEFAULT 'same\r\nsame\rsame')`;
+  await f.openDesign();
+  const editor = get("snapshot-design-editor");
+  const initial = editor.value;
+  const draft = initial.replace("same\nsame\nsame", "same\nsame");
+  edit(editor, draft);
+  assert.match(get("snapshot-design-status").textContent, /line endings.*LF/);
+  const accept = get("snapshot-design-keep");
+  assert.equal(accept.hidden, false);
+  assert.match(accept.textContent, /LF/);
+  assert.equal(get("snapshot-design-save").disabled, true);
+  get("snapshot-design").dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "s", ctrlKey: true }));
+  await settle();
+  assert.equal(requests.length, 1);
+  edit(editor, initial);
+  assert.equal(accept.hidden, true);
+  assert.equal(get("snapshot-design-json").disabled, false);
+  edit(editor, draft);
+  accept.click();
+  assert.equal(get("snapshot-design-save").disabled, false);
+  get("snapshot-design-save").click();
+  await settle();
+  assert.equal(requests[1].body.edits[0].sql, draft);
+});
+
 test("definition validation and conflicting reloads leave SQL visible until explicit recovery", async t => {
   const f = await designFixture(t);
   const { get, version, manager } = f;

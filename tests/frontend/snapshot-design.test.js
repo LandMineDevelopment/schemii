@@ -181,6 +181,127 @@ test("textarea line normalization cannot rewrite untouched CRLF or CR inside lit
   assert.equal(writes[0][1].edits[0].sql, before.replace("a DEFAULT", "a TEXT DEFAULT").replace("b DEFAULT", "b BLOB DEFAULT"));
 });
 
+const displayed = sql => sql.replace(/\r\n?/g, "\n");
+
+test("one replacement around a multiline default keeps native endings on the save wire", async () => {
+  for (const value of ["first\r\nsecond", "one\rtwo\nthree\r\nfour", "repeat\r\nrepeat\rrepeat", "🦕".repeat(1200) + "\r\n終"]) {
+    const { session, actions, server, writes } = await setup();
+    const before = `CREATE TABLE ${table} (a INTEGER, s TEXT DEFAULT '${value}', z TEXT)`;
+    server.data.document.objects[0].sql = before;
+    await session.openDesign();
+    const expected = before.replace("a INTEGER", "a TEXT").replace("z TEXT", "z BLOB");
+    actions.edit(displayed(expected));
+    await actions.save();
+    assert.deepEqual(writes, [["sw_1", {
+      expectedRevision: 3, sourceFingerprint: "source", edits: [{ kind: "table", name, sql: expected }],
+    }]]);
+  }
+});
+
+test("inserting and removing lines around a default preserves the exact literal through undo", async () => {
+  const { session, actions, server, writes } = await setup();
+  const native = `CREATE TABLE ${table} (a INTEGER, s TEXT DEFAULT 'first\r\nsecond\rthird',\n z TEXT)`;
+  server.data.document.objects[0].sql = native;
+  await session.openDesign();
+  const changed = native.replace("a INTEGER, ", "a TEXT,\n  ").replace(",\n z TEXT", ", z BLOB");
+  actions.edit(displayed(changed));
+  assert.equal(session.state.design.drafts.get(0), changed);
+  actions.edit(displayed(native));
+  assert.equal(session.state.design.drafts.size, 0);
+  actions.edit(displayed(changed));
+  actions.edit(displayed(changed).replace("first", "changed"));
+  actions.edit(displayed(changed));
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, changed);
+});
+
+test("ambiguous mixed endings block the batch across edits and reload until explicitly resolved", async () => {
+  const { session, actions, server, writes } = await setup();
+  const native = `CREATE TABLE ${table} (a DEFAULT 'x\r\nx\rx', b TEXT)`;
+  server.data.document.objects[0].sql = native;
+  await session.openDesign();
+  const draft = displayed(native).replace("x\nx\nx", "x\nx");
+  actions.edit(draft);
+  actions.edit(draft + " ");
+  actions.select(2);
+  actions.edit("CREATE INDEX i ON t(b)");
+  await actions.save();
+  await actions.load();
+  await actions.save();
+  assert.deepEqual(writes, []);
+  assert.equal(session.state.design.selected, 0);
+  assert.equal(session.state.design.drafts.get(0), draft + " ");
+  actions.edit(displayed(native));
+  await actions.save();
+  assert.deepEqual(writes[0][1].edits, [{ kind: "index", name: "i", sql: "CREATE INDEX i ON t(b)" }]);
+});
+
+test("swapping unique multiline defaults preserves their own native endings", async () => {
+  const { session, actions, server, writes } = await setup();
+  const first = "a TEXT DEFAULT 'one\r\none'";
+  const second = "b TEXT DEFAULT 'two\ntwo'";
+  server.data.document.objects[0].sql = `CREATE TABLE ${table} (${first}, ${second})`;
+  await session.openDesign();
+  const expected = `CREATE TABLE ${table} (${second}, ${first})`;
+  actions.edit(displayed(expected));
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, expected);
+});
+
+test("indistinguishable quoted defaults with different native endings cannot be swapped silently", async () => {
+  const { session, actions, server, writes } = await setup();
+  const first = "a TEXT DEFAULT 'same\r\nvalue'";
+  const second = "b TEXT DEFAULT 'same\nvalue'";
+  server.data.document.objects[0].sql = `CREATE TABLE ${table} (${first}, ${second})`;
+  await session.openDesign();
+  const draft = displayed(`CREATE TABLE ${table} (${second}, ${first})`);
+  actions.edit(draft);
+  await actions.save();
+  assert.deepEqual(writes, []);
+  actions.resolve(true);
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, draft);
+});
+
+test("moving a multiline default outside the matched text requires review, separate from a concurrent save", async () => {
+  const { session, actions, server, writes } = await setup();
+  const first = "a TEXT DEFAULT 'first\r\nsecond'";
+  const second = `b TEXT DEFAULT '${"b".repeat(80)}'`;
+  const native = `CREATE TABLE ${table} (${first}, ${second})`;
+  server.data.document.objects[0].sql = native;
+  await session.openDesign();
+  const draft = displayed(`CREATE TABLE ${table} (${second}, ${first})`);
+  actions.edit(draft);
+  await actions.save();
+  assert.deepEqual(writes, []);
+  server.data.revision++;
+  server.data.document.objects[0].sql = native + " STRICT";
+  await actions.load();
+  actions.resolve(true); // Keep this draft over the concurrent change.
+  await actions.save();
+  assert.deepEqual(writes, []);
+  actions.resolve(true); // Accept the uncertain line ending.
+  actions.edit(draft + " ");
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, draft + " ");
+});
+
+test("a large replacement cannot silently normalize native breaks or prevent recovery", async () => {
+  const { session, actions, server, writes } = await setup();
+  const native = `CREATE TABLE ${table} (a TEXT DEFAULT 'first\r\nsecond')`;
+  server.data.document.objects[0].sql = native;
+  await session.openDesign();
+  actions.edit(displayed(native).replace("first", "a".repeat(20_000)).replace("second", "b"));
+  await actions.save();
+  assert.deepEqual(writes, []);
+  const expected = native.replace("TEXT", "BLOB");
+  actions.edit(displayed(expected));
+  actions.edit("");
+  actions.edit(displayed(expected));
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, expected);
+});
+
 test("an empty design has no editable object, while JSON remains available", async () => {
   const { session, actions, server, writes, exports } = await setup();
   server.data.document.objects = [];

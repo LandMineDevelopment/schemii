@@ -54,7 +54,7 @@
   color: var(--muted);
 }
 #snapshot-design-summary { flex: 1 1 150px; }
-#snapshot-design-status { padding: 10px 16px; background: var(--panel-2); }
+#snapshot-design-status { padding: 10px 16px; background: var(--panel-2); overflow-wrap: anywhere; }
 #snapshot-design-status[data-warning="true"] { color: var(--warning); }
 #snapshot-design-definition {
   display: flex;

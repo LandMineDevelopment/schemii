@@ -19,6 +19,9 @@ const reasons = new Map([
   ["ambiguous_index", "The index could not be identified reliably."],
   ["automatic_index", "SQLite creates this index from a table constraint. Change the table definition instead."],
   ["automatic_sequence", "SQLite maintains this sequence for AUTOINCREMENT."],
+  ["invalid_document", "SQLite could not verify the saved design."],
+  ["invalid_catalog", "SQLite could not verify the recorded schema."],
+  ["protected_object", "This object cannot be recreated safely."],
   ["invalid_definition", "Check the syntax of the CREATE statement."],
   ["incomplete_definition", "Enter one complete CREATE statement."],
   ["definition_identity", "Keep the original object kind, name and owning table."],
@@ -44,12 +47,15 @@ const editable = (design, index) => design?.canEdit && design.eligibility[index]
   && design.eligibility[index].editable === true;
 const current = design => design?.document.objects[design.selected];
 const changes = design => design?.drafts.size || 0;
+const needsReview = design => Boolean(design?.conflicts.size || design?.lineReviews.size);
+const canSave = design => design?.canEdit && changes(design) && !needsReview(design);
 const editorValue = sql => sql.replace(/\r\n?/g, "\n");
 
-// Textareas normalize line endings, including inside SQLite string literals.
-// Splice just the edited range back into the original native text.
-function nativeEdit(before, input) {
-  if (!before.includes("\r")) return input;
+// A textarea only exposes LF. Recover each break from the native definition,
+// including unchanged spans inside a paste. If equally short edits disagree
+// on a break's bytes, keep the displayed LF pending explicit review.
+function nativeEdit(base, input, before = base) {
+  if (!base.includes("\r") || !input.includes("\n")) return { sql: input };
   const previous = editorValue(before);
   let start = 0, end = previous.length, nextEnd = input.length;
   while (start < end && previous[start] === input[start]) start++;
@@ -57,13 +63,106 @@ function nativeEdit(before, input) {
     end--;
     nextEnd--;
   }
-  let left = start, right = end;
-  for (const match of before.matchAll(/\r\n/g)) {
-    if (match.index < left) left++;
-    if (match.index < right) right++;
-    else break;
+  // Ordinary typing within one line never changes the order of breaks.
+  if (!previous.slice(start, end).includes("\n") && !input.slice(start, nextEnd).includes("\n")) {
+    const breaks = before.match(/\r\n?|\n/g);
+    let at = 0;
+    const sql = input.replace(/\n/g, () => breaks[at++]);
+    if (editorValue(sql) === input) return { sql };
   }
-  return before.slice(0, left) + input.slice(start, nextEnd) + before.slice(right);
+  const aligned = alignBreaks(editorValue(base), input, base.match(/\r\n?|\n/g));
+  return aligned.review ? aligned : preserveQuotedSpans(base, aligned.sql);
+}
+
+// Moving two columns can leave the shortest edit aligned by position. An
+// unchanged, unique quoted span is stronger evidence than that alignment.
+// Skip comments so their quotes cannot start a span in the next definition.
+function preserveQuotedSpans(base, sql) {
+  const spans = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]/g;
+  function groups(text) {
+    const tokens = new Map();
+    for (const [token] of text.matchAll(spans)) {
+      if (!/[\r\n]/.test(token) || token.startsWith("--") || token.startsWith("/*")) continue;
+      const key = editorValue(token);
+      const group = tokens.get(key) ?? { first: token, count: 0, mixed: false };
+      group.count++;
+      if (group.first !== token) group.mixed = true;
+      tokens.set(key, group);
+    }
+    return tokens;
+  }
+  const original = groups(base), edited = groups(sql);
+  let review = false;
+  const restored = sql.replace(spans, token => {
+    const key = editorValue(token);
+    const source = original.get(key);
+    if (source?.mixed) {
+      review = true;
+      return key;
+    }
+    return source?.count === 1 && edited.get(key)?.count === 1 ? source.first : token;
+  });
+  return { sql: restored, review };
+}
+
+function alignBreaks(previous, input, breaks) {
+  // Bound the insert/delete distance table to a diagonal band (at most
+  // ~2.2M cells for SQLite's 8192-byte definitions). Never guess beyond it.
+  const m = previous.length, n = input.length;
+  const limit = Math.min(m + n, Math.floor(1_048_576 / Math.max(m, n)));
+  if (Math.max(m, n) > 8192 || Math.abs(m - n) > limit) return { sql: input, review: true };
+  const width = limit * 2 + 3;
+  const cell = (i, j) => i * width + (j - i) + limit + 1;
+  const cost = new Uint16Array((m + 1) * width).fill(65535);
+  for (let i = 0; i <= m; i++) {
+    for (let j = Math.max(0, i - limit); j <= Math.min(n, i + limit); j++) {
+      const p = cell(i, j);
+      if (!i || !j) cost[p] = i + j;
+      else if (previous[i - 1] === input[j - 1]) cost[p] = cost[cell(i - 1, j - 1)];
+      else cost[p] = 1 + Math.min(cost[cell(i - 1, j)], cost[cell(i, j - 1)]);
+    }
+  }
+  if (cost[cell(m, n)] > limit) return { sql: input, review: true };
+
+  // Trace every shortest path once per cell, not every possible edit script.
+  const reachable = new Uint8Array(cost.length);
+  reachable[cell(m, n)] = 1;
+  const endings = new Map();
+  let review = false, removedNative = false, addedBreak = false;
+  function record(index, ending) {
+    if (endings.has(index) && endings.get(index) !== ending) {
+      review = true;
+      ending = "\n";
+    }
+    endings.set(index, ending);
+  }
+  for (let i = m; i >= 0; i--) {
+    const ending = previous[i - 1] === "\n" && breaks.pop();
+    for (let j = Math.min(n, i + limit); j >= Math.max(0, i - limit); j--) {
+      const p = cell(i, j);
+      if (!reachable[p]) continue;
+      if (i && cost[cell(i - 1, j)] + 1 === cost[p]) {
+        reachable[cell(i - 1, j)] = 1;
+        if (ending && ending !== "\n") removedNative = true;
+      }
+      if (j && cost[cell(i, j - 1)] + 1 === cost[p]) {
+        reachable[cell(i, j - 1)] = 1;
+        if (input[j - 1] === "\n") {
+          addedBreak = true;
+          record(j - 1, "\n");
+        }
+      }
+      if (i && j && previous[i - 1] === input[j - 1] && cost[cell(i - 1, j - 1)] === cost[p]) {
+        reachable[cell(i - 1, j - 1)] = 1;
+        if (ending) record(j - 1, ending);
+      }
+    }
+  }
+  // A moved span may appear as a deletion and an unrelated insertion.
+  if (removedNative && addedBreak) review = true;
+  const sql = input.replace(/\n/g, (_, index) => endings.get(index));
+  // A lone CR next to an inserted LF would collapse two visible breaks.
+  return editorValue(sql) === input ? { sql, review } : { sql: input, review: true };
 }
 
 // A reload can reorder implicit objects. Match by both native identity parts,
@@ -88,6 +187,8 @@ function reviewedDesign(result, previous, saved) {
 
   const drafts = new Map();
   const conflicts = new Set();
+  const lineReviews = new Set();
+  const lineBases = new Map();
   if (previous && !saved) {
     for (const [oldIndex, sql] of previous.drafts) {
       const original = previous.document.objects[oldIndex];
@@ -96,14 +197,20 @@ function reviewedDesign(result, previous, saved) {
       const latest = document.objects[index].sql;
       if (sql === latest) continue;
       drafts.set(index, sql);
+      if (previous.lineReviews.has(oldIndex)) lineReviews.add(index);
+      lineBases.set(index, previous.lineBases.get(oldIndex));
       if (latest !== original.sql || previous.conflicts.has(oldIndex)) conflicts.add(index);
     }
   }
+  const ordinal = result.unavailableOrdinal;
+  const unavailableOrdinal = result.unavailableReason && Number.isInteger(ordinal) && document.objects[ordinal]
+    ? ordinal : null;
   const prior = current(previous);
   const selected = prior && positions.get(identity(prior));
   return {
     document, eligibility, drafts, conflicts, saved: result.saved, unavailableReason: result.unavailableReason,
-    selected: conflicts.values().next().value ?? selected ?? 0,
+    lineReviews, lineBases, unavailableOrdinal,
+    selected: conflicts.values().next().value ?? lineReviews.values().next().value ?? selected ?? unavailableOrdinal ?? 0,
     canEdit: covered && result.canEdit === true, canExportSql: covered && result.canExportSql === true,
   };
 }
@@ -171,14 +278,26 @@ export function createSnapshotDesign({ api, state, update, run, denied, validRel
   function edit(input) {
     const { design } = state();
     if (!active() || !editable(design, design?.selected)) return;
-    const { selected, drafts, conflicts } = design;
+    const { selected, drafts, conflicts, lineReviews, lineBases } = design;
     const saved = current(design).sql;
     const wasDraft = drafts.has(selected);
+    const reviewing = lineReviews.has(selected);
     if (input === editorValue(saved)) {
       drafts.delete(selected);
       conflicts.delete(selected);
-    } else drafts.set(selected, nativeEdit(drafts.get(selected) ?? saved, input));
-    if (wasDraft !== drafts.has(selected) || design.invalid != null || state().notice) {
+      lineBases.delete(selected);
+      lineReviews.delete(selected);
+    } else {
+      // Always retain the last reviewed bytes, even across a deletion and undo.
+      if (!wasDraft) lineBases.set(selected, saved);
+      const before = reviewing ? undefined : drafts.get(selected);
+      const { sql, review } = nativeEdit(lineBases.get(selected), input, before);
+      drafts.set(selected, sql);
+      if (review) lineReviews.add(selected);
+      else lineReviews.delete(selected);
+    }
+    if (wasDraft !== drafts.has(selected) || reviewing !== lineReviews.has(selected)
+        || design.invalid != null || state().notice) {
       update({ design: { ...design, invalid: null }, notice: "" });
     }
   }
@@ -186,14 +305,22 @@ export function createSnapshotDesign({ api, state, update, run, denied, validRel
   function resolve(keepDraft) {
     const { design } = state();
     if (!active() || !design) return;
-    if (!keepDraft) design.drafts.delete(design.selected);
-    design.conflicts.delete(design.selected);
+    const { selected, drafts, conflicts, lineReviews, lineBases } = design;
+    if (!keepDraft) {
+      drafts.delete(selected);
+      lineBases.delete(selected);
+      lineReviews.delete(selected);
+    } else if (!conflicts.has(selected) && lineReviews.has(selected)) {
+      lineBases.set(selected, drafts.get(selected));
+      lineReviews.delete(selected);
+    }
+    conflicts.delete(selected);
     update({ design: { ...design, invalid: null }, notice: "" });
   }
 
   function save() {
     const { view, conflict, design } = state();
-    if (!active() || conflict || !design?.canEdit || !changes(design) || design.conflicts.size) return;
+    if (!active() || conflict || !canSave(design)) return;
     const { id, revision, fingerprint } = view.workspace;
     const edits = [];
     for (const [index, object] of design.document.objects.entries()) {
@@ -282,13 +409,19 @@ function message(state) {
   if (conflict) return "The workspace changed or a save is unconfirmed. Reload to compare with your drafts.";
   if (!design) return notice;
   const locked = !design.canEdit || !design.canExportSql;
+  const ordinal = design.unavailableOrdinal;
+  const affected = ordinal != null && design.document.objects[ordinal];
   return [
     notice,
+    locked && affected && `Object ${ordinal + 1}, ${affected.kind} ${quoted(affected.name)}.`,
     locked && (reasons.get(design.unavailableReason) || "SQLite cannot safely recreate the entire design."),
     locked && !design.canEdit && !design.canExportSql && "Editing and SQL export are unavailable.",
     locked && !changes(design) && "You can download the recorded design as JSON.",
     !design.document.objects.length && "This design contains no objects.",
     design.conflicts.size && "Compare each conflicting draft with the latest definition and choose which to keep.",
+    design.canEdit && !design.conflicts.size && design.lineReviews.size && (design.lineReviews.has(design.selected)
+      ? "Some line endings are uncertain. Using line feeds (LF) for those breaks may change SQL values. Undo the edit or confirm LF."
+      : "Choose Next draft to review uncertain line endings."),
     changes(design) && (design.canEdit ? "Save or discard all drafts to download this version."
       : "Discard drafts to download the recorded version."),
     state.dirty && "Save card positions separately on the diagram.",
@@ -315,7 +448,8 @@ export function bindSnapshotDesign(session, confirm) {
   function markDraft(design, index) {
     const button = buttons[index];
     const object = design.document.objects[index];
-    const label = design.conflicts.has(index) ? "Review" : design.drafts.has(index) ? "Draft"
+    const label = design.conflicts.has(index) || design.lineReviews.has(index) ? "Review"
+      : design.drafts.has(index) ? "Draft"
       : design.eligibility[index].role === "protected" ? "Protected" : "";
     button.dataset.draft = String(design.drafts.has(index));
     button.lastElementChild.textContent = [object.kind, label].filter(Boolean).join(" · ");
@@ -343,7 +477,9 @@ export function bindSnapshotDesign(session, confirm) {
     editor.placeholder = object?.sql == null ? "No native SQL was recorded." : "";
     editor.readOnly = busy || !editable(design, index);
     editor.setAttribute("aria-invalid", String(Boolean(object && design.invalid === index)));
-    get("keep").hidden = !conflict;
+    const review = design?.canEdit && !session.state.conflict && !design.conflicts.size && design.lineReviews.has(index);
+    get("keep").hidden = !conflict && !review;
+    get("keep").textContent = conflict ? "Keep my draft" : "Confirm LF";
     get("keep").disabled = busy;
     get("reset").hidden = !draft;
     get("reset").disabled = busy;
@@ -368,7 +504,7 @@ export function bindSnapshotDesign(session, confirm) {
     get("browser").inert = busy;
     get("reload").disabled = busy;
     get("explore").disabled = busy || !catalog?.objects.length;
-    get("save").disabled = busy || conflict || !design?.canEdit || !changes(design) || Boolean(design?.conflicts.size);
+    get("save").disabled = busy || conflict || !canSave(design);
     get("json").disabled = busy || conflict || !design || Boolean(changes(design));
     get("sql").disabled = get("json").disabled || !design?.canExportSql;
     get("next").hidden = !changes(design) || (changes(design) === 1 && design.drafts.has(design.selected));
@@ -379,7 +515,7 @@ export function bindSnapshotDesign(session, confirm) {
     ].filter(Boolean).join(" · ") : "";
     const text = show ? message(state) : "";
     if (status.textContent !== text) status.textContent = text;
-    status.dataset.warning = String(Boolean(conflict || design && (!design.canEdit || design.conflicts.size || design.invalid != null)));
+    status.dataset.warning = String(Boolean(conflict || design && (!design.canEdit || needsReview(design) || design.invalid != null)));
     renderDefinition(design, busy);
     if (entering) get("title").focus();
   }
@@ -411,8 +547,8 @@ export function bindSnapshotDesign(session, confirm) {
   });
   get("keep").addEventListener("click", () => { actions.resolve(true); editor.focus(); });
   get("next").addEventListener("click", () => {
-    const { drafts, selected, conflicts } = session.state.design;
-    const indices = [...(conflicts.size ? conflicts : drafts).keys()];
+    const { drafts, selected, conflicts, lineReviews } = session.state.design;
+    const indices = [...(conflicts.size ? conflicts : lineReviews.size ? lineReviews : drafts).keys()];
     actions.select(indices[(indices.indexOf(selected) + 1) % indices.length]);
     editor.focus();
   });
