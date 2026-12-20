@@ -51,12 +51,14 @@ const changes = design => design?.drafts.size || 0;
 const needsReview = design => Boolean(design?.conflicts.size || design?.lineReviews.size);
 const canSave = design => design?.canEdit && changes(design) && !needsReview(design);
 const editorValue = sql => sql.replace(/\r\n?/g, "\n");
+const cutLimit = 16;
+const definitionLimit = 8192;
 
 // A textarea only exposes LF. Recover each break from the last verified edit,
 // including unchanged spans inside a paste. If equally short edits disagree
 // on a break's bytes, keep the displayed LF pending explicit review.
-function nativeEdit(before, input) {
-  if (!before.includes("\r") || !input.includes("\n")) return { sql: input };
+function nativeEdit(before, input, pendingCuts) {
+  if (!input.includes("\n") || (!pendingCuts && !before.includes("\r"))) return { sql: input };
   const previous = editorValue(before);
   let start = 0, end = previous.length, nextEnd = input.length;
   while (start < end && previous[start] === input[start]) start++;
@@ -64,8 +66,12 @@ function nativeEdit(before, input) {
     end--;
     nextEnd--;
   }
-  // Ordinary typing within one line never changes the order of breaks.
   const removed = previous.slice(start, end), added = input.slice(start, nextEnd);
+  // A new break could be a paste or a grouped undo from a different cut.
+  // Only an exact checkpoint can restore those bytes without confirmation.
+  const review = pendingCuts && added.includes("\n");
+  if (!before.includes("\r")) return { sql: input, review };
+  // Ordinary typing within one line never changes the order of breaks.
   if (!removed.includes("\n") && !added.includes("\n")) {
     const breaks = before.match(/\r\n?|\n/g);
     let at = 0;
@@ -73,25 +79,37 @@ function nativeEdit(before, input) {
     if (editorValue(sql) === input) return { sql };
   }
   const aligned = alignBreaks(previous, input, before.match(/\r\n?|\n/g));
+  if (review) return { sql: aligned.sql, review: true };
   // Whitespace alone cannot reorder quoted spans. A unique alignment is
   // enough even when two different native values look alike in the editor.
   if (aligned.review || (!removed.trim() && !added.trim())) return aligned;
   return preserveQuotedSpans(before, aligned.sql);
 }
 
-// Keep the last verified draft plus one source for undo after cutting native
-// breaks. Reintroducing breaks in a different edit can have two readings.
+// Keep bounded checkpoints only when a cut can lose native line endings.
+// Undo can span several cuts. Eviction must not turn an older undo into LF.
 function draftEdit(baseline, input) {
-  const { before, cut } = baseline;
-  if (cut && input === editorValue(cut)) return { sql: cut, next: { before: cut } };
-  const { sql, review } = nativeEdit(before, input);
-  if (review) return { sql };
-  if (cut && input.split("\n").length > editorValue(before).split("\n").length) {
-    const alternate = nativeEdit(cut, input);
-    if (alternate.review || alternate.sql !== sql) return { sql };
+  const { before, cuts = [], truncated = false } = baseline;
+  const undo = cuts.findLastIndex(source => input === editorValue(source));
+  if (undo >= 0) {
+    const sql = cuts[undo];
+    return { sql, next: { before: sql, cuts: cuts.slice(0, undo), truncated } };
   }
-  const removed = before.split("\r").length > sql.split("\r").length;
-  return { sql, next: { before: sql, cut: removed ? before : cut } };
+  const pending = truncated || cuts.length > 0;
+  const { sql, review } = nativeEdit(before, input, pending);
+  if (review) return { sql };
+  const next = { before: sql, cuts, truncated };
+  if (pending || before.includes("\r")) {
+    // Once a native break has been cut, keep intervening LF cuts too, so
+    // undoing them can return to the previous checkpoint in order.
+    const ending = pending ? /\r\n?|\n/g : /\r/g;
+    const count = value => value.match(ending)?.length ?? 0;
+    if (count(before) > count(sql)) {
+      if (before.length <= definitionLimit) next.cuts = [...cuts, before].slice(-cutLimit);
+      if (before.length > definitionLimit || cuts.length >= cutLimit) next.truncated = true;
+    }
+  }
+  return { sql, next };
 }
 
 // Moving two columns can leave the shortest edit aligned by position.
@@ -131,7 +149,7 @@ function alignBreaks(previous, input, breaks) {
   // ~2.2M cells for SQLite's 8192-byte definitions). Never guess beyond it.
   const m = previous.length, n = input.length;
   const limit = Math.min(m + n, Math.floor(1_048_576 / Math.max(m, n)));
-  if (Math.max(m, n) > 8192 || Math.abs(m - n) > limit) return { sql: input, review: true };
+  if (Math.max(m, n) > definitionLimit || Math.abs(m - n) > limit) return { sql: input, review: true };
   const width = limit * 2 + 3;
   const cell = (i, j) => i * width + (j - i) + limit + 1;
   const cost = new Uint16Array((m + 1) * width).fill(65535);

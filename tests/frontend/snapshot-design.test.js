@@ -330,6 +330,71 @@ test("undoing a partial deletion brings back native breaks in an unsaved draft",
   assert.equal(writes[0][1].edits[0].sql, partial);
 });
 
+test("successive undo and redo restore native breaks in an edited definition", async () => {
+  for (const endings of [["\r\n", "\r\n"], ["\r", "\r\n", "\n", "\r", "\r\n"]]) {
+    const { session, actions, server, writes } = await setup();
+    const fields = endings.map((e, i) => `k${i} DEFAULT 'v${i}${e}end'`);
+    const base = `CREATE TABLE ${table} (${fields.join(", ")}, c TEXT)`;
+    server.data.document.objects[0].sql = base;
+    await session.openDesign();
+    const draft = base.replace("c TEXT", "c BLOB");
+    actions.edit(displayed(draft));
+    const states = [draft];
+    for (const [i, e] of endings.entries()) {
+      states.push(states.at(-1).replace(`v${i}${e}`, `v${i}`));
+      actions.edit(displayed(states.at(-1)));
+    }
+    if (endings.length > 2) await actions.load();
+    const undo = states.slice(0, -1).reverse();
+    for (const state of [...undo, ...states.slice(1), ...undo]) {
+      actions.edit(displayed(state));
+      assert.equal(session.state.design.drafts.get(0), state);
+    }
+    await actions.save();
+    assert.equal(writes[0][1].edits[0].sql, draft);
+  }
+});
+
+test("an undo beyond retained edits cannot silently normalize a native default", async () => {
+  const { session, actions, server, writes } = await setup();
+  const value = Array.from({ length: 40 }, (_, i) => `part${i}\r\n`).join("");
+  const base = `CREATE TABLE ${table} (a DEFAULT '${value}', c TEXT)`;
+  server.data.document.objects[0].sql = base;
+  await session.openDesign();
+  const draft = base.replace("c TEXT", "c BLOB");
+  const states = [draft];
+  actions.edit(displayed(draft));
+  for (let i = 0; i < 40; i++) {
+    states.push(states.at(-1).replace("\r\n", ""));
+    actions.edit(displayed(states.at(-1)));
+  }
+  for (const state of states.reverse()) actions.edit(displayed(state));
+  await actions.load();
+  await actions.save();
+  assert.deepEqual(writes, []);
+  assert.ok(session.state.design.lineReviews.has(0));
+  actions.resolve(false);
+  assert.equal(session.state.design.drafts.size, 0);
+});
+
+test("confirming a changed paste after two cuts keeps other known native breaks", async () => {
+  const { session, actions, server, writes } = await setup();
+  const base = `CREATE TABLE ${table} (a DEFAULT 'X\r\n1', b DEFAULT 'Y\r2', c DEFAULT 'K\r\n3')`;
+  server.data.document.objects[0].sql = base;
+  await session.openDesign();
+  const first = base.replace("X\r\n", "X");
+  const second = first.replace("Y\r", "Y");
+  actions.edit(displayed(first));
+  actions.edit(displayed(second));
+  const pasted = second.replace("X1", "X\n1");
+  actions.edit(displayed(pasted));
+  await actions.save();
+  assert.deepEqual(writes, []);
+  actions.resolve(true);
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, pasted);
+});
+
 test("pasting a cut literal into a different draft position requires a line-ending decision", async () => {
   const { session, actions, server, writes } = await setup();
   const first = "a TEXT DEFAULT 'X\r\n1'";
