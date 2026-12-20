@@ -156,12 +156,14 @@ def test_save_reopen_recreate_and_preserve_original_offline(
         "canEdit",
         "canExportSql",
         "unavailableReason",
+        "unavailableOrdinal",
     }
     assert initial["workspaceId"] == diagram["workspace"]["id"]
     assert initial["revision"] == 1 and not initial["saved"]
     assert initial["sourceFingerprint"] == diagram["catalog"]["fingerprint"]
     assert initial["canEdit"] and initial["canExportSql"]
     assert initial["unavailableReason"] is None
+    assert initial["unavailableOrdinal"] is None
     objects = initial["document"]["objects"]
     assert objects == diagram["catalog"]["objects"]
     assert all(item["protected"] for item in objects)
@@ -300,6 +302,27 @@ def test_partial_schema_is_preserved_but_never_written_or_executed(api, diagram)
     assert api.get(url).json() == initial
 
 
+@pytest.mark.parametrize(
+    "registry",
+    [
+        _MIXED
+        + 'CREATE VIEW "Monthly notes" AS WITH recent AS (SELECT * FROM notes) SELECT * FROM recent;'
+    ],
+    indirect=True,
+)
+def test_unavailable_design_identifies_blocking_definition_in_catalog_order(
+    api, diagram
+):
+    url, document, sql = _url_and_exports(diagram)
+    initial = api.get(url).json()
+    assert not initial["canEdit"] and not initial["canExportSql"]
+    assert initial["unavailableReason"] == "unsupported_definition"
+    ordinal = initial["unavailableOrdinal"]
+    assert initial["document"]["objects"][ordinal]["name"] == "Monthly notes"
+    assert api.get(sql).json()["error"]["details"]["ordinal"] == ordinal
+    assert api.get(document).json() == initial["document"]
+
+
 def test_missing_driver_preserves_saved_json_and_disables_scratch(
     api, diagram, monkeypatch
 ):
@@ -309,6 +332,7 @@ def test_missing_driver_preserves_saved_json_and_disables_scratch(
     view = api.get(url).json()
     assert not view["canEdit"] and not view["canExportSql"]
     assert view["unavailableReason"] == "sqlite_unavailable"
+    assert view["unavailableOrdinal"] is None
     assert view["document"] == saved["document"] == api.get(document).json()
     for response in (api.get(sql), api.put(url, json=_body(diagram, 2))):
         _hidden(response, 503)

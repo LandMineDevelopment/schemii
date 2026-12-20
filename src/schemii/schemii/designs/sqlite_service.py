@@ -84,6 +84,7 @@ class SQLiteDesignView(ApiModel):
     can_edit: bool
     can_export_sql: bool
     unavailable_reason: str | None
+    unavailable_ordinal: int | None
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,10 @@ def _document(state: SnapshotDesignState) -> SQLiteDesignDocument:
 
 
 def _view(
-    state: SnapshotDesignState, document: SQLiteDesignDocument, reason: str | None
+    state: SnapshotDesignState,
+    document: SQLiteDesignDocument,
+    reason: str | None,
+    ordinal: int | None = None,
 ) -> DesignDelivery:
     entries = tuple(
         ObjectEligibility(
@@ -138,6 +142,7 @@ def _view(
         can_edit=reason is None and any(item.editable for item in entries),
         can_export_sql=reason is None,
         unavailable_reason=reason,
+        unavailable_ordinal=ordinal,
     )
     return DesignDelivery(saved.summary(), result.model_dump_json(by_alias=True))
 
@@ -201,7 +206,6 @@ class SQLiteDesignService:
     def get(self) -> DesignDelivery:
         state = self._load()
         document = _document(state)
-        reason = None
         try:
             self._sql(document)
         except SQLiteDesignError as error:
@@ -212,8 +216,11 @@ class SQLiteDesignService:
                 "snapshot_busy",
             }:
                 raise
-            reason = public_reason(error.code)
-        return _view(state, document, reason)
+            ordinal = error.ordinal
+            if type(ordinal) is not int or not 0 <= ordinal < len(document.objects):
+                ordinal = None
+            return _view(state, document, public_reason(error.code), ordinal)
+        return _view(state, document, None)
 
     def export(self, revision: int, *, sql: bool) -> DesignDelivery:
         state = self._load(revision)
