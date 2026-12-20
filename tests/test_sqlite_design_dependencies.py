@@ -120,6 +120,30 @@ def test_star_does_not_match_unrelated_column_names_and_literals():
 
 
 @pytest.mark.parametrize(
+    "operator", ["IS DISTINCT FROM", "is not /* same */ distinct from"]
+)
+@pytest.mark.parametrize(
+    ("columns", "query"),
+    [
+        ("i, n", "SELECT * FROM users WHERE name {} 'audit'"),
+        ("i, n, flag", "SELECT *, name {} 'audit' AS flag FROM users"),
+        ("i, n, j, m", "SELECT * FROM users u JOIN users v ON u.name {} 'audit'"),
+    ],
+)
+def test_distinct_comparison_does_not_introduce_a_wildcard_source(
+    operator, columns, query
+):
+    if sqlite3.sqlite_version_info < (3, 39):
+        pytest.skip("IS DISTINCT FROM requires SQLite 3.39")
+    # Fixed output names leave positional shifts invisible in view metadata.
+    view = f"CREATE VIEW v({columns}) AS " + query.format(operator)
+    original = _document(_USERS, _AUDIT, view)
+    assert _edit(original, audit=_REORDERED) == _document(_USERS, _REORDERED, view)
+    with pytest.raises(SQLiteDesignError, match="positional_dependency"):
+        _edit(original, users="CREATE TABLE users(name TEXT, id TEXT)")
+
+
+@pytest.mark.parametrize(
     "rhs", ["IN audit", "NOT IN main.AUDIT", "IN /* names */ [Audit]", "IN 'audit'"]
 )
 def test_table_membership_depends_on_column_order_until_explicitly_projected(rhs):

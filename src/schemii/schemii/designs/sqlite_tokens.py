@@ -67,10 +67,22 @@ def positional_references(sql: str, ordinal: int) -> tuple[set[str], set[str]]:
         # Both FROM and IN permit main.name, including quoted identifiers.
         return i + 2 if i + 2 < len(words) and words[i + 1] == "." else i
 
+    def starts_from(i: int) -> bool:
+        # IS [NOT] DISTINCT FROM compares expressions, even in a JOIN's ON
+        # clause where the surrounding source list is still active.
+        return (
+            i >= 0
+            and words[i] == "FROM"
+            and words[max(0, i - 2) : i] != ["IS", "DISTINCT"]
+            and words[max(0, i - 3) : i] != ["IS", "NOT", "DISTINCT"]
+        )
+
     for i, word in enumerate(words):
         prior = words[i - 1] if i else ""
         scope = scopes[-1]
-        source_slot = scope.in_from and prior in ("FROM", "JOIN", ",", "(")
+        source_slot = scope.in_from and (
+            prior in ("JOIN", ",", "(") or starts_from(i - 1)
+        )
         if word == "INTO" and i + 1 < len(words):
             # Trigger INSERT, INSERT OR ... and REPLACE use unqualified targets.
             following = i + 2
@@ -96,7 +108,7 @@ def positional_references(sql: str, ordinal: int) -> tuple[set[str], set[str]]:
             scope.star = True
         elif word in ("WHERE", "GROUP", "ORDER", "LIMIT", "HAVING"):
             scope.in_from = False
-        elif word in ("FROM", "JOIN"):
+        elif word == "JOIN" or starts_from(i):
             scope.in_from = True
         elif source_slot:
             index = relation(i)
