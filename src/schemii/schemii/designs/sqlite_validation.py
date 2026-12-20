@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import re
 from time import monotonic
 
@@ -23,6 +24,10 @@ _TOKEN = re.compile(
     r"""[a-zA-Z_0-9$\x80-\U0010ffff]+|.""",
     re.DOTALL,
 )
+_VALUE_PREFIXES = frozenset(
+    "DEFAULT SELECT DISTINCT ALL WHERE HAVING WHEN THEN ELSE CASE IS NOT AND OR "
+    "BETWEEN LIKE GLOB = < > | & + - * / % ~".split()
+)
 
 
 def _identifier(token: str) -> str:
@@ -31,6 +36,40 @@ def _identifier(token: str) -> str:
     if token[0] in "\"'`":
         return token[1:-1].replace(token[0] * 2, token[0])
     return token
+
+
+def _name_candidates(tokens: list[str]) -> Iterator[tuple[int, str]]:
+    """Exclude single-quoted values only in expression positions.
+
+    SQLite also accepts single quotes for names. In particular the comma
+    or opening parenthesis in a FROM list can introduce a module, while the
+    same punctuation in a DEFAULT expression can introduce a string.
+    """
+    value_lists = [False]
+    previous = ""
+    for i, token in enumerate(tokens):
+        expects_value = previous in _VALUE_PREFIXES or (
+            previous in ("(", ",") and value_lists[-1]
+        )
+        if not (
+            token.startswith("'")
+            and expects_value
+            and (i + 1 == len(tokens) or tokens[i + 1] not in (".", "("))
+        ):
+            yield i, token
+        word = _fold(token)
+        if word in ("SELECT", "VALUES", "WHERE", "HAVING"):
+            value_lists[-1] = True
+        elif word in ("FROM", "JOIN", ";"):
+            value_lists[-1] = False
+        elif word == "(":
+            # IN 'name' can read a table. IN ('value') is an expression list.
+            value_lists.append(
+                value_lists[-1] or expects_value or previous in ("AS", "CHECK", "IN")
+            )
+        elif word == ")" and len(value_lists) > 1:
+            value_lists.pop()
+        previous = word
 
 
 def _body(item: SQLiteDefinition, modules: frozenset[str]) -> list[str]:
@@ -70,7 +109,7 @@ def _body(item: SQLiteDefinition, modules: frozenset[str]) -> list[str]:
     # Eponymous virtual tables can be connected while preparing a view,
     # before an authorizer sees a READ. Include single-quoted names because
     # SQLite also accepts them as identifiers in object-name positions.
-    for i, token in enumerate(body):
+    for i, token in _name_candidates(body):
         name = _identifier(token).lower()
         if name in modules or name.startswith(("pragma_", "sqlite_")):
             raise SQLiteDesignError("unsupported_definition", item.ordinal)
@@ -106,8 +145,10 @@ def _prepare(
         ):
             raise SQLiteDesignError("invalid_definition")
         previous = item.ordinal
+        # Empty quoted identifiers are valid. _body and the native authorizer
+        # both verify the exact declared name and owning relation.
         for text in (item.sql, item.name, item.table_name):
-            if type(text) is not str or not text:
+            if type(text) is not str:
                 raise SQLiteDesignError("invalid_definition", item.ordinal)
             if len(text) > policy._MAX_SQL:
                 raise SQLiteDesignError("snapshot_limit", item.ordinal)
@@ -117,6 +158,8 @@ def _prepare(
             remaining -= size
             if size > policy._MAX_SQL or remaining < 0:
                 raise SQLiteDesignError("snapshot_limit", item.ordinal)
+        if not item.sql:
+            raise SQLiteDesignError("invalid_definition", item.ordinal)
         if item.name.lower().startswith(("pragma_", "sqlite_")):
             raise SQLiteDesignError("unsupported_definition", item.ordinal)
         if item.kind == "view":
@@ -135,7 +178,7 @@ def _prepare(
             triggers[item.name] = [_fold(t) for t in body[:on]]
         if item.kind == "view":
             name = _fold(item.name)
-            names = (_fold(_identifier(t)) for t in body)
+            names = (_fold(_identifier(t)) for _, t in _name_candidates(body))
             references[name] = [t for t in names if t in views and t != name]
 
     # A chain of views with repeated inputs can expand exponentially during

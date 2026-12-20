@@ -191,11 +191,10 @@ class _Scratch:
                 return item.kind == "index" and name == item.name
             if action != getattr(sqlite3, "SQLITE_CREATE_" + item.kind.upper()):
                 return False
-            if (
-                self._created
-                or name != item.name
-                or (detail or name) != item.table_name
-            ):
+            # An index or trigger may belong to a table named "". Only
+            # tables and views have no separate owner in this callback.
+            owner = name if detail is None else detail
+            if self._created or name != item.name or owner != item.table_name:
                 self._reason = "definition_identity"
                 return False
             self._created = True

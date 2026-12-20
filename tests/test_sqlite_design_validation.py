@@ -11,8 +11,14 @@ from schemii.common.sqlite.reader import ReadResult
 from schemii.schemii.designs.sqlite_definitions import (
     SQLiteDefinition,
     SQLiteDesignError,
+    SQLiteEdit,
     SQLiteValidator,
 )
+from schemii.schemii.designs.sqlite_document import (
+    edit_sqlite_document,
+    sqlite_document_from_catalog,
+)
+from schemii.schemii.designs.sqlite_export import export_sqlite_sql
 from schemii.schemii.designs.sqlite_validation import validate_sqlite_definitions
 
 _validate: SQLiteValidator = validate_sqlite_definitions
@@ -20,7 +26,11 @@ _validate: SQLiteValidator = validate_sqlite_definitions
 
 def _item(sql, name="t", kind="table", ordinal=0, owner=None):
     return SQLiteDefinition(
-        ordinal=ordinal, kind=kind, name=name, table_name=owner or name, sql=sql
+        ordinal=ordinal,
+        kind=kind,
+        name=name,
+        table_name=name if owner is None else owner,
+        sql=sql,
     )
 
 
@@ -60,8 +70,11 @@ def _reference(statements):
     )
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("PRAGMA temp_store=MEMORY")
-        for statement in statements:
-            db.execute(statement)
+        if isinstance(statements, str):
+            db.executescript(statements)
+        else:
+            for statement in statements:
+                db.execute(statement)
 
         def query(sql, parameters):
             with closing(db.execute(sql, parameters)) as cursor:
@@ -100,6 +113,59 @@ def test_native_reinspection_preserves_unrelated_source_and_automatic_objects():
     assert any(obj.sql is None for obj in actual.objects)
     assert any(obj.name == "sqlite_sequence" for obj in actual.objects)
     assert _validate(definitions) == actual
+
+
+def test_unrelated_edit_and_export_preserve_empty_names_and_literal_values():
+    statements = (
+        """CREATE TABLE "" (
+            "" INT PRIMARY KEY,
+            label TEXT DEFAULT 'sqlite_data',
+            info TEXT DEFAULT ('pragma_table_info'),
+            payload TEXT DEFAULT (coalesce(NULL, 'json_each')),
+            tag TEXT AS ('sqlite_tag' || label)
+        )""",
+        """CREATE INDEX ix ON ""("") WHERE label IN ('sqlite_data', 'json_each')""",
+        """CREATE TRIGGER tr AFTER UPDATE OF "" ON ""
+            BEGIN SELECT NEW."", 'pragma_table_info'; END""",
+        '''CREATE VIEW v AS SELECT DISTINCT 'sqlite_data', label FROM ""''',
+    )
+    original = _reference((*statements, "CREATE TABLE unrelated(id)"))
+    document = sqlite_document_from_catalog(original)
+    change = SQLiteEdit(
+        kind="table", name="unrelated", sql="CREATE TABLE unrelated(id, extra)"
+    )
+    edited = edit_sqlite_document(document, (change,), validate=_validate)
+    assert edited.objects[:-1] == original.objects[:-1]
+    script = export_sqlite_sql(edited, validate=_validate)
+    assert script == "".join(sql + ";\n" for sql in (*statements, change.sql))
+    assert sqlite_document_from_catalog(_reference(script)) == edited
+
+
+@pytest.mark.parametrize(
+    "kind, sql",
+    [
+        ("index", 'CREATE INDEX obj ON ""(x)'),
+        ("trigger", 'CREATE TRIGGER obj AFTER INSERT ON "" BEGIN SELECT 1; END'),
+    ],
+)
+def test_empty_owner_is_distinct_from_the_declared_object_name(kind, sql):
+    table = _item('CREATE TABLE ""(x)', "")
+    definition = _item(sql, "obj", kind, 1, "")
+    assert _validate((table, definition)).objects[-1].table_name == ""
+    with pytest.raises(SQLiteDesignError, match="definition_identity") as caught:
+        _validate((table, definition.model_copy(update={"table_name": "obj"})))
+    assert caught.value.ordinal == 1
+
+
+def test_view_literals_that_match_other_view_names_are_not_dependencies():
+    items = (
+        _item("CREATE VIEW a AS SELECT 'b' AS label", "a", "view"),
+        _item("CREATE VIEW b AS SELECT 'a' AS label", "b", "view", 1),
+    )
+    assert (
+        _validate(items).objects
+        == _reference(tuple(item.sql for item in items)).objects
+    )
 
 
 @pytest.mark.parametrize(

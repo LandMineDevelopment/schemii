@@ -228,7 +228,39 @@ def test_sql_limits_measure_bytes_and_aggregate_before_execution(monkeypatch):
     assert _failure((_table(), other), "snapshot_limit").ordinal == 1
 
 
-def test_nested_view_expansion_is_bounded_before_inspection():
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT * FROM main.'pragma_table_info'('t')",
+        "SELECT * FROM t, ('json_each')",
+        "SELECT * FROM (t JOIN 'sqlite_schema')",
+        "SELECT i IN 'pragma_database_list' FROM t",
+        "SELECT 'json_tree'.value FROM t",
+    ],
+)
+def test_quoted_references_are_rejected_before_creation(monkeypatch, query):
+    submitted = []
+
+    class Observed(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql.startswith("CREATE"):
+                submitted.append(sql)
+            return super().execute(sql, *args)
+
+    _connect_as(monkeypatch, Observed)
+    view = SQLiteDefinition(
+        ordinal=1,
+        kind="view",
+        name="v",
+        table_name="v",
+        sql="CREATE VIEW v AS " + query,
+    )
+    assert _failure((_table(), view), "unsupported_definition").ordinal == 1
+    assert not submitted
+
+
+@pytest.mark.parametrize("source", ["v{}", "('v{}')"])
+def test_nested_view_expansion_is_bounded_before_inspection(source):
     definitions = tuple(
         SQLiteDefinition(
             ordinal=i,
@@ -236,7 +268,8 @@ def test_nested_view_expansion_is_bounded_before_inspection():
             name=f"v{i}",
             table_name=f"v{i}",
             sql=(
-                f"CREATE VIEW v{i} AS SELECT * FROM v{i + 1} UNION ALL SELECT * FROM v{i + 1}"
+                f"CREATE VIEW v{i} AS SELECT * FROM {source.format(i + 1)} "
+                f"UNION ALL SELECT * FROM {source.format(i + 1)}"
                 if i < 9
                 else "CREATE VIEW v9 AS SELECT 1"
             ),
