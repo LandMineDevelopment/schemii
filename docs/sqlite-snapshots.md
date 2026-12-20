@@ -131,7 +131,9 @@ and **Compare** continue to use the original generation.
    unsaved changes. SQLite manages automatic indexes and sequence tables.
    When reordering columns, name the destination columns in any affected
    trigger insert and list the source columns instead of using `SELECT *`
-   in a dependent trigger or view. This keeps values in the intended columns.
+   in a dependent trigger or view. SQLite also uses all columns in a test
+   like `(id, name) IN audit`. Write `(id, name) IN (SELECT account_id, actor FROM audit)`
+   to preserve the comparison when the column order changes.
 3. Choose **Save design** to validate the entire schema in a disposable,
    empty SQLite database. Correct any indicated definition and save again.
    A failed validation keeps your drafts and leaves the saved version intact.

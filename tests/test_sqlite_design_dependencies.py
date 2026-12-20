@@ -1,5 +1,8 @@
 """Check dependency meaning across native, independently inspected schemas."""
 
+from contextlib import closing
+import sqlite3
+
 import pytest
 
 from schemii.common.sqlite.catalog import SQLiteCatalog, SQLiteObject
@@ -114,6 +117,93 @@ def test_star_does_not_match_unrelated_column_names_and_literals():
     )
     original = _document(records, _AUDIT, view)
     assert _edit(original, audit=_REORDERED) == _document(records, _REORDERED, view)
+
+
+@pytest.mark.parametrize(
+    "rhs", ["IN audit", "NOT IN main.AUDIT", "IN /* names */ [Audit]", "IN 'audit'"]
+)
+def test_table_membership_depends_on_column_order_until_explicitly_projected(rhs):
+    view = f"CREATE VIEW v AS SELECT id FROM users WHERE (id, name) {rhs}"
+    original = _document(_USERS, _AUDIT, view)
+    with pytest.raises(SQLiteDesignError) as caught:
+        _edit(original, audit=_REORDERED)
+    assert (caught.value.code, caught.value.ordinal) == ("positional_dependency", 2)
+
+    operator = "NOT IN" if rhs.startswith("NOT") else "IN"
+    explicit = view.replace(rhs, operator + " (SELECT account_id, actor FROM audit)")
+    desired = edit_sqlite_document(
+        original,
+        (
+            SQLiteEdit(kind="table", name="audit", sql=_REORDERED),
+            SQLiteEdit(kind="view", name="v", sql=explicit),
+        ),
+        validate=validate_sqlite_definitions,
+    )
+    assert desired == _document(_USERS, _REORDERED, explicit)
+
+    def matching_users(script):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(script)
+            db.execute("INSERT INTO users VALUES ('42','Lee'),('Lee','42')")
+            db.execute("INSERT INTO audit(account_id,actor) VALUES ('42','Lee')")
+            return db.execute("SELECT id FROM v").fetchall()
+
+    # All three compile with the same view columns. Only the named projection
+    # keeps the original match after the source columns exchange positions.
+    expected = matching_users(";".join((_USERS, _AUDIT, view)))
+    assert expected == ([("Lee",)] if operator == "NOT IN" else [("42",)])
+    assert matching_users(";".join((_USERS, _REORDERED, view))) != expected
+    assert (
+        matching_users(export_sqlite_sql(desired, validate=validate_sqlite_definitions))
+        == expected
+    )
+
+
+def test_trigger_when_membership_is_also_a_positional_source():
+    trigger = (
+        "CREATE TRIGGER log AFTER INSERT ON users "
+        "WHEN (new.id, new.name) NOT IN audit BEGIN "
+        "INSERT INTO audit(account_id,actor) VALUES(new.id,new.name); END"
+    )
+    with pytest.raises(SQLiteDesignError, match="positional_dependency"):
+        _edit(_document(_USERS, _AUDIT, trigger), audit=_REORDERED)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT u.* FROM users u WHERE (u.id, u.name) NOT IN "
+        "(SELECT account_id, actor FROM audit)",
+        "SELECT * FROM (SELECT actor, account_id FROM audit)",
+        "SELECT u.* FROM users u UNION ALL SELECT account_id, actor FROM audit",
+        "SELECT u.* FROM users AS u JOIN audit AS a ON u.id = a.account_id",
+        "SELECT u.* FROM users AS u WHERE u.id IN ('audit', 'other')",
+        "SELECT id FROM users WHERE EXISTS(SELECT * FROM users) "
+        "AND id IN (SELECT account_id FROM audit)",
+    ],
+)
+def test_wildcards_apply_only_to_their_own_inputs(query):
+    view = "CREATE VIEW v AS " + query
+    original = _document(_USERS, _AUDIT, view)
+    assert _edit(original, audit=_REORDERED) == _document(_USERS, _REORDERED, view)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT id FROM users WHERE (id, name) IN (SELECT * FROM audit)",
+        "SELECT (SELECT 1), a.* FROM users u JOIN audit a ON u.id = a.account_id",
+        "SELECT * FROM (SELECT * FROM audit)",
+        "SELECT id, name FROM users UNION ALL SELECT * FROM audit",
+        "SELECT * FROM (audit JOIN users ON account_id = id)",
+    ],
+)
+def test_nested_and_compound_projections_keep_their_own_dependencies(query):
+    trigger = _TRIGGER.format(query + ";")
+    original = _document(_USERS, _AUDIT, trigger)
+    with pytest.raises(SQLiteDesignError) as caught:
+        _edit(original, audit=_REORDERED)
+    assert (caught.value.code, caught.value.ordinal) == ("positional_dependency", 2)
 
 
 def test_aggregates_and_named_input_columns_do_not_depend_on_position():

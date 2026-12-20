@@ -473,6 +473,7 @@ test("positional dependency errors select the trigger and keep the table draft",
   assert.equal(session.state.design.selected, 3);
   assert.equal(session.state.design.drafts.get(0), draft);
   assert.match(session.state.notice, /Name the columns in the INSERT/);
+  assert.match(session.state.notice, /IN or NOT IN.*subquery with named columns/);
 });
 
 test("reload after concurrent design and layout changes needs separate choices and preserves unmatched draft edits", async () => {

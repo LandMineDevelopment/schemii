@@ -23,7 +23,7 @@ from .sqlite_definitions import (
     SQLiteEdit,
     SQLiteValidator,
 )
-from .sqlite_tokens import definition_tokens, identifier
+from .sqlite_tokens import positional_references
 
 
 @dataclass(frozen=True)
@@ -264,48 +264,6 @@ def _column_orders(
     }
 
 
-def _check_positions(
-    sql: str, ordinal: int, inserts: set[str], projections: set[str]
-) -> None:
-    """Compilation alone cannot detect a same-arity change in column order."""
-    tokens = definition_tokens(sql, ordinal)
-    words = [_fold(token) for token in tokens]
-    star = False
-    from_list = [False]
-    for i, word in enumerate(words):
-        prior = words[i - 1] if i else ""
-        if word == "INTO" and i + 1 < len(tokens):
-            # INSERT, INSERT OR ... and REPLACE all use INTO. Trigger DML
-            # requires an unqualified target. A column list pins the mapping.
-            target = _fold(identifier(tokens[i + 1]))
-            following = i + 2
-            if following < len(words) and words[following] == "AS":
-                following += 2
-            if target in inserts and (
-                following >= len(words) or words[following] != "("
-            ):
-                raise SQLiteDesignError("positional_dependency", ordinal)
-        if word == ";":
-            star = False
-            from_list = [False]
-        elif word == "*" and prior in ("SELECT", "DISTINCT", "ALL", ",", "."):
-            star = True
-        elif word == "(":
-            from_list.append(from_list[-1] and prior in ("FROM", "JOIN", ",", "("))
-        elif word == ")" and len(from_list) > 1:
-            from_list.pop()
-        elif word in ("WHERE", "GROUP", "ORDER", "LIMIT", "SELECT", "HAVING"):
-            from_list[-1] = False
-        elif word in ("FROM", "JOIN"):
-            from_list[-1] = True
-        elif star and from_list[-1] and prior in ("FROM", "JOIN", ",", "("):
-            # A star may feed a named INSERT or a view with fixed output names.
-            # Only consider relation slots, including main.name and join groups.
-            source = i + 2 if i + 2 < len(words) and words[i + 1] == "." else i
-            if _fold(identifier(tokens[source])) in projections:
-                raise SQLiteDesignError("positional_dependency", ordinal)
-
-
 def _check_recreation(
     original: SQLiteDesignDocument,
     recreated: SQLiteDesignDocument,
@@ -366,7 +324,10 @@ def _check_recreation(
         elif (ordinal not in changes or retained_index) and old != new:
             raise SQLiteDesignError("unintended_change", ordinal)
         if new.kind in ("trigger", "view") and new.sql and (inserts or projections):
-            _check_positions(new.sql, ordinal, inserts, projections)
+            # Successful compilation cannot distinguish same-arity mappings.
+            targets, sources = positional_references(new.sql, ordinal)
+            if targets & inserts or sources & projections:
+                raise SQLiteDesignError("positional_dependency", ordinal)
         if ordinal not in changes:
             continue
         # Native SQL can retain trailing spaces before a terminator. Compare
