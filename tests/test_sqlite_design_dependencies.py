@@ -31,6 +31,102 @@ _PARENT = "CREATE TABLE p(a TEXT, b TEXT, PRIMARY KEY(a,b))"
 _SWAP = "CREATE TABLE p(a TEXT, b TEXT, PRIMARY KEY(b,a))"
 _CHILD = "CREATE TABLE c(x, y, FOREIGN KEY(x,y) REFERENCES p)"
 
+_USERS = "CREATE TABLE users(id TEXT, name TEXT)"
+_AUDIT = "CREATE TABLE audit(account_id TEXT, actor TEXT)"
+_REORDERED = "CREATE TABLE audit(actor TEXT, account_id TEXT)"
+_TRIGGER = "CREATE TRIGGER log AFTER INSERT ON users BEGIN {} END"
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO audit VALUES (new.id, new.name);",
+        "INSERT OR IGNORE INTO /* comment */ [AUDIT] VALUES (new.id, new.name);",
+        "REPLACE INTO 'audit' SELECT new.id, new.name;",
+        'SELECT 1; INSERT INTO "Audit" -- (account_id, actor)\n VALUES (1, 2);',
+        "INSERT INTO audit(actor, account_id) VALUES (1, 2); "
+        "INSERT INTO `audit` VALUES (3, 4);",
+    ],
+)
+def test_positional_insert_cannot_silently_follow_a_reordered_table(statement):
+    original = _document(_USERS, _AUDIT, _TRIGGER.format(statement))
+    with pytest.raises(SQLiteDesignError) as caught:
+        _edit(original, audit=_REORDERED)
+    assert (caught.value.code, caught.value.ordinal) == ("positional_dependency", 2)
+
+
+def test_require_named_destinations_even_if_the_trigger_has_an_unrelated_edit():
+    insert = "INSERT INTO audit VALUES (new.id, new.name);"
+    original = _document(_USERS, _AUDIT, _TRIGGER.format(insert))
+    reorder = SQLiteEdit(kind="table", name="audit", sql=_REORDERED)
+
+    def change(statement):
+        trigger = SQLiteEdit(kind="trigger", name="log", sql=_TRIGGER.format(statement))
+        return edit_sqlite_document(
+            original, (reorder, trigger), validate=validate_sqlite_definitions
+        )
+
+    with pytest.raises(SQLiteDesignError, match="positional_dependency"):
+        change("SELECT 42; " + insert)
+    explicit = insert.replace("audit", "audit /* names */ (account_id, actor)")
+    expected = _document(_USERS, _REORDERED, _TRIGGER.format(explicit))
+    assert change(explicit) == expected
+    named = _document(_USERS, _AUDIT, _TRIGGER.format(explicit))
+    assert _edit(named, audit=_REORDERED) == expected
+    script = export_sqlite_sql(expected, validate=validate_sqlite_definitions)
+    assert sqlite_document_from_catalog(_reference(script)) == expected
+
+
+def test_generated_columns_and_unrelated_names_do_not_change_insert_positions():
+    insert = _TRIGGER.format(
+        "SELECT 'INSERT INTO other VALUES'; INSERT INTO audit VALUES (new.id, new.name);"
+    )
+    other = "CREATE TABLE other(x, y)"
+    swapped = "CREATE TABLE other(y, x)"
+    generated = "CREATE TABLE audit(account_id TEXT, tag AS (actor), actor TEXT)"
+    assert _edit(
+        _document(_USERS, _AUDIT, other, insert), audit=generated, other=swapped
+    ) == _document(_USERS, generated, swapped, insert)
+
+
+@pytest.mark.parametrize(
+    "dependent",
+    [
+        _TRIGGER.format("INSERT INTO audit(account_id, actor) SELECT * FROM users;"),
+        "CREATE VIEW v(i, n) AS SELECT u.* FROM users AS u",
+        "CREATE VIEW v(i, n) AS SELECT DISTINCT * FROM main.[USERS]",
+        "CREATE VIEW v(i, n) AS SELECT u.* FROM audit, users u",
+        "CREATE VIEW v(i, n) AS SELECT u.* FROM (audit JOIN users u)",
+    ],
+)
+def test_a_retained_star_cannot_silently_change_its_source_order(dependent):
+    original = _document(_USERS, _AUDIT, dependent)
+    with pytest.raises(SQLiteDesignError) as caught:
+        _edit(original, users="CREATE TABLE users(name TEXT, id TEXT)")
+    assert (caught.value.code, caught.value.ordinal) == ("positional_dependency", 2)
+
+
+def test_star_does_not_match_unrelated_column_names_and_literals():
+    records = "CREATE TABLE records(audit TEXT, name TEXT)"
+    view = (
+        "CREATE VIEW v AS SELECT r.* FROM main.records r "
+        "WHERE r.audit IN ('initial', 'audit')"
+    )
+    original = _document(records, _AUDIT, view)
+    assert _edit(original, audit=_REORDERED) == _document(records, _REORDERED, view)
+
+
+def test_aggregates_and_named_input_columns_do_not_depend_on_position():
+    trigger = _TRIGGER.format(
+        "INSERT INTO audit(account_id, actor) SELECT id, name FROM users;"
+    )
+    view = "CREATE VIEW v AS SELECT count(*) AS n FROM users"
+    reordered = "CREATE TABLE users(name TEXT, id TEXT)"
+    original = _document(_USERS, _AUDIT, trigger, view)
+    assert _edit(original, users=reordered) == _document(
+        reordered, _AUDIT, trigger, view
+    )
+
 
 @pytest.mark.parametrize(
     "resubmitted",

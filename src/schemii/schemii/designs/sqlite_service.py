@@ -50,7 +50,7 @@ _REASONS = frozenset(
     invalid_document invalid_catalog protected_object
     definition_identity unsupported_definition unresolved_dependency unknown_object
     duplicate_edit incomplete_definition object_set_changed identity_mismatch
-    unintended_change definition_mismatch recreation_mismatch snapshot_cancelled
+    unintended_change positional_dependency definition_mismatch recreation_mismatch snapshot_cancelled
     snapshot_timeout snapshot_busy sqlite_unavailable snapshot_limit
     """.split()
 )

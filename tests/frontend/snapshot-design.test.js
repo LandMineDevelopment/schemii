@@ -395,6 +395,19 @@ test("empty and invalid definitions select the affected original ordinal, keep e
   assert.equal(session.state.conflict, false);
 });
 
+test("positional dependency errors select the trigger and keep the table draft", async () => {
+  const { session, actions } = await setup({ saveDesign: async () => {
+    rejected(422, "positional_dependency", 3);
+  } });
+  await session.openDesign();
+  const draft = `CREATE TABLE ${table} (b, a)`;
+  actions.edit(draft);
+  await actions.save();
+  assert.equal(session.state.design.selected, 3);
+  assert.equal(session.state.design.drafts.get(0), draft);
+  assert.match(session.state.notice, /Name the columns in the INSERT/);
+});
+
 test("reload after concurrent design and layout changes needs separate choices and preserves unmatched draft edits", async () => {
   let attempts = 0;
   const { session, actions, server } = await setup({ saveDesign: async () => { attempts++; rejected(409); } });

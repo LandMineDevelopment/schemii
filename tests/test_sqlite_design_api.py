@@ -416,6 +416,58 @@ def test_definition_failures_are_fixed_and_never_partially_saved(api, diagram):
     assert api.get(url).json() == before
 
 
+@pytest.mark.parametrize(
+    "registry",
+    [
+        "CREATE TABLE users(id TEXT, name TEXT);"
+        "CREATE TABLE audit(account_id TEXT, actor TEXT);"
+        "CREATE TRIGGER log AFTER INSERT ON users BEGIN "
+        "INSERT INTO audit VALUES (new.id, new.name); END;"
+    ],
+    indirect=True,
+)
+def test_reordered_insert_requires_correction_before_save_and_recreation(api, diagram):
+    url, _, _ = _url_and_exports(diagram)
+    original = api.get(url).json()
+    body = _body(
+        diagram,
+        edit={
+            "kind": "table",
+            "name": "audit",
+            "sql": "CREATE TABLE audit(actor TEXT, account_id TEXT)",
+        },
+    )
+    blocked = api.put(url, json=body)
+    _hidden(blocked, 422)
+    error = blocked.json()["error"]
+    assert error["code"] == "positional_dependency"
+    trigger = original["document"]["objects"][error["details"]["ordinal"]]
+    assert trigger["name"] == "log"
+    assert api.get(url).json() == original
+
+    body["edits"].append(
+        {
+            "kind": "trigger",
+            "name": "log",
+            "sql": trigger["sql"].replace(
+                "audit VALUES", "audit(account_id, actor) VALUES"
+            ),
+        }
+    )
+    saved = api.put(url, json=body)
+    assert saved.status_code == 200, saved.text
+    assert api.get(url).json() == saved.json()
+    _, _, sql = _url_and_exports(diagram, 2)
+    creation = api.get(sql)
+    assert creation.status_code == 200
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(creation.text)
+        db.execute("INSERT INTO users VALUES ('u1', 'Anya')")
+        assert db.execute("SELECT account_id, actor FROM audit").fetchall() == [
+            ("u1", "Anya")
+        ]
+
+
 def test_exact_grant_and_owner_required_for_every_operation(api, admin, diagram):
     url, document, sql = _url_and_exports(diagram)
     _hidden(_client(api.app).get(url), 401)

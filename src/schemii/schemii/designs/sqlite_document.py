@@ -23,6 +23,7 @@ from .sqlite_definitions import (
     SQLiteEdit,
     SQLiteValidator,
 )
+from .sqlite_tokens import definition_tokens, identifier
 
 
 @dataclass(frozen=True)
@@ -250,6 +251,61 @@ def _index_evidence(
     return evidence
 
 
+def _column_orders(
+    document: SQLiteDesignDocument, *, writable: bool
+) -> dict[str, tuple[str, ...]]:
+    # A generated column participates in SELECT * but receives no INSERT value.
+    return {
+        _fold(item.name): tuple(
+            _fold(c.name) for c in item.columns or () if not writable or c.hidden == 0
+        )
+        for item in document.objects
+        if item.kind in ("table", "view")
+    }
+
+
+def _check_positions(
+    sql: str, ordinal: int, inserts: set[str], projections: set[str]
+) -> None:
+    """Compilation alone cannot detect a same-arity change in column order."""
+    tokens = definition_tokens(sql, ordinal)
+    words = [_fold(token) for token in tokens]
+    star = False
+    from_list = [False]
+    for i, word in enumerate(words):
+        prior = words[i - 1] if i else ""
+        if word == "INTO" and i + 1 < len(tokens):
+            # INSERT, INSERT OR ... and REPLACE all use INTO. Trigger DML
+            # requires an unqualified target. A column list pins the mapping.
+            target = _fold(identifier(tokens[i + 1]))
+            following = i + 2
+            if following < len(words) and words[following] == "AS":
+                following += 2
+            if target in inserts and (
+                following >= len(words) or words[following] != "("
+            ):
+                raise SQLiteDesignError("positional_dependency", ordinal)
+        if word == ";":
+            star = False
+            from_list = [False]
+        elif word == "*" and prior in ("SELECT", "DISTINCT", "ALL", ",", "."):
+            star = True
+        elif word == "(":
+            from_list.append(from_list[-1] and prior in ("FROM", "JOIN", ",", "("))
+        elif word == ")" and len(from_list) > 1:
+            from_list.pop()
+        elif word in ("WHERE", "GROUP", "ORDER", "LIMIT", "SELECT", "HAVING"):
+            from_list[-1] = False
+        elif word in ("FROM", "JOIN"):
+            from_list[-1] = True
+        elif star and from_list[-1] and prior in ("FROM", "JOIN", ",", "("):
+            # A star may feed a named INSERT or a view with fixed output names.
+            # Only consider relation slots, including main.name and join groups.
+            source = i + 2 if i + 2 < len(words) and words[i + 1] == "." else i
+            if _fold(identifier(tokens[source])) in projections:
+                raise SQLiteDesignError("positional_dependency", ordinal)
+
+
 def _check_recreation(
     original: SQLiteDesignDocument,
     recreated: SQLiteDesignDocument,
@@ -262,6 +318,14 @@ def _check_recreation(
     }
     old_tables = {_fold(o.name): o for o in original.objects if o.kind == "table"}
     new_tables = {_fold(o.name): o for o in recreated.objects if o.kind == "table"}
+
+    def reordered(*, writable: bool) -> set[str]:
+        previous = _column_orders(original, writable=writable)
+        current = _column_orders(recreated, writable=writable)
+        return {name for name in previous if previous[name] != current.get(name)}
+
+    inserts = reordered(writable=True)
+    projections = reordered(writable=False)
 
     def retained(document: SQLiteDesignDocument) -> Iterator[tuple[int, SQLiteObject]]:
         for i, item in enumerate(document.objects):
@@ -301,6 +365,8 @@ def _check_recreation(
                 raise SQLiteDesignError("unintended_change", ordinal)
         elif (ordinal not in changes or retained_index) and old != new:
             raise SQLiteDesignError("unintended_change", ordinal)
+        if new.kind in ("trigger", "view") and new.sql and (inserts or projections):
+            _check_positions(new.sql, ordinal, inserts, projections)
         if ordinal not in changes:
             continue
         # Native SQL can retain trailing spaces before a terminator. Compare

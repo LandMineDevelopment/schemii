@@ -32,6 +32,7 @@ const reasons = new Map([
   ["duplicate_edit", "Only one definition per object is allowed."],
   ["object_set_changed", "Keep all existing objects without adding or removing any."],
   ["unintended_change", "This would change another definition. Check the related objects."],
+  ["positional_dependency", "The column order changed. Name the columns in the INSERT or replace SELECT * with an explicit column list."],
   ["definition_mismatch", "SQLite could not preserve the definition exactly."],
   ["recreation_mismatch", "Recreating this design would lose schema details."],
   ["snapshot_cancelled", "Validation was cancelled. Try again."],

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-import re
 from time import monotonic
 
 from schemii.common.sqlite import policy, reader
@@ -13,29 +12,14 @@ from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
 
 from .sqlite_definitions import SQLiteDefinition, SQLiteDesignError
 from .sqlite_scratch import _Scratch, _scratch
+from .sqlite_tokens import definition_tokens, identifier
 
 
 _MAX_VIEW_EXPANSIONS = 64
-# Only recognize boundaries needed before native preparation. Never reconstruct
-# source or parse trigger programs here. SQLite must accept the original SQL.
-_TOKEN = re.compile(
-    r"""[ \t\n\r\f]+|--[^\n]*|/\*.*?(?:\*/|\Z)|"""
-    r""""(?:""|[^"])*"|'(?:''|[^'])*'|`(?:``|[^`])*`|\[[^\]]*\]|"""
-    r"""[a-zA-Z_0-9$\x80-\U0010ffff]+|.""",
-    re.DOTALL,
-)
 _VALUE_PREFIXES = frozenset(
     "DEFAULT SELECT DISTINCT ALL WHERE HAVING WHEN THEN ELSE CASE IS NOT AND OR "
     "BETWEEN LIKE GLOB = < > | & + - * / % ~".split()
 )
-
-
-def _identifier(token: str) -> str:
-    if token.startswith("["):
-        return token[1:-1]
-    if token[0] in "\"'`":
-        return token[1:-1].replace(token[0] * 2, token[0])
-    return token
 
 
 def _name_candidates(tokens: list[str]) -> Iterator[tuple[int, str]]:
@@ -73,19 +57,7 @@ def _name_candidates(tokens: list[str]) -> Iterator[tuple[int, str]]:
 
 
 def _body(item: SQLiteDefinition, modules: frozenset[str]) -> list[str]:
-    tokens = []
-    for match in _TOKEN.finditer(item.sql):
-        token = match[0]
-        # SQLite accepts an open comment at EOF and can store it in the
-        # schema. In a multi-object export it would consume subsequent DDL.
-        if token.startswith("/*") and (len(token) < 4 or not token.endswith("*/")):
-            raise SQLiteDesignError("invalid_definition", item.ordinal)
-        if token.startswith(("--", "/*")) or token.isspace():
-            continue
-        if token in ('"', "'", "`", "[") or "\ufeff" in token:
-            raise SQLiteDesignError("invalid_definition", item.ordinal)
-        tokens.append(token)
-
+    tokens = definition_tokens(item.sql, item.ordinal)
     start = 2
     if item.kind == "index" and len(tokens) > 1 and _fold(tokens[1]) == "UNIQUE":
         start += 1
@@ -97,10 +69,10 @@ def _body(item: SQLiteDefinition, modules: frozenset[str]) -> list[str]:
     ):
         raise SQLiteDesignError("unsupported_definition", item.ordinal)
     if tokens[start + 1] == ".":
-        if _fold(_identifier(tokens[start])) != "MAIN" or len(tokens) < start + 4:
+        if _fold(identifier(tokens[start])) != "MAIN" or len(tokens) < start + 4:
             raise SQLiteDesignError("unsupported_definition", item.ordinal)
         start += 2
-    if _identifier(tokens[start]) != item.name:
+    if identifier(tokens[start]) != item.name:
         raise SQLiteDesignError("definition_identity", item.ordinal)
     body = tokens[start + 1 :]
     if item.kind == "table" and body[0] != "(":
@@ -110,12 +82,12 @@ def _body(item: SQLiteDefinition, modules: frozenset[str]) -> list[str]:
     # before an authorizer sees a READ. Include single-quoted names because
     # SQLite also accepts them as identifiers in object-name positions.
     for i, token in _name_candidates(body):
-        name = _identifier(token).lower()
+        name = identifier(token).lower()
         if name in modules or name.startswith(("pragma_", "sqlite_")):
             raise SQLiteDesignError("unsupported_definition", item.ordinal)
         if _fold(token) == "COLLATE" and (
             i + 1 == len(body)
-            or _fold(_identifier(body[i + 1])) not in ("BINARY", "RTRIM", "NOCASE")
+            or _fold(identifier(body[i + 1])) not in ("BINARY", "RTRIM", "NOCASE")
         ):
             raise SQLiteDesignError("unsupported_definition", item.ordinal)
         if item.kind in ("view", "trigger") and _fold(token) == "WITH":
@@ -178,7 +150,7 @@ def _prepare(
             triggers[item.name] = [_fold(t) for t in body[:on]]
         if item.kind == "view":
             name = _fold(item.name)
-            names = (_fold(_identifier(t)) for _, t in _name_candidates(body))
+            names = (_fold(identifier(t)) for _, t in _name_candidates(body))
             references[name] = [t for t in names if t in views and t != name]
 
     # A chain of views with repeated inputs can expand exponentially during
@@ -207,7 +179,7 @@ def _trigger_event(tokens: list[str], columns: list[str], ordinal: int) -> str:
         # Native SQLite silently ignores misspelled UPDATE OF columns, even
         # if another column in the list would cause the trigger to fire.
         known = {_fold(column) for column in columns}
-        if any(_identifier(token) not in known for token in tokens[2::2]):
+        if any(identifier(token) not in known for token in tokens[2::2]):
             raise SQLiteDesignError("unresolved_dependency", ordinal)
     return event
 
