@@ -116,6 +116,37 @@ exceeds either limit, select fewer columns or lower the `LIMIT`. Pages show
 up to 50 rows. Results expire within two minutes. Paging does not extend the
 time shown by **Expires at**. Use **Run** or **Reload rows** to read again.
 
+## Edit and export a personal design
+
+Open a saved diagram and choose **Design**. Each diagram has one personal
+design in PostgreSQL metadata. It starts from the recorded schema. Changes
+stay separate from the snapshot, its diagram and other readers' work. **Query**
+and **Compare** continue to use the original generation.
+
+1. Open **Definitions** and search by object or column. Select a table, view,
+   index or trigger. Inspect its recorded SQL and native metadata.
+2. Change the existing `CREATE` statement, keeping the object kind, name and
+   owner. For example, add a column to a table or change a trigger condition.
+   You can edit related definitions together. **Next draft** cycles through
+   unsaved changes. SQLite manages automatic indexes and sequence tables.
+3. Choose **Save design** to validate the entire schema in a disposable,
+   empty SQLite database. Correct any indicated definition and save again.
+   A failed validation keeps your drafts and leaves the saved version intact.
+4. Reopen **Design** to review the saved version. Choose **JSON** for a
+   versioned schema document or **Creation SQL** to recreate that schema in
+   an empty database. Neither download contains table rows. Definitions can
+   include literal values and comments, so review them before sharing.
+
+Save or discard drafts before downloading. A design and its diagram layout
+share a revision. If another window saves first or the outcome is uncertain,
+choose **Reload**, compare each conflict and choose **Keep my draft** or
+**Discard draft**. Unsaved text is local to the open workspace.
+
+Current permission to the original profile is required even when the mount
+is offline. An incomplete schema, unsupported definition or unavailable
+SQLite validator can prevent editing and SQL export. You can still download
+the recorded JSON. Deleting the saved diagram also deletes its personal design.
+
 ## Export the retained rows
 
 **Export CSV** includes the header and all retained rows across pages. If the
