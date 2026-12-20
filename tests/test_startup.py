@@ -211,6 +211,10 @@ def _run_mocked_launcher(
 
 @pytest.fixture
 def port_launcher(tmp_path: Path):
+    return _port_launcher(tmp_path)
+
+
+def _port_launcher(tmp_path: Path):
     primary, checkout = tmp_path / "primary", tmp_path / "checkout"
     _copy_launcher_worktree(checkout)
     command_log = tmp_path / "commands.log"
@@ -1100,19 +1104,43 @@ def test_canonical_compose_contract_offline(port_launcher, monkeypatch):
 
 @pytest.fixture
 def snapshot_launcher(port_launcher):
+    yield from _sqlite_launcher(port_launcher)
+
+
+def _sqlite_launcher(port_launcher):
     """A separate mock runner path for operator actions, never a real mount."""
     import sqlite3
     from contextlib import closing
 
     primary, checkout, log, environment = port_launcher
-    for helper in ("sqlite-snapshots.sh", "sqlite-snapshots.py", "compose.snapshots.yaml"):
+    for helper in (
+        "sqlite-snapshots.sh", "sqlite-snapshots.py", "sqlite_storage.py", "compose.snapshots.yaml",
+        "sqlite-writable.sh", "sqlite-writable.py", "compose.writable.yaml",
+    ):
         shutil.copy2(ROOT / "dev" / helper, checkout / "dev" / helper)
+    for source_file in (
+        "src/schemii/__init__.py", "src/schemii/common/__init__.py",
+        "src/schemii/common/sqlite/__init__.py", "src/schemii/common/sqlite/writable.py",
+    ):
+        (checkout / source_file).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / source_file, checkout / source_file)
     mock = checkout.parent / "mock-bin/docker"
     mock.write_text(mock.read_text() + """
 case "$*" in
+    *label=org.schemii.sqlite-writable=enabled*)
+        printf '%s' "$FAKE_WRITABLE_CONTAINER"
+        exit "${FAKE_WRITABLE_CHECK:-0}" ;;
     *label=org.schemii.sqlite-snapshots=enabled*) printf '%s' "$FAKE_SNAPSHOT_CONTAINER" ;;
     *' run --rm --no-deps -T schemii python -')
-        cat >/dev/null
+        case "$(cat)" in
+            *schemii.common.sqlite.writable*)
+                printf 'writable=%s|gid=%s|pin=%s\\n' "$SCHEMII_WRITABLE_DIRECTORY" "$SCHEMII_WRITABLE_GID" "$SCHEMII_SQLITE_WRITABLE_PIN" >> "$COMMAND_LOG"
+                if [ -n "$FAKE_CHANGE" ]; then
+                    mv -- "$FAKE_CHANGE" "$FAKE_CHANGE.old"
+                    cp -p -- "$FAKE_CHANGE.old" "$FAKE_CHANGE"
+                fi
+                exit "${FAKE_WRITABLE_PROBE:-0}" ;;
+        esac
         printf 'mounted=%s|gid=%s\\n' "$SCHEMII_SNAPSHOT_DIRECTORY" "$SCHEMII_SNAPSHOT_READER_GID" >> "$COMMAND_LOG"
         exit "${FAKE_PROBE_STATUS:-0}" ;;
 esac
@@ -1199,3 +1227,130 @@ def test_snapshot_selector_errors_precede_runtime(port_launcher, args):
     _, checkout, log, env = port_launcher
     result = _run_mocked_launcher(checkout, env, *args)
     assert result.returncode and not log.exists()
+
+
+@pytest.fixture
+def writable_launcher():
+    from tempfile import TemporaryDirectory
+
+    state = ROOT / ".schemii"
+    state.mkdir(mode=0o700, exist_ok=True)
+    with TemporaryDirectory(dir=state) as directory:
+        yield from _sqlite_launcher(_port_launcher(Path(directory)))
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_writable_start_coexists_with_snapshots_and_is_off_by_default(writable_launcher, named):
+    primary, checkout, log, env, source = writable_launcher
+    selector = ("--name", "alpha") if named else ()
+    if named:
+        (primary / ".schemii/isolated/alpha").mkdir(parents=True)
+    env.update(
+        SCHEMII_SECRET_DIRECTORY=str(checkout / ".schemii/secrets"),
+        SCHEMII_WRITABLE_DIRECTORY=str(checkout),
+        SCHEMII_WRITABLE_GID="1",
+        SCHEMII_SQLITE_WRITABLE_PIN="untrusted",
+    )
+    added = _run_mocked_launcher(checkout, env, *selector, "--writable-add", source, "Demo")
+    assert added.returncode == 0, added.stderr
+    key = added.stdout.split("Published ")[1].strip()
+    assert source not in log.read_text() + added.stdout + added.stderr
+    assert " build " not in log.read_text() and " up " not in log.read_text()
+    before = log.read_bytes()
+    listed = _run_mocked_launcher(checkout, env, *selector, "--writable-list")
+    assert listed.returncode == 0 and key in listed.stdout and log.read_bytes() == before
+    snapshot = _run_mocked_launcher(checkout, env, *selector, "--snapshot-add", source, "Demo")
+    assert snapshot.returncode == 0, snapshot.stderr
+    root, = (primary / ".schemii/sqlite-writable").rglob("active")
+    working = root / key / "database.sqlite3"
+    assert not working.samefile(source)
+    first = working.stat()
+    for flags in (("--sqlite-snapshots", "--sqlite-writable"), ("--sqlite-writable",)):
+        log.write_text("")
+        started = _run_mocked_launcher(checkout, env, *selector, *flags)
+        assert started.returncode == 0, started.stderr
+        lines = log.read_text()
+        assert f"--file {checkout}/dev/compose.writable.yaml" in lines
+        assert ("compose.snapshots.yaml" in lines) == (len(flags) == 2)
+        assert f"writable={root}|gid={root.stat().st_gid}|pin=" in lines
+        assert "pin=untrusted" not in lines
+        assert lines.count(" run --rm --no-deps ") == len(flags)
+        assert lines.index(" build ") < lines.index("writable=") < lines.index(" rm --stop ")
+        assert os.path.samestat(first, working.stat())
+
+    for state in ({"FAKE_WRITABLE_CONTAINER": "active"}, {"FAKE_WRITABLE_CHECK": "1"}):
+        for args in (("--writable-add", source, "Other"), ("--writable-retire", key)):
+            blocked = _run_mocked_launcher(checkout, {**env, **state}, *selector, *args)
+            assert blocked.returncode and "writable" in blocked.stderr
+            assert os.path.samestat(first, working.stat())
+    log.write_text("")
+    ordinary = _run_mocked_launcher(checkout, env, *selector)
+    assert ordinary.returncode == 0, ordinary.stderr
+    assert "compose.writable.yaml" not in log.read_text() and " run --rm " not in log.read_text()
+    if named:
+        destroyed = _run_mocked_launcher(checkout, env, *selector, "--stop", "--destroy-data", "--yes")
+        assert destroyed.returncode == 0, destroyed.stderr
+        assert not (primary / ".schemii/isolated/alpha").exists()
+        assert os.path.samestat(first, working.stat())
+    else:
+        retired = _run_mocked_launcher(checkout, env, "--writable-retire", key)
+        assert retired.returncode == 0 and "Retired " + key in retired.stdout
+        assert os.path.samestat(first, (root.parent / "retired" / key / working.name).stat())
+
+
+@pytest.mark.parametrize("failure", ["preflight", "replacement"])
+def test_writable_probe_failure_keeps_running_deployment(writable_launcher, failure):
+    primary, checkout, log, env, source = writable_launcher
+    added = _run_mocked_launcher(checkout, env, "--writable-add", source, "Fixture")
+    assert added.returncode == 0, added.stderr
+    working, = (primary / ".schemii/sqlite-writable").rglob("database.sqlite3")
+    if failure == "preflight":
+        env["FAKE_WRITABLE_PROBE"] = "1"
+    else:
+        env["FAKE_CHANGE"] = str(working)
+    result = _run_mocked_launcher(checkout, env, "--sqlite-writable")
+    assert result.returncode != 0 and "writable" in result.stderr
+    assert " run --rm --no-deps " in log.read_text()
+    assert " rm --stop " not in log.read_text() and " up --detach " not in log.read_text()
+
+
+@pytest.mark.parametrize("args", [
+    ("--sqlite-writable", "--port", "auto"),
+    ("--writable-list", "--port", "8123"),
+    ("--sqlite-writable", "--demo"),
+    ("--sqlite-writable", "--writable-list"),
+    ("--writable-add", "only-path"),
+    ("--writable-retire",),
+    ("--writable-list", "--name", "unknown"),
+])
+def test_writable_selector_errors_precede_runtime(port_launcher, args):
+    _, checkout, log, env = port_launcher
+    result = _run_mocked_launcher(checkout, env, *args)
+    assert result.returncode and not log.exists()
+
+
+@pytest.mark.parametrize("alias", ["seed", "working", "ordinary", "secrets", "tls", "qa"])
+def test_writable_storage_is_never_a_launcher_state_destination(writable_launcher, alias):
+    primary, checkout, log, env, source = writable_launcher
+    added = _run_mocked_launcher(checkout, env, "--writable-add", source, "Demo")
+    assert added.returncode == 0, added.stderr
+    working, = (primary / ".schemii/sqlite-writable").rglob("database.sqlite3")
+    original = working.read_bytes()
+    if alias == "seed":
+        env["SCHEMII_LAUNCH_LOCK_FILE"] = source
+        args = ("--writable-add", source, "Copy")
+    elif alias in ("working", "ordinary"):
+        env["SCHEMII_LAUNCH_LOCK_FILE"] = str(working)
+        args = ("--writable-list",) if alias == "working" else ()
+    else:
+        override = primary / "alias"
+        override.symlink_to(working.parent, target_is_directory=True)
+        key = {"secrets": "SCHEMII_SECRET_DIRECTORY", "tls": "SCHEMII_TLS_DIRECTORY", "qa": "SCHEMII_QA_STATE_DIRECTORY"}[alias]
+        env[key] = str(override)
+        args = ("--sqlite-writable",)
+    result = _run_mocked_launcher(checkout, env, *args)
+    assert result.returncode
+    assert Path(source).read_bytes() == working.read_bytes() == original
+    assert set(working.parent.iterdir()) == {working}
+    assert stat.S_IMODE(working.parent.stat().st_mode) == 0o3770
+    assert " build " not in log.read_text()

@@ -128,7 +128,7 @@ instance_resolve() {
   fi
   # Hold across readiness and removal. Other mutators must resolve state
   # under the same lock before opening any files in an instance directory.
-  if [[ -d "$instance_directory" && ( "$action" == start || "$action" == stop || "$action" == rotate-setup-token || "$action" == snapshots ) ]]; then
+  if [[ -d "$instance_directory" && ( "$action" == start || "$action" == stop || "$action" == rotate-setup-token || "$action" == sqlite ) ]]; then
     exec {instance_registry_fd}<"$instance_directory"
     flock --exclusive "$instance_registry_fd" || fail "could not lock the instance directory"
   fi
@@ -157,6 +157,7 @@ instance_resolve() {
   done
   if [[ ! -d "$isolated_state" ]]; then
     [[ "${sqlite_snapshots-0}" == 0 ]] || fail "register this instance without --sqlite-snapshots and add a snapshot first"
+    [[ "${sqlite_writable-0}" == 0 ]] || fail "register this instance without --sqlite-writable and add a working database first"
     (( count += 1 ))
     [[ -z "$cap" ]] || (( count <= cap )) || fail "registering $instance_name would exceed SCHEMII_MAX_INSTANCES=$cap"
     instance_check_new_project

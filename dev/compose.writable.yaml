@@ -1,0 +1,18 @@
+# Selected by start.sh only after validating the chosen instance's inventory.
+services:
+  schemii:
+    labels:
+      org.schemii.sqlite-writable: "enabled"
+    environment:
+      SCHEMII_SQLITE_WRITABLE_ROOT: /run/schemii/writable
+      SCHEMII_SQLITE_WRITABLE_PIN: "${SCHEMII_SQLITE_WRITABLE_PIN:?missing writable inventory}"
+      SQLITE_TMPDIR: /tmp
+    group_add:
+      - "${SCHEMII_WRITABLE_GID:?missing writable group}"
+    volumes:
+      - type: bind
+        source: "${SCHEMII_WRITABLE_DIRECTORY:?missing writable storage}"
+        target: /run/schemii/writable
+        read_only: false
+        bind:
+          create_host_path: false

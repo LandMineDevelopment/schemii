@@ -15,7 +15,11 @@ fail() {
 acquire_launch_lock() {
   mkdir -p -m 700 -- "$(dirname -- "$SCHEMII_LAUNCH_LOCK_FILE")"
   [[ ! -L "$SCHEMII_LAUNCH_LOCK_FILE" ]] || fail "SCHEMII_LAUNCH_LOCK_FILE must not be a symbolic link"
-  exec {SCHEMII_LAUNCH_LOCK_FD}>"$SCHEMII_LAUNCH_LOCK_FILE"
+  # A mistyped override must never truncate an existing database or backup.
+  [[ ! -e "$SCHEMII_LAUNCH_LOCK_FILE" || ( -f "$SCHEMII_LAUNCH_LOCK_FILE" &&
+     "$(stat -c '%s:%h' -- "$SCHEMII_LAUNCH_LOCK_FILE")" == 0:1 ) ]] ||
+    fail "SCHEMII_LAUNCH_LOCK_FILE must select a dedicated empty file"
+  exec {SCHEMII_LAUNCH_LOCK_FD}>>"$SCHEMII_LAUNCH_LOCK_FILE"
   chmod 600 "$SCHEMII_LAUNCH_LOCK_FILE"
   if ! flock --nonblock "$SCHEMII_LAUNCH_LOCK_FD"; then
     fail "another ./start.sh lifecycle operation is already running"
@@ -58,6 +62,7 @@ destroy_data=0
 confirm_destroy=0
 no_auto_admin=0
 sqlite_snapshots=0
+sqlite_writable=0
 action_arguments=()
 while (( $# > 0 )); do
   case "$1" in
@@ -78,11 +83,13 @@ while (( $# > 0 )); do
     --yes) confirm_destroy=1; shift ;;
     --no-auto-admin) no_auto_admin=1; shift ;;
     --sqlite-snapshots) sqlite_snapshots=1; shift ;;
+    --sqlite-writable) sqlite_writable=1; shift ;;
     *) action_arguments+=("$1"); shift ;;
   esac
 done
 set -- "${action_arguments[@]}"
 if (( sqlite_snapshots && $# )); then fail "--sqlite-snapshots is only for normal starts"; fi
+if (( sqlite_writable && $# )); then fail "--sqlite-writable is only for normal starts"; fi
 if (( no_auto_admin )) && (( $# )); then fail "--no-auto-admin is only for isolated instance starts"; fi
 if (( destroy_data || confirm_destroy )); then
   [[ "${1-}" == --stop && "$destroy_data" == 1 && "$confirm_destroy" == 1 ]] ||
@@ -97,19 +104,20 @@ fi
 
 SCHEMII_STACK_PROJECT=schemii-test
 case "${1-}" in
-  --snapshot-add|--snapshot-refresh|--snapshot-retire|--snapshot-list)
-    [[ -z "$port_option" ]] || fail "snapshot management takes no --port; select isolated instances by --name"
+  --snapshot-add|--snapshot-refresh|--snapshot-retire|--snapshot-list|--writable-add|--writable-retire|--writable-list)
+    [[ -z "$port_option" ]] || fail "SQLite management takes no --port; select isolated instances by --name"
     case "$1:$#" in
       --snapshot-add:3|--snapshot-refresh:3|--snapshot-retire:2|--snapshot-list:1) ;;
-      *) fail "invalid snapshot arguments; see ./start.sh --help" ;;
+      --writable-add:3|--writable-retire:2|--writable-list:1) ;;
+      *) fail "invalid SQLite arguments; see ./start.sh --help" ;;
     esac
     if [[ -n "$instance_name" ]]; then
       source "$ROOT_DIR/dev/instances.sh"
-      instance_resolve snapshots
+      instance_resolve sqlite
     else
       SCHEMII_TEST_APP_PORT="$(normalize_port "${SCHEMII_TEST_APP_PORT-$CANONICAL_PORT}")" ||
-        fail "select an isolated snapshot store by --name"
-      [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]] || fail "select an isolated snapshot store by --name"
+        fail "select an isolated SQLite store by --name"
+      [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]] || fail "select an isolated SQLite store by --name"
     fi
     ;;
   --show-admin-credentials|--show-setup-token|--rotate-setup-token|--stop|--logs)
@@ -146,8 +154,8 @@ case "${1-}" in
       (( ! no_auto_admin )) || fail "--no-auto-admin is only for isolated instance starts"
       [[ -z "$instance_name" ]] || fail "port $CANONICAL_PORT is reserved for the canonical stack"
     elif [[ "${1-}" != -h && "${1-}" != --help ]]; then
-      if (( sqlite_snapshots )) && [[ -z "$instance_name" ]]; then
-        fail "select an isolated snapshot store by --name"
+      if (( sqlite_snapshots || sqlite_writable )) && [[ -z "$instance_name" ]]; then
+        fail "select an isolated SQLite store by --name"
       fi
       case "${1-}" in
         '') instance_action=start ;;
@@ -205,9 +213,10 @@ usage() {
   printf '  Manage: --name NAME [--logs SERVICE | --stop [--destroy-data --yes]]\n'
   printf '  Token: --name NAME [--show-setup-token | --rotate-setup-token | --show-admin-credentials]\n'
   printf '  Inventory: --list. --port overrides SCHEMII_TEST_APP_PORT (default %s).\n' "$CANONICAL_PORT"
-  printf '  SQLite: [--name NAME] --sqlite-snapshots (opt in for this start only)\n'
+  printf '  SQLite: [--name NAME] [--sqlite-snapshots] [--sqlite-writable] (opt in for this start only)\n'
   printf '  Manage: [--name NAME] --snapshot-add ABSOLUTE_FILE LABEL | --snapshot-refresh ID ABSOLUTE_FILE | --snapshot-retire ID | --snapshot-list\n'
-  printf '  Disable the mount before changes. See docs/sqlite-snapshots.md.\n'
+  printf '  Manage: [--name NAME] --writable-add ABSOLUTE_FILE LABEL | --writable-retire ID | --writable-list\n'
+  printf '  Disable the relevant mount before changes. See docs/sqlite-snapshots.md for snapshot operations.\n'
 }
 
 list_demo_scenarios() {
@@ -222,7 +231,7 @@ list_demo_scenarios() {
 
 if (( $# > 0 )); then
   case "$1" in
-    --snapshot-add|--snapshot-refresh|--snapshot-retire|--snapshot-list)
+    --snapshot-add|--snapshot-refresh|--snapshot-retire|--snapshot-list|--writable-add|--writable-retire|--writable-list)
       SCHEMII_LAUNCH_ACTION="${1#--}"
       ;;
     --demo)
@@ -364,7 +373,8 @@ elif [[ "$SCHEMII_LAUNCH_ACTION" != logs ]]; then
   command -v flock >/dev/null 2>&1 || fail "flock is required to serialize local application lifecycle changes"
   SCHEMII_QA_LOCK_DIRECTORY="$(git -C "$ROOT_DIR" rev-parse --path-format=absolute --git-common-dir)" || fail "could not resolve the shared deployment lease directory"
   if [[ -z "${SCHEMII_SECRET_DIRECTORY+x}" || "$SCHEMII_LAUNCH_ACTION" == demo ||
-        "$SCHEMII_LAUNCH_ACTION" == snapshot-* || "$sqlite_snapshots" == 1 ]]; then
+        "$SCHEMII_LAUNCH_ACTION" == snapshot-* || "$sqlite_snapshots" == 1 ||
+        "$SCHEMII_LAUNCH_ACTION" == writable-* || "$sqlite_writable" == 1 ]]; then
     # Linked worktrees share a stable state owner for the canonical Compose project.
     SCHEMII_PRIMARY_WORKTREE_ROOT="$(git --git-dir="$SCHEMII_QA_LOCK_DIRECTORY" worktree list --porcelain \
       | sed -n '1s/^worktree //p')" || fail "could not resolve the primary Git worktree for shared stack secrets"
@@ -431,16 +441,25 @@ fi
 [[ -f "${ROOT_DIR}/dev/postgres/demo-scenarios/${SCHEMII_DEMO_SCENARIO}/manifest.json" ]] || fail "unknown demo scenario: ${SCHEMII_DEMO_SCENARIO}"
 [[ -f "$COMPOSE_FILE" ]] || fail "Compose definition is missing at ${COMPOSE_FILE}"
 
-if [[ "$SCHEMII_LAUNCH_ACTION" == snapshot-* ]]; then
+if (( sqlite_writable )) || [[ "$SCHEMII_LAUNCH_ACTION" == writable-* ]]; then
+  source "$ROOT_DIR/dev/sqlite-writable.sh"
+  writable_check_paths "$@"
+fi
+
+if [[ "$SCHEMII_LAUNCH_ACTION" == snapshot-* || "$SCHEMII_LAUNCH_ACTION" == writable-* ]]; then
   # Listing and recovery inspection need only the local files. Mutations also
-  # require proof that no container still owns the instance's snapshot mount.
-  if [[ "$SCHEMII_LAUNCH_ACTION" != snapshot-list ]]; then
+  # require proof that no container still owns the selected SQLite mount.
+  if [[ "$SCHEMII_LAUNCH_ACTION" != *-list ]]; then
     command -v docker >/dev/null 2>&1 || fail "Docker is not installed or is not on PATH"
     ensure_docker_access
   fi
   acquire_launch_lock
-  source "$ROOT_DIR/dev/sqlite-snapshots.sh"
-  snapshot_manage "$@"
+  if [[ "$SCHEMII_LAUNCH_ACTION" == writable-* ]]; then
+    writable_manage "$@"
+  else
+    source "$ROOT_DIR/dev/sqlite-snapshots.sh"
+    snapshot_manage "$@"
+  fi
   exit 0
 fi
 
@@ -560,6 +579,9 @@ if (( sqlite_snapshots )); then
   source "$ROOT_DIR/dev/sqlite-snapshots.sh"
   snapshot_prepare
 fi
+if (( sqlite_writable )); then
+  writable_prepare
+fi
 
 if [[ "$SCHEMII_LAUNCH_ACTION" == stop ]]; then
   instance_stop
@@ -580,6 +602,9 @@ if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" && -f "${ROOT_DIR}/.schemii/
 fi
 if (( sqlite_snapshots )); then
   compose_args+=(--file "$ROOT_DIR/dev/compose.snapshots.yaml")
+fi
+if (( sqlite_writable )); then
+  compose_args+=(--file "$ROOT_DIR/dev/compose.writable.yaml")
 fi
 
 if [[ "$SCHEMII_LAUNCH_ACTION" == "backup" || "$SCHEMII_LAUNCH_ACTION" == "verify-backup" || "$SCHEMII_LAUNCH_ACTION" == "restore-backup-new" ]]; then
@@ -831,6 +856,7 @@ elif ! docker "${compose_args[@]}" build schemii ai-prototype-runtime; then
 fi
 
 if (( sqlite_snapshots )); then snapshot_probe_image; fi
+if (( sqlite_writable )); then writable_probe_image; fi
 startup_timing_next replacement passed
 # The launcher is also the restart boundary. Build first so a compilation
 # failure does not interrupt the last known-good HTTP processes.
@@ -862,6 +888,7 @@ fi
 
 printf 'Building and starting the Schemii HTTPS deployment on 127.0.0.1:%s...\n' "$SCHEMII_TEST_APP_PORT"
 startup_timing_next readiness passed
+if (( sqlite_writable )); then writable_check_identity; fi
 if ! docker "${compose_args[@]}" up --detach --remove-orphans --wait --wait-timeout "$SCHEMII_STARTUP_TIMEOUT"; then
   startup_timing_next post-start failed
   printf 'Schemii did not become healthy. Current service state:\n' >&2
