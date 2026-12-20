@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 
+from schemii.common.auth.sessions import WriteSession
 from schemii.common.connections.dependencies import ConnectionDependentResource
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.service import LockedConnection
@@ -352,7 +353,7 @@ class WorkspaceRepository(Protocol):
     def save_snapshot_design(
         self, owner_id: str, workspace_id: str, *, expected_revision: int,
         binding: TargetBinding, source_fingerprint: str, design_json: str,
-        authorize: SnapshotAuthorizer, check: Callable[[], None],
+        session: WriteSession, authorize: SnapshotAuthorizer, check: Callable[[], None],
     ) -> SnapshotDesignState: ...
 
     def update_snapshot_layout(
@@ -761,7 +762,7 @@ class InMemoryWorkspaceRepository:
     def save_snapshot_design(
         self, owner_id: str, workspace_id: str, *, expected_revision: int,
         binding: TargetBinding, source_fingerprint: str, design_json: str,
-        authorize: SnapshotAuthorizer, check: Callable[[], None],
+        session: WriteSession, authorize: SnapshotAuthorizer, check: Callable[[], None],
     ) -> SnapshotDesignState:
         check()
         prepare_snapshot_design(owner_id, binding, expected_revision, design_json)
@@ -772,19 +773,21 @@ class InMemoryWorkspaceRepository:
             require_snapshot_source(current, binding, source_fingerprint)
             authorize(current.binding)
             check()
-            if current.revision != expected_revision:
-                raise WorkspaceConflictError(current.revision)
-            snapshot_source_names(current, current.catalog_json)
-            updated = replace(
-                current, revision=current.revision + 1, updated_at=datetime.now(timezone.utc),
-            )
-            # There is no grant row lock in memory. Recheck after parsing the
-            # source, immediately before publishing both values.
-            check()
-            authorize(current.binding)
-            check()
-            self._snapshot_designs[owner_id, workspace_id] = design_json
-            self._snapshots[owner_id][workspace_id] = updated
+            updated = None
+            if current.revision == expected_revision:
+                snapshot_source_names(current, current.catalog_json)
+                updated = replace(
+                    current, revision=current.revision + 1, updated_at=datetime.now(timezone.utc),
+                )
+                check()
+                authorize(current.binding)
+                check()
+            with session.memory_write(current.binding):
+                check()
+                if updated is None:
+                    raise WorkspaceConflictError(current.revision)
+                self._snapshot_designs[owner_id, workspace_id] = design_json
+                self._snapshots[owner_id][workspace_id] = updated
         authorize(updated.binding)
         check()
         return SnapshotDesignState(updated, design_json)

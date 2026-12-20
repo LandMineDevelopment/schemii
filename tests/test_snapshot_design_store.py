@@ -4,10 +4,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, replace
 import json
 from threading import Event
+from time import time
 from unittest.mock import Mock
 
 import pytest
 
+from schemii.common.auth.sessions import SessionEndedError, WriteSession, _token_hash
+from schemii.common.auth.store import AuthStore
 from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
 from schemii.schemii.workspaces.models import WorkspaceCreateRecord
 from schemii.schemii.workspaces.postgres_store import PostgresWorkspaceRepository
@@ -56,12 +59,23 @@ def read_design(repository, workspace, **changes):
     )
 
 
-def write_design(repository, workspace, **changes):
+def _memory_session(actor):
+    auth = Mock(store=AuthStore())
+    auth.connection_access.return_value = {"role_id": "reader"}
+    auth.store.state["users"][actor] = dict(id=actor, disabled=False)
+    auth.store.state["sessions"][_token_hash("fixture-session")] = dict(
+        user_id=actor, expires_at=time() + 3600
+    )
+    return WriteSession(auth, "fixture-session")
+
+
+def write_design(repository, workspace, *, session=None, **changes):
     options = dict(
         binding=workspace.binding,
         source_fingerprint=workspace.fingerprint,
         expected_revision=workspace.revision,
         design_json=design_json(),
+        session=session or _memory_session(workspace.binding.actor_id),
         authorize=workspace.binding.require_current,
         check=ReadBudget.start().check,
     )
@@ -69,6 +83,45 @@ def write_design(repository, workspace, **changes):
     return repository.save_snapshot_design(
         workspace.binding.actor_id, workspace.id, **options
     )
+
+
+@pytest.mark.parametrize("revision", [1, 2])
+def test_session_belongs_to_initiating_actor_and_is_never_described(revision):
+    store = InMemoryWorkspaceRepository()
+    original = save(store)
+    other = _memory_session("other")
+    with pytest.raises(SessionEndedError) as denied:
+        write_design(store, original, session=other, expected_revision=revision)
+    for value in ("fixture-session", _token_hash("fixture-session")):
+        assert value not in repr(other) and value not in repr(denied.value)
+    assert read_design(store, original) == SnapshotDesignState(original, None)
+
+
+def test_cancellation_during_final_memory_grant_check_preserves_previous_design():
+    store = InMemoryWorkspaceRepository()
+    previous = write_design(store, save(store))
+    budget = ReadBudget.start()
+    session = _memory_session("owner")
+
+    def cancel(actor, profile, product):
+        assert (actor, profile, product) == (
+            "owner",
+            BINDING.identity.profile_id,
+            "schemii",
+        )
+        budget.cancel.cancel()
+        return {"role_id": "reader"}
+
+    session._auth.connection_access.side_effect = cancel
+    with pytest.raises(SnapshotReadError):
+        write_design(
+            store,
+            previous.workspace,
+            session=session,
+            check=budget.check,
+            design_json=design_json(fingerprint="c" * 64),
+        )
+    assert read_design(store, previous.workspace) == previous
 
 
 def test_design_and_layout_share_one_revision_and_one_workspace_quota():
@@ -379,13 +432,26 @@ _STAGES = (
     "workspace",
     "grant",
     "catalog",
+    "session",
     "update",
+    "commit_session",
     "exit",
 )
 
 
 @pytest.mark.parametrize(
-    "stop", [*_STAGES, "revoked", "corrupt", "stale", "delivery", None]
+    "stop",
+    [
+        *_STAGES,
+        "revoked",
+        "corrupt",
+        "stale",
+        "expired",
+        "expired_stale",
+        "logout",
+        "delivery",
+        None,
+    ],
 )
 def test_writer_checks_after_waits_and_rolls_back_before_commit(stop):
     original = save(InMemoryWorkspaceRepository())
@@ -425,11 +491,24 @@ def test_writer_checks_after_waits_and_rolls_back_before_commit(stop):
                 )
                 self._row = None if stop == "revoked" else {"role_id": "reader"}
                 reached("grant")
+            elif "FROM metadata.auth_sessions" in sql:
+                final = "update" in events
+                assert parameters == (_token_hash("fixture-session"), "owner")
+                assert "token_hash = %s AND user_id = %s" in sql
+                assert "expires_at > extract(epoch FROM clock_timestamp())" in sql
+                assert ("FOR SHARE SKIP LOCKED" in sql) == final
+                lost = stop in {"expired", "expired_stale"} or (
+                    stop == "logout" and final
+                )
+                self._row = None if lost else {"valid": 1}
+                reached("commit_session" if final else "session")
             elif "FOR UPDATE" in sql:
                 assert "desired_design" not in sql and "catalog" not in sql
                 assert parameters == ("owner", original.id)
                 self._row = _index_row(
-                    replace(original, revision=2) if stop == "stale" else original
+                    replace(original, revision=2)
+                    if stop in {"stale", "expired_stale"}
+                    else original
                 )
                 reached("workspace")
             elif "SELECT catalog::text" in sql:
@@ -487,12 +566,25 @@ def test_writer_checks_after_waits_and_rolls_back_before_commit(stop):
         "revoked": WorkspaceNotFoundError,
         "corrupt": WorkspaceStorageUnavailableError,
         "stale": WorkspaceConflictError,
+        "expired": SessionEndedError,
+        "expired_stale": SessionEndedError,
+        "logout": SessionEndedError,
     }
     with pytest.raises(errors.get(stop, SnapshotReadError)):
         write()
     assert db.closed and db.rollbacks == 1 and db.commits == 0
     assert not db.state.durable and not db.state.pending
     if stop in errors:
-        assert events[-2] == ("catalog" if stop == "corrupt" else "grant")
+        assert (
+            events[-2]
+            == {
+                "revoked": "grant",
+                "corrupt": "catalog",
+                "stale": "session",
+                "expired": "session",
+                "expired_stale": "session",
+                "logout": "commit_session",
+            }[stop]
+        )
     else:
         assert events[:-1] == list(_STAGES[:-1][: _STAGES.index(stop) + 1])

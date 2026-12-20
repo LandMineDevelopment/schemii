@@ -18,6 +18,7 @@ from starlette.types import Message, Receive, Scope, Send
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.service import COOKIE
+from schemii.common.auth.sessions import SessionEndedError, WriteSession
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.errors import MetadataStorageUnavailableError
@@ -118,15 +119,22 @@ router = APIRouter(
 def _service(
     request: Request, workspace_id: WorkspaceId, workspaces: Service
 ) -> SQLiteDesignService:
+    auth = request.app.state.auth
+    token = request.cookies.get(COOKIE)
+
     def session() -> None:
-        identity = request.app.state.auth.authorize_session(request.cookies.get(COOKIE))
+        identity = auth.authorize_session(token)
         if identity is None or identity.user["id"] != workspaces.actor:
             raise ApiProblem(401, "snapshot_denied", "Sign in required.")
         if "schemii:access" not in identity.capabilities:
             raise ApiProblem(403, "snapshot_denied", "Schemii access is required.")
 
     return SQLiteDesignService(
-        workspaces, workspace_id, session, request.state.sqlite_design_budget
+        workspaces,
+        workspace_id,
+        session,
+        request.state.sqlite_design_budget,
+        writer_session=WriteSession(auth, token),
     )
 
 
@@ -138,6 +146,8 @@ Expected = Annotated[int, Query(alias="expectedRevision", ge=1, le=2**53 - 1)]
 def _errors() -> Iterator[None]:
     try:
         yield
+    except SessionEndedError:
+        raise ApiProblem(401, "snapshot_denied", "Sign in required.") from None
     except (
         ConnectionNotFoundError,
         ConnectionTargetForbiddenError,

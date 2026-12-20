@@ -7,6 +7,7 @@ from psycopg.errors import CheckViolation
 import pytest
 
 from schemii.common.auth.service import AuthService
+from schemii.common.auth.sessions import SessionEndedError, WriteSession, _token_hash
 from schemii.common.metadata.database import MetadataMigrator, packaged_migrations
 from schemii.common.metadata.migrations import MIGRATION_PACKAGE as COMMON
 from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
@@ -95,6 +96,16 @@ def test_upgrade_preserves_existing_workspace_and_owner_cascade(upgrade_database
         assert db.execute(select).fetchone() is None
 
 
+def _session(auth, token):
+    with auth.store.factory() as db:
+        db.execute(
+            """INSERT INTO metadata.auth_sessions(token_hash, user_id, expires_at)
+               VALUES (%s, 'author', extract(epoch FROM clock_timestamp()) + 3600)""",
+            (_token_hash(token),),
+        )
+    return WriteSession(auth, token)
+
+
 def test_reopen_exact_design_and_layout_on_a_single_slot(managed):
     connect, _, binding = managed
     checkouts = []
@@ -105,6 +116,7 @@ def test_reopen_exact_design_and_layout_on_a_single_slot(managed):
         return checkouts[-1]
 
     auth = AuthService(one_slot, enabled=True, setup_token="unused")
+    session = _session(auth, "initiating")
 
     def authorize(current):
         binding.require_current(current)
@@ -117,7 +129,7 @@ def test_reopen_exact_design_and_layout_on_a_single_slot(managed):
     assert read_design(writer, original, authorize=authorize) == SnapshotDesignState(
         original, None
     )
-    saved = write_design(writer, original, authorize=authorize)
+    saved = write_design(writer, original, session=session, authorize=authorize)
     assert saved.workspace == replace(
         original, revision=2, updated_at=saved.workspace.updated_at
     )
@@ -138,14 +150,16 @@ def test_reopen_exact_design_and_layout_on_a_single_slot(managed):
     )
     assert read_design(writer, original) == SnapshotDesignState(moved, design_json())
     with pytest.raises(WorkspaceConflictError) as caught:
-        write_design(writer, saved.workspace)
+        write_design(writer, saved.workspace, session=session)
     assert caught.value.current_revision == 3
     with pytest.raises(WorkspaceNotFoundError):
-        write_design(writer, moved, source_fingerprint="d" * 64)
+        write_design(writer, moved, session=session, source_fingerprint="d" * 64)
     with pytest.raises(WorkspaceNotFoundError):
         read_design(writer, replace(moved, binding=replace(binding, actor_id="other")))
     replacement = design_json(fingerprint="e" * 64)
-    edited = write_design(writer, moved, design_json=replacement, authorize=authorize)
+    edited = write_design(
+        writer, moved, session=session, design_json=replacement, authorize=authorize
+    )
     assert edited.workspace == replace(
         moved, revision=4, updated_at=edited.workspace.updated_at
     )
@@ -168,11 +182,25 @@ _LOCKS = {
 }
 
 
-@pytest.mark.parametrize("stage", [*_LOCKS, "disabled", "split_role"])
-def test_post_wait_stop_or_loss_of_authority_preserves_previous_design(managed, stage):
+@pytest.mark.parametrize(
+    "stage,change",
+    [(stage, "cancel") for stage in _LOCKS]
+    + [("workspace", "disabled"), ("workspace", "split_role")]
+    + [
+        (stage, change)
+        for stage in ("workspace", "update")
+        for change in ("logout", "expiry")
+    ],
+)
+def test_post_wait_stop_or_loss_of_authority_preserves_previous_design(
+    managed, stage, change
+):
     connect, _, binding = managed
     reader = PostgresWorkspaceRepository(connect)
-    previous = write_design(reader, save(reader, binding))
+    auth = AuthService(connect, enabled=True, setup_token="unused")
+    session = _session(auth, "initiating")
+    peer = _session(auth, "peer")
+    previous = write_design(reader, save(reader, binding), session=session)
     budget = ReadBudget.start()
     pending = []
 
@@ -203,32 +231,52 @@ def test_post_wait_stop_or_loss_of_authority_preserves_previous_design(managed, 
             if stage == "update":
                 blocker.execute(_LOCKS[stage])
             else:
-                blocker.execute(_LOCKS.get(stage, _LOCKS["workspace"]) + " FOR UPDATE")
+                blocker.execute(_LOCKS[stage] + " FOR UPDATE")
             waiting = workers.submit(
                 write_design,
                 writer,
                 previous.workspace,
+                session=session,
                 design_json=design_json(fingerprint="b" * 64),
                 check=budget.check,
             )
             _wait_for_blocked_writer(blocker, pending)
-            if stage == "disabled":
+            if change == "disabled":
                 blocker.execute(
                     "UPDATE metadata.auth_accounts SET disabled=true WHERE user_id='author'"
                 )
-            elif stage == "split_role":
+            elif change == "split_role":
                 # Other retains product access, but only reader has the grant.
                 blocker.execute(
                     "UPDATE metadata.auth_roles SET capabilities='[]' WHERE id='reader'"
                 )
+            elif change == "logout":
+                blocker.execute(
+                    "DELETE FROM metadata.auth_sessions WHERE token_hash=%s",
+                    (_token_hash("initiating"),),
+                )
+            elif change == "expiry":
+                # The blocked transaction started before this timestamp. A
+                # transaction-start now() would still accept the expired row.
+                blocker.execute(
+                    """UPDATE metadata.auth_sessions
+                       SET expires_at=extract(epoch FROM clock_timestamp())
+                       WHERE token_hash=%s""",
+                    (_token_hash("initiating"),),
+                )
             else:
                 budget.cancel.cancel()
-        with pytest.raises(
-            SnapshotReadError if stage in _LOCKS else WorkspaceNotFoundError
-        ):
+        expected = {
+            "cancel": SnapshotReadError,
+            "logout": SessionEndedError,
+            "expiry": SessionEndedError,
+            "disabled": WorkspaceNotFoundError,
+            "split_role": WorkspaceNotFoundError,
+        }
+        with pytest.raises(expected[change]):
             waiting.result(timeout=3)
     assert len(pending) == 1
-    if stage not in _LOCKS:
+    if change in {"disabled", "split_role"}:
         with pytest.raises(WorkspaceNotFoundError):
             read_design(reader, previous.workspace)
         with connect() as db:
@@ -239,3 +287,12 @@ def test_post_wait_stop_or_loss_of_authority_preserves_previous_design(managed, 
                 """UPDATE metadata.auth_roles SET capabilities='["schemii:access"]' WHERE id='reader'"""
             )
     assert read_design(reader, previous.workspace) == previous
+    if change in {"logout", "expiry"}:
+        next_edit = write_design(
+            reader,
+            previous.workspace,
+            session=peer,
+            design_json=design_json(fingerprint="c" * 64),
+        )
+        assert next_edit.workspace.revision == 3
+        assert read_design(reader, previous.workspace) == next_edit

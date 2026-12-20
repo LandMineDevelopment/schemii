@@ -1,6 +1,7 @@
 """Reopen an offline design through a second API and durable metadata session."""
 
-from schemii.common.auth.service import password_hash
+from schemii.common.auth.service import COOKIE, password_hash
+from schemii.common.auth.sessions import _token_hash
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import ConnectionService
 from schemii.common.metadata.factory import MetadataRepositories
@@ -15,7 +16,7 @@ from tests.test_api import FakePostgresGateway
 from tests.test_snapshot_api import _client
 from tests.test_snapshot_workspaces import save
 from tests.test_sqlite_catalog import _inspect, publish as publish
-from tests.test_sqlite_design_api import _EDIT, _MIXED
+from tests.test_sqlite_design_api import _EDIT, _MIXED, _hidden
 
 
 def _offline_api(connect, fixture_profiles: PostgresConnectionRepository):
@@ -32,9 +33,7 @@ def _offline_api(connect, fixture_profiles: PostgresConnectionRepository):
     return _client(create_app(services))
 
 
-def test_sqlite_design_http_reopens_on_independent_postgres_metadata(
-    managed, publish, monkeypatch
-):
+def _saved_design(managed, publish, monkeypatch):
     monkeypatch.setenv("SCHEMII_AUTH_ENABLED", "1")
     monkeypatch.delenv("SCHEMII_SETUP_TOKEN_FILE", raising=False)
     connect, profiles, binding = managed
@@ -68,6 +67,14 @@ def test_sqlite_design_http_reopens_on_independent_postgres_metadata(
     assert result.status_code == 200, result.text
     saved = result.json()
     assert saved["revision"] == 2 and saved["saved"]
+    return api, url, first.json(), update, saved
+
+
+def test_sqlite_design_http_reopens_on_independent_postgres_metadata(
+    managed, publish, monkeypatch
+):
+    connect, profiles, _ = managed
+    api, url, first, update, saved = _saved_design(managed, publish, monkeypatch)
     reopened = _offline_api(connect, profiles)
     reopened.cookies.update(api.cookies)
     assert reopened.get(url).json() == saved
@@ -79,7 +86,7 @@ def test_sqlite_design_http_reopens_on_independent_postgres_metadata(
     assert reopened.put(url, json=update).status_code == 409
     original = reopened.get(url.removesuffix("/design")).json()
     assert original["workspace"]["revision"] == 2
-    assert original["catalog"]["objects"] == first.json()["document"]["objects"]
+    assert original["catalog"]["objects"] == first["document"]["objects"]
 
     # Product access still exists on another role, separate from the grant.
     with connect() as db:
@@ -94,3 +101,34 @@ def test_sqlite_design_http_reopens_on_independent_postgres_metadata(
         assert "CREATE TABLE" not in response.text
     assert not api.app.state.services.postgres.connections
     assert not reopened.app.state.services.postgres.connections
+
+
+def test_logout_in_progress_blocks_only_the_initiating_session(
+    managed, publish, monkeypatch
+):
+    connect, profiles, _ = managed
+    api, url, _, update, saved = _saved_design(managed, publish, monkeypatch)
+    peer = _offline_api(connect, profiles)
+    login = peer.post(
+        "/api/v1/auth/login",
+        json=dict(username="author", password="fixture-author-password"),
+    )
+    assert login.status_code == 200
+    edit = {
+        **_EDIT,
+        "sql": "CREATE TABLE notes(id INTEGER PRIMARY KEY, value TEXT, pending INT)",
+    }
+    update = {**update, "expectedRevision": 2, "edits": [edit]}
+    with connect() as blocker:
+        # Ordinary session reads still see the pre-delete row. The final
+        # check must refuse a pending logout, without waiting on its lock.
+        deleted = blocker.execute(
+            "DELETE FROM metadata.auth_sessions WHERE token_hash=%s",
+            (_token_hash(api.cookies[COOKIE]),),
+        )
+        assert deleted.rowcount == 1
+        response = api.put(url, json=update)
+        _hidden(response, 401)
+        assert response.json()["error"]["code"] == "snapshot_denied"
+        assert peer.get(url).json() == saved
+        assert peer.put(url, json=update).json()["revision"] == 3

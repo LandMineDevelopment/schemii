@@ -25,7 +25,7 @@ from schemii.schemii.designs.sqlite_document import (
 )
 from schemii.schemii.designs.sqlite_export import export_sqlite_json
 from tests.test_api import create_connection, create_workspace
-from tests.test_snapshot_api import _client
+from tests.test_snapshot_api import _READER, _client
 from tests.test_snapshot_workspace_api import (
     _GENERATION,
     _LAYOUT,
@@ -537,6 +537,81 @@ def test_change_while_preparing_save_prevents_overwrite(
         )
     row = store.get_snapshot_summary(actor, diagram["workspace"]["id"])
     assert row.revision == (2 if change == "layout" else 1)
+
+
+@pytest.mark.parametrize("change", ["expired", "logout", "cleared", "revoked"])
+def test_authority_lost_at_publication_never_changes_design(
+    api, diagram, monkeypatch, change
+):
+    url, _, _ = _url_and_exports(diagram)
+    original = api.put(url, json=_body(diagram))
+    assert original.status_code == 200
+    prior = original.json()
+    assert prior["revision"] == 2
+    actor = _actor(api)
+    auth = api.app.state.auth.store
+    with auth.lock:
+        (initiating,) = (
+            token
+            for token, s in auth.state["sessions"].items()
+            if s["user_id"] == actor
+        )
+        roles = auth.state["roles"]
+    peer = _client(api.app)
+    assert peer.post("/api/v1/auth/login", json=_READER).status_code == 200
+    signing_out = _client(api.app)
+    signing_out.cookies.update(api.cookies)
+    store = api.app.state.services.workspaces
+    save = store.save_snapshot_design
+    ready, release = Event(), Event()
+
+    def pause_after_grant(*args, **kwargs):
+        authorize = kwargs["authorize"]
+        calls = 0
+
+        def pause(binding):
+            nonlocal calls
+            authorize(binding)
+            calls += 1
+            if calls == 2:
+                ready.set()
+                assert release.wait(5)
+
+        return save(*args, **{**kwargs, "authorize": pause})
+
+    edit = {
+        **_EDIT,
+        "sql": "CREATE TABLE notes(id INTEGER PRIMARY KEY, value TEXT, pending INT)",
+    }
+    update = _body(diagram, revision=2, edit=edit)
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(store, "save_snapshot_design", pause_after_grant)
+        job = pool.submit(api.put, url, json=update)
+        try:
+            assert ready.wait(5)
+            if change == "logout":
+                assert signing_out.post("/api/v1/auth/logout").status_code == 200
+            elif change == "revoked":
+                _revoke(api)
+            else:
+                with auth.transaction(write=True) as state:
+                    if change == "cleared":
+                        del state["sessions"][initiating]
+                    else:
+                        state["sessions"][initiating]["expires_at"] = 0
+        finally:
+            release.set()
+        denied = job.result(timeout=5)
+    if change == "revoked":
+        _hidden(denied, 404)
+        with auth.transaction(write=True) as state:
+            state["roles"] = roles
+    else:
+        _hidden(denied, 401)
+        assert denied.json()["error"]["code"] == "snapshot_denied"
+    assert store.get_snapshot_summary(actor, diagram["workspace"]["id"]).revision == 2
+    assert peer.get(url).json() == prior
+    assert peer.put(url, json=update).json()["revision"] == 3
 
 
 def test_delivery_rechecks_authority_after_formatting(api, diagram, monkeypatch):

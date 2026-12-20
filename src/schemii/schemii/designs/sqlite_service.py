@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import ConfigDict, Field
 
 from schemii.common.api.models import ApiModel
+from schemii.common.auth.sessions import WriteSession
 from schemii.common.connections.operations import TargetBinding
 from schemii.common.sqlite.catalog import SQLiteCatalog
 from schemii.common.sqlite.reader import ReadBudget, _MAX_ROWS
@@ -153,6 +154,7 @@ class SQLiteDesignService:
     workspace_id: str
     session: Callable[[], None] = field(repr=False)
     budget: ReadBudget
+    writer_session: WriteSession = field(repr=False)
 
     def _authorize(self, binding: TargetBinding) -> None:
         self.budget.check()
@@ -259,6 +261,7 @@ class SQLiteDesignService:
             binding=saved.binding,
             source_fingerprint=saved.fingerprint,
             design_json=encoded,
+            session=self.writer_session,
             authorize=self._authorize,
             check=self.budget.check,
         )

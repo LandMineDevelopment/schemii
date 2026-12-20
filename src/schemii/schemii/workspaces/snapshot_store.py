@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import Any, Literal
 
 from schemii.common.auth.service import AuthService
+from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends import TargetIdentity, TargetResource
 from schemii.common.connections.operations import TargetBinding
 
@@ -258,6 +259,7 @@ def save_design(
     binding: TargetBinding,
     source_fingerprint: str,
     design_json: str,
+    session: WriteSession,
     check: Callable[[], None],
 ) -> SnapshotDesignState:
     current = _locked_summary(
@@ -268,10 +270,16 @@ def save_design(
         write=True,
         check=check,
     )
-    if current.revision != expected_revision:
-        raise WorkspaceConflictError(current.revision)
-    workspace = _document(cursor, current)
+    # Skip private document parsing for a stale edit, but never expose a
+    # revision to a session lost while waiting for the workspace or grant.
+    workspace = (
+        _document(cursor, current) if current.revision == expected_revision else None
+    )
     check()
+    session.require_on_cursor(cursor, binding.actor_id, pin=False)
+    check()
+    if workspace is None:
+        raise WorkspaceConflictError(current.revision)
     cursor.execute(
         """
         UPDATE schemii.snapshot_workspaces
@@ -285,6 +293,8 @@ def save_design(
     check()
     if row is None:
         raise _missing()
+    session.require_on_cursor(cursor, binding.actor_id, pin=True)
+    check()
     return SnapshotDesignState(
         replace(workspace, revision=row["revision"], updated_at=row["updated_at"]),
         design_json,

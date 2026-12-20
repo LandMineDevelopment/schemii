@@ -8,6 +8,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Literal
 
+from schemii.common.auth.sessions import SessionEndedError, WriteSession
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.dependencies import ConnectionDependentResource
 from schemii.common.connections.operations import TargetBinding
@@ -879,14 +880,15 @@ class PostgresWorkspaceRepository:
     def save_snapshot_design(
         self, owner_id: str, workspace_id: str, *, expected_revision: int,
         binding: TargetBinding, source_fingerprint: str, design_json: str,
-        authorize: SnapshotAuthorizer, check: Callable[[], None],
+        session: WriteSession, authorize: SnapshotAuthorizer, check: Callable[[], None],
     ) -> SnapshotDesignState:
         check()
         prepare_snapshot_design(owner_id, binding, expected_revision, design_json)
         with self._snapshot_design_cursor(binding, authorize=authorize, check=check) as cursor:
             return snapshot_store.save_design(
                 cursor, workspace_id, expected_revision=expected_revision, binding=binding,
-                source_fingerprint=source_fingerprint, design_json=design_json, check=check,
+                source_fingerprint=source_fingerprint, design_json=design_json,
+                session=session, check=check,
             )
 
     def update_snapshot_layout(
@@ -1245,6 +1247,7 @@ class PostgresWorkspaceRepository:
         except (
             WorkspaceRepositoryError,
             WriteCancelledError,
+            SessionEndedError,
             SnapshotReadError,
             BackendUnavailableError,
             ConnectionTargetForbiddenError,
