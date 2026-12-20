@@ -52,11 +52,11 @@ const needsReview = design => Boolean(design?.conflicts.size || design?.lineRevi
 const canSave = design => design?.canEdit && changes(design) && !needsReview(design);
 const editorValue = sql => sql.replace(/\r\n?/g, "\n");
 
-// A textarea only exposes LF. Recover each break from the native definition,
+// A textarea only exposes LF. Recover each break from the last verified edit,
 // including unchanged spans inside a paste. If equally short edits disagree
 // on a break's bytes, keep the displayed LF pending explicit review.
-function nativeEdit(base, input, before = base) {
-  if (!base.includes("\r") || !input.includes("\n")) return { sql: input };
+function nativeEdit(before, input) {
+  if (!before.includes("\r") || !input.includes("\n")) return { sql: input };
   const previous = editorValue(before);
   let start = 0, end = previous.length, nextEnd = input.length;
   while (start < end && previous[start] === input[start]) start++;
@@ -65,14 +65,33 @@ function nativeEdit(base, input, before = base) {
     nextEnd--;
   }
   // Ordinary typing within one line never changes the order of breaks.
-  if (!previous.slice(start, end).includes("\n") && !input.slice(start, nextEnd).includes("\n")) {
+  const removed = previous.slice(start, end), added = input.slice(start, nextEnd);
+  if (!removed.includes("\n") && !added.includes("\n")) {
     const breaks = before.match(/\r\n?|\n/g);
     let at = 0;
     const sql = input.replace(/\n/g, () => breaks[at++]);
     if (editorValue(sql) === input) return { sql };
   }
-  const aligned = alignBreaks(editorValue(base), input, base.match(/\r\n?|\n/g));
-  return aligned.review ? aligned : preserveQuotedSpans(base, aligned.sql);
+  const aligned = alignBreaks(previous, input, before.match(/\r\n?|\n/g));
+  // Whitespace alone cannot reorder quoted spans. A unique alignment is
+  // enough even when two different native values look alike in the editor.
+  if (aligned.review || (!removed.trim() && !added.trim())) return aligned;
+  return preserveQuotedSpans(before, aligned.sql);
+}
+
+// Keep the last verified draft plus one source for undo after cutting native
+// breaks. Reintroducing breaks in a different edit can have two readings.
+function draftEdit(baseline, input) {
+  const { before, cut } = baseline;
+  if (cut && input === editorValue(cut)) return { sql: cut, next: { before: cut } };
+  const { sql, review } = nativeEdit(before, input);
+  if (review) return { sql };
+  if (cut && input.split("\n").length > editorValue(before).split("\n").length) {
+    const alternate = nativeEdit(cut, input);
+    if (alternate.review || alternate.sql !== sql) return { sql };
+  }
+  const removed = before.split("\r").length > sql.split("\r").length;
+  return { sql, next: { before: sql, cut: removed ? before : cut } };
 }
 
 // Moving two columns can leave the shortest edit aligned by position.
@@ -290,13 +309,12 @@ export function createSnapshotDesign({ api, state, update, run, denied, validRel
       lineBases.delete(selected);
       lineReviews.delete(selected);
     } else {
-      // Always retain the last reviewed bytes, even across a deletion and undo.
-      if (!wasDraft) lineBases.set(selected, saved);
-      const before = reviewing ? undefined : drafts.get(selected);
-      const { sql, review } = nativeEdit(lineBases.get(selected), input, before);
+      const baseline = lineBases.get(selected) ?? { before: saved };
+      const { sql, next } = draftEdit(baseline, input);
       drafts.set(selected, sql);
-      if (review) lineReviews.add(selected);
-      else lineReviews.delete(selected);
+      lineBases.set(selected, next ?? baseline);
+      if (next) lineReviews.delete(selected);
+      else lineReviews.add(selected);
     }
     if (wasDraft !== drafts.has(selected) || reviewing !== lineReviews.has(selected)
         || design.invalid != null || state().notice) {
@@ -313,7 +331,7 @@ export function createSnapshotDesign({ api, state, update, run, denied, validRel
       lineBases.delete(selected);
       lineReviews.delete(selected);
     } else if (!conflicts.has(selected) && lineReviews.has(selected)) {
-      lineBases.set(selected, drafts.get(selected));
+      lineBases.set(selected, { before: drafts.get(selected) });
       lineReviews.delete(selected);
     }
     conflicts.delete(selected);

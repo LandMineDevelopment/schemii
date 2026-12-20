@@ -263,6 +263,43 @@ test("a swap preserves repeated identical native defaults wherever they move", a
   }
 });
 
+test("formatting uses the preceding draft after separate edits to repeated defaults", async () => {
+  for (const reload of [false, true]) {
+    const { session, actions, server, writes } = await setup();
+    const base = `CREATE TABLE ${table} (a DEFAULT 'X\r\n1', b DEFAULT 'Y\n1', c DEFAULT 'X\r\n1')`;
+    server.data.document.objects[0].sql = base;
+    await session.openDesign();
+    const first = base.replace("'X", "'Z");
+    const next = first.replace("'Y", "'X");
+    actions.edit(displayed(first));
+    actions.edit(displayed(next));
+    assert.equal(session.state.design.drafts.get(0), next);
+    if (reload) await actions.load();
+    const formatted = next.replace("(a", "(\n  a");
+    actions.edit(displayed(formatted));
+    assert.equal(session.state.design.drafts.get(0), formatted);
+    await actions.save();
+    assert.equal(writes[0][1].edits[0].sql, formatted);
+  }
+});
+
+test("moving a newly edited mixed pair requires review even on subsequent keystrokes", async () => {
+  const { session, actions, server, writes } = await setup();
+  const base = `CREATE TABLE ${table} (a DEFAULT 'X\r\n1', b DEFAULT 'Y\n1', c DEFAULT 'X\r\n1')`;
+  server.data.document.objects[0].sql = base;
+  await session.openDesign();
+  actions.edit(displayed(base).replace("'X", "'Z"));
+  actions.edit(displayed(base).replace("'X", "'Z").replace("'Y", "'X"));
+  const swap = `CREATE TABLE ${table} (a DEFAULT 'Z\n1', c DEFAULT 'X\n1', b DEFAULT 'X\n1')`;
+  actions.edit(swap);
+  actions.edit(swap + " ");
+  await actions.save();
+  assert.deepEqual(writes, []);
+  actions.resolve(true);
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, swap.replace("Z\n", "Z\r\n") + " ");
+});
+
 test("a repeated default with conflicting native bytes requires review after a swap", async () => {
   const { session, actions, server, writes } = await setup();
   const first = "a TEXT DEFAULT 'X\r\n1'";
@@ -271,6 +308,36 @@ test("a repeated default with conflicting native bytes requires review after a s
   server.data.document.objects[0].sql = `CREATE TABLE ${table} (${first}, ${second}, ${third})`;
   await session.openDesign();
   const draft = displayed(`CREATE TABLE ${table} (${second}, ${first}, ${third})`);
+  actions.edit(draft);
+  await actions.save();
+  assert.deepEqual(writes, []);
+  actions.resolve(true);
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, draft);
+});
+
+test("undoing a partial deletion brings back native breaks in an unsaved draft", async () => {
+  const { session, actions, server, writes } = await setup();
+  const first = "a TEXT DEFAULT 'X\r\n1', ";
+  const base = `CREATE TABLE ${table} (${first}b TEXT DEFAULT 'Y\n1', c TEXT)`;
+  server.data.document.objects[0].sql = base;
+  await session.openDesign();
+  const partial = base.replace("c TEXT", "c BLOB");
+  actions.edit(displayed(partial));
+  actions.edit(displayed(partial.replace(first, "")));
+  actions.edit(displayed(partial));
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, partial);
+});
+
+test("pasting a cut literal into a different draft position requires a line-ending decision", async () => {
+  const { session, actions, server, writes } = await setup();
+  const first = "a TEXT DEFAULT 'X\r\n1'";
+  const second = "b TEXT DEFAULT 'Y\n1'";
+  server.data.document.objects[0].sql = `CREATE TABLE ${table} (${first}, ${second})`;
+  await session.openDesign();
+  actions.edit(`CREATE TABLE ${table} (${second})`);
+  const draft = displayed(`CREATE TABLE ${table} (${second}, ${first})`);
   actions.edit(draft);
   await actions.save();
   assert.deepEqual(writes, []);
