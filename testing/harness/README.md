@@ -96,11 +96,15 @@ Add `--sqlite-snapshots` to `plan`, `doctor` and `prepare`. The first two
 commands report the requested mode. Only `prepare` selects it for the run.
 The flag creates no snapshots, profiles or grants.
 
-`prepare` saves the selection for `resume`. Without the flag, startup remains
+For [writable SQLite storage](../../docs/sqlite-writable.md), use a disposable
+working copy and select `--sqlite-writable` independently. You can request
+both modes in one run. Only `prepare` launches the application. This option
+mounts the working directory without authorizing database operations.
+
+`prepare` saves both choices for `resume`. Omitting both flags keeps startup
 PostgreSQL-only. After all runs have stopped and released their leases, revoke
-temporary grants and run `./start.sh` without the flag to disable the mount.
-Harness cleanup leaves snapshots intact. Follow the operator guide to retire
-only the assigned disposable snapshot.
+temporary grants and run `./start.sh` without the flags to disable both mounts.
+Harness cleanup leaves the files intact. Retire only the allocated test IDs.
 
 `--agents N` selects `qa_subagent_01` through `qa_subagent_N`; explicit `--accounts`
 may select another set. If both are supplied, their counts must match. Codex
@@ -116,8 +120,8 @@ The runner does not create these accounts or broaden their grants.
 Preparation starts the app **only through `./start.sh`**, checks local and tailnet
 HTTPS plus API maps, records source fingerprint and launcher success, and holds a
 shared-worktree deployment lease. Concurrent runs reserve different accounts and
-can share a deployment only when the commit, source fingerprint and SQLite
-snapshot mode match. Rebuilds and resets need an exclusive lease. The runner
+can share a deployment only when the commit, source fingerprint and both SQLite
+mount selections match. Rebuilds and resets need an exclusive lease. The runner
 opens one browser process per active lane, starts each on `/account`,
 checks identity and product capabilities, and runs
 harmless browser probes for click/type, screenshots, dialogs, drag and downloads.
@@ -227,7 +231,13 @@ automatic persona selection may choose a different designer.
 
 ## Worker controls and results
 
+Begin each assigned scenario **before interacting with the page**. This ties
+captures and downloads to the current attempt, including on isolated lanes.
+View the actual screenshot before recording its inspection. Substitute the
+returned evidence path and your actual viewing invocation and observations.
+
 ```bash
+./test.sh begin --session-file /private/session.json --scenario harness-schemoo-desktop
 ./test.sh action --session-file /private/session.json --kind snapshot
 ./test.sh action --session-file /private/session.json --kind click \
   --args-json '{"role":"button","name":"Open model"}'
@@ -235,12 +245,21 @@ automatic persona selection may choose a different designer.
   --args-json '{"label":"Name","value":"Scratch model"}'
 ./test.sh action --session-file /private/session.json --kind resize \
   --args-json '{"width":390,"height":844}'
+./test.sh action --session-file /private/session.json --kind screenshot
+./test.sh inspect --session-file /private/session.json \
+  --evidence lane-1/screen-EXAMPLE.png \
+  --args-json '{"tool":"view_image","invocation":"REPLACE_WITH_ACTUAL_VIEW"}' \
+  --note 'Describe the expected and observed state in this image.'
 ./test.sh checkpoint --session-file /private/session.json \
   --scenario harness-schemoo-desktop --functional passed --visual passed \
   --note 'Describe what was exercised, expected results and actual observations.' \
   --evidence lane-1/screen-EXAMPLE.png
 ./test.sh finish --session-file /private/session.json
 ```
+
+For downloads, use `inspect-download` with the registered file path in
+`--evidence` and an `expected` object in `--args-json`. Compare against the
+known fixture, for example its expected `sha256` or `json` content.
 
 Available browser actions: `identity`, `snapshot`, `navigate` (same origin),
 `click`, `type`, `press`, `scroll`, `resize`, `screenshot`, `dialog`, `drag`,

@@ -16,6 +16,7 @@ import { readJSON, writeJSON } from './store.mjs';
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 const flag = '--sqlite-snapshots';
+const writableFlag = '--sqlite-writable';
 function invoke(...args) {
   return spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' });
 }
@@ -94,9 +95,9 @@ async function deploymentFixture(t) {
   });
   syncBuiltinESMExports();
   process.env.SCHEMII_QA_LEASE_FD = '3';
-  const start = (mode, sqliteSnapshots) => {
+  const start = (mode, sqliteSnapshots, sqliteWritable) => {
     process.env.SCHEMII_QA_LEASE_MODE = mode;
-    return startDeployment({ root, runDir: join(root, mode), sqliteSnapshots });
+    return startDeployment({ root, runDir: join(root, mode), sqliteSnapshots, sqliteWritable });
   };
   return { start, launches, requests, root, ledger };
 }
@@ -154,4 +155,57 @@ test('omitted snapshot mode means disabled, malformed modes cannot enable or sha
     await assert.rejects(start('shared', false), /snapshot mode/);
   }
   assert.deepEqual(launches, [['./start.sh', []]]);
+});
+
+test('writable SQLite is a separate opt-in at preparation only', () => {
+  const ordinary = plan();
+  assert.equal(ordinary.sqliteWritable, false);
+  assert.deepEqual(plan(writableFlag), { ...ordinary, sqliteWritable: true });
+  assert.deepEqual(plan(writableFlag, flag), { ...ordinary, sqliteWritable: true, sqliteSnapshots: true });
+  for (const command of ['doctor', 'prepare']) {
+    const result = invoke(command, flag, writableFlag, '--help');
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /--sqlite-writable/);
+  }
+  for (const args of [
+    ['plan', writableFlag, writableFlag], ['plan', writableFlag, 'false'],
+    ['plan', writableFlag + '=true'], ['prepare', '--writable-add', 'file'],
+    ['run', writableFlag], ['resume', writableFlag], ['cleanup', writableFlag],
+  ]) {
+    assert.equal(invoke(...args, '--help').status, 2, args.join(' '));
+  }
+});
+
+for (const snapshots of [false, true]) {
+  test(`writable mode with snapshots ${snapshots} is pinned on launch, resume and sharing`, async t => {
+    const { start, launches, ledger } = await deploymentFixture(t);
+    const flags = snapshots ? [flag, writableFlag] : [writableFlag];
+    const selection = plan(...flags);
+    const { identity } = await start('exclusive', selection.sqliteSnapshots, selection.sqliteWritable);
+    assert.equal(identity.sqliteWritable, true);
+    assert.equal(identity.sqliteSnapshots, snapshots);
+    assert.deepEqual((await readJSON(ledger)).identity, identity);
+    assertMatchingDeployment(identity, identity, snapshots, true);
+    assert.throws(() => assertMatchingDeployment(identity, identity, snapshots), /writable mode/);
+    assert.equal((await start('shared', snapshots, true)).reused, true);
+    await assert.rejects(start('shared', snapshots), /writable mode/);
+    await assert.rejects(start('shared', !snapshots, true), /snapshot mode/);
+    assert.deepEqual(launches, [['./start.sh', flags]]);
+  });
+}
+
+test('pre-writable receipts only allow a disabled mount, invalid modes cannot start or share', async t => {
+  const { start, launches, ledger } = await deploymentFixture(t);
+  const { identity } = await start('exclusive', true);
+  assert.equal(identity.sqliteWritable, false);
+  delete identity.sqliteWritable;
+  await writeJSON(ledger, { identity });
+  assert.equal((await start('shared', true)).identity.sqliteWritable, false);
+  await assert.rejects(start('shared', true, true), /writable mode/);
+  for (const invalid of [null, 1, 'true']) {
+    await assert.rejects(start('exclusive', true, invalid), /boolean/);
+    await writeJSON(ledger, { identity: { ...identity, sqliteWritable: invalid } });
+    await assert.rejects(start('shared', true, false), /writable mode/);
+  }
+  assert.deepEqual(launches, [['./start.sh', [flag]]]);
 });

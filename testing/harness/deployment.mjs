@@ -75,20 +75,22 @@ async function launcherFailure(logPath, code, signal) {
   return new Error(exact || `./start.sh failed (${signal ? `signal ${signal}` : `exit ${code}`}); see ${logPath}`);
 }
 
-// Resuming a run and sharing an active deployment require the same build and mount.
-export function assertMatchingDeployment(identity, source, sqliteSnapshots = false) {
+// Each mount defaults to disabled on receipts that predate its opt-in.
+export function assertMatchingDeployment(identity, source, sqliteSnapshots = false, sqliteWritable = false) {
   if (identity?.fingerprint !== source.fingerprint || identity?.commit !== source.commit) {
     throw new Error('Deployment source differs from this checkout. Finish the existing run and prepare again.');
   }
-  // Receipts from before the opt-in always used a PostgreSQL-only start.
-  const { sqliteSnapshots: deployed = false } = identity;
-  if (deployed !== sqliteSnapshots) {
+  const { sqliteSnapshots: snapshots = false, sqliteWritable: writable = false } = identity;
+  if (snapshots !== sqliteSnapshots) {
     throw new Error('Deployment uses a different SQLite snapshot mode. Finish the existing run before switching modes.');
+  }
+  if (writable !== sqliteWritable) {
+    throw new Error('Deployment uses a different SQLite writable mode. Finish the existing run before switching modes.');
   }
 }
 
 export async function startDeployment({
-  root, runDir, sqliteSnapshots = false,
+  root, runDir, sqliteSnapshots = false, sqliteWritable = false,
   localURL = CANONICAL_LOCAL_ORIGIN,
   previewURL = CANONICAL_PREVIEW_ORIGIN,
 }) {
@@ -105,6 +107,7 @@ export async function startDeployment({
   }
   try {
     if (typeof sqliteSnapshots !== 'boolean') throw new Error('SQLite snapshot mode must be a boolean.');
+    if (typeof sqliteWritable !== 'boolean') throw new Error('SQLite writable mode must be a boolean.');
     await mkdir(runDir, { recursive: true, mode: 0o700 });
     const before = sourceIdentity(root);
     const logPath = path.join(runDir, 'start.log');
@@ -114,13 +117,16 @@ export async function startDeployment({
       let prior;
       try { prior = JSON.parse(await readFile(ledgerPath, 'utf8')); }
       catch { throw new Error('The active deployment has no readable QA identity; stop its owner and prepare again.'); }
-      assertMatchingDeployment(prior?.identity, before, sqliteSnapshots);
+      assertMatchingDeployment(prior?.identity, before, sqliteSnapshots, sqliteWritable);
     } else {
       const log = await open(logPath, 'w', 0o600);
       let result;
       try {
         result = await new Promise((resolve, reject) => {
-          const child = spawn('./start.sh', sqliteSnapshots ? ['--sqlite-snapshots'] : [], {
+          const args = [];
+          if (sqliteSnapshots) args.push('--sqlite-snapshots');
+          if (sqliteWritable) args.push('--sqlite-writable');
+          const child = spawn('./start.sh', args, {
             cwd: root,
             env: { ...process.env, SCHEMII_QA_LEASE_FD: '3', SCHEMII_QA_GATE_FD: '4' },
             stdio: ['ignore', log.fd, log.fd, 3, 4],
@@ -142,7 +148,7 @@ export async function startDeployment({
     if (before.commit !== after.commit || before.fingerprint !== after.fingerprint) {
       throw new Error('Source changed during deployment; finish the run and prepare again before assigning testers');
     }
-    const deployment = { identity: { ...after, sqliteSnapshots }, endpoints, ...(reused ? {} : {logPath}), reused, verifiedAt: new Date().toISOString() };
+    const deployment = { identity: { ...after, sqliteSnapshots, sqliteWritable }, endpoints, ...(reused ? {} : {logPath}), reused, verifiedAt: new Date().toISOString() };
     if (!reused) await writeJSON(ledgerPath, deployment);
     await writeFile(path.join(runDir, 'deployment.json'), `${JSON.stringify(deployment, null, 2)}\n`, { mode: 0o600 });
     // Gate prevents a concurrent launcher taking the lock during EX -> SH conversion.

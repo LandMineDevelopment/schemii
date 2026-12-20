@@ -216,7 +216,7 @@ usage() {
   printf '  SQLite: [--name NAME] [--sqlite-snapshots] [--sqlite-writable] (opt in for this start only)\n'
   printf '  Manage: [--name NAME] --snapshot-add ABSOLUTE_FILE LABEL | --snapshot-refresh ID ABSOLUTE_FILE | --snapshot-retire ID | --snapshot-list\n'
   printf '  Manage: [--name NAME] --writable-add ABSOLUTE_FILE LABEL | --writable-retire ID | --writable-list\n'
-  printf '  Disable the relevant mount before changes. See docs/sqlite-snapshots.md for snapshot operations.\n'
+  printf '  Disable the relevant mount before changes. See docs/sqlite-snapshots.md and docs/sqlite-writable.md.\n'
 }
 
 list_demo_scenarios() {
