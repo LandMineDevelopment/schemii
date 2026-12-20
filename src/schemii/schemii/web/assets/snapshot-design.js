@@ -74,8 +74,8 @@ function nativeEdit(base, input, before = base) {
   return aligned.review ? aligned : preserveQuotedSpans(base, aligned.sql);
 }
 
-// Moving two columns can leave the shortest edit aligned by position. An
-// unchanged, unique quoted span is stronger evidence than that alignment.
+// Moving two columns can leave the shortest edit aligned by position.
+// Identical native spans have the same bytes in every possible pairing.
 // Skip comments so their quotes cannot start a span in the next definition.
 function preserveQuotedSpans(base, sql) {
   const spans = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]/g;
@@ -96,11 +96,12 @@ function preserveQuotedSpans(base, sql) {
   const restored = sql.replace(spans, token => {
     const key = editorValue(token);
     const source = original.get(key);
-    if (source?.mixed) {
+    if (!source) return token;
+    if (source.mixed || edited.get(key).count > source.count) {
       review = true;
       return key;
     }
-    return source?.count === 1 && edited.get(key)?.count === 1 ? source.first : token;
+    return source.first;
   });
   return { sql: restored, review };
 }

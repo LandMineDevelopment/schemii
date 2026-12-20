@@ -248,6 +248,50 @@ test("swapping unique multiline defaults preserves their own native endings", as
   assert.equal(writes[0][1].edits[0].sql, expected);
 });
 
+test("a swap preserves repeated identical native defaults wherever they move", async () => {
+  for (const ending of ["\r\n", "\r", "\n"]) {
+    const { session, actions, server, writes } = await setup();
+    const first = `a TEXT DEFAULT 'X${ending}1'`;
+    const second = `b TEXT DEFAULT 'Y${ending === "\n" ? "\r\n" : "\n"}1'`;
+    const third = `c TEXT DEFAULT 'X${ending}1'`;
+    server.data.document.objects[0].sql = `CREATE TABLE ${table} (${first}, ${second}, ${third})`;
+    await session.openDesign();
+    const expected = `CREATE TABLE ${table} (${second}, ${first}, ${third})`;
+    actions.edit(displayed(expected));
+    await actions.save();
+    assert.equal(writes[0][1].edits[0].sql, expected);
+  }
+});
+
+test("a repeated default with conflicting native bytes requires review after a swap", async () => {
+  const { session, actions, server, writes } = await setup();
+  const first = "a TEXT DEFAULT 'X\r\n1'";
+  const second = "b TEXT DEFAULT 'Y\n1'";
+  const third = "c TEXT DEFAULT 'X\n1'";
+  server.data.document.objects[0].sql = `CREATE TABLE ${table} (${first}, ${second}, ${third})`;
+  await session.openDesign();
+  const draft = displayed(`CREATE TABLE ${table} (${second}, ${first}, ${third})`);
+  actions.edit(draft);
+  await actions.save();
+  assert.deepEqual(writes, []);
+  actions.resolve(true);
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, draft);
+});
+
+test("a new copy of a native default needs review when its line ending is ambiguous", async () => {
+  const { session, actions, server, writes } = await setup();
+  server.data.document.objects[0].sql = `CREATE TABLE ${table} (a DEFAULT 'X\r\n1', b DEFAULT 'Y\n1')`;
+  await session.openDesign();
+  const draft = `CREATE TABLE ${table} (b DEFAULT 'X\n1', a DEFAULT 'X\n1')`;
+  actions.edit(draft);
+  await actions.save();
+  assert.deepEqual(writes, []);
+  actions.resolve(true);
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, draft);
+});
+
 test("indistinguishable quoted defaults with different native endings cannot be swapped silently", async () => {
   const { session, actions, server, writes } = await setup();
   const first = "a TEXT DEFAULT 'same\r\nvalue'";
