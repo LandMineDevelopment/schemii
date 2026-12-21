@@ -136,7 +136,9 @@ and **Compare** continue to use the original generation.
    to preserve the comparison when the column order changes.
    If the editor cannot recover the original line endings, it pauses saving.
    Undo the edit or choose **Confirm LF** to accept line feeds for uncertain
-   breaks in this draft. A line break inside a quoted value changes its data.
+   breaks in this draft. Changing line endings inside a quoted value changes
+   its data. A draft can therefore look identical to the saved definition
+   and still contain changes. Choose **Discard draft** to restore the saved SQL.
 3. Choose **Save design** to validate the entire schema in a disposable,
    empty SQLite database. Correct any indicated definition and save again.
    A failed validation keeps your drafts and leaves the saved version intact.

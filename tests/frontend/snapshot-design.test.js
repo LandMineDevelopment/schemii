@@ -428,25 +428,89 @@ test("confirming a formatting LF keeps earlier undo steps across edits and reloa
   }
 });
 
-test("an older checkpoint cannot overwrite a confirmed LF when another break returns", async () => {
-  const { session, actions, server, writes } = await setup();
-  const base = `CREATE TABLE ${table} (a DEFAULT 'X\r\n1', b DEFAULT 'Y\r\n2', c TEXT)`;
+async function confirmedLineDraft(endings) {
+  const controls = await setup();
+  const { session, actions, server, writes } = controls;
+  const base = `CREATE TABLE ${table} (a DEFAULT 'X${endings[0]}1', b DEFAULT 'Y${endings[1]}2', c TEXT)`;
   server.data.document.objects[0].sql = base;
   await session.openDesign();
-  const draft = base.replace("c TEXT", "c BLOB");
-  const first = draft.replace("X\r\n", "X");
-  const second = first.replace("Y\r\n", "Y");
-  for (const sql of [draft, first, second]) actions.edit(displayed(sql));
-  actions.edit(second.replace("X1", "X\n1"));
+  const draft = displayed(base).replace("c TEXT", "c BLOB");
+  const first = draft.replace("X\n", "X");
+  const second = first.replace("Y\n", "Y");
+  for (const sql of [draft, first, second]) actions.edit(sql);
+  for (const sql of [second.replace("X1", "X\n1"), draft]) {
+    actions.edit(sql);
+    assert.ok(session.state.design.lineReviews.has(0));
+    await actions.save();
+    assert.deepEqual(writes, []);
+    actions.resolve(true);
+  }
+  return { ...controls, base, draft };
+}
+
+test("an older checkpoint cannot overwrite a confirmed LF when another break returns", async () => {
+  const { actions, writes, draft } = await confirmedLineDraft(["\r\n", "\r\n"]);
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, draft);
+});
+
+test("returning to the saved display text cannot erase confirmed LF choices", async () => {
+  for (const endings of [["\r\n", "\r\n"], ["\r", "\r\n"]]) {
+    const { session, actions, writes, base, draft } = await confirmedLineDraft(endings);
+    actions.edit(displayed(base));
+    actions.edit(draft);
+    await actions.save();
+    assert.equal(writes[0][1].edits[0].sql, draft);
+    assert.equal(session.state.design.document.objects[0].sql, draft);
+  }
+});
+
+test("a draft differing only in native line endings survives selection and reload", async () => {
+  const { session, actions, writes, base } = await confirmedLineDraft(["\r\n", "\r"]);
+  actions.edit(displayed(base));
+  assert.equal(session.state.design.drafts.get(0), displayed(base));
+  actions.select(2);
+  await actions.load();
+  actions.select(0);
+  assert.equal(session.state.design.drafts.get(0), displayed(base));
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, displayed(base));
+  assert.equal(session.state.design.drafts.size, 0);
+});
+
+test("a reload cannot confirm uncertain line endings even when the server saved identical LF text", async () => {
+  const { session, actions, server, writes } = await setup();
+  const base = `CREATE TABLE ${table} (a DEFAULT 'x\r\nx\rx', c TEXT)`;
+  server.data.document.objects[0].sql = base;
+  await session.openDesign();
+  const pending = displayed(base).replace("x\nx\nx", "x\nx");
+  actions.edit(pending);
   assert.ok(session.state.design.lineReviews.has(0));
-  actions.resolve(true);
-  actions.edit(displayed(draft));
+  server.data.revision++;
+  server.data.document.objects[0].sql = pending;
+  await actions.load();
+  assert.ok(session.state.design.lineReviews.has(0));
+  actions.resolve(true); // Keep the draft over the other session's changes.
+  assert.ok(session.state.design.lineReviews.has(0));
+  actions.resolve(true); // Now the native bytes have been confirmed.
+  assert.equal(session.state.design.drafts.size, 0);
   await actions.save();
   assert.deepEqual(writes, []);
-  assert.ok(session.state.design.lineReviews.has(0));
-  actions.resolve(true);
+});
+
+test("discarding a line-ending-only draft restores the original native SQL", async () => {
+  const { session, actions, writes, base, draft } = await confirmedLineDraft(["\r", "\r\n"]);
+  actions.edit(displayed(base));
+  assert.ok(session.state.design.drafts.has(0));
+  actions.resolve(false);
+  actions.edit(draft);
+  actions.edit(displayed(base));
+  assert.equal(session.state.design.drafts.size, 0);
   await actions.save();
-  assert.equal(writes[0][1].edits[0].sql, displayed(draft));
+  assert.deepEqual(writes, []);
+  actions.edit(draft);
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, base.replace("c TEXT", "c BLOB"));
 });
 
 test("undoing an ambiguous deletion after Confirm LF restores the prior draft", async () => {

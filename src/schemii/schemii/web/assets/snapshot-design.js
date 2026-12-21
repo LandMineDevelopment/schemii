@@ -238,9 +238,10 @@ function reviewedDesign(result, previous, saved) {
       const index = positions.get(identity(original));
       if (index === undefined) return null;
       const latest = document.objects[index].sql;
-      if (sql === latest) continue;
+      const reviewing = previous.lineReviews.has(oldIndex);
+      if (!reviewing && sql === latest) continue;
       drafts.set(index, sql);
-      if (previous.lineReviews.has(oldIndex)) lineReviews.add(index);
+      if (reviewing) lineReviews.add(index);
       lineBases.set(index, previous.lineBases.get(oldIndex));
       if (latest !== original.sql || previous.conflicts.has(oldIndex)) conflicts.add(index);
     }
@@ -325,14 +326,16 @@ export function createSnapshotDesign({ api, state, update, run, denied, validRel
     const saved = current(design).sql;
     const wasDraft = drafts.has(selected);
     const reviewing = lineReviews.has(selected);
-    if (input === editorValue(saved)) {
+    // The saved text and a confirmed LF draft can look identical in the
+    // textarea. Decide whether anything changed only after recovering SQL.
+    const baseline = lineBases.get(selected) ?? { before: saved };
+    const { sql, next } = draftEdit(baseline, input);
+    if (next && sql === saved) {
       drafts.delete(selected);
       conflicts.delete(selected);
       lineBases.delete(selected);
       lineReviews.delete(selected);
     } else {
-      const baseline = lineBases.get(selected) ?? { before: saved };
-      const { sql, next } = draftEdit(baseline, input);
       drafts.set(selected, sql);
       lineBases.set(selected, next ?? baseline);
       if (next) lineReviews.delete(selected);
@@ -348,11 +351,12 @@ export function createSnapshotDesign({ api, state, update, run, denied, validRel
     const { design } = state();
     if (!active() || !design) return;
     const { selected, drafts, conflicts, lineReviews, lineBases } = design;
-    if (!keepDraft) {
+    const confirmLines = !conflicts.has(selected) && lineReviews.has(selected);
+    if (!keepDraft || (confirmLines && drafts.get(selected) === current(design).sql)) {
       drafts.delete(selected);
       lineBases.delete(selected);
       lineReviews.delete(selected);
-    } else if (!conflicts.has(selected) && lineReviews.has(selected)) {
+    } else if (confirmLines) {
       lineBases.set(selected, advanceLineBase(lineBases.get(selected), drafts.get(selected), true));
       lineReviews.delete(selected);
     }
