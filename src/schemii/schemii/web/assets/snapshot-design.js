@@ -86,30 +86,34 @@ function nativeEdit(before, input, pendingCuts) {
   return preserveQuotedSpans(before, aligned.sql);
 }
 
-// Keep bounded checkpoints only when a cut can lose native line endings.
-// Undo can span several cuts. Eviction must not turn an older undo into LF.
+// Confirm LF accepts the displayed draft only. Its edits can themselves
+// remove native breaks, and earlier cuts can still be undone afterwards.
+function advanceLineBase({ before, cuts = [], truncated = false }, sql, confirmed = false) {
+  // Keep intervening LF cuts too, so undo can walk back through mixed endings.
+  const ending = truncated || cuts.length ? /\r\n?|\n/g : /\r/g;
+  const count = value => value.match(ending)?.length ?? 0;
+  if (!confirmed && count(before) <= count(sql)) return { before: sql, cuts, truncated };
+  if (before.length > definitionLimit) return { before: sql, cuts: [], truncated: true };
+  return {
+    before: sql,
+    cuts: [...cuts, { sql: before, confirmed }].slice(-cutLimit),
+    truncated: truncated || cuts.length >= cutLimit,
+  };
+}
+
 function draftEdit(baseline, input) {
   const { before, cuts = [], truncated = false } = baseline;
-  const undo = cuts.findLastIndex(source => input === editorValue(source));
-  if (undo >= 0) {
-    const sql = cuts[undo];
-    return { sql, next: { before: sql, cuts: cuts.slice(0, undo), truncated } };
-  }
-  const pending = truncated || cuts.length > 0;
-  const { sql, review } = nativeEdit(before, input, pending);
-  if (review) return { sql };
-  const next = { before: sql, cuts, truncated };
-  if (pending || before.includes("\r")) {
-    // Once a native break has been cut, keep intervening LF cuts too, so
-    // undoing them can return to the previous checkpoint in order.
-    const ending = pending ? /\r\n?|\n/g : /\r/g;
-    const count = value => value.match(ending)?.length ?? 0;
-    if (count(before) > count(sql)) {
-      if (before.length <= definitionLimit) next.cuts = [...cuts, before].slice(-cutLimit);
-      if (before.length > definitionLimit || cuts.length >= cutLimit) next.truncated = true;
+  // Older checkpoints can disagree with the LF choice even when their
+  // displayed text matches. Only undoing that choice unlocks earlier cuts.
+  for (let i = cuts.length - 1; i >= 0; i--) {
+    const cut = cuts[i];
+    if (input === editorValue(cut.sql)) {
+      return { sql: cut.sql, next: { before: cut.sql, cuts: cuts.slice(0, i), truncated } };
     }
+    if (cut.confirmed) break;
   }
-  return { sql, next };
+  const { sql, review } = nativeEdit(before, input, truncated || cuts.length > 0);
+  return review ? { sql } : { sql, next: advanceLineBase(baseline, sql) };
 }
 
 // Moving two columns can leave the shortest edit aligned by position.
@@ -349,7 +353,7 @@ export function createSnapshotDesign({ api, state, update, run, denied, validRel
       lineBases.delete(selected);
       lineReviews.delete(selected);
     } else if (!conflicts.has(selected) && lineReviews.has(selected)) {
-      lineBases.set(selected, { before: drafts.get(selected) });
+      lineBases.set(selected, advanceLineBase(lineBases.get(selected), drafts.get(selected), true));
       lineReviews.delete(selected);
     }
     conflicts.delete(selected);

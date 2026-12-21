@@ -134,6 +134,9 @@ and **Compare** continue to use the original generation.
    in a dependent trigger or view. SQLite also uses all columns in a test
    like `(id, name) IN audit`. Write `(id, name) IN (SELECT account_id, actor FROM audit)`
    to preserve the comparison when the column order changes.
+   If the editor cannot recover the original line endings, it pauses saving.
+   Undo the edit or choose **Confirm LF** to accept line feeds for uncertain
+   breaks in this draft. A line break inside a quoted value changes its data.
 3. Choose **Save design** to validate the entire schema in a disposable,
    empty SQLite database. Correct any indicated definition and save again.
    A failed validation keeps your drafts and leaves the saved version intact.

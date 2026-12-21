@@ -395,6 +395,102 @@ test("confirming a changed paste after two cuts keeps other known native breaks"
   assert.equal(writes[0][1].edits[0].sql, pasted);
 });
 
+test("confirming a formatting LF keeps earlier undo steps across edits and reload", async () => {
+  for (const reload of [false, true]) {
+    const { session, actions, server, writes } = await setup();
+    const base = `CREATE TABLE ${table} (a DEFAULT 'X\r\n1', b DEFAULT 'Y\r\n2', c TEXT)`;
+    server.data.document.objects[0].sql = base;
+    await session.openDesign();
+    const draft = base.replace("c TEXT", "c BLOB");
+    const first = draft.replace("X\r\n", "X");
+    const second = first.replace("Y\r\n", "Y");
+    const formatted = second.replace("(a", "(\n  a");
+    for (const sql of [draft, first, second, formatted]) actions.edit(displayed(sql));
+    assert.ok(session.state.design.lineReviews.has(0));
+    actions.resolve(true);
+    assert.equal(session.state.design.lineReviews.size, 0);
+    assert.equal(session.state.design.drafts.get(0), formatted);
+    if (reload) {
+      actions.edit(formatted + " ");
+      const twice = formatted.replace(", c", ",\n  c");
+      actions.edit(twice);
+      assert.ok(session.state.design.lineReviews.has(0));
+      actions.resolve(true);
+      actions.select(2);
+      await actions.load();
+      actions.select(0);
+      actions.edit(formatted + " ");
+      actions.edit(formatted);
+    }
+    for (const sql of [second, first, draft]) actions.edit(displayed(sql));
+    await actions.save();
+    assert.equal(writes[0][1].edits[0].sql, draft);
+  }
+});
+
+test("an older checkpoint cannot overwrite a confirmed LF when another break returns", async () => {
+  const { session, actions, server, writes } = await setup();
+  const base = `CREATE TABLE ${table} (a DEFAULT 'X\r\n1', b DEFAULT 'Y\r\n2', c TEXT)`;
+  server.data.document.objects[0].sql = base;
+  await session.openDesign();
+  const draft = base.replace("c TEXT", "c BLOB");
+  const first = draft.replace("X\r\n", "X");
+  const second = first.replace("Y\r\n", "Y");
+  for (const sql of [draft, first, second]) actions.edit(displayed(sql));
+  actions.edit(second.replace("X1", "X\n1"));
+  assert.ok(session.state.design.lineReviews.has(0));
+  actions.resolve(true);
+  actions.edit(displayed(draft));
+  await actions.save();
+  assert.deepEqual(writes, []);
+  assert.ok(session.state.design.lineReviews.has(0));
+  actions.resolve(true);
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, displayed(draft));
+});
+
+test("undoing an ambiguous deletion after Confirm LF restores the prior draft", async () => {
+  const { session, actions, server, writes } = await setup();
+  const base = `CREATE TABLE ${table} (a DEFAULT 'x\r\nx\rx', c TEXT)`;
+  server.data.document.objects[0].sql = base;
+  await session.openDesign();
+  const draft = base.replace("c TEXT", "c BLOB");
+  actions.edit(displayed(draft));
+  actions.edit(displayed(draft).replace("x\nx\nx", "x\nx"));
+  assert.ok(session.state.design.lineReviews.has(0));
+  actions.resolve(true);
+  assert.equal(session.state.design.lineReviews.size, 0);
+  actions.edit(displayed(draft));
+  await actions.save();
+  assert.equal(writes[0][1].edits[0].sql, draft);
+});
+
+test("confirming one break after undo history overflow leaves older breaks unresolved", async () => {
+  const { session, actions, server, writes } = await setup();
+  const literal = Array.from({ length: 20 }, (_, i) => `p${i}\r\n`).join("");
+  const base = `CREATE TABLE ${table} (a DEFAULT '${literal}', c TEXT)`;
+  server.data.document.objects[0].sql = base;
+  await session.openDesign();
+  const draft = base.replace("c TEXT", "c BLOB");
+  const steps = [draft];
+  actions.edit(displayed(draft));
+  for (let i = 0; i < 20; i++) {
+    steps.push(steps.at(-1).replace("\r\n", ""));
+    actions.edit(displayed(steps.at(-1)));
+  }
+  while (!session.state.design.lineReviews.size && steps.length > 1) {
+    steps.pop();
+    actions.edit(displayed(steps.at(-1)));
+  }
+  assert.ok(steps.length > 1 && session.state.design.lineReviews.has(0));
+  actions.resolve(true);
+  await actions.load();
+  actions.edit(displayed(draft));
+  await actions.save();
+  assert.deepEqual(writes, []);
+  assert.ok(session.state.design.lineReviews.has(0));
+});
+
 test("pasting a cut literal into a different draft position requires a line-ending decision", async () => {
   const { session, actions, server, writes } = await setup();
   const first = "a TEXT DEFAULT 'X\r\n1'";
