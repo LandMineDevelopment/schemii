@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 
+from schemii.common.auth.sessions import WriteSession
 from schemii.common.connections.dependencies import ConnectionDependentResource
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.service import LockedConnection
@@ -30,6 +31,7 @@ from .models import (
     WorkspaceImportSummary,
     WorkspaceMetadataUpdate,
 )
+from .snapshot_design import SnapshotDesignState, validate_design_json
 from .snapshot_models import (
     SnapshotAuthorizer,
     SnapshotLayoutUpdate,
@@ -224,6 +226,46 @@ def validate_snapshot_layout(
         raise SnapshotLayoutError("Positions must refer to saved tables or views")
 
 
+def prepare_snapshot_design(
+    owner_id: str, binding: TargetBinding, expected_revision: int, design_json: str,
+) -> None:
+    if not valid_snapshot_binding(owner_id, binding):
+        raise WorkspaceNotFoundError("Snapshot workspace was not found")
+    if type(expected_revision) is not int or expected_revision < 1:
+        raise ValueError("Invalid snapshot revision")
+    validate_design_json(design_json)
+
+
+def require_snapshot_source(
+    current: SnapshotWorkspaceSummary, binding: TargetBinding, source_fingerprint: str,
+) -> None:
+    if current.binding != binding or current.fingerprint != source_fingerprint:
+        raise WorkspaceNotFoundError("Snapshot workspace was not found")
+
+
+def saved_snapshot_design(
+    workspace: SnapshotWorkspace, design_json: str | None,
+) -> SnapshotDesignState:
+    if design_json is not None:
+        try:
+            validate_design_json(design_json)
+        except ValueError:
+            raise WorkspaceStorageUnavailableError("Invalid saved snapshot design") from None
+    return SnapshotDesignState(workspace, design_json)
+
+
+def snapshot_source_names(
+    current: SnapshotWorkspaceSummary, catalog_json: str,
+) -> set[str]:
+    try:
+        fingerprint, names = catalog_evidence(current.binding, catalog_json)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise WorkspaceStorageUnavailableError("Invalid saved snapshot document") from None
+    if fingerprint != current.fingerprint:
+        raise WorkspaceStorageUnavailableError("Invalid saved snapshot document")
+    return names
+
+
 def snapshot_dependency(provider: str, workspace_id: str, revision: int) -> ConnectionDependentResource:
     # A profile administrator need not have access to the owner's saved source.
     return ConnectionDependentResource(
@@ -303,6 +345,17 @@ class WorkspaceRepository(Protocol):
         self, owner_id: str, workspace_id: str, *, authorize: SnapshotAuthorizer,
     ) -> SnapshotWorkspace: ...
 
+    def get_snapshot_design(
+        self, owner_id: str, workspace_id: str, *,
+        authorize: SnapshotAuthorizer, check: Callable[[], None],
+    ) -> SnapshotDesignState: ...
+
+    def save_snapshot_design(
+        self, owner_id: str, workspace_id: str, *, expected_revision: int,
+        binding: TargetBinding, source_fingerprint: str, design_json: str,
+        session: WriteSession, authorize: SnapshotAuthorizer, check: Callable[[], None],
+    ) -> SnapshotDesignState: ...
+
     def update_snapshot_layout(
         self, owner_id: str, workspace_id: str, request: SnapshotLayoutUpdate, *,
         authorize: SnapshotAuthorizer,
@@ -342,6 +395,7 @@ class InMemoryWorkspaceRepository:
             raise ValueError("workspace limits must be positive")
         self._records: dict[str, dict[str, SchemiiWorkspace]] = {}
         self._snapshots: dict[str, dict[str, SnapshotWorkspace]] = {}
+        self._snapshot_designs: dict[tuple[str, str], str] = {}
         self._lock = threading.RLock()
         self._max_workspaces_per_owner = max_workspaces_per_owner
         self._max_table_positions_per_owner = max_table_positions_per_owner
@@ -684,6 +738,60 @@ class InMemoryWorkspaceRepository:
             authorize(current.binding)
             return current
 
+    def get_snapshot_design(
+        self, owner_id: str, workspace_id: str, *,
+        authorize: SnapshotAuthorizer, check: Callable[[], None],
+    ) -> SnapshotDesignState:
+        check()
+        with self._lock:
+            check()
+            current = self._snapshot(owner_id, workspace_id)
+            authorize(current.binding)
+            check()
+            design_json = self._snapshot_designs.get((owner_id, workspace_id))
+        # Both values are immutable. Validate the captured revision without
+        # holding up unrelated workspace writers while parsing the documents.
+        snapshot_source_names(current, current.catalog_json)
+        check()
+        state = saved_snapshot_design(current, design_json)
+        check()
+        authorize(current.binding)
+        check()
+        return state
+
+    def save_snapshot_design(
+        self, owner_id: str, workspace_id: str, *, expected_revision: int,
+        binding: TargetBinding, source_fingerprint: str, design_json: str,
+        session: WriteSession, authorize: SnapshotAuthorizer, check: Callable[[], None],
+    ) -> SnapshotDesignState:
+        check()
+        prepare_snapshot_design(owner_id, binding, expected_revision, design_json)
+        check()
+        with self._lock:
+            check()
+            current = self._snapshot(owner_id, workspace_id)
+            require_snapshot_source(current, binding, source_fingerprint)
+            authorize(current.binding)
+            check()
+            updated = None
+            if current.revision == expected_revision:
+                snapshot_source_names(current, current.catalog_json)
+                updated = replace(
+                    current, revision=current.revision + 1, updated_at=datetime.now(timezone.utc),
+                )
+                check()
+                authorize(current.binding)
+                check()
+            with session.memory_write(current.binding):
+                check()
+                if updated is None:
+                    raise WorkspaceConflictError(current.revision)
+                self._snapshot_designs[owner_id, workspace_id] = design_json
+                self._snapshots[owner_id][workspace_id] = updated
+        authorize(updated.binding)
+        check()
+        return SnapshotDesignState(updated, design_json)
+
     def update_snapshot_layout(
         self, owner_id: str, workspace_id: str, request: SnapshotLayoutUpdate, *,
         authorize: SnapshotAuthorizer,
@@ -692,7 +800,7 @@ class InMemoryWorkspaceRepository:
         with self._lock:
             current = self._snapshot(owner_id, workspace_id)
             authorize(current.binding)
-            _, names = catalog_evidence(current.binding, current.catalog_json)
+            names = snapshot_source_names(current, current.catalog_json)
             validate_snapshot_layout(current.revision, request, names)
             self._check_position_capacity(owner_id, workspace_id, len(request.tables))
             authorize(current.binding)
@@ -709,6 +817,7 @@ class InMemoryWorkspaceRepository:
             if current.revision != expected_revision:
                 raise WorkspaceConflictError(current.revision)
             del self._snapshots[owner_id][workspace_id]
+            self._snapshot_designs.pop((owner_id, workspace_id), None)
 
     def _profile_snapshots(
         self, owner_id: str, connection_id: str,

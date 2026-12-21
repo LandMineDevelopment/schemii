@@ -132,6 +132,7 @@ class TestNode extends EventTarget {
   setAttribute(key, value) { this.attributes[key] = String(value); }
   removeAttribute(key) { delete this.attributes[key]; }
   get childElementCount() { return this.children.length; }
+  get lastElementChild() { return this.children.at(-1); }
   append(...items) { for (const item of items) this.children.push(...(item.tag === "fragment" ? item.children : [item])); }
   replaceChildren(...items) { this.children = []; this.text = ""; this.append(...items); }
   get textContent() { return this.text + this.children.map(child => child.textContent).join(""); }
@@ -449,6 +450,7 @@ async function dataFixture(t) {
     if (path === root + "/saved_1") return Response.json({ workspace, catalog: data, tables: [] });
     const url = path.slice(root.length);
     requests.push({ path, method: options.method, body: options.body && JSON.parse(options.body), signal: options.signal });
+    if (url.startsWith("/saved_1/design") && state.design) return state.design(requests.at(-1));
     if (options.method === "DELETE") return new Response(null, { status: 204 });
     if (url === "/saved_1/reads") return Response.json({ readId: "read_1", expiresInSeconds: 30 }, { status: 201 });
     if (url.endsWith("/run")) {
@@ -753,3 +755,247 @@ test("a stale read blocks both entry points but preserves the layout and recover
   await settle();
   assert.equal(get("snapshot-sql").value, "");
 });
+
+async function designFixture(t) {
+  const f = await dataFixture(t);
+  const objects = [
+    { ...object, protected: true, table_name: child, warnings: [] },
+    { ...catalog.objects[3], protected: true, sql: 'CREATE TRIGGER "order.detail" AFTER INSERT ON "order.detail" BEGIN SELECT 1; END' },
+    { ...index, protected: true, sql: null },
+  ];
+  f.version = {
+    workspaceId: "saved_1", revision: 4, sourceFingerprint: catalog.fingerprint, saved: false,
+    document: { ...catalog, engine: "sqlite", objects, fingerprint: "design" },
+    eligibility: objects.map(({ sql }, ordinal) => ({
+      ordinal, role: sql ? "definition" : "auxiliary", reason: sql ? null : "automatic_index", editable: Boolean(sql),
+    })),
+    canEdit: true, canExportSql: true, unavailableReason: null,
+  };
+  f.design = request => {
+    if (request.method === "PUT") {
+      for (const edit of request.body.edits) objects.find(item => item.kind === edit.kind).sql = edit.sql;
+      f.version.saved = true;
+      f.index.workspaces[0].revision = ++f.version.revision;
+    }
+    return Response.json(f.version);
+  };
+  f.openDesign = async () => { f.get("snapshot-open-design").click(); await settle(); };
+  f.selectObject = term => {
+    const search = f.get("snapshot-design-table-search");
+    edit(search, term);
+    search.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "Enter" }));
+  };
+  return f;
+}
+
+test("personal design binds shared explorer, keyboard save, query and layout drafts without changing the read-only diagram", async t => {
+  const { get, manager, requests, openDesign, selectObject, version } = await designFixture(t);
+  const card = get("snapshot-cards").children[0];
+  card.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "ArrowRight" }));
+  const left = card.style.left;
+  get("snapshot-query").click();
+  edit(get("snapshot-sql"), "SELECT 'query draft'");
+  get("snapshot-back").click();
+  await openDesign();
+  const editor = get("snapshot-design-editor");
+  assert.equal(get("snapshot-diagram").hidden, true);
+  assert.equal(get("snapshot-data").hidden, true);
+  assert.equal(document.activeElement, get("snapshot-design-title"));
+  assert.equal(editor.readOnly, false);
+  assert.equal(editor.value, object.sql);
+  assert.match(get("snapshot-design-summary").textContent, /Original schema.*Revision 4/);
+  assert.match(get("snapshot-design-metadata").textContent, /STRICT.*Generated · stored.*Foreign key/);
+  assert.equal(get("snapshot-design-metadata").querySelectorAll("script").length, 0);
+  assert.equal(get("snapshot-design-save").disabled, true);
+  const tableSql = object.sql.replace("DEFAULT", "NOT NULL DEFAULT");
+  edit(editor, tableSql);
+  assert.equal(get("snapshot-design-json").disabled, true);
+  assert.equal(get("snapshot-design-sql").disabled, true);
+  selectObject("u");
+  assert.equal(editor.readOnly, true);
+  assert.match(get("snapshot-design-help").textContent, /table constraint/);
+  selectObject("order.detail");
+  assert.equal(editor.value, tableSql);
+  const buttons = get("snapshot-design-table-matches").querySelectorAll("button");
+  assert.match(buttons[0].textContent, /Draft/);
+  // Select the trigger with the same name through the shared delegated click.
+  const matches = get("snapshot-design-table-matches");
+  const event = new Event("click");
+  Object.defineProperty(event, "target", { value: { closest: () => buttons[1] } });
+  matches.dispatchEvent(event);
+  assert.equal(editor.value, version.document.objects[1].sql);
+  const triggerSql = editor.value.replace("SELECT 1", "SELECT 2");
+  edit(editor, triggerSql);
+  get("snapshot-design-next").click();
+  assert.equal(editor.value, tableSql);
+  assert.equal(requests.length, 1);
+  get("snapshot-dialog").dispatchEvent(new Event("cancel", { cancelable: true }));
+  assert.equal(document.activeElement, get("snapshot-open-design"));
+  assert.equal(get("snapshot-design-label").textContent, "Design draft");
+  assert.equal(get("snapshot-query-label").textContent, "Query draft");
+  assert.equal(manager.hasDraft, true);
+  await openDesign();
+  assert.equal(editor.value, tableSql);
+  get("snapshot-design").dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "s", ctrlKey: true }));
+  assert.equal(get("snapshot-close").disabled, true);
+  assert.equal(editor.readOnly, true);
+  await settle();
+  assert.deepEqual(requests[1].body, { expectedRevision: 4, sourceFingerprint: catalog.fingerprint,
+    edits: [{ kind: "table", name: child, sql: tableSql }, { kind: "trigger", name: child, sql: triggerSql }] });
+  assert.match(get("snapshot-design-summary").textContent, /Saved design.*Revision 5/);
+  assert.equal(get("snapshot-design-sql").disabled, false);
+  assert.equal(get("snapshot-design-source").textContent, tableSql);
+  get("snapshot-back").click();
+  assert.equal(get("snapshot-cards").children[0], card);
+  assert.equal(card.style.left, left);
+  assert.equal(get("snapshot-save").disabled, false);
+  assert.equal(get("snapshot-sql").value, "SELECT 'query draft'");
+  assert.equal(get("sql-draft").value, "SELECT postgres_draft");
+});
+
+test("blocked designs explain protection, export JSON without a live mount and use only returned attachment bytes", async t => {
+  const f = await designFixture(t);
+  const { get, index, version } = f;
+  index.enabled = false;
+  index.profiles = [];
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  Object.assign(version, { canEdit: false, canExportSql: false, unavailableReason: "protected_schema" });
+  Object.assign(version.eligibility[0], { editable: false, role: "protected", reason: "virtual_table_uninspected" });
+  await f.openDesign();
+  assert.match(get("snapshot-design-status").textContent, /cannot be recreated safely.*JSON/);
+  assert.match(get("snapshot-design-help").textContent, /virtual table/);
+  assert.equal(get("snapshot-design-editor").readOnly, true);
+  assert.equal(get("snapshot-design-sql").disabled, true);
+  assert.equal(get("snapshot-design-json").disabled, false);
+  const download = t.mock.method(URL, "createObjectURL", () => "blob:design");
+  const release = t.mock.method(URL, "revokeObjectURL", () => {});
+  f.design = () => new Response("native bytes", { headers: { "Content-Disposition": "attachment", "Content-Type": "application/json" } });
+  get("snapshot-design-json").click();
+  await settle();
+  assert.match(f.requests.at(-1).path, /design\/export.json\?expectedRevision=4$/);
+  assert.equal(await download.mock.calls[0].arguments[0].text(), "native bytes");
+  assert.equal(release.mock.callCount(), 1);
+});
+
+test("a locked design identifies the validator's object as text and still allows JSON", async t => {
+  const f = await designFixture(t);
+  const { get, version } = f;
+  version.document.objects[1].name = 'my "<script>"';
+  Object.assign(version, { canEdit: false, canExportSql: false, unavailableReason: "unresolved_dependency", unavailableOrdinal: 1 });
+  await f.openDesign();
+  const status = get("snapshot-design-status");
+  assert.match(status.textContent, /Object 2.*trigger.*<script>.*references.*JSON/);
+  assert.equal(status.querySelectorAll("script").length, 0);
+  assert.match(get("snapshot-design-object").textContent, /2\. trigger/);
+  assert.equal(get("snapshot-design-editor").readOnly, true);
+  assert.equal(get("snapshot-design-json").disabled, false);
+  assert.equal(get("snapshot-design-sql").disabled, true);
+  for (const ordinal of [null, -1, 3, "1"]) {
+    version.unavailableOrdinal = ordinal;
+    get("snapshot-design-reload").click();
+    await settle();
+    assert.doesNotMatch(status.textContent, /Object \d|<script>/);
+    assert.match(status.textContent, /references.*JSON/);
+  }
+});
+
+test("uncertain line endings require a visible choice before keyboard or button save", async t => {
+  const f = await designFixture(t);
+  const { get, version, requests } = f;
+  version.document.objects[0].sql = `CREATE TABLE "order.detail" (a DEFAULT 'same\r\nsame\rsame')`;
+  await f.openDesign();
+  const editor = get("snapshot-design-editor");
+  const initial = editor.value;
+  const draft = initial.replace("same\nsame\nsame", "same\nsame");
+  edit(editor, draft);
+  assert.match(get("snapshot-design-status").textContent, /line endings.*LF/);
+  const accept = get("snapshot-design-keep");
+  assert.equal(accept.hidden, false);
+  assert.match(accept.textContent, /LF/);
+  assert.equal(get("snapshot-design-save").disabled, true);
+  get("snapshot-design").dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "s", ctrlKey: true }));
+  await settle();
+  assert.equal(requests.length, 1);
+  edit(editor, initial);
+  assert.equal(accept.hidden, true);
+  assert.equal(get("snapshot-design-json").disabled, false);
+  edit(editor, draft);
+  accept.click();
+  assert.equal(get("snapshot-design-save").disabled, false);
+  get("snapshot-design-save").click();
+  await settle();
+  assert.equal(requests[1].body.edits[0].sql, draft);
+});
+
+test("definition validation and conflicting reloads leave SQL visible until explicit recovery", async t => {
+  const f = await designFixture(t);
+  const { get, version, manager } = f;
+  const editor = get("snapshot-design-editor");
+  await f.openDesign();
+  edit(editor, "draft");
+  const normal = f.design;
+  f.design = () => Response.json({ error: { code: "definition_identity", details: { ordinal: 0 }, message: "private" } }, { status: 422 });
+  get("snapshot-design-save").click();
+  await settle();
+  assert.match(get("snapshot-design-status").textContent, /original object kind/);
+  assert.doesNotMatch(get("snapshot-design-status").textContent, /private/);
+  assert.equal(editor.attributes["aria-invalid"], "true");
+  assert.equal(editor.value, "draft");
+  f.design = () => Response.json({}, { status: 409 });
+  get("snapshot-design-save").click();
+  await settle();
+  assert.equal(get("snapshot-design-save").disabled, true);
+  f.design = normal;
+  f.index.workspaces[0].revision = ++version.revision;
+  version.saved = true;
+  version.document.objects[0].sql = "remote";
+  get("snapshot-design-reload").click();
+  await settle();
+  assert.equal(editor.value, "draft");
+  assert.equal(get("snapshot-design-reference").open, true);
+  assert.equal(get("snapshot-design-source").textContent, "remote");
+  get("snapshot-design-keep").click();
+  assert.equal(get("snapshot-design-save").disabled, false);
+  get("snapshot-design-reset").click();
+  assert.match(f.confirm.title, /this definition/);
+  f.confirm.callback();
+  assert.equal(editor.value, "remote");
+  assert.equal(manager.hasDraft, false);
+  assert.equal(get("snapshot-design-save").disabled, true);
+});
+
+for (const loss of ["schemii:sessionchange", "schemii:logout", "revocation"]) {
+  test(`${loss} purges definition, explorer, confirmation and concurrent drafts`, async t => {
+    const f = await designFixture(t);
+    const { get, manager } = f;
+    get("snapshot-cards").children[0].dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowRight" }));
+    get("snapshot-query").click();
+    edit(get("snapshot-sql"), "SELECT 'private'");
+    get("snapshot-back").click();
+    await f.openDesign();
+    f.selectObject(child);
+    edit(get("snapshot-design-editor"), "private");
+    get("snapshot-close").click();
+    assert.match(f.confirm.title, /layout, query, and design/);
+    get("confirm-dialog").open = true;
+    get("confirm-message").textContent = f.confirm.message;
+    if (loss === "revocation") {
+      document.hidden = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+      assert.equal(get("snapshot-design").hidden, true);
+      f.index.workspaces = [];
+      document.hidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await settle();
+    } else window.dispatchEvent(new Event(loss));
+    assert.equal(manager.hasDraft, false);
+    assert.equal(get("confirm-dialog").open, false);
+    assert.equal(get("snapshot-design").hidden, true);
+    for (const id of ["sql", "design-editor", "design-table-search"]) assert.equal(get("snapshot-" + id).value, "");
+    for (const id of ["design-object", "design-source", "design-metadata", "design-table-matches", "details", "cards"]) {
+      assert.doesNotMatch(get("snapshot-" + id).textContent, /private|order.detail|CREATE/);
+    }
+    assert.equal(get("sql-draft").value, "SELECT postgres_draft");
+  });
+}

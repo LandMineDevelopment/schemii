@@ -10,7 +10,7 @@ The [September 29 project audit](docs/audits/2026-09-29-project-audit.md) provid
 
 Schemii is a local, self-hosted workbench for PostgreSQL design and analytics, with optional read-only access to [managed SQLite snapshots](docs/sqlite-snapshots.md). Three products share the same installation.
 
-- **Schemii** manages saved PostgreSQL connection profiles, editable schema designs, live catalog inspection, Console queries, and migration review. Its SQLite workspaces let readers inspect a schema, save a diagram layout, browse rows, run a bounded `SELECT` and export results as CSV. SQLite snapshots do not support writes, migrations, models, dashboards or AI.
+- **Schemii** manages saved PostgreSQL connection profiles, editable schema designs, live catalog inspection, Console queries, and migration review. Its SQLite workspaces let readers inspect a schema, save a diagram layout, browse rows, run a bounded `SELECT` and export results as CSV. Readers can also [edit a personal SQLite design](docs/sqlite-snapshots.md#edit-and-export-a-personal-design) and download JSON or creation SQL. The snapshot stays read-only. SQLite migrations, models, dashboards and AI are unavailable.
 - **Schemoo** defines durable semantic models over an explicit saved connection and schema, including relationships, derived fields, and required or optional model scopes.
 - **Schemer** turns a Schemoo model into saved dashboards. Dashboard authors select the model scopes they expose; report users can activate those optional filters, explore streamed results, and drill into contributing rows cached in their browser.
 
@@ -105,7 +105,7 @@ The application API authenticates users and applies role permissions:
 
 - `GET /api/v1/session` returns the authenticated principal. `/login`, `/account`, and `/admin` provide account setup, sign-in, password changes, and role management.
 - `/api/v1/connections` manages personal PostgreSQL profiles and lists role-managed PostgreSQL profiles for the selected product. Only the profile owner can edit or delete one.
-- `/api/v1/admin/schemii-snapshots` manages SQLite registrations. `/api/v1/connections/snapshots` lists granted profiles and `/api/v1/schemii/snapshot-workspaces` manages personal SQLite diagrams.
+- `/api/v1/admin/schemii-snapshots` manages SQLite registrations. `/api/v1/connections/snapshots` lists granted profiles and `/api/v1/schemii/snapshot-workspaces` manages personal SQLite diagrams. Use `/{id}/design` under that last path to read and save a personal design, with `/export.json` and `/export.sql` beneath it for revision-specific downloads.
 - `/api/v1/schemii/workspaces` manages each user's durable local and PostgreSQL-backed designs plus presentation preferences.
 - `POST /api/v1/schemii/workspaces/postgres` opens the user's existing design for one exact saved connection and namespace, or imports it once from a bounded PostgreSQL catalog snapshot when none exists.
 - `PATCH /api/v1/schemii/workspaces/{id}` renames the owner's saved workspace with a revision check, without renaming its PostgreSQL database/schema or changing its saved design.

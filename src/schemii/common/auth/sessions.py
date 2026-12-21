@@ -1,11 +1,18 @@
 """Current session authority and narrowly scoped sign-in transactions."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 from itertools import islice
 from time import time
+from typing import TYPE_CHECKING
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.connections.store import ConnectionNotFoundError
+
+if TYPE_CHECKING:
+    from schemii.common.connections.operations import TargetBinding
+    from .service import AuthService
 
 SESSION_SECONDS = 12 * 60 * 60
 _ACCOUNT = "a.user_id AS id, a.username, a.is_admin, a.disabled, u.display_name"
@@ -48,6 +55,57 @@ def _memory_user(store, token_hash):
         return None
     user = store.state["users"].get(session["user_id"])
     return user if user and not user["disabled"] else None
+
+
+class SessionEndedError(RuntimeError):
+    """The initiating session no longer belongs to an authenticated actor."""
+
+
+class WriteSession:
+    """Request-local session evidence. Never retain the cookie or a cached decision."""
+
+    __slots__ = ("_auth", "_token_hash")
+
+    def __init__(self, auth: "AuthService", token: str | None) -> None:
+        self._auth = auth
+        self._token_hash = _token_hash(token) if token else None
+
+    def require_on_cursor(self, cursor, actor: str, *, pin: bool) -> None:
+        # The writer already holds the account and grant locks. Do not block
+        # logout while the data UPDATE waits. At commit, pin the exact session
+        # and fail closed if a concurrent revocation already owns the row.
+        lock = " FOR SHARE SKIP LOCKED" if pin else ""
+        cursor.execute(
+            """
+            SELECT 1 FROM metadata.auth_sessions
+            WHERE token_hash = %s AND user_id = %s
+              AND expires_at > extract(epoch FROM clock_timestamp())
+            """
+            + lock,
+            (self._token_hash, actor),
+        )
+        if cursor.fetchone() is None:
+            raise SessionEndedError()
+
+    @contextmanager
+    def memory_write(self, binding: "TargetBinding"):
+        """Serialize publication with in-memory logout and grant revocation."""
+        store = self._auth.store
+        if store.factory is not None:
+            raise SessionEndedError()
+        with store.lock:
+            # Only the in-memory authority may be reentered here. Do not look
+            # up the profile under this lock or check out a metadata connection.
+            actor = binding.actor_id
+            grant = self._auth.connection_access(
+                actor, binding.identity.profile_id, binding.product
+            )
+            user = _memory_user(store, self._token_hash)
+            if not user or user["id"] != actor:
+                raise SessionEndedError()
+            if grant is None:
+                raise ConnectionNotFoundError("Managed snapshot was not found")
+            yield
 
 
 def _memory_identity(store, user):
