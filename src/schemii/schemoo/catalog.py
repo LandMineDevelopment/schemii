@@ -62,14 +62,14 @@ class ModelCatalogs:
             if result is not None:
                 access.check_operation(owner, connection_id, inspect, expected=binding)
                 return result
-        with access.use_operation(owner, connection_id, inspect, services.postgres, expected=binding) as target:
+        with access.use_operation(owner, connection_id, inspect, expected=binding) as target:
             database = target.connection.database
             # Grants can change without a profile revision. Managed catalogs
             # always use the privileges from this same live snapshot.
             if managed:
-                live, readable = services.postgres.introspect_readable(target.connection, namespace)
+                live, readable = target.backend.inspect_readable(namespace)
             else:
-                live = services.postgres.introspect(target.connection, namespace)
+                live = target.backend.inspect_catalog(namespace)
                 readable = None
         # Schemoo sources are read-only relations. Keep the existing `tables`
         # response key for API compatibility, but include views and materialized

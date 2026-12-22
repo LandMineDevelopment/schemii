@@ -266,7 +266,7 @@ def roles(request:Request,actor=Depends(admin)):
 
 def _grant_guard(request, budget):
     if budget:
-        return request.app.state.services.connections.snapshot_grant_guard(
+        return request.app.state.services.connections.snapshots.grant_guard(
             deadline=budget.deadline, cancel=budget.cancel,
         )
     return nullcontext()

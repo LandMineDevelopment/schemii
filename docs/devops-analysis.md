@@ -1,5 +1,7 @@
 # CI analysis in PostgreSQL and Schemii
 
+> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+
 Use the same versioned PostgreSQL views in Schemii, its assistant, or `psql`.
 The initial pack for [#280](https://github.com/LandMineDevelopment/schemii/issues/280)
 covers local CI evidence from the [storage](devops-metrics.md) and

@@ -10,10 +10,9 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from schemii.common.connections.operations import (
-    AuthorizedTarget, TargetBinding, TargetChangedError, TargetOperation,
+    AuthorizedSnapshot, AuthorizedTarget, TargetBinding, TargetChangedError, TargetOperation,
 )
 from schemii.common.connections.service import ConnectionService, ProductConnectionAccess
-from schemii.common.postgres import PostgresGateway
 from schemii.common.postgres.adapter import PostgresAdapter
 from schemii.common.postgres.models import (
     PostgresCatalog,
@@ -40,8 +39,10 @@ from .models import (
 LiveRelation = PostgresTable | PostgresView | PostgresMaterializedView
 
 
-def _backend(target: AuthorizedTarget) -> PostgresAdapter:
-    """Expose the operation-bound adapter to source-derived route inspection."""
+def live_backend(target: AuthorizedTarget | AuthorizedSnapshot) -> PostgresAdapter:
+    """Live workspace operations require a live target, even for stored references."""
+    if not isinstance(target, AuthorizedTarget):
+        raise TargetChangedError()
     return target.backend
 
 
@@ -67,7 +68,6 @@ class RelationBrowserService:
         *,
         workspaces: WorkspaceRepository,
         connections: ConnectionService | ProductConnectionAccess,
-        postgres: PostgresGateway,
     ) -> None:
         self._workspaces = workspaces
         self._connections = (
@@ -75,7 +75,6 @@ class RelationBrowserService:
             if isinstance(connections, ConnectionService)
             else connections
         )
-        self._postgres = postgres
 
     @staticmethod
     def _digest(value: Any) -> str:
@@ -135,7 +134,7 @@ class RelationBrowserService:
             )
         with self._connections.use_operation(
             owner_id, workspace.connection_id, TargetOperation.INSPECT_CATALOG,
-            self._postgres, expected=expected,
+            expected=expected,
         ) as target:
             binding = target.binding
             if (
@@ -154,7 +153,7 @@ class RelationBrowserService:
                 raise RelationBrowserError(
                     409, "relation_cursor_stale", "The relation page changed; restart browsing from the first page",
                 )
-            catalog = _backend(target).introspect(workspace.namespace)
+            catalog = live_backend(target).inspect_catalog(workspace.namespace)
             if catalog.database != workspace.database or catalog.namespace != workspace.namespace:
                 raise TargetChangedError()
         return workspace, catalog, binding, scope
@@ -289,14 +288,14 @@ class RelationBrowserService:
         self._check(binding, TargetOperation.INSPECT_CATALOG)
         with self._connections.use_operation(
             owner_id, workspace.connection_id, TargetOperation.BROWSE_ROWS,
-            self._postgres, expected=binding,
+            expected=binding,
         ) as target:
             quote = target.backend.quote_identifier
             statement = (
                 f"SELECT * FROM {quote(workspace.namespace)}.{quote(relation.value.name)} "
                 f"OFFSET {offset} LIMIT {page_size + 1}"
             )
-            results = _backend(target).execute_read(
+            results = live_backend(target).execute_read(
                 workspace.namespace,
                 (statement,),
                 on_started=authorize_read,

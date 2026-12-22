@@ -569,9 +569,9 @@ class AiService:
             raise AiServiceError(409, "ai_permission_changed", "A source changed. Request a fresh catalog.")
         approved = tuple(captured)
         with use_probe(self.connection_access, binding, TargetOperation.INSPECT_CATALOG,
-                       self.services.postgres, check_sources=lambda: check_approved_sources(
+                       check_sources=lambda: check_approved_sources(
                            self.connection_access, actor, approved)) as target:
-            catalog = self.services.postgres.introspect(target.connection, workspace.namespace)
+            catalog = target.backend.inspect_catalog(workspace.namespace)
         return catalog.model_dump(by_alias=True)
 
     def _zen_scope(self, owner: str, workspace_id: str) -> tuple[str, str | None, str | None]:

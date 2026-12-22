@@ -1,5 +1,7 @@
 # Keyboard exposure and Save diagnostics
 
+> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+
 Work for [#131](https://github.com/LandMineDevelopment/schemii/issues/131), part
 of [#123](https://github.com/LandMineDevelopment/schemii/issues/123). The historical
 retry-dependent Save-disabled cause remains unproven. The changes fix a confirmed

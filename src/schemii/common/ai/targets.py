@@ -15,8 +15,8 @@ from schemii.common.connections.operations import (
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.routes import (
     ConnectionNamespaceListResponse,
-    PostgresNamespaceSummary,
     discovery_errors,
+    namespace_result,
 )
 from schemii.common.connections.store import ConnectionNotFoundError
 
@@ -71,7 +71,6 @@ def use_probe(
     access,
     binding: TargetBinding,
     operation: TargetOperation,
-    gateway,
     *,
     check_sources=None,
 ):
@@ -85,7 +84,7 @@ def use_probe(
 
     with discovery_errors():
         with access.use_operation(
-            actor, key, operation, gateway, expected=binding, check_access=check_access
+            actor, key, operation, expected=binding, check_access=check_access
         ) as target:
             check_access()
             yield target
@@ -95,24 +94,15 @@ def use_probe(
 
 
 def list_namespaces(
-    access, binding: TargetBinding, gateway, *, check_sources=None
+    access, binding: TargetBinding, *, check_sources=None
 ) -> ConnectionNamespaceListResponse:
     with use_probe(
         access,
         binding,
         TargetOperation.LIST_NAMESPACES,
-        gateway,
         check_sources=check_sources,
     ) as target:
-        names = target.backend.list_namespaces()
-    return ConnectionNamespaceListResponse(
-        connection_id=binding.identity.profile_id,
-        connection_revision=binding.identity.revision,
-        namespaces=[
-            PostgresNamespaceSummary(name=item.name, system=item.system)
-            for item in names
-        ],
-    )
+        return namespace_result(target)
 
 
 def fingerprint(binding: TargetBinding) -> str:

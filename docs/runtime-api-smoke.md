@@ -65,8 +65,9 @@ and anonymous-denial verification after every attempted login, including failure
 A logout failure fails the smoke; dispose/recover the owned fixture and preserve
 private failure evidence rather than adopting any leftover session.
 
-The synthetic tests in `tests/test_runtime_api_smoke.py` cover protocol,
-ownership, prerequisite rejection and cleanup. For live HTTPS evidence, record
+Keep temporary checks and evidence private.
+
+For live HTTPS evidence, record
 the source identity, origin, command and outcome privately. Backup and restore,
 concurrency pressure, provider operation and browser acceptance require separate
 checks. Consult the [Compose runtime contract](runtime-parity.md) and local CI plan.

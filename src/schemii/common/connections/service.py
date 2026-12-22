@@ -5,9 +5,8 @@ from __future__ import annotations
 import builtins
 import threading
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
-from time import monotonic
 from typing import TYPE_CHECKING, Any, Iterator, Protocol, runtime_checkable
 
 from schemii.common.backends import (
@@ -18,17 +17,15 @@ from schemii.common.backends import (
 )
 from schemii.common.postgres.admission import admission_scope
 from schemii.common.sqlite import reader as snapshot_reads
-from schemii.common.sqlite.snapshots import SnapshotInfo, SnapshotRegistry
+from schemii.common.sqlite.snapshots import SnapshotRegistry
 
 from .dependencies import ConnectionDeletionImpact, ConnectionDependentResource
 from .models import (
-    ManagedSnapshotMetadata,
     ManagedSnapshotProfile,
     PostgresConnectionCreate,
     PostgresConnectionMetadata,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
-    ResolvedManagedSnapshot,
     ResolvedPostgresConnection,
     SCHEMII_CONNECTION_OWNER_ID,
     ownership_for_owner,
@@ -42,16 +39,8 @@ from .operations import (
     require_operation,
 )
 from .policy import AllowAllConnectionTargetPolicy, ConnectionTargetForbiddenError, ConnectionTargetPolicy
-from .snapshots import (
-    authorized_snapshot,
-    available_generations,
-    is_snapshot_id,
-    require_current_file,
-    require_postgres_id,
-    snapshot_binding,
-)
+from .snapshots import ManagedSnapshotService, is_snapshot_id, require_postgres_id
 from .store import (
-    ConnectionConflictError,
     ConnectionInUseError,
     ConnectionMutationGuard,
     WriteCheck,
@@ -63,22 +52,8 @@ from .store import (
 )
 
 if TYPE_CHECKING:
+    from schemii.common.auth.service import AuthService
     from schemii.common.postgres.gateway import PostgresGateway
-
-
-@contextmanager
-def _snapshot_write_lock(lock, budget: snapshot_reads.ReadBudget, wait: float) -> Iterator[None]:
-    """Allow brief handoffs, never queue a snapshot writer behind long target work."""
-    budget.check()
-    remaining = max(0.0, budget.deadline - monotonic())
-    if not lock.acquire(timeout=min(wait, remaining)):
-        budget.check()
-        raise snapshot_reads.SnapshotReadError("snapshot_busy")
-    try:
-        budget.check()
-        yield
-    finally:
-        lock.release()
 
 
 class ConnectionDependencyProvider(Protocol):
@@ -121,6 +96,7 @@ class ConnectionService:
         repository: ConnectionRepository,
         dependency_providers: tuple[ConnectionDependencyProvider, ...],
         *,
+        postgres: PostgresGateway,
         target_policy: ConnectionTargetPolicy | None = None,
         snapshot_registry: SnapshotRegistry | None = None,
     ) -> None:
@@ -128,24 +104,25 @@ class ConnectionService:
         from schemii.common.postgres.adapter import PostgresAdapter
 
         factories: dict[str, type[TargetBackend]] = {"postgresql": PostgresAdapter}
-        self._snapshot_registry = snapshot_registry
-        self._snapshot_reader = None
+        self._postgres = postgres
+        snapshot_store = repository if isinstance(repository, ManagedSnapshotRepository) else None
         if snapshot_registry is not None:
             from schemii.common.sqlite.adapter import SQLiteAdapter
 
-            if not isinstance(snapshot_registry, SnapshotRegistry) or not isinstance(
-                repository, ManagedSnapshotRepository
-            ):
+            if not isinstance(snapshot_registry, SnapshotRegistry) or snapshot_store is None:
                 raise BackendUnavailableError()
-            self._snapshot_reader = snapshot_reads.SnapshotReader(snapshot_registry)
             factories["sqlite"] = SQLiteAdapter
         self.backends = BackendRegistry(factories)
         self._repository = repository
         self._dependency_providers = dependency_providers
         self._target_policy = target_policy or AllowAllConnectionTargetPolicy()
         self._locks = tuple(threading.RLock() for _ in range(64))
-        self._snapshot_grants = threading.RLock()
-        self._auth: Any | None = None
+        self._auth: AuthService | None = None
+        self.snapshots = ManagedSnapshotService(
+            repository=snapshot_store, registry=snapshot_registry, backends=self.backends,
+            authority=lambda: self._auth, require_admin=self._require_admin,
+            lock_for=self._lock_for, require_unused=self._require_unused,
+        )
         if isinstance(repository, ConnectionMutationGuardRegistrar):
             repository.set_mutation_guard(self._transactional_guard())
 
@@ -156,7 +133,7 @@ class ConnectionService:
             if current.dependency_name != provider.dependency_name
         ) + (provider,)
 
-    def set_authority(self, auth: Any) -> None:
+    def set_authority(self, auth: AuthService) -> None:
         """Install the account authority after the application is assembled."""
         self._auth = auth
 
@@ -231,125 +208,6 @@ class ConnectionService:
                 "Administrator access required", code="target_operation_forbidden",
             )
 
-    @contextmanager
-    def _snapshot_writer(
-        self, actor_id: str, budget: snapshot_reads.ReadBudget,
-    ) -> Iterator[WriteCheck]:
-        self._require_admin(actor_id)
-        budget.check()
-        with ExitStack() as locks:
-            def authorize(cursor: Any | None) -> None:
-                budget.check()
-                # Acquire in repository -> account order. PostgreSQL holds the
-                # membership through commit. In memory, hold it through publication.
-                if cursor is None and self._auth is not None:
-                    locks.enter_context(_snapshot_write_lock(self._auth.store.lock, budget, wait=0.25))
-                self._require_admin(actor_id, cursor=cursor)
-
-            yield authorize
-
-    def _snapshot_store(self) -> ManagedSnapshotRepository:
-        if not isinstance(self._repository, ManagedSnapshotRepository):
-            raise BackendUnavailableError()
-        return self._repository
-
-    def _registry(self) -> SnapshotRegistry:
-        if self._snapshot_registry is None:
-            raise BackendUnavailableError()
-        return self._snapshot_registry
-
-    def list_available_snapshots(
-        self, actor_id: str, *,
-        deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
-    ) -> tuple[SnapshotInfo, ...]:
-        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
-        self._require_admin(actor_id)
-        available = self._registry().list_snapshots(deadline=budget.deadline, check=budget.check)
-        self._require_admin(actor_id)
-        budget.check()
-        return available
-
-    def refresh_snapshots(self, actor_id: str) -> None:
-        self._require_admin(actor_id)
-        self._registry().refresh()
-
-    def list_managed_snapshots(
-        self, actor_id: str, *,
-        deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
-    ) -> builtins.list[ManagedSnapshotProfile]:
-        """Retired registrations remain visible to the administrator for removal."""
-        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
-        self._require_admin(actor_id)
-        budget.check()
-        profiles = self._snapshot_store().list_snapshots()
-        budget.check()
-        self._require_admin(actor_id)
-        budget.check()
-        return profiles
-
-    def register_snapshot(
-        self, actor_id: str, snapshot_id: str, generation: int,
-        *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
-    ) -> ManagedSnapshotProfile:
-        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
-        self._require_admin(actor_id)
-        registry = self._registry()
-        with budget.admit(actor_id, snapshot_id):
-            info = registry.validate(
-                snapshot_id, generation, deadline=budget.deadline, check=budget.check,
-            )
-            budget.check()
-            digest = registry.fingerprint(
-                snapshot_id, generation, deadline=budget.deadline, check=budget.check,
-            )
-        request = ManagedSnapshotMetadata(
-            backend="sqlite", profile_version=1, name=info.label,
-            snapshot_id=info.snapshot_id, generation=info.generation,
-        )
-        with self._snapshot_writer(actor_id, budget) as authorize:
-            return self._snapshot_store().create_snapshot(
-                request, sha256=digest, check=budget.check, authorize=authorize,
-            )
-
-    @contextmanager
-    def snapshot_grant_guard(
-        self, *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
-    ) -> Iterator[snapshot_reads.ReadBudget]:
-        """Serialize snapshot assignment (validation through write) with deletion.
-
-        Take this before any profile or account lock. Durable stores still use
-        their own transaction guards and foreign keys across processes.
-        """
-        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
-        with _snapshot_write_lock(self._snapshot_grants, budget, wait=0.5):
-            yield budget
-
-    def delete_snapshot(
-        self, actor_id: str, connection_id: str, expected_revision: int,
-        *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
-    ) -> None:
-        """Delete metadata only. Never require access to a retired source file."""
-        with (
-            self.snapshot_grant_guard(deadline=deadline, cancel=cancel) as budget,
-            # Release the global guard before unrelated waiters exhaust their handoff.
-            _snapshot_write_lock(
-                self._lock_for(SCHEMII_CONNECTION_OWNER_ID, connection_id), budget, wait=0.25,
-            ),
-        ):
-            self._require_admin(actor_id)
-            budget.check()
-            store = self._snapshot_store()
-            profile = store.get_snapshot(connection_id)
-            budget.check()
-            if profile.revision != expected_revision:
-                raise ConnectionConflictError(profile.revision)
-            self._require_unused(SCHEMII_CONNECTION_OWNER_ID, connection_id)
-            budget.check()
-            with self._snapshot_writer(actor_id, budget) as authorize:
-                store.delete_snapshot(
-                    connection_id, expected_revision, check=budget.check, authorize=authorize,
-                )
-
     def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile:
         require_postgres_id(connection_id)
         return self._repository.get(owner_id, connection_id)
@@ -390,7 +248,6 @@ class ConnectionService:
         self,
         check: Callable[[], TargetBinding],
         operation: TargetOperation,
-        gateway: PostgresGateway,
     ) -> Iterator[AuthorizedTarget]:
         """Bind work with a path-specific authorization check, e.g. a report.
 
@@ -413,7 +270,7 @@ class ConnectionService:
                 selected.product, operation, adapter.operations,
                 managed=resolved.ownership == "schemii",
             )
-            backend = self.backends.resolve(resolved, gateway)
+            backend = self.backends.resolve(resolved, self._postgres)
             if not isinstance(backend, PostgresAdapter):
                 raise BackendUnavailableError()
             if backend.identity != identity:
@@ -435,13 +292,7 @@ class ConnectionService:
     ) -> TargetBinding:
         """Provisioners can grant or test a pool login without product access."""
         if is_snapshot_id(connection_id):
-            if operation is TargetOperation.ASSIGN_ROLE:
-                with self._use_snapshot(
-                    actor_id, "admin", connection_id, operation, deadline=deadline, cancel=cancel,
-                ) as snapshot:
-                    snapshot.backend.validate_grant()
-                    return snapshot.binding
-            return self._check_snapshot(
+            return self.snapshots.check_operation(
                 actor_id, "admin", connection_id, operation, deadline=deadline, cancel=cancel,
             )
         self._require_admin(actor_id)
@@ -454,102 +305,14 @@ class ConnectionService:
             raise ConnectionNotFoundError("PostgreSQL connection was not found")
         return self.check_profile_operation(actor_id, "admin", profile, operation)
 
-    def _authorize_snapshot(self, actor_id: str, product: str, connection_id: str) -> None:
-        if product == "admin":
-            self._require_admin(actor_id)
-            return
-        auth = self._auth
-        if product == "schemii" and auth is not None and auth.enabled:
-            # This lookup requires an enabled account, product access and
-            # allow_authoring on the same role. No personal-owner fallback.
-            grant = auth.connection_access(actor_id, connection_id, product)
-            if (
-                grant is not None
-                and grant["owner_id"] == SCHEMII_CONNECTION_OWNER_ID
-                and grant["connection_id"] == connection_id
-            ):
-                return
-        raise ConnectionNotFoundError("Managed snapshot was not found")
-
-    def _select_snapshot(
-        self, actor_id: str, product: str, connection_id: str, operation: TargetOperation,
-        expected: TargetBinding | None,
-    ) -> tuple[TargetBinding, ResolvedManagedSnapshot]:
-        # Snapshot resolution reads only immutable metadata. Do not query the
-        # same row twice or route through a PostgreSQL credential lookup.
-        resolved = self._snapshot_store().resolve_snapshot(connection_id)
-        adapter = self.backends.for_target(resolved)
-        if type(resolved) is not ResolvedManagedSnapshot or resolved.id != connection_id:
-            raise ConnectionNotFoundError("Managed snapshot was not found")
-        require_operation(product, operation, adapter.operations, managed=True)
-        binding = TargetBinding(actor_id, product, adapter.identity_for(resolved))
-        if expected is not None:
-            expected.require_current(binding)
-        return binding, resolved
-
-    def _check_snapshot(
-        self, actor_id: str, product: str, connection_id: str, operation: TargetOperation,
-        expected: TargetBinding | None = None,
-        *, deadline: float | None, cancel: snapshot_reads.ReadCancellation | None,
-    ) -> TargetBinding:
-        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
-        self._authorize_snapshot(actor_id, product, connection_id)
-        budget.check()
-        binding, target = self._select_snapshot(
-            actor_id, product, connection_id, operation, expected,
-        )
-        require_current_file(self._registry(), target, actor_id, budget)
-        self._authorize_snapshot(actor_id, product, connection_id)
-        budget.check()
-        return binding
-
-    @contextmanager
-    def _use_snapshot(
-        self, actor_id: str, product: str, connection_id: str, operation: TargetOperation,
-        expected: TargetBinding | None = None,
-        *, deadline: float | None, cancel: snapshot_reads.ReadCancellation | None,
-        check_access: Callable[[], None] | None = None,
-    ) -> Iterator[AuthorizedSnapshot]:
-        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
-
-        def select() -> tuple[TargetBinding, ResolvedManagedSnapshot]:
-            budget.check()
-            result = self._select_snapshot(actor_id, product, connection_id, operation, expected)
-            if check_access is not None:
-                budget.check()
-                check_access()
-            # The metadata read itself can outlive a grant. Check it last,
-            # including on the reader's final call immediately before delivery.
-            budget.check()
-            self._authorize_snapshot(actor_id, product, connection_id)
-            budget.check()
-            return result
-
-        self._authorize_snapshot(actor_id, product, connection_id)
-        budget.check()
-        lock = self._lock_for(SCHEMII_CONNECTION_OWNER_ID, connection_id)
-        # Another target on the same stripe can hold this lock indefinitely.
-        # Discovery must not queue behind it or outlive its worker budget.
-        if not lock.acquire(blocking=False):
-            raise snapshot_reads.SnapshotReadError("snapshot_busy")
-        try:
-            if self._snapshot_reader is None:
-                raise BackendUnavailableError()
-            with authorized_snapshot(
-                self.backends, self._registry(), self._snapshot_reader, operation, select, budget,
-            ) as snapshot:
-                yield snapshot
-        finally:
-            lock.release()
-
     @contextmanager
     def use_managed_test(
-        self, actor_id: str, connection_id: str, gateway: PostgresGateway,
+        self, actor_id: str, connection_id: str,
         *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
     ) -> Iterator[AuthorizedTarget | AuthorizedSnapshot]:
         operation = TargetOperation.TEST_CONNECTION
         if is_snapshot_id(connection_id):
-            with self._use_snapshot(
+            with self.snapshots.use_operation(
                 actor_id, "admin", connection_id, operation, deadline=deadline, cancel=cancel,
             ) as snapshot:
                 yield snapshot
@@ -557,7 +320,6 @@ class ConnectionService:
         with self.use_checked_operation(
             lambda: self.check_managed_operation(actor_id, connection_id, operation),
             operation,
-            gateway,
         ) as target:
             yield target
 
@@ -698,6 +460,12 @@ class ProductConnectionAccess:
         self.product = product
 
     @property
+    def snapshots(self) -> ManagedSnapshotService:
+        if self.product != "schemii":
+            raise ConnectionNotFoundError("Managed snapshot was not found")
+        return self._connections.snapshots
+
+    @property
     def requires_account(self) -> bool:
         auth = self._connections._auth
         return auth is not None and auth.enabled
@@ -782,7 +550,7 @@ class ProductConnectionAccess:
                 raise TargetChangedError()
             profile = self._locked_profile(actor_id, connection_id, locked)
         elif is_snapshot_id(connection_id):
-            return self._connections._check_snapshot(
+            return self.snapshots.check_operation(
                 actor_id, self.product, connection_id, operation, expected,
                 deadline=deadline, cancel=cancel,
             )
@@ -795,7 +563,7 @@ class ProductConnectionAccess:
     @contextmanager
     def use_operation(
         self, actor_id: str, connection_id: str, operation: TargetOperation,
-        gateway: PostgresGateway, *, expected: TargetBinding | None = None,
+        *, expected: TargetBinding | None = None,
         deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
         check_access: Callable[[], None] | None = None,
     ) -> Iterator[AuthorizedTarget | AuthorizedSnapshot]:
@@ -805,7 +573,7 @@ class ProductConnectionAccess:
         Recheck retained results separately via check_operation.
         """
         if is_snapshot_id(connection_id):
-            with self._connections._use_snapshot(
+            with self.snapshots.use_operation(
                 actor_id, self.product, connection_id, operation, expected,
                 deadline=deadline, cancel=cancel, check_access=check_access,
             ) as snapshot:
@@ -818,79 +586,12 @@ class ProductConnectionAccess:
                 check_access()
             return binding
 
-        with self._connections.use_checked_operation(check, operation, gateway) as target:
+        with self._connections.use_checked_operation(check, operation) as target:
             yield target
 
     def list(self, actor_id: str) -> list[PostgresConnectionProfile]:
         auth = self._authority(actor_id)
         return self._listed_profiles(actor_id, auth, self._connections._repository)
-
-    def list_snapshots(
-        self, actor_id: str, *,
-        deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
-    ) -> builtins.list[ManagedSnapshotProfile]:
-        """Granted metadata only. An inventory item never authorizes execution."""
-        budget = snapshot_reads.ReadBudget.start(deadline, cancel)
-        auth = self._connections._auth
-        if (
-            self.product != "schemii" or auth is None or not auth.enabled
-            or self._connections._snapshot_registry is None
-        ):
-            return []
-        profiles = self._connections._snapshot_store().list_snapshots()
-        budget.check()
-        visible = auth.authorized_connection_ids(actor_id, self.product)
-        budget.check()
-        return [profile for profile in profiles if profile.id in visible]
-
-    def snapshot_workspace_inventory(
-        self, actor_id: str,
-    ) -> tuple[bool, builtins.list[ManagedSnapshotProfile], set[TargetBinding]]:
-        """Separate live picker entries from grants that still cover saved work."""
-        auth = self._connections._auth
-        if self.product != "schemii" or auth is None or not auth.enabled:
-            raise ConnectionNotFoundError("Managed snapshot was not found")
-        registry = self._connections._snapshot_registry
-        if registry is None:
-            profiles = self._connections._snapshot_store().list_snapshots()
-            live: set[tuple[str, int]] = set()
-        else:
-            # Do not touch the mount for accounts without a snapshot grant.
-            profiles = self.list_snapshots(actor_id)
-            if not profiles:
-                return True, [], set()
-            live = available_generations(registry)
-        # Recheck the whole owner index after waiting for the registry.
-        visible = auth.authorized_connection_ids(actor_id, self.product)
-        granted = [profile for profile in profiles if profile.id in visible]
-        return (
-            registry is not None,
-            [p for p in granted if (p.snapshot_id, p.generation) in live],
-            {snapshot_binding(actor_id, p) for p in granted},
-        )
-
-    def snapshot_workspace_profile(
-        self, actor_id: str, connection_id: str, *, expected: TargetBinding | None = None,
-    ) -> tuple[TargetBinding, str]:
-        """Authorize saved metadata only. New selections require live support.
-
-        The caller supplies the signed-in actor separately from the saved
-        binding. This cannot authorize a file read or return a credential.
-        """
-        if self.product != "schemii" or not is_snapshot_id(connection_id):
-            raise ConnectionNotFoundError("Managed snapshot was not found")
-        service = self._connections
-        service._authorize_snapshot(actor_id, self.product, connection_id)
-        if expected is None:
-            service._registry()
-        profile = service._snapshot_store().get_snapshot(connection_id)
-        service._authorize_snapshot(actor_id, self.product, connection_id)
-        binding = snapshot_binding(actor_id, profile)
-        if profile.id != connection_id:
-            raise TargetChangedError()
-        if expected is not None:
-            expected.require_current(binding)
-        return binding, profile.name
 
     def list_from_snapshot(
         self, actor_id: str, authority: Any, metadata: ConnectionMetadataSnapshot,

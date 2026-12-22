@@ -85,14 +85,9 @@ partial or related delivery. Keep titles and descriptions aligned with the final
 scope. Draft PRs clearly identify missing work. Subagent completion and process
 exit zero are not acceptance.
 
-The coordinator inspects `./ci.sh --selected --plan --base origin/main` and schedules only
-missing applicable checks. Follow the local evidence reuse policy: reconcile
-original source, base, policy, inventory and receipts to the current PR head.
-Keep failed attempts and blocked or pending layers visible. Feedback with pending
-acceptance is incomplete. Do not dispatch Actions or repeat suites just because a
-webhook, handoff, review or merge occurred. Instruction-only edits need link/TOML,
-assignment/configuration and diff verification; they do not establish application
-acceptance or require an application rebuild.
+Inspect `./ci.sh --plan` and the [targeted verification guide](testing-feedback.md).
+Run a quick check and record the changed workflow, result and any gaps on the
+current head. Reuse relevant evidence across handoffs. GitHub Actions is disabled.
 
 The independent reviewer inspects actual current-head changes and original
 evidence, reporting inspected evidence separately from executed checks. Reproduce

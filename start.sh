@@ -829,7 +829,7 @@ fi
 
 if [[ "$SCHEMII_LAUNCH_ACTION" == "test-ai-metadata" ]]; then
   printf 'Verifying AI authority records against local PostgreSQL with an isolated test owner...\n'
-  exec docker "${compose_args[@]}" exec -T schemii python - < "$ROOT_DIR/tests/integration/ai_operation_contract.py"
+  exec docker "${compose_args[@]}" exec -T schemii python - < "$ROOT_DIR/dev/ai_operation_contract.py"
 fi
 
 # Bind each newly built image to its source; content hashes also cover dirty builds.

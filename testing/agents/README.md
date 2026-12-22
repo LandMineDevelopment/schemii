@@ -189,16 +189,10 @@ Workers report progress and findings to the coordinator. Independent review and
 applicable current-head acceptance precede a coordinator's guarded merge; webhook
 delivery and worker completion are not acceptance.
 
-Follow the [shared testing and verification reuse policy](../../AGENTS.md).
-The coordinator owns acceptance scheduling; each assignment names focused checks
-and records their source, command, scope, outcome and evidence. Developers use the
-[change planner and feedback inventory](../../docs/testing-feedback.md). Reviewers
-inspect actual existing evidence independently and reproduce material gaps instead
-of repeating a complete suite by default. New threads, handoffs and merge delivery
-do not justify duplicate local suites. GitHub Actions is disabled; inspect the
-private acceptance receipts from `./ci.sh --selected` or `./ci.sh --full`
-against the current PR head. Bare `./ci.sh` and `./ci.sh --feedback` run offline
-smoke checks with acceptance pending. Manual scenario/fixture ownership gates still apply.
+Follow the [quick verification guide](../../docs/testing-feedback.md).
+Assign a narrow example and record the source, command, scope and result.
+Review existing evidence and reproduce only a specific gap. Keep verification
+under three minutes. Manual scenario and fixture ownership rules still apply.
 
 Prepare a developer's linked Git worktree and task branch before dispatch. Read
 the existing changes and assign narrow files; never switch another chat's checkout

@@ -7,8 +7,7 @@
     "#common/*": "./src/schemii/common/web/assets/*"
   },
   "scripts": {
-    "test": "node scripts/ci/node-tests.mjs",
-    "test:e2e": "playwright test"
+    "test": "./ci.sh"
   },
   "engines": {
     "node": ">=20"

@@ -91,7 +91,6 @@ def _service(
         principal.user_id,
         services.workspaces,
         services.connections.for_product("schemii"),
-        services.postgres,
     )
 
 

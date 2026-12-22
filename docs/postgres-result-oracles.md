@@ -1,5 +1,7 @@
 # PostgreSQL result acceptance, issue #130
 
+> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+
 On 2026-09-29, `audit/postgres-oracles` ran the portable value oracles against
 **PostgreSQL 18.6**, using the existing `postgres_metadata` integration fixture.
 The test database belonged to a new task-owned host cluster. It listened only

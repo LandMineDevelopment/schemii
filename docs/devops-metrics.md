@@ -1,5 +1,7 @@
 # PostgreSQL DevOps storage v1
 
+> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+
 This is the storage foundation for [#278](https://github.com/LandMineDevelopment/schemii/issues/278),
 part of [#277](https://github.com/LandMineDevelopment/schemii/issues/277). It installs
 five ordinary domain tables and five named reader datasets. It does not run CI,

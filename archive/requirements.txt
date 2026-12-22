@@ -1,3 +1,0 @@
-psycopg[binary]==3.3.4
-sqlglot==28.10.1
-tzdata==2025.2; platform_system == "Windows"

@@ -1,5 +1,7 @@
 # Measured whole-file browser scheduling
 
+> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+
 ## Current topology and projected opportunity
 
 Full and E2E acceptance use six independently launched application stacks per
