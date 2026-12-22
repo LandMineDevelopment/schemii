@@ -150,7 +150,7 @@ export function createDesignImpactController({
       const impact = await api.getDesignDeletionImpact(workspaceId, objectId);
       if (bindings.signal.aborted || state.activeWorkspace?.id !== workspaceId || !state.design) return null;
       if (impact.designRevision !== state.design.revision) {
-        await loadActiveDesign({ clearConflictOnSuccess: true });
+        await loadActiveDesign();
         throw new Error("The design changed while deletion dependencies were being checked. Review the refreshed design and try again.");
       }
       if (impact.blocked) {
