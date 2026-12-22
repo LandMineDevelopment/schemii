@@ -115,16 +115,19 @@ class AuthStore:
                     for user_id in set(role['user_ids']) - set(previous['user_ids'] if previous else []):
                         cursor.execute('INSERT INTO metadata.auth_user_roles(user_id,role_id) VALUES(%s,%s)',(user_id,role['id']))
                     for key, table, columns in [
-                        ('connections','auth_role_connections',('connection_id','owner_id','allow_authoring')),
+                        ('connections','auth_role_connections',('connection_id','owner_id','allow_authoring','allow_row_updates')),
                         ('dashboards','auth_role_dashboards',('dashboard_id','owner_id','connection_id','connection_owner_id','can_export','can_drill')),
                     ]:
                         if previous and role[key] == previous[key]:
                             continue
                         cursor.execute('DELETE FROM metadata.'+table+' WHERE role_id=%s',(role['id'],))
-                        placeholders=','.join(['%s']*(len(columns)+1))
+                        names = ','.join(('role_id', *columns))
+                        placeholders = ','.join(['%s'] * (len(columns) + 1))
                         for grant in role[key]:
-                            cursor.execute('INSERT INTO metadata.'+table+' VALUES('+placeholders+')',
-                                           (role['id'],*[grant[column] for column in columns]))
+                            cursor.execute(
+                                f'INSERT INTO metadata.{table} ({names}) VALUES ({placeholders})',
+                                (role['id'], *(grant[column] for column in columns)),
+                            )
                 for audit in state['audit']:
                     cursor.execute('INSERT INTO metadata.auth_audit(actor_id,action,target_id) VALUES(%s,%s,%s)',audit)
                 # The identity writer still owns the advisory lock here. The

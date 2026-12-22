@@ -97,7 +97,7 @@ def _index_order(index: SQLiteIndex, columns: tuple[SQLiteColumn, ...]) -> str:
     return ", ".join(terms)
 
 
-def _orders(catalog: SQLiteCatalog, table: SQLiteObject) -> Iterator[str]:
+def _indexes(catalog: SQLiteCatalog, table: SQLiteObject) -> tuple[SQLiteIndex, ...]:
     by_name = {
         obj.name: obj.index
         for obj in catalog.objects
@@ -111,7 +111,11 @@ def _orders(catalog: SQLiteCatalog, table: SQLiteObject) -> Iterator[str]:
         for seq, name in enumerate(names)
     ):
         raise SnapshotReadError("snapshot_denied")
-    indexes = by_name.values()
+    return tuple(by_name.values())
+
+
+def rowid_key(catalog: SQLiteCatalog, table: SQLiteObject) -> str | None:
+    indexes = _indexes(catalog, table)
     columns = table.columns or ()
     # An INTEGER PRIMARY KEY that aliases rowid has no PK index. In particular,
     # inline INTEGER PRIMARY KEY DESC *does* have one and can admit NULLs.
@@ -125,7 +129,16 @@ def _orders(catalog: SQLiteCatalog, table: SQLiteObject) -> Iterator[str]:
                 column.primary_key_position == 1
                 and _fold(column.declared_type) == "INTEGER"
             ):
-                yield _quote(column.name) + " ASC"
+                return column.name
+    return None
+
+
+def _orders(catalog: SQLiteCatalog, table: SQLiteObject) -> Iterator[str]:
+    key = rowid_key(catalog, table)
+    if key is not None:
+        yield _quote(key) + " ASC"
+    indexes = _indexes(catalog, table)
+    columns = table.columns or ()
     for index in sorted(indexes, key=lambda item: (item.origin != "pk", item.seq)):
         order = _index_order(index, columns)
         if order:

@@ -186,6 +186,9 @@ def _execution(
     scope: Scope,
     cancel: ReadCancellation,
     deadline: float,
+    *,
+    preview: Callable[[Row], Row] | None = None,
+    update: tuple[str, frozenset[str]] | None = None,
 ) -> Iterator[_Query]:
     import sqlite3
 
@@ -206,7 +209,7 @@ def _execution(
     def query(sql: str, parameters: Row) -> ReadResult:
         nonlocal rows_left, remaining
         cancel._check(deadline)
-        if scope is Scope.READ:
+        if scope in (Scope.READ, Scope.PREVIEW):
             policy.check_plan(connection, sql, parameters)
         cancel._check(deadline)
         with closing(connection.execute(sql, parameters)) as cursor:
@@ -219,6 +222,8 @@ def _execution(
             rows: list[Row] = []
             for row in cursor:
                 cancel._check(deadline)
+                if preview is not None:
+                    row = preview(row)
                 remaining -= sum(map(policy.size, row))
                 rows_left -= 1
                 if rows_left < 0 or remaining < 0:
@@ -231,7 +236,7 @@ def _execution(
         cancel._check(deadline)
         try:
             connection.set_progress_handler(progress, interval)
-            policy.install(connection, scope)
+            policy.install(connection, scope, update)
         except sqlite3.Error:
             cancel._check(deadline)
             if steps >= _MAX_STEPS:

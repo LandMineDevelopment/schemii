@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import os
 from pathlib import Path
 from threading import RLock
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from schemii.common.backends import (
     BackendRegistry,
@@ -24,10 +24,12 @@ from .models import (
     SCHEMII_CONNECTION_OWNER_ID,
     ManagedSnapshotMetadata,
     ManagedSnapshotProfile,
+    ManagedWorkingProfile,
     ResolvedManagedSnapshot,
+    is_sqlite_id,
 )
 from .operations import AuthorizedSnapshot, TargetBinding, TargetChangedError, require_operation
-from .store import ConnectionConflictError, ConnectionNotFoundError, ManagedSnapshotRepository, WriteCheck
+from .store import ConnectionConflictError, ConnectionNotFoundError, ManagedSQLiteRepository, WriteCheck
 
 if TYPE_CHECKING:
     from schemii.common.auth.service import AuthService
@@ -49,7 +51,7 @@ def is_snapshot_id(connection_id: str) -> bool:
 
 
 def require_postgres_id(connection_id: str) -> None:
-    if is_snapshot_id(connection_id):
+    if is_sqlite_id(connection_id):
         raise ConnectionNotFoundError("PostgreSQL connection was not found")
 
 
@@ -104,27 +106,22 @@ def _timed_lock(lock: RLock, budget: reader.ReadBudget, wait: float) -> Iterator
 
 
 @dataclass(repr=False)
-class ManagedSnapshotService:
+class ManagedSQLiteService:
     """Shared registrations and grants can outlive the optional SQLite mount."""
 
-    repository: ManagedSnapshotRepository | None
-    registry: SnapshotRegistry | None
+    repository: ManagedSQLiteRepository | None
+    working: ClassVar[bool]
     backends: BackendRegistry
     authority: Callable[[], AuthService | None]
     require_admin: Callable[..., None]
     lock_for: Callable[[str, str], RLock]
     require_unused: Callable[[str, str], None]
-    _grants: RLock = field(default_factory=RLock, init=False)
+    grants: RLock
 
-    def _store(self) -> ManagedSnapshotRepository:
+    def _store(self) -> ManagedSQLiteRepository:
         if self.repository is None:
             raise BackendUnavailableError()
         return self.repository
-
-    def _live_registry(self) -> SnapshotRegistry:
-        if self.registry is None:
-            raise BackendUnavailableError()
-        return self.registry
 
     @contextmanager
     def _writer(self, actor_id: str, budget: reader.ReadBudget) -> Iterator[WriteCheck]:
@@ -142,6 +139,71 @@ class ManagedSnapshotService:
 
             yield authorize
 
+    def list_registered(
+        self, actor_id: str, *,
+        deadline: float | None = None, cancel: reader.ReadCancellation | None = None,
+    ) -> list[ManagedSnapshotProfile] | list[ManagedWorkingProfile]:
+        """Retired registrations remain visible to the administrator for removal."""
+        budget = reader.ReadBudget.start(deadline, cancel)
+        self.require_admin(actor_id)
+        budget.check()
+        store = self._store()
+        profiles = store.list_working() if self.working else store.list_snapshots()
+        budget.check()
+        self.require_admin(actor_id)
+        budget.check()
+        return profiles
+
+    @contextmanager
+    def grant_guard(
+        self, *, deadline: float | None = None, cancel: reader.ReadCancellation | None = None,
+    ) -> Iterator[reader.ReadBudget]:
+        """Serialize SQLite assignment (validation through write) with deletion.
+
+        Take this before any profile or account lock. Durable stores still use
+        their own transaction guards and foreign keys across processes.
+        """
+        budget = reader.ReadBudget.start(deadline, cancel)
+        with _timed_lock(self.grants, budget, wait=0.5):
+            yield budget
+
+    def delete(
+        self, actor_id: str, connection_id: str, expected_revision: int,
+        *, deadline: float | None = None, cancel: reader.ReadCancellation | None = None,
+    ) -> None:
+        """Delete metadata only. Never require access to a retired source file."""
+        with (
+            self.grant_guard(deadline=deadline, cancel=cancel) as budget,
+            # Release the global guard before unrelated waiters exhaust their handoff.
+            _timed_lock(
+                self.lock_for(SCHEMII_CONNECTION_OWNER_ID, connection_id), budget, wait=0.25,
+            ),
+        ):
+            self.require_admin(actor_id)
+            budget.check()
+            store = self._store()
+            profile = store.resolve_working(connection_id) if self.working else store.get_snapshot(connection_id)
+            budget.check()
+            if profile.revision != expected_revision:
+                raise ConnectionConflictError(profile.revision)
+            self.require_unused(SCHEMII_CONNECTION_OWNER_ID, connection_id)
+            budget.check()
+            with self._writer(actor_id, budget) as authorize:
+                store.delete_sqlite(
+                    connection_id, expected_revision, check=budget.check, authorize=authorize,
+                )
+
+
+@dataclass(repr=False)
+class ManagedSnapshotService(ManagedSQLiteService):
+    registry: SnapshotRegistry | None
+    working = False
+
+    def _live_registry(self) -> SnapshotRegistry:
+        if self.registry is None:
+            raise BackendUnavailableError()
+        return self.registry
+
     def list_available(
         self, actor_id: str, *,
         deadline: float | None = None, cancel: reader.ReadCancellation | None = None,
@@ -156,20 +218,6 @@ class ManagedSnapshotService:
     def refresh(self, actor_id: str) -> None:
         self.require_admin(actor_id)
         self._live_registry().refresh()
-
-    def list_registered(
-        self, actor_id: str, *,
-        deadline: float | None = None, cancel: reader.ReadCancellation | None = None,
-    ) -> list[ManagedSnapshotProfile]:
-        """Retired registrations remain visible to the administrator for removal."""
-        budget = reader.ReadBudget.start(deadline, cancel)
-        self.require_admin(actor_id)
-        budget.check()
-        profiles = self._store().list_snapshots()
-        budget.check()
-        self.require_admin(actor_id)
-        budget.check()
-        return profiles
 
     def register(
         self, actor_id: str, snapshot_id: str, generation: int,
@@ -191,48 +239,9 @@ class ManagedSnapshotService:
             snapshot_id=info.snapshot_id, generation=info.generation,
         )
         with self._writer(actor_id, budget) as authorize:
-            return self._store().create_snapshot(
+            return self._store().create_sqlite(
                 request, sha256=digest, check=budget.check, authorize=authorize,
             )
-
-    @contextmanager
-    def grant_guard(
-        self, *, deadline: float | None = None, cancel: reader.ReadCancellation | None = None,
-    ) -> Iterator[reader.ReadBudget]:
-        """Serialize snapshot assignment (validation through write) with deletion.
-
-        Take this before any profile or account lock. Durable stores still use
-        their own transaction guards and foreign keys across processes.
-        """
-        budget = reader.ReadBudget.start(deadline, cancel)
-        with _timed_lock(self._grants, budget, wait=0.5):
-            yield budget
-
-    def delete(
-        self, actor_id: str, connection_id: str, expected_revision: int,
-        *, deadline: float | None = None, cancel: reader.ReadCancellation | None = None,
-    ) -> None:
-        """Delete metadata only. Never require access to a retired source file."""
-        with (
-            self.grant_guard(deadline=deadline, cancel=cancel) as budget,
-            # Release the global guard before unrelated waiters exhaust their handoff.
-            _timed_lock(
-                self.lock_for(SCHEMII_CONNECTION_OWNER_ID, connection_id), budget, wait=0.25,
-            ),
-        ):
-            self.require_admin(actor_id)
-            budget.check()
-            store = self._store()
-            profile = store.get_snapshot(connection_id)
-            budget.check()
-            if profile.revision != expected_revision:
-                raise ConnectionConflictError(profile.revision)
-            self.require_unused(SCHEMII_CONNECTION_OWNER_ID, connection_id)
-            budget.check()
-            with self._writer(actor_id, budget) as authorize:
-                store.delete_snapshot(
-                    connection_id, expected_revision, check=budget.check, authorize=authorize,
-                )
 
     def _authorize(self, actor_id: str, product: str, connection_id: str) -> None:
         if product == "admin":

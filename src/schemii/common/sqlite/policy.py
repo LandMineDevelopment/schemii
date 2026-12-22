@@ -36,6 +36,8 @@ class Scope(Enum):
     CATALOG = auto()
     INSPECT = auto()
     READ = auto()
+    PREVIEW = auto()
+    UPDATE = auto()
 
 
 Scalar = str | bytes | float | int | None
@@ -61,6 +63,8 @@ _FUNCTIONS = {
     Scope.PROBE: {"sqlite_version"},
     Scope.CATALOG: {"glob"},
     Scope.INSPECT: set(),
+    Scope.PREVIEW: set(),
+    Scope.UPDATE: set(),
     Scope.READ: {
         "abs",
         "avg",
@@ -109,8 +113,12 @@ def validate_read(sql: str, parameters: Row) -> None:
         raise SnapshotReadError("snapshot_limit")
 
 
-def install(connection: sqlite3.Connection, scope: Scope) -> None:
-    """The registry already disabled extensions and opened in mode=ro."""
+def install(
+    connection: sqlite3.Connection,
+    scope: Scope,
+    update: tuple[str, frozenset[str]] | None = None,
+) -> None:
+    """The opener has already disabled extensions and untrusted schema."""
     import sqlite3
 
     if not connection.in_transaction or connection.isolation_level is not None:
@@ -119,6 +127,13 @@ def install(connection: sqlite3.Connection, scope: Scope) -> None:
     set_limit = getattr(connection, "setlimit")
     get_limit = getattr(connection, "getlimit")
     for name, ceiling in _LIMITS.items():
+        if name == "LENGTH" and scope is Scope.PREVIEW:
+            # SQLite must decode a cell before we can truncate it for display.
+            # Permit up to the working seed ceiling, never for edit or hashing.
+            ceiling = 64 * 1024 * 1024
+        if name == "LENGTH" and scope is Scope.UPDATE:
+            # A record also stores a header and one serial type per field.
+            ceiling += 1024
         category = getattr(sqlite3, "SQLITE_LIMIT_" + name)
         set_limit(category, ceiling)
         actual = get_limit(category)
@@ -131,7 +146,7 @@ def install(connection: sqlite3.Connection, scope: Scope) -> None:
     connection.execute("PRAGMA temp_store=FILE")
     connection.execute("PRAGMA automatic_index=OFF")
     for pragma, expected in (
-        ("query_only", 1),
+        ("query_only", int(scope is not Scope.UPDATE)),
         ("trusted_schema", 0),
         ("busy_timeout", 0),
         ("main.cache_size", -512),
@@ -149,6 +164,15 @@ def install(connection: sqlite3.Connection, scope: Scope) -> None:
         source: str | None,
     ) -> int:
         if source is not None:  # No execution through schema-defined programs.
+            return sqlite3.SQLITE_DENY
+        if scope is Scope.UPDATE and action == sqlite3.SQLITE_UPDATE:
+            if (
+                database == "main"
+                and update is not None
+                and name == update[0]
+                and detail in update[1]
+            ):
+                return sqlite3.SQLITE_OK
             return sqlite3.SQLITE_DENY
         if action == sqlite3.SQLITE_SELECT:
             return sqlite3.SQLITE_OK
@@ -180,7 +204,7 @@ def install(connection: sqlite3.Connection, scope: Scope) -> None:
                 return sqlite3.SQLITE_OK
             # COUNT(*) may report no database and an empty column name.
             if (
-                scope is Scope.READ
+                scope in (Scope.READ, Scope.PREVIEW, Scope.UPDATE)
                 and (database == "main" or (database is None and detail == ""))
                 and not name.lower().startswith(("sqlite_", "pragma_"))
             ):

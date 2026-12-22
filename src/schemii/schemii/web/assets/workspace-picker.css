@@ -156,3 +156,15 @@
   .workspace-profile-picker, #workspace-namespace-picker input { min-height: 42px; }
   .workspace-welcome .ui-button { flex: 1 0 auto; min-height: 42px; }
 }
+
+@media (max-width: 600px) {
+  #workspaces-dialog .ui-dialog__head:has(#open-working:not([hidden])) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  #workspaces-dialog .ui-dialog__head:has(#open-working:not([hidden])) .ui-icon-button {
+    grid-area: 1 / 2;
+    justify-self: end;
+  }
+  #workspaces-dialog #open-working, #workspaces-dialog #open-snapshots { padding-inline: 4px; }
+}

@@ -1,4 +1,4 @@
-"""Format private, immutable SnapshotReader results without a database handle.
+"""Format private SQLite results without a database handle.
 
 Names are labels only. Both pages and CSV preserve column positions, including
 duplicate aliases. The caller checks ownership and expiry before delivery.
@@ -10,8 +10,12 @@ from collections.abc import Callable, Iterator
 import csv
 import math
 import re
+from typing import Literal
 
-from schemii.common.sqlite.policy import Row, Scalar, _LIMITS, size
+from pydantic import Field
+
+from schemii.common.api.models import ApiModel
+from schemii.common.sqlite.policy import Row, Scalar as SQLiteValue, _LIMITS, size
 from schemii.common.sqlite.reader import ReadResult, SnapshotReadError, _MAX_ROWS
 
 PAGE_LIMIT = 100
@@ -23,6 +27,18 @@ _Check = Callable[[], None]
 _NUMERIC_TEXT = re.compile(
     r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|Infinity|NaN"
 )
+
+
+class Scalar(ApiModel):
+    storage_class: Literal["integer", "real", "text", "null"]
+    value: str | None = Field(repr=False)
+
+
+class Blob(ApiModel):
+    storage_class: Literal["blob"]
+    preview_hex: str = Field(repr=False)
+    byte_length: int
+    truncated: bool
 
 
 class _Payload(dict[str, object]):
@@ -37,7 +53,7 @@ class _CSV(bytes):
     __str__ = __repr__
 
 
-def _validate(value: Scalar) -> None:
+def _validate(value: SQLiteValue) -> None:
     try:
         if size(value) > _LIMITS["LENGTH"]:
             raise SnapshotReadError("snapshot_limit")
@@ -66,7 +82,7 @@ def _columns(result: ReadResult, check: _Check) -> tuple[str, ...]:
     return result.columns
 
 
-def _values(row: Row, width: int, check: _Check) -> Iterator[Scalar]:
+def _values(row: Row, width: int, check: _Check) -> Iterator[SQLiteValue]:
     if type(row) is not tuple or len(row) != width:
         raise SnapshotReadError("snapshot_invalid")
     for value in row:
@@ -83,7 +99,7 @@ def _real(value: float) -> str:
     return repr(value)
 
 
-def _cell(value: Scalar) -> _Payload:
+def _cell(value: SQLiteValue) -> _Payload:
     if value is None:
         return _Payload(storage_class="null", value=None)
     if type(value) is bytes:
@@ -100,10 +116,10 @@ def _cell(value: Scalar) -> _Payload:
     return _Payload(storage_class="text", value=value)
 
 
-def format_page(
-    result: ReadResult, *, offset: int, limit: int, check: _Check
-) -> dict[str, object]:
-    """Return a positional JSON page. Counts and has_more cover retained rows only."""
+def format_rows(
+    result: ReadResult, *, check: _Check, offset: int = 0, limit: int = PAGE_LIMIT
+) -> list[list[_Payload]]:
+    """Serialize already-windowed rows or a slice of a retained snapshot."""
     columns = _columns(result, check)
     total = len(result.rows)
     if (
@@ -118,8 +134,17 @@ def format_page(
         for row in result.rows[offset : offset + limit]
     ]
     check()
+    return rows
+
+
+def format_page(
+    result: ReadResult, *, offset: int, limit: int, check: _Check
+) -> dict[str, object]:
+    """Return a positional JSON page. Counts and has_more cover retained rows only."""
+    rows = format_rows(result, check=check, offset=offset, limit=limit)
+    total = len(result.rows)
     return _Payload(
-        columns=list(columns),
+        columns=list(result.columns),
         rows=rows,
         offset=offset,
         limit=limit,
@@ -138,7 +163,7 @@ def _text(value: str) -> str:
     return "'" + escaped if protect else escaped
 
 
-def _field(value: Scalar) -> str:
+def _field(value: SQLiteValue) -> str:
     if value is None:
         return "\\N"
     if type(value) is bytes:

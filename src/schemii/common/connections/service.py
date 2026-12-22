@@ -22,6 +22,9 @@ from schemii.common.sqlite.snapshots import SnapshotRegistry
 from .dependencies import ConnectionDeletionImpact, ConnectionDependentResource
 from .models import (
     ManagedSnapshotProfile,
+    ManagedWorkingProfile,
+    is_sqlite_id,
+    is_working_id,
     PostgresConnectionCreate,
     PostgresConnectionMetadata,
     PostgresConnectionProfile,
@@ -33,6 +36,7 @@ from .models import (
 from .operations import (
     AuthorizedSnapshot,
     AuthorizedTarget,
+    AuthorizedWorking,
     TargetBinding,
     TargetChangedError,
     TargetOperation,
@@ -40,6 +44,7 @@ from .operations import (
 )
 from .policy import AllowAllConnectionTargetPolicy, ConnectionTargetForbiddenError, ConnectionTargetPolicy
 from .snapshots import ManagedSnapshotService, is_snapshot_id, require_postgres_id
+from .working import ManagedWorkingService
 from .store import (
     ConnectionInUseError,
     ConnectionMutationGuard,
@@ -48,7 +53,7 @@ from .store import (
     ConnectionMutationOperation,
     ConnectionRepository,
     ConnectionNotFoundError,
-    ManagedSnapshotRepository,
+    ManagedSQLiteRepository,
 )
 
 if TYPE_CHECKING:
@@ -99,30 +104,39 @@ class ConnectionService:
         postgres: PostgresGateway,
         target_policy: ConnectionTargetPolicy | None = None,
         snapshot_registry: SnapshotRegistry | None = None,
+        working_enabled: bool = False,
     ) -> None:
         # The gateway package itself imports connection models during startup.
         from schemii.common.postgres.adapter import PostgresAdapter
 
-        factories: dict[str, type[TargetBackend]] = {"postgresql": PostgresAdapter}
+        factories: list[tuple[str, type[TargetBackend]]] = [("postgresql", PostgresAdapter)]
         self._postgres = postgres
-        snapshot_store = repository if isinstance(repository, ManagedSnapshotRepository) else None
+        sqlite_store = repository if isinstance(repository, ManagedSQLiteRepository) else None
         if snapshot_registry is not None:
             from schemii.common.sqlite.adapter import SQLiteAdapter
 
-            if not isinstance(snapshot_registry, SnapshotRegistry) or snapshot_store is None:
+            if not isinstance(snapshot_registry, SnapshotRegistry) or sqlite_store is None:
                 raise BackendUnavailableError()
-            factories["sqlite"] = SQLiteAdapter
+            factories.append(("sqlite", SQLiteAdapter))
+        if working_enabled:
+            from schemii.common.sqlite.working import WorkingAdapter
+
+            if sqlite_store is None:
+                raise BackendUnavailableError()
+            factories.append(("sqlite", WorkingAdapter))
         self.backends = BackendRegistry(factories)
         self._repository = repository
         self._dependency_providers = dependency_providers
         self._target_policy = target_policy or AllowAllConnectionTargetPolicy()
         self._locks = tuple(threading.RLock() for _ in range(64))
         self._auth: AuthService | None = None
-        self.snapshots = ManagedSnapshotService(
-            repository=snapshot_store, registry=snapshot_registry, backends=self.backends,
+        sqlite = dict(
+            repository=sqlite_store, backends=self.backends, grants=threading.RLock(),
             authority=lambda: self._auth, require_admin=self._require_admin,
             lock_for=self._lock_for, require_unused=self._require_unused,
         )
+        self.snapshots = ManagedSnapshotService(registry=snapshot_registry, **sqlite)
+        self.working = ManagedWorkingService(enabled=working_enabled, **sqlite)
         if isinstance(repository, ConnectionMutationGuardRegistrar):
             repository.set_mutation_guard(self._transactional_guard())
 
@@ -213,7 +227,7 @@ class ConnectionService:
         return self._repository.get(owner_id, connection_id)
 
     def target_identity(
-        self, profile: PostgresConnectionProfile | ManagedSnapshotProfile,
+        self, profile: PostgresConnectionProfile | ManagedSnapshotProfile | ManagedWorkingProfile,
     ) -> TargetIdentity:
         """Compare already-visible metadata without opening a target or a credential."""
         adapter = self.backends.for_profile(profile)
@@ -291,6 +305,13 @@ class ConnectionService:
         *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
     ) -> TargetBinding:
         """Provisioners can grant or test a pool login without product access."""
+        if is_working_id(connection_id):
+            with self.working.use_operation(
+                actor_id, connection_id, operation, None, deadline=deadline, cancel=cancel,
+            ) as working:
+                if operation is TargetOperation.ASSIGN_ROLE:
+                    working.backend.validate_grant()
+                return working.binding
         if is_snapshot_id(connection_id):
             return self.snapshots.check_operation(
                 actor_id, "admin", connection_id, operation, deadline=deadline, cancel=cancel,
@@ -309,8 +330,14 @@ class ConnectionService:
     def use_managed_test(
         self, actor_id: str, connection_id: str,
         *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
-    ) -> Iterator[AuthorizedTarget | AuthorizedSnapshot]:
+    ) -> Iterator[AuthorizedTarget | AuthorizedSnapshot | AuthorizedWorking]:
         operation = TargetOperation.TEST_CONNECTION
+        if is_working_id(connection_id):
+            with self.working.use_operation(
+                actor_id, connection_id, operation, None, deadline=deadline, cancel=cancel,
+            ) as working:
+                yield working
+            return
         if is_snapshot_id(connection_id):
             with self.snapshots.use_operation(
                 actor_id, "admin", connection_id, operation, deadline=deadline, cancel=cancel,
@@ -545,7 +572,7 @@ class ProductConnectionAccess:
                 raise ConnectionNotFoundError("PostgreSQL connection was not found")
             if expected is not None and (
                 expected.identity.resource.backend != "postgresql"
-                or is_snapshot_id(expected.identity.profile_id)
+                or is_sqlite_id(expected.identity.profile_id)
             ):
                 raise TargetChangedError()
             profile = self._locked_profile(actor_id, connection_id, locked)

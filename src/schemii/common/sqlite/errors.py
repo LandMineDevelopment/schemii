@@ -1,4 +1,12 @@
-"""Fixed diagnostics for snapshot operators. Never include file or driver details."""
+"""Fixed SQLite diagnostics. Never include file or driver details."""
+
+
+class WorkingError(RuntimeError):
+    """The HTTP layer supplies user-facing copy for these stable codes."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
 
 
 class SnapshotError(RuntimeError):

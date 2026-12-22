@@ -1,4 +1,5 @@
 import { createTableBrowser } from "./workspace-browser.js";
+import { bindWorkingData } from "./working-data.js";
 import { bindSnapshotWorkspaces } from "./snapshot-workspaces.js";
 import { createConnectionManager } from "./workspace-connections.js";
 import { createDesignImpactController } from "./workspace-impact.js";
@@ -2656,7 +2657,7 @@ function bindEvents() {
     });
   }, true);
   document.addEventListener("keydown", event => {
-    if (event.defaultPrevented || snapshots.isOpen) return;
+    if (event.defaultPrevented || snapshots.isOpen || working.isOpen) return;
     if (event.key === "Escape" && authoring.active) authoring.cancelColumnAuthoring();
     const target = event.target;
     const nativeEditor = target instanceof HTMLElement && (
@@ -2874,7 +2875,7 @@ function bindEvents() {
   window.addEventListener("pagehide", persistCanvasView);
   window.addEventListener("beforeunload", event => {
     if (!hasUnsavedPositions()
-        && !snapshots.hasDraft && !tableEditor.hasDraft && !designEditors.hasDraft && !sqlConsole.hasOpenTransaction()) return;
+        && !working.hasDraft && !snapshots.hasDraft && !tableEditor.hasDraft && !designEditors.hasDraft && !sqlConsole.hasOpenTransaction()) return;
     event.preventDefault();
     event.returnValue = "";
   });
@@ -2884,9 +2885,9 @@ function bindEvents() {
     sqlConsole.receiveLinkedDraft(takeLinkedSqlDraft());
     const traversal = navigationHistory.beginTraversal(event.state);
     if (!traversal) return;
-    if (snapshots.isOpen) {
+    if (snapshots.isOpen || working.isOpen) {
       navigationHistory.cancelTraversal(traversal, workspaceNavigationHref(window.location.href, currentWorkspaceNavigation()));
-      if (!elements.confirmDialog.open) snapshots.close();
+      if (!elements.confirmDialog.open) (working.isOpen ? working : snapshots).close();
       return;
     }
     restoreWorkspaceNavigation(readWorkspaceNavigation(window.location.href)).then(restored => {
@@ -2943,10 +2944,11 @@ const tableBrowser = createTableBrowser({
   },
 });
 
+const working = bindWorkingData({ openDialog, askConfirmation });
 const snapshots = bindSnapshotWorkspaces({ openDialog, askConfirmation });
 const { openWorkspaces, loadWorkspaces, deleteWorkspaceRecord, renderWorkspaceConnectionOptions } = createWorkspacePicker({
   api, state, openDialog, askConfirmation, showToast, errorToast, openConnections: () => openConnections(),
-  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, updateHeader, refreshSnapshots: snapshots.refresh,
+  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, updateHeader, refreshSnapshots: snapshots.refresh, refreshWorking: working.refresh,
 });
 const connections = createConnectionManager({
   api, state, elements, connectionById, stateCard, openDialog, askConfirmation,

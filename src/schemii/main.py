@@ -31,6 +31,7 @@ from schemii.common.connections.policy import (
 )
 from schemii.common.connections.service import ConnectionService
 from schemii.common.connections.snapshots import snapshot_registry_from_environment
+from schemii.common.sqlite import writable
 from schemii.common.developer_inspection import install_developer_inspection
 from schemii.common.metadata import MetadataRepositories, create_metadata_repositories
 from schemii.common.metadata.migrations import (
@@ -55,6 +56,7 @@ from schemii.schemii.console.repository import (
 )
 from schemii.schemii.console.service import ConsoleService
 from schemii.schemii.console.snapshot_reads import SnapshotReads
+from schemii.schemii.console.working_service import WorkingOutcomes
 from schemii.schemii.console.connection_dependencies import PostgresConsoleConnectionDependencies
 from schemii.schemii.migrations.repository import (
     InMemoryMigrationRepository,
@@ -226,6 +228,7 @@ def create_services(
         postgres=postgres,
         target_policy=target_policy,
         snapshot_registry=snapshot_registry_from_environment(),
+        working_enabled=writable.enabled(),
     )
     schemii_connections = connections.for_product("schemii")
     migrations = MigrationService(
@@ -518,6 +521,7 @@ def create_app(
     from schemii.common.auth.dependencies import AccountConnectionDependencies
     if application.state.auth.enabled:
         active_services.connections.register_dependency_provider(AccountConnectionDependencies(application.state.auth))
+    application.state.working_outcomes = WorkingOutcomes(active_services.metadata.connection_factory)
     application.state.snapshot_reads = SnapshotReads()
     application.state.auth.watch_snapshot_grants(application.state.snapshot_reads.grants_changing)
 

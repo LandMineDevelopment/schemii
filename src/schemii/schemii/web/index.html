@@ -18,6 +18,7 @@
     <link rel="stylesheet" href="assets/workspace-inspector.css" />
     <link rel="stylesheet" href="assets/snapshot-diagram.css" />
     <link rel="stylesheet" href="assets/snapshot-reads.css" />
+    <link rel="stylesheet" href="assets/working-data.css" />
     <link rel="stylesheet" href="assets/snapshot-design.css" />
     <link rel="stylesheet" href="assets/design-migration.css" />
     <link rel="stylesheet" href="assets/console.css" />
@@ -384,6 +385,7 @@
       <div class="ui-dialog__shell">
         <header class="ui-dialog__head">
           <h2 id="workspaces-title">Workspaces</h2>
+          <button class="ui-button compact" id="open-working" type="button" data-ui-icon-leading="rows" aria-haspopup="dialog" hidden>Working copies</button>
           <button class="ui-button compact" id="open-snapshots" type="button" data-ui-icon-leading="database" aria-haspopup="dialog" hidden>SQLite snapshots</button>
           <button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close workspaces"></button>
         </header>
@@ -426,6 +428,49 @@
             <button class="ui-button primary" id="create-workspace-button" type="submit">Create design</button>
           </form>
         </div>
+      </div>
+    </dialog>
+
+    <dialog class="ui-dialog" id="working-dialog" aria-labelledby="working-title">
+      <div class="ui-dialog__shell">
+        <header class="ui-dialog__head">
+          <button class="ui-icon-button" id="working-back" type="button" data-ui-icon="earlier" aria-label="Back to working copies" hidden></button>
+          <div>
+            <small id="working-access">SQLite</small>
+            <h2 id="working-title" tabindex="-1">Working copies</h2>
+          </div>
+          <button class="ui-icon-button" id="working-reload" type="button" data-ui-icon="refresh" aria-label="Refresh working copies"></button>
+          <button class="ui-icon-button" id="working-close" type="button" data-ui-icon="close" aria-label="Close working copies"></button>
+        </header>
+        <div id="working-content">
+          <div id="working-toolbar" hidden>
+            <label for="working-table">Table</label>
+            <select id="working-table"></select>
+          </div>
+          <div id="working-status" role="status" aria-atomic="true"></div>
+          <div id="working-list" hidden></div>
+          <div id="working-empty" class="workspace-empty" role="status" hidden>
+            <strong>This table is empty</strong>
+            <span>Choose another table or refresh to check for new rows.</span>
+          </div>
+          <div id="working-grid" class="sqlite-grid" role="region" aria-label="Working copy rows" tabindex="0" hidden></div>
+          <div id="working-record" hidden>
+            <h3 id="working-heading" tabindex="-1"></h3>
+            <div id="working-current"></div>
+            <fieldset id="working-fields" aria-label="Row values"></fieldset>
+          </div>
+          <footer id="working-paging" class="ui-dialog__actions" hidden>
+            <output id="working-range"></output>
+            <button class="ui-button compact" id="working-previous" type="button" data-ui-icon-leading="earlier" aria-controls="working-grid">Previous</button>
+            <button class="ui-button compact" id="working-next" type="button" data-ui-icon-leading="later" aria-controls="working-grid">Next</button>
+          </footer>
+          <footer id="working-actions" class="ui-dialog__actions" hidden>
+            <output id="working-count"></output>
+            <button class="ui-button" id="working-cancel" type="button">Cancel</button>
+            <button class="ui-button primary" id="working-save" type="button" data-ui-icon-leading="save" aria-keyshortcuts="Control+S Meta+S">Save</button>
+          </footer>
+        </div>
+        <div id="working-check" role="status" hidden></div>
       </div>
     </dialog>
 
@@ -568,7 +613,7 @@
               <button class="ui-button compact" id="snapshot-export" type="button" data-ui-icon-leading="download" title="Download all retained rows, including full BLOBs">Export CSV</button>
             </div>
           </div>
-          <div id="snapshot-grid" role="region" aria-label="Scrollable results" tabindex="0" hidden></div>
+          <div id="snapshot-grid" class="sqlite-grid" role="region" aria-label="Scrollable results" tabindex="0" hidden></div>
         </section>
       </div>
     </dialog>

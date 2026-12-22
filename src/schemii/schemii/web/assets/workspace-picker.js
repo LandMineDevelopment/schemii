@@ -23,7 +23,7 @@ function importNotes(issues) {
 
 export function createWorkspacePicker({
   api, state, openDialog, askConfirmation, showToast, errorToast, openConnections,
-  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, updateHeader, refreshSnapshots,
+  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, updateHeader, refreshSnapshots, refreshWorking,
 }) {
   const dialog = byId("workspaces-dialog");
   const filter = byId("workspace-filter");
@@ -324,6 +324,7 @@ export function createWorkspacePicker({
     if (create) nameInput.focus();
     else if (state.workspaces.length && matchMedia("(min-width: 781px) and (pointer: fine)").matches) filter.focus();
     void refreshSnapshots();
+    void refreshWorking();
   }
 
   dialog.addEventListener("close", () => {
@@ -334,6 +335,7 @@ export function createWorkspacePicker({
   });
   reload.addEventListener("click", loadWorkspaces);
   reload.addEventListener("click", refreshSnapshots);
+  reload.addEventListener("click", refreshWorking);
   filter.addEventListener("input", renderWorkspaces);
   byId("workspace-manage-connections").addEventListener("click", openConnections);
   byId("workspace-mode").addEventListener("change", chooseSource);

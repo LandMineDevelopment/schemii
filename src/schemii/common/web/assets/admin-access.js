@@ -2,7 +2,7 @@ import { element as el } from './dom.js';
 import { scopeIdentity } from './admin-policy.js';
 import { button, check, label } from './accounts-controls.js';
 import { searchList, section } from './admin-components.js';
-import { POOL, isSnapshot, snapshotGrants, snapshotLabel } from './admin-data.js';
+import { POOL, isSQLite, isSnapshot, isWorkingCopy, sqliteGrants, sqliteLabel } from './admin-data.js';
 
 const AI_PRODUCTS = [
   ['schemii', 'Schemii'],
@@ -10,7 +10,7 @@ const AI_PRODUCTS = [
   ['schemer', 'Schemer'],
 ];
 const ACCESS_CAPABILITIES = [
-  ['schemii:access', 'Schemii — schema design and SQL'],
+  ['schemii:access', 'Schemii — data, schema design and SQL'],
   ['schemoo:access', 'Schemoo — semantic models'],
   ['schemer:access', 'Schemer — view granted dashboards'],
   ['schemer:author', 'Schemer — create and edit dashboards'],
@@ -26,20 +26,64 @@ export function wrappingChoice(caption, select) {
   return { node: label(caption, el('span', { className: 'admin-choice' }, [select, value])), sync };
 }
 export const snapshotHelp = 'Enable Schemii in the same role or direct access set. Each checked snapshot grants read-only access to the whole dataset. Changes, models, dashboards and AI are unavailable for snapshots.';
+export const workingHelp = 'Enable Schemii in this role or direct access set. Browse shares the whole copy. Editing eligible rows requires a separate check for each profile.';
 
-function snapshotEditor(current, { snapshots, selectedConnection, loadSnapshots, reload }) {
-  const saved = new Map(snapshotGrants(current).map(grant => [grant.connection_id, grant]));
-  const card = section('SQLite snapshots', snapshotHelp);
-  if (saved.size) card.append(el('p', {
-    text: `${saved.size} SQLite snapshot${saved.size === 1 ? '' : 's'} saved. Grants stay unchanged unless you clear or add a selection.`,
-  }));
+function sqliteGrant(id, profile, grant) {
+  const working = isWorkingCopy(id);
+  const name = profile ? sqliteLabel(profile) : `Unavailable profile · …${id.slice(-8)}`;
+  const { node: label, input } = check(`${working ? 'Browse' : 'Read'} ${name}`, !!grant);
+  const updates = working ? check('Edit existing rows', grant?.allow_row_updates === true) : null;
+  const revoke = working ? 'Clear Browse to revoke on save' : 'Clear to revoke on save';
+  const details = [profile?.status || 'Status unknown', grant && revoke];
+  const hint = el('small', { text: details.filter(Boolean).join(' · ') });
+  const node = el('div', { className: 'account-grant', attrs: { role: 'group', 'aria-label': name } }, [label, hint]);
+  if (updates) {
+    updates.node.classList.add('admin-row-updates');
+    node.append(updates.node);
+  }
+  let available = !!profile?.available;
+  function sync() {
+    // A saved permission can always be revoked, even if the file is offline.
+    input.disabled = !available && !grant && !input.checked;
+    if (!updates) return;
+    if (!input.checked) updates.input.checked = false;
+    updates.node.hidden = !input.checked;
+    updates.input.disabled = !available && grant?.allow_row_updates !== true && !updates.input.checked;
+  }
+  input.onchange = sync;
+  if (updates) updates.input.onchange = sync;
+  sync();
+  function invalidate() {
+    available = false;
+    hint.textContent = grant ? `Status unknown · ${revoke}` : 'Refresh required';
+    sync();
+  }
+  function value() {
+    if (grant && grant.allow_authoring !== true) {
+      throw new Error('This SQLite grant is invalid. Clear it to revoke access or review it through the admin API.');
+    }
+    const edit = updates?.input.checked === true;
+    if (!available && (!grant || (edit && grant.allow_row_updates !== true))) {
+      throw new Error('Reload the editor and choose an available SQLite profile.');
+    }
+    return { connection_id: id, owner_id: POOL, allow_authoring: true, ...(working && { allow_row_updates: edit }) };
+  }
+  return { id, node, input, invalidate, value };
+}
+
+function sqliteEditor(kind, current, { snapshots, workingCopies, selectedConnection, loadSQLite, reload }) {
+  const working = kind === 'working-copies';
+  const initial = working ? workingCopies : snapshots;
+  const title = working ? 'SQLite working copies' : 'SQLite snapshots';
+  const saved = new Map(sqliteGrants(current, working ? isWorkingCopy : isSnapshot).map(grant => [grant.connection_id, grant]));
+  const card = section(title, working ? workingHelp : snapshotHelp);
   const list = el('div', { className: 'account-list' });
-  const status = el('p', { className: 'admin-snapshot-status', attrs: { role: 'status', tabindex: '-1' } });
-  const choose = button('Choose SQLite snapshots', async () => {
+  const status = el('p', { className: 'admin-sqlite-status', attrs: { role: 'status', tabindex: '-1' } });
+  const choose = button(`Choose ${title}`, async () => {
     choose.disabled = true;
-    status.textContent = 'Checking snapshots…';
+    status.textContent = `Checking ${title}…`;
     try {
-      const inventory = await loadSnapshots();
+      const inventory = await loadSQLite(kind);
       if (!inventory) return;
       show(inventory);
       if (document.activeElement === document.body || document.activeElement === choose) status.focus();
@@ -53,57 +97,34 @@ function snapshotEditor(current, { snapshots, selectedConnection, loadSnapshots,
   function show(inventory) {
     // A failed inventory must never turn an existing grant into a deletion.
     const ids = new Set([...saved.keys(), ...inventory.profiles.keys()]);
-    items = [...ids].map(id => {
-      const profile = inventory.profiles.get(id);
-      const grant = saved.get(id);
-      const name = profile ? snapshotLabel(profile) : `Unavailable profile · …${id.slice(-8)}`;
-      const choice = check(`Read ${name}`, !!grant);
-      choice.input.disabled = !grant && !profile?.available;
-      const details = [profile?.status || 'Status unknown', grant && 'Clear to revoke on save'];
-      const hint = el('small', { text: details.filter(Boolean).join(' · ') });
-      const node = el('div', { className: 'account-grant' }, [choice.node, hint]);
-      return { id, profile, grant, node, hint, input: choice.input };
-    });
+    items = [...ids].map(id => sqliteGrant(id, inventory.profiles.get(id), saved.get(id)));
     items.sort((a, b) => Number(b.id === selectedConnection?.id) - Number(a.id === selectedConnection?.id));
     const selected = items.find(item => item.id === selectedConnection?.id);
-    if (selected) selected.node.prepend(el('strong', { text: 'Review this snapshot' }));
+    if (selected) selected.node.prepend(el('strong', { text: working ? 'Review this working copy' : 'Review this snapshot' }));
     const rows = items.map(item => item.node);
-    list.replaceChildren(...(rows.length > 5 ? [searchList('snapshots', rows)] : rows));
+    list.replaceChildren(...(rows.length > 5 ? [searchList(working ? 'working copies' : 'snapshots', rows)] : rows));
     status.textContent = inventory.warnings.join(' ') || (items.length
-      ? 'Only checked profiles are shared.' : 'No snapshots registered. Choose SQLite snapshots in Databases to register one.');
+      ? 'Only checked profiles are shared.' : `No profiles registered. Open ${title} in Databases to register one.`);
     choose.hidden = !inventory.warnings.length;
     choose.disabled = false;
-    choose.textContent = 'Retry snapshot inventory';
-    if (snapshots || items.length) choose.onclick = reload;
+    choose.textContent = `Refresh ${title}`;
+    if (initial || items.length) choose.onclick = reload;
   }
-  if (snapshots) show(snapshots);
-  else if (saved.size) show({ profiles: new Map(), warnings: ['Refresh to check saved snapshots.'] });
+  if (initial) show(initial);
+  else if (saved.size) show({ profiles: new Map(), warnings: [`Refresh to check saved ${title}.`] });
   function invalidate() {
-    status.textContent = 'Availability changed. Reload to review the current snapshots. Ask the operator to restore unavailable datasets or clear their grants here to revoke access.';
-    for (const item of items) {
-      item.hint.textContent = item.grant ? 'Status unknown · Clear to revoke on save' : 'Refresh required';
-      if (item.grant) continue;
-      item.profile = null;
-      item.input.disabled = !item.input.checked;
-      item.input.onchange = () => { item.input.disabled = !item.input.checked; };
-    }
+    status.textContent = `Availability changed. Reload to review ${title} or clear saved grants to revoke access.`;
+    for (const item of items) item.invalidate();
     choose.hidden = false;
     choose.textContent = 'Reload editor';
     choose.onclick = reload;
   }
   function values(capabilities) {
-    return items.filter(item => item.input.checked).map(({ profile, id, grant }) => {
+    return items.filter(item => item.input.checked).map(({ value }) => {
       if (!capabilities.includes('schemii:access')) {
         throw new Error('Keep Schemii access enabled in the same role or direct access set, or clear the SQLite grants to revoke them.');
       }
-      if (grant && grant.allow_authoring !== true) {
-        throw new Error('This SQLite grant is invalid. Clear it to revoke access or review it through the admin API.');
-      }
-      if (grant) return grant;
-      if (!profile?.available) throw new Error('Refresh and select an available SQLite generation.');
-      // The API calls permission to use a database in app tools allow_authoring.
-      // For SQLite this authorizes only whole-dataset reads.
-      return { connection_id: id, owner_id: POOL, allow_authoring: true };
+      return value();
     });
   }
   return { card, values, invalidate };
@@ -112,19 +133,20 @@ function snapshotEditor(current, { snapshots, selectedConnection, loadSnapshots,
 export function accessEditor(access, resources, options = {}) {
   const { selectedConnection } = options;
   const current = access || { capabilities: [], connections: [], dashboards: [] };
-  const snapshots = snapshotEditor(current, options);
+  const snapshots = sqliteEditor('snapshots', current, options);
+  const workingCopies = sqliteEditor('working-copies', current, options);
   const capabilities = ACCESS_CAPABILITIES.map(([id, label]) => ({
     id,
     ...check(label, current.capabilities.includes(id)),
   }));
   // Saves replace the entire grant set, but /admin/resources only lists PostgreSQL.
-  const managed = resources.connections.filter(c => c.ownership === 'schemii' && !isSnapshot(c.id));
+  const managed = resources.connections.filter(c => c.ownership === 'schemii' && !isSQLite(c.id));
   const key = (owner, id) => JSON.stringify([owner, id]);
   const byProfile = new Map(current.connections.map(grant => [key(grant.owner_id, grant.connection_id), grant]));
   const byDashboard = new Map(current.dashboards.map(grant => [key(grant.owner_id, grant.dashboard_id), grant]));
   const profileIndex = new Map(managed.map((connection, i) => [key(connection.owner_id, connection.id), i]));
   const missingProfile = current.connections.some(grant =>
-    grant.owner_id === POOL && !isSnapshot(grant.connection_id) && !profileIndex.has(key(grant.owner_id, grant.connection_id)),
+    grant.owner_id === POOL && !isSQLite(grant.connection_id) && !profileIndex.has(key(grant.owner_id, grant.connection_id)),
   );
   const dashboardKeys = new Set(resources.dashboards.map(dashboard => key(dashboard.owner_id, dashboard.id)));
   const profiles = managed.map((connection) => {
@@ -193,14 +215,15 @@ export function accessEditor(access, resources, options = {}) {
     if (missingProfile) {
       throw new Error('A saved PostgreSQL profile is missing. Reload the editor or review the grants through the admin API.');
     }
-    if (current.dashboards.some(grant => isSnapshot(grant.connection_id))) {
-      throw new Error('A dashboard cannot use a SQLite snapshot. Review the binding through the admin API before saving.');
+    if (current.dashboards.some(grant => isSQLite(grant.connection_id))) {
+      throw new Error('A dashboard cannot use a SQLite profile. Review the binding through the admin API before saving.');
     }
     if (byProfile.size !== current.connections.length || byDashboard.size !== current.dashboards.length ||
         [...byDashboard.keys()].some(key => !dashboardKeys.has(key))) {
       throw new Error('Some saved grants are missing or duplicated. Reload the editor or review them through the admin API.');
     }
     const chosenSnapshots = snapshots.values(chosenCapabilities);
+    const chosenCopies = workingCopies.values(chosenCapabilities);
     if (chosenCapabilities.includes('schemer:author') && !chosenCapabilities.includes('schemer:access')) {
       throw new Error('Schemer editing requires Schemer access in the same access set.');
     }
@@ -237,17 +260,18 @@ export function accessEditor(access, resources, options = {}) {
           allow_authoring: profile.authoring.input.checked,
         })),
         ...chosenSnapshots,
+        ...chosenCopies,
       ],
       dashboards: chosenDashboards,
     };
   }
-  return { capabilities, profiles, dashboards, snapshots, values };
+  return { capabilities, profiles, dashboards, snapshots, workingCopies, values };
 }
 export function roleAiScopes(role) {
   if (!role) return [];
   const scopes = new Map();
   const add = (product, connectionOwnerId, connectionId) => {
-    if (isSnapshot(connectionId)) return;
+    if (isSQLite(connectionId)) return;
     const scope = { product, connectionOwnerId, connectionId };
     scopes.set(scopeIdentity(scope), scope);
   };

@@ -10,15 +10,13 @@ from pydantic import Field
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
 from schemii.common.api.postgres import postgres_api_problem
-from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends import BackendUnavailableError, TargetBackend
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
-from schemii.common.postgres.adapter import PostgresAdapter
 from schemii.common.postgres.errors import PostgresGatewayError
-from schemii.common.sqlite.adapter import SQLiteAdapter
-from schemii.common.sqlite.errors import SnapshotError
+from schemii.common.sqlite.errors import SnapshotError, WorkingError
 from schemii.common.sqlite.http import (
-    SnapshotRequestBudget, budget_options, snapshot_budget, snapshot_problem,
+    SnapshotRequestBudget, budget_options, snapshot_budget, snapshot_problem, working_problem,
 )
 from schemii.common.sqlite.reader import SnapshotReadError
 
@@ -28,7 +26,7 @@ from .models import (
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
 )
-from .operations import AuthorizedSnapshot, AuthorizedTarget, TargetChangedError, TargetOperation
+from .operations import AuthorizedSnapshot, AuthorizedTarget, AuthorizedWorking, TargetChangedError, TargetOperation
 from .policy import ConnectionTargetForbiddenError
 from .service import ConnectionInUseError, ConnectionService, ProductConnectionAccess
 from .store import (
@@ -114,12 +112,12 @@ def _product_service(request: Request, product: Literal["schemii", "schemoo", "s
     return _service(request).for_product(product)
 
 
-def _backend(target: AuthorizedTarget | AuthorizedSnapshot) -> PostgresAdapter | SQLiteAdapter:
+def _backend(target: AuthorizedTarget | AuthorizedSnapshot | AuthorizedWorking) -> TargetBackend:
     """Keep the bound gateway visible to source-derived route inspection."""
     return target.backend
 
 
-def connection_test_result(target: AuthorizedTarget | AuthorizedSnapshot) -> ConnectionTestResponse:
+def connection_test_result(target: AuthorizedTarget | AuthorizedSnapshot | AuthorizedWorking) -> ConnectionTestResponse:
     """Return only the public probe fields for either authorized test route."""
     result = _backend(target).test_connection()
     return ConnectionTestResponse(
@@ -152,6 +150,8 @@ def discovery_errors(*, for_grant: bool = False) -> Iterator[None]:
     """Preserve non-disclosing errors on probes, registration and grants."""
     try:
         yield
+    except WorkingError as error:
+        raise working_problem(error) from error
     except (SnapshotError, SnapshotReadError) as error:
         raise snapshot_problem(error) from error
     except BackendUnavailableError as error:

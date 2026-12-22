@@ -1,6 +1,6 @@
 """Trusted target configuration. Metadata never connects through this registry."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
@@ -13,6 +13,7 @@ class TargetOperation(Enum):
     INSPECT_CATALOG = "inspect_catalog"
     INSPECT_READABLE = "inspect_readable"
     BROWSE_ROWS = "browse_rows"
+    UPDATE_ROW = "update_row"
     CONSOLE_READ = "console_read"
     EXPLAIN = "explain"
     RAW_SESSION = "raw_session"
@@ -113,32 +114,31 @@ Backend = TypeVar("Backend", bound=TargetBackend)
 class BackendRegistry(Generic[Backend]):
     """Select only installed factories. Never cache a resolved credential."""
 
-    def __init__(self, factories: Mapping[str, type[Backend]]) -> None:
-        self._factories = MappingProxyType(dict(factories))
+    def __init__(self, factories: Iterable[tuple[str, type[Backend]]]) -> None:
+        # A backend may have distinct profile shapes with different permissions.
+        # Select by exact validated class as well as the backend tag.
+        profiles = {}
+        targets = {}
+        for key, factory in factories:
+            profiles[key, factory.profile_type] = factory
+            targets[key, factory.resolved_type] = factory
+        self._profiles = MappingProxyType(profiles)
+        self._targets = MappingProxyType(targets)
 
-    def _registered(self, profile: object) -> type[Backend]:
+    @staticmethod
+    def _registered(profile: object, factories: MappingProxyType) -> type[Backend]:
         key = getattr(profile, "backend", None)
         version = getattr(profile, "profile_version", None)
-        factory = self._factories.get(key) if type(key) is str else None
-        if (
-            factory is None
-            or type(version) is not int
-            or version != factory.profile_version
-        ):
+        factory = factories.get((key, type(profile))) if type(key) is str else None
+        if factory is None or type(version) is not int or version != factory.profile_version:
             raise BackendUnavailableError()
         return factory
 
     def for_profile(self, profile: object) -> type[Backend]:
-        factory = self._registered(profile)
-        if type(profile) is not factory.profile_type:
-            raise BackendUnavailableError()
-        return factory
+        return self._registered(profile, self._profiles)
 
     def for_target(self, target: object) -> type[Backend]:
-        factory = self._registered(target)
-        if type(target) is not factory.resolved_type:
-            raise BackendUnavailableError()
-        return factory
+        return self._registered(target, self._targets)
 
     def resolve(self, target: object, runtime: object) -> Backend:
         factory = self.for_target(target)

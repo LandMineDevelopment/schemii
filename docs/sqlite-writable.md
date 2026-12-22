@@ -2,9 +2,9 @@
 
 Use this opt-in storage when you need a private working copy that can retain
 changes across restarts. The application image checks the mount and its ability
-to roll back a transaction. Provisioning creates no profile or grant. User
-writes, migrations and raw SQL on working files remain unavailable in this
-release. For diagram inspection and read-only queries, use
+to roll back a transaction. Provisioning creates no profile or grant.
+[Register a profile and share it](#browse-and-edit-records) to let someone
+browse the copy or correct a record. For diagrams and read-only queries, use
 [managed snapshots](sqlite-snapshots.md).
 
 ## Prepare a copy
@@ -59,6 +59,40 @@ Repeat the flag on each start that needs the mount. When both inventories
 have been provisioned, `./start.sh --sqlite-snapshots --sqlite-writable`
 enables both independently. The snapshot mount stays read-only. Omit both
 flags for a PostgreSQL-only start.
+
+## Browse and edit records
+
+1. In **Administration → Databases → SQLite working copies**, select an
+   approved copy, register it and test the connection. Profiles have separate
+   permissions. Profiles for the same copy share all changes.
+2. Give a user or role Schemii access and permission to browse the whole
+   copy. To allow corrections, check **Edit existing rows** in that same
+   grant. Clearing this option leaves browsing enabled. Review other roles
+   and direct grants when revoking access. Removing an unused profile leaves
+   the file intact.
+3. In **Workspaces → Working copies**, choose **Browse** and select a table.
+   Use **Previous** and **Next** to page through ordered rows. **Preview only**
+   means there is no proven stable ordering. Refresh to see recent changes.
+4. Choose **Edit** to read the full record. Review the changed fields and
+   choose **Save** or **Cancel**. You can change non-key text and integer
+   values, including clearing nullable fields to NULL. Empty text and NULL
+   are distinct. If another writer changed the row, reload it and review
+   those changes before editing again.
+
+Editing requires an ordinary table with an INTEGER PRIMARY KEY that aliases
+SQLite’s rowid. A record larger than 65,536 bytes, including complete BLOBs,
+is read-only. Tables with triggers or possible secondary writes are also
+read-only. There are no inserts, deletes, schema changes or SQL console for
+working copies.
+
+If a save is interrupted, reopen **Working copies** in the same browser
+with the same account and select **Check outcome**. The browser remembers
+the operation ID and row location, without saving your draft. Schemii checks
+your current access before showing the result and reading the row again.
+A failed refresh does not undo a committed save. If the outcome is uncertain,
+keep the operation ID and verify with the database owner before making
+another change. Matching values alone cannot confirm which operation saved
+them. Schemii never resubmits the change automatically.
 
 ## What the launcher checks
 

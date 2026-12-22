@@ -14,6 +14,7 @@ from .store import ConnectionNotFoundError
 if TYPE_CHECKING:
     from schemii.common.postgres.adapter import PostgresAdapter
     from schemii.common.sqlite.adapter import SQLiteAdapter
+    from schemii.common.sqlite.working import WorkingAdapter
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,14 @@ class AuthorizedSnapshot:
     backend: SQLiteAdapter = field(repr=False)
 
 
+@dataclass(frozen=True)
+class AuthorizedWorking:
+    binding: TargetBinding
+    operation: TargetOperation
+    backend: WorkingAdapter = field(repr=False)
+    allow_row_updates: bool
+
+
 # These are upper bounds on product workflows. For example, a report grant
 # cannot be used for authoring, and AI and export permissions remain separate.
 _DISCOVERY = frozenset(
@@ -72,6 +81,7 @@ _PRODUCT_OPERATIONS = {
     "schemii": _DISCOVERY
     | {
         TargetOperation.BROWSE_ROWS,
+        TargetOperation.UPDATE_ROW,
         TargetOperation.CONSOLE_READ,
         TargetOperation.EXPLAIN,
         TargetOperation.RAW_SESSION,
