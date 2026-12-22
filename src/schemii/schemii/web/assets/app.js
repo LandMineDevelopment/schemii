@@ -1462,7 +1462,7 @@ function invalidateActiveCatalog({ preservePendingLayout = false } = {}) {
 async function openWorkspace(workspace, { historyMode = "push", navigationRequest = null } = {}) {
   const request = navigationRequest || workspaceNavigation.begin();
   try {
-    if (!await flushLayoutBeforeTransition() || !request.isCurrent()) return false;
+    if (!await flushLayoutBeforeTransition(workspace.id) || !request.isCurrent()) return false;
     if (!await designEditors.requestDiscardDrafts() || !request.isCurrent()) return false;
     persistCanvasView();
     workspaceOperations.invalidate();
@@ -1484,7 +1484,7 @@ async function openWorkspace(workspace, { historyMode = "push", navigationReques
       selectedViewId: null,
     });
     syncWorkspaceNavigation(historyMode);
-    await loadActiveDesign({ clearConflictOnSuccess: true });
+    await loadActiveDesign();
     if (!request.isCurrent() || state.activeWorkspace?.id !== workspace.id) return false;
     if (state.catalog) restoreCanvasView(workspace.id);
     return true;
@@ -1510,7 +1510,7 @@ async function loadActiveDesign({ clearConflictOnSuccess = false } = {}) {
     state.catalogError = null;
     state.layoutError = null;
     const pending = state.preservedLayout?.workspaceId === workspaceId ? state.preservedLayout : null;
-    const { positions, needsReview } = restoreDesignPositions(design, layout, clearConflictOnSuccess ? null : pending);
+    const { positions, needsReview } = restoreDesignPositions(design, layout, pending);
     state.layoutDirty = false;
     if (pending || clearConflictOnSuccess) {
       state.layoutConflict = needsReview;
@@ -1792,7 +1792,7 @@ function applyLayoutToCurrentConnection() {
   saveLayout();
 }
 
-async function flushLayoutBeforeTransition() {
+async function flushLayoutBeforeTransition(nextWorkspaceId = null) {
   window.clearTimeout(state.layoutTimer);
   if (state.layoutConflict) {
     showToast("Resolve the layout conflict before leaving this workspace.", { error: true });
@@ -1800,9 +1800,23 @@ async function flushLayoutBeforeTransition() {
   }
   if (state.layoutDirty && !state.layoutSaving) await saveLayout();
   if (state.layoutSavePromise) await state.layoutSavePromise.catch(() => null);
-  if (state.layoutDirty || state.layoutSaving || state.layoutError) {
+  if (state.layoutDirty || state.layoutSaving || state.layoutError || state.layoutConflict) {
     showToast("The current layout could not be saved. Retry or reload it before leaving this workspace.", { error: true });
     return false;
+  }
+  const pending = state.preservedLayout;
+  if (pending && pending.workspaceId !== nextWorkspaceId) {
+    const discard = await new Promise(resolve => askConfirmation({
+      title: "Discard unsaved table positions?",
+      message: "Keep your positions and retry loading the current workspace to review them, or discard them to continue.",
+      label: "Discard positions",
+      cancelLabel: "Keep positions",
+      callback: () => resolve(true),
+      onCancel: () => resolve(false),
+    }));
+    if (!discard || state.preservedLayout !== pending) return false;
+    state.preservedLayout = null;
+    renderCatalogState();
   }
   return true;
 }
@@ -2855,7 +2869,8 @@ function bindEvents() {
   });
   window.addEventListener("pagehide", persistCanvasView);
   window.addEventListener("beforeunload", event => {
-    if (!snapshots.hasDraft && !tableEditor.hasDraft && !designEditors.hasDraft && !sqlConsole.hasOpenTransaction()) return;
+    if (!state.preservedLayout && state.layoutConflictKind !== "connection"
+        && !snapshots.hasDraft && !tableEditor.hasDraft && !designEditors.hasDraft && !sqlConsole.hasOpenTransaction()) return;
     event.preventDefault();
     event.returnValue = "";
   });
