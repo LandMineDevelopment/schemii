@@ -65,7 +65,7 @@ class ConnectionTestResponse(ApiModel):
     server_version: str
 
 
-class PostgresNamespaceSummary(ApiModel):
+class NamespaceSummary(ApiModel):
     """One namespace visible through the selected role."""
 
     name: Annotated[str, Field(min_length=1, max_length=63)]
@@ -77,7 +77,7 @@ class ConnectionNamespaceListResponse(ApiModel):
 
     connection_id: str = Field(pattern=r"^(pg|sqlite)_[0-9a-f]{32}$")
     connection_revision: Annotated[int, Field(strict=True, ge=1)]
-    namespaces: list[PostgresNamespaceSummary] = Field(max_length=10_000)
+    namespaces: list[NamespaceSummary] = Field(max_length=10_000)
 
 
 class ConnectionDeletionDependency(ApiModel):
@@ -124,6 +124,18 @@ def connection_test_result(target: AuthorizedTarget | AuthorizedSnapshot) -> Con
     result = _backend(target).test_connection()
     return ConnectionTestResponse(
         ok=result.ok, database=result.database, server_version=result.server_version,
+    )
+
+
+def namespace_result(target: AuthorizedTarget | AuthorizedSnapshot) -> ConnectionNamespaceListResponse:
+    namespaces = _backend(target).list_namespaces()
+    return ConnectionNamespaceListResponse(
+        connection_id=target.binding.identity.profile_id,
+        connection_revision=target.binding.identity.revision,
+        namespaces=[
+            NamespaceSummary(name=item.name, system=item.system)
+            for item in namespaces
+        ],
     )
 
 
@@ -207,7 +219,7 @@ def list_granted_snapshots(
 ) -> SnapshotListResponse:
     """List only the snapshots granted for this actor's Schemii access."""
     with discovery_errors():
-        profiles = _product_service(request, product).list_snapshots(
+        profiles = _product_service(request, product).snapshots.list_granted(
             principal.user_id, **budget_options(budget),
         )
     return SnapshotListResponse(snapshots=profiles)
@@ -273,7 +285,6 @@ def test_connection(
 
     with discovery_errors(), _product_service(request, product).use_operation(
         principal.user_id, connection_id, TargetOperation.TEST_CONNECTION,
-        request.app.state.services.postgres,
         **budget_options(getattr(request.state, "snapshot_budget", None)),
     ) as target:
         return connection_test_result(target)
@@ -294,18 +305,9 @@ def list_connection_namespaces(
 
     with discovery_errors(), _product_service(request, product).use_operation(
         principal.user_id, connection_id, TargetOperation.LIST_NAMESPACES,
-        request.app.state.services.postgres,
         **budget_options(getattr(request.state, "snapshot_budget", None)),
     ) as target:
-        namespaces = _backend(target).list_namespaces()
-    return ConnectionNamespaceListResponse(
-        connection_id=target.binding.identity.profile_id,
-        connection_revision=target.binding.identity.revision,
-        namespaces=[
-            PostgresNamespaceSummary(name=item.name, system=item.system)
-            for item in namespaces
-        ],
-    )
+        return namespace_result(target)
 
 
 @router.get(

@@ -81,10 +81,10 @@ class PostgresAdapter:
     def list_namespaces(self) -> tuple[PostgresNamespace, ...]:
         return self._gateway("list_namespaces").list_namespaces(self._target)
 
-    def introspect(self, namespace: str) -> PostgresCatalog:
+    def inspect_catalog(self, namespace: str) -> PostgresCatalog:
         return self._gateway("introspect").introspect(self._target, namespace)
 
-    def introspect_readable(
+    def inspect_readable(
         self, namespace: str
     ) -> tuple[PostgresCatalog, set[tuple[str, str]]]:
         """Keep the grant mask paired with its full, same-snapshot catalog."""

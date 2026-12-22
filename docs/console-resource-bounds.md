@@ -1,5 +1,7 @@
 # Console resource bounds
 
+> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+
 Raw human SQL sessions expire after 1,800 seconds of inactivity. The application
 lifespan sweeps them every 30 seconds, even when no subsequent raw-session request
 arrives. A deadline reached during a sweep is rechecked under the session signal

@@ -1,5 +1,7 @@
 # Report-only CI
 
+> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+
 GitHub Actions is disabled. Use `./ci.sh --selected --plan` to inspect the
 local change plan and `./ci.sh --selected` to run it. Bare `./ci.sh` runs
 offline smoke checks. See the [local testing policy](testing-feedback.md).

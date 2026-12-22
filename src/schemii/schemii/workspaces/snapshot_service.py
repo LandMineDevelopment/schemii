@@ -18,7 +18,6 @@ from schemii.common.connections.operations import (
     TargetChangedError,
 )
 from schemii.common.connections.service import ProductConnectionAccess
-from schemii.common.postgres.gateway import PostgresGateway
 from schemii.common.sqlite.catalog import SQLiteCatalog, SQLiteObject
 from schemii.common.sqlite.errors import SnapshotError
 from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
@@ -133,11 +132,10 @@ class SnapshotWorkspaceService:
     actor: str
     store: WorkspaceRepository
     connections: ProductConnectionAccess
-    gateway: PostgresGateway
 
     def inventory(self) -> SnapshotInventory:
         saved = self.store.list_snapshots(self.actor)
-        enabled, profiles, granted = self.connections.snapshot_workspace_inventory(
+        enabled, profiles, granted = self.connections.snapshots.workspace_inventory(
             self.actor
         )
         return SnapshotInventory(
@@ -164,7 +162,7 @@ class SnapshotWorkspaceService:
         """Store callback. Never acquire a file or a second target lock here."""
         if not valid_snapshot_binding(self.actor, binding):
             raise WorkspaceNotFoundError("Snapshot workspace was not found")
-        self.connections.snapshot_workspace_profile(
+        self.connections.snapshots.workspace_profile(
             self.actor, binding.identity.profile_id, expected=binding
         )
 
@@ -178,14 +176,13 @@ class SnapshotWorkspaceService:
             self.actor,
             binding.identity.profile_id,
             TargetOperation.INSPECT_CATALOG,
-            self.gateway,
             expected=binding,
             deadline=budget.deadline,
             cancel=budget.cancel,
         ) as target:
             if not isinstance(target, AuthorizedSnapshot):
                 raise TargetChangedError()
-            catalog = target.backend.inspect_catalog()
+            catalog = target.backend.inspect_catalog("main")
             if (
                 type(catalog) is not SQLiteCatalog
                 or catalog.identity != binding.identity
@@ -203,7 +200,7 @@ class SnapshotWorkspaceService:
         self, connection_id: str, revision: int, generation: int, budget: ReadBudget
     ) -> str:
         budget.check()
-        binding, name = self.connections.snapshot_workspace_profile(
+        binding, name = self.connections.snapshots.workspace_profile(
             self.actor, connection_id
         )
         budget.check()

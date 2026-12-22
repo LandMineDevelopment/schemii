@@ -1,5 +1,7 @@
 # GitHub PR lifecycle projection
 
+> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+
 This offline adapter covers the collection and evidence boundary of
 [#281](https://github.com/LandMineDevelopment/schemii/issues/281). It takes
 GitHub GraphQL-shaped pages through an injected transport and projects them into

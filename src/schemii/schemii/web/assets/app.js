@@ -13,6 +13,7 @@ import {
   createDesignTable,
   designLayoutContent,
   designPositions,
+  restoreDesignPositions,
   designToCatalog,
   saveDesignRoutine,
   saveDesignTrigger,
@@ -29,7 +30,7 @@ import {
   renderViewDetail,
   renderViewsList,
 } from "./catalog.js";
-import { element, emptyPanel, errorPanel, formatTimestamp, replace } from "#common/dom.js";
+import { element, emptyPanel, errorPanel, replace } from "#common/dom.js";
 import {
   applyColumnDisplayOrders,
   removeColumnDisplayOrder,
@@ -43,9 +44,9 @@ import {
   resolveChangeTargetElements,
 } from "/assets/common/change-transition.js";
 import { createTransientCueManager } from "/assets/common/transient-cue.js";
-import { createSearchableSelect } from "/assets/common/searchable-select.js";
+import { createWorkspacePicker } from "./workspace-picker.js";
 import { assertUnavailableControls, bindUnavailableControls } from "./unavailable.js";
-import { closeDetailsMenus, createDialogFocusController, createIconButton, createStatePanel, DockPane, downloadContent, initializeUi } from "./ui.js";
+import { closeDetailsMenus, createDialogFocusController, createStatePanel, DockPane, downloadContent, initializeUi } from "./ui.js";
 import {
   extractLinkedSqlDraft,
   createWorkspaceNavigationHistory,
@@ -245,21 +246,6 @@ const elements = {
   connectionImpactList: byId("connection-impact-list"),
   refreshConnectionImpact: byId("refresh-connection-impact"),
   deleteReviewedConnection: byId("delete-reviewed-connection"),
-  workspacesDialog: byId("workspaces-dialog"),
-  workspacesCount: byId("workspaces-count"),
-  workspacesList: byId("workspaces-list"),
-  reloadWorkspacesButton: byId("reload-workspaces-button"),
-  workspaceForm: byId("workspace-form"),
-  workspaceName: byId("workspace-name"),
-  workspaceNameField: byId("workspace-name-field"),
-  workspaceMode: byId("workspace-mode"),
-  workspaceFormCopy: byId("workspace-form-copy"),
-  workspaceTargetFields: [...document.querySelectorAll(".workspace-target-field")],
-  workspaceConnection: byId("workspace-connection"),
-  workspaceDatabase: byId("workspace-database"),
-  workspaceNamespacePicker: byId("workspace-namespace-picker"),
-  workspaceFormStatus: byId("workspace-form-status"),
-  createWorkspaceButton: byId("create-workspace-button"),
   designTableDialog: byId("design-table-dialog"),
   designTableForm: byId("design-table-form"),
   designTableTitle: byId("design-table-title"),
@@ -407,15 +393,6 @@ const elements = {
   toast: byId("toast"),
 };
 
-const workspaceNamespaceSelect = createSearchableSelect({
-  options: [],
-  label: "PostgreSQL namespace",
-  placeholder: "Select a connection first",
-  required: true,
-  noResultsText: "No matching visible namespaces",
-});
-elements.workspaceNamespacePicker.append(workspaceNamespaceSelect.root);
-elements.workspaceNamespace = workspaceNamespaceSelect.input;
 
 installProductNavigation(document.getElementById("product-navigation"), { activeProduct: "schemii" });
 initializeUi();
@@ -448,10 +425,7 @@ const state = {
   runtimeError: null,
   connections: [],
   workspaces: [],
-  workspacesLoading: true,
   workspacesLoaded: false,
-  workspacesError: null,
-  workspaceActionError: null,
   activeWorkspace: null,
   design: null,
   designLayout: null,
@@ -483,8 +457,6 @@ const state = {
   typeFilter: "all",
   activeLayer: "tables",
   viewFilter: "all",
-  workspaceSubmitting: false,
-  workspaceDialogGeneration: 0,
   layoutTimer: null,
   layoutSaving: false,
   layoutSavePromise: null,
@@ -569,12 +541,10 @@ inspectorPreferenceReady = true;
 const workspaceOperations = createWorkspaceOperationController();
 setAssistantDesignSavedHandler(async workspaceId => {
   if (state.activeWorkspace?.id === workspaceId) {
-    await loadActiveWorkspace({ clearConflictOnSuccess: true });
+    await loadActiveDesign();
   }
 });
 const runtimeRequests = createLatestRequestController();
-const workspaceListRequests = createLatestRequestController();
-const workspaceNamespaceRequests = createLatestRequestController();
 const changeCues = createTransientCueManager({ root: document });
 const changeTransitions = createChangeTransitionManager({ root: document });
 const migrationReview = createMigrationReviewController({
@@ -589,7 +559,7 @@ const migrationReview = createMigrationReviewController({
     apply: elements.applyMigrationButton,
   },
   getContext: () => ({ workspace: state.activeWorkspace, design: state.design }),
-  reloadWorkspace: () => loadActiveWorkspace({ clearConflictOnSuccess: true }),
+  reloadWorkspace: loadActiveDesign,
   confirm: askConfirmation,
   notify: showToast,
   notifyError: errorToast,
@@ -999,16 +969,6 @@ function connectionById(id) {
   return state.connections.find(connection => connection.id === id) || null;
 }
 
-function workspaceLabel(workspace) {
-  return workspace.name;
-}
-
-function workspaceTargetLabel(workspace) {
-  if (!workspace.connectionId) return "Local design · no database";
-  const connection = connectionById(workspace.connectionId)?.name || workspace.connectionId;
-  return `PostgreSQL · ${connection} · ${workspace.database}.${workspace.namespace}`;
-}
-
 function isDesignWorkspace(workspace = state.activeWorkspace) {
   return Boolean(workspace);
 }
@@ -1210,7 +1170,7 @@ async function restoreWorkspaceNavigation(navigation, {
 function updateHeader() {
   updateFitAvailability();
   const designWorkspace = isDesignWorkspace();
-  elements.workspaceTitle.textContent = state.activeWorkspace ? workspaceLabel(state.activeWorkspace) : "No workspace open";
+  elements.workspaceTitle.textContent = state.activeWorkspace ? state.activeWorkspace.name : "No workspace open";
   byId("workspace-identity").dataset.uiTooltip = elements.workspaceTitle.textContent;
   elements.runtimeDot.className = "status-dot";
   if (state.runtimeError) {
@@ -1226,7 +1186,7 @@ function updateHeader() {
     elements.runtimeDot.classList.add("ready");
     if (state.layoutConflict) elements.runtimeStatus.textContent = "Layout saving stopped · conflict";
     else if (state.layoutSaving) elements.runtimeStatus.textContent = "Saving layout";
-    else if (state.catalogLoading) elements.runtimeStatus.textContent = designWorkspace ? "Loading saved design" : "Loading live catalog";
+    else if (state.catalogLoading) elements.runtimeStatus.textContent = "Loading saved design";
     else elements.runtimeStatus.textContent = `Ready · ${state.readiness.persistence}`;
   }
   elements.saveLayoutButton.disabled = !state.catalog || state.catalogLoading || state.layoutSaving || state.layoutConflict;
@@ -1234,7 +1194,7 @@ function updateHeader() {
     || state.designSubmitting
     || state.historySubmitting
     || workspaceOperations.isMutating();
-  elements.refreshCatalogButton.dataset.uiTooltip = designWorkspace ? "Refresh saved design" : "Refresh live catalog";
+  elements.refreshCatalogButton.dataset.uiTooltip = designWorkspace ? "Refresh saved design" : "Open workspaces";
   elements.refreshCatalogButton.setAttribute("aria-label", elements.refreshCatalogButton.dataset.uiTooltip);
   elements.reloadConflictButton.disabled = state.catalogLoading;
   elements.applyConnectionLayoutButton.disabled = state.catalogLoading;
@@ -1286,52 +1246,47 @@ function renderCatalogState() {
     return;
   }
   if (!state.activeWorkspace) {
-    const card = stateCard("WS", "Open a schema workspace", "Create a local design or create an editable workspace from PostgreSQL.", "Open workspaces", openWorkspaces);
-    const connectionAction = element("button", { className: "ui-button", type: "button", text: "Manage connections" });
-    connectionAction.addEventListener("click", openConnections);
-    card.append(connectionAction);
-    elements.catalogState.append(card);
+    const welcome = byId("workspace-welcome").content.cloneNode(true);
+    welcome.querySelector("[data-open]").addEventListener("click", openWorkspaces);
+    welcome.querySelector("[data-connect]").addEventListener("click", openConnections);
+    elements.catalogState.append(welcome);
     return;
   }
   if (state.catalogLoading) {
-    elements.catalogState.append(stateCard("…", isDesignWorkspace() ? "Loading saved design" : "Loading live catalog", workspaceLabel(state.activeWorkspace), null, null, true));
+    elements.catalogState.append(stateCard("…", "Loading saved design", state.activeWorkspace.name, null, null, true));
     return;
   }
   if (state.catalogError) {
     const panel = errorPanel(state.catalogError, { retryLabel: "Retry catalog", onRetry: refreshCatalog });
-    if (state.preservedLayout?.workspaceId === state.activeWorkspace.id) {
-      panel.append(element("p", { text: "Unsaved table positions remain in this browser and will be reapplied after the live catalog loads." }));
+    if (hasUnsavedPositions()) {
+      panel.append(element("p", { text: "Your unsaved positions are still here. Retry to review them on the refreshed design." }));
     }
     elements.catalogState.append(panel);
     return;
   }
   if (state.layoutError && !state.layoutConflict) {
     const panel = errorPanel(state.layoutError, { retryLabel: "Retry layout save", onRetry: saveLayout });
-    const reload = element("button", { className: "ui-button compact", type: "button", text: isDesignWorkspace() ? "Reload saved design and layout" : "Reload live catalog and server layout" });
-    reload.addEventListener("click", () => loadActiveWorkspace());
+    const reload = element("button", { className: "ui-button compact", type: "button", text: "Reload saved design and layout" });
+    reload.addEventListener("click", () => loadActiveDesign({ discardPositions: true }));
     panel.append(reload);
     elements.catalogState.append(panel);
     return;
   }
   if (state.catalog && !state.catalog.tables.length) {
-    if (isDesignWorkspace()) {
-      elements.catalogState.append(stateCard("+", "Start with a table", "Add the first columns to your design. Saving here leaves PostgreSQL unchanged.", "Create table", () => openDesignTableEditor()));
-    } else {
-      elements.catalogState.append(stateCard("0", "No live tables", `PostgreSQL reported no tables in ${state.catalog.namespace}.`, "Refresh catalog", refreshCatalog));
-    }
+    elements.catalogState.append(stateCard("+", "Start with a table", "Add columns and choose a primary key to start your diagram.", "Create table", () => openDesignTableEditor()));
   }
 }
 
 function renderConflict(error = null) {
   elements.conflictBanner.hidden = !state.layoutConflict;
-  const connectionChanged = state.layoutConflictKind === "connection";
+  const reviewing = state.layoutConflictKind === "review";
   elements.conflictMessage.replaceChildren(
-    element("strong", { text: connectionChanged ? "Connection changed" : "Layout conflict" }),
-    document.createTextNode(connectionChanged
-      ? " Local table positions are preserved. Confirm before applying them to the connection's current target."
+    element("strong", { text: reviewing ? "Review table positions" : "Layout conflict" }),
+    document.createTextNode(reviewing
+      ? " Keep your unsaved positions or reload the server layout."
       : " Local table positions are preserved and saving has stopped."),
   );
-  elements.applyConnectionLayoutButton.hidden = !connectionChanged;
+  elements.applyConnectionLayoutButton.hidden = !reviewing;
   elements.conflictBanner.querySelector(".error-panel")?.remove();
   if (state.layoutConflict && error) {
     const details = errorPanel(error);
@@ -1370,9 +1325,7 @@ async function bootstrap() {
   setLayerState(requestedNavigation.layer);
   state.startupComplete = false;
   updateFitAvailability();
-  state.workspacesLoading = true;
   renderCatalogState();
-  renderWorkspaces();
   try {
     await Promise.all([loadRuntime(), loadConnections(), loadWorkspaces()]);
     state.startupComplete = true;
@@ -1441,296 +1394,6 @@ function setSqlPane(pane, { focusEditor = true } = {}) {
   }
 }
 
-async function loadWorkspaces() {
-  const request = workspaceListRequests.begin();
-  state.workspacesLoading = true;
-  state.workspacesError = null;
-  renderWorkspaces();
-  try {
-    const workspaces = await api.listWorkspaces({ signal: request.signal });
-    if (!request.isCurrent()) return;
-    state.workspaces = workspaces;
-    state.workspacesLoaded = true;
-  } catch (error) {
-    if (!request.isCurrent()) return;
-    state.workspacesError = error;
-    state.workspacesLoaded = false;
-  } finally {
-    const current = request.isCurrent();
-    request.finish();
-    if (current) {
-      state.workspacesLoading = false;
-      renderWorkspaces();
-    }
-  }
-}
-
-function openWorkspaces() {
-  state.workspaceDialogGeneration += 1;
-  closeDetailsMenus();
-  renderWorkspaces();
-  populateWorkspaceConnections();
-  updateWorkspaceMode();
-  openDialog(elements.workspacesDialog);
-  void snapshots.refresh();
-}
-
-function populateWorkspaceConnections() {
-  const selected = elements.workspaceConnection.value;
-  replace(elements.workspaceConnection, element("option", { text: "Select a PostgreSQL connection", attrs: { value: "" } }));
-  for (const connection of state.connections) elements.workspaceConnection.append(element("option", { text: `${connection.name} · ${connection.database}`, attrs: { value: connection.id } }));
-  if (state.connections.some(connection => connection.id === selected)) elements.workspaceConnection.value = selected;
-}
-
-async function updateWorkspaceDatabase() {
-  const request = workspaceNamespaceRequests.begin();
-  elements.workspaceFormStatus.querySelector("[data-namespace-error]")?.remove();
-  const connection = connectionById(elements.workspaceConnection.value);
-  const targeted = elements.workspaceMode.value === "postgres";
-  const profileName = byId("workspace-profile-name");
-  profileName.textContent = connection?.name || "Select a PostgreSQL connection";
-  elements.workspaceDatabase.textContent = connection ? connection.database : "Select a connection";
-  workspaceNamespaceSelect.setOptions([]);
-  workspaceNamespaceSelect.setValue("");
-  elements.workspaceNamespace.disabled = !targeted || !connection;
-  workspaceNamespaceSelect.root.querySelector("button").disabled = !targeted || !connection;
-  elements.workspaceNamespace.placeholder = connection
-    ? "Loading visible namespaces…"
-    : "Select a connection first";
-  try {
-    if (!connection || !targeted) return;
-    const result = await api.listConnectionNamespaces(connection.id, { signal: request.signal });
-    if (!request.isCurrent()) return;
-    const options = result.namespaces.map(namespace => ({
-      value: namespace.name,
-      label: namespace.name,
-      group: namespace.system ? "System schemas" : "Available schemas",
-      description: namespace.system ? "PostgreSQL system schema" : "Visible to this saved account",
-    }));
-    workspaceNamespaceSelect.setOptions(options);
-    elements.workspaceNamespace.placeholder = options.length
-      ? "Search visible namespaces"
-      : "No visible namespaces";
-    const preferred = options.find(option => option.value === "public") || options.find(option => option.group === "Available schemas");
-    if (preferred) workspaceNamespaceSelect.setValue(preferred.value);
-  } catch (error) {
-    if (!request.isCurrent()) return;
-    elements.workspaceNamespace.placeholder = "Namespaces unavailable";
-    const panel = errorPanel(error);
-    panel.dataset.namespaceError = "";
-    replace(elements.workspaceFormStatus, panel);
-  } finally {
-    request.finish();
-  }
-}
-
-function updateWorkspaceMode() {
-  const mode = elements.workspaceMode.value;
-  const targeted = mode === "postgres";
-  for (const field of elements.workspaceTargetFields) field.hidden = !targeted;
-  elements.workspaceNameField.hidden = targeted;
-  elements.workspaceName.required = !targeted;
-  elements.workspaceConnection.required = targeted;
-  elements.workspaceNamespace.required = targeted;
-  elements.workspaceFormCopy.textContent = targeted
-    ? "Create an editable workspace from the selected PostgreSQL namespace. Reads and migrations use the permissions granted to this connection."
-    : "Create an editable workspace that exists only in Schemii. It does not read from or write to PostgreSQL.";
-  elements.createWorkspaceButton.textContent = mode === "postgres"
-    ? "Open database schema"
-    : "Create empty design";
-  void updateWorkspaceDatabase();
-}
-
-function renderWorkspaces() {
-  replace(elements.workspacesList);
-  if (state.workspacesLoading) {
-    elements.workspacesCount.textContent = "Loading workspaces";
-    elements.workspacesList.append(stateCard("…", "Loading workspaces", "Waiting for the active workspaces API.", null, null, true));
-    return;
-  }
-  if (state.workspacesError) {
-    elements.workspacesCount.textContent = "Workspaces unavailable";
-    elements.workspacesList.append(errorPanel(state.workspacesError, { retryLabel: "Retry", onRetry: loadWorkspaces }));
-    return;
-  }
-  elements.workspacesCount.textContent = `${state.workspaces.length} ${state.workspaces.length === 1 ? "workspace" : "workspaces"}`;
-  if (state.workspaceActionError) elements.workspacesList.append(errorPanel(state.workspaceActionError, { retryLabel: "Reload workspaces", onRetry: loadWorkspaces }));
-  if (!state.workspaces.length) {
-    elements.workspacesList.append(emptyPanel("WS", "No workspaces", "The active server returned an empty workspace list. Create one below."));
-    return;
-  }
-  for (const workspace of state.workspaces) {
-    const current = workspace.id === state.activeWorkspace?.id;
-    const card = element("article", { className: `manager-card${current ? " current" : ""}` });
-    const copy = element("div");
-    copy.append(
-      element("strong", { text: workspaceLabel(workspace) }),
-      element("p", { text: workspaceTargetLabel(workspace) }),
-      element("small", {
-        text: workspace.importSummary
-          ? `${workspace.importSummary.complete ? "Complete import" : `${workspace.importSummary.issues.length} import ${workspace.importSummary.issues.length === 1 ? "note" : "notes"}`} · revision ${workspace.revision} · updated ${formatTimestamp(workspace.updatedAt)}`
-          : `revision ${workspace.revision} · updated ${formatTimestamp(workspace.updatedAt)}`,
-      }),
-    );
-    const actions = element("div", { className: "manager-actions ui-action-group end wrap" });
-    const open = element("button", { className: "ui-button compact", type: "button", text: current ? "Reload" : "Open" });
-    open.addEventListener("click", async () => {
-      if (await openWorkspace(workspace)) elements.workspacesDialog.close();
-    });
-    const remove = createIconButton({
-      icon: "delete",
-      label: `Delete ${workspaceLabel(workspace)}`,
-      tooltip: "Delete workspace",
-      className: "compact danger",
-    });
-    remove.addEventListener("click", () => confirmDeleteWorkspace(workspace));
-    const rename = createIconButton({ icon: "edit", label: `Rename ${workspaceLabel(workspace)}`, tooltip: "Rename workspace", className: "compact" });
-    rename.addEventListener("click", () => {
-      const form = element("form", { className: "workspace-rename-form" });
-      const input = element("input", { type: "text", attrs: { value: workspace.name, required: "", maxlength: 128, "aria-label": "Workspace name" } });
-      const save = createIconButton({ icon: "save", label: "Save workspace name", className: "compact" });
-      save.type = "submit";
-      const cancel = createIconButton({ icon: "close", label: "Cancel rename", className: "compact" });
-      cancel.addEventListener("click", renderWorkspaces);
-      const status = element("div", { attrs: { role: "status" } });
-      form.append(input, status);
-      replace(copy, form);
-      replace(actions, save, cancel);
-      save.addEventListener("click", event => { event.preventDefault(); form.requestSubmit(); });
-      form.addEventListener("submit", async event => {
-        event.preventDefault();
-        if (save.disabled) return;
-        const name = input.value.trim();
-        if (!name) { input.setCustomValidity("Enter a workspace name."); input.reportValidity(); return; }
-        save.disabled = cancel.disabled = true;
-        try {
-          const updated = await api.renameWorkspace(workspace.id, { name, expectedRevision: workspace.revision });
-          state.workspaces = state.workspaces.map(item => item.id === updated.id ? updated : item);
-          if (state.activeWorkspace?.id === updated.id) { state.activeWorkspace = updated; updateHeader(); }
-          state.workspaceActionError = null;
-          renderWorkspaces();
-          showToast("Workspace renamed. PostgreSQL was not changed.");
-        } catch (error) {
-          replace(status, errorPanel(error, { retryLabel: "Reload workspaces", onRetry: loadWorkspaces }));
-        } finally { save.disabled = cancel.disabled = false; }
-      });
-      input.addEventListener("input", () => input.setCustomValidity(""));
-      input.focus();
-      input.select();
-    });
-    actions.append(open, rename, remove);
-    card.append(copy);
-    if (workspace.importSummary?.issues?.length) {
-      const review = element("details", { className: "workspace-import-review" });
-      review.append(element("summary", {
-        text: `Review ${workspace.importSummary.issues.length} import ${workspace.importSummary.issues.length === 1 ? "note" : "notes"}`,
-      }));
-      const list = element("ul");
-      for (const issue of workspace.importSummary.issues) {
-        const item = element("li");
-        item.append(
-          element("strong", { text: issue.objectName }),
-          element("span", { text: issue.reason }),
-        );
-        list.append(item);
-      }
-      review.append(list);
-      card.append(review);
-    }
-    card.append(actions);
-    elements.workspacesList.append(card);
-  }
-}
-
-async function submitWorkspace(event) {
-  event.preventDefault();
-  if (state.workspaceSubmitting) return;
-  const mode = elements.workspaceMode.value;
-  const targeted = mode === "postgres";
-  const connection = connectionById(elements.workspaceConnection.value);
-  const name = elements.workspaceName.value.trim();
-  const namespace = elements.workspaceNamespace.value;
-  if (!targeted && !name) {
-    replace(elements.workspaceFormStatus, element("span", { text: "Enter a workspace name." }));
-    return;
-  }
-  if (targeted && !connection) {
-    replace(elements.workspaceFormStatus, element("span", { text: "Select a connection returned by the active API." }));
-    return;
-  }
-  state.workspaceSubmitting = true;
-  const dialogGeneration = state.workspaceDialogGeneration;
-  elements.createWorkspaceButton.disabled = true;
-  replace(elements.workspaceFormStatus, element("span", {
-    text: mode === "postgres"
-      ? "Opening your saved design or importing PostgreSQL once…"
-      : targeted
-        ? "Creating and validating the workspace target…"
-        : "Creating the local schema design…",
-  }));
-  try {
-    if (!await flushLayoutBeforeTransition()) {
-      replace(elements.workspaceFormStatus, element("span", { text: "The current layout must be saved or reloaded before opening another workspace." }));
-      return;
-    }
-    if (dialogGeneration !== state.workspaceDialogGeneration) return;
-    const target = targeted ? { connectionId: connection.id, namespace } : { name };
-    const postgresResult = mode === "postgres" ? await api.openPostgresWorkspace(target) : null;
-    const workspace = postgresResult?.workspace || await api.createWorkspace(target);
-    const existingIndex = state.workspaces.findIndex(item => item.id === workspace.id);
-    if (existingIndex >= 0) state.workspaces.splice(existingIndex, 1, workspace);
-    else state.workspaces.push(workspace);
-    state.workspaceActionError = null;
-    renderWorkspaces();
-    if (dialogGeneration === state.workspaceDialogGeneration) {
-      workspaceNamespaceSelect.setValue("");
-      elements.workspaceName.value = "";
-      replace(elements.workspaceFormStatus);
-      const opened = await openWorkspace(workspace);
-      if (opened && dialogGeneration === state.workspaceDialogGeneration && elements.workspacesDialog.open) elements.workspacesDialog.close();
-      if (opened && postgresResult?.created) {
-        const summary = workspace.importSummary;
-        const tables = summary?.importedObjects?.tables ?? 0;
-        const notes = summary?.issues?.length ?? 0;
-        showToast(`Imported ${tables} ${tables === 1 ? "table" : "tables"} into a new workspace${notes ? ` · ${notes} ${notes === 1 ? "note" : "notes"}` : ""}.`);
-      } else if (opened && postgresResult) showToast("Opened your saved design for this PostgreSQL account and schema.");
-    } else showToast("Workspace created by the active server.");
-  } catch (error) {
-    if (dialogGeneration === state.workspaceDialogGeneration) replace(elements.workspaceFormStatus, errorPanel(error));
-    else errorToast(error);
-  } finally {
-    state.workspaceSubmitting = false;
-    elements.createWorkspaceButton.disabled = false;
-  }
-}
-
-async function deleteWorkspaceRecord(workspace) {
-  await api.deleteWorkspace(workspace.id, workspace.revision);
-  state.workspaces = state.workspaces.filter(item => item.id !== workspace.id);
-  if (state.preservedLayout?.workspaceId === workspace.id) state.preservedLayout = null;
-  state.workspaceActionError = null;
-  if (state.activeWorkspace?.id === workspace.id) clearActiveWorkspace();
-  renderWorkspaces();
-}
-
-function confirmDeleteWorkspace(workspace) {
-  askConfirmation({
-    title: "Delete workspace",
-    message: `Delete “${workspaceLabel(workspace)}” and its saved design, history, baseline, and layout from Schemii? PostgreSQL schemas and data will not be changed.`,
-    label: "Delete workspace",
-    callback: async () => {
-      try {
-        await deleteWorkspaceRecord(workspace);
-        showToast("Workspace deleted by the active server.");
-      } catch (error) {
-        state.workspaceActionError = error;
-        renderWorkspaces();
-        errorToast(error);
-      }
-    },
-  });
-}
-
 function clearActiveWorkspace({ historyMode = "replace" } = {}) {
   designEditors.discardDrafts();
   const workspaceId = state.activeWorkspace?.id;
@@ -1767,19 +1430,20 @@ function resetLayoutSaveState() {
   state.layoutError = null;
 }
 
-function invalidateActiveCatalog({ preservePendingLayout = false, expectedConnectionRevision = null } = {}) {
-  if (preservePendingLayout && state.activeWorkspace && state.catalog
-      && (state.layoutDirty || state.layoutSaving || state.layoutError || state.layoutConflict)) {
-    state.preservedLayout = {
-      workspaceId: state.activeWorkspace.id,
-      expectedRevision: state.activeWorkspace.revision,
-      expectedConnectionRevision,
-      hadConflict: state.layoutConflict,
-      hadConflictKind: state.layoutConflictKind,
-      positions: canvas.getPositions(),
-      columnOrders: structuredClone(state.activeWorkspace.columnOrders || []),
-    };
-  }
+function hasUnsavedPositions() {
+  return Boolean(state.layoutDirty || state.layoutSaving || state.layoutError || state.layoutConflict || state.preservedLayout);
+}
+
+function currentLayoutDraft() {
+  if (!state.activeWorkspace || !hasUnsavedPositions()) return null;
+  const workspaceId = state.activeWorkspace.id;
+  // Between invalidation and a successful load only the preserved draft exists.
+  if (!state.design) return state.preservedLayout?.workspaceId === workspaceId ? state.preservedLayout : null;
+  return { workspaceId, content: designLayoutContent(state.design, canvas.getPositions()) };
+}
+
+function invalidateActiveCatalog() {
+  state.preservedLayout = currentLayoutDraft();
   workspaceOperations.invalidate();
   viewAnalysis.clear();
   resetLayoutSaveState();
@@ -1803,7 +1467,7 @@ function invalidateActiveCatalog({ preservePendingLayout = false, expectedConnec
 async function openWorkspace(workspace, { historyMode = "push", navigationRequest = null } = {}) {
   const request = navigationRequest || workspaceNavigation.begin();
   try {
-    if (!await flushLayoutBeforeTransition() || !request.isCurrent()) return false;
+    if (!await flushLayoutBeforeTransition(workspace.id) || !request.isCurrent()) return false;
     if (!await designEditors.requestDiscardDrafts() || !request.isCurrent()) return false;
     persistCanvasView();
     workspaceOperations.invalidate();
@@ -1825,7 +1489,7 @@ async function openWorkspace(workspace, { historyMode = "push", navigationReques
       selectedViewId: null,
     });
     syncWorkspaceNavigation(historyMode);
-    await loadActiveWorkspace({ clearConflictOnSuccess: true });
+    await loadActiveDesign();
     if (!request.isCurrent() || state.activeWorkspace?.id !== workspace.id) return false;
     if (state.catalog) restoreCanvasView(workspace.id);
     return true;
@@ -1834,11 +1498,7 @@ async function openWorkspace(workspace, { historyMode = "push", navigationReques
   }
 }
 
-async function loadActiveWorkspace(options = {}) {
-  return loadActiveDesign(options);
-}
-
-async function loadActiveDesign({ clearConflictOnSuccess = false } = {}) {
+async function loadActiveDesign({ discardPositions = false } = {}) {
   if (!isDesignWorkspace()) return;
   const workspaceId = state.activeWorkspace.id;
   const request = workspaceOperations.beginRead();
@@ -1853,94 +1513,16 @@ async function loadActiveDesign({ clearConflictOnSuccess = false } = {}) {
     });
     if (!request.isCurrent() || state.activeWorkspace?.id !== workspaceId) return;
     state.catalogError = null;
-    state.layoutError = null;
-    state.layoutDirty = false;
-    if (clearConflictOnSuccess) {
-      state.layoutConflict = false;
-      state.layoutConflictKind = null;
-    }
+    const local = discardPositions ? null : currentLayoutDraft();
+    const { positions, needsReview } = restoreDesignPositions(design, layout, local);
+    // A save for the previous snapshot must not replace this layout or end its review.
+    resetLayoutSaveState();
+    state.preservedLayout = null;
+    state.layoutConflict = needsReview;
+    state.layoutConflictKind = needsReview ? "review" : null;
     commitWorkspaceState({ design, designLayout: layout, designHistory: history, databaseCatalog: null }, {
-      canvasPositions: designPositions(design, layout),
+      canvasPositions: positions,
     });
-    const navigation = readWorkspaceNavigation(window.location.href);
-    // An enclosing navigation restore owns the final selection after loading.
-    if (!isRestoringWorkspaceNavigation() && navigation.workspaceId === workspaceId) {
-      applyWorkspaceNavigation(navigation);
-      syncWorkspaceNavigation("replace");
-    }
-  } catch (error) {
-    if (!request.isCurrent()) return;
-    if (error instanceof ApiError && error.code === "request_cancelled") return;
-    state.catalogError = error;
-  } finally {
-    const current = request.isCurrent();
-    request.finish();
-    if (current) {
-      state.catalogLoading = false;
-      canvas.setInteractive(true);
-      renderCatalogState();
-      updateHeader();
-    }
-  }
-}
-
-async function loadActiveCatalog({ clearConflictOnSuccess = false } = {}) {
-  if (!state.activeWorkspace) return;
-  const workspaceId = state.activeWorkspace.id;
-  const request = workspaceOperations.beginRead();
-  state.catalogLoading = true;
-  canvas.setInteractive(false);
-  state.catalogError = null;
-  renderCatalogState();
-  updateHeader();
-  try {
-    const response = await api.getCatalog(workspaceId, { signal: request.signal });
-    if (!request.isCurrent() || state.activeWorkspace?.id !== workspaceId) return;
-    const preservedLayout = state.preservedLayout?.workspaceId === workspaceId
-      ? state.preservedLayout
-      : null;
-    const activeWorkspace = preservedLayout
-      ? { ...response.workspace, columnOrders: preservedLayout.columnOrders }
-      : response.workspace;
-    state.workspaces = state.workspaces.map(workspace => (
-      workspace.id === response.workspace.id ? activeWorkspace : workspace
-    ));
-    synchronizeColumnOrderModes(response.catalog, activeWorkspace);
-    const catalog = applyColumnDisplayOrders(
-      response.catalog,
-      activeWorkspace.columnOrders,
-      state.columnOrderModes,
-    );
-    state.catalogError = null;
-    state.layoutError = null;
-    state.layoutDirty = Boolean(preservedLayout);
-    const workspaceRevisionChanged = Boolean(preservedLayout
-      && preservedLayout.expectedRevision !== response.workspace.revision);
-    const currentConnectionRevision = connectionById(response.workspace.connectionId)?.revision;
-    const connectionRevisionChanged = Boolean(preservedLayout
-      && preservedLayout.expectedConnectionRevision !== null
-      && preservedLayout.expectedConnectionRevision !== currentConnectionRevision);
-    const preservedLayoutConflict = Boolean(preservedLayout
-      && (preservedLayout.hadConflict || workspaceRevisionChanged || connectionRevisionChanged));
-    if (clearConflictOnSuccess && !preservedLayoutConflict) {
-      state.layoutConflict = false;
-      state.layoutConflictKind = null;
-    }
-    if (preservedLayoutConflict) {
-      state.layoutConflict = true;
-      state.layoutConflictKind = workspaceRevisionChanged || preservedLayout.hadConflictKind === "workspace"
-        ? "workspace"
-        : "connection";
-    }
-    commitWorkspaceState({ activeWorkspace, databaseCatalog: response.catalog, catalog }, {
-      canvasPositions: preservedLayout?.positions || response.positions,
-    });
-    if (preservedLayout) {
-      state.preservedLayout = null;
-      state.layoutVersion += 1;
-      if (!preservedLayoutConflict) state.layoutTimer = window.setTimeout(saveLayout, 550);
-    }
-    renderWorkspaces();
     const navigation = readWorkspaceNavigation(window.location.href);
     // An enclosing navigation restore owns the final selection after loading.
     if (!isRestoringWorkspaceNavigation() && navigation.workspaceId === workspaceId) {
@@ -1969,39 +1551,21 @@ async function refreshCatalog() {
     openWorkspaces();
     return;
   }
+  if (state.catalogError) return loadActiveDesign();
   if (state.layoutConflict) {
-    showToast("Use “Reload server layout” to resolve the layout conflict explicitly.", { error: true });
+    showToast("Resolve the layout conflict before refreshing the design.", { error: true });
     return;
   }
   if (state.layoutSaving || state.layoutDirty) {
     showToast("Wait for the pending layout save before refreshing the catalog.");
     return;
   }
-  await loadActiveWorkspace();
+  await loadActiveDesign();
 }
 
 function reloadConflict() {
   if (!state.activeWorkspace || !state.layoutConflict || state.catalogLoading) return;
-  loadActiveWorkspace({ clearConflictOnSuccess: true });
-}
-
-function synchronizeColumnOrderModes(databaseCatalog = state.databaseCatalog, workspace = state.activeWorkspace) {
-  if (!databaseCatalog) {
-    state.columnOrderModes.clear();
-    return;
-  }
-  const customTables = new Set(
-    (workspace?.columnOrders || []).map(order => order.name),
-  );
-  const next = new Map();
-  for (const table of databaseCatalog.tables) {
-    next.set(
-      table.name,
-      state.columnOrderModes.get(table.name)
-        || (customTables.has(table.name) ? "custom" : "database"),
-    );
-  }
-  state.columnOrderModes = next;
+  loadActiveDesign({ discardPositions: true });
 }
 
 function customColumnOrder(tableName) {
@@ -2162,14 +1726,7 @@ async function saveLayout() {
   window.clearTimeout(state.layoutTimer);
   if (!state.layoutDirty || state.layoutSaving || state.layoutConflict || !state.activeWorkspace || !state.catalog) return;
   const workspaceId = state.activeWorkspace.id;
-  const designWorkspace = isDesignWorkspace();
-  const connection = designWorkspace ? null : connectionById(state.activeWorkspace.connectionId);
-  if (!designWorkspace && !connection) {
-    state.layoutError = new Error("The workspace connection is unavailable. Reload connections before saving this layout");
-    renderCatalogState();
-    return;
-  }
-  if (designWorkspace && (!state.design || !state.designLayout)) {
+  if (!state.design || !state.designLayout) {
     state.layoutError = new Error("The saved design layout is unavailable. Refresh the design before saving positions");
     renderCatalogState();
     return;
@@ -2181,29 +1738,16 @@ async function saveLayout() {
   state.layoutError = null;
   renderCatalogState();
   updateHeader();
-  const savePromise = designWorkspace
-    ? api.replaceDesignLayout(workspaceId, {
-      expectedLayoutRevision: state.designLayout.revision,
-      expectedDesignRevision: state.design.revision,
-      content: designLayoutContent(state.design, positions, state.designLayout.content.objects),
-    })
-    : api.updateLayout(workspaceId, {
-      expectedRevision: state.activeWorkspace.revision,
-      expectedConnectionRevision: connection.revision,
-      tables: positions,
-      columnOrders: state.activeWorkspace.columnOrders || [],
-    });
+  const savePromise = api.replaceDesignLayout(workspaceId, {
+    expectedLayoutRevision: state.designLayout.revision,
+    expectedDesignRevision: state.design.revision,
+    content: designLayoutContent(state.design, positions, state.designLayout.content.objects),
+  });
   state.layoutSavePromise = savePromise;
   try {
     const result = await savePromise;
     if (saveGeneration !== state.layoutSaveGeneration || state.activeWorkspace?.id !== workspaceId) return;
-    if (designWorkspace) {
-      commitWorkspaceState({ designLayout: result }, { render: false, canvas: false });
-    } else {
-      commitWorkspaceState({ activeWorkspace: result }, { render: false, canvas: false });
-      state.workspaces = state.workspaces.map(item => item.id === result.id ? result : item);
-      renderWorkspaces();
-    }
+    commitWorkspaceState({ designLayout: result }, { render: false, canvas: false });
     state.layoutDirty = state.layoutVersion !== version;
     state.layoutError = null;
   } catch (error) {
@@ -2222,7 +1766,7 @@ async function saveLayout() {
       renderConflict(error);
     } else if (error instanceof ApiError && error.status === 409 && error.code === "connection_conflict") {
       state.layoutConflict = true;
-      state.layoutConflictKind = "connection";
+      state.layoutConflictKind = "review";
       state.layoutError = null;
       renderConflict(error);
       await loadConnections();
@@ -2241,7 +1785,7 @@ async function saveLayout() {
 }
 
 function applyLayoutToCurrentConnection() {
-  if (state.catalogLoading || !state.layoutConflict || state.layoutConflictKind !== "connection") return;
+  if (state.catalogLoading || !state.layoutConflict || state.layoutConflictKind !== "review") return;
   state.layoutConflict = false;
   state.layoutConflictKind = null;
   state.layoutDirty = true;
@@ -2252,7 +1796,7 @@ function applyLayoutToCurrentConnection() {
   saveLayout();
 }
 
-async function flushLayoutBeforeTransition() {
+async function flushLayoutBeforeTransition(nextWorkspaceId = null) {
   window.clearTimeout(state.layoutTimer);
   if (state.layoutConflict) {
     showToast("Resolve the layout conflict before leaving this workspace.", { error: true });
@@ -2260,9 +1804,23 @@ async function flushLayoutBeforeTransition() {
   }
   if (state.layoutDirty && !state.layoutSaving) await saveLayout();
   if (state.layoutSavePromise) await state.layoutSavePromise.catch(() => null);
-  if (state.layoutDirty || state.layoutSaving || state.layoutError) {
+  if (hasUnsavedPositions() && !state.preservedLayout) {
     showToast("The current layout could not be saved. Retry or reload it before leaving this workspace.", { error: true });
     return false;
+  }
+  const pending = state.preservedLayout;
+  if (pending && pending.workspaceId !== nextWorkspaceId) {
+    const discard = await new Promise(resolve => askConfirmation({
+      title: "Discard unsaved table positions?",
+      message: "Keep your positions and retry loading the current workspace to review them, or discard them to continue.",
+      label: "Discard positions",
+      cancelLabel: "Keep positions",
+      callback: () => resolve(true),
+      onCancel: () => resolve(false),
+    }));
+    if (!discard || state.preservedLayout !== pending) return false;
+    state.preservedLayout = null;
+    renderCatalogState();
   }
   return true;
 }
@@ -2698,7 +2256,7 @@ function conflictPanel(error) {
   const conflict = error instanceof ApiError && error.code === "design_conflict";
   return errorPanel(error, {
     retryLabel: conflict ? "Reload design" : null,
-    onRetry: conflict ? () => loadActiveDesign({ clearConflictOnSuccess: true }) : null,
+    onRetry: conflict ? () => loadActiveDesign() : null,
   });
 }
 
@@ -2876,7 +2434,7 @@ async function executeDesignHistoryMoveConfirmed(direction) {
     state.historySubmitting = false;
     updateHeader();
   }
-  if (reloadAfterFailure) await loadActiveDesign({ clearConflictOnSuccess: true });
+  if (reloadAfterFailure) await loadActiveDesign();
 }
 
 function baselineResetChangeLabel(change) {
@@ -2904,7 +2462,7 @@ async function requestDesignBaselineReset() {
   } catch (error) {
     errorToast(error);
     if (error instanceof ApiError && error.code === "design_already_at_baseline") {
-      await loadActiveDesign({ clearConflictOnSuccess: true });
+      await loadActiveDesign();
     }
   }
 }
@@ -2946,7 +2504,7 @@ async function executeDesignBaselineReset(preview) {
     state.historySubmitting = false;
     updateHeader();
   }
-  if (reloadAfterFailure) await loadActiveDesign({ clearConflictOnSuccess: true });
+  if (reloadAfterFailure) await loadActiveDesign();
 }
 
 async function submitDesignTable(event) {
@@ -3146,10 +2704,7 @@ function bindEvents() {
     }
   });
 
-  elements.newWorkspaceButton.addEventListener("click", () => {
-    openWorkspaces();
-    elements.workspaceName.focus();
-  });
+  elements.newWorkspaceButton.addEventListener("click", () => openWorkspaces({ create: true }));
   elements.workspacesButton.addEventListener("click", openWorkspaces);
   elements.refreshCatalogButton.addEventListener("click", refreshCatalog);
   elements.saveLayoutButton.addEventListener("click", saveLayoutImmediately);
@@ -3184,17 +2739,6 @@ function bindEvents() {
   elements.applyConnectionLayoutButton.addEventListener("click", applyLayoutToCurrentConnection);
   elements.reloadConflictButton.addEventListener("click", reloadConflict);
   document.querySelectorAll("[data-layer]").forEach(button => button.addEventListener("click", () => setLayer(button.dataset.layer)));
-
-  elements.reloadWorkspacesButton.addEventListener("click", loadWorkspaces);
-  elements.reloadWorkspacesButton.addEventListener("click", snapshots.refresh);
-  elements.workspaceConnection.addEventListener("change", () => void updateWorkspaceDatabase());
-  elements.workspaceMode.addEventListener("change", updateWorkspaceMode);
-  elements.workspaceForm.addEventListener("submit", submitWorkspace);
-  elements.workspacesDialog.addEventListener("close", () => {
-    if (elements.workspacesDialog.open) return;
-    state.workspaceDialogGeneration += 1;
-    workspaceNamespaceRequests.cancel();
-  });
 
   elements.addDesignColumnButton.addEventListener("click", () => tableEditor.appendColumn());
   elements.designTableForm.addEventListener("submit", submitDesignTable);
@@ -3329,7 +2873,8 @@ function bindEvents() {
   });
   window.addEventListener("pagehide", persistCanvasView);
   window.addEventListener("beforeunload", event => {
-    if (!snapshots.hasDraft && !tableEditor.hasDraft && !designEditors.hasDraft && !sqlConsole.hasOpenTransaction()) return;
+    if (!hasUnsavedPositions()
+        && !snapshots.hasDraft && !tableEditor.hasDraft && !designEditors.hasDraft && !sqlConsole.hasOpenTransaction()) return;
     event.preventDefault();
     event.returnValue = "";
   });
@@ -3399,15 +2944,14 @@ const tableBrowser = createTableBrowser({
 });
 
 const snapshots = bindSnapshotWorkspaces({ openDialog, askConfirmation });
+const { openWorkspaces, loadWorkspaces, deleteWorkspaceRecord, renderWorkspaceConnectionOptions } = createWorkspacePicker({
+  api, state, openDialog, askConfirmation, showToast, errorToast, openConnections: () => openConnections(),
+  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, updateHeader, refreshSnapshots: snapshots.refresh,
+});
 const connections = createConnectionManager({
   api, state, elements, connectionById, stateCard, openDialog, askConfirmation,
   showToast, errorToast, flushLayoutBeforeTransition, invalidateActiveCatalog,
-  loadActiveWorkspace, openWorkspace, deleteWorkspaceRecord,
-  renderWorkspaceConnectionOptions() {
-    if (!elements.workspacesDialog.open) return;
-    populateWorkspaceConnections();
-    void updateWorkspaceDatabase();
-  },
+  loadActiveDesign, openWorkspace, deleteWorkspaceRecord, renderWorkspaceConnectionOptions,
   renderSqlTarget,
 });
 const { loadConnections, renderConnections, openConnections } = connections;

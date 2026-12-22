@@ -67,6 +67,16 @@ class Namespace(Protocol):
     def system(self) -> bool: ...
 
 
+class Catalog(Protocol):
+    """Identity shared by native catalogs. Each engine keeps its own schema details."""
+
+    @property
+    def namespace(self) -> str: ...
+
+    @property
+    def fingerprint(self) -> str: ...
+
+
 class TargetBackend(Protocol):
     """An installed adapter declares its exact profile shapes and capabilities."""
 
@@ -86,6 +96,8 @@ class TargetBackend(Protocol):
     def test_connection(self) -> ConnectionTest: ...
 
     def list_namespaces(self) -> tuple[Namespace, ...]: ...
+
+    def inspect_catalog(self, namespace: str) -> Catalog: ...
 
 
 class BackendUnavailableError(RuntimeError):

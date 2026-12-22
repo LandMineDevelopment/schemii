@@ -47,16 +47,11 @@ report the discovery limit.
   resolution. The coordinator merges only completed, independently reviewed work
   with applicable current-head acceptance and an exact-head guard, then updates
   issues/rollups and cleans completed owned resources.
-- Apply the testing and verification reuse section of `AGENTS.md`. The coordinator
-  owns acceptance scheduling: assign focused checks, record source-bound evidence
-  and inspect existing local receipts against the current PR head. Reviewers
-  inspect that evidence and reproduce material gaps; handoffs and merges do not justify another full
-  local suite. GitHub Actions is disabled. Use `./ci.sh` for offline smoke,
-  `./ci.sh --selected --plan` for change planning, `./ci.sh --selected --feedback`
-  for deterministic feedback with acceptance pending, and coordinator-scheduled
-  `./ci.sh --selected` for the complete selected local plan.
-  Keep receipts and browser evidence private; never require hosted checks
-  or dispatch Actions to manufacture evidence.
+- Follow the [quick verification guide](../../../docs/testing-feedback.md).
+  Run `./ci.sh` and a focused temporary check. Keep verification under three
+  minutes. Review the existing evidence and state any gaps. Keep evidence
+  private. GitHub Actions is disabled.
+
 - For coordinated UI acceptance, follow the existing harness runbook to prepare
   `./test.sh --controller t3`. Dispatch ready isolated lanes, claim each to the
   actual returned agent ID, then send its private session file. Workers keep that

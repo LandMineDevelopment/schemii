@@ -271,10 +271,10 @@ def execute_action(services, owner, workspace_id, action, *, expected=None, sour
         access = services.connections.for_product("schemii")
         check_sources = partial(check_approved_sources, access, owner, sources)
         if parsed.operation == 'list_namespaces':
-            result = list_namespaces(access, binding, services.postgres, check_sources=check_sources)
+            result = list_namespaces(access, binding, check_sources=check_sources)
         else:
             with use_probe(access, binding, TargetOperation.TEST_CONNECTION,
-                           services.postgres, check_sources=check_sources) as target:
+                           check_sources=check_sources) as target:
                 result = connections.connection_test_result(target)
         return result.model_dump(mode='json', by_alias=True)
     kwargs = {key: getattr(parsed.args, key) for key in type(parsed.args).model_fields}

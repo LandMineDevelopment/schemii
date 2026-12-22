@@ -539,7 +539,7 @@ class MigrationExecutionCoordinator:
             binding = check_plan_target(self._connections, record, TargetOperation.MIGRATION_APPLY)
             with self._connections.use_operation(
                 owner_id, record.authority.connection_id, TargetOperation.MIGRATION_APPLY,
-                self._postgres, expected=binding, check_access=check_sources,
+                expected=binding, check_access=check_sources,
             ) as target:
                 if target.connection.database != record.authority.database:
                     raise TargetChangedError()
@@ -768,7 +768,7 @@ class MigrationExecutionCoordinator:
 
             with self._connections.use_operation(
                 owner_id, plan.authority.connection_id, TargetOperation.MIGRATION_APPLY,
-                self._postgres, expected=binding, check_access=check_sources,
+                expected=binding, check_access=check_sources,
             ) as target:
                 if target.connection.database != plan.authority.database:
                     raise TargetChangedError()

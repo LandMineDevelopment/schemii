@@ -1,5 +1,7 @@
 # Inspection test setup and evidence
 
+> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+
 Work for [#126](https://github.com/LandMineDevelopment/schemii/issues/126),
 against original baseline `77af33c`. Merged PR #150 and its historical verification
 are recorded below. The September 30 follow-up reduces median process wall time

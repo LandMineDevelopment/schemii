@@ -7,13 +7,10 @@ Python environment.
 
 ```bash
 python scripts/check_runtime_parity.py
-python -m pytest -q tests/test_runtime_parity.py
 ```
 
-The full local CI plan runs the checker first. The DevOps importer recognizes
-the same command as `runtime-parity`. A passing source check reports
+Use this check when changing runtime inputs. A passing source check reports
 `live_acceptance: pending`. It needs no running services, database or credentials.
-The tests mutate disposable copies of the actual build and deployment files.
 
 ## What the check covers
 
@@ -117,8 +114,8 @@ It includes the metadata dump, identity, key probe and original secrets.
    dependencies, startup probes, package data or backup contents.
 2. When dependencies change, review the constraints, locks and image digests.
    Recompute the SHA-256 of each changed file listed in `dependency_inputs`.
-3. Add a mutation test for the changed boundary. Run the source checks above
-   and inspect `./ci.sh --selected --plan --base <integration-branch>`.
+3. Check a temporary example for the changed boundary. Run the source checks above
+   and inspect `./ci.sh --plan --base <integration-branch>`.
 4. Coordinate the selected deployment checks on owned disposable fixtures.
    Use only the launcher for stack operations. The [authenticated API smoke](runtime-api-smoke.md)
    requires an explicit origin and a private, test-owned fixture. Keep evidence for

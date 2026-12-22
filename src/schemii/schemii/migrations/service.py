@@ -477,7 +477,7 @@ class MigrationService:
         operation = TargetOperation.MIGRATION_REVIEW
         try:
             with self._connections.use_operation(
-                owner_id, workspace.connection_id, operation, self._postgres, expected=expected,
+                owner_id, workspace.connection_id, operation, expected=expected,
                 check_access=check_assistant,
             ) as target:
                 binding = target.binding
@@ -491,7 +491,7 @@ class MigrationService:
                         "The connection no longer targets the workspace database",
                     )
                 check_assistant()
-                catalog = self._postgres.introspect(target.connection, workspace.namespace)
+                catalog = target.backend.inspect_catalog(workspace.namespace)
                 if catalog.database != workspace.database or catalog.namespace != workspace.namespace:
                     raise TargetChangedError()
                 connection_revision = binding.identity.revision
@@ -539,7 +539,7 @@ class MigrationService:
         if inspected_table_names:
             try:
                 with self._connections.use_operation(
-                    owner_id, workspace.connection_id, operation, self._postgres, expected=binding,
+                    owner_id, workspace.connection_id, operation, expected=binding,
                     check_access=check_assistant,
                 ) as target:
                     check_assistant()
@@ -866,7 +866,7 @@ class MigrationService:
             # and recheck grants between probes without acquiring another lock.
             with (
                 self._connections.use_operation(
-                    owner_id, connection_id, operation, self._postgres, expected=binding,
+                    owner_id, connection_id, operation, expected=binding,
                     check_access=check_assistant,
                 ) as target,
                 ColumnConversionBatch() as batch,
@@ -990,13 +990,13 @@ class MigrationService:
 
         try:
             with self._connections.use_operation(
-                owner_id, record.authority.connection_id, operation, self._postgres, expected=binding,
+                owner_id, record.authority.connection_id, operation, expected=binding,
                 check_access=check_sources,
             ) as target:
                 if target.connection.database != record.authority.database:
                     raise TargetChangedError()
                 check_sources()
-                current_catalog = self._postgres.introspect(target.connection, record.authority.namespace)
+                current_catalog = target.backend.inspect_catalog(record.authority.namespace)
                 authorize_drift()
         except TARGET_ERRORS as error:
             raise migration_target_error(error) from error

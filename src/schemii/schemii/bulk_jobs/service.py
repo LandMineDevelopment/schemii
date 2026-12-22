@@ -314,7 +314,7 @@ class BulkJobService:
                 settings = self.console._validate_settings_revision(owner, value["settingsRevision"])
                 statements = self.validate_batch(value["batches"][index]["sql"], settings.statement_limit)
                 with console_access_errors(), self.connections.use_operation(
-                    owner, target.connection_id, TargetOperation.BULK_IMPORT, self.postgres, expected=binding,
+                    owner, target.connection_id, TargetOperation.BULK_IMPORT, expected=binding,
                 ) as authorized:
                     resolved = authorized.connection
                     if not matches_target(owner, target, resolved):

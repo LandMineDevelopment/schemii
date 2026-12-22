@@ -129,8 +129,13 @@ class SQLiteAdapter:
         self._probe(TargetOperation.LIST_NAMESPACES)
         return (SnapshotNamespace(),)
 
-    def inspect_catalog(self) -> SQLiteCatalog:
+    def inspect_catalog(self, namespace: str) -> SQLiteCatalog:
         self._require_operation(TargetOperation.INSPECT_CATALOG)
+        if namespace != "main":
+            raise ConnectionTargetForbiddenError(
+                "Snapshots expose only the main namespace.",
+                code="target_operation_unsupported",
+            )
         return self._runtime.reader.inspect_catalog(
             self._runtime.check,
             expected_sha256=self._target.sha256,

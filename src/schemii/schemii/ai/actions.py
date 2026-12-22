@@ -131,7 +131,6 @@ def relation_browser(
             if connection_access is not None
             else services.connections
         ),
-        postgres=services.postgres,
     )
 
 

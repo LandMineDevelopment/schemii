@@ -13,6 +13,7 @@ from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.postgres.models import PostgresCatalog
 from schemii.schemii.ai.source_decision import ApprovedSource, check_approved_sources
+from schemii.schemii.catalog.service import live_backend
 from schemii.schemii.designs.models import SchemiiDesign, SchemiiDesignLayout
 from schemii.schemii.designs.store import DesignRepository
 from schemii.schemii.migrations.service import MigrationServiceError
@@ -254,7 +255,7 @@ def open_postgres_workspace(
     operation = TargetOperation.INSPECT_CATALOG
     try:
         with discovery_errors(), access.use_operation(
-            actor, body.connection_id, operation, request.app.state.services.postgres,
+            actor, body.connection_id, operation,
             expected=_assistant_target(principal),
             check_access=_catalog_admission(request, principal),
         ) as target:
@@ -266,9 +267,7 @@ def open_postgres_workspace(
             created = False
             if workspace is None:
                 _recheck_catalog_access(request, principal, binding)
-                catalog = request.app.state.services.postgres.introspect(
-                    target.connection, body.namespace
-                )
+                catalog = live_backend(target).inspect_catalog(body.namespace)
                 _check_assistant_access(request, principal)
                 migrations = request.app.state.services.migrations
                 assert migrations is not None
@@ -421,7 +420,6 @@ def update_workspace_layout(
             principal.user_id,
             workspace.connection_id,
             TargetOperation.INSPECT_CATALOG,
-            request.app.state.services.postgres,
             expected=_assistant_target(principal),
             check_access=_catalog_admission(request, principal),
         ) as target:
@@ -435,10 +433,7 @@ def update_workspace_layout(
                     details={"currentRevision": connection.revision},
                 )
             _check_assistant_access(request, principal)
-            catalog = request.app.state.services.postgres.introspect(
-                connection,
-                workspace.namespace,
-            )
+            catalog = live_backend(target).inspect_catalog(workspace.namespace)
             _recheck_catalog_access(request, principal, target.binding)
             _require_workspace_target(workspace, target.binding, catalog.database, catalog.namespace)
             _validate_layout_tables(body, catalog)
@@ -516,17 +511,13 @@ def get_workspace_catalog(
         principal.user_id,
         workspace.connection_id,
         TargetOperation.INSPECT_CATALOG,
-        request.app.state.services.postgres,
         expected=_assistant_target(principal),
         check_access=_catalog_admission(request, principal),
     ) as target:
         connection = target.connection
         _require_workspace_target(workspace, target.binding, connection.database)
         _check_assistant_access(request, principal)
-        catalog = request.app.state.services.postgres.introspect(
-            connection,
-            workspace.namespace,
-        )
+        catalog = live_backend(target).inspect_catalog(workspace.namespace)
         _require_workspace_target(workspace, target.binding, catalog.database, catalog.namespace)
         binding = target.binding
     live_tables = {table.name for table in catalog.tables}

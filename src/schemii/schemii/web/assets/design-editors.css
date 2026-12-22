@@ -220,7 +220,6 @@
   .span-2, .span-3 { grid-column: 1; }
 }
 /* Keep essential schema authoring text at the shared form scale. */
-.workspace-form label,
 .form-grid label,
 .design-field,
 .design-table-name,
@@ -242,8 +241,6 @@
   color: var(--muted);
   font-size: var(--ui-type-helper);
 }
-.workspace-form input,
-.workspace-form select,
 .form-grid input:not([type="checkbox"]),
 .form-grid select,
 .design-field input,
@@ -267,7 +264,6 @@
 .design-check-dependencies strong,
 .relationship-mapping > header strong,
 .relationship-mapping-target small { font-size: var(--ui-type-label); }
-.workspace-form > .ui-button,
 .manager-actions .ui-button,
 .joined-control .ui-button { font-size: var(--ui-type-control); }
 .design-view-query textarea {

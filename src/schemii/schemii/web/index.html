@@ -13,6 +13,7 @@
     <link rel="stylesheet" href="assets/app.css" />
     <link rel="stylesheet" href="assets/workspace-canvas.css" />
     <link rel="stylesheet" href="assets/workspace-browser.css" />
+    <link rel="stylesheet" href="assets/workspace-picker.css" />
     <link rel="stylesheet" href="assets/design-editors.css" />
     <link rel="stylesheet" href="assets/workspace-inspector.css" />
     <link rel="stylesheet" href="assets/snapshot-diagram.css" />
@@ -134,7 +135,7 @@
             <div class="catalog-state" id="catalog-state" role="status" aria-live="polite"></div>
             <div class="conflict-banner" id="conflict-banner" role="alert" hidden>
               <span id="conflict-message"><strong>Layout conflict</strong> Local table positions are preserved and saving has stopped.</span>
-              <button class="ui-button compact" id="apply-connection-layout-button" type="button" hidden>Apply to current target</button>
+              <button class="ui-button compact" id="apply-connection-layout-button" type="button" hidden>Keep my positions</button>
               <button class="ui-button compact" id="reload-conflict-button" type="button">Reload server layout</button>
             </div>
             <div class="canvas-stage" id="canvas-stage">
@@ -355,31 +356,76 @@
       </article>
     </dialog>
 
-    <dialog class="ui-dialog manager-dialog" id="workspaces-dialog" aria-labelledby="workspaces-title">
-      <div class="ui-dialog__shell">
-        <header class="ui-dialog__head"><div><small>Saved schema work</small><h2 id="workspaces-title">Workspaces</h2><p>Choose a local design or create a database-backed design from PostgreSQL. Database permissions determine which operations are allowed.</p></div><button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close workspaces"></button></header>
-        <div class="dialog-toolbar">
-          <span id="workspaces-count">Loading workspaces</span>
-          <button class="ui-button compact" id="open-snapshots" type="button" data-ui-icon-leading="database" aria-haspopup="dialog" hidden>SQLite snapshots</button>
-          <button class="ui-icon-button compact" id="reload-workspaces-button" type="button" data-ui-icon="refresh" aria-label="Reload workspaces"></button>
+    <template id="workspace-welcome">
+      <section class="workspace-welcome">
+        <svg aria-hidden="true" viewBox="0 0 162 86" fill="none" stroke="currentColor" stroke-width="1.6">
+          <path stroke="var(--accent)" d="M60 34h12q6 0 6 6v6q0 6 6 6h13"/>
+          <g fill="var(--panel)" stroke="var(--line-strong)">
+            <rect x="6" y="5" width="54" height="62" rx="6"/>
+            <rect x="97" y="23" width="59" height="58" rx="6"/>
+            <path d="M6 23h54m37 18h59"/>
+          </g>
+          <g stroke-linecap="round" stroke-width="3">
+            <path stroke="var(--accent)" d="M16 14h23m68 18h25"/>
+            <path d="M16 34h6m6 0h18M16 45h6m6 0h12M16 56h6m6 0h21M107 52h6m6 0h17M107 63h6m6 0h24"/>
+          </g>
+          <g fill="var(--accent)" stroke="none"><circle cx="60" cy="34" r="3"/><circle cx="97" cy="52" r="3"/></g>
+        </svg>
+        <h2>Open a workspace</h2>
+        <p>Pick up a saved design, start with a blank canvas or bring in a PostgreSQL schema.</p>
+        <div class="ui-action-group wrap">
+          <button class="ui-button primary" type="button" data-open>Browse workspaces</button>
+          <button class="ui-button" type="button" data-connect>Manage connections</button>
         </div>
-        <div class="manager-list" id="workspaces-list" aria-live="polite"></div>
-        <form class="workspace-form" id="workspace-form">
-          <header><strong>Create workspace</strong><small id="workspace-form-copy">Start a database-independent schema design.</small></header>
-          <label id="workspace-name-field"><span>Name</span><input id="workspace-name" required maxlength="128" autocomplete="off" placeholder="Inventory design" /></label>
-          <label><span>Workspace type</span><select id="workspace-mode"><option value="detached">Local design · no database</option><option value="postgres">PostgreSQL-backed design</option></select></label>
-          <label class="workspace-target-field" hidden>
-            <span>Connection</span>
-            <span class="workspace-profile-picker">
-              <select id="workspace-connection"><option value="">Select a PostgreSQL connection</option></select>
-              <span id="workspace-profile-name" aria-hidden="true">Select a PostgreSQL connection</span>
-            </span>
-          </label>
-          <label class="workspace-target-field" hidden><span>Database</span><output id="workspace-database">Select a connection</output></label>
-          <label class="workspace-target-field" hidden><span>Namespace</span><span id="workspace-namespace-picker"></span><small>Only schemas visible to this connection's PostgreSQL role are listed.</small></label>
-          <div class="form-status span-all" id="workspace-form-status" aria-live="polite"></div>
-          <button class="ui-button primary" id="create-workspace-button" type="submit">Create and open</button>
-        </form>
+      </section>
+    </template>
+
+    <dialog class="ui-dialog" id="workspaces-dialog" aria-labelledby="workspaces-title">
+      <div class="ui-dialog__shell">
+        <header class="ui-dialog__head">
+          <h2 id="workspaces-title">Workspaces</h2>
+          <button class="ui-button compact" id="open-snapshots" type="button" data-ui-icon-leading="database" aria-haspopup="dialog" hidden>SQLite snapshots</button>
+          <button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close workspaces"></button>
+        </header>
+        <div class="workspace-picker">
+          <section class="workspace-library" aria-labelledby="saved-workspaces">
+            <header>
+              <h3 id="saved-workspaces">Saved designs <span id="workspaces-count" role="status"></span></h3>
+              <button class="ui-icon-button compact" id="reload-workspaces-button" type="button" data-ui-icon="refresh" aria-label="Reload workspaces"></button>
+            </header>
+            <label class="workspace-search">
+              <input id="workspace-filter" type="search" placeholder="Find a workspace" aria-label="Find by name, connection, database or schema" autocomplete="off" />
+            </label>
+            <div id="workspaces-list"></div>
+          </section>
+          <form id="workspace-form" aria-labelledby="new-workspace-title">
+            <h3 id="new-workspace-title">New workspace</h3>
+            <fieldset id="workspace-mode" aria-label="Design source">
+              <label><input type="radio" name="source" value="detached" checked />Local design</label>
+              <label><input type="radio" name="source" value="postgres" />PostgreSQL</label>
+            </fieldset>
+            <div id="workspace-name-field">
+              <label for="workspace-name">Workspace name</label>
+              <input id="workspace-name" required maxlength="128" autocomplete="off" placeholder="Inventory design" />
+              <p>Start with a blank canvas. Your design is saved in Schemii.</p>
+            </div>
+            <fieldset id="workspace-target" hidden disabled>
+              <div id="workspace-profiles">
+                <label for="workspace-connection">Connection</label>
+                <span class="workspace-profile-picker">
+                  <select id="workspace-connection" required></select>
+                  <span id="workspace-profile-name" aria-hidden="true"></span>
+                </span>
+                <small id="workspace-database"></small>
+                <div id="workspace-namespace-picker"><span>Schema</span></div>
+              </div>
+              <p id="workspace-import-hint"></p>
+              <button class="ui-button" id="workspace-manage-connections" type="button" aria-haspopup="dialog">Manage connections</button>
+            </fieldset>
+            <div id="workspace-form-status" role="status"></div>
+            <button class="ui-button primary" id="create-workspace-button" type="submit">Create design</button>
+          </form>
+        </div>
       </div>
     </dialog>
 

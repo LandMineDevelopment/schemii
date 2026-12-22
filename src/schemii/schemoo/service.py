@@ -56,14 +56,14 @@ class AssistantModelAccess:
         return self.binding
 
     @contextmanager
-    def use_operation(self, actor, connection_id, operation, gateway, *, expected=None):
+    def use_operation(self, actor, connection_id, operation, *, expected=None):
         def check():
             binding = self.check_operation(actor, connection_id, operation, expected=expected)
             if self.check_sources is not None:
                 self.check_sources()
             return binding
 
-        with self._connections.use_checked_operation(check, operation, gateway) as target:
+        with self._connections.use_checked_operation(check, operation) as target:
             # Target admission may have waited. The next call can inspect the
             # live catalog immediately, without a Console statement callback.
             check()
