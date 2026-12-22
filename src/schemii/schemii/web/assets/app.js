@@ -1267,7 +1267,7 @@ function renderCatalogState() {
   if (state.layoutError && !state.layoutConflict) {
     const panel = errorPanel(state.layoutError, { retryLabel: "Retry layout save", onRetry: saveLayout });
     const reload = element("button", { className: "ui-button compact", type: "button", text: "Reload saved design and layout" });
-    reload.addEventListener("click", () => loadActiveDesign());
+    reload.addEventListener("click", () => loadActiveDesign({ discardPositions: true }));
     panel.append(reload);
     elements.catalogState.append(panel);
     return;
@@ -1493,7 +1493,7 @@ async function openWorkspace(workspace, { historyMode = "push", navigationReques
   }
 }
 
-async function loadActiveDesign({ clearConflictOnSuccess = false } = {}) {
+async function loadActiveDesign({ clearConflictOnSuccess = false, discardPositions = false } = {}) {
   if (!isDesignWorkspace()) return;
   const workspaceId = state.activeWorkspace.id;
   const request = workspaceOperations.beginRead();
@@ -1510,9 +1510,13 @@ async function loadActiveDesign({ clearConflictOnSuccess = false } = {}) {
     state.catalogError = null;
     state.layoutError = null;
     const pending = state.preservedLayout?.workspaceId === workspaceId ? state.preservedLayout : null;
-    const { positions, needsReview } = restoreDesignPositions(design, layout, pending);
+    // After the first refresh the canvas owns the draft, including moves made during review.
+    const local = state.layoutConflictKind === "connection" && state.design
+      ? { content: designLayoutContent(state.design, canvas.getPositions()) }
+      : pending;
+    const { positions, needsReview } = restoreDesignPositions(design, layout, discardPositions ? null : local);
     state.layoutDirty = false;
-    if (pending || clearConflictOnSuccess) {
+    if (local || clearConflictOnSuccess || discardPositions) {
       state.layoutConflict = needsReview;
       state.layoutConflictKind = needsReview ? "connection" : null;
     }
@@ -1561,7 +1565,7 @@ async function refreshCatalog() {
 
 function reloadConflict() {
   if (!state.activeWorkspace || !state.layoutConflict || state.catalogLoading) return;
-  loadActiveDesign({ clearConflictOnSuccess: true });
+  loadActiveDesign({ discardPositions: true });
 }
 
 function customColumnOrder(tableName) {
@@ -1745,6 +1749,7 @@ async function saveLayout() {
     if (saveGeneration !== state.layoutSaveGeneration || state.activeWorkspace?.id !== workspaceId) return;
     commitWorkspaceState({ designLayout: result }, { render: false, canvas: false });
     state.layoutDirty = state.layoutVersion !== version;
+    if (!state.layoutDirty && !state.layoutConflict) state.layoutConflictKind = null;
     state.layoutError = null;
   } catch (error) {
     if (saveGeneration !== state.layoutSaveGeneration || state.activeWorkspace?.id !== workspaceId) return;
@@ -1782,8 +1787,8 @@ async function saveLayout() {
 
 function applyLayoutToCurrentConnection() {
   if (state.catalogLoading || !state.layoutConflict || state.layoutConflictKind !== "connection") return;
+  // Keep the draft recoverable until the save succeeds.
   state.layoutConflict = false;
-  state.layoutConflictKind = null;
   state.layoutDirty = true;
   state.layoutError = null;
   renderConflict();
