@@ -266,7 +266,7 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
             )
         access = services.connections.for_product("schemii")
         with access.use_operation(
-            owner, connection.id, TargetOperation.TEST_CONNECTION, services.postgres
+            owner, connection.id, TargetOperation.TEST_CONNECTION
         ) as probe:
             resolved = probe.connection
             if (
@@ -293,10 +293,9 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
                     "The demo database connection did not pass its readiness check."
                 )
         with access.use_operation(
-            owner, connection.id, TargetOperation.INSPECT_CATALOG, services.postgres,
-            expected=binding,
+            owner, connection.id, TargetOperation.INSPECT_CATALOG, expected=binding,
         ) as inspection:
-            catalog = inspection.backend.introspect("bookstore")
+            catalog = inspection.backend.inspect_catalog("bookstore")
             access.check_operation(
                 owner, connection.id, TargetOperation.INSPECT_CATALOG, expected=binding,
             )

@@ -475,10 +475,9 @@ def main() -> None:
         password=password,
     )
     with services.connections.for_product("schemii").use_operation(
-        LOCAL_PROTOTYPE_USER_ID, FIXTURE_CONNECTION_ID,
-        TargetOperation.INSPECT_CATALOG, services.postgres,
+        LOCAL_PROTOTYPE_USER_ID, FIXTURE_CONNECTION_ID, TargetOperation.INSPECT_CATALOG,
     ) as target:
-        catalog = services.postgres.introspect(target.connection, "public")
+        catalog = target.backend.inspect_catalog("public")
         workspace_request = WorkspaceCreateRecord(
             name=f"{database}.public",
             connection_id=FIXTURE_CONNECTION_ID,
