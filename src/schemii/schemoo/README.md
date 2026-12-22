@@ -146,17 +146,8 @@ This is an interaction prototype, not a published semantic engine:
   Incomplete models may be saved but cannot execute invalid queries. Renames are
   not guessed. Unrelated changes warn without unnecessarily blocking valid queries.
 
-Checks: `.venv/bin/python -m pytest -q tests/test_schemoo_prototype.py
-tests/test_schemoo_filters.py tests/test_schemoo_routes.py` and
-`npx playwright test tests/e2e/schemoo-prototype.spec.js` against a running stack.
-PostgreSQL row/value semantics run in ordinary integration CI:
-`.venv/bin/python -m pytest -q tests/integration/test_schemoo_semantic_results.py
-tests/integration/test_schemer_calendar_results.py`. For local execution, explicitly
-select a disposable database with `SCHEMII_TEST_METADATA_DSN` and
-`SCHEMII_TEST_METADATA_PASSWORD`; no personal workspace or live-test flag is needed.
-See [the oracle coverage map](../../../docs/postgres-oracle-coverage.md) for the
-unique invariants, fixture ownership and authenticated assembled API check.
-Use only `./start.sh` to build/refresh the application.
+For a catalog change, open an owned model in a [manual QA lane](../../../testing/README.md),
+refresh its source and preview a known result. Use only `./start.sh` to refresh the app.
 
 ## Model assistant
 
@@ -224,11 +215,8 @@ in-memory only. The tool loop reserves one final response with tools disabled so
 reaching the step budget still produces an explanation of completed and remaining
 work. This ordinary workflow does not require a separate agent process.
 
-Focused checks: `tests/test_schemoo_ai_tools.py`,
-`tests/test_schemoo_ai_conversations.py`, `tests/test_schemoo_ai_routes.py`, and
-`tests/e2e/schemoo-ai.spec.js`. Route coverage is tested against the actual router;
-adding a Schemoo route requires extending the action adapter or documenting its
-exclusion.
+When adding a Schemoo route, extend its assistant adapter or document why it is
+excluded. Check the affected action in an owned model.
 
 ## Saved previews
 

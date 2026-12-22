@@ -313,128 +313,20 @@ select and authenticate an approved provider before sending schema or row contex
 
 ## Development checks
 
-GitHub Actions is disabled. Run `./ci.sh` for a quick offline smoke check with
-Python and Node. It checks runtime parity, workspace and model state, report
-caching, JSON deltas and Python compilation. It needs no dependency install,
-running application, browser or database. `./ci.sh --feedback` is equivalent.
+Run `./ci.sh` for a quick check of the current change. Use `./ci.sh --plan` to
+preview the scope or `--base REF` to choose a comparison branch. For Python
+application changes, install the checkout once in a virtual environment.
 
 ```bash
-./ci.sh --plan                  # Preview smoke and the nested change plan
-./ci.sh --selected --plan       # Inspect the change plan directly
-./ci.sh --selected --feedback   # Run its deterministic checks
-./ci.sh --selected              # Run change-specific acceptance
-./ci.sh --full                  # Run every acceptance layer
+python3 -m venv .venv
+.venv/bin/python -m pip install -c constraints.docker.txt -e '.[dev]'
+./ci.sh
 ```
 
-The coordinator schedules acceptance. `--selected` compares committed, staged
-and unstaged changes against `origin/main` by default. Unknown or mixed ownership
-selects full acceptance. With either `--selected` or `--full`, use `--plan` to
-preview the commands or `--feedback` to run only the deterministic checks.
-Smoke and feedback leave acceptance pending. Private receipts under
-`.schemii/local-ci/run-*/receipt.json` retain the source fingerprint, comparison
-base, selected profile, command timings and passed/failed/pending statuses, with
-sanitized per-case timing evidence where supported. Review the receipt against
-the current source before reusing it. A new agent, worktree, review or merge does
-not require repeating evidence that still applies. There are no required hosted
-checks or automatic artifact uploads.
-
-The suite is split by the boundary it verifies. Use `npm test`,
-`.venv/bin/python scripts/ci/python-tests.py` or focused `python -m pytest -q PATH`
-for the changed invariant. Python tests use explicitly selected in-memory
-repositories unless a test is in `tests/integration`. They should assert public
-behavior, transaction outcomes,
-and durable state transitions rather than source layout or fixed route counts.
-Frontend module tests cover state and rendering contracts without requiring a
-running server.
-
-The incremental static-quality gate uses Ruff `0.16.9` and Mypy `2.3.1`, pinned
-in the optional `quality` dependency group. Keep its environment separate from
-the test tools, matching the former hosted quality job:
-
-```bash
-python3 -m venv .venv-quality
-.venv-quality/bin/python -m pip install --constraint constraints.docker.txt --editable '.[quality]'
-.venv-quality/bin/python scripts/check_python_quality.py origin/main
-```
-
-Ruff applies its configured lint rules and formatter to all new Python files and
-the selected Schemoo join-type and Schemer time-analysis modules. Other modified
-legacy Python files receive only undefined or unbound-name checks; they are not
-reformatted wholesale. Mypy requires complete function signatures in the two
-selected modules and checks their function bodies. This explicit boundary keeps
-new files in lint and format checks while type coverage expands without forcing
-unrelated changes across the older codebase. The static layer uses
-`.venv-quality/bin/python` when present. `SCHEMII_CI_QUALITY_PYTHON` selects
-a prepared quality interpreter elsewhere. Install the project into that environment from
-the checkout being checked: reusing another checkout's editable installation
-changes Mypy's imported module graph.
-The local plan supplies its comparison
-base to this script. An unavailable base fails clearly instead of silently skipping
-quality checks. See [the testing policy](docs/testing-feedback.md) and
-[developer setup](testing/README.md) for required layers and evidence reuse.
-
-Real PostgreSQL integration tests require a disposable, externally reachable
-database and are enabled explicitly. Provision this test database separately;
-the local launcher intentionally keeps its databases private. Never use user data
-or the launcher's metadata database. Plans that include integration require
-[both disposable database endpoints](testing/README.md#deterministic-developer-feedback).
-This direct pytest example supplies only the metadata pair. Skipped checks
-leave the corresponding database behavior unverified.
-
-```bash
-SCHEMII_TEST_METADATA_DSN='host=127.0.0.1 port=5432 dbname=schemii_test user=postgres' \
-SCHEMII_TEST_METADATA_PASSWORD='replace-with-test-password' \
-  .venv/bin/python -m pytest -q tests/integration
-```
-
-Assembled browser tests exercise desktop Chromium and a touch-enabled mobile
-viewport against the same Compose stack. The Playwright name `android-chromium`
-identifies the mobile browser profile and preserves continuity with past results.
-Schedule these tests after manual QA releases its deployment lease, using an
-owned test account and fixtures.
-
-```bash
-./start.sh
-npm run test:e2e
-```
-
-For an already configured installation, provide explicit test credentials with
-`SCHEMII_E2E_USERNAME` / `SCHEMII_E2E_PASSWORD`, or point
-`SCHEMII_E2E_CREDENTIALS_FILE` at a private mode-0600 JSON file containing
-`username` and `password` (a nested `admin` object is also accepted). Browser tests
-never claim or reset an existing administrator. First-admin setup is allowed only
-with the explicit bootstrap flag and a fresh installation. Session state is stored
-under ignored, private `artifacts/playwright-auth/` and must remain private.
-
-To verify Schemer against a connected real provider, run the opt-in smoke test
-after `./start.sh`. The admin test account needs an active ChatGPT Codex connection.
-The test selects a currently available model, creates a disposable report, checks
-that `get_dashboard` succeeds and the answer names its saved tile, then removes
-the chat and report fixtures:
-
-```bash
-SCHEMII_LIVE_AI=1 SCHEMII_E2E_CREDENTIALS_FILE=/path/to/private-credentials.json \
-  npx playwright test tests/e2e/schemer-ai-live.spec.js --project=desktop-chromium
-```
-
-Playwright keeps screenshots and traces only for failures under private `artifacts/`.
-To initialize a fresh disposable local test stack, explicitly consent with
-`SCHEMII_E2E_BOOTSTRAP=1`. This opt-in setup registers the launcher's bookstore,
-migration-demo, and organization fixtures through the HTTPS API, creates missing
-workspaces, and checks that their catalogs are reachable. It preserves existing
-connections and designs. It is off by default because the complete suite exercises
-shared settings and database contents. Use focused specs when testing against a
-personal stack.
-During browser acceptance, bootstrap without supplied credentials creates a
-private credential file in the run directory and reuses it across every selected
-shard. The receipt includes the relative filename for later explicit reuse
-and excludes passwords. An existing populated installation still requires its owned
-test credentials. Preserve the bootstrap credential file with that disposable
-installation and exclude it from shared evidence.
-Keep screenshots, traces, reports and credentials private. The former hosted
-workflow is preserved only as a historical contract fixture in
-[testing/ci/hosted-workflow.yml](testing/ci/hosted-workflow.yml); no executable
-workflow remains under `.github/workflows/`.
+Use a small temporary example to check the behavior you changed. For UI work,
+use the [manual QA lanes](testing/README.md) and an owned account. See the
+[short verification guide](docs/testing-feedback.md) for scope and timing.
+GitHub Actions is disabled.
 
 ## Seeded Docker test deployment
 

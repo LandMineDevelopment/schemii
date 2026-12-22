@@ -1,5 +1,7 @@
 # Original local-CI importer
 
+> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+
 This is the repository-local v1 interface for [#279](https://github.com/LandMineDevelopment/schemii/issues/279), under [#277](https://github.com/LandMineDevelopment/schemii/issues/277).
 It imports existing original local-CI receipts and sanitized reporter streams into
 [the foundation](devops-metrics.md). It never runs tests, changes acceptance

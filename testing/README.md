@@ -1,88 +1,10 @@
 # Portable manual UI testing suite
 
-## Deterministic developer feedback
+## Quick developer checks
 
-GitHub Actions is disabled. With Python and Node available, run `./ci.sh` or
-`./ci.sh --feedback` for offline smoke checks without installing dependencies.
-`./ci.sh --plan` previews the smoke commands and includes the change-specific
-plan under `selected`. Smoke always leaves acceptance pending.
-
-For broader checks, prepare separate test and quality environments with
-constrained dependencies. Python 3.12 and Node 22 are the former hosted
-reference versions.
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install --constraint constraints.docker.txt --editable '.[dev]'
-python3 -m venv .venv-quality
-.venv-quality/bin/python -m pip install --constraint constraints.docker.txt --editable '.[quality]'
-./ci.sh --selected --plan --base origin/main
-./ci.sh --selected --feedback --base origin/main
-```
-
-`./ci.sh` uses the checkout's `.venv` for tests and `.venv-quality` for static
-quality when present. `SCHEMII_CI_PYTHON` and `SCHEMII_CI_QUALITY_PYTHON` can select
-prepared interpreters elsewhere. Install the project from the checkout being
-checked, especially for quality: another worktree's editable installation changes
-Mypy's imported module graph. The two environments preserve the former hosted
-setup without relaxing its type rules; a correctly prepared combined environment
-also works.
-
-`npm test` needs Node, not an npm dependency installation; its frontend and harness
-tests use built-in Node modules. Default pytest discovery includes `tests/` and
-the deterministic provisioning, cleanup and
-native-agent regressions under `testing/`, once each. No launcher rebuild is needed
-for these checks. Both `./ci.sh --selected --feedback` and
-`python scripts/test-changes.py --feedback` remove the metadata and source
-database pairs and the [five DevOps PostgreSQL opt-ins](../docs/testing-feedback.md#during-development)
-before discovery. Complete runs isolate the same deterministic steps. Only the
-integration command receives the endpoint pairs, and DevOps fixtures remain
-opt-in through direct test invocation. Clear these variables for offline work
-when invoking pytest or `scripts/ci/python-tests.py` directly.
-Live browser specs and load experiments are separate
-commands, never implicit pytest discovery. Launcher subprocess tests still acquire
-the shared deployment lease; wait for active manual QA to finish before running
-the broad command.
-
-See [the feedback inventory](../docs/testing-feedback.md) for focused ownership
-commands, unique coverage, cost and the broader pre-merge acceptance path. A fast
-subset or a skipped/live/manual layer is not complete application acceptance.
-Use `./ci.sh --selected` for acceptance based on committed, staged and unstaged
-changes or `./ci.sh --full` for every layer. For either scope, `--plan` lists
-commands and `--feedback` runs only the deterministic checks. Inspect
-existing source-bound checks before scheduling acceptance. Follow
-[the verification reuse policy](../AGENTS.md): the coordinator assigns focused
-checks, reviewers inspect their actual evidence, and a handoff or merge does not
-justify another local full suite. Private source-bound receipts retain failed,
-blocked and pending layers; a successful feedback command is not acceptance.
-
-Full database acceptance requires both endpoint pairs below before integration
-can start. A missing or blank value blocks the lane after deterministic checks.
-Set `SCHEMII_TEST_METADATA_DSN` and `SCHEMII_TEST_METADATA_PASSWORD` for a
-disposable external PostgreSQL metadata database. The integration suite creates
-and removes owned schemas. Keep it away from user data and the launcher's
-private metadata database.
-The assembled metadata saturation/recovery case also requires
-`SCHEMII_TEST_SOURCE_DSN` and `SCHEMII_TEST_SOURCE_PASSWORD` for a separately
-provisioned disposable source PostgreSQL endpoint. Its role needs `CREATEDB`
-so the case can create and remove its UUID-owned source database. A different
-database on the metadata host/port is insufficient: the application deliberately
-blocks that entire endpoint as a query target. These request-composition checks
-do not establish served HTTPS, lifespan, native UI or deployment capacity acceptance.
-Browser acceptance requires an owned test account through private
-`SCHEMII_E2E_CREDENTIALS_FILE` or explicit environment credentials, or explicit
-`SCHEMII_E2E_BOOTSTRAP=1` consent on a fresh disposable stack. It runs the selected
-desktop and touch Chromium shards and, where selected, isolated backup recovery.
-The `android-chromium` project uses Playwright's Pixel 7 browser emulation.
-Both browser profiles target the same server. The local runner retains one
-mode-0600 bootstrap credential file privately for all shards and later explicit
-reuse. It never adopts an existing administrator. Keep that credential file
-separate from report evidence. The coordinator schedules this work, waits for
-manual QA leases to release, and uses
-`./start.sh` as the only application lifecycle command. Keep account state,
-screenshots, traces and receipts private. Missing prerequisites remain blocked
-rather than silently skipped; there are no hosted artifact uploads or required
-Actions checks.
+`./ci.sh` checks changed source offline. See [installation](../README.md#development-checks)
+and [targeted verification](../docs/testing-feedback.md). This directory contains
+the manual browser lanes, fixture setup, cleanup and separate load tools.
 
 ## Manual fixture setup
 
@@ -92,14 +14,8 @@ builds the portable PostgreSQL fixture image, `personas.json` defines permission
 and `provision.py` preserves identities and uses the application's supported APIs.
 All container lifecycle and database reset operations go through `./start.sh`.
 
-## Running launcher subprocess tests
-
-The launcher subprocess tests in `tests/test_startup.py` use temporary private
-state directories and fake Docker commands. They still acquire the repository's
-shared deployment lease, so do not run them while a live QA run holds that lease.
-If a test is rejected because the deployment is leased, that is expected
-coordination behavior, not a failed application check; finish the QA run and
-rerun the tests after its lease is released.
+Use a single ready lane for a small UI change. Keep its deployment lease until
+the browser is closed and the run is stopped.
 
 ## First setup
 

@@ -47,11 +47,8 @@ transition with unchanged camera/toast/persistence before admission and one
 successful Fit afterward. Adjacent navigation tests retain the actual request
 ownership checks; these deterministic seams do not exercise mounted app wiring.
 
-The coordinator inspects `./ci.sh --selected --plan --base origin/main` and source-bound
-local evidence to schedule remaining selected acceptance. GitHub Actions stays
-disabled. Current focused command receipts remain private under the task's
-`.schemii/issue-reconciliation/` directory; their scope does not replace complete
-selected acceptance or the native trigger below.
+The automated checks described here belong to the historical suite. For current
+verification, use the [manual lanes](../testing/README.md).
 
 Native run `qa-mv03xfs5-e3f6de4f` tested the integrated Fit source at `e6e17557`.
 Both isolated accounts observed “Loading saved design” with Fit disabled in the

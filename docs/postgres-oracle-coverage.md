@@ -1,5 +1,7 @@
 # PostgreSQL result oracle coverage
 
+> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+
 Issue [#130](https://github.com/LandMineDevelopment/schemii/issues/130) moves all
 29 parameterized result cases from the two opt-in `*_sql_live.py` files into
 ordinary PostgreSQL integration CI. Their 21 named test functions remain;
@@ -15,7 +17,7 @@ startup, personal workspace or `SCHEMOO_LIVE_TESTS` flag is required.
 ## Semantic invariants
 
 All function names below are in
-[`test_schemoo_semantic_results.py`](../tests/integration/test_schemoo_semantic_results.py).
+[`test_schemoo_semantic_results.py`](https://github.com/LandMineDevelopment/schemii/blob/4a43e4c17cfeda07a16042fa8450111214e4a821/tests/integration/test_schemoo_semantic_results.py).
 
 | Test (without `test_`) | Cases | Unique result contract |
 | --- | ---: | --- |
@@ -33,7 +35,7 @@ All function names below are in
 ## Calendar/type invariants
 
 All function names below are in
-[`test_schemer_calendar_results.py`](../tests/integration/test_schemer_calendar_results.py).
+[`test_schemer_calendar_results.py`](https://github.com/LandMineDevelopment/schemii/blob/4a43e4c17cfeda07a16042fa8450111214e4a821/tests/integration/test_schemer_calendar_results.py).
 
 | Test (without `test_`) | Cases | Unique result contract |
 | --- | ---: | --- |
@@ -55,8 +57,8 @@ and diagnostic assertions are retained alongside their value oracles.
 
 ## Ownership, execution and skip reasons
 
-[`sql_oracles.py`](../tests/integration/sql_oracles.py) uses the existing
-[`postgres_metadata`](../tests/integration/conftest.py) disposable-owner fixture.
+[`sql_oracles.py`](https://github.com/LandMineDevelopment/schemii/blob/4a43e4c17cfeda07a16042fa8450111214e4a821/tests/integration/sql_oracles.py) uses the existing
+[`postgres_metadata`](https://github.com/LandMineDevelopment/schemii/blob/4a43e4c17cfeda07a16042fa8450111214e4a821/tests/integration/conftest.py) disposable-owner fixture.
 Each case owns one connection, cursor and read-only transaction, with a five-second
 statement timeout, UTC session timezone and `pg_catalog` search path. Source
 relations are CTEs, so no source schema/table rows are created or read. An omitted
@@ -83,7 +85,7 @@ acceptance. Collection and a skipped local run alone are not PostgreSQL proof.
 
 ## Authenticated assembled API boundary
 
-[`semantic-api-owned.spec.js`](../tests/e2e/semantic-api-owned.spec.js) retains
+[`semantic-api-owned.spec.js`](https://github.com/LandMineDevelopment/schemii/blob/4a43e4c17cfeda07a16042fa8450111214e4a821/tests/e2e/semantic-api-owned.spec.js) retains
 one assembled scenario in the launcher-backed browser suite. It inherits normal
 global-setup authentication, including `SCHEMII_E2E_CREDENTIALS_FILE` for an existing
 installation and explicitly authorized bootstrap for disposable CI. It verifies

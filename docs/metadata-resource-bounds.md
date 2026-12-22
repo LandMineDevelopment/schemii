@@ -87,21 +87,9 @@ keeps its permit until an explicit shutdown confirms closure.
 
 ## Focused verification
 
-```bash
-PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_metadata_admission.py
-# Use only an explicitly allocated owned PostgreSQL fixture and private test env.
-PYTHONPATH=src .venv/bin/python -m pytest -q \
-  tests/integration/test_metadata_runtime_limits.py --junitxml=/owned/evidence.xml
-```
-
-The deterministic tests cover concurrent admission, canceled async work during
-connection establishment/execution/close, failed connects/commits/close, retained
-permits at shutdown, and safe middleware/route error recovery without logout.
-Real PostgreSQL tests hold owned advisory locks, trigger statement deadlines,
-count exact tagged backends under admission pressure, check independent readiness,
-and verify backend cleanup after cancellation and shutdown. They record timing
-and admission properties in JUnit output. The auth test creates/removes its own
-account/session without adding anonymous sign-in audit records.
+For admission changes, use a disposable database and a single occupied permit.
+Cancel a waiting operation and verify that the next request can acquire the
+permit. Record the actual wait and cleanup outcome privately.
 
 ## Earlier PostgreSQL verification before read reuse
 
