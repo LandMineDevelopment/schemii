@@ -1,4 +1,4 @@
-"""Provisioner-only lifecycle for managed PostgreSQL logins and snapshot references."""
+"""Provisioner-only lifecycle for managed PostgreSQL logins and SQLite profiles."""
 
 from typing import Literal
 
@@ -9,6 +9,7 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
 from schemii.common.connections.models import (
     ManagedSnapshotProfile,
+    ManagedWorkingProfile,
     Password,
     PostgresConnectionCreate,
     PostgresConnectionProfile,
@@ -62,6 +63,30 @@ class AvailableSnapshot(ApiModel):
 
 class AvailableSnapshotList(ApiModel):
     snapshots: list[AvailableSnapshot]
+
+
+class WorkingRegistration(ApiModel):
+    writable_id: str = Field(strict=True, pattern=r"^writable_[0-9a-f]{32}$")
+
+    @model_validator(mode="before")
+    @classmethod
+    def only_reference(cls, data):
+        if isinstance(data, dict) and data.keys() - {"writableId", "writable_id"}:
+            raise ValueError("Only a working copy ID is accepted")
+        return data
+
+
+class AvailableWorking(ApiModel):
+    writable_id: str
+    label: str
+
+
+class AvailableWorkingList(ApiModel):
+    working_copies: list[AvailableWorking]
+
+
+class RegisteredWorkingList(ApiModel):
+    working_copies: list[ManagedWorkingProfile]
 
 
 def _connections(request: Request):
@@ -218,4 +243,58 @@ def delete_snapshot(
                 details={"dependencies": error.dependencies},
             ) from error
     _audit(request, actor, "schemii_snapshot.delete", connection_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/schemii-working-copies/available", response_model=AvailableWorkingList)
+def available_working_copies(
+    request: Request, actor: str = Depends(admin), budget: SnapshotRequestBudget = None,
+):
+    with discovery_errors():
+        return {"working_copies": _connections(request).working.list_available(actor, **budget_options(budget))}
+
+
+@router.get("/schemii-working-copies", response_model=RegisteredWorkingList)
+def managed_working_copies(
+    request: Request, actor: str = Depends(admin), budget: SnapshotRequestBudget = None,
+):
+    with discovery_errors():
+        return {"working_copies": _connections(request).working.list_registered(actor, **budget_options(budget))}
+
+
+@router.post("/schemii-working-copies", response_model=ManagedWorkingProfile, status_code=status.HTTP_201_CREATED)
+def register_working_copy(
+    body: WorkingRegistration, request: Request, actor: str = Depends(admin),
+    budget: SnapshotRequestBudget = None,
+):
+    with discovery_errors():
+        try:
+            profile = _connections(request).working.register(actor, body.writable_id, **budget_options(budget))
+        except ConnectionLimitError as error:
+            raise ApiProblem(409, "connection_limit_reached", "The managed connection limit has been reached") from error
+    _audit(request, actor, "schemii_working_copy.create", profile.id)
+    return profile
+
+
+@router.delete("/schemii-working-copies/{connection_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_working_copy(
+    connection_id: str, request: Request,
+    expected_revision: int = Query(alias="expectedRevision", ge=1),
+    actor: str = Depends(admin), budget: SnapshotRequestBudget = None,
+):
+    """Remove only an unused registration, including after offline retirement."""
+    with discovery_errors():
+        try:
+            _connections(request).working.delete(actor, connection_id, expected_revision, **budget_options(budget))
+        except ConnectionConflictError as error:
+            raise ApiProblem(
+                409, "connection_conflict", "The working copy profile changed in another request",
+                details={"currentRevision": error.current_revision},
+            ) from error
+        except ConnectionInUseError as error:
+            raise ApiProblem(
+                409, "connection_in_use", "Remove the grants before deleting this working copy profile",
+                details={"dependencies": error.dependencies},
+            ) from error
+    _audit(request, actor, "schemii_working_copy.delete", connection_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

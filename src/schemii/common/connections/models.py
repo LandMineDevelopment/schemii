@@ -125,15 +125,21 @@ class PostgresConnectionMetadata(_TargetMetadata):
         return value
 
 
-class ManagedSnapshotMetadata(_TargetMetadata):
+def is_working_id(connection_id: str) -> bool:
+    return connection_id.startswith("work_")
+
+
+def is_sqlite_id(connection_id: str) -> bool:
+    return connection_id.startswith("sqlite_") or is_working_id(connection_id)
+
+
+class _ManagedSQLiteMetadata(_TargetMetadata):
     """Operator-managed reference only. No file locations or connection credentials."""
 
     model_config = ConfigDict(frozen=True, revalidate_instances="always")
 
     backend: Literal["sqlite"]
     profile_version: ProfileVersion
-    snapshot_id: str = Field(strict=True, pattern=r"^snapshot_[0-9a-f]{32}$")
-    generation: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
 
     @field_validator("name")
     @classmethod
@@ -145,28 +151,51 @@ class ManagedSnapshotMetadata(_TargetMetadata):
             or normalized in {".", ".."}
             or any(char in normalized for char in "/\\:")
         ):
-            raise ValueError("snapshot name must be a public label")
+            raise ValueError("SQLite name must be a public label")
         return value
 
 
-class ManagedSnapshotProfile(ManagedSnapshotMetadata):
-    """Public metadata for one immutable, Schemii-owned snapshot binding."""
+class ManagedSnapshotMetadata(_ManagedSQLiteMetadata):
+    snapshot_id: str = Field(strict=True, pattern=r"^snapshot_[0-9a-f]{32}$")
+    generation: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
 
-    id: str = Field(strict=True, pattern=r"^sqlite_[0-9a-f]{32}$")
+
+class ManagedWorkingMetadata(_ManagedSQLiteMetadata):
+    writable_id: str = Field(strict=True, pattern=r"^writable_[0-9a-f]{32}$")
+
+
+class _ManagedSQLiteProfile(_ManagedSQLiteMetadata):
     owner_id: str
     ownership: Literal["schemii"]
     revision: Annotated[int, Field(strict=True, ge=1)]
     created_at: AwareDatetime
     updated_at: AwareDatetime
-    mode: Literal["read_only"] = "read_only"
 
     @model_validator(mode="after")
-    def valid_binding(self) -> "ManagedSnapshotProfile":
+    def valid_binding(self) -> "_ManagedSQLiteProfile":
         if self.owner_id != SCHEMII_CONNECTION_OWNER_ID:
-            raise ValueError("snapshots require the managed connection owner")
+            raise ValueError("SQLite profiles require the managed connection owner")
         if self.updated_at < self.created_at:
             raise ValueError("updated_at cannot be earlier than created_at")
         return self
+
+
+class ManagedWorkingProfile(ManagedWorkingMetadata, _ManagedSQLiteProfile):
+    id: str = Field(strict=True, pattern=r"^work_[0-9a-f]{32}$")
+
+
+class ResolvedWorkingCopy(ManagedWorkingProfile):
+    """A working copy needs no credential, generation or content digest."""
+
+    def public_profile(self) -> ManagedWorkingProfile:
+        return ManagedWorkingProfile.model_validate(self.model_dump())
+
+
+class ManagedSnapshotProfile(ManagedSnapshotMetadata, _ManagedSQLiteProfile):
+    """Public metadata for one immutable, Schemii-owned snapshot binding."""
+
+    id: str = Field(strict=True, pattern=r"^sqlite_[0-9a-f]{32}$")
+    mode: Literal["read_only"] = "read_only"
 
 
 class ResolvedManagedSnapshot(ManagedSnapshotProfile):
@@ -180,11 +209,12 @@ class ResolvedManagedSnapshot(ManagedSnapshotProfile):
         return ManagedSnapshotProfile.model_validate(self.model_dump())
 
 
-# A tagged, non-secret contract. Only PostgreSQL has a create/update API.
+# Retain the explicit backend tag even for legacy-compatible PostgreSQL
+# metadata. Both SQLite shapes use "sqlite" and reject one another's fields.
 TargetProfileMetadata = Annotated[
     PostgresConnectionMetadata | ManagedSnapshotMetadata,
     Field(discriminator="backend"),
-]
+] | ManagedWorkingMetadata
 
 
 class PostgresConnectionCreate(PostgresConnectionMetadata):

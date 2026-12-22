@@ -11,8 +11,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
-from schemii.common.connections.snapshots import is_snapshot_id
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_sqlite_id, is_working_id
 from schemii.common.sqlite.reader import ReadBudget
 from . import sessions
 from .sessions import public_user, SESSION_SECONDS as SESSION_SECONDS
@@ -49,13 +48,23 @@ def direct_role_id(user_id):
     return DIRECT_ROLE_PREFIX + user_id
 
 
+def public_access(access):
+    """Keep the existing grant shape on profiles that cannot grant row updates."""
+    connections = [grant.copy() for grant in access['connections']]
+    for grant in connections:
+        if not is_working_id(grant['connection_id']):
+            grant.pop('allow_row_updates', None)
+    return {**access, 'connections': connections}
+
+
 def account_grants(state, user_id, memberships):
     """Use the same editable grants for account listings and optimistic checks."""
     direct = state['roles'].get(direct_role_id(user_id))
     return {
         'role_ids': [role['id'] for role in memberships if role['id'] != PROVISIONER_ROLE_ID
                      and not role['id'].startswith(DIRECT_ROLE_PREFIX)],
-        'direct_access': {key: direct[key] if direct else [] for key in ('capabilities', 'connections', 'dashboards')},
+        'direct_access': public_access({key: direct[key] if direct else []
+                                       for key in ('capabilities', 'connections', 'dashboards')}),
     }
 
 
@@ -70,8 +79,8 @@ def assign_direct_access(state, user_id, username, access):
         connections=access['connections'], dashboards=access['dashboards'])
 
 
-def has_snapshots(access):
-    return any(is_snapshot_id(g['connection_id'])
+def has_sqlite(access):
+    return any(is_sqlite_id(g['connection_id'])
                for key in ('connections', 'dashboards') for g in access[key])
 
 
@@ -85,6 +94,8 @@ def role_rights(role, *, include_members=True):
         rights.add(('connection', *key))
         if grant['allow_authoring']:
             rights.add(('author', *key))
+        if grant.get('allow_row_updates') is True:
+            rights.add(('row_updates', *key))
     for grant in role['dashboards']:
         key = (grant['owner_id'], grant['dashboard_id'],
                grant['connection_owner_id'], grant['connection_id'])
@@ -147,10 +158,10 @@ def _check_expected_roles(state, user_id, data):
         raise HTTPException(409, 'Selected roles changed. Reload the roles and try again.')
 
 
-def _snapshot_memberships(selected, user_id):
+def _sqlite_memberships(selected, user_id):
     """Only joining a role conveys its grants. Retention and removal need no probe."""
     return {key: role_rights(role) for key, role in selected.items()
-            if user_id not in role['user_ids'] and has_snapshots(role)}
+            if user_id not in role['user_ids'] and has_sqlite(role)}
 
 
 @dataclass(frozen=True)
@@ -162,7 +173,7 @@ class AccountGrantReview:
 
     def check_account(self, state, actor, direct_access, user_id=None, data=None):
         _check_expected_roles(state, user_id, data)
-        if self.memberships or (direct_access and has_snapshots(direct_access)):
+        if self.memberships or (direct_access and has_sqlite(direct_access)):
             require_provisioner(state, actor)
         if self.direct_reduction and not _reduces_direct_access(state, user_id, data, direct_access):
             raise HTTPException(409, 'Direct access changed. Reload the account and try again.')
@@ -194,7 +205,7 @@ def require_provisioner(state, actor):
 def assign_roles(state, user_id, role_ids, review):
     """Check even an empty review: a previously PostgreSQL-only role may have changed."""
     selected = _selected_roles(state, role_ids)
-    if _snapshot_memberships(selected, user_id) != review.memberships:
+    if _sqlite_memberships(selected, user_id) != review.memberships:
         raise HTTPException(409, 'Role access changed. Reload the account and try again.')
     for role_id, role in state['roles'].items():
         if role_id == PROVISIONER_ROLE_ID or role_id.startswith(DIRECT_ROLE_PREFIX):
@@ -275,10 +286,18 @@ class AuthService:
         return cursor.fetchone() is not None
 
     @classmethod
-    def lock_authoring_grant(cls, cursor, user_id, connection_id, product):
+    def lock_authoring_grant(cls, cursor, user_id, connection_id, product, *, row_updates=False):
         """Keep one qualifying account, membership, role and managed grant locked."""
         query, parameters = cls._authoring_grant_query(user_id, product)
-        cursor.execute('SELECT 1' + query + ' AND g.connection_id=%s LIMIT 1 FOR SHARE',
+        lock = ' LIMIT 1 FOR SHARE'
+        if row_updates:
+            if product != 'schemii' or not is_working_id(connection_id):
+                return False
+            # Skip an in-flight revocation. A different qualifying role may
+            # still grant this edit, even when a read-only role sorts first.
+            query += ' AND g.allow_row_updates'
+            lock += ' SKIP LOCKED'
+        cursor.execute('SELECT 1' + query + ' AND g.connection_id=%s' + lock,
                        (*parameters, connection_id))
         return cursor.fetchone() is not None
 
@@ -358,19 +377,19 @@ class AuthService:
 
     def review_account_grants(self, user_id, data, direct_access, budget=None):
         """Reject stale selections before probing targets that may no longer exist."""
-        snapshots = bool(direct_access and has_snapshots(direct_access))
-        can_reduce = user_id is not None and snapshots
+        sqlite = bool(direct_access and has_sqlite(direct_access))
+        can_reduce = user_id is not None and sqlite
         expected = getattr(data, 'expected', None)
         precheck = expected and direct_access and direct_access['connections']
         if not data.role_ids and not data.expected_roles and not can_reduce and not precheck:
-            return AccountGrantReview(budget=budget if snapshots else None), []
+            return AccountGrantReview(budget=budget if sqlite else None), []
         with self.store.transaction() as state:
             _check_expected_account(state, user_id, expected)
             _check_expected_roles(state, user_id, data)
             selected = _selected_roles(state, data.role_ids or [])
-            memberships = _snapshot_memberships(selected, user_id)
+            memberships = _sqlite_memberships(selected, user_id)
             reduction = can_reduce and _reduces_direct_access(state, user_id, data, direct_access)
-            review = AccountGrantReview(memberships, reduction, budget if snapshots or memberships else None)
+            review = AccountGrantReview(memberships, reduction, budget if sqlite or memberships else None)
             return review, [selected[key] for key in memberships]
 
     def create_user(self, data, actor=None, setup_token=None, *, review=None):

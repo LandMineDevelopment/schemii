@@ -1,4 +1,4 @@
-"""Offline and image verification of operator-approved, local working files.
+"""Offline and live verification of operator-approved, local working files.
 
 This module has no application dependencies. The launcher uses the same checks
 as the packaged probe. It never opens a working database through SQLite. Even
@@ -157,7 +157,7 @@ def _read(
 
 
 def _verify_entry(
-    folder: Path, root: os.stat_result, entry: dict, *, image: bool
+    folder: Path, root: os.stat_result, entry: dict, *, image: bool, live: bool = False
 ) -> None:
     _check_path(folder, root, stat.S_IFDIR | 0o3770)
     for item in folder.iterdir():
@@ -166,7 +166,13 @@ def _verify_entry(
         _require(item.name == JOURNAL, "unexpected writable sidecar or file")
         # SQLite creates its journal under the service UID. The sticky bit
         # lets that UID unlink it during recovery, but protects the main file.
-        info = item.lstat()
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            # A concurrent SQLite writer can finish between readdir and stat.
+            if live:
+                continue
+            raise
         _require(
             stat.S_ISREG(info.st_mode)
             and info.st_nlink == 1
@@ -174,7 +180,11 @@ def _verify_entry(
             and info.st_gid == root.st_gid
             and info.st_dev == root.st_dev
             and stat.S_IMODE(info.st_mode) in (0o600, 0o640, 0o660)
-            and (not image or os.access(item, os.R_OK | os.W_OK)),
+            and (
+                not image
+                or os.access(item, os.R_OK | os.W_OK)
+                or (live and not item.exists())
+            ),
             "unusable SQLite rollback journal",
         )
     database = folder / DATABASE
@@ -182,6 +192,11 @@ def _verify_entry(
     _require(
         identity(database).items() <= entry.items(), "writable database was replaced"
     )
+    if live:
+        # A separate open/close can drop this process's SQLite locks. Only
+        # SQLite may open a live database, even for a header check.
+        _require(info.st_size >= 512 and os.access(database, os.R_OK | os.W_OK))
+        return
     header = _read(database, info, 20, writable=image)
     size = int.from_bytes(header[16:18], "big")
     if size == 1:
@@ -195,10 +210,7 @@ def _verify_entry(
     )
 
 
-def inventory(
-    root: Path, *, image: bool = False, retiring: str | None = None
-) -> tuple[list[dict], str]:
-    """Verify the host selection or the image's bind and return its launch pin."""
+def _manifest(root: Path) -> tuple[os.stat_result, os.stat_result, list[dict], str]:
     info = root.lstat()
     _require(
         info.st_uid != APP_UID, "the operator and application must have different UIDs"
@@ -216,6 +228,15 @@ def inventory(
         _require(item.name in expected, "unexpected writable storage contents")
         expected.remove(item.name)
     _require(not expected, "missing writable directory")
+    pin = hashlib.sha256(f"{info.st_dev}:{info.st_ino}:".encode() + raw).hexdigest()
+    return info, before, entries, pin
+
+
+def inventory(
+    root: Path, *, image: bool = False, retiring: str | None = None
+) -> tuple[list[dict], str]:
+    """Offline only. Verify the host selection or the image's bind and launch pin."""
+    info, before, entries, pin = _manifest(root)
     for entry in entries:
         folder = root / entry["writable_id"]
         if entry["writable_id"] == retiring:
@@ -226,9 +247,8 @@ def inventory(
             _verify_entry(folder, info, entry, image=image)
     _require(
         os.path.samestat(info, root.lstat())
-        and os.path.samestat(before, manifest.lstat())
+        and os.path.samestat(before, (root / "manifest.json").lstat())
     )
-    pin = hashlib.sha256(f"{info.st_dev}:{info.st_ino}:".encode() + raw).hexdigest()
     return entries, pin
 
 
@@ -238,15 +258,44 @@ class WritableInfo:
     label: str
 
 
+def enabled() -> bool:
+    return os.getenv("SCHEMII_SQLITE_WRITABLE_ROOT") == str(MOUNT) and bool(
+        os.getenv("SCHEMII_SQLITE_WRITABLE_PIN")
+    )
+
+
+def _live(selected: str | None = None) -> tuple[WritableInfo, ...]:
+    try:
+        _require(enabled())
+        info, before, entries, pin = _manifest(MOUNT)
+        _require(entries and pin == os.getenv("SCHEMII_SQLITE_WRITABLE_PIN"))
+        verified = []
+        for entry in entries:
+            key = entry["writable_id"]
+            if selected is None or selected == key:
+                _verify_entry(MOUNT / key, info, entry, image=True, live=True)
+                verified.append(WritableInfo(key, entry["label"]))
+        _require(
+            verified
+            and os.path.samestat(info, MOUNT.lstat())
+            and os.path.samestat(before, (MOUNT / "manifest.json").lstat())
+        )
+        return tuple(verified)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        raise InvalidStorage("working database unavailable") from None
+
+
 def list_databases() -> tuple[WritableInfo, ...]:
-    """Only an explicit launcher selection can make a working file available."""
-    root = os.environ.get("SCHEMII_SQLITE_WRITABLE_ROOT")
-    if root is None:
+    if os.getenv("SCHEMII_SQLITE_WRITABLE_ROOT") is None:
         return ()
-    _require(root == str(MOUNT))
-    entries, pin = inventory(MOUNT, image=True)
-    _require(entries and pin == os.environ.get("SCHEMII_SQLITE_WRITABLE_PIN"))
-    return tuple(WritableInfo(item["writable_id"], item["label"]) for item in entries)
+    return _live()
+
+
+def database_path(writable_id: str) -> Path:
+    """Only an approved manifest entry can select a live file."""
+    _require(type(writable_id) is str)
+    (entry,) = _live(writable_id)
+    return MOUNT / entry.writable_id / DATABASE
 
 
 def _probe_folder(folder: Path) -> None:
@@ -282,9 +331,10 @@ def probe_image() -> str:
         and 0 < scratch.f_blocks * scratch.f_frsize <= 16 * 1024**2
     )
     version = probe_sqlite()
-    items = list_databases()
-    _require(items)
-    for item in items:
-        _probe_folder(MOUNT / item.writable_id)
-    _require(items == list_databases())
+    _require(enabled())
+    entries, pin = inventory(MOUNT, image=True)
+    _require(entries and pin == os.getenv("SCHEMII_SQLITE_WRITABLE_PIN"))
+    for entry in entries:
+        _probe_folder(MOUNT / entry["writable_id"])
+    _require((entries, pin) == inventory(MOUNT, image=True))
     return version

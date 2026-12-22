@@ -2,8 +2,8 @@ import { element as el } from './dom.js';
 import { currentAccount } from './accounts-session.js';
 import { loginUrl } from './login-return.js';
 import {
-  POOL, createProviderAccess, denied, isSnapshot, readSection, readLegacyProfiles, readPolicies,
-  readSnapshotInventory, rolesByUser, snapshotGrants, snapshotLabel,
+  POOL, createProviderAccess, denied, isSQLite, isWorkingCopy, readSection, readLegacyProfiles, readPolicies,
+  readSQLiteInventory, rolesByUser, sqliteGrants, sqliteLabel, workingPermission,
 } from './admin-data.js';
 import { confirmAction } from './confirmation.js';
 import { button, icon } from './accounts-controls.js';
@@ -198,7 +198,7 @@ export async function loadAdministration(main, account, updateNavigation) {
       const [data, module] = await Promise.all([
         readSection(tab, id, mode, signal),
         tab === 'ai' ? import('./admin-providers.js')
-          : tab === 'databases' && id === 'snapshots' ? import('./admin-snapshots.js')
+          : tab === 'databases' && ['snapshots', 'working-copies'].includes(id) ? import('./admin-sqlite.js')
           : id && tab === 'databases' ? import('./admin-databases.js')
           : id && (tab === 'users' || tab === 'roles') ? import('./admin-subjects.js') : null,
         navigationStale && refreshAccess(),
@@ -224,7 +224,8 @@ export async function loadAdministration(main, account, updateNavigation) {
   }
 
   async function show(tab, id, mode, data, module, signal) {
-    const { users = [], roles = [], managed, resources, profile, snapshots } = data;
+    const { users = [], roles = [], managed, resources, profile, snapshots, workingCopies } = data;
+    const sqliteProfile = id => (isWorkingCopy(id) ? workingCopies : snapshots)?.profiles.get(id);
     const connections = managed?.connections || [];
     const profiles = new Map();
     const key = (owner, id) => JSON.stringify([owner, id]);
@@ -244,29 +245,30 @@ export async function loadAdministration(main, account, updateNavigation) {
     }
     const dbName = grant => {
       const { connection_id: id, owner_id: owner } = grant;
-      if (owner === POOL && isSnapshot(id)) {
-        const snapshot = snapshots?.profiles.get(id);
-        return snapshot ? `SQLite · ${snapshotLabel(snapshot)} · ${snapshot.status} · read-only`
-          : `SQLite · unavailable profile · …${id.slice(-8)}`;
+      if (owner === POOL && isSQLite(id)) {
+        const profile = sqliteProfile(id);
+        const label = profile ? `${sqliteLabel(profile)} · ${profile.status}` : `Unavailable profile · …${id.slice(-8)}`;
+        return isWorkingCopy(id) ? `SQLite working copy · ${label} · ${workingPermission(grant)}`
+          : `SQLite snapshot · ${label} · read-only`;
       }
       const profile = profiles.get(key(owner, id));
       if (profile) return `${profile.name || profile.database}${owner !== POOL ? ' · inactive personal profile' : ''}`;
       return `Unavailable ${owner === POOL ? 'managed' : 'private'} profile · …${(id || '').slice(-6)}`;
     };
     const roleSummary = role => `${appNames(role) || 'No apps'} · ${role.connections.map(dbName).join(', ') || 'No database'}`;
-    const context = { users, roles, resources, snapshots, body, page, editor, go, dbName, roleSummary, appNames,
+    const context = { users, roles, resources, snapshots, workingCopies, sqliteProfile, body, page, editor, go, dbName, roleSummary, appNames,
       reload: () => discard(() => render(currentRoute)),
       leaveAdministration,
-      async loadSnapshots() {
+      async loadSQLite(kind) {
         try {
-          return await readSnapshotInventory(signal);
+          return await readSQLiteInventory(kind, signal);
         } catch (error) {
           if (signal.aborted) return;
           if (denied(error)) return leaveAdministration(error.status);
           throw error;
         }
       },
-      async saveSnapshot(confirmation, operation) {
+      async saveSQLite(confirmation, operation) {
         if (signal.aborted || saving) return;
         let result, attempted = false;
         await confirmAction({ ...confirmation, onConfirm: async () => {
@@ -292,14 +294,14 @@ export async function loadAdministration(main, account, updateNavigation) {
       if (subject === undefined) return unavailable();
       const access = tab === 'users' ? directAccess(subject) : subject;
       // A failed profile lookup must still let a grant holder revoke by ID.
-      const selected = isSnapshot(mode)
-        ? snapshots?.profiles.get(mode) || (snapshotGrants(access).some(g => g.connection_id === mode) && { id: mode })
+      const selected = isSQLite(mode)
+        ? sqliteProfile(mode) || (sqliteGrants(access).some(g => g.connection_id === mode) && { id: mode })
         : resources.connections.find(c => c.ownership === 'schemii' && encodeURIComponent(c.id) === mode);
       if (mode && mode !== 'members' && !selected) return unavailable();
       return module.editSubject(context, tab === 'users' ? 'user' : 'role', subject, selected, mode === 'members' ? mode : null);
     }
     if (tab === 'databases' && id) {
-      if (id === 'snapshots') return module.snapshotPage(context, mode);
+      if (data.inventory) return module.sqlitePage(context, id, data.inventory, mode);
       const { editConnection, databasePage } = module.databaseWorkspace(context);
       if (id === 'new') return editConnection();
       const connection = profile || connections.find(c => encodeURIComponent(c.id) === id);
@@ -316,11 +318,13 @@ export async function loadAdministration(main, account, updateNavigation) {
         action: editButton(role.name, () => go(`roles/${encodeURIComponent(role.id)}`)),
       })), 'No roles yet. Create a role to share permissions with a team.'));
     } else if (tab === 'databases') {
-      page('Databases', 'Manage PostgreSQL logins here or open read-only SQLite snapshots.', el('div', {
+      page('Databases', 'Manage PostgreSQL logins and approved SQLite datasets.',
+        button('Add PostgreSQL profile', () => go('databases/new'), true, 'add'));
+      body.append(el('div', {
         className: 'account-actions admin-database-actions',
       }, [
         button('SQLite snapshots', () => go('databases/snapshots'), false, 'database'),
-        button('Add PostgreSQL profile', () => go('databases/new'), true, 'add'),
+        button('SQLite working copies', () => go('databases/working-copies'), false, 'edit'),
       ]));
       const roleCounts = new Map();
       for (const role of roles) {

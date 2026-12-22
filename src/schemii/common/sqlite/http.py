@@ -1,4 +1,4 @@
-"""Propagate one request deadline and disconnect signal to snapshot workers."""
+"""Propagate one request deadline and disconnect signal to SQLite workers."""
 
 import asyncio
 from collections.abc import AsyncIterator
@@ -8,9 +8,9 @@ import anyio
 from fastapi import Depends, Request
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.connections.snapshots import is_snapshot_id
+from schemii.common.connections.models import is_sqlite_id
 
-from .errors import SnapshotError
+from .errors import SnapshotError, WorkingError
 from .reader import ReadBudget, SnapshotReadError
 
 
@@ -37,10 +37,29 @@ def snapshot_problem(error: SnapshotError | SnapshotReadError) -> ApiProblem:
     )
 
 
+_WORKING_ERRORS = {
+    "working_unavailable": (503, "This SQLite working copy is unavailable."),
+    "working_stale": (409, "The working copy or row changed. Reload before editing."),
+    "working_invalid": (422, "The working copy or requested change did not pass validation."),
+    "working_limit": (422, "The working copy operation exceeds a configured limit."),
+    "working_denied": (403, "This working copy operation is not allowed."),
+    "working_busy": (503, "The working copy is busy. Try again shortly."),
+    "working_cancelled": (409, "The working copy operation was cancelled."),
+    "working_timeout": (504, "The working copy operation timed out."),
+    "working_rolled_back": (409, "The change was rolled back."),
+    "working_uncertain": (503, "Check the operation status before making any more changes."),
+}
+
+
+def working_problem(error: WorkingError) -> ApiProblem:
+    status, message = _WORKING_ERRORS[error.code]
+    return ApiProblem(status, error.code, message, retryable=error.code == "working_busy")
+
+
 async def snapshot_budget(request: Request) -> AsyncIterator[ReadBudget | None]:
     """Watch after body parsing, while FastAPI owns the synchronous worker."""
     connection_id = request.path_params.get("connection_id")
-    if connection_id is not None and not is_snapshot_id(connection_id):
+    if connection_id is not None and not is_sqlite_id(connection_id):
         yield None
         return
 

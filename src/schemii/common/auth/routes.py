@@ -10,15 +10,14 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_sqlite_id, is_working_id
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.routes import discovery_errors
-from schemii.common.connections.snapshots import is_snapshot_id
 from schemii.common.metadata.models import get_current_principal
 from schemii.common.sqlite.http import SnapshotRequestBudget as SnapshotWriteBudget
 from schemii.common.sqlite.reader import ReadBudget
 from .service import (COOKIE, SESSION_SECONDS, PROVISIONER_ROLE_ID, PROVISION_CAPABILITY, SCHEMER_AUTHOR,
-                      DIRECT_ROLE_PREFIX, account_grants, grant_transaction, has_snapshots, password_matches, public_user,
+                      DIRECT_ROLE_PREFIX, account_grants, grant_transaction, has_sqlite, password_matches, public_access, public_user,
                       require_provisioner, role_rights)
 
 router = APIRouter(prefix='/api/v1')
@@ -53,12 +52,13 @@ class ConnectionGrant(Input):
     connection_id: str
     owner_id: str
     allow_authoring: bool = False
+    allow_row_updates: bool = Field(default=False, strict=True)
 
     @field_validator("allow_authoring", mode="before")
     @classmethod
-    def explicit_snapshot_access(cls, value, info):
-        if is_snapshot_id(info.data.get("connection_id", "")) and type(value) is not bool:
-            raise ValueError("Snapshot access requires an explicit boolean")
+    def explicit_sqlite_access(cls, value, info):
+        if is_sqlite_id(info.data.get("connection_id", "")) and type(value) is not bool:
+            raise ValueError("SQLite access requires an explicit boolean")
         return value
 
 
@@ -260,7 +260,7 @@ def delete_account(user_id:str,request:Request,actor=Depends(admin)):
 @router.get('/admin/roles')
 def roles(request:Request,actor=Depends(admin)):
     with auth(request).store.transaction() as state:
-        return [role for role in state['roles'].values() if role['id'] != PROVISIONER_ROLE_ID
+        return [public_access(role) for role in state['roles'].values() if role['id'] != PROVISIONER_ROLE_ID
                 and not role['id'].startswith(DIRECT_ROLE_PREFIX)]
 
 
@@ -286,7 +286,7 @@ def _validated_account(
                             budget=review.budget)
         for role in roles:
             # Joining a mixed role does not republish its PostgreSQL or report grants.
-            access = {key: [g for g in role[key] if is_snapshot_id(g['connection_id'])]
+            access = {key: [g for g in role[key] if is_sqlite_id(g['connection_id'])]
                       for key in ('connections', 'dashboards')}
             access['capabilities'] = role['capabilities']
             validate_access(request, access, actor, targets=targets, budget=review.budget)
@@ -302,8 +302,8 @@ def _validate_access_fields(access):
     for key,id_key in [('connections','connection_id'),('dashboards','dashboard_id')]:
         if len({g[id_key] for g in access[key]}) != len(access[key]): raise HTTPException(422,'Duplicate grants')
     for grant in access['dashboards']:
-        if is_snapshot_id(grant['connection_id']):
-            raise HTTPException(422, 'Snapshots cannot be shared through dashboards')
+        if is_sqlite_id(grant['connection_id']):
+            raise HTTPException(422, 'SQLite profiles cannot be shared through dashboards')
         if 'schemer:access' not in access['capabilities']:
             raise HTTPException(422,'Shared dashboards require Schemer access in the same role')
         if not any(c['connection_id']==grant['connection_id'] and c['owner_id']==grant['connection_owner_id'] for c in access['connections']):
@@ -314,10 +314,12 @@ def _validate_access_fields(access):
     for grant in access['connections']:
         if grant['owner_id'] != SCHEMII_CONNECTION_OWNER_ID:
             raise HTTPException(422,'Only Schemii-owned connections can be shared through roles')
-        if is_snapshot_id(grant['connection_id']) and (
+        if grant.get('allow_row_updates') and not is_working_id(grant['connection_id']):
+            raise HTTPException(422, 'Only SQLite working copies can grant row updates')
+        if is_sqlite_id(grant['connection_id']) and (
             not grant['allow_authoring'] or 'schemii:access' not in access['capabilities']
         ):
-            raise HTTPException(422, 'Snapshot grants require whole-dataset Schemii access in the same role')
+            raise HTTPException(422, 'SQLite grants require whole-dataset Schemii access in the same role')
 
 
 def validate_access(request, access, actor, *, reduction=False, targets=None, budget=None):
@@ -332,7 +334,7 @@ def validate_access(request, access, actor, *, reduction=False, targets=None, bu
         for grant in access['connections']:
             if budget:
                 budget.check()
-            if is_snapshot_id(grant['connection_id']) and (reduction or grant['connection_id'] in targets):
+            if is_sqlite_id(grant['connection_id']) and (reduction or grant['connection_id'] in targets):
                 continue
             binding = services.connections.check_managed_operation(
                 actor, grant['connection_id'], TargetOperation.ASSIGN_ROLE, **options,
@@ -371,8 +373,8 @@ def save_role(request, data, actor, role_id=None, *, budget=None):
         raise HTTPException(403,'Reserved application role cannot be edited')
     expected = getattr(data, 'expected', None)
     role = data.model_dump(exclude={'expected'})
-    snapshots = has_snapshots(role)
-    budget = (budget or ReadBudget.start()) if snapshots else None
+    sqlite = has_sqlite(role)
+    budget = (budget or ReadBudget.start()) if sqlite else None
     if role_id and expected is not None and _matches_role(role, expected):
         # A follow-up policy retry only needs to confirm the previously saved role.
         # A read-only transaction neither republishes its grants nor writes an audit.
@@ -383,17 +385,17 @@ def save_role(request, data, actor, role_id=None, *, budget=None):
                 require_provisioner(state, actor)
             previous = state['roles'].get(role_id)
             _check_expected_role(previous, expected)
-            return previous
+            return public_access(previous)
     reduction = False
-    if role_id and (snapshots or (expected and role['connections'])):
+    if role_id and (sqlite or (expected and role['connections'])):
         with auth(request).store.transaction() as state:
             previous = state['roles'].get(role_id)
             _check_expected_role(previous, expected)
-            reduction = snapshots and previous is not None and role_rights(role) < role_rights(previous)
+            reduction = sqlite and previous is not None and role_rights(role) < role_rights(previous)
     with discovery_errors(for_grant=True), _grant_guard(request, budget):
         validate_access(request, role, actor, reduction=reduction, budget=budget)
         with grant_transaction(auth(request).store, budget) as state:
-            if snapshots:
+            if sqlite:
                 require_provisioner(state, actor)
             _check_expected_role(state['roles'].get(role_id), expected)
             if role_id is not None and role_id not in state['roles']: raise HTTPException(404,'Role not found')
@@ -404,7 +406,7 @@ def save_role(request, data, actor, role_id=None, *, budget=None):
             role['id']=role_id or 'role_'+uuid4().hex
             state['roles'][role['id']]=role
             state['audit'].append((actor,'role.save',role['id']))
-    return role
+    return public_access(role)
 
 
 @router.post('/admin/roles',status_code=201)

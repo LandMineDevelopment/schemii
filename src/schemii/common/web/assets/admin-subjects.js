@@ -4,7 +4,8 @@ import { button as btn, field, check } from './accounts-controls.js';
 import { paragraph, record, section, searchList } from './admin-components.js';
 import { accessEditor, directAccess, roleAiScopes, aiScopeLabel } from './admin-access.js';
 import {
-  POOL, accountPatch, checkSnapshotGrants, editableSubject, isSnapshot, readAdmin, reviewedRole, snapshotGrants,
+  POOL, accountPatch, checkSQLiteGrants, editableSubject, isSQLite, isSnapshot, isWorkingCopy,
+  readAdmin, reviewedRole, sqliteGrants,
 } from './admin-data.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
@@ -51,7 +52,7 @@ function groupedAccess(access) {
 }
 
 export function editSubject(
-  { users, roles, resources, snapshots, loadSnapshots, reload, editor, go, removed, dbName, roleSummary,
+  { users, roles, resources, snapshots, workingCopies, sqliteProfile, loadSQLite, reload, editor, go, removed, dbName, roleSummary,
     appNames, signal, actor, refreshAccess, readPolicies },
   kind,
   subject,
@@ -70,7 +71,8 @@ export function editSubject(
         rows.push(
           record(
             dbName(grant),
-            isSnapshot(grant.connection_id) ? SNAPSHOT_SCOPE : `${appNames(set) || 'No app permissions'} · ${
+            isSnapshot(grant.connection_id) ? SNAPSHOT_SCOPE :
+            isWorkingCopy(grant.connection_id) ? 'Applies to the whole copy in Schemii.' : `${appNames(set) || 'No app permissions'} · ${
               grant.allow_authoring ? 'App tools enabled' : 'Dashboard use only'
             }`,
             `Source: ${set.name}`,
@@ -90,7 +92,10 @@ export function editSubject(
 
   const isRole = kind === 'role';
   const accessTab = isRole ? 'permissions' : 'access';
-  const returnTo = isRole ? 'roles' : 'users';
+  const directory = isRole ? 'roles' : 'users';
+  const reviewingSQLite = isSQLite(selectedConnection?.id);
+  const reviewingCopy = isWorkingCopy(selectedConnection?.id);
+  const returnTo = reviewingCopy ? `databases/working-copies/${selectedConnection.id}` : directory;
   let savedId = subject?.id;
   const name = field(isRole ? 'Role name' : 'Display name', {
     value: isRole ? subject?.name : subject?.display_name,
@@ -107,10 +112,9 @@ export function editSubject(
   const admin = check('Administrator — manage all users, roles, and connections', subject?.is_admin);
   const disabled = check('Disable sign-in and revoke sessions', subject?.disabled);
   const direct = directAccess(subject);
-  const reviewingSnapshot = isSnapshot(selectedConnection?.id);
   const preselectDirect =
     !isRole &&
-    !reviewingSnapshot &&
+    !reviewingSQLite &&
     selectedConnection &&
     !direct.connections.some((grant) => grant.connection_id === selectedConnection.id && grant.owner_id === POOL);
   const accessValue = isRole
@@ -124,7 +128,7 @@ export function editSubject(
         ],
       }
     : direct;
-  const access = accessEditor(accessValue, resources, { selectedConnection, snapshots, loadSnapshots, reload });
+  const access = accessEditor(accessValue, resources, { selectedConnection, snapshots, workingCopies, loadSQLite, reload });
   const originalMembers = new Set(subject?.user_ids);
   let includedActor = originalMembers.has(actor);
   const memberships = (isRole ? users : roles).map((item) => ({
@@ -144,7 +148,7 @@ export function editSubject(
   });
   const incompleteMemberships = savedMemberships && (savedMemberships.length !== represented.size ||
     savedMemberships.some(id => !represented.has(id)));
-  const unavailable = role => snapshotGrants(role).some(grant => !snapshots?.profiles.get(grant.connection_id)?.available);
+  const unavailable = role => sqliteGrants(role).some(grant => !sqliteProfile(grant.connection_id)?.available);
   const blockNewMembers = isRole && unavailable(subject);
   for (const member of memberships) {
     if (!member.input.checked && (isRole ? blockNewMembers : unavailable(member.item))) member.input.disabled = true;
@@ -164,7 +168,7 @@ export function editSubject(
         for (const connection of provider.state.connections || []) {
           if (connection.userId !== subject?.id || connection.ownership === 'schemii') continue;
           const connectionId = connection.connectionId ?? connection.id;
-          if (!isSnapshot(connectionId) && capabilities.has(`${connection.product}:access`))
+          if (!isSQLite(connectionId) && capabilities.has(`${connection.product}:access`))
             scopes.push({
               product: connection.product,
               connectionOwnerId: connection.connectionOwnerId ?? connection.owner_id,
@@ -183,7 +187,8 @@ export function editSubject(
     subject
       ? `Edit ${isRole ? subject.name : subject.display_name || subject.username}`
       : `Add ${isRole ? 'role' : 'user'}`,
-    reviewingSnapshot ? 'Review SQLite access below. Check the snapshot to grant access or clear it to revoke, then save.'
+    reviewingCopy ? 'Check Browse to share this copy or clear it to revoke access, then save.'
+      : reviewingSQLite ? 'Review SQLite access below. Check the snapshot to grant access or clear it to revoke, then save.'
       : isRole ? 'All members inherit these permissions.' : 'Manage this account, its roles and direct permissions.',
     returnTo,
     isRole ? 'Save role' : subject ? 'Save user' : 'Create user',
@@ -233,11 +238,11 @@ export function editSubject(
         }
       }
       const savedAccess = isRole ? expected : expected?.direct_access;
-      const checkSnapshots = snapshotGrants(savedAccess).length || snapshotGrants(values).length;
-      if (checkSnapshots && savedId && (isRole || payload.direct_access || payload.role_ids)) {
+      const checkSQLite = sqliteGrants(savedAccess).length || sqliteGrants(values).length;
+      if (checkSQLite && savedId && (isRole || payload.direct_access || payload.role_ids)) {
         const latest = await readAdmin(isRole ? 'roles' : 'accounts', signal);
         signal.throwIfAborted();
-        checkSnapshotGrants(latest, savedId, savedAccess, kind);
+        checkSQLiteGrants(latest, savedId, savedAccess, kind);
       }
       let result;
       try {
@@ -246,9 +251,10 @@ export function editSubject(
           { method: savedId ? (isRole ? 'PUT' : 'PATCH') : 'POST', body: payload },
         );
       } catch (error) {
-        if (checkSnapshots && ['snapshot_stale', 'target_changed', 'target_backend_unavailable',
-          'sqlite_unavailable', 'snapshot_unavailable'].includes(error.code)) {
-          access.snapshots.invalidate();
+        if (checkSQLite && ['snapshot_stale', 'target_changed', 'target_backend_unavailable',
+          'sqlite_unavailable', 'snapshot_unavailable', 'working_stale', 'working_unavailable'].includes(error.code)) {
+          if (!error.code.startsWith('working_') && sqliteGrants(values, isSnapshot).length) access.snapshots.invalidate();
+          if (!error.code.startsWith('snapshot_') && sqliteGrants(values, isWorkingCopy).length) access.workingCopies.invalidate();
           activate(accessTab);
         } else if (error.status === 409 && (savedId || payload.expected_roles)) {
           const source = payload.expected_roles ? 'a selected role' : 'the record';
@@ -280,8 +286,8 @@ export function editSubject(
           `The ${kind} and its app/database permissions were saved. Some AI changes remain unsaved: ${error.message}. Retry Save to finish, or cancel to leave the saved changes in place.`,
         );
       }
-      if (checkSnapshots) return data => {
-        checkSnapshotGrants(data[returnTo], savedId, values, kind);
+      if (checkSQLite || reviewingCopy) return data => {
+        checkSQLiteGrants(data[directory], savedId, values, kind);
         return isRole ? 'Role saved.' : 'User saved.';
       };
     },
@@ -319,16 +325,11 @@ export function editSubject(
   };
   memberships.forEach((m) => m.input.addEventListener('change', syncMembers));
   syncMembers();
-  function membershipSummary(role) {
-    const count = snapshotGrants(role).length;
-    const summary = count ? `${count} SQLite snapshot${count === 1 ? '' : 's'} · ${SNAPSHOT_SCOPE}` : '';
-    return isRole ? summary : [roleSummary(role), summary].filter(Boolean).join(' · ');
-  }
   const memberRows = memberships.map((m) =>
     el(
       'div',
       { className: 'account-grant' },
-      [m.node, !isRole && el('small', { text: membershipSummary(m.item) })].filter(Boolean),
+      [m.node, !isRole && el('small', { text: roleSummary(m.item) })].filter(Boolean),
     ),
   );
   const members = section(
@@ -338,9 +339,9 @@ export function editSubject(
       : 'Each selected role grants its full set of permissions.',
     [
       memberSummary,
-      isRole && snapshotGrants(subject).length ? paragraph(`Saved access · ${membershipSummary(subject)}`) : null,
+      isRole && sqliteGrants(subject).length ? paragraph(`Saved access · ${sqliteGrants(subject).map(dbName).join(', ')}`) : null,
       memberships.some(member => member.input.disabled)
-        ? paragraph('Roles with unavailable snapshots cannot receive new members. Refresh or revoke those grants first.')
+        ? paragraph('Roles with unavailable SQLite profiles cannot receive new members. Refresh or revoke those grants first.')
         : null,
       searchList(
         isRole ? 'members' : 'available roles',
@@ -359,10 +360,11 @@ export function editSubject(
       ),
     );
   const [apps, ...otherAccess] = groupedAccess(access);
-  if (reviewingSnapshot) accessCards.unshift(apps, access.snapshots.card);
+  if (reviewingSQLite) accessCards.unshift(apps, reviewingCopy ? access.workingCopies.card : access.snapshots.card);
   else accessCards.push(apps);
   accessCards.push(...otherAccess);
-  if (!reviewingSnapshot) accessCards.push(access.snapshots.card);
+  if (!reviewingSQLite || reviewingCopy) accessCards.push(access.snapshots.card);
+  if (!reviewingCopy) accessCards.push(access.workingCopies.card);
   const aiPanel = el('div');
   let loading = false;
   async function openPolicies(tab) {
@@ -374,7 +376,7 @@ export function editSubject(
         import('./admin-policy-editor.js'), readPolicies(),
       ]);
       if (signal.aborted) return;
-      const supportedPolicies = (kind, id) => subjectPolicies(kind, id).filter(policy => !isSnapshot(policy.connectionId));
+      const supportedPolicies = (kind, id) => subjectPolicies(kind, id).filter(policy => !isSQLite(policy.connectionId));
       ai = stagedAi({
         kind, subject, getScopes: () => getScopes(providers), changed: detail.markDirty,
         providers, resources, policies: supportedPolicies(kind, subject?.id),
@@ -447,7 +449,7 @@ export function editSubject(
       selectedConnection || subject ? 'access' : 'account', openPolicies,
     );
   }
-  if (preselectDirect || (isRole && !subject && selectedConnection && !reviewingSnapshot)) detail.markDirty();
+  if (preselectDirect || (isRole && !subject && selectedConnection && !reviewingSQLite)) detail.markDirty();
 
   function showInherited(providers, subjectPolicies) {
     const inheritedAi = section('AI access through roles');

@@ -19,12 +19,16 @@ from .models import (
     SCHEMII_CONNECTION_OWNER_ID,
     ManagedSnapshotMetadata,
     ManagedSnapshotProfile,
+    ManagedWorkingMetadata,
+    ManagedWorkingProfile,
     PostgresConnectionCreate,
     PostgresConnectionMetadata,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
     ResolvedManagedSnapshot,
     ResolvedPostgresConnection,
+    ResolvedWorkingCopy,
+    is_working_id,
 )
 from .policy import ConnectionTargetForbiddenError
 from .store import (
@@ -37,7 +41,7 @@ from .store import (
     ConnectionNotFoundError,
     ConnectionRepositoryError,
     ConnectionStorageUnavailableError,
-    new_snapshot,
+    new_sqlite,
 )
 
 _NETWORK_COLUMNS = {"host", "port", "database_name", "username", "ssl_mode", "connect_timeout"}
@@ -132,7 +136,7 @@ class PostgresConnectionRepository:
     def _lock_capacity(
         self, cursor: Any, owner_id: str, *, check: Callable[[], None] | None = None,
     ) -> None:
-        """Serialize quota checks across both kinds of managed profiles."""
+        """Serialize quota checks across all managed profiles."""
         if owner_id == SCHEMII_CONNECTION_OWNER_ID:
             cursor.execute(
                 "SELECT id FROM metadata.users WHERE id = %s FOR UPDATE",
@@ -338,15 +342,15 @@ class PostgresConnectionRepository:
             (owner_id, connection_id),
         )
 
-    def create_snapshot(
-        self, request: ManagedSnapshotMetadata, *, sha256: str,
+    def create_sqlite(
+        self, request: ManagedSnapshotMetadata | ManagedWorkingMetadata, *, sha256: str | None = None,
         check: Callable[[], None] | None = None,
         authorize: WriteCheck | None = None,
-    ) -> ManagedSnapshotProfile:
-        snapshot = new_snapshot(request, sha256=sha256)
+    ) -> ManagedSnapshotProfile | ManagedWorkingProfile:
+        profile = new_sqlite(request, sha256=sha256)
         with self._transaction(check=check) as connection:
             with connection.cursor() as cursor:
-                self._lock_capacity(cursor, snapshot.owner_id, check=check)
+                self._lock_capacity(cursor, profile.owner_id, check=check)
                 if authorize is not None:
                     authorize(cursor)
                 if check is not None:
@@ -355,87 +359,117 @@ class PostgresConnectionRepository:
                     """
                     INSERT INTO metadata.postgres_connections (
                         id, owner_id, ownership, name, backend, profile_version,
-                        snapshot_id, generation, snapshot_sha256, created_at, updated_at
+                        snapshot_id, generation, snapshot_sha256, writable_id, created_at, updated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
-                        snapshot.id, snapshot.owner_id, snapshot.ownership,
-                        snapshot.name, snapshot.backend, snapshot.profile_version,
-                        snapshot.snapshot_id, snapshot.generation, snapshot.sha256,
-                        snapshot.created_at, snapshot.updated_at,
+                        profile.id, profile.owner_id, profile.ownership,
+                        profile.name, profile.backend, profile.profile_version,
+                        profile.snapshot_id if isinstance(profile, ResolvedManagedSnapshot) else None,
+                        profile.generation if isinstance(profile, ResolvedManagedSnapshot) else None,
+                        sha256,
+                        profile.writable_id if isinstance(profile, ResolvedWorkingCopy) else None,
+                        profile.created_at, profile.updated_at,
                     ),
                 )
-                return snapshot.public_profile()
+                return profile.public_profile()
+
+    def _list_sqlite(self, *, working: bool) -> builtins.list:
+        kind = "connection.writable_id" if working else "connection.snapshot_id"
+        with self._transaction() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                _PROFILE_SELECT + f"""
+                WHERE connection.owner_id = %s AND connection.backend = 'sqlite'
+                  AND {kind} IS NOT NULL
+                ORDER BY lower(connection.name), connection.id
+                """,
+                (SCHEMII_CONNECTION_OWNER_ID,),
+            )
+            return [
+                self._sqlite_from_row(row, working=working).public_profile()
+                for row in cursor.fetchall()
+            ]
 
     def list_snapshots(self) -> builtins.list[ManagedSnapshotProfile]:
-        with self._transaction() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    _PROFILE_SELECT + """
-                    WHERE connection.owner_id = %s AND connection.backend = 'sqlite'
-                    ORDER BY lower(connection.name), connection.id
-                    """,
-                    (SCHEMII_CONNECTION_OWNER_ID,),
-                )
-                return [
-                    self._snapshot_from_row(row).public_profile()
-                    for row in cursor.fetchall()
-                ]
+        return self._list_sqlite(working=False)
+
+    def list_working(self) -> builtins.list[ManagedWorkingProfile]:
+        return self._list_sqlite(working=True)
 
     def get_snapshot(self, connection_id: str) -> ManagedSnapshotProfile:
         return self.resolve_snapshot(connection_id).public_profile()
 
     def resolve_snapshot(self, connection_id: str) -> ResolvedManagedSnapshot:
-        with self._transaction() as connection:
-            with connection.cursor() as cursor:
-                return self._select_snapshot(cursor, connection_id)
+        with self._transaction() as connection, connection.cursor() as cursor:
+            return self._select_sqlite(cursor, connection_id, working=False)
 
-    def delete_snapshot(
+    def resolve_working(self, connection_id: str) -> ResolvedWorkingCopy:
+        with self._transaction() as connection, connection.cursor() as cursor:
+            return self._select_sqlite(cursor, connection_id, working=True)
+
+    @contextmanager
+    def pin_working(self, profile: ResolvedWorkingCopy) -> Iterator[Any]:
+        # No nested metadata checkout while SQLite holds a writer lock. The
+        # authority pins the account, session and role using this same cursor.
+        with self._connection_factory() as connection, connection.cursor() as cursor:
+            current = self._select_sqlite(cursor, profile.id, working=True, lock=" FOR SHARE SKIP LOCKED")
+            if current != profile:
+                raise ConnectionNotFoundError("Working copy was not found")
+            yield cursor
+
+    def delete_sqlite(
         self, connection_id: str, expected_revision: int, *,
         check: Callable[[], None] | None = None,
         authorize: WriteCheck | None = None,
     ) -> None:
-        with self._transaction(check=check) as connection:
-            with connection.cursor() as cursor:
-                current = self._select_snapshot(cursor, connection_id, lock=True)
-                self._delete_locked(
-                    cursor, current.owner_id, connection_id, current.revision, expected_revision,
-                    check=check, authorize=authorize,
-                )
+        with self._transaction(check=check) as connection, connection.cursor() as cursor:
+            current = self._select_sqlite(
+                cursor, connection_id, working=is_working_id(connection_id), lock=" FOR UPDATE",
+            )
+            self._delete_locked(
+                cursor, current.owner_id, connection_id, current.revision, expected_revision,
+                check=check, authorize=authorize,
+            )
 
-    def _select_snapshot(
-        self, cursor: Any, connection_id: str, *, lock: bool = False
-    ) -> ResolvedManagedSnapshot:
+    def _select_sqlite(
+        self, cursor: Any, connection_id: str, *, working: bool, lock: str = "",
+    ) -> ResolvedManagedSnapshot | ResolvedWorkingCopy:
+        kind = "connection.writable_id" if working else "connection.snapshot_id"
         cursor.execute(
             _PROFILE_SELECT
             + " WHERE connection.owner_id = %s AND connection.id = %s"
-            + " AND connection.backend = 'sqlite'"
-            + (" FOR UPDATE" if lock else ""),
+            + f" AND connection.backend = 'sqlite' AND {kind} IS NOT NULL"
+            + lock,
             (SCHEMII_CONNECTION_OWNER_ID, connection_id),
         )
         row = cursor.fetchone()
         if row is None:
-            raise ConnectionNotFoundError("Managed snapshot was not found")
-        return self._snapshot_from_row(row)
+            raise ConnectionNotFoundError("Managed SQLite profile was not found")
+        return self._sqlite_from_row(row, working=working)
 
     @staticmethod
-    def _snapshot_from_row(row: dict[str, Any]) -> ResolvedManagedSnapshot:
+    def _sqlite_from_row(
+        row: dict[str, Any], *, working: bool,
+    ) -> ResolvedManagedSnapshot | ResolvedWorkingCopy:
+        absent = _NETWORK_COLUMNS | (_SNAPSHOT_COLUMNS if working else {"writable_id"})
         if (
             row.get("credential_stored") is not False
             or not _NETWORK_COLUMNS <= row.keys()
-            or any(row[key] is not None for key in _NETWORK_COLUMNS)
             or not _SNAPSHOT_COLUMNS <= row.keys()
+            or any(row.get(key) is not None for key in absent)
             or "sha256" in row
         ):
-            raise ConnectionStorageUnavailableError("Saved snapshot metadata is invalid")
-        fields = {key: row[key] for key in row.keys() - _NETWORK_COLUMNS - {"credential_stored"}}
-        fields["sha256"] = fields.pop("snapshot_sha256")
+            raise ConnectionStorageUnavailableError("Saved SQLite metadata is invalid")
+        fields = {key: row[key] for key in row.keys() - absent - {"credential_stored"}}
         try:
+            if working:
+                return ResolvedWorkingCopy.model_validate(fields)
+            fields["sha256"] = fields.pop("snapshot_sha256")
             return ResolvedManagedSnapshot.model_validate(fields)
         except ValidationError:
             raise ConnectionStorageUnavailableError(
-                "Saved snapshot metadata is invalid or unsupported"
+                "Saved SQLite metadata is invalid or unsupported"
             ) from None
 
     def resolve(self, owner_id: str, connection_id: str) -> ResolvedPostgresConnection:
@@ -595,6 +629,8 @@ class PostgresConnectionRepository:
         ):
             for key in _SNAPSHOT_COLUMNS:
                 del fields[key]
+            if fields.get("writable_id") is None:
+                fields.pop("writable_id", None)
         fields["database"] = fields.pop("database_name")
         try:
             return PostgresConnectionProfile.model_validate(fields)

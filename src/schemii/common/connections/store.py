@@ -5,7 +5,8 @@ from __future__ import annotations
 import builtins
 import secrets
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -17,12 +18,15 @@ from .models import (
     SCHEMII_CONNECTION_OWNER_ID,
     ManagedSnapshotMetadata,
     ManagedSnapshotProfile,
+    ManagedWorkingMetadata,
+    ManagedWorkingProfile,
     PostgresConnectionCreate,
     PostgresConnectionMetadata,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
     ResolvedManagedSnapshot,
     ResolvedPostgresConnection,
+    ResolvedWorkingCopy,
     ownership_for_owner,
 )
 
@@ -135,14 +139,14 @@ class ConnectionRepository(Protocol):
 
 
 @runtime_checkable
-class ManagedSnapshotRepository(Protocol):
+class ManagedSQLiteRepository(Protocol):
     """Check the budget across waits and authorize inside the final writer lock."""
 
-    def create_snapshot(
-        self, request: ManagedSnapshotMetadata, *, sha256: str,
+    def create_sqlite(
+        self, request: ManagedSnapshotMetadata | ManagedWorkingMetadata, *, sha256: str | None = None,
         check: Callable[[], None] | None = None,
         authorize: WriteCheck | None = None,
-    ) -> ManagedSnapshotProfile: ...
+    ) -> ManagedSnapshotProfile | ManagedWorkingProfile: ...
 
     def list_snapshots(self) -> list[ManagedSnapshotProfile]: ...
 
@@ -150,29 +154,40 @@ class ManagedSnapshotRepository(Protocol):
 
     def resolve_snapshot(self, connection_id: str) -> ResolvedManagedSnapshot: ...
 
-    def delete_snapshot(
+    def list_working(self) -> list[ManagedWorkingProfile]: ...
+
+    def resolve_working(self, connection_id: str) -> ResolvedWorkingCopy: ...
+
+    def pin_working(self, profile: ResolvedWorkingCopy) -> AbstractContextManager[Any | None]: ...
+
+    def delete_sqlite(
         self, connection_id: str, expected_revision: int, *,
         check: Callable[[], None] | None = None,
         authorize: WriteCheck | None = None,
     ) -> None: ...
 
 
-def new_snapshot(
-    request: ManagedSnapshotMetadata, *, sha256: str
-) -> ResolvedManagedSnapshot:
-    """Validate the entire binding before either repository can store it."""
-    metadata = ManagedSnapshotMetadata.model_validate(request)
+def new_sqlite(
+    request: ManagedSnapshotMetadata | ManagedWorkingMetadata, *, sha256: str | None = None,
+) -> ResolvedManagedSnapshot | ResolvedWorkingCopy:
+    """Give each validated registration its own immutable pool identity."""
     now = datetime.now(timezone.utc)
-    return ResolvedManagedSnapshot(
-        **metadata.model_dump(),
-        id=f"sqlite_{secrets.token_hex(16)}",
+    fields = dict(
         owner_id=SCHEMII_CONNECTION_OWNER_ID,
         ownership="schemii",
         revision=1,
         created_at=now,
         updated_at=now,
-        sha256=sha256,
     )
+    if type(request) is ManagedWorkingMetadata and sha256 is None:
+        return ResolvedWorkingCopy(
+            **request.model_dump(), **fields, id=f"work_{secrets.token_hex(16)}",
+        )
+    if type(request) is ManagedSnapshotMetadata and sha256 is not None:
+        return ResolvedManagedSnapshot(
+            **request.model_dump(), **fields, id=f"sqlite_{secrets.token_hex(16)}", sha256=sha256,
+        )
+    raise ValueError("Invalid SQLite registration")
 
 
 class _ConnectionRecord:
@@ -192,7 +207,7 @@ class InMemoryConnectionRepository:
         if max_connections_per_owner < 1:
             raise ValueError("max_connections_per_owner must be positive")
         self._records: dict[str, dict[str, _ConnectionRecord]] = {}
-        self._snapshots: dict[str, ResolvedManagedSnapshot] = {}
+        self._sqlite: dict[str, ResolvedManagedSnapshot | ResolvedWorkingCopy] = {}
         self._lock = threading.RLock()
         self._max_connections_per_owner = max_connections_per_owner
 
@@ -227,33 +242,34 @@ class InMemoryConnectionRepository:
     def _check_capacity(self, owner_id: str) -> None:
         count = len(self._records.get(owner_id, {}))
         if owner_id == SCHEMII_CONNECTION_OWNER_ID:
-            count += len(self._snapshots)
+            count += len(self._sqlite)
         if count >= self._max_connections_per_owner:
             raise ConnectionLimitError(self._max_connections_per_owner)
 
-    def create_snapshot(
-        self, request: ManagedSnapshotMetadata, *, sha256: str,
+    def create_sqlite(
+        self, request: ManagedSnapshotMetadata | ManagedWorkingMetadata, *, sha256: str | None = None,
         check: Callable[[], None] | None = None,
         authorize: WriteCheck | None = None,
-    ) -> ManagedSnapshotProfile:
-        snapshot = new_snapshot(request, sha256=sha256)
-        profile = snapshot.public_profile()
+    ) -> ManagedSnapshotProfile | ManagedWorkingProfile:
+        target = new_sqlite(request, sha256=sha256)
+        profile = target.public_profile()
         with self._lock:
             if check is not None:
                 check()
-            self._check_capacity(snapshot.owner_id)
-            if snapshot.id in self._snapshots:
-                raise ConnectionStorageUnavailableError("Snapshot identity already exists")
+            self._check_capacity(target.owner_id)
+            if target.id in self._sqlite:
+                raise ConnectionStorageUnavailableError("SQLite identity already exists")
             if authorize is not None:
                 authorize(None)
             if check is not None:
                 check()
-            self._snapshots[snapshot.id] = snapshot
+            self._sqlite[target.id] = target
             return profile
 
     def list_snapshots(self) -> builtins.list[ManagedSnapshotProfile]:
         with self._lock:
-            profiles = [item.public_profile() for item in self._snapshots.values()]
+            profiles = [item.public_profile() for item in self._sqlite.values()
+                        if type(item) is ResolvedManagedSnapshot]
         return sorted(profiles, key=lambda profile: (profile.name.casefold(), profile.id))
 
     def get_snapshot(self, connection_id: str) -> ManagedSnapshotProfile:
@@ -261,12 +277,32 @@ class InMemoryConnectionRepository:
 
     def resolve_snapshot(self, connection_id: str) -> ResolvedManagedSnapshot:
         with self._lock:
-            try:
-                return self._snapshots[connection_id].model_copy(deep=True)
-            except KeyError as error:
-                raise ConnectionNotFoundError("Managed snapshot was not found") from error
+            current = self._sqlite.get(connection_id)
+            if type(current) is not ResolvedManagedSnapshot:
+                raise ConnectionNotFoundError("Managed snapshot was not found")
+            return current.model_copy(deep=True)
 
-    def delete_snapshot(
+    def list_working(self) -> builtins.list[ManagedWorkingProfile]:
+        with self._lock:
+            profiles = [item.public_profile() for item in self._sqlite.values()
+                        if type(item) is ResolvedWorkingCopy]
+        return sorted(profiles, key=lambda profile: (profile.name.casefold(), profile.id))
+
+    def resolve_working(self, connection_id: str) -> ResolvedWorkingCopy:
+        with self._lock:
+            current = self._sqlite.get(connection_id)
+            if type(current) is not ResolvedWorkingCopy:
+                raise ConnectionNotFoundError("Working copy was not found")
+            return current.model_copy(deep=True)
+
+    @contextmanager
+    def pin_working(self, profile: ResolvedWorkingCopy) -> Iterator[None]:
+        with self._lock:
+            if self.resolve_working(profile.id) != profile:
+                raise ConnectionNotFoundError("Working copy was not found")
+            yield None
+
+    def delete_sqlite(
         self, connection_id: str, expected_revision: int, *,
         check: Callable[[], None] | None = None,
         authorize: WriteCheck | None = None,
@@ -274,14 +310,16 @@ class InMemoryConnectionRepository:
         with self._lock:
             if check is not None:
                 check()
-            current = self.resolve_snapshot(connection_id)
+            current = self._sqlite.get(connection_id)
+            if current is None:
+                raise ConnectionNotFoundError("SQLite profile was not found")
             if current.revision != expected_revision:
                 raise ConnectionConflictError(current.revision)
             if authorize is not None:
                 authorize(None)
             if check is not None:
                 check()
-            del self._snapshots[connection_id]
+            del self._sqlite[connection_id]
 
     def create(
         self, owner_id: str, request: PostgresConnectionCreate, *, authorize: WriteCheck | None = None,
