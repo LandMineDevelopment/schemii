@@ -419,6 +419,13 @@ The seed records a fixture version and refuses to use a retained target volume w
 
 Set `SCHEMII_TEST_APP_PORT`, `SCHEMII_TEST_POSTGRES_DB`, `SCHEMII_TEST_POSTGRES_USER`, or `SCHEMII_TEST_POSTGRES_PASSWORD` before running `start.sh` to override the development defaults.
 
+### Optional SQLite storage
+
+Use [managed snapshots](docs/sqlite-snapshots.md) for read-only diagrams and
+queries. Operators can also [provision a separate working copy](docs/sqlite-writable.md)
+for writable storage checks. Each mount is opt-in on every start. Preparing a
+working copy grants no user access and enables no live editing.
+
 ### Isolated local instances
 
 ```bash

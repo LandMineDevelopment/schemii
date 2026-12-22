@@ -67,6 +67,7 @@ Selection: --persona modeler --agents 1..10 OR --accounts USER1,USER2
            --viewports desktop,mobile --fixtures /path/manifest.json
            --credentials-file /private/accounts.json --headless
 Snapshots: --sqlite-snapshots  Enable read-only SQLite snapshots for plan, doctor, prepare
+Writable:  --sqlite-writable   Select working storage in plan or doctor, mount on prepare
 Native:    --browser native --controller t3 --reviewer-account USER --runtime-slots N
            Native UI tools act directly; session CLI records ownership/evidence only.
 Workers:   --controller t3|codex --agent-model MODEL --agent-reasoning EFFORT
@@ -90,7 +91,7 @@ Exit codes: 0 success, 1 failure, 2 invalid args, 3 awaiting agent dispatch,
 `;
 function invalid(message) { return Object.assign(new Error(message), { exitCode: 2 }); }
 function blocked(message) { return Object.assign(new Error(message), { exitCode: 4 }); }
-const selectionOptions = ['accounts','products','tracks','parallel','viewports','fixtures','browser','controller','agents','agent-model','agent-reasoning','agent-timeout','persona','reviewer-account','runtime-slots','sqlite-snapshots'];
+const selectionOptions = ['accounts','products','tracks','parallel','viewports','fixtures','browser','controller','agents','agent-model','agent-reasoning','agent-timeout','persona','reviewer-account','runtime-slots','sqlite-snapshots','sqlite-writable'];
 const commandOptions = {
   help: [], '--help': [], '-h': [], personas: [],
   setup: ['copies-per-persona','admin-credentials'], 'provision-chat': ['account','admin-credentials','model','reasoning'],
@@ -125,7 +126,7 @@ function parse(argv) {
   for (let i = 0; i < rest.length; i++) {
     const key = rest[i].replace(/^--/, '');
     if (!rest[i].startsWith('--') || !allowed.has(key) || key in options) throw invalid(`Invalid or repeated option for ${command}: ${rest[i]}`);
-    if (['headless','sqlite-snapshots','json','help'].includes(key)) options[key] = true;
+    if (['headless','sqlite-snapshots','sqlite-writable','json','help'].includes(key)) options[key] = true;
     else { if (!rest[i+1] || rest[i+1].startsWith('--') || !rest[i+1].trim()) throw invalid(`--${key} needs a value.`); options[key] = rest[++i]; }
   }
   return { command, options };
@@ -233,6 +234,7 @@ async function selection(o, reservedAccounts) {
   return { browser, reviewerAccount, runtimeSlots, accounts, persona:persona?.id || null, poolCandidates, agents:accounts.length, parallel, controller, agentModel, agentReasoning, agentTimeout, products, tracks, viewports, lanes, headless:!!o.headless,
     baseURL:CANONICAL_LOCAL_ORIGIN,previewURL:CANONICAL_PREVIEW_ORIGIN,
     sqliteSnapshots: o['sqlite-snapshots'] === true,
+    sqliteWritable: o['sqlite-writable'] === true,
     fixtureMode:o.fixtures ? 'declared-retained-resources' : 'harness-only-no-app-data-writes',
     fixtureVersion:fixture.version || fixture.fixtureVersion || null,
     fixturePath:o.fixtures ? resolve(o.fixtures) : null };
@@ -389,7 +391,7 @@ async function execute(command,o) {
     } catch(error) { throw blocked(`Prerequisite check failed: ${error instanceof SyntaxError ? 'Malformed private credential JSON.' : error.message}`); }
     if (command === 'doctor') {
       console.log(JSON.stringify({
-        dependencies: 'ready', sqliteSnapshots: config.sqliteSnapshots,
+        dependencies: 'ready', sqliteSnapshots: config.sqliteSnapshots, sqliteWritable: config.sqliteWritable,
         browser: config.browser === 'native' ? 'thread-owned-native-after-claim' : 'isolated-processes',
         accounts: config.accounts, requestedParallel: config.parallel, controller: config.controller,
         agentModel: config.agentModel, agentReasoning: config.agentReasoning, agentTimeout: config.agentTimeout,

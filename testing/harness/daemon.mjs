@@ -386,11 +386,11 @@ await new Promise((res,rej)=>{server.once('error',rej);server.listen(control.soc
 process.on('SIGTERM',()=>void shutdown('SIGTERM').catch(()=>{}));process.on('SIGINT',()=>void shutdown('SIGINT').catch(()=>{}));
 try{
   if(mode==='resume'){
-    if (run.deployment) assertMatchingDeployment(run.deployment.identity, sourceIdentity(root), run.sqliteSnapshots);
+    if (run.deployment) assertMatchingDeployment(run.deployment.identity, sourceIdentity(root), run.sqliteSnapshots, run.sqliteWritable);
     for(const l of run.lanes)if(l.status!=='complete'){l.status='queued';l.generation++;tokens.delete(l.id);}
     // Resume verifies the active deployment or rebuilds through the supported launcher.
   }
-  run.deployment=await startDeployment({root,runDir:dir,sqliteSnapshots:run.sqliteSnapshots});
+  run.deployment=await startDeployment({root,runDir:dir,sqliteSnapshots:run.sqliteSnapshots,sqliteWritable:run.sqliteWritable});
   if(stopping)throw new Error('Controller was stopped during startup.');
   for(const l of run.lanes)if(l.status==='preparing')l.status='queued';
   await prepareWave();starting=false;

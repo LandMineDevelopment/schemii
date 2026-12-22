@@ -1,0 +1,112 @@
+# Operate SQLite working storage
+
+Use this opt-in storage when you need a private working copy that can retain
+changes across restarts. The application image checks the mount and its ability
+to roll back a transaction. Provisioning creates no profile or grant. User
+writes, migrations and raw SQL on working files remain unavailable in this
+release. For diagram inspection and read-only queries, use
+[managed snapshots](sqlite-snapshots.md).
+
+## Prepare a copy
+
+Use the [Linux launcher prerequisites](../README.md#installation), GNU
+`stat` with file birth times, Python 3.10+ with SQLite 3.31+, and persistent
+local ext4, Btrfs or XFS storage with reliable locking and directory sync.
+Use the same operator account with a trusted primary group. Its UID must differ
+from the service UID (10001). Leave enough space
+for the seed, the working database, its rollback journal and independent
+backups. Avoid network filesystems.
+
+Take a consistent SQLite backup, or copy a closed database when **all**
+writers are stopped. Prepare the exported copy in rollback-journal mode
+and close it cleanly. If it still has a journal, WAL or shared memory file,
+have its owner recover it with SQLite before exporting again. Never remove
+sidecars by hand. Use an absolute path to a private regular file no larger
+than 64 MiB outside the primary checkout's `.schemii` directory. Avoid
+symlinks and hard links. Provisioning verifies a staged copy and leaves
+the original untouched.
+
+## Add and start
+
+Keep the writable mount disabled during inventory changes. For an existing
+canonical installation, running `./start.sh` without the writable flag
+disables it. Then run
+
+```bash
+./start.sh --writable-add /absolute/private/export.sqlite3 'Warehouse'
+./start.sh --writable-list
+./start.sh --sqlite-writable
+```
+
+Choose a unique, printable label of 1–128 characters without leading or
+trailing whitespace, path separators or colons. The inventory compares
+normalized labels without regard to case. It holds up to 128 databases and
+64 KiB of manifest data. Record the opaque ID printed by the add command.
+The list includes that ID, creation time in UTC, mode and label.
+
+For a [named instance](../README.md#isolated-local-instances), register the
+instance first. Use the same name for every command, including after a port
+change. Management commands do not take a port.
+
+```bash
+./start.sh --name research --port auto
+./start.sh --name research --writable-add /absolute/private/export.sqlite3 'Warehouse'
+./start.sh --name research --writable-list
+./start.sh --name research --sqlite-writable
+```
+
+Repeat the flag on each start that needs the mount. When both inventories
+have been provisioned, `./start.sh --sqlite-snapshots --sqlite-writable`
+enables both independently. The snapshot mount stays read-only. Omit both
+flags for a PostgreSQL-only start.
+
+## What the launcher checks
+
+Each instance has a separate operator-controlled inventory. The application
+alone receives its active directory at `/run/schemii/writable`. The operator
+owns the manifest and database files. The application's supplementary group
+allows file updates and journal creation. Sticky database directories protect
+the operator-owned files from removal by the service.
+
+The launcher checks the inventory, physical file identities and rollback
+headers. The image probe checks access under the service identity and uses a
+**disposable database** in each working directory to verify journal creation
+and rollback. It never opens the working database through SQLite. A missing or
+replaced file, unexpected directory entry or incompatible sidecar blocks
+startup. Preserve the files for recovery. Never create a new file at a
+missing path or edit the inventory to force a match. An overwrite that keeps
+the same file identity cannot be distinguished from an ordinary edit. Use a
+new ID for each replacement.
+
+## Back up, retire and restore
+
+1. Disable the writable mount or stop the named instance using
+   `./start.sh --name research --stop`. Keep other writers and operator
+   changes stopped. Check the intended installation and resource ID before
+   copying anything.
+2. Locate the operator store under the primary worktree's private
+   `.schemii/sqlite-writable/`. The canonical store is `canonical/`.
+   A named store is `isolated/NAME-TOKEN/` using that registration's private
+   `.schemii/isolated/NAME/writable-store` selector. Record the store location
+   privately before destroying a registration. Reusing a name gets a new
+   storage identity.
+3. Back up the entire `active/ID/` directory with its sidecars, permissions
+   and ownership. Keep an independent copy and verify it before retirement.
+   Use SQLite on an isolated copy to recover any hot journal, run
+   `PRAGMA integrity_check` and confirm expected data. Export a clean,
+   self-contained rollback-journal database outside the managed store.
+   The 64 MiB input limit also applies to a restore. Plan for growth before
+   relying on this path. [Metadata backup and recovery](recovery.md) covers
+   PostgreSQL metadata separately.
+4. To detach an old ID, run `./start.sh --writable-retire ID` with the
+   appropriate `--name NAME` when applicable. Check `--writable-list`.
+   Retirement moves the whole working directory to `retired/ID/` outside
+   the mount, preserving the file and journal. It does not reclaim space.
+5. Provision the verified export with `--writable-add`. A restore or
+   replacement gets a **fresh ID**. Verify the new list before restarting
+   with `--sqlite-writable`. Never overwrite an active database in place.
+
+If publication is interrupted, inspect the inventory with the mount
+disabled before repeating the command. Preserve the whole store when the
+inventory and directories disagree. Use a clean installation and verified
+exports if the original set cannot be verified.
