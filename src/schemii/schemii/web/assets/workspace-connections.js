@@ -50,7 +50,7 @@ export function createConnectionManager({
         if (!connections.some(connection => connection.id === connectionId)) local.connectionTests.delete(connectionId);
       }
       if (previousActiveConnection && previousActiveConnection.revision !== activeConnection?.revision) {
-        invalidateActiveCatalog({ preservePendingLayout: true });
+        invalidateActiveCatalog();
         await loadActiveDesign();
       }
       if (!request.isCurrent()) return;
@@ -254,7 +254,7 @@ export function createConnectionManager({
       if (editorGeneration === local.connectionEditorGeneration && local.connectionEditorId === connectionId) fillConnectionForm(connection);
       renderConnections();
       if (previous && previous.revision !== connection.revision && state.activeWorkspace?.connectionId === connection.id) {
-        invalidateActiveCatalog({ preservePendingLayout: true });
+        invalidateActiveCatalog();
         await loadActiveDesign();
       }
     } catch (error) {
