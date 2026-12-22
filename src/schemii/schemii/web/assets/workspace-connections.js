@@ -9,7 +9,7 @@ import { renderDependencyTreeBranch } from "./workspace-impact.js";
 export function createConnectionManager({
   api, state, elements, connectionById, stateCard, openDialog, askConfirmation,
   showToast, errorToast, flushLayoutBeforeTransition, invalidateActiveCatalog,
-  loadActiveWorkspace, openWorkspace, deleteWorkspaceRecord,
+  loadActiveDesign, openWorkspace, deleteWorkspaceRecord,
   renderWorkspaceConnectionOptions, renderSqlTarget,
 }) {
   const local = {
@@ -50,11 +50,8 @@ export function createConnectionManager({
         if (!connections.some(connection => connection.id === connectionId)) local.connectionTests.delete(connectionId);
       }
       if (previousActiveConnection && previousActiveConnection.revision !== activeConnection?.revision) {
-        invalidateActiveCatalog({
-          preservePendingLayout: true,
-          expectedConnectionRevision: previousActiveConnection.revision,
-        });
-        await loadActiveWorkspace();
+        invalidateActiveCatalog({ preservePendingLayout: true });
+        await loadActiveDesign();
       }
       if (!request.isCurrent()) return;
     } catch (error) {
@@ -229,7 +226,7 @@ export function createConnectionManager({
       if (editorGeneration === local.connectionEditorGeneration && elements.connectionEditorDialog.open) elements.connectionEditorDialog.close();
       if (authorityChanged && state.activeWorkspace?.connectionId === saved.id) {
         invalidateActiveCatalog();
-        await loadActiveWorkspace();
+        await loadActiveDesign();
       }
       showToast(editing ? "Connection updated by the active server." : "Connection created by the active server.");
     } catch (error) {
@@ -257,11 +254,8 @@ export function createConnectionManager({
       if (editorGeneration === local.connectionEditorGeneration && local.connectionEditorId === connectionId) fillConnectionForm(connection);
       renderConnections();
       if (previous && previous.revision !== connection.revision && state.activeWorkspace?.connectionId === connection.id) {
-        invalidateActiveCatalog({
-          preservePendingLayout: true,
-          expectedConnectionRevision: previous.revision,
-        });
-        await loadActiveWorkspace();
+        invalidateActiveCatalog({ preservePendingLayout: true });
+        await loadActiveDesign();
       }
     } catch (error) {
       if (editorGeneration === local.connectionEditorGeneration && local.connectionEditorId === connectionId) {

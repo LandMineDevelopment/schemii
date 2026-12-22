@@ -190,6 +190,18 @@ export function designPositions(design, layout) {
   });
 }
 
+// Restore by table ID across renames. Server positions still apply to new tables.
+export function restoreDesignPositions(design, layout, pending) {
+  const saved = designPositions(design, layout);
+  const local = pending ? designPositions(design, pending) : [];
+  if (!local.length) return { positions: saved, needsReview: false };
+  const moved = new Set(local.map(table => table.name));
+  return {
+    positions: [...local, ...saved.filter(table => !moved.has(table.name))],
+    needsReview: true,
+  };
+}
+
 export function designLayoutContent(design, positions, existingObjects = []) {
   const tableIds = new Map(design.content.tables.map(table => [table.name, table.id]));
   const objects = existingObjects.filter(position => position.layer !== "tables");
