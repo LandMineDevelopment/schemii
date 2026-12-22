@@ -422,9 +422,9 @@ Set `SCHEMII_TEST_APP_PORT`, `SCHEMII_TEST_POSTGRES_DB`, `SCHEMII_TEST_POSTGRES_
 ### Optional SQLite storage
 
 Use [managed snapshots](docs/sqlite-snapshots.md) for read-only diagrams and
-queries. Operators can also [provision a separate working copy](docs/sqlite-writable.md)
-for writable storage checks. Each mount is opt-in on every start. Preparing a
-working copy grants no user access and enables no live editing.
+queries. To browse records and correct individual values, [prepare a working
+copy](docs/sqlite-writable.md) and [grant access](docs/sqlite-writable.md#browse-and-edit-records).
+Each mount is opt-in on every start. Editing requires separate permission.
 
 ### Isolated local instances
 

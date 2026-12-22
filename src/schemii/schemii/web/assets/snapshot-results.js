@@ -35,22 +35,22 @@ export function validSnapshotPage(page, offset, previous) {
       && page.possiblyIncomplete === previous.possiblyIncomplete && page.stableKey === previous.stableKey));
 }
 
-function cellNode(cell) {
+export function cellNode(cell, tag = "td") {
   const type = cell.storageClass;
-  const node = element("td", { dataset: { type } });
+  const node = element(tag, { dataset: { type } });
   if (type === "null") {
     node.append(element("em", { text: "NULL" }));
     return node;
   }
   const binary = type === "blob";
-  const value = binary ? `0x${cell.previewHex}${cell.truncated ? "…" : ""}` : cell.value;
-  const label = binary
-    ? `BLOB · ${cell.byteLength} ${cell.byteLength === 1 ? "byte" : "bytes"}${cell.truncated ? " · preview" : ""}` : type;
+  const value = (binary ? `0x${cell.previewHex}` : cell.value) + (cell.truncated ? "…" : "");
+  const description = binary ? `BLOB · ${cell.byteLength} ${cell.byteLength === 1 ? "byte" : "bytes"}` : type;
+  const label = cell.truncated ? `${description} · preview` : description;
   node.append(element("span", { text: value }), element("small", { text: label }));
   return node;
 }
 
-export function renderSnapshotPage(grid, page) {
+export function renderSnapshotPage(grid, page, rowAction) {
   replace(grid);
   if (!page) return;
   const table = element("table", { attrs: { "aria-label": "SQLite results" } });
@@ -66,7 +66,9 @@ export function renderSnapshotPage(grid, page) {
   const body = element("tbody");
   page.rows.forEach((row, index) => {
     const tr = element("tr");
-    tr.append(element("th", { text: page.offset + index + 1, attrs: { scope: "row" } }));
+    const heading = element("th", { text: page.offset + index + 1, attrs: { scope: "row" } });
+    if (rowAction) heading.append(rowAction(row, index));
+    tr.append(heading);
     for (const cell of row) tr.append(cellNode(cell));
     body.append(tr);
   });

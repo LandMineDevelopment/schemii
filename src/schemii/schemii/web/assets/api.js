@@ -4,6 +4,22 @@ const API_ROOT = "/api/v1";
 const SNAPSHOT_ROOT = `${API_ROOT}/schemii/snapshot-workspaces`;
 const CONSOLE_REQUEST_TIMEOUT_MS = 900_000;
 
+const WORKING_ROOT = `${API_ROOT}/schemii/working-copies`;
+function workingRequest(action, { id, revision, actorId }, body, signal) {
+  return requestJson(`${WORKING_ROOT}/${encodeURIComponent(id)}/${action}`, {
+    method: "POST", body: { actorId, revision, ...body }, signal,
+  });
+}
+
+export const workingApi = Object.freeze({
+  list: signal => requestJson(WORKING_ROOT, { signal }),
+  catalog: (copy, signal) => workingRequest("catalog", copy, {}, signal),
+  browse: (copy, body, signal) => workingRequest("browse", copy, body, signal),
+  row: (copy, body, signal) => workingRequest("row", copy, body, signal),
+  save: (copy, body, signal) => workingRequest("save", copy, body, signal),
+  status: (copy, operationId, signal) => workingRequest("status", copy, { operationId }, signal),
+});
+
 const snapshotDesignRoot = id => `${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/design`;
 
 // Personal SQLite designs share the saved diagram's revision and access checks.

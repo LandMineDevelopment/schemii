@@ -29,7 +29,7 @@ from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
 from .snapshot_reads import ReadReceipt
 from .snapshot_service import SnapshotReadService
-from .snapshot_values import PAGE_LIMIT, format_csv, format_page
+from .snapshot_values import PAGE_LIMIT, Blob, Scalar, format_csv, format_page
 
 
 class _ReadRoute(APIRoute):
@@ -112,18 +112,6 @@ class QueryRead(ApiModel):
 class Receipt(ApiModel):
     read_id: str
     expires_in_seconds: int
-
-
-class Scalar(ApiModel):
-    storage_class: Literal["integer", "real", "text", "null"]
-    value: str | None = Field(repr=False)
-
-
-class Blob(ApiModel):
-    storage_class: Literal["blob"]
-    preview_hex: str = Field(repr=False)
-    byte_length: int
-    truncated: bool
 
 
 class Page(ApiModel):
