@@ -450,7 +450,7 @@ def _source_metadata(services, owner, current_model_id, args, binding, sources):
         return {key: value for key, value in catalog.items() if key not in {"workspaceId", "positions"}}
 
     check = partial(_check_sources, services, owner, sources) if sources else None
-    result = list_namespaces(services.connections.for_product("schemoo"), binding, services.postgres,
+    result = list_namespaces(services.connections.for_product("schemoo"), binding,
                              check_sources=check)
     names = [item.name for item in result.namespaces if not item.system]
     return {"connectionId": result.connection_id, "connectionRevision": result.connection_revision,

@@ -815,7 +815,7 @@ class ConsoleService:
                 self._check_statement(record, access, check_session, index)
 
             with console_access_errors(), access.use_operation(
-                owner_id, record.target.connection_id, scope.operation, self._postgres, expected=scope.binding,
+                owner_id, record.target.connection_id, scope.operation, expected=scope.binding,
             ) as authorized:
                 target = authorized.connection
                 if check_session is not None:
@@ -943,7 +943,7 @@ class ConsoleService:
             postgres_transaction: PostgresConsoleTransaction | None = None
             try:
                 with console_access_errors(), self._connections.use_operation(
-                    owner_id, target.connection_id, TargetOperation.RAW_SESSION, self._postgres,
+                    owner_id, target.connection_id, TargetOperation.RAW_SESSION,
                     expected=binding,
                 ) as authorized:
                     resolved = authorized.connection
@@ -1157,7 +1157,7 @@ class ConsoleService:
                 # dispatch. Between requests the transaction holds no password.
                 with console_access_errors(), self._connections.use_operation(
                     owner_id, record.target.connection_id, TargetOperation.RAW_SESSION,
-                    self._postgres, expected=session.binding,
+                    expected=session.binding,
                 ) as authorized:
                     with self._dispatch(execution_id, active, authorized.connection):
                         if not self._repository.publish_backend(
@@ -1491,7 +1491,7 @@ class ConsoleService:
                 else:
                     with console_access_errors(), access.use_operation(
                         record.owner_id, record.target.connection_id, scope.operation,
-                        self._postgres, expected=scope.binding,
+                        expected=scope.binding,
                     ) as target:
                         inspect(target.connection)
             except PostgresGatewayError:

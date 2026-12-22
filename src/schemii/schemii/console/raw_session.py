@@ -260,7 +260,7 @@ class RawSessionService:
             self.opening.add(key)
         try:
             with _raw_access_errors(), self.connections.use_operation(
-                owner, target.connection_id, TargetOperation.RAW_SESSION, self.postgres, expected=binding,
+                owner, target.connection_id, TargetOperation.RAW_SESSION, expected=binding,
             ) as authorized:
                 resolved = authorized.connection
                 if not matches_target(owner, target, resolved):
@@ -700,7 +700,7 @@ class RawSessionService:
         try:
             with _raw_access_errors(), self.connections.use_operation(
                 session["owner"], session["target"].connection_id, TargetOperation.RAW_SESSION,
-                self.postgres, expected=session["binding"],
+                expected=session["binding"],
             ) as authorized:
                 resolved = authorized.connection
                 if not matches_target(session["owner"], session["target"], resolved):

@@ -18,7 +18,6 @@ from schemii.common.connections.operations import (
     TargetChangedError,
 )
 from schemii.common.connections.service import ProductConnectionAccess
-from schemii.common.postgres.gateway import PostgresGateway
 from schemii.common.sqlite.catalog import SQLiteCatalog, SQLiteObject
 from schemii.common.sqlite.errors import SnapshotError
 from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
@@ -133,7 +132,6 @@ class SnapshotWorkspaceService:
     actor: str
     store: WorkspaceRepository
     connections: ProductConnectionAccess
-    gateway: PostgresGateway
 
     def inventory(self) -> SnapshotInventory:
         saved = self.store.list_snapshots(self.actor)
@@ -178,14 +176,13 @@ class SnapshotWorkspaceService:
             self.actor,
             binding.identity.profile_id,
             TargetOperation.INSPECT_CATALOG,
-            self.gateway,
             expected=binding,
             deadline=budget.deadline,
             cancel=budget.cancel,
         ) as target:
             if not isinstance(target, AuthorizedSnapshot):
                 raise TargetChangedError()
-            catalog = target.backend.inspect_catalog()
+            catalog = target.backend.inspect_catalog("main")
             if (
                 type(catalog) is not SQLiteCatalog
                 or catalog.identity != binding.identity

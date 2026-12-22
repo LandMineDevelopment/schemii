@@ -99,19 +99,19 @@ class _ReportTarget:
         return binding
 
     @contextmanager
-    def use_operation(self, actor, connection_id, operation, gateway, *, expected=None):
+    def use_operation(self, actor, connection_id, operation, *, expected=None):
         def check():
             return self.check_operation(actor, connection_id, operation, expected=expected)
 
         try:
-            with self.services.connections.use_checked_operation(check, operation, gateway) as target:
+            with self.services.connections.use_checked_operation(check, operation) as target:
                 yield target
         except TargetChangedError as error:
             raise _changed() from error
 
     @contextmanager
     def use(self, actor, connection_id):
-        with self.use_operation(actor, connection_id, self.operation, self.services.postgres) as target:
+        with self.use_operation(actor, connection_id, self.operation) as target:
             yield target.connection
 
 

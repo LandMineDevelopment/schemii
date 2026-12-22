@@ -163,13 +163,6 @@ def create_services(
             ),
         )
     )
-    connections = ConnectionService(
-        metadata.connections,
-        (workspaces, models),
-        target_policy=target_policy,
-        snapshot_registry=snapshot_registry_from_environment(),
-    )
-    schemii_connections = connections.for_product("schemii")
     migration_repository = (
         PostgresMigrationRepository(
             metadata.connection_factory,
@@ -227,6 +220,14 @@ def create_services(
             selected_admin.console.transaction_idle_seconds
         ),
     )
+    connections = ConnectionService(
+        metadata.connections,
+        (workspaces, models),
+        postgres=postgres,
+        target_policy=target_policy,
+        snapshot_registry=snapshot_registry_from_environment(),
+    )
+    schemii_connections = connections.for_product("schemii")
     migrations = MigrationService(
         repository=migration_repository,
         connection_access=schemii_connections,

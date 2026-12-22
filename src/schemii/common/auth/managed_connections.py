@@ -132,7 +132,7 @@ def test_schemii_connection(
     budget: SnapshotRequestBudget = None,
 ):
     with discovery_errors(), _connections(request).use_managed_test(
-        actor, connection_id, request.app.state.services.postgres, **budget_options(budget),
+        actor, connection_id, **budget_options(budget),
     ) as target:
         return connection_test_result(target)
 

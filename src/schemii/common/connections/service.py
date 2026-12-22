@@ -121,6 +121,7 @@ class ConnectionService:
         repository: ConnectionRepository,
         dependency_providers: tuple[ConnectionDependencyProvider, ...],
         *,
+        postgres: PostgresGateway,
         target_policy: ConnectionTargetPolicy | None = None,
         snapshot_registry: SnapshotRegistry | None = None,
     ) -> None:
@@ -128,6 +129,7 @@ class ConnectionService:
         from schemii.common.postgres.adapter import PostgresAdapter
 
         factories: dict[str, type[TargetBackend]] = {"postgresql": PostgresAdapter}
+        self._postgres = postgres
         self._snapshot_registry = snapshot_registry
         self._snapshot_reader = None
         if snapshot_registry is not None:
@@ -390,7 +392,6 @@ class ConnectionService:
         self,
         check: Callable[[], TargetBinding],
         operation: TargetOperation,
-        gateway: PostgresGateway,
     ) -> Iterator[AuthorizedTarget]:
         """Bind work with a path-specific authorization check, e.g. a report.
 
@@ -413,7 +414,7 @@ class ConnectionService:
                 selected.product, operation, adapter.operations,
                 managed=resolved.ownership == "schemii",
             )
-            backend = self.backends.resolve(resolved, gateway)
+            backend = self.backends.resolve(resolved, self._postgres)
             if not isinstance(backend, PostgresAdapter):
                 raise BackendUnavailableError()
             if backend.identity != identity:
@@ -544,7 +545,7 @@ class ConnectionService:
 
     @contextmanager
     def use_managed_test(
-        self, actor_id: str, connection_id: str, gateway: PostgresGateway,
+        self, actor_id: str, connection_id: str,
         *, deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
     ) -> Iterator[AuthorizedTarget | AuthorizedSnapshot]:
         operation = TargetOperation.TEST_CONNECTION
@@ -557,7 +558,6 @@ class ConnectionService:
         with self.use_checked_operation(
             lambda: self.check_managed_operation(actor_id, connection_id, operation),
             operation,
-            gateway,
         ) as target:
             yield target
 
@@ -795,7 +795,7 @@ class ProductConnectionAccess:
     @contextmanager
     def use_operation(
         self, actor_id: str, connection_id: str, operation: TargetOperation,
-        gateway: PostgresGateway, *, expected: TargetBinding | None = None,
+        *, expected: TargetBinding | None = None,
         deadline: float | None = None, cancel: snapshot_reads.ReadCancellation | None = None,
         check_access: Callable[[], None] | None = None,
     ) -> Iterator[AuthorizedTarget | AuthorizedSnapshot]:
@@ -818,7 +818,7 @@ class ProductConnectionAccess:
                 check_access()
             return binding
 
-        with self._connections.use_checked_operation(check, operation, gateway) as target:
+        with self._connections.use_checked_operation(check, operation) as target:
             yield target
 
     def list(self, actor_id: str) -> list[PostgresConnectionProfile]:

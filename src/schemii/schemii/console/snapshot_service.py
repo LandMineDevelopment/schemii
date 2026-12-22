@@ -232,7 +232,6 @@ class SnapshotReadService:
             self.actor,
             scope.binding.identity.profile_id,
             operation,
-            self.workspaces.gateway,
             expected=scope.binding,
             deadline=budget.deadline,
             cancel=budget.cancel,
