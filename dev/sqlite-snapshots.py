@@ -26,7 +26,7 @@ from dev.sqlite_storage import (
     label_key,
     read_file,
     require,
-    source_copy as copy_seed,
+    source_copy,
     sqlite3,
     store_for,
     sync_directory,
@@ -34,10 +34,6 @@ from dev.sqlite_storage import (
 )
 
 MAX_GENERATION = 2**63 - 1
-
-
-def source_copy(source: Path, stores: Path) -> bytes:
-    return copy_seed(source, stores, read_file)
 
 
 def filename(entry: dict) -> str:

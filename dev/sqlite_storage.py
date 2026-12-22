@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from contextlib import closing
 import os
 from pathlib import Path
@@ -151,9 +150,7 @@ def label_key(value: str) -> str:
     return normalized.casefold()
 
 
-def source_copy(
-    source: Path, stores: Path, reader: Callable[[Path, int], bytes] = read_file
-) -> bytes:
+def source_copy(source: Path, stores: Path) -> bytes:
     require(
         source.is_absolute() and not source.is_relative_to(stores),
         "use an absolute external snapshot file",
@@ -170,7 +167,7 @@ def source_copy(
             )
 
     no_sidecars()
-    data = reader(source, MAX_FILE)
+    data = read_file(source, MAX_FILE)
     no_sidecars()
     require(
         len(data) >= 512
