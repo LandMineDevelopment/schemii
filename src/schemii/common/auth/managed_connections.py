@@ -161,7 +161,7 @@ def available_snapshots(
 ):
     """Show only public fields of generations validated by the operator registry."""
     with discovery_errors():
-        available = _connections(request).list_available_snapshots(actor, **budget_options(budget))
+        available = _connections(request).snapshots.list_available(actor, **budget_options(budget))
         return {"snapshots": available}
 
 
@@ -171,7 +171,7 @@ def managed_snapshots(
 ):
     """Include retired references so an administrator can revoke and remove them."""
     with discovery_errors():
-        profiles = _connections(request).list_managed_snapshots(actor, **budget_options(budget))
+        profiles = _connections(request).snapshots.list_registered(actor, **budget_options(budget))
         return {"snapshots": profiles}
 
 
@@ -185,7 +185,7 @@ def register_snapshot(
     """Register a whole, read-only dataset using the operator's label."""
     with discovery_errors():
         try:
-            profile = _connections(request).register_snapshot(
+            profile = _connections(request).snapshots.register(
                 actor, body.snapshot_id, body.generation, **budget_options(budget),
             )
         except ConnectionLimitError as error:
@@ -204,7 +204,7 @@ def delete_snapshot(
     """Remove only the saved reference after its grants have been revoked."""
     with discovery_errors():
         try:
-            _connections(request).delete_snapshot(
+            _connections(request).snapshots.delete(
                 actor, connection_id, expected_revision, **budget_options(budget),
             )
         except ConnectionConflictError as error:

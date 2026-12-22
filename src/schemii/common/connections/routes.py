@@ -219,7 +219,7 @@ def list_granted_snapshots(
 ) -> SnapshotListResponse:
     """List only the snapshots granted for this actor's Schemii access."""
     with discovery_errors():
-        profiles = _product_service(request, product).list_snapshots(
+        profiles = _product_service(request, product).snapshots.list_granted(
             principal.user_id, **budget_options(budget),
         )
     return SnapshotListResponse(snapshots=profiles)
