@@ -1,1 +1,0 @@
-"""Packaged metadata SQL migrations."""

@@ -1,5 +1,24 @@
 # Repository Agent Rules
 
+## Design and delivery priorities
+
+Apply these on every task, including after a handoff or context reset.
+
+- Start with the user’s workflow. Make the common action easy to find, show
+  what changed, and give the user a way out of loading, empty and error states.
+  Check the rendered result at the sizes the change affects.
+- Give each feature one owner for its state, actions and presentation. Keep
+  application startup focused on wiring. A change to a picker, editor or database
+  operation should stay in its own component.
+- Use the existing database adapters for shared operations. Let each engine own
+  its SQL, native metadata and resource lifetime. Keep permissions and transaction
+  guarantees intact. Prove the boundary with PostgreSQL and SQLite before adding
+  another engine.
+- Remove replaced paths and redundant glue. Prefer a direct call over a wrapper
+  that only forwards arguments. Keep previous implementations in Git history.
+- Use short, focused verification as described below. Measure progress by
+  working user flows and simpler code, not by the size of a checklist.
+
 ## Local Runtime and Delivery Contract
 
 These requirements are mandatory for every agent and every session in this repository.

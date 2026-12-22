@@ -1,13 +1,5 @@
 # Schemii
 
-The previous Schemii and Schemer implementation is preserved under [`archive/`](archive/) as a read-only reference from checkpoint `04a8fbb`.
-
-New unified-backend and Schemii, Schemoo, and Schemer frontend architecture work belongs at the repository root. Archived code should remain unchanged unless an explicit archival correction is required.
-
-The [September 29 project audit](docs/audits/2026-09-29-project-audit.md) provides the prioritized improvement baseline, reconciled backlog, development-history findings, verification results, and cleanup record.
-
-## Scope
-
 Schemii is a local, self-hosted workbench for PostgreSQL design and analytics, with optional read-only access to [managed SQLite snapshots](docs/sqlite-snapshots.md). Three products share the same installation.
 
 - **Schemii** manages saved PostgreSQL connection profiles, editable schema designs, live catalog inspection, Console queries, and migration review. Its SQLite workspaces let readers inspect a schema, save a diagram layout, browse rows, run a bounded `SELECT` and export results as CSV. Readers can also [edit a personal SQLite design](docs/sqlite-snapshots.md#edit-and-export-a-personal-design) and download JSON or creation SQL. The snapshot stays read-only. SQLite migrations, models, dashboards and AI are unavailable.
@@ -551,3 +543,9 @@ routes carry the dimension arrays without new endpoints or storage migrations.
 The 64-output-field limit and bounded chart previews still apply. Exports retain
 all dimension columns; donut percentages describe only displayed groups when
 results are partial.
+
+## Project history
+
+The [original Schemii and Schemer source](https://github.com/LandMineDevelopment/schemii/tree/04a8fbbb2ab281a8ab1ff1e17993a44c356a3a77)
+is preserved in Git. See the [September 29 project audit](docs/audits/2026-09-29-project-audit.md)
+for the earlier backlog and cleanup record.
