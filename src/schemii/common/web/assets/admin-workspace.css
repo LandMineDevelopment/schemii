@@ -137,6 +137,7 @@
 
 /* Per-database access */
 .admin-database-actions, .admin-sqlite-warning { margin-bottom: 16px; }
+.admin-sqlite-back + .admin-page-heading { margin-top: 12px; }
 .admin-sqlite-picker {
   display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 14px; align-items: end;
 }

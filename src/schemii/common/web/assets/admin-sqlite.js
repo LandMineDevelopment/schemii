@@ -163,7 +163,9 @@ export function sqlitePage(context, kind, inventory, id) {
     : profile ? `${type} · ${sqliteLabel(profile)}` : description;
   page(id ? profile?.name || 'Profile unavailable' : name, details,
     button('Refresh', reload, false, 'refresh'));
-  body.prepend(button(id ? name : 'Databases', () => go(id ? directory : 'databases'), false, 'earlier'));
+  const back = button(id ? name : 'Databases', () => go(id ? directory : 'databases'), false, 'earlier');
+  back.classList.add('admin-sqlite-back');
+  body.prepend(back);
   for (const warning of inventory.warnings) body.append(el('p', {
     className: 'admin-warning admin-sqlite-warning', text: warning, attrs: { role: 'status' },
   }));

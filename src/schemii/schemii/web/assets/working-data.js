@@ -8,7 +8,7 @@ const pageSize = 50;
 const access = copy => copy.allowRowUpdates ? "Edit existing rows" : "Read only";
 const denied = error => [401, 403, 404, 410].includes(error.status);
 const outcomes = {
-  committed: "Saved. The change was committed.",
+  committed: "Row saved.",
   busy: "The copy is busy. Wait a moment before saving again.",
   validation: "Change rejected. Check field types, required values and table constraints.",
   stale: "The record or schema changed. Reload the row before editing again.",
@@ -137,7 +137,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     get("close").disabled = get("back").disabled = get("reload").disabled = false;
     get("record").hidden = get("actions").hidden = !row;
     get("toolbar").hidden = !copy || !!row || !selector.length;
-    get("paging").hidden = grid.hidden = list.hidden = save.hidden = true;
+    get("empty").hidden = get("paging").hidden = grid.hidden = list.hidden = save.hidden = true;
     get("cancel").disabled = false;
     get("cancel").textContent = "Back";
     get("count").textContent = get("range").textContent = "";
@@ -238,15 +238,17 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
         return button;
       }
       grid.hidden = !page.rows.length;
-      renderSnapshotPage(grid, page, editable ? rowAction : null);
-      get("paging").hidden = false;
+      if (page.rows.length) renderSnapshotPage(grid, page, { compact: true, rowAction: editable ? rowAction : null });
+      const empty = !page.rows.length && !offset;
+      get("empty").hidden = !empty;
+      get("paging").hidden = empty;
       get("range").textContent = page.rows.length ? `Rows ${offset + 1}–${offset + page.rows.length}` : "0 rows";
       get("previous").hidden = get("next").hidden = !page.stableKey;
       get("previous").disabled = !offset;
       get("next").disabled = !page.hasMore;
       message([
         !page.stableKey && "Preview only. Without a stable key, pages could repeat or skip rows.",
-        !page.rows.length && (offset ? "No rows left on this page." : "This table is empty."),
+        !page.rows.length && offset > 0 && "No rows left on this page.",
         page.readOnlyReason,
         page.rows.some(row => row.some(cell => cell.truncated)) && "Some values are previews.",
       ].filter(Boolean).join(" "));
@@ -330,7 +332,9 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     get("reload").disabled = uncertain;
     message(outcomes[outcome], uncertain && (() => resolveSave(operationId)), "Check outcome");
     if (outcome === "stale") status.append(action("Reload row", () => leave(() => edit(locator))));
-    status.append(element("code", { text: `Operation · ${operationId}` }));
+    const receipt = element("code", { text: operationId });
+    if (committed) status.append(element("details", {}, [element("summary", { text: "Operation ID" }), receipt]));
+    else status.append("Operation ID", receipt);
     status.dataset.outcome = outcome;
     if (committed) {
       changes.clear();

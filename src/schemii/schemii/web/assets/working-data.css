@@ -40,13 +40,22 @@
 #working-status:empty, #working-current:empty, #working-fields:empty { display: none; }
 #working-status[data-outcome] { color: var(--warning); }
 #working-status[data-outcome="committed"] { color: var(--green); }
+#working-status details { margin-left: auto; min-width: 0; }
+#working-status summary { padding-block: 4px; cursor: pointer; font-size: var(--ui-type-helper); color: var(--muted); }
+#working-empty { flex: 1; gap: 6px; padding: 20px; text-align: center; line-height: 1.5; }
+#working-empty strong { font-size: 16px; color: var(--text); }
 #working-status code, .working-pending code { color: var(--muted); font: 12px/1.5 var(--font-mono); overflow-wrap: anywhere; }
 #working-list { padding: 4px 12px; overflow: auto; }
 .working-pending { grid-column: 1 / -1; padding: 0; justify-content: space-between; flex-wrap: wrap; }
 #working-grid { flex: 1 0 120px; }
-#working-grid tbody td span { max-height: 10em; overflow-y: auto; }
+#working-grid :is(th, td) { vertical-align: middle; }
+#working-grid th:first-child { text-align: center; }
+#working-grid thead span { display: inline-block; min-width: 0; vertical-align: middle; }
+#working-grid thead small { margin-left: 8px; font-weight: 500; }
+#working-grid tbody th { padding-block: 4px; }
+#working-grid tbody td span { min-width: 5ch; max-height: 10em; overflow-y: auto; }
 #working-dialog [data-type="text"] span:empty::before { content: "Empty text"; color: var(--muted); font-style: italic; }
-#working-grid tbody th .ui-button { display: flex; margin-top: 4px; font-family: var(--font-sans); }
+#working-grid tbody th .ui-button { font-family: var(--font-sans); }
 #working-grid tbody th small { display: block; width: min(19ch, 27vw); text-transform: none; }
 #working-grid tbody tr:focus-within { background: var(--panel-2); }
 #working-dialog .ui-dialog__actions { flex: none; flex-wrap: wrap; }
@@ -95,6 +104,9 @@
   #working-title { font-size: 16px; }
   #working-access { letter-spacing: .04em; }
   #working-dialog .workspace-row { grid-template-columns: auto minmax(0, 1fr) auto; }
+  #working-status summary { padding-block: 11px; }
+  #working-grid thead small { display: block; margin-left: 0; }
+  #working-grid tbody th .ui-button { min-width: 44px; }
   #working-record { flex: 1 0 120px; padding: 12px; }
   #working-table, .working-field :is(input:not([type=checkbox]), textarea) { font-size: 16px; }
   .working-field { grid-template-columns: minmax(0, 1fr); gap: 3px; padding-block: 10px; }

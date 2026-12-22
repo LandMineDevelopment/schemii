@@ -35,7 +35,7 @@ export function validSnapshotPage(page, offset, previous) {
       && page.possiblyIncomplete === previous.possiblyIncomplete && page.stableKey === previous.stableKey));
 }
 
-export function cellNode(cell, tag = "td") {
+export function cellNode(cell, tag = "td", columnType) {
   const type = cell.storageClass;
   const node = element(tag, { dataset: { type } });
   if (type === "null") {
@@ -44,32 +44,44 @@ export function cellNode(cell, tag = "td") {
   }
   const binary = type === "blob";
   const value = (binary ? `0x${cell.previewHex}` : cell.value) + (cell.truncated ? "…" : "");
-  const description = binary ? `BLOB · ${cell.byteLength} ${cell.byteLength === 1 ? "byte" : "bytes"}` : type;
-  const label = cell.truncated ? `${description} · preview` : description;
-  node.append(element("span", { text: value }), element("small", { text: label }));
+  const labels = [];
+  if (type !== columnType) labels.push(binary ? "BLOB" : type);
+  if (binary) labels.push(`${cell.byteLength} ${cell.byteLength === 1 ? "byte" : "bytes"}`);
+  if (cell.truncated) labels.push("preview");
+  node.append(element("span", { text: value }));
+  if (labels.length) node.append(element("small", { text: labels.join(" · ") }));
   return node;
 }
 
-export function renderSnapshotPage(grid, page, rowAction) {
+// Summarize only this page. A SQLite column can hold several storage classes.
+function pageType(rows, index) {
+  const types = new Set(rows.map(row => row[index].storageClass));
+  types.delete("null");
+  return types.size === 1 ? [...types][0] : null;
+}
+
+export function renderSnapshotPage(grid, page, { compact = false, rowAction } = {}) {
   replace(grid);
   if (!page) return;
   const table = element("table", { attrs: { "aria-label": "SQLite results" } });
   const head = element("thead");
   const header = element("tr");
   header.append(element("th", { text: "Row", attrs: { scope: "col" } }));
+  const types = compact ? page.columns.map((_, i) => pageType(page.rows, i)) : [];
   page.columns.forEach((name, index) => {
     const th = element("th", { attrs: { scope: "col" } });
-    th.append(element("small", { text: `#${index + 1}` }), element("span", { text: name }));
+    if (!compact) th.append(element("small", { text: `#${index + 1}` }));
+    th.append(element("span", { text: name }));
+    if (types[index]) th.append(element("small", { text: types[index], title: "Values on this page" }));
     header.append(th);
   });
   head.append(header);
   const body = element("tbody");
   page.rows.forEach((row, index) => {
     const tr = element("tr");
-    const heading = element("th", { text: page.offset + index + 1, attrs: { scope: "row" } });
-    if (rowAction) heading.append(rowAction(row, index));
-    tr.append(heading);
-    for (const cell of row) tr.append(cellNode(cell));
+    const heading = rowAction ? rowAction(row, index) : page.offset + index + 1;
+    tr.append(element("th", { attrs: { scope: "row" } }, [heading]));
+    row.forEach((cell, i) => tr.append(cellNode(cell, "td", types[i])));
     body.append(tr);
   });
   table.append(head, body);
