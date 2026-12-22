@@ -5,6 +5,12 @@ import { createLatestRequestController } from "./request-coordinator.js";
 
 const byId = id => document.getElementById(id);
 
+function pickerIcon(name) {
+  const icon = createIconElement(name);
+  icon.classList.add("ui-leading-icon");
+  return icon;
+}
+
 function importNotes(issues) {
   const details = element("details", { className: "workspace-import-review" });
   details.append(element("summary", { text: `Review ${issues.length} import ${issues.length === 1 ? "note" : "notes"}` }));
@@ -34,7 +40,7 @@ export function createWorkspacePicker({
     label: "PostgreSQL schema", options: [], required: true, noResultsText: "No matching schemas",
   });
   byId("workspace-namespace-picker").append(schema.root);
-  filter.before(createIconElement("search"));
+  filter.before(pickerIcon("search"));
 
   const lists = createLatestRequestController();
   const schemas = createLatestRequestController();
@@ -85,11 +91,11 @@ export function createWorkspacePicker({
     const query = filter.value.trim().toLowerCase();
     const matches = state.workspaces.filter(item =>
       !query || [item.name, describe(item)].some(text => text.toLowerCase().includes(query)));
-    count.textContent = query ? `${matches.length} of ${state.workspaces.length}` : state.workspaces.length;
+    count.textContent = query ? `${matches.length} of ${state.workspaces.length}` : `(${state.workspaces.length})`;
     replace(list, ...matches.map(workspaceRow));
     if (matches.length) return;
     const empty = element("div", { className: "workspace-empty" }, [
-      createIconElement(query ? "search" : "workspaces"),
+      pickerIcon(query ? "search" : "workspaces"),
       element("strong", { text: query ? "No matching workspaces" : "Your designs will appear here" }),
     ]);
     if (query) {
@@ -128,7 +134,7 @@ export function createWorkspacePicker({
         }
       },
     }));
-    card.append(createIconElement(workspace.connectionId ? "database" : "tables"), details,
+    card.append(pickerIcon(workspace.connectionId ? "database" : "tables"), details,
       element("div", { className: "workspace-actions" }, [open, rename, remove]));
     const issues = workspace.importSummary?.issues;
     if (issues?.length) card.append(importNotes(issues));
@@ -316,7 +322,7 @@ export function createWorkspacePicker({
     chooseSource();
     if (target.hidden) renderWorkspaces();
     if (create) nameInput.focus();
-    else if (state.workspaces.length && !matchMedia("(pointer: coarse)").matches) filter.focus();
+    else if (state.workspaces.length && matchMedia("(min-width: 781px) and (pointer: fine)").matches) filter.focus();
     void refreshSnapshots();
   }
 

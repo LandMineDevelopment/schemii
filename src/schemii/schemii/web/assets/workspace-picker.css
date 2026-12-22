@@ -74,6 +74,7 @@
   font-size: 14px;
 }
 #workspace-filter { padding-left: 38px; background: var(--panel); }
+.workspace-picker input::placeholder { color: var(--faint); opacity: 1; }
 #workspaces-list { overflow-y: auto; min-height: min(215px, 35dvh); max-height: min(460px, 50dvh); margin-inline: -8px; }
 .workspace-row {
   display: grid;
@@ -128,7 +129,7 @@
 }
 #workspace-mode label:hover { color: var(--text); }
 #workspace-mode input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; margin: 0; }
-#workspace-mode label:has(:checked) { color: var(--text); border-color: var(--control-line); background: var(--panel-3); }
+#workspace-mode label:has(:checked) { color: var(--accent-bright); border-color: var(--accent-line); background: var(--accent-bg); }
 #workspace-mode label:has(:focus-visible) { border-color: var(--accent); box-shadow: var(--focus); }
 #workspace-name-field, #workspace-target, #workspace-profiles, #workspace-namespace-picker { display: grid; gap: 8px; font-size: 13px; }
 #workspace-database { font: 12px var(--font-mono); color: var(--muted); overflow-wrap: anywhere; }
@@ -152,5 +153,6 @@
   .workspace-row > svg { align-self: start; }
   .workspace-actions { grid-column: 2; }
   .workspace-actions .ui-button { flex: 1; }
+  .workspace-profile-picker, #workspace-namespace-picker input { min-height: 42px; }
   .workspace-welcome .ui-button { flex: 1 0 auto; min-height: 42px; }
 }
