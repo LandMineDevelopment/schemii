@@ -4,10 +4,9 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemoo.models import ExploreState
-from schemii.schemoo.derived import type_family
 from schemii.schemoo.routes import api_errors
 from schemii.schemoo.service import QueryPlanner, load_model, model_catalog
-from .time_analysis import validate_time_analysis
+from .time_analysis import source_type, validate_time_analysis
 from .viewer import viewer_dashboard
 from .access import available_dashboards, owned_report_services, prepare_dashboard
 from .dashboard_models import Dashboard, DashboardCreate, DashboardUpdate
@@ -83,24 +82,9 @@ def validate_dashboard(services, owner, body):
     # model scope; this validation copy only checks authored fields and filters.
     definition = model.definition.model_copy(update={"scopes": []})
     planner = QueryPlanner(catalog, definition, model.catalog_fingerprint)
-    nodes = {node.id: node for node in model.definition.nodes}
-    tables = {table["name"]: table for table in catalog["tables"]}
 
     def numeric(node_id, column):
-        node = nodes.get(node_id)
-        if not node:
-            return False
-        if node.derivation:
-            output = next((item for item in node.derivation.outputs if item.id == column), None)
-            if output:
-                if output.operation in {"count", "count_distinct", "add", "subtract", "multiply", "divide", "sum", "avg"}:
-                    return True
-                if output.operation == "list":
-                    return False
-                return numeric(output.nodeId or node.derivation.source, output.column)
-            return numeric(node.derivation.source, column)
-        details = next((c for c in tables[node.table]["columns"] if c["name"] == column), {})
-        return type_family(details) == "numeric"
+        return source_type(catalog, definition, node_id, column)[0] == "numeric"
 
     for tile in body.tiles:
         if any(key not in scopes or scopes[key].kind == "required" or scopes[key].requirement == "optional"

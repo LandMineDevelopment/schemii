@@ -11,24 +11,28 @@ from cryptography.exceptions import InvalidTag
 from pydantic import SecretStr, ValidationError
 
 from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.files import SnapshotReadError
 from schemii.common.metadata.crypto import CredentialCipher, EncryptedCredential
 from schemii.common.metadata.users import ensure_local_metadata_user
-from schemii.common.sqlite.policy import SnapshotReadError
 
 from .models import (
     SCHEMII_CONNECTION_OWNER_ID,
-    ManagedSnapshotMetadata,
+    ConnectionProfile,
+    FileProfile,
+    ManagedFileProfile,
+    ManagedMetadata,
+    ManagedProfile,
     ManagedSnapshotProfile,
-    ManagedWorkingMetadata,
     ManagedWorkingProfile,
     PostgresConnectionCreate,
     PostgresConnectionMetadata,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
+    ResolvedFile,
+    ResolvedManagedFile,
     ResolvedManagedSnapshot,
     ResolvedPostgresConnection,
     ResolvedWorkingCopy,
-    is_working_id,
 )
 from .policy import ConnectionTargetForbiddenError
 from .store import (
@@ -37,11 +41,11 @@ from .store import (
     ConnectionCredentialUnreadableError,
     ConnectionLimitError,
     ConnectionMutationGuard,
-    WriteCheck,
     ConnectionNotFoundError,
     ConnectionRepositoryError,
     ConnectionStorageUnavailableError,
-    new_sqlite,
+    WriteCheck,
+    new_file,
 )
 
 _NETWORK_COLUMNS = {"host", "port", "database_name", "username", "ssl_mode", "connect_timeout"}
@@ -94,11 +98,11 @@ class PostgresConnectionRepository:
                     """,
                     (owner_id,),
                 )
-                return [self.profile_from_row(row) for row in cursor.fetchall()]
+                return [self._postgres_from_row(row) for row in cursor.fetchall()]
 
     def list_for_picker(
         self, actor_id: str, managed_ids: set[str],
-    ) -> builtins.list[PostgresConnectionProfile]:
+    ) -> builtins.list[ConnectionProfile]:
         """Fetch the actor's own profiles and only the granted pool metadata."""
         with self._transaction() as connection:
             with connection.cursor() as cursor:
@@ -106,18 +110,23 @@ class PostgresConnectionRepository:
                     _PROFILE_SELECT + """
                     WHERE (connection.owner_id = %s
                        OR (connection.owner_id = %s AND connection.id = ANY(%s)))
-                      AND connection.id ~ '^pg_'
+                      AND connection.id ~ '^(pg|file)_'
                     """,
                     (actor_id, SCHEMII_CONNECTION_OWNER_ID, list(managed_ids)),
                 )
                 return [self.profile_from_row(row) for row in cursor.fetchall()]
 
-    def get(self, owner_id: str, connection_id: str) -> PostgresConnectionProfile:
+    def get(self, owner_id: str, connection_id: str) -> ConnectionProfile:
+        if connection_id.startswith("file_") and owner_id == SCHEMII_CONNECTION_OWNER_ID:
+            target = self.resolve_file(connection_id)
+            if type(target) is not ResolvedManagedFile:
+                raise ConnectionStorageUnavailableError("Saved file metadata is invalid")
+            return target.public_profile()
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 return self._select_profile(cursor, owner_id, connection_id)
 
-    def list_for_owners(self, owner_ids: tuple[str, ...]) -> builtins.list[PostgresConnectionProfile]:
+    def list_for_owners(self, owner_ids: tuple[str, ...]) -> builtins.list[ConnectionProfile]:
         """Read selected owners' metadata in one transaction, never credentials."""
         if not owner_ids:
             return []
@@ -126,7 +135,7 @@ class PostgresConnectionRepository:
                 cursor.execute(
                     _PROFILE_SELECT + """
                     WHERE connection.owner_id = ANY(%s)
-                      AND connection.id ~ '^pg_'
+                      AND connection.id ~ '^(pg|file)_'
                     ORDER BY connection.owner_id, lower(connection.name), connection.id
                     """,
                     (list(dict.fromkeys(owner_ids)),),
@@ -204,7 +213,7 @@ class PostgresConnectionRepository:
                 if encrypted is not None:
                     self._store_credential(cursor, owner_id, connection_id, encrypted)
                 row["credential_stored"] = encrypted is not None
-                return self.profile_from_row(row)
+                return self._postgres_from_row(row)
 
     def update(
         self,
@@ -300,7 +309,7 @@ class PostgresConnectionRepository:
                     (owner_id, connection_id),
                 )
                 row["credential_stored"] = cursor.fetchone()["credential_stored"]
-                return self.profile_from_row(row)
+                return self._postgres_from_row(row)
 
     def delete(
         self, owner_id: str, connection_id: str, expected_revision: int, *, authorize: WriteCheck | None = None,
@@ -342,135 +351,117 @@ class PostgresConnectionRepository:
             (owner_id, connection_id),
         )
 
-    def create_sqlite(
-        self, request: ManagedSnapshotMetadata | ManagedWorkingMetadata, *, sha256: str | None = None,
-        check: Callable[[], None] | None = None,
-        authorize: WriteCheck | None = None,
-    ) -> ManagedSnapshotProfile | ManagedWorkingProfile:
-        profile = new_sqlite(request, sha256=sha256)
-        with self._transaction(check=check) as connection:
-            with connection.cursor() as cursor:
-                self._lock_capacity(cursor, profile.owner_id, check=check)
-                if authorize is not None:
-                    authorize(cursor)
-                if check is not None:
-                    check()
+    def create_file(
+        self, request: ManagedMetadata, *, sha256: str | None = None,
+        check: Callable[[], None] | None = None, authorize: WriteCheck | None = None,
+    ) -> ManagedProfile:
+        profile = new_file(request, sha256=sha256)
+        with self._transaction(check=check) as connection, connection.cursor() as cursor:
+            self._lock_capacity(cursor, profile.owner_id, check=check)
+            if authorize is not None:
+                authorize(cursor)
+            if check is not None:
+                check()
+            if type(profile) is ResolvedManagedFile:
+                # Enroll only the fixed registry's validated version, atomically
+                # with the first registration. Never trust a tag from storage.
                 cursor.execute(
-                    """
-                    INSERT INTO metadata.postgres_connections (
-                        id, owner_id, ownership, name, backend, profile_version,
-                        snapshot_id, generation, snapshot_sha256, writable_id, created_at, updated_at
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        profile.id, profile.owner_id, profile.ownership,
-                        profile.name, profile.backend, profile.profile_version,
-                        profile.snapshot_id if isinstance(profile, ResolvedManagedSnapshot) else None,
-                        profile.generation if isinstance(profile, ResolvedManagedSnapshot) else None,
-                        sha256,
-                        profile.writable_id if isinstance(profile, ResolvedWorkingCopy) else None,
-                        profile.created_at, profile.updated_at,
-                    ),
+                    "INSERT INTO metadata.target_profile_versions (backend, profile_version)"
+                    " VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    (profile.backend, profile.profile_version),
                 )
-                return profile.public_profile()
+            cursor.execute(
+                """
+                INSERT INTO metadata.postgres_connections (
+                    id, owner_id, ownership, name, backend, profile_version,
+                    snapshot_id, generation, snapshot_sha256, writable_id, resource_id, created_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    profile.id, profile.owner_id, profile.ownership,
+                    profile.name, profile.backend, profile.profile_version,
+                    getattr(profile, "snapshot_id", None), getattr(profile, "generation", None),
+                    sha256, getattr(profile, "writable_id", None), getattr(profile, "resource_id", None),
+                    profile.created_at, profile.updated_at,
+                ),
+            )
+            return profile.public_profile()
 
-    def _list_sqlite(self, *, working: bool) -> builtins.list:
-        kind = "connection.writable_id" if working else "connection.snapshot_id"
+    def list_files(self, profile_type: type[FileProfile]) -> builtins.list[FileProfile]:
+        prefix = {ManagedWorkingProfile: "^work_", ManagedSnapshotProfile: "^sqlite_", ManagedFileProfile: "^file_"}
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute(
-                _PROFILE_SELECT + f"""
-                WHERE connection.owner_id = %s AND connection.backend = 'sqlite'
-                  AND {kind} IS NOT NULL
+                _PROFILE_SELECT + """
+                WHERE connection.owner_id = %s AND connection.id ~ %s
                 ORDER BY lower(connection.name), connection.id
                 """,
-                (SCHEMII_CONNECTION_OWNER_ID,),
+                (SCHEMII_CONNECTION_OWNER_ID, prefix[profile_type]),
             )
-            return [
-                self._sqlite_from_row(row, working=working).public_profile()
-                for row in cursor.fetchall()
-            ]
+            return [profile_type.model_validate(self._file_from_row(row).public_profile()) for row in cursor.fetchall()]
 
-    def list_snapshots(self) -> builtins.list[ManagedSnapshotProfile]:
-        return self._list_sqlite(working=False)
-
-    def list_working(self) -> builtins.list[ManagedWorkingProfile]:
-        return self._list_sqlite(working=True)
-
-    def get_snapshot(self, connection_id: str) -> ManagedSnapshotProfile:
-        return self.resolve_snapshot(connection_id).public_profile()
-
-    def resolve_snapshot(self, connection_id: str) -> ResolvedManagedSnapshot:
+    def resolve_file(self, connection_id: str) -> ResolvedFile:
         with self._transaction() as connection, connection.cursor() as cursor:
-            return self._select_sqlite(cursor, connection_id, working=False)
-
-    def resolve_working(self, connection_id: str) -> ResolvedWorkingCopy:
-        with self._transaction() as connection, connection.cursor() as cursor:
-            return self._select_sqlite(cursor, connection_id, working=True)
+            return self._select_file(cursor, connection_id)
 
     @contextmanager
     def pin_working(self, profile: ResolvedWorkingCopy) -> Iterator[Any]:
         # No nested metadata checkout while SQLite holds a writer lock. The
         # authority pins the account, session and role using this same cursor.
         with self._connection_factory() as connection, connection.cursor() as cursor:
-            current = self._select_sqlite(cursor, profile.id, working=True, lock=" FOR SHARE SKIP LOCKED")
-            if current != profile:
+            current = self._select_file(cursor, profile.id, lock=" FOR SHARE SKIP LOCKED")
+            if type(current) is not ResolvedWorkingCopy or current != profile:
                 raise ConnectionNotFoundError("Working copy was not found")
             yield cursor
 
-    def delete_sqlite(
+    def delete_file(
         self, connection_id: str, expected_revision: int, *,
         check: Callable[[], None] | None = None,
         authorize: WriteCheck | None = None,
     ) -> None:
         with self._transaction(check=check) as connection, connection.cursor() as cursor:
-            current = self._select_sqlite(
-                cursor, connection_id, working=is_working_id(connection_id), lock=" FOR UPDATE",
-            )
+            current = self._select_file(cursor, connection_id, lock=" FOR UPDATE")
             self._delete_locked(
                 cursor, current.owner_id, connection_id, current.revision, expected_revision,
                 check=check, authorize=authorize,
             )
 
-    def _select_sqlite(
-        self, cursor: Any, connection_id: str, *, working: bool, lock: str = "",
-    ) -> ResolvedManagedSnapshot | ResolvedWorkingCopy:
-        kind = "connection.writable_id" if working else "connection.snapshot_id"
+    def _select_file(self, cursor: Any, connection_id: str, *, lock: str = "") -> ResolvedFile:
         cursor.execute(
             _PROFILE_SELECT
             + " WHERE connection.owner_id = %s AND connection.id = %s"
-            + f" AND connection.backend = 'sqlite' AND {kind} IS NOT NULL"
+            + " AND connection.id ~ '^(file|sqlite|work)_'"
             + lock,
             (SCHEMII_CONNECTION_OWNER_ID, connection_id),
         )
         row = cursor.fetchone()
         if row is None:
-            raise ConnectionNotFoundError("Managed SQLite profile was not found")
-        return self._sqlite_from_row(row, working=working)
+            raise ConnectionNotFoundError("Managed file profile was not found")
+        return self._file_from_row(row)
 
     @staticmethod
-    def _sqlite_from_row(
-        row: dict[str, Any], *, working: bool,
-    ) -> ResolvedManagedSnapshot | ResolvedWorkingCopy:
-        absent = _NETWORK_COLUMNS | (_SNAPSHOT_COLUMNS if working else {"writable_id"})
+    def _file_from_row(row: dict[str, Any]) -> ResolvedFile:
+        omitted = _NETWORK_COLUMNS | _SNAPSHOT_COLUMNS | {"writable_id", "resource_id"}
+        fields = {key: row[key] for key in row.keys() - {"credential_stored"}}
         if (
             row.get("credential_stored") is not False
-            or not _NETWORK_COLUMNS <= row.keys()
-            or not _SNAPSHOT_COLUMNS <= row.keys()
-            or any(row.get(key) is not None for key in absent)
-            or "sha256" in row
+            or not omitted <= fields.keys()
+            or any(fields[key] is not None for key in _NETWORK_COLUMNS)
+            or "sha256" in fields or "database" in fields
         ):
-            raise ConnectionStorageUnavailableError("Saved SQLite metadata is invalid")
-        fields = {key: row[key] for key in row.keys() - absent - {"credential_stored"}}
+            raise ConnectionStorageUnavailableError("Saved file metadata is invalid")
+        for key in omitted:
+            if fields[key] is None:
+                del fields[key]
         try:
-            if working:
+            if "writable_id" in fields:
                 return ResolvedWorkingCopy.model_validate(fields)
-            fields["sha256"] = fields.pop("snapshot_sha256")
+            if "resource_id" in fields:
+                return ResolvedManagedFile.model_validate(dict(fields, database=fields["resource_id"]))
+            fields["sha256"] = fields.pop("snapshot_sha256", None)
             return ResolvedManagedSnapshot.model_validate(fields)
         except ValidationError:
-            raise ConnectionStorageUnavailableError(
-                "Saved SQLite metadata is invalid or unsupported"
-            ) from None
+            raise ConnectionStorageUnavailableError("Saved file metadata is invalid or unsupported") from None
 
     def resolve(self, owner_id: str, connection_id: str) -> ResolvedPostgresConnection:
         with self._transaction() as connection:
@@ -499,7 +490,7 @@ class PostgresConnectionRepository:
                 nonce = row.pop("nonce")
                 key_version = row.pop("key_version")
                 row["credential_stored"] = ciphertext is not None
-                profile = self.profile_from_row(row)
+                profile = self._postgres_from_row(row)
                 password = None
                 if ciphertext is not None:
                     encrypted = EncryptedCredential(
@@ -538,7 +529,7 @@ class PostgresConnectionRepository:
         row = cursor.fetchone()
         if row is None:
             raise ConnectionNotFoundError("PostgreSQL connection was not found")
-        return self.profile_from_row(row)
+        return self._postgres_from_row(row)
 
     def _store_credential(
         self,
@@ -611,9 +602,17 @@ class PostgresConnectionRepository:
             connection.close()
 
     @staticmethod
-    def profile_from_row(row: dict[str, Any]) -> PostgresConnectionProfile:
-        # Keep every option and discriminator for strict validation. Only
-        # untagged legacy rows may use the pre-0042 private ownership default.
+    def profile_from_row(row: dict[str, Any]) -> ConnectionProfile:
+        if row.get("resource_id") is not None:
+            target = PostgresConnectionRepository._file_from_row(row)
+            if type(target) is not ResolvedManagedFile:
+                raise ConnectionStorageUnavailableError("Saved file metadata is invalid")
+            return target.public_profile()
+        return PostgresConnectionRepository._postgres_from_row(row)
+
+    @staticmethod
+    def _postgres_from_row(row: dict[str, Any]) -> PostgresConnectionProfile:
+        # Untagged legacy rows may use the pre-0042 private ownership default.
         if (
             not row.get("owner_id")
             or not _NETWORK_COLUMNS <= row.keys()
@@ -629,8 +628,9 @@ class PostgresConnectionRepository:
         ):
             for key in _SNAPSHOT_COLUMNS:
                 del fields[key]
-            if fields.get("writable_id") is None:
-                fields.pop("writable_id", None)
+            for key in ("writable_id", "resource_id"):
+                if fields.get(key) is None:
+                    fields.pop(key, None)
         fields["database"] = fields.pop("database_name")
         try:
             return PostgresConnectionProfile.model_validate(fields)

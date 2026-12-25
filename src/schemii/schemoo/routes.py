@@ -5,21 +5,22 @@ from types import SimpleNamespace
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response
 from pydantic import Field, StrictBool
 from schemii.common.api.errors import ApiProblem
-from schemii.common.api.postgres import postgres_api_problem
+from schemii.common.api.targets import target_api_problem
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
-from schemii.common.postgres.errors import PostgresGatewayError
+from schemii.common.backends.errors import GatewayError
+from schemii.common.connections.models import ConnectionId, is_file_id
 from schemii.common.query_executions.errors import ConsoleServiceError
 from .catalog import initial_positions, source_token, source_token_prefix
 from .models import (Contract, ModelCreate, ModelDuplicate, ModelUpdate, ModelPatch, LayoutUpdate, ExploreUpdate,
                      ModelDefinition, ExploreState, SchemooModel, ModelSummary, DomainValues,
                      PreviewCreate, PreviewUpdate, SavedPreview)
 from .store import (ModelInUseError, ModelNotFoundError, ModelConflictError, ModelStorageUnavailableError, ModelLimitError, ModelDocumentLimitError, PreviewNameConflictError)
-from .service import (assistant_access, load_model, model_access, model_catalog, plan_query, execute_query, domain_query, domain_values_plan,
+from .service import (AssistantModelAccess, assistant_access, load_model, model_access, model_catalog, plan_query, execute_query, domain_query, domain_values_plan,
                       document, patch_model_definition, replace_model_definition, validate_draft_connections,
                       with_source_contract)
 from .domain import domain_table
@@ -111,15 +112,15 @@ def api_errors():
             resource="semantic_model_document", limit_name="resources.maximum_model_document_bytes", configured_limit=error.limit)) from error
     except ModelStorageUnavailableError as error:
         raise ApiProblem(503, "model_storage_unavailable", str(error), retryable=True) from error
-    except PostgresGatewayError as error:
-        raise postgres_api_problem(error) from error
+    except GatewayError as error:
+        raise target_api_problem(error) from error
     except ConsoleServiceError as error:
         raise ApiProblem(error.status, error.code, str(error), details=error.details,
                          retryable=error.retryable, limit_event=error.limit_event) from error
 
 
 @router.get("/catalog")
-def get_catalog(request: Request, connection_id: str = Query(pattern=r"^pg_[0-9a-f]{32}$"),
+def get_catalog(request: Request, connection_id: ConnectionId,
                 namespace: str = Query(min_length=1, max_length=63),
                 principal: Principal = Depends(get_current_principal)) -> dict:
     with api_errors():
@@ -130,7 +131,7 @@ def inspect_model_source(services, owner, connection_id, namespace, *, expected:
     access = model_access(services)
     binding = access.check_operation(owner, connection_id, TargetOperation.MODEL_READ, expected=expected)
     catalog = initial_positions(services, owner, services.model_catalogs.get(
-        services, owner, connection_id, namespace, fresh=True, expected=binding))
+        services, owner, connection_id, namespace, fresh=True, expected=binding).document)
     access.check_operation(owner, connection_id, TargetOperation.MODEL_READ, expected=binding)
     return {**catalog, "sourceToken": source_token(binding, namespace, catalog)}
 
@@ -151,33 +152,37 @@ def create_model_from_source(services, owner, body: CreateRequest):
     access = model_access(services)
     binding = access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ)
     resource = binding.identity.resource
-    # Existing PostgreSQL clients may request a new model directly. An
-    # inspected generation must always carry both pieces of evidence.
-    if "source_token" in body.model_fields_set or resource.backend != "postgresql" or resource.generation is not None:
+    # Legacy live-server requests may omit the token. Managed files and
+    # inspected generations must carry both pieces of evidence.
+    if "source_token" in body.model_fields_set or is_file_id(binding.identity.profile_id) or resource.generation is not None:
         if (not body.source_token or not body.catalog_fingerprint
                 or not body.source_token.startswith(source_token_prefix(binding, body.namespace))):
             raise TargetChangedError()
     catalog = services.model_catalogs.get(
         services, owner, body.connection_id, body.namespace, fresh=True, expected=binding)
-    if ((body.database and body.database != catalog["database"])
-            or (body.source_token is not None and body.source_token != source_token(binding, body.namespace, catalog))
-            or ("catalog_fingerprint" in body.model_fields_set and body.catalog_fingerprint != catalog["fingerprint"])):
+    if ((body.database and body.database != catalog.document["database"])
+            or (body.source_token is not None and body.source_token != source_token(binding, body.namespace, catalog.document))
+            or ("catalog_fingerprint" in body.model_fields_set and body.catalog_fingerprint != catalog.document["fingerprint"])):
         raise ApiProblem(409, "model_source_changed", "The source schema changed. Inspect it again before creating the model.")
     if any(edge.kind == "logical" for edge in body.definition.edges):
         validate_draft_connections(catalog, body.definition)
     record = ModelCreate(name=body.name, connection_id=body.connection_id, namespace=body.namespace,
-                         database=catalog["database"], catalog_fingerprint=body.catalog_fingerprint or catalog["fingerprint"],
+                         database=catalog.document["database"], catalog_fingerprint=body.catalog_fingerprint or catalog.document["fingerprint"],
                          definition=with_source_contract(catalog, body.definition),
                          layout=body.layout, explore=body.explore)
 
-    def check_source():
-        return access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ, expected=binding)
+    if isinstance(access, AssistantModelAccess):
+        # Approval checks the same lock plus all assistant source decisions.
+        return services.models.create(
+            owner, record, connection_owner_id=binding.identity.owner_id,
+            require_account=access.requires_account, approval=access)
 
-    approval = assistant_access(services)
+    def check_source(*, locked=None):
+        return access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ, expected=binding, locked=locked)
+
     return services.models.create(
         owner, record, connection_owner_id=binding.identity.owner_id,
-        check_source=check_source if approval is None else None,
-        require_account=access.requires_account, approval=approval)
+        check_source=check_source, require_account=access.requires_account)
 
 
 @router.get("/models/{model_id}", response_model=SchemooModel)
@@ -279,7 +284,7 @@ def validate_model(model_id: str, body: ValidateRequest, request: Request, princ
         services = _services(request)
         model = load_model(services, principal.user_id, model_id, body.expected_revision)
         return plan_query(model_catalog(services, principal.user_id, model), body.definition or model.definition,
-                          body.explore, model.catalog_fingerprint)
+                          body.explore, model.catalog_fingerprint).document
 
 
 @router.post("/models/{model_id}/plan")
@@ -287,7 +292,7 @@ def plan_model(model_id: str, body: PlanRequest, request: Request, principal: Pr
     with api_errors():
         services = _services(request)
         model = load_model(services, principal.user_id, model_id, body.expected_revision)
-        return plan_query(model_catalog(services, principal.user_id, model), model.definition, body.explore, model.catalog_fingerprint)
+        return plan_query(model_catalog(services, principal.user_id, model), model.definition, body.explore, model.catalog_fingerprint).document
 
 
 def _execution_source(services, owner, model_id, body, operation=TargetOperation.MODEL_READ):
@@ -311,16 +316,12 @@ def execute_model(model_id: str, body: ExecutionRequest, request: Request, backg
 def explain_model(model_id: str, body: ExplainRequest, request: Request, background_tasks: BackgroundTasks,
                   principal: Principal = Depends(get_current_principal)) -> dict:
     """Explain an owned saved model on a fresh read-only snapshot."""
-    from schemii.common.postgres.query_plans import build_explain_sql
     with api_errors():
         services = _services(request)
         model, catalog, binding = _execution_source(services, principal.user_id, model_id, body, TargetOperation.EXPLAIN)
         plan = plan_query(catalog, model.definition, body.explore, model.catalog_fingerprint)
-        response = execute_query(services, principal.user_id, model, body.console_id,
-                                 {**plan, "sql": build_explain_sql(plan["sql"], body.analyze)}, background_tasks,
-                                 operation=TargetOperation.EXPLAIN, expected=binding)
-        response["plan"] = plan
-        return response
+        return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks,
+                             expected=binding, explain=body.analyze, dialect=catalog.dialect)
 
 
 @router.post("/models/{model_id}/parameter-values", status_code=201)

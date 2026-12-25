@@ -22,7 +22,7 @@ from schemii.common.connections.routes import discovery_errors
 from schemii.common.ai.limits import record_ai_limit
 from schemii.common.ai.context import bounded_tool_receipt, compact_tool_context, final_response_system, final_response_messages
 from schemii.common.query_executions.cancellation import QueryCancellationRegistry
-from schemii.common.postgres.errors import PostgresConsoleCancelledError
+from schemii.common.backends.errors import ConsoleCancelledError
 
 
 def now(): return datetime.now(timezone.utc).isoformat()
@@ -825,7 +825,7 @@ class Conversations:
             try:
                 with self._query_cancellation.scope(owner, chat_id, turn_id, is_authorized=query_authorized):
                     self._run(owner, chat_id, turn_id, approved_actions, rejected)
-            except PostgresConsoleCancelledError:
+            except ConsoleCancelledError:
                 # Authority can be revoked before the query scope even opens.
                 pass
             state = self._terminal_state(owner, chat_id, turn_id)

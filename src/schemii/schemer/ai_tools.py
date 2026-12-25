@@ -366,7 +366,7 @@ def _dashboard_summary(bundle, *, with_fields=False):
             "nodes": [{"id": node.id, "table": node.table} for node in model.definition.nodes],
             "tables": [{"name": table["name"], "columns": [
                 {key: column.get(key) for key in ("name", "dataType", "type", "nullable") if key in column}
-                for column in table.get("columns", [])]} for table in catalog.get("tables", [])],
+                for column in table.get("columns", [])]} for table in catalog.document.get("tables", [])],
             "exposedFields": [_json(field) for field in model.definition.exposedFields]
                 if model.definition.exposedFields is not None else None,
         }
@@ -421,7 +421,7 @@ def _sample_plan(bundle, model, plan, *, lookup=False):
     options = {} if hasattr(services, "report_access") else {"connection_access": bundle.access}
     receipt = services.console.reserve_read_target(owner, connection_id=model.connection_id,
         database=model.database, namespace=model.namespace, operation=TargetOperation.REPORT_READ,
-        expected=binding, console_id="con_" + secrets.token_hex(16), statements=[plan["sql"]],
+        expected=binding, console_id="con_" + secrets.token_hex(16), statements=[plan.statement],
         protect_result=True, **options)
     result_id = None
     run_started = False
@@ -440,8 +440,8 @@ def _sample_plan(bundle, model, plan, *, lookup=False):
         page_data = _json(page)
         columns = page_data["columns"]
         if not bundle.permissions["edit"]:
-            # PostgreSQL headings can include source bindings and SQL expressions.
-            labels = plan.get("outputLabels", [])
+            # Source headings can include source bindings and SQL expressions.
+            labels = plan.document.get("outputLabels", [])
             if lookup:
                 labels = ["value", "label", "count"] if len(columns) == 3 else ["value", "count"]
             columns = [{"name": labels[i] if i < len(labels) else f"Column {i + 1}"}
@@ -546,6 +546,6 @@ def _execute(current, owner, dashboard_id, parsed):
             return _run_tile(current, args.tile_id, selections)
         _, plan = _plan_tile(current, args.tile_id, selections)
         return {"dashboardId": dashboard_id, "tileId": args.tile_id,
-                "plan": {key: value for key, value in plan.items() if key != "sql"}
-                if current.permissions["edit"] else viewer_plan(plan)}
+                "plan": {key: value for key, value in plan.document.items() if key != "sql"}
+                if current.permissions["edit"] else viewer_plan(plan.document)}
     raise ApiProblem(422, "ai_action_invalid", "Unknown dashboard action.")

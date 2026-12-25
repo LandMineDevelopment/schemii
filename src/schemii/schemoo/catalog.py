@@ -2,13 +2,15 @@
 
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 from threading import RLock
 from time import monotonic
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.backends.adapter import AnalyticsDialect
+from schemii.common.backends.schema import SchemaColumn
 from schemii.common.connections.operations import TargetBinding, TargetOperation
 
 
@@ -31,6 +33,15 @@ def source_token(binding: TargetBinding, namespace: str, catalog: dict) -> str:
     projection = json.dumps([prefix, catalog["fingerprint"], catalog["tables"], catalog["relationships"]],
                             sort_keys=True, separators=(",", ":"))
     return prefix + hashlib.sha256(projection.encode()).hexdigest()[:32]
+
+
+@dataclass(frozen=True)
+class ModelCatalog:
+    """Only readable columns, with the same projection for the editor and compiler."""
+
+    document: dict
+    columns: dict[str, dict[str, SchemaColumn]]
+    dialect: AnalyticsDialect
 
 
 class ModelCatalogs:
@@ -61,48 +72,50 @@ class ModelCatalogs:
                     result = None
             if result is not None:
                 access.check_operation(owner, connection_id, inspect, expected=binding)
+                access.check_operation(owner, connection_id, read, expected=binding)
                 return result
-        with access.use_operation(owner, connection_id, inspect, expected=binding) as target:
-            database = target.connection.database
-            # Grants can change without a profile revision. Managed catalogs
-            # always use the privileges from this same live snapshot.
-            if managed:
-                live, readable = target.backend.inspect_readable(namespace)
-            else:
-                live = target.backend.inspect_catalog(namespace)
-                readable = None
-        # Schemoo sources are read-only relations. Keep the existing `tables`
-        # response key for API compatibility, but include views and materialized
-        # views so they can be used as semantic-model sources as well.
-        relations = [
-            *live.tables,
-            *getattr(live, "views", ()),
-            *getattr(live, "materialized_views", ()),
-        ]
-        tables = []
-        for relation in relations:
-            primary_key = getattr(relation, "primary_key", None)
-            unique_constraints = getattr(relation, "unique_constraints", ())
+        def check_read():
+            access.check_operation(owner, connection_id, read, expected=binding)
+
+        with access.use_operation(owner, connection_id, inspect, expected=binding,
+                                  check_access=check_read) as target:
+            database = target.adapter.database
+            dialect = target.adapter.dialect
+            if not isinstance(dialect, AnalyticsDialect):
+                raise ApiProblem(403, "model_source_forbidden", "This source does not support models.")
+            with target.adapter.session(namespace) as session:
+                if managed:
+                    readable = session.inspect_readable()
+                    live = readable.schema
+                    projected = readable.visible()
+                else:
+                    live = projected = session.inspect_catalog()
+        # Use only names, types and columns from the same authorized projection.
+        # Schemoo also needs keys, but only when every component is visible.
+        keys = {relation.name: relation for relation in live.objects if relation.namespace == namespace
+                and (relation.primary_key or relation.unique_constraints)}
+        tables, columns = [], {}
+        for relation in (*projected.tables, *projected.views, *projected.materialized_views):
+            if relation.namespace != namespace:
+                continue
+            visible_columns = {c.name: c for c in relation.columns}
+            columns[relation.name] = visible_columns
+            full = keys.get(relation.name, relation)
+            primary_key = full.primary_key
             tables.append({
                 "name": relation.name,
-                "columns": [c.model_dump(by_alias=True) for c in relation.columns
-                            if readable is None or (relation.name, c.name) in readable],
+                "columns": [c.model_dump(by_alias=True) for c in visible_columns.values()],
                 "primaryKey": list(primary_key.columns) if primary_key and primary_key.validated
-                              and (readable is None or all((relation.name, c) in readable for c in primary_key.columns)) else [],
-                "uniqueKeys": [list(key.columns) for key in unique_constraints if key.validated
-                               and (readable is None or all((relation.name, c) in readable for c in key.columns))],
+                              and all(c in visible_columns for c in primary_key.columns) else [],
+                "uniqueKeys": [list(key.columns) for key in full.unique_constraints if key.validated
+                               and all(c in visible_columns for c in key.columns)],
             })
-        if managed:
-            tables = [table for table in tables if table["columns"]]
-        names = {table["name"] for table in tables}
         relationships, omitted = [], 0
         for rel in live.relationships:
-            if (len(rel.source_columns) != 1 or len(rel.target_columns) != 1
+            if (len(rel.source_columns) != 1 or not rel.target_columns or len(rel.target_columns) != 1
                     or rel.source_namespace != namespace or rel.target_namespace != namespace
-                    or rel.source_table not in names or rel.target_table not in names
-                    or (readable is not None and (
-                        (rel.source_table, rel.source_columns[0]) not in readable
-                        or (rel.target_table, rel.target_columns[0]) not in readable))):
+                    or rel.source_columns[0] not in columns.get(rel.source_table, {})
+                    or rel.target_columns[0] not in columns.get(rel.target_table, {})):
                 omitted += 1
                 continue
             relationships.append({
@@ -111,18 +124,20 @@ class ModelCatalogs:
                 "sourceColumn": rel.source_columns[0], "targetTable": rel.target_table,
                 "targetColumn": rel.target_columns[0],
             })
-        result = {"connectionId": connection_id, "connectionRevision": binding.identity.revision,
+        document = {"connectionId": connection_id, "connectionRevision": binding.identity.revision,
                   "namespace": namespace, "database": database, "fingerprint": live.fingerprint,
                   "tables": tables, "relationships": relationships,
                   "notice": f"Live schema · {omitted} composite or cross-schema relationships omitted. Model saves never change the database.",
                   "positions": []}
-        access.check_operation(owner, connection_id, read, expected=binding)
+        result = ModelCatalog(document, columns, dialect)
+        access.check_operation(owner, connection_id, inspect, expected=binding)
+        check_read()
         if not managed:
             with self._lock:
                 if expected_profile is not None:
                     # A subsequent editor preview must not reuse known-stale metadata.
                     cached = self._cache.get(key)
-                    if cached and cached[1]["fingerprint"] != live.fingerprint:
+                    if cached and cached[1].document["fingerprint"] != live.fingerprint:
                         del self._cache[key]
                     return result
                 self._cache[key] = (monotonic(), deepcopy(result))
@@ -172,7 +187,7 @@ def source_drift(catalog, definition):
     if not contract:
         return []
     live_tables = {table["name"]: table for table in catalog.get("tables", [])}
-    nodes_by_table = {}
+    nodes_by_table: dict[str, list[str]] = {}
     for node in definition.get("nodes", []):
         if not node.get("derivation"):
             nodes_by_table.setdefault(node["table"], []).append(node["id"])
@@ -239,7 +254,7 @@ def source_drift(catalog, definition):
                                "column": column["name"], "nodeIds": affected, "acknowledge": True,
                                "message": f"Referenced column {expected['name']}.{column['name']} changed ({'; '.join(changes)}). Review filters and calculations before accepting it."})
     live_relationships = {relationship["id"]: relationship for relationship in catalog.get("relationships", [])}
-    used_edges = {}
+    used_edges: dict[str, list[dict]] = {}
     for edge in definition.get("edges", []):
         if edge.get("kind") != "logical":
             used_edges.setdefault(edge["relationshipId"], []).append(edge)

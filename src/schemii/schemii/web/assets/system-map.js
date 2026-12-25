@@ -390,9 +390,9 @@ function renderSteps(preserve = false) {
   const filtering = Boolean(stepSearch.value.trim());
   renderStatePanel(state, {
     mark: filtering ? "0" : "–",
-    title: filtering ? "No matching steps in this area" : db ? "No PostgreSQL call" : "No source steps in this area",
+    title: filtering ? "No matching steps in this area" : db ? "No target database call found" : "No source steps in this area",
     message: filtering ? "Try another name or clear the filter." : db
-      ? "This path does not cross the installed PostgreSQL gateway." : "Choose another area or entry to continue.",
+      ? "No provider call appears in the inspected source for this request." : "Choose another area or entry to continue.",
     action: filtering ? action("Clear filter", () => {
       stepSearch.value = "";
       renderSteps();

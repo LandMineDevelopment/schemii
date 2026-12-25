@@ -8,14 +8,15 @@ from dataclasses import dataclass, field
 
 from schemii.common.backends import BackendUnavailableError, TargetOperation
 from schemii.common.connections.operations import (
-    AuthorizedSnapshot,
+    AuthorizedTarget,
     TargetBinding,
     TargetChangedError,
 )
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.errors import MetadataStorageUnavailableError
-from schemii.common.sqlite.errors import SnapshotError
-from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
+from schemii.common.backends.budgets import ReadBudget
+from schemii.common.backends.files import MAX_ROWS, SnapshotError, SnapshotReadError
+from schemii.common.backends.results import BrowseRequest, Statement
 from schemii.schemii.workspaces.snapshot_service import SnapshotWorkspaceService
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
@@ -235,26 +236,19 @@ class SnapshotReadService:
             expected=scope.binding,
             deadline=budget.deadline,
             cancel=budget.cancel,
+            check_access=guard,
         ) as target:
-            if (
-                not isinstance(target, AuthorizedSnapshot)
-                or target.operation is not operation
-            ):
+            if not isinstance(target, AuthorizedTarget) or target.operation is not operation:
                 raise TargetChangedError()
             scope.binding.require_current(target.binding)
-            guard()
-            if operation is TargetOperation.BROWSE_ROWS:
-                result, truncated, stable = target.backend.browse(
-                    catalog, statement, guard=guard, check_scope=self._access
-                )
-                return RetainedRead(result, truncated=truncated, stable_key=stable)
-            if operation is TargetOperation.CONSOLE_READ:
-                return RetainedRead(
-                    target.backend.query(
-                        statement, guard=guard, check_scope=self._access
-                    )
-                )
-            raise SnapshotReadError("snapshot_denied")
+            with target.adapter.session(catalog.namespace) as session:
+                if operation is TargetOperation.BROWSE_ROWS:
+                    page = session.browse(BrowseRequest(statement, limit=MAX_ROWS, schema=catalog))
+                    return RetainedRead(page.result, truncated=page.has_more, stable_key=page.table.stable_key)
+                if operation is TargetOperation.CONSOLE_READ:
+                    (result,) = session.execute((Statement(statement),))
+                    return RetainedRead(result, truncated=result.truncated)
+                raise SnapshotReadError("snapshot_denied")
 
     @contextmanager
     def delivery(self, budget: ReadBudget, *, export: bool) -> Iterator[RetainedRead]:

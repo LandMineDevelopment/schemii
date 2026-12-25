@@ -1,27 +1,25 @@
 """Database-independent desired-schema routes."""
 
-from fastapi import APIRouter, Depends, Request
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Request, Response
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.backends.analysis import (
+    QueryDefinitionError, RoutineDefinitionError, TriggerDefinitionError, TypeDefinitionError,
+)
+from schemii.common.backends.design import DefinitionError, DesignValidationError
+from schemii.common.backends.registry import analysis_dialect
 from schemii.common.metadata.models import Principal, get_current_principal
-from schemii.common.postgres.query_analysis import QueryDefinitionError
-from schemii.common.postgres.routine_analysis import (
-    RoutineDefinitionError,
-    analyze_routine_definition,
-)
-from schemii.common.postgres.trigger_analysis import (
-    TriggerDefinitionError,
-    analyze_trigger_definition,
-)
-from schemii.common.postgres.type_analysis import (
-    TypeDefinitionError,
-    analyze_type_definition,
-)
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError, WorkspaceRepository
 from schemii.schemii.migrations.service import MigrationService, MigrationServiceError
 from schemii.schemii.migrations.models import ColumnTypeAnalysis, ColumnTypeAnalysisRequest
 
-from .export import export_design
+from .delivery import (
+    DefinitionUpdate, DefinitionView, DesignDelivery, DesignResponse, DesignRoute,
+    Expected, Guard, design_view, public_reason,
+)
+from .service import export_design
 from .deletion_impact import DesignObjectNotFoundError, design_deletion_impact
 from .models import (
     DesignDeletionImpact,
@@ -51,16 +49,14 @@ from .store import (
     DesignLayoutConflictError,
     DesignMutationBlockedError,
     DesignRepository,
-    DesignValidationError,
     DesignWorkspaceNotFoundError,
 )
 from .view_analysis import analyze_design_view
 
 
-router = APIRouter(
-    prefix="/workspaces/{workspace_id}",
-    tags=["schemii-schema-design"],
-)
+router = APIRouter(tags=["schemii-schema-design"])
+workspace = APIRouter(prefix="/workspaces/{workspace_id}")
+snapshot = APIRouter(prefix="/snapshot-workspaces/{workspace_id}/design", route_class=DesignRoute)
 
 
 def _designs(request: Request) -> DesignRepository:
@@ -121,7 +117,7 @@ def _migration_problem(error: MigrationServiceError) -> ApiProblem:
     )
 
 
-@router.post("/design/column-type-analysis", response_model=ColumnTypeAnalysis)
+@workspace.post("/design/column-type-analysis", response_model=ColumnTypeAnalysis)
 def analyze_column_type(
     workspace_id: str,
     body: ColumnTypeAnalysisRequest,
@@ -135,7 +131,7 @@ def analyze_column_type(
         raise _migration_problem(error) from error
 
 
-@router.get("/design", response_model=SchemiiDesign)
+@workspace.get("/design", response_model=SchemiiDesign)
 def get_workspace_design(
     workspace_id: str,
     request: Request,
@@ -150,7 +146,7 @@ def get_workspace_design(
         raise _design_not_found(error) from error
 
 
-@router.get("/design/deletion-impact/{object_id}", response_model=DesignDeletionImpact)
+@workspace.get("/design/deletion-impact/{object_id}", response_model=DesignDeletionImpact)
 def get_design_deletion_impact(
     workspace_id: str,
     object_id: str,
@@ -174,7 +170,7 @@ def get_design_deletion_impact(
         ) from error
 
 
-@router.get("/design/history", response_model=DesignHistoryState)
+@workspace.get("/design/history", response_model=DesignHistoryState)
 def get_design_history(
     workspace_id: str,
     request: Request,
@@ -188,7 +184,7 @@ def get_design_history(
         raise _migration_problem(error) from error
 
 
-@router.get("/design/snapshot", response_model=DesignWorkspaceSnapshot)
+@workspace.get("/design/snapshot", response_model=DesignWorkspaceSnapshot)
 def get_workspace_design_snapshot(
     workspace_id: str,
     request: Request,
@@ -202,7 +198,7 @@ def get_workspace_design_snapshot(
         raise _migration_problem(error) from error
 
 
-@router.post("/design/undo", response_model=DesignHistoryMutation)
+@workspace.post("/design/undo", response_model=DesignHistoryMutation)
 def undo_design_history(
     workspace_id: str,
     body: DesignHistoryTransitionRequest,
@@ -217,7 +213,7 @@ def undo_design_history(
         raise _migration_problem(error) from error
 
 
-@router.post("/design/redo", response_model=DesignHistoryMutation)
+@workspace.post("/design/redo", response_model=DesignHistoryMutation)
 def redo_design_history(
     workspace_id: str,
     body: DesignHistoryTransitionRequest,
@@ -232,7 +228,7 @@ def redo_design_history(
         raise _migration_problem(error) from error
 
 
-@router.get("/design/baseline-reset", response_model=DesignBaselineResetPreview)
+@workspace.get("/design/baseline-reset", response_model=DesignBaselineResetPreview)
 def preview_design_baseline_reset(
     workspace_id: str,
     request: Request,
@@ -246,7 +242,7 @@ def preview_design_baseline_reset(
         raise _migration_problem(error) from error
 
 
-@router.post("/design/baseline-reset", response_model=DesignHistoryMutation)
+@workspace.post("/design/baseline-reset", response_model=DesignHistoryMutation)
 def reset_design_to_baseline(
     workspace_id: str,
     body: DesignBaselineResetRequest,
@@ -263,7 +259,7 @@ def reset_design_to_baseline(
         raise _migration_problem(error) from error
 
 
-@router.put("/design", response_model=SchemiiDesign)
+@workspace.put("/design", response_model=SchemiiDesign)
 def replace_workspace_design(
     workspace_id: str,
     body: SchemiiDesignReplace,
@@ -285,7 +281,7 @@ def replace_workspace_design(
         raise _invalid_design(error) from error
 
 
-@router.post("/design/type-analysis", response_model=DesignTypeAnalysis)
+@workspace.post("/design/type-analysis", response_model=DesignTypeAnalysis)
 def analyze_workspace_type(
     workspace_id: str,
     body: DesignTypeAnalysisRequest,
@@ -296,7 +292,7 @@ def analyze_workspace_type(
 
     _require_workspace(request, principal.user_id, workspace_id)
     try:
-        contract = analyze_type_definition(body.definition)
+        contract = analysis_dialect({}).analyze_definition("type", body.definition)
     except TypeDefinitionError as error:
         raise ApiProblem(
             422,
@@ -304,24 +300,10 @@ def analyze_workspace_type(
             str(error),
             details={"reason": error.code},
         ) from error
-    return DesignTypeAnalysis.model_validate(
-        {
-            "name": contract.name,
-            "kind": contract.kind,
-            "enumValues": list(contract.enum_values),
-            "baseType": contract.base_type,
-            "defaultExpression": contract.default_expression,
-            "notNull": contract.not_null,
-            "checks": [
-                {"name": check.name, "expression": check.expression}
-                for check in contract.checks
-            ],
-            "collation": contract.collation,
-        }
-    )
+    return DesignTypeAnalysis.model_validate(contract, from_attributes=True)
 
 
-@router.post("/design/view-analysis", response_model=DesignViewAnalysis)
+@workspace.post("/design/view-analysis", response_model=DesignViewAnalysis)
 def analyze_workspace_view(
     workspace_id: str,
     body: DesignViewAnalysisRequest,
@@ -346,7 +328,7 @@ def analyze_workspace_view(
         ) from error
 
 
-@router.post("/design/routine-analysis", response_model=DesignRoutineAnalysis)
+@workspace.post("/design/routine-analysis", response_model=DesignRoutineAnalysis)
 def analyze_workspace_routine(
     workspace_id: str,
     body: DesignRoutineAnalysisRequest,
@@ -357,7 +339,7 @@ def analyze_workspace_routine(
 
     _require_workspace(request, principal.user_id, workspace_id)
     try:
-        contract = analyze_routine_definition(body.definition)
+        contract = analysis_dialect({}).analyze_definition("routine", body.definition)
     except RoutineDefinitionError as error:
         raise ApiProblem(
             422,
@@ -365,19 +347,10 @@ def analyze_workspace_routine(
             str(error),
             details={"reason": error.code},
         ) from error
-    return DesignRoutineAnalysis.model_validate(
-        {
-            "name": contract.name,
-            "kind": contract.kind,
-            "arguments": contract.arguments,
-            "identityArguments": contract.identity_arguments,
-            "returnType": contract.return_type,
-            "language": contract.language,
-        }
-    )
+    return DesignRoutineAnalysis.model_validate(contract, from_attributes=True)
 
 
-@router.post("/design/trigger-analysis", response_model=DesignTriggerAnalysis)
+@workspace.post("/design/trigger-analysis", response_model=DesignTriggerAnalysis)
 def analyze_workspace_trigger(
     workspace_id: str,
     body: DesignTriggerAnalysisRequest,
@@ -388,7 +361,7 @@ def analyze_workspace_trigger(
 
     _require_workspace(request, principal.user_id, workspace_id)
     try:
-        contract = analyze_trigger_definition(body.definition)
+        contract = analysis_dialect({}).analyze_definition("trigger", body.definition)
     except TriggerDefinitionError as error:
         raise ApiProblem(
             422,
@@ -396,27 +369,10 @@ def analyze_workspace_trigger(
             str(error),
             details={"reason": error.code},
         ) from error
-    return DesignTriggerAnalysis.model_validate(
-        {
-            "name": contract.name,
-            "relationName": contract.relation_name,
-            "timing": contract.timing,
-            "events": list(contract.events),
-            "orientation": contract.orientation,
-            "functionName": contract.function_name,
-            "functionArguments": list(contract.function_arguments),
-            "updateColumns": list(contract.update_columns),
-            "referencedColumns": list(contract.referenced_columns),
-            "whenExpression": contract.when_expression,
-            "transitionRelations": list(contract.transition_relations),
-            "constraint": contract.constraint,
-            "deferrable": contract.deferrable,
-            "initiallyDeferred": contract.initially_deferred,
-        }
-    )
+    return DesignTriggerAnalysis.model_validate(contract, from_attributes=True)
 
 
-@router.get("/design/layout", response_model=SchemiiDesignLayout)
+@workspace.get("/design/layout", response_model=SchemiiDesignLayout)
 def get_workspace_design_layout(
     workspace_id: str,
     request: Request,
@@ -431,7 +387,7 @@ def get_workspace_design_layout(
         raise _design_not_found(error) from error
 
 
-@router.put("/design/layout", response_model=SchemiiDesignLayout)
+@workspace.put("/design/layout", response_model=SchemiiDesignLayout)
 def replace_workspace_design_layout(
     workspace_id: str,
     body: SchemiiDesignLayoutReplace,
@@ -451,7 +407,7 @@ def replace_workspace_design_layout(
         raise _invalid_design(error) from error
 
 
-@router.post("/design/exports", response_model=SchemiiDesignExport)
+@workspace.post("/design/exports", response_model=SchemiiDesignExport)
 def export_workspace_design(
     workspace_id: str,
     body: SchemiiDesignExportRequest,
@@ -468,3 +424,63 @@ def export_workspace_design(
     if design.revision != body.expected_design_revision:
         raise _design_conflict(DesignConflictError(design.revision))
     return export_design(design, body)
+
+
+@snapshot.get("", response_model=DefinitionView)
+async def get_snapshot_design(guard: Guard) -> Response:
+    def build() -> DesignDelivery:
+        state, editor = guard.open()
+        try:
+            editor.dialect.validate_design(editor.document, budget=guard.budget)
+        except DefinitionError as error:
+            guard.budget.check()
+            if error.code in {"snapshot_timeout", "snapshot_cancelled", "snapshot_busy"}:
+                raise
+            ordinal = error.ordinal
+            if type(ordinal) is not int or not 0 <= ordinal < len(editor.document.eligibility):
+                ordinal = None
+            return design_view(state, editor.document, public_reason(error.code), ordinal)
+        return design_view(state, editor.document, None)
+
+    return DesignResponse(guard, build)
+
+
+@snapshot.put("", response_model=DefinitionView)
+async def save_snapshot_design(body: DefinitionUpdate, guard: Guard) -> Response:
+    def build() -> DesignDelivery:
+        state, editor = guard.open(body.expected_revision, body.source_fingerprint)
+        try:
+            desired = editor.edit(tuple(body.edits))
+        except DefinitionError:
+            guard.confirm(state.workspace.summary())
+            raise
+        return guard.persist(state.workspace, desired)
+
+    return DesignResponse(guard, build)
+
+
+def _download(guard: Guard, revision: int, format: Literal["sql", "json"]) -> Response:
+    def build() -> DesignDelivery:
+        state, editor = guard.open(revision)
+        expected = state.workspace.summary()
+        try:
+            return DesignDelivery(expected, editor.export(format))
+        except DefinitionError:
+            guard.confirm(expected)
+            raise
+
+    return DesignResponse(guard, build, format)
+
+
+@snapshot.get("/export.json", response_model=dict[str, object])
+async def export_snapshot_design_json(expected_revision: Expected, guard: Guard) -> Response:
+    return _download(guard, expected_revision, "json")
+
+
+@snapshot.get("/export.sql", response_class=Response, responses={200: {"content": {"application/sql": {}}}})
+async def export_snapshot_design_sql(expected_revision: Expected, guard: Guard) -> Response:
+    return _download(guard, expected_revision, "sql")
+
+
+router.include_router(workspace)
+router.include_router(snapshot)

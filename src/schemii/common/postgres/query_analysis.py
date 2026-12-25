@@ -12,18 +12,12 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.scope import Scope, ScopeType, traverse_scope
 
+from schemii.common.backends.analysis import QueryDefinitionError
+
 
 MAX_QUERY_BYTES = 256 * 1024
 MAX_ANALYSIS_ITEMS = 512
 MAX_FRAGMENT_BYTES = 8 * 1024
-
-
-class QueryDefinitionError(ValueError):
-    """The supplied text is not one supported read-only PostgreSQL query."""
-
-    def __init__(self, code: str, message: str) -> None:
-        self.code = code
-        super().__init__(message)
 
 
 def parse_query_definition(definition: str) -> exp.Expression:

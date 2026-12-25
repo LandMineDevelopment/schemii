@@ -7,10 +7,9 @@ must not label this result as the plan of an already running cursor.
 
 from pglast import parse_sql
 from pglast.parser import ParseError
-from pglast.stream import RawStream
 from pglast.visitors import Visitor
 
-from .console.execution import ConsoleStatementValidationError
+from schemii.common.backends.console import ConsoleStatementValidationError
 
 
 class _ReadQuery(Visitor):
@@ -25,7 +24,7 @@ class _ReadQuery(Visitor):
 
 
 def build_explain_sql(sql: str, analyze: bool = False) -> str:
-    """Normalize exactly one read query and select server-owned EXPLAIN options.
+    """Validate exactly one read query and select server-owned EXPLAIN options.
 
     PostgreSQL's read-only transaction and the target role's grants remain the
     execution authority, including for functions called by a SELECT.
@@ -47,7 +46,9 @@ def build_explain_sql(sql: str, analyze: bool = False) -> str:
             "explain_single_query_required", "Select exactly one SELECT, WITH, VALUES, or TABLE query to explain.", 0,
         )
     _ReadQuery()(statements)
-    query = RawStream()(statements[0].stmt)
+    raw = statements[0]
+    end = raw.stmt_location + raw.stmt_len if raw.stmt_len else len(sql)
+    query = sql[raw.stmt_location:end].strip()
     options = "ANALYZE TRUE, BUFFERS TRUE, " if analyze else "ANALYZE FALSE, "
     return f"EXPLAIN ({options}VERBOSE TRUE, SETTINGS TRUE, FORMAT JSON) {query}"
 

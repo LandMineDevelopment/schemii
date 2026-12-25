@@ -27,12 +27,12 @@ from schemii.common.ai.tool_schema import provider_schema
 from schemii.common.ai.results import bounded_page as _bounded_page
 from schemii.common.connections import routes as connection_routes
 from schemii.common.metadata.models import Principal
-from schemii.common.postgres.console.models import ReportCancellation
+from schemii.common.backends.console import ReportCancellation
+from schemii.common.connections.models import ConnectionId
 from schemii.common.query_executions import routes as query_routes
 from . import routes
 from .models import Contract, ExploreState, ExploreUpdate, LayoutUpdate, ModelDuplicate, ModelPatch, ModelUpdate, PreviewCreate, PreviewUpdate, SelectedField
 from .service import AssistantModelAccess
-
 
 SYSTEM_PROMPT = """You are Schemoo's semantic modeling assistant. Help the user build,
 inspect, repair and explore semantic models with clear explanations and evidence.
@@ -126,7 +126,7 @@ actions need preceding receipts, so use another tool round to obtain fresh IDs o
 revisions. Do not repeat completed actions after approval or a failed later step.
 
 Semantic models are saved metadata; their rules, layout and aliases never create
-or modify PostgreSQL tables. There are no raw SQL, schema-write, filesystem or
+or modify database tables. There are no raw SQL, schema-write, filesystem or
 shell tools. Query planning compiles saved model rules and exploration inputs;
 execution cannot replace those rules. Preserve exposed-field restrictions and
 repair source drift explicitly without inventing a replacement catalog contract.
@@ -152,10 +152,9 @@ Enabled alias/relationship paths must remain acyclic. Use distinct occurrences
 of a physical table when separate roles require them; do not assume disabling
 every cycle edge implements the user's intended model.
 
-For a PostgreSQL daterange column, use operator=range_contains_date to test whether
+For a date range column, use operator=range_contains_date to test whether
 the range contains a date. Bind a date input with defaultValue=today for a dynamic
-as-of filter, or supply a YYYY-MM-DD literal. This generates column @> DATE value;
-it does not create columns or indexes. Inspect the live catalog first. Do not
+as-of filter, or supply a YYYY-MM-DD literal. Inspect the live catalog first. Do not
 silently replace paired date predicates unless the range's bounds and null
 semantics are known to match. Keep the existing scope kind and rowBehavior.
 Text contains is a separate operator and must not be used for date ranges.
@@ -189,7 +188,7 @@ Do not embed returned row collections into model metadata, pending action payloa
 or durable prose. Result values and answers derived from them remain temporary.
 Value browsing reads the physical source and does not prove unpublished draft
 scopes were enforced. Schemoo's private semantic rules are modeling behavior;
-PostgreSQL permissions remain authoritative for database access.
+Database permissions remain authoritative.
 """
 
 
@@ -199,7 +198,7 @@ class ModelReference(Contract):
 
 
 class ConnectionArguments(Contract):
-    connectionId: str = Field(strict=True, pattern=r"^pg_[0-9a-f]{32}$")
+    connectionId: ConnectionId
 
 
 class CatalogArguments(ConnectionArguments):
@@ -292,7 +291,7 @@ ACTIONS = {
     "update_preview": _descriptor("Update a saved preview", "/models/{model_id}/previews/{preview_id}", "PUT", group="Previews", mutates=True,
         description="Rename or replace one saved test configuration using its own current preview revision as expectedRevision, not the model revision."),
     "delete_preview": _descriptor("Delete a saved preview", "/models/{model_id}/previews/{preview_id}", "DELETE", group="Previews", mutates=True,
-        description="Delete one saved test using its own current revision. Does not delete the model or change PostgreSQL data."),
+        description="Delete one saved test using its own current revision. Does not delete the model or change source data."),
     "validate_model": _descriptor("Validate model rules", "/models/{model_id}/validate", "POST",
         description="Validate the supplied definition and explore configuration. Include the user's chosen root, output fields, aggregates, and limit in explore. If no outputs were chosen, ask first; never fill them from catalog or exposed fields."),
     "plan_model": _descriptor("Plan model query", "/models/{model_id}/plan", "POST",
@@ -363,7 +362,7 @@ def _action_schema():
 
 def tool_definitions():
     return [{"name": "schemoo_actions",
-             "description": "Use the existing Schemoo API through typed actions. Actions execute in order, each under its own permission. Independent actions may share a batch; dependent mutations need the preceding receipt's actual revision. Model writes update semantic metadata, never PostgreSQL schema. Query actions use saved rules, never raw SQL. Use existing object IDs; omit consoleId to allocate it on the server.",
+             "description": "Use the existing Schemoo API through typed actions. Actions execute in order, each under its own permission. Independent actions may share a batch; dependent mutations need the preceding receipt's actual revision. Model writes update semantic metadata, never the source schema. Query actions use saved rules, never raw SQL. Use existing object IDs; omit consoleId to allocate it on the server.",
              "parameters": deepcopy(_action_schema())}]
 
 

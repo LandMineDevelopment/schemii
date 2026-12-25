@@ -33,7 +33,7 @@ def viewer_scopes(model, dashboard, catalog):
     """Limit dashboard controls to bindings available on the viewer's connection."""
     columns = {
         table["name"]: {c["name"] for c in table["columns"]}
-        for table in catalog["tables"]
+        for table in catalog.document["tables"]
     }
     sources = {
         node.id: node.table for node in model.definition.nodes if not node.derivation
@@ -167,7 +167,7 @@ def check_viewer_parameter(scopes, body):
 def _viewer_fields(definition, catalog):
     columns = {
         table["name"]: {c["name"] for c in table["columns"]}
-        for table in catalog["tables"]
+        for table in catalog.document["tables"]
     }
     fields = {
         node.id: columns.get(node.table, set())
@@ -180,7 +180,7 @@ def _viewer_fields(definition, catalog):
     # Check derived inputs, operands, grouping, connections and conditions against
     # the live catalog without treating unrelated author baselines as dependencies.
     issues = source_issues(
-        catalog, {"nodes": [document(node) for node in definition.nodes]}
+        catalog.document, {"nodes": [document(node) for node in definition.nodes]}
     )
     unavailable = {issue.get("location") or issue.get("nodeId") for issue in issues}
     for node in derived:

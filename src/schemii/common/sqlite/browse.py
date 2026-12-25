@@ -1,36 +1,20 @@
-"""Compile a single, bounded read from a trusted saved main catalog.
-
-The caller binds the catalog to the grant and generation and passes the plan
-to SnapshotReader.read. Page offsets apply only to the returned ReadResult.
-A full BROWSE_LIMIT rows means more may exist, even for an ordered scan.
-"""
+"""Compile a single bounded read from a validated main catalog."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+
+from schemii.common.backends.files import MAX_ROWS, SnapshotReadError
 
 from .catalog import SQLiteCatalog, SQLiteColumn, SQLiteIndex, SQLiteObject, _fold
-from .policy import SnapshotReadError, _MAX_SQL, validate_read
-
-if TYPE_CHECKING:
-    from .reader import ReadResult
-
-BROWSE_LIMIT = 1000
+from .policy import _MAX_SQL, validate_read
 
 
 @dataclass(frozen=True, slots=True)
 class BrowsePlan:
     sql: str = field(repr=False)
     stable_key: bool
-    parameters: tuple[int, int] = field(
-        default=(BROWSE_LIMIT, 0), init=False, repr=False
-    )
-
-    def possibly_incomplete(self, result: ReadResult) -> bool:
-        """The reader cannot fetch a lookahead beyond its own hard ceiling."""
-        return len(result.rows) >= self.parameters[0]
 
 
 def _quote(name: str) -> str:
@@ -157,5 +141,5 @@ def compile_browse(catalog: SQLiteCatalog, table: str) -> BrowsePlan:
             break
     else:
         plan = BrowsePlan(select + window, stable_key=False)
-    validate_read(plan.sql, plan.parameters)
+    validate_read(plan.sql, (MAX_ROWS, 0))
     return plan

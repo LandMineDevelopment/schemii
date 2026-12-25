@@ -1,45 +1,102 @@
-"""Source-derived PostgreSQL enum and domain contracts."""
+"""PostgreSQL type families, equality and data definition analysis."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal
+import re
 
 from pglast import ast, parse_sql
 from pglast.enums import ConstrType
 from pglast.parser import ParseError
 from pglast.stream import RawStream
 
-
-class TypeDefinitionError(ValueError):
-    """A user-defined type cannot be represented safely by Schemii."""
-
-    def __init__(self, message: str, *, code: str) -> None:
-        super().__init__(message)
-        self.code = code
+from schemii.common.backends.analysis import DomainCheckDefinition, TypeDefinition, TypeDefinitionError
+from schemii.common.backends.schema import TypeFamily
 
 
-@dataclass(frozen=True, slots=True)
-class DomainCheckDefinition:
-    """One optional named CHECK clause derived from a domain statement."""
+_NUMERIC = {"smallint", "integer", "bigint", "numeric", "real", "double precision"}
+_ALIASES = {
+    "int2": "smallint",
+    "int4": "integer",
+    "int": "integer",
+    "int8": "bigint",
+    "decimal": "numeric",
+    "float4": "real",
+    "float8": "double precision",
+    "varchar": "character varying",
+    "bool": "boolean",
+    "timestamp": "timestamp without time zone",
+    "timestamptz": "timestamp with time zone",
+    "time": "time without time zone",
+    "timetz": "time with time zone",
+}
+_EQUALITY = _NUMERIC | {
+    "text",
+    "character varying",
+    "character",
+    "boolean",
+    "uuid",
+    "date",
+    "timestamp without time zone",
+    "timestamp with time zone",
+    "time without time zone",
+    "time with time zone",
+    "interval",
+    "bytea",
+    "jsonb",
+    "inet",
+    "cidr",
+    "macaddr",
+    "macaddr8",
+    "bit",
+    "bit varying",
+    "money",
+    "oid",
+}
 
-    name: str | None
-    expression: str
+
+def normalized_type(value: str | None) -> str:
+    value = re.sub(r"\s+", " ", (value or "").strip().lower())
+    value = re.sub(r"\(\s*\d+(?:\s*,\s*\d+)?\s*\)", "", value).strip()
+    return _ALIASES.get(value, value)
 
 
-@dataclass(frozen=True, slots=True)
-class TypeDefinition:
-    """Metadata derived entirely from one CREATE TYPE or CREATE DOMAIN statement."""
+def comparable_types(left: str | None, right: str | None) -> bool:
+    left, right = normalized_type(left), normalized_type(right)
+    if left not in _EQUALITY or right not in _EQUALITY:
+        return False
+    return (
+        left == right
+        or {left, right} <= _NUMERIC
+        or {left, right} <= {"text", "character varying"}
+    )
 
-    name: str
-    kind: Literal["enum", "domain"]
-    enum_values: tuple[str, ...]
-    base_type: str | None
-    base_type_name: str | None
-    default_expression: str | None
-    not_null: bool
-    checks: tuple[DomainCheckDefinition, ...]
-    collation: str | None
+
+_FAMILIES: dict[str, TypeFamily] = {
+    "bigint": "integer", "integer": "integer", "smallint": "integer",
+    "numeric": "numeric", "real": "float", "double precision": "float",
+    "text": "text", "character varying": "text", "character": "text",
+    "char": "text", "bpchar": "text", "name": "text",
+    "boolean": "boolean", "bytea": "binary", "uuid": "uuid",
+    "json": "json", "jsonb": "json",
+    "date": "date", "daterange": "date_range",
+    "timestamp with time zone": "timestamp", "timestamp without time zone": "timestamp",
+    "time with time zone": "time", "time without time zone": "time",
+}
+
+
+def type_family(declaration: str) -> TypeFamily:
+    """Project format_type output while preserving the original declaration."""
+    name = normalized_type(declaration)
+    if not name or name == "unknown":
+        return "unknown"
+    if name.endswith("[]"):
+        return "array"
+    if name == "interval" or name.startswith("interval "):
+        return "interval"
+    # PostgreSQL also accepts a negative scale for NUMERIC.
+    if re.fullmatch(r"numeric\(\d+,\s*-\d+\)", name):
+        return "numeric"
+    return _FAMILIES.get(name, "other")
 
 
 def _render(node: object) -> str:

@@ -18,6 +18,15 @@ Python application changes also load the app with in-memory metadata.
   Schemoo, Schemer and the AI product. For example, `from schemii.common import ai`
   passes and `from schemii import ai` fails. The same rule covers relative
   imports and imports through `src.schemii`.
+- Only an engine's own package can import its implementation. CI scans tracked
+  and untracked Python files, stubs and `PY` or `PYTHON` shell heredocs, including
+  scripts and type-only imports. Only `common/backends/registry.py` declares
+  the fixed provider entry points. Keep module names independent of profiles.
+  The static check follows aliases and common loader calls. It cannot prove
+  what arbitrary Python or shell code will load.
+- Under `src`, use target drivers only inside their providers. The metadata
+  database owns its PostgreSQL driver. Metadata callers may import the JSON
+  adapter, lock exception and DSN parser they need.
 - New and changed Python, JS/TS, shell, SQL, HTML and CSS files may have up to
   500 physical lines. A larger file may only stay at or below its length at
   the same path in the Git merge base. Local edits and untracked files count.

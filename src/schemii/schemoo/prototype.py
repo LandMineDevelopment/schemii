@@ -4,7 +4,11 @@ This is deliberately not a cost optimizer. ``today`` defaults use one UTC date
 per compilation. Filter requirement and unmatched-row handling are independent.
 """
 
-from .join_types import comparable_types, validate_join_types
+from sqlglot import exp
+
+from .catalog import ModelCatalog
+from .join_types import validate_join_types
+from .query import GeneratedQuery, aggregate as aggregate_field, calculated, filter_values, predicate, validate_scalar
 from .models import Condition
 
 from collections import deque
@@ -27,37 +31,9 @@ class ModelValidationError(ValueError):
         self.details = details
 
 
-def _identifier(value: str) -> str:
-    return '"' + value.replace('"', '""') + '"'
-
-
-def _literal(value: object) -> str:
-    if isinstance(value, bool):
-        return "TRUE" if value else "FALSE"
-    if isinstance(value, (int, float)):
-        if isinstance(value, float) and not math.isfinite(value):
-            raise ValueError("Filter numbers must be finite.")
-        return str(value)
-    if isinstance(value, str) and "\x00" not in value:
-        return "E'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
-    raise ValueError("Filter values must be text, numbers, or booleans; use is_null for NULL.")
-
-
 def _list(value, label, maximum):
     if not isinstance(value, list) or len(value) > maximum or any(not isinstance(item, dict) for item in value):
         raise ValueError(f"{label} must be a list of at most {maximum} objects.")
-    return value
-
-
-def _filter_values(value):
-    if not isinstance(value, list) or not 1 <= len(value) <= 500:
-        raise ValueError("IN and NOT IN require a list of 1 to 500 values.")
-    for member in value:
-        if member is None or isinstance(member, (list, dict)):
-            raise ValueError("IN values must be individual non-NULL values; use Include NULL rows separately.")
-        if isinstance(member, str) and len(member) > 4000:
-            raise ValueError("Filter text values must be at most 4000 characters.")
-        _literal(member)
     return value
 
 
@@ -104,7 +80,7 @@ def _parameter_value(value, kind, label, today):
     if kind == "source":
         # Domain lookups retain the source scalar type (including false and 0).
         # Use the same validation as fixed literals; never stringify selections.
-        _literal(value)
+        validate_scalar(value)
     elif kind != "text" or not isinstance(value, str):
         raise ValueError("Unsupported parameter type or value.")
     return value
@@ -129,9 +105,10 @@ class _Model:
     def __init__(self, catalog, request):
         if not isinstance(request, dict):
             raise ValueError("Query request must be an object.")
-        self.tables = {table["name"]: {column["name"] for column in table["columns"]} for table in catalog["tables"]}
-        self.column_details = {table["name"]: {column["name"]: column for column in table["columns"]} for table in catalog["tables"]}
-        self.table_details = {table["name"]: table for table in catalog["tables"]}
+        self.dialect = catalog.dialect
+        self.column_details = catalog.columns
+        self.tables = {name: set(columns) for name, columns in self.column_details.items()}
+        self.table_details = {table["name"]: table for table in catalog.document["tables"]}
         self.nodes = {}
         nodes = request["nodes"] if "nodes" in request else [{"id": name, "table": name} for name in self.tables]
         for node in _list(nodes, "Nodes", 100):
@@ -146,7 +123,7 @@ class _Model:
                 raise ValueError("Model object labels must be nonempty text of at most 100 characters.")
             self.nodes[key] = {**node, "label": label.strip()}
         derived.configure(self)
-        catalog_edges = {edge["id"]: edge for edge in catalog.get("relationships", [])}
+        catalog_edges = {edge["id"]: edge for edge in catalog.document["relationships"]}
         if "edges" in request:
             raw_edges = request["edges"]
         else:
@@ -172,7 +149,7 @@ class _Model:
                     node = item.get(side)
                     self.validate({"table": node, "column": item.get(f"{side}Column")})
                     edge[f"{side}Table"] = self.nodes[node]["table"]
-                validate_join_types(*(self.column_details[edge[f"{side}Table"]][edge[f"{side}Column"]].get("dataType", "")
+                validate_join_types(self.dialect, *(self.column_details[edge[f"{side}Table"]][edge[f"{side}Column"]].data_type
                                       for side in ("source", "target")))
             else:
                 if item.get("kind", "foreign_key") != "foreign_key" or not isinstance(relationship, str) or relationship not in catalog_edges:
@@ -211,13 +188,11 @@ class _Model:
             if self.nodes[node].get("derivation") or compare not in self.tables[self.nodes[node]["table"]]:
                 raise ValueError(f"Unknown physical comparison column on this source: {node}.{compare}.")
             details = self.column_details[self.nodes[node]["table"]]
-            left_type, right_type = (details[name].get("dataType", "") for name in (column, compare))
-            if not comparable_types(left_type, right_type):
-                raise ValueError(f"Comparison columns must have comparable types without casts ({left_type or 'unknown'} and {right_type or 'unknown'}).")
+            validate_join_types(self.dialect, details[column].data_type, details[compare].data_type, comparison=True)
         if item.get("operator") == "range_contains_date":
-            details = self.column_details[self.nodes[node]["table"]].get(column, {})
-            if node in self.derived or details.get("dataType", "").lower() != "daterange":
-                raise ValueError("Contains date requires a PostgreSQL daterange source column.")
+            details = self.column_details[self.nodes[node]["table"]].get(column)
+            if node in self.derived or details is None or details.family != "date_range":
+                raise ValueError("Contains date requires a date range source column.")
         return node
 
     def cycles(self):
@@ -243,17 +218,17 @@ class _Model:
         return cycles
 
 
-def validate_connections(catalog: dict, graph: dict) -> None:
+def validate_connections(catalog: ModelCatalog, graph: dict) -> None:
     """Drafts must bind their joins, but may still have cycles or incomplete filters."""
     _Model(catalog, graph)
 
 
-def analyze_model(catalog: dict, request: dict) -> dict:
+def analyze_model(catalog: ModelCatalog, request: dict) -> dict:
     """Validate alias bindings and expose every enabled cycle edge before execution."""
     return {"cycleEdges": _Model(catalog, request).cycles()}
 
 
-def validate_definition(catalog: dict, definition: dict) -> dict:
+def validate_definition(catalog: ModelCatalog, definition: dict) -> dict:
     """Validate authored references without requiring report-time input values.
 
     Draft saves may be incomplete. Atomic edits and assistant saves use this
@@ -308,7 +283,7 @@ class _SelectedScope:
 class PreparedPreview:
     """Graph facts for one catalog and authored definition, never query inputs."""
 
-    def __init__(self, catalog: dict, rules: dict):
+    def __init__(self, catalog: ModelCatalog, rules: dict):
         self.catalog = catalog
         self.model = _Model(catalog, rules)
         self.cycle_edges = self.model.cycles()
@@ -328,13 +303,13 @@ class PreparedPreview:
         return PreparedPreview(self.catalog, {"nodes": nodes, **self._relationships})
 
     def compile(self, request, *, outputs=None, output_labels=None, bounded=True, today=None,
-                participation_fields=None, scope_outer_nodes=None):
+                participation_fields=None, scope_outer_nodes=None, parameters=None):
         validated = _validate_preview_request(
             self, request, today=today, participation_fields=participation_fields,
             scope_outer_nodes=scope_outer_nodes,
         )
         return _PreviewCompiler(
-            _plan_preview(validated), outputs=outputs, output_labels=output_labels, bounded=bounded,
+            _plan_preview(validated), parameters=parameters, outputs=outputs, output_labels=output_labels, bounded=bounded,
         ).compile()
 
 
@@ -379,8 +354,8 @@ class _ScopeParticipation:
 
 @dataclass
 class _OutputCompilation:
-    expressions: list[str]
-    grouping: list[str]
+    expressions: list[exp.Expression]
+    grouping: list[exp.Expression]
     labels: set[str]
     aggregated: bool
     warnings: list[str]
@@ -615,7 +590,7 @@ def _resolve_scope_participation(
             if kind == "source" and not bindings:
                 raise ValueError("Choose from source parameters need a source-column binding.")
             if multiple:
-                values[key] = [_parameter_value(member, kind, label, validated.today) for member in _filter_values(value)]
+                values[key] = [_parameter_value(member, kind, label, validated.today) for member in filter_values(value)]
             else:
                 if isinstance(value, list):
                     raise ValueError(f"{label} accepts one value; use IN to select multiple values.")
@@ -703,8 +678,9 @@ def _plan_preview(validated: _ValidatedPreview) -> _PreviewPlan:
 class _PreviewCompiler:
     """Compile a planned query into SQL and its user-facing diagnostics."""
 
-    def __init__(self, plan: _PreviewPlan, *, outputs=None, output_labels=None, bounded=True):
+    def __init__(self, plan: _PreviewPlan, *, parameters, outputs=None, output_labels=None, bounded=True):
         self.plan = plan
+        self.parameters = [] if parameters is None else parameters
         self.validated = plan.validated
         self.model = self.validated.prepared.model
         self.outputs = outputs
@@ -720,54 +696,23 @@ class _PreviewCompiler:
             self.outer_graph[node].append((previous, key))
             self.outer_graph[previous].append((node, key))
 
-    def compile_predicate(self, item: dict, aliases: dict | None) -> str:
-        expression = (aliases[item["table"]] + "." if aliases else "") + _identifier(item["column"])
-        operator = item.get("operator")
-        operators = {"eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
-        if operator in ("is_null", "not_null"):
-            result = f"{expression} IS {'NOT ' if operator == 'not_null' else ''}NULL"
-        elif operator in ("in", "not_in"):
-            members = ", ".join(_literal(value) for value in _filter_values(item.get("value")))
-            result = f"{expression} {'NOT IN' if operator == 'not_in' else 'IN'} ({members})"
-        elif operator == "range_contains_date":
+    def compile_predicate(self, item: dict, aliases: dict | None):
+        if item.get("operator") == "range_contains_date":
             self.model.validate(item)
-            value = item.get("value")
-            try:
-                if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-                    raise ValueError()
-                date.fromisoformat(value)
-            except ValueError:
-                raise ValueError("Contains date requires a valid date in YYYY-MM-DD format.") from None
-            result = f"{expression} @> DATE {_literal(value)}"
-        elif operator == "contains":
-            if not isinstance(item.get("value"), str):
-                raise ValueError("Contains filters require text.")
-            result = f"STRPOS(CAST({expression} AS TEXT), {_literal(item['value'])}) > 0"
-        elif isinstance(operator, str) and operator in operators:
-            operand = (
-                (aliases[item["table"]] + "." if aliases else "") + _identifier(item["compareColumn"])
-                if item.get("compareColumn") is not None
-                else _literal(item.get("value"))
-            )
-            result = f"{expression} {operators[operator]} {operand}"
-        else:
-            raise ValueError("Unsupported filter operator.")
-        if type(item.get("allowNull", False)) is not bool:
-            raise ValueError("Allow null must be a boolean.")
-        return f"({result} OR {expression} IS NULL)" if item.get("allowNull") and operator not in ("is_null", "not_null") else result
+        return predicate(item, aliases, self.parameters, self.model.dialect)
 
-    def compile_output_predicates(self, output: dict, names: dict) -> str:
-        return " AND ".join(
+    def compile_output_predicates(self, output: dict, names: dict):
+        conditions = output.get("conditions", [])
+        if not conditions:
+            return None
+        return exp.and_(*(
             self.compile_predicate(
-                {**condition, "value": self.validated.today}
-                if condition.get("valueSource") == "today"
-                else condition,
+                {**condition, "value": self.validated.today} if condition.get("valueSource") == "today" else condition,
                 names,
-            )
-            for condition in output.get("conditions", [])
-        )
+            ) for condition in conditions
+        ))
 
-    def compile_aggregate_relation(self, node: str) -> str:
+    def compile_aggregate_relation(self, node: str) -> exp.Select:
         if node in self.aggregate_relations:
             return self.aggregate_relations[node]
         model, request = self.model, self.validated.request
@@ -818,21 +763,25 @@ class _PreviewCompiler:
                     raise ValueError("These outputs summarize different record grains. Use separate aggregate sources so related rows cannot multiply a count, total, or list.")
         inner = physical.compile(
             inner_request, outputs=operations, output_labels=labels,
-            bounded=False, today=self.validated.today,
+            bounded=False, today=self.validated.today, parameters=self.parameters,
         )
-        self.aggregate_plans.append(inner)
-        self.aggregate_relations[node] = "(\n" + inner["sql"].removesuffix(";") + "\n)"
-        return self.aggregate_relations[node]
+        self.aggregate_plans.append(inner.metadata)
+        self.aggregate_relations[node] = inner.select
+        return inner.select
 
-    def relation(self, node: str) -> str:
+    def relation(self, node: str, alias: str):
         if node in self.model.derived:
-            return self.compile_aggregate_relation(node)
-        namespace = self.validated.prepared.catalog.get("namespace", "public")
-        physical = f"{_identifier(namespace)}.{_identifier(self.model.nodes[node]['table'])}"
+            return self.compile_aggregate_relation(node).subquery(alias)
+        namespace = self.validated.prepared.catalog.document["namespace"]
+        physical = exp.table_(self.model.nodes[node]["table"], db=namespace, quoted=True)
         clauses = self.plan.source_filters.get(node, [])
-        return "(SELECT * FROM " + physical + " WHERE " + " AND ".join(
+        if not clauses:
+            return physical.as_(alias, table=True)
+        # A column grant is sufficient. SELECT * would also request hidden fields.
+        columns = [exp.column(name, quoted=True) for name in self.model.column_details[self.model.nodes[node]["table"]]]
+        return exp.select(*columns).from_(physical).where(*(
             self.compile_predicate(item, None) for item in clauses
-        ) + ")" if clauses else physical
+        )).subquery(alias)
 
     def multiplying_relationships(self, contributor: str) -> list[dict]:
         visited, queue = {contributor}, deque([(contributor, [contributor])])
@@ -859,12 +808,15 @@ class _PreviewCompiler:
         return relationships
 
     def compile_outputs(self) -> _OutputCompilation:
-        expressions, grouping, labels = [], [], set()
+        expressions: list[exp.Expression] = []
+        grouping: list[exp.Expression] = []
+        labels: set[str] = set()
         aggregated = self.output_labels is not None
         warnings, repetition_diagnostics = [], []
         for field_index, field in enumerate(self.validated.fields):
             node, name = field["table"], field["column"]
-            expression = f"{self.plan.aliases[node]}.{_identifier(name)}"
+            alias = self.plan.aliases[node]
+            expression: exp.Expression = exp.column(name, table=alias, quoted=True)
             aggregate = field.get("aggregate", "none")
             # Node IDs are stable internal references and may contain generated
             # alias identifiers. Result columns use the author-facing model label.
@@ -876,23 +828,23 @@ class _PreviewCompiler:
                     label = f"{self.model.nodes[node]['label']}.{output['label']}"
                     if definition.get("connection") and output["operation"] in {"count", "count_distinct"}:
                         # A grouped child relation has no row for missing children.
-                        expression = f"COALESCE({expression}, 0)"
+                        expression = exp.Coalesce(this=expression, expressions=[exp.Literal.number(0)])
                     if definition["kind"] == "row":
-                        expression = derived.expression(
+                        expression = calculated(
                             output,
-                            f"{self.plan.aliases[node]}.{_identifier(output['column'])}",
-                            f"{self.plan.aliases[node]}.{_identifier(output['operand'])}",
-                            _identifier,
-                            _literal,
+                            exp.column(output["column"], table=alias, quoted=True),
+                            exp.column(output["operand"], table=alias, quoted=True),
+                            self.model.dialect, self.parameters,
                         )
                         clause = self.compile_output_predicates(output, self.plan.aliases)
-                        if clause:
-                            expression = f"CASE WHEN {clause} THEN {expression} ELSE NULL END"
+                        if clause is not None:
+                            expression = exp.Case(ifs=[exp.If(this=clause, true=expression)])
             if self.outputs and field_index in self.outputs:
-                expression = derived.expression(self.outputs[field_index], expression, None, _identifier, _literal)
-                clause = self.compile_output_predicates(self.outputs[field_index], self.plan.aliases)
-                if clause:
-                    expression += f" FILTER (WHERE {clause})"
+                operation = self.outputs[field_index]
+                expression = calculated(operation, expression, None, self.model.dialect, self.parameters)
+                clause = self.compile_output_predicates(operation, self.plan.aliases)
+                if clause is not None:
+                    expression = exp.Filter(this=expression, expression=exp.Where(this=clause))
                 aggregate = "derived"
                 aggregated = True
             if self.output_labels is not None:
@@ -918,19 +870,26 @@ class _PreviewCompiler:
                     warnings.append(message)
                 aggregated = True
                 label = f"{aggregate}({label})"
-                expression = f"COUNT(DISTINCT {expression})" if aggregate == "count_distinct" else f"{aggregate.upper()}({expression})"
+                expression = aggregate_field(expression, aggregate)
             elif aggregate != "derived" or not self.outputs:
                 raise ValueError("Unsupported aggregation.")
             if label in labels:
                 raise ValueError(f"Field selected twice: {label}.")
             labels.add(label)
-            expressions.append(f"{expression} AS {_identifier(label)}")
+            expressions.append(expression.as_(label, quoted=True))
         return _OutputCompilation(expressions, grouping, labels, aggregated, warnings, repetition_diagnostics)
 
-    def compile_joins(self, nodes: set[str], names: dict[str, str], join_kind: str) -> tuple[list[str], list[str]]:
-        result, warnings = [], []
+    @staticmethod
+    def equality(edge: dict, names: dict):
+        return exp.EQ(
+            this=exp.column(edge["sourceColumn"], table=names[edge["source"]], quoted=True),
+            expression=exp.column(edge["targetColumn"], table=names[edge["target"]], quoted=True),
+        )
+
+    def compile_joins(self, query: exp.Select) -> list[str]:
+        warnings, names = [], self.plan.aliases
         for node in self.plan.parents:
-            if node == self.validated.root or node not in nodes:
+            if node == self.validated.root or node not in self.plan.outer:
                 continue
             previous, key = self.plan.parents[node]
             edge = self.model.edges[key]
@@ -946,25 +905,20 @@ class _PreviewCompiler:
                 for mapping in mappings:
                     column, target_column = mapping["source"], mapping["target"]
                     details = self.model.column_details[self.model.nodes[previous]["table"]][target_column]
-                    # Ordinary equality permits PostgreSQL hash/merge joins for
-                    # nonnullable owner keys. Nullable groups need NULL matching.
-                    operator = "=" if connection or details.get("nullable") is False else "IS NOT DISTINCT FROM"
-                    equalities.append(
-                        f"{names[node]}.{_identifier(column)} {operator} "
-                        f"{names[previous]}.{_identifier(target_column)}"
-                    )
-                result.append(f"{join_kind} JOIN {self.relation(node)} AS {names[node]} ON " + " AND ".join(equalities))
-                continue
-            result.append(
-                f"{join_kind} JOIN {self.relation(node)} AS {names[node]} ON "
-                f"{names[edge['source']]}.{_identifier(edge['sourceColumn'])} = "
-                f"{names[edge['target']]}.{_identifier(edge['targetColumn'])}"
-            )
-            if join_kind == "LEFT" and (previous == edge["target"] or edge.get("kind") == "logical"):
-                warnings.append(f"Joining {previous} to {node} can repeat {previous} rows and multiply totals.")
-        return result, warnings
+                    operator = exp.EQ if connection or details.nullable is False else exp.NullSafeEQ
+                    equalities.append(operator(
+                        this=exp.column(column, table=names[node], quoted=True),
+                        expression=exp.column(target_column, table=names[previous], quoted=True),
+                    ))
+                condition = exp.and_(*equalities)
+            else:
+                condition = self.equality(edge, names)
+                if previous == edge["target"] or edge.get("kind") == "logical":
+                    warnings.append(f"Joining {previous} to {node} can repeat {previous} rows and multiply totals.")
+            query.join(self.relation(node, names[node]), on=condition, join_type="LEFT", copy=False)
+        return warnings
 
-    def compile_existence_predicates(self) -> list[str]:
+    def compile_existence_predicates(self) -> list[exp.Expression]:
         where = [self.compile_predicate(item, self.plan.aliases) for item in self.validated.row_filters]
         for index, (mode, items) in enumerate(self.plan.existence):
             nodes = _path_nodes(
@@ -996,48 +950,38 @@ class _PreviewCompiler:
             # a semi/anti join. An outer reference in JOIN ON prevents that rewrite
             # and can force a separate subtree traversal for every outer row.
             local_nodes = nodes if mode == "required" else nodes - {self.validated.root}
-            body, correlations = ["SELECT 1"], []
+            body = exp.select(exp.Literal.number(1))
+            correlations: list[exp.Expression] = []
             for node in self.plan.parents:
                 if node not in local_nodes:
                     continue
                 previous, edge_id = self.plan.parents[node]
-                edge = self.model.edges[edge_id]
-                equality = (
-                    f"{names[edge['source']]}.{_identifier(edge['sourceColumn'])} = "
-                    f"{names[edge['target']]}.{_identifier(edge['targetColumn'])}"
-                )
-                source = f"{self.relation(node)} AS {names[node]}"
+                equality = self.equality(self.model.edges[edge_id], names)
+                source = self.relation(node, names[node])
                 if previous in local_nodes:
-                    body.append(f"INNER JOIN {source} ON {equality}")
+                    body.join(source, on=equality, join_type="INNER", copy=False)
                 else:
-                    body.append(("FROM " if len(body) == 1 else "CROSS JOIN ") + source)
+                    if not correlations:
+                        body.from_(source, copy=False)
+                    else:
+                        body.join(source, join_type="CROSS", copy=False)
                     correlations.append(equality)
-            body.append("WHERE " + " AND ".join([
-                *correlations,
-                *(self.compile_predicate(item, names) for item in items),
-            ]))
-            where.append(("NOT " if mode == "not_exists" else "") + "EXISTS (\n  " + "\n  ".join(body) + "\n)")
+            body.where(*correlations, *(self.compile_predicate(item, names) for item in items), copy=False)
+            exists = exp.Exists(this=body)
+            where.append(exp.not_(exists) if mode == "not_exists" else exists)
         return where
 
-    def finalize_response(
-        self,
-        output: _OutputCompilation,
-        from_relation: str,
-        join_clauses: list[str],
-        join_warnings: list[str],
-        where: list[str],
-    ) -> dict:
-        lines = [
-            "SELECT\n  " + ",\n  ".join(output.expressions),
-            f"FROM {from_relation} AS t0",
-            *join_clauses,
-        ]
+    def compile(self) -> GeneratedQuery:
+        output = self.compile_outputs()
+        where = self.compile_existence_predicates()
+        query = exp.select(*output.expressions).from_(self.relation(self.validated.root, "t0"))
+        join_warnings = self.compile_joins(query)
         if where:
-            lines.append("WHERE " + "\n  AND ".join(where))
+            query.where(*where, copy=False)
         if output.aggregated and output.grouping:
-            lines.append("GROUP BY " + ", ".join(output.grouping))
+            query.group_by(*output.grouping, copy=False)
         if self.bounded:
-            lines.append(f"LIMIT {self.validated.limit}")
+            query.limit(exp.Literal.number(self.validated.limit), copy=False)
         warnings = [*output.warnings, *join_warnings]
         if any(item["table"] != self.validated.root for item in self.validated.row_filters):
             warnings.append("Filters apply to joined results; a filter on a related table may remove unmatched root rows.")
@@ -1067,8 +1011,7 @@ class _PreviewCompiler:
             required_nodes.extend(plan["requiredNodes"])
             active_scopes.extend(plan["activeScopes"])
             parameter_values.update(plan["parameterValues"])
-        return {
-            "sql": "\n".join(lines) + ";",
+        return GeneratedQuery(query, self.model.dialect, self.parameters, {
             "outerNodes": [node for node in self.plan.parents if node in self.plan.outer],
             "usedRelationships": list(dict.fromkeys(used_relationships)),
             "requiredNodes": list(dict.fromkeys(required_nodes)),
@@ -1077,30 +1020,4 @@ class _PreviewCompiler:
             "warnings": warnings,
             "repetitionDiagnostics": output.repetition_diagnostics,
             "grain": grain,
-        }
-
-    def compile(self) -> dict:
-        """Emit output expressions, filters, joins, and response diagnostics in order."""
-        output = self.compile_outputs()
-        where = self.compile_existence_predicates()
-        from_relation = self.relation(self.validated.root)
-        join_clauses, join_warnings = self.compile_joins(self.plan.outer, self.plan.aliases, "LEFT")
-        return self.finalize_response(output, from_relation, join_clauses, join_warnings, where)
-
-
-def compile_preview(
-    catalog: dict,
-    request: dict,
-    *,
-    _outputs=None,
-    _output_labels=None,
-    _bounded=True,
-    _today=None,
-    _participation_fields=None,
-    _scope_outer_nodes: Collection[str] | None = None,
-) -> dict:
-    """Validate, plan participation, then compile a bounded semantic preview."""
-    return PreparedPreview(catalog, request).compile(
-        request, outputs=_outputs, output_labels=_output_labels, bounded=_bounded,
-        today=_today, participation_fields=_participation_fields, scope_outer_nodes=_scope_outer_nodes,
-    )
+        })

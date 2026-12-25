@@ -15,8 +15,10 @@ from typing import Literal
 from pydantic import Field
 
 from schemii.common.api.models import ApiModel
-from schemii.common.sqlite.policy import Row, Scalar as SQLiteValue, _LIMITS, size
-from schemii.common.sqlite.reader import ReadResult, SnapshotReadError, _MAX_ROWS
+from schemii.common.backends.files import (
+    MAX_COLUMNS, MAX_ROWS, MAX_VALUE, Scalar as SQLiteValue, SnapshotReadError, size,
+)
+from schemii.common.backends.results import QueryResult, Row
 
 PAGE_LIMIT = 100
 CSV_LIMIT = 4 * 1024 * 1024
@@ -55,7 +57,7 @@ class _CSV(bytes):
 
 def _validate(value: SQLiteValue) -> None:
     try:
-        if size(value) > _LIMITS["LENGTH"]:
+        if size(value) > MAX_VALUE:
             raise SnapshotReadError("snapshot_limit")
     except UnicodeError:
         raise SnapshotReadError("snapshot_invalid") from None
@@ -63,23 +65,24 @@ def _validate(value: SQLiteValue) -> None:
         raise SnapshotReadError("snapshot_invalid")
 
 
-def _columns(result: ReadResult, check: _Check) -> tuple[str, ...]:
+def _columns(result: QueryResult, check: _Check) -> tuple[str, ...]:
     check()
     if (
-        type(result) is not ReadResult
+        type(result) is not QueryResult
         or type(result.rows) is not tuple
         or type(result.columns) is not tuple
         or not result.columns
     ):
         raise SnapshotReadError("snapshot_invalid")
-    if len(result.rows) > _MAX_ROWS or len(result.columns) > _LIMITS["COLUMN"]:
+    if len(result.rows) > MAX_ROWS or len(result.columns) > MAX_COLUMNS:
         raise SnapshotReadError("snapshot_limit")
-    for name in result.columns:
+    names = tuple(column.name for column in result.columns)
+    for name in names:
         check()
         if type(name) is not str:
             raise SnapshotReadError("snapshot_invalid")
         _validate(name)
-    return result.columns
+    return names
 
 
 def _values(row: Row, width: int, check: _Check) -> Iterator[SQLiteValue]:
@@ -87,6 +90,8 @@ def _values(row: Row, width: int, check: _Check) -> Iterator[SQLiteValue]:
         raise SnapshotReadError("snapshot_invalid")
     for value in row:
         check()
+        if value is not None and not isinstance(value, (str, bytes, int, float)):
+            raise SnapshotReadError("snapshot_denied")
         _validate(value)
         yield value
 
@@ -117,7 +122,7 @@ def _cell(value: SQLiteValue) -> _Payload:
 
 
 def format_rows(
-    result: ReadResult, *, check: _Check, offset: int = 0, limit: int = PAGE_LIMIT
+    result: QueryResult, *, check: _Check, offset: int = 0, limit: int = PAGE_LIMIT
 ) -> list[list[_Payload]]:
     """Serialize already-windowed rows or a slice of a retained snapshot."""
     columns = _columns(result, check)
@@ -138,13 +143,13 @@ def format_rows(
 
 
 def format_page(
-    result: ReadResult, *, offset: int, limit: int, check: _Check
+    result: QueryResult, *, offset: int, limit: int, check: _Check
 ) -> dict[str, object]:
     """Return a positional JSON page. Counts and has_more cover retained rows only."""
     rows = format_rows(result, check=check, offset=offset, limit=limit)
     total = len(result.rows)
     return _Payload(
-        columns=list(result.columns),
+        columns=[column.name for column in result.columns],
         rows=rows,
         offset=offset,
         limit=limit,
@@ -192,7 +197,7 @@ class _Buffer:
 
 
 def format_csv(
-    result: ReadResult, *, check: _Check, max_bytes: int = CSV_LIMIT
+    result: QueryResult, *, check: _Check, max_bytes: int = CSV_LIMIT
 ) -> bytes:
     r"""Encode all retained rows or raise. UTF-8, comma, CRLF, all fields quoted.
 

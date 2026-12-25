@@ -280,7 +280,8 @@ _DECISION = """
     )
     SELECT flags.*,
            g.*, c.role_id IS NOT NULL AS connected,
-           d.revision AS dashboard_revision, m.id AS model_id, m.database AS model_database,
+           d.revision AS dashboard_revision, m.id AS model_id, m.revision AS model_revision,
+           m.database AS model_database,
            to_jsonb(p) AS profile, to_jsonb(source) AS source
            {opening_columns}
     FROM metadata.auth_accounts a

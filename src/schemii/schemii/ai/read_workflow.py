@@ -10,7 +10,7 @@ from schemii.common.ai.pi import PiError, PiReply
 from schemii.common.ai.targets import fingerprint
 from schemii.common.ai.context import bounded_tool_receipt, compact_tool_context, context_size, final_response_system, final_response_messages
 from schemii.common.ai.limits import record_ai_limit
-from schemii.schemii.ai.action_policy import ActionReference, REVIEWED_ACTIONS, operation_receipt, requires_approval, restore_sources, source_evidence
+from schemii.schemii.ai.action_policy import ActionReference, REVIEWED_ACTIONS, historical_operation, operation_receipt, requires_approval, restore_sources, source_evidence
 from schemii.schemii.ai.app_actions import INVENTORIES, InventoryBinding
 from schemii.schemii.ai.source_decision import DIRECT_OPERATIONS, LiveSource
 from schemii.schemii.ai.repository import AiNotFoundError
@@ -121,7 +121,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
             result = service._read_tool_result(owner, chat.id, name, arguments, turn.id, expected=primary, sources=sources)
             sources.add(LiveSource(fingerprint(primary), name))
         elif name == "schemii_raw_results":
-            result = service._read_tool_result(owner, chat.id, name, arguments, turn.id, sources=sources)
+            result = service._read_tool_result(owner, chat.id, name, arguments, turn.id, expected=primary, sources=sources)
         else:
             result = service._read_tool_result(owner, chat.id, name, arguments, turn.id)
         return observe(result)
@@ -191,6 +191,8 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                     if allowed(targets=reviewed_bindings):
                         sources.update(reviewed_bindings)
                         action = saved
+                        if kind == "app_action":
+                            operation = historical_operation(operation, app_action=saved["operation"])
                         delivery_checks.append(allowed)
             if operation and action is None:
                 return None, operation_context(operation, status_only=True)
@@ -401,10 +403,13 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                                 grouped_design = {"summary": "Apply related schema changes as one batch",
                                                   "action": {"type": "batch", "actions": actions}}
                             arguments = grouped_design
-                        proposal = service._save_tool_proposal(owner, chat, turn.id, name, arguments, sources=request_sources)
+                        # App actions may explicitly select a different destination.
+                        expected = None if name == "schemii_app_action" else primary
+                        proposal = service._save_tool_proposal(owner, chat, turn.id, name, arguments,
+                                                              expected=expected, sources=request_sources)
                         call_ref["proposalId"] = proposal.id
                         action = repository.proposal_action(owner, chat.id, proposal.id)
-                        if requires_approval(chat.capabilities, proposal.action_type, action):
+                        if requires_approval(chat.capabilities, proposal.action_type, action, primary):
                             pending.append(proposal.id)
                             result = {"proposalId": proposal.id, "status": "waiting_approval",
                                       "actionType": proposal.action_type, "approvalRequired": True,

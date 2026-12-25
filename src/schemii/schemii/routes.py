@@ -8,7 +8,6 @@ from .console.routes import router as console_router
 from .console.snapshot_routes import router as snapshot_reads_router
 from .console.working_routes import router as working_router
 from .designs.routes import router as designs_router
-from .designs.sqlite_routes import router as sqlite_designs_router
 from .migrations.routes import router as migrations_router
 from .workspaces.routes import (
     legacy_database_browser_router,
@@ -21,7 +20,6 @@ from .workspaces.snapshot_routes import router as snapshot_workspaces_router
 router = APIRouter(prefix="/api/v1/schemii", tags=["schemii"])
 router.include_router(workspaces_router)
 router.include_router(snapshot_workspaces_router)
-router.include_router(sqlite_designs_router)
 router.include_router(snapshot_reads_router)
 router.include_router(working_router)
 router.include_router(designs_router)

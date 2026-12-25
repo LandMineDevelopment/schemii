@@ -5,50 +5,34 @@ from __future__ import annotations
 from contextlib import closing
 from enum import Enum, auto
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+
+from schemii.common.backends.files import (
+    MAX_COLUMNS,
+    MAX_VALUE,
+    Row,
+    SnapshotReadError,
+    size,
+)
 
 if TYPE_CHECKING:
     import sqlite3
 
 
-class SnapshotReadError(RuntimeError):
-    """Only fixed diagnostics cross the worker boundary."""
-
-    _MESSAGES = {
-        "sqlite_unavailable": "SQLite read controls are unavailable.",
-        "snapshot_unavailable": "The snapshot is unavailable.",
-        "snapshot_invalid": "The snapshot could not be read.",
-        "snapshot_stale": "The snapshot binding changed. Reload the connection.",
-        "snapshot_denied": "This read is not allowed.",
-        "snapshot_busy": "The snapshot is busy. Try again later.",
-        "snapshot_limit": "The snapshot read exceeded a limit.",
-        "snapshot_cancelled": "The snapshot read was cancelled.",
-        "snapshot_timeout": "The snapshot read timed out.",
-    }
-
-    def __init__(self, code: str) -> None:
-        self.code = code
-        super().__init__(self._MESSAGES[code])
-
-
 class Scope(Enum):
     PROBE = auto()
-    CATALOG = auto()
     INSPECT = auto()
     READ = auto()
     PREVIEW = auto()
     UPDATE = auto()
 
 
-Scalar = str | bytes | float | int | None
-Row = tuple[Scalar, ...]
 _MAX_SQL = 8192
-_MAX_VALUE = 64 * 1024
 _MAX_BINDS = 64
 _LIMITS = {
     "SQL_LENGTH": _MAX_SQL + len("EXPLAIN "),
-    "LENGTH": _MAX_VALUE,
-    "COLUMN": 64,
+    "LENGTH": MAX_VALUE,
+    "COLUMN": MAX_COLUMNS,
     "EXPR_DEPTH": 32,
     "COMPOUND_SELECT": 4,
     "VDBE_OP": 2048,
@@ -61,7 +45,6 @@ _LIMITS = {
 }
 _FUNCTIONS = {
     Scope.PROBE: {"sqlite_version"},
-    Scope.CATALOG: {"glob"},
     Scope.INSPECT: set(),
     Scope.PREVIEW: set(),
     Scope.UPDATE: set(),
@@ -87,30 +70,33 @@ _FUNCTIONS = {
 }
 
 
-def size(value: Scalar) -> int:
-    if type(value) is str:
-        if len(value) > _MAX_VALUE:
-            raise SnapshotReadError("snapshot_limit")
-        return len(value.encode("utf-8"))
-    if type(value) is bytes:
-        return len(value)
-    if value is None or type(value) in (int, float):
-        return 8
-    # Never invoke adaptation hooks supplied by a caller.
-    raise SnapshotReadError("snapshot_denied")
-
-
-def validate_read(sql: str, parameters: Row) -> None:
+def validate_read(sql: str, parameters: tuple[object, ...]) -> Row:
     if type(sql) is not str or type(parameters) is not tuple:
         raise SnapshotReadError("snapshot_denied")
-    if len(sql) > _MAX_SQL or len(sql.encode("utf-8")) > _MAX_SQL:
-        raise SnapshotReadError("snapshot_limit")
+    try:
+        if len(sql) > _MAX_SQL or size(sql) > _MAX_SQL:
+            raise SnapshotReadError("snapshot_limit")
+        if len(parameters) > _MAX_BINDS or sum(map(size, parameters)) > MAX_VALUE:
+            raise SnapshotReadError("snapshot_limit")
+    except UnicodeError:
+        raise SnapshotReadError("snapshot_denied") from None
     # SQLite's single-statement execute rejects trailing statements. Restrict
     # the entry point too, including EXPLAIN and commands with no authorizer event.
     if "\0" in sql or not re.match(r"\s*select\b", sql, re.ASCII | re.IGNORECASE):
         raise SnapshotReadError("snapshot_denied")
-    if len(parameters) > _MAX_BINDS or sum(map(size, parameters)) > _MAX_VALUE:
-        raise SnapshotReadError("snapshot_limit")
+    if ";" in sql:
+        import sqlite3
+
+        # SQLite recognizes quoted semicolons and comments. A completed
+        # statement may be followed only by whitespace or another comment.
+        for end in (m.end() for m in re.finditer(";", sql)):
+            if sqlite3.complete_statement(sql[:end]):
+                tail = re.sub(r"--[^\n]*|/\*.*?(?:\*/|\Z)", "", sql[end:], flags=re.S)
+                if tail.strip():
+                    raise SnapshotReadError("snapshot_denied")
+                break
+    # size() admits only literal SQLite storage classes, never adaptation hooks.
+    return cast(Row, parameters)
 
 
 def install(
@@ -195,13 +181,6 @@ def install(
             ):
                 return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_READ and name:
-            if (
-                scope is Scope.CATALOG
-                and database == "main"
-                and name == "sqlite_master"
-                and detail in ("type", "name")
-            ):
-                return sqlite3.SQLITE_OK
             # COUNT(*) may report no database and an empty column name.
             if (
                 scope in (Scope.READ, Scope.PREVIEW, Scope.UPDATE)

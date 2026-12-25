@@ -1,0 +1,81 @@
+"""The only SQLite runtime and offline dialect registration entry points."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import partial
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.files import SnapshotError, WorkingError
+from schemii.common.backends.registry import Registration
+
+from . import writable
+from .adapter import SQLiteAdapter
+from .dialect import SQLiteDialect
+from .snapshots import SnapshotRegistry
+from .storage import SnapshotFiles, WorkingFiles
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
+
+    from schemii.common.admin_config import AdminConfig
+    from schemii.common.connections.operations import OperationScope
+
+
+MANAGED_FILE_VERSIONS: tuple[int, ...] = ()
+SNAPSHOT_MOUNT = Path("/run/schemii/snapshots")
+
+
+def dialect(version: int) -> SQLiteDialect:
+    if type(version) is not int or version != 1:
+        raise BackendUnavailableError()
+    return SQLiteDialect()
+
+
+@contextmanager
+def _open(
+    files: SnapshotFiles | WorkingFiles, target: BaseModel, scope: OperationScope
+) -> Iterator[SQLiteAdapter]:
+    adapter = SQLiteAdapter(files._target(target), files, scope)
+    adapter._confirm()
+    try:
+        yield adapter
+        adapter._confirm()
+    except Exception:
+        if adapter._committed:
+            # A guard, close or delivery failure cannot turn a commit into a rollback.
+            raise WorkingError("working_uncertain") from None
+        raise
+
+
+def _registration(
+    policy: type[SnapshotFiles] | type[WorkingFiles],
+    files: SnapshotFiles | WorkingFiles | None,
+) -> Registration:
+    return Registration(
+        backend="sqlite",
+        profile_type=policy.profile_type,
+        resolved_type=policy.resolved_type,
+        profile_version=1,
+        operations=policy.operations,
+        identity_for=policy.identity_for,
+        open=partial(_open, files) if files is not None else None,
+        files=files,
+    )
+
+
+def register(config: AdminConfig) -> tuple[Registration, ...]:
+    # The launcher alone selects these fixed mounts. Saved identity and offline
+    # design support survive when either live mode is disabled.
+    root = os.getenv("SCHEMII_SQLITE_SNAPSHOT_ROOT")
+    snapshots = None
+    if root:
+        if root != str(SNAPSHOT_MOUNT):
+            raise SnapshotError("snapshot_unavailable")
+        snapshots = SnapshotFiles(SnapshotRegistry(SNAPSHOT_MOUNT))
+    working = WorkingFiles() if writable.enabled() else None
+    return _registration(SnapshotFiles, snapshots), _registration(WorkingFiles, working)

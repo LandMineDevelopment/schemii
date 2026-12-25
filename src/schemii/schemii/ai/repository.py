@@ -142,7 +142,7 @@ class AiRepository(Protocol):
     def claim_proposal(self, owner_id: str, chat_id: str, proposal_id: str, revision: int, digest: str, now: datetime) -> tuple[SchemiiProposal, dict[str, Any]]: ...
     def dismiss_proposal(self, owner_id: str, chat_id: str, proposal_id: str) -> SchemiiProposal: ...
     def create_operation(self, owner_id: str, chat_id: str, proposal_id: str, kind: str) -> SchemiiAiOperation: ...
-    def begin_operation(self, owner_id: str, chat_id: str, proposal_id: str, proposal_revision: int, digest: str, chat_revision: int, capability: str, now: datetime, *, required_actions=None) -> tuple[SchemiiAiOperation, SchemiiProposal, dict[str, Any]]: ...
+    def begin_operation(self, owner_id: str, chat_id: str, proposal_id: str, proposal_revision: int, digest: str, chat_revision: int, capability: str, now: datetime, *, required_actions) -> tuple[SchemiiAiOperation, SchemiiProposal, dict[str, Any]]: ...
     def finish_operation(self, owner_id: str, chat_id: str, operation_id: str, *, status: str, resource_kind: str | None = None, resource_id: str | None = None, result_summary: dict[str, Any] | None = None, error_code: str | None = None, error_message: str | None = None) -> SchemiiAiOperation: ...
     def get_operation(self, owner_id: str, chat_id: str, operation_id: str) -> SchemiiAiOperation: ...
     def list_operations(self, owner_id: str, chat_id: str) -> list[SchemiiAiOperation]: ...
@@ -601,7 +601,7 @@ class InMemoryAiRepository:
         with self._lock: self._operations[operation.id] = (owner_id, operation)
         return operation
 
-    def begin_operation(self, owner_id, chat_id, proposal_id, proposal_revision, digest, chat_revision, capability, now, *, required_actions=None):
+    def begin_operation(self, owner_id, chat_id, proposal_id, proposal_revision, digest, chat_revision, capability, now, *, required_actions):
         with self._lock:
             chat = self.get_chat(owner_id, chat_id)
             if chat.revision != chat_revision:
@@ -610,11 +610,8 @@ class InMemoryAiRepository:
                 raise AiConflictError(
                     f"This proposal requires the {capability.replace('_', ' ')} permission"
                 )
-            from .action_policy import action_modes, required_action_ids
-            pending = self.get_proposal(owner_id, chat_id, proposal_id)
-            pending_action = self._proposals[proposal_id][2]
-            required = required_actions if required_actions is not None else required_action_ids(pending.action_type, pending_action)
-            if any(action_modes(chat.capabilities).get(key, "disabled") == "disabled" for key in required):
+            from .action_policy import action_modes
+            if any(action_modes(chat.capabilities).get(key, "disabled") == "disabled" for key in required_actions):
                 raise AiConflictError("A required action permission is disabled; review Assistant permissions")
             proposal, action = self.claim_proposal(
                 owner_id, chat_id, proposal_id, proposal_revision, digest, now
@@ -1237,7 +1234,7 @@ class PostgresAiRepository:
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute("INSERT INTO schemii.ai_operations (id,proposal_id,chat_id,owner_id,kind,status) VALUES (%s,%s,%s,%s,%s,'running') RETURNING *",(operation_id,proposal_id,chat_id,owner_id,kind)); return self._operation(cursor.fetchone())
 
-    def begin_operation(self, owner_id, chat_id, proposal_id, proposal_revision, digest, chat_revision, capability, now, *, required_actions=None):
+    def begin_operation(self, owner_id, chat_id, proposal_id, proposal_revision, digest, chat_revision, capability, now, *, required_actions):
         operation_id = f"aop_{secrets.token_hex(16)}"
         field = AiCapabilities.model_fields.get(capability)
         capability_key = field.serialization_alias or field.alias if field else None
@@ -1280,10 +1277,9 @@ class PostgresAiRepository:
                 raise AiConflictError(
                     "Proposal changed, expired, was already used, or its required permission is no longer enabled"
                 )
-            from .action_policy import action_modes, required_action_ids
-            required = required_actions if required_actions is not None else required_action_ids(proposal_row["action_type"], _action_payload(proposal_row["action"]))
+            from .action_policy import action_modes
             modes = action_modes(AiCapabilities.model_validate(chat["capabilities"]))
-            if any(modes.get(key, "disabled") == "disabled" for key in required):
+            if any(modes.get(key, "disabled") == "disabled" for key in required_actions):
                 raise AiConflictError("A required action permission is disabled; review Assistant permissions")
             cursor.execute(
                 "INSERT INTO schemii.ai_operations (id,proposal_id,chat_id,owner_id,kind,status) VALUES (%s,%s,%s,%s,%s,'running') RETURNING *",

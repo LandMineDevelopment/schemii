@@ -21,25 +21,21 @@ from typing import (
 
 from pydantic import TypeAdapter
 
-from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends import BackendUnavailableError, registry
+from schemii.common.backends.design import SchemiiDesignContent, authored_content_document, design_fingerprint
+from schemii.common.backends.schema import SchemaModel
 from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import ConnectionNotFoundError, WriteCancelledError, WriteCheck
-from schemii.common.postgres.models import PostgresCatalog
 from schemii.schemii.ai.source_decision import ApprovedSource
 from schemii.schemii.designs.history_retention import prune_postgres_history
-from schemii.schemii.designs.models import (
-    SchemiiDesignContent,
-    SchemiiDesignReplace,
-)
+from schemii.schemii.designs.models import SchemiiDesignReplace
 from schemii.schemii.designs.store import (
     DesignConflictError,
     DesignRepository,
     InMemoryDesignRepository,
-    authored_content_document,
-    design_fingerprint,
     design_object_ids,
 )
 from schemii.schemii.workspaces.store import WorkspaceImportBaseline
@@ -122,7 +118,7 @@ class BaselineRecord:
     namespace: str
     design_revision: int
     content: SchemiiDesignContent
-    catalog: PostgresCatalog
+    catalog: SchemaModel
     complete: bool
     issues: list[dict[str, Any]]
     source: str
@@ -137,7 +133,7 @@ class PlanAuthority:
     desired_content: SchemiiDesignContent
     merged_content: SchemiiDesignContent
     live_content: SchemiiDesignContent
-    live_catalog: PostgresCatalog
+    live_catalog: SchemaModel
     allow_destructive: bool
     connection_id: str
     connection_revision: int
@@ -311,7 +307,7 @@ class MigrationRepository(Protocol):
         namespace: str,
         design_revision: int,
         content: SchemiiDesignContent,
-        catalog: PostgresCatalog,
+        catalog: SchemaModel,
         complete: bool,
         issues: list[dict[str, Any]],
         source: str,
@@ -2063,7 +2059,7 @@ class PostgresMigrationRepository:
                 design_fingerprint(values["content"]),
                 self._json_dump(authored_content_document(values["content"])),
                 values["catalog"].fingerprint,
-                self._json_dump(values["catalog"].model_dump(mode="json")),
+                registry.dialect(values["catalog"].engine, values["catalog"].version).dump_schema(values["catalog"]),
                 values["complete"],
                 self._json_dump(values["issues"]),
                 values["source"],
@@ -2092,7 +2088,9 @@ class PostgresMigrationRepository:
             "desiredContent": authored_content_document(authority.desired_content),
             "mergedContent": authored_content_document(authority.merged_content),
             "liveContent": authored_content_document(authority.live_content),
-            "liveCatalog": authority.live_catalog.model_dump(mode="json"),
+            "liveCatalog": json.loads(registry.dialect(
+                authority.live_catalog.engine, authority.live_catalog.version,
+            ).dump_schema(authority.live_catalog)),
             "allowDestructive": authority.allow_destructive,
             "connectionId": authority.connection_id,
             "connectionOwnerId": authority.connection_owner_id,
@@ -2105,6 +2103,7 @@ class PostgresMigrationRepository:
         }
 
     def _baseline(self, row: dict[str, Any]) -> BaselineRecord:
+        document = self._json_load(row["design_content"])
         return BaselineRecord(
             id=row["id"], owner_id=row["owner_id"], workspace_id=row["workspace_id"],
             revision=row["revision"], predecessor_id=row["predecessor_id"],
@@ -2112,8 +2111,8 @@ class PostgresMigrationRepository:
             connection_owner_id=row.get("connection_owner_id") or row["owner_id"],
             database=row["database_name"], namespace=row["namespace"],
             design_revision=row["design_revision"],
-            content=SchemiiDesignContent.model_validate(self._json_load(row["design_content"])),
-            catalog=PostgresCatalog.model_validate_json(
+            content=SchemiiDesignContent.model_validate(document),
+            catalog=registry.design_dialect(document).load_schema(
                 self._json_dump(self._json_load(row["catalog"]))
             ),
             complete=row["complete"], issues=self._json_load(row["issues"]), source=row["source"],
@@ -2132,7 +2131,7 @@ class PostgresMigrationRepository:
                 desired_content=SchemiiDesignContent.model_validate(authority["desiredContent"]),
                 merged_content=SchemiiDesignContent.model_validate(authority["mergedContent"]),
                 live_content=SchemiiDesignContent.model_validate(authority["liveContent"]),
-                live_catalog=PostgresCatalog.model_validate_json(
+                live_catalog=registry.design_dialect(authority["liveContent"]).load_schema(
                     self._json_dump(authority["liveCatalog"])
                 ),
                 allow_destructive=authority["allowDestructive"],

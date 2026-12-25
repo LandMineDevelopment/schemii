@@ -8,7 +8,19 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends import BackendUnavailableError, registry
+from schemii.common.backends.ddl import DDLDialect, DDLSession
+from schemii.common.backends.design import SchemiiDesignContent, design_fingerprint
+from schemii.common.backends.errors import (
+    CommitUncertainError,
+    ConnectionCapacityError,
+    GatewayError,
+    MigrationExecutionError,
+    MigrationPreconditionError,
+    MigrationStaleError,
+    TransactionStatusError,
+)
+from schemii.common.backends.schema import SchemaModel
 from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
@@ -18,18 +30,8 @@ from schemii.common.metadata.limit_events import (
     LimitEventRecorder,
     new_limit_event,
 )
-from schemii.common.postgres import PostgresGateway
-from schemii.common.postgres.errors import (
-    PostgresCommitUncertainError,
-    PostgresConnectionCapacityError,
-    PostgresGatewayError,
-    PostgresMigrationExecutionError,
-    PostgresMigrationPreconditionError,
-    PostgresMigrationStaleError,
-)
-from schemii.common.postgres.models import PostgresCatalog
 from schemii.schemii.ai.source_decision import ApprovedSource, check_approved_sources
-from schemii.schemii.designs.models import SchemiiDesignContent, SchemiiDesignReplace
+from schemii.schemii.designs.models import SchemiiDesignReplace
 from schemii.schemii.designs.store import (
     DesignConflictError,
     DesignRepository,
@@ -52,13 +54,8 @@ from .models import (
     MigrationExecutionStatus,
     MigrationReconciliationRequest,
 )
-from .planner import (
-    compile_migration_steps,
-    content_fingerprint,
-    new_baseline_content,
-    physical_column_order_mismatches,
-    preserve_column_display_order,
-)
+from .planner import catalog_design, preserve_column_display_order
+from .review import reviewed_ddl
 from .repository import (
     BaselineRecord,
     ExecutionRecord,
@@ -112,7 +109,7 @@ def check_plan_target(
     identity = binding.identity
     if (
         binding.product != "schemii"
-        or identity.resource.backend != "postgresql"
+        or identity.resource.backend != authority.live_catalog.engine
         or identity.owner_id != (authority.connection_owner_id or record.owner_id)
         or identity.revision != authority.connection_revision
         or authority.live_catalog.database != authority.database
@@ -120,10 +117,8 @@ def check_plan_target(
     ):
         raise TargetChangedError()
     if authority.target_binding is None:
-        # Only unversioned PostgreSQL resources were representable before bindings.
-        # Their immutable owner/profile + revision guards also pin host and role.
-        resource = identity.resource
-        if resource.generation is not None or len(resource.parts) != 3 or resource.parts[2] != authority.database:
+        dialect = registry.dialect(authority.live_catalog.engine, authority.live_catalog.version)
+        if not isinstance(dialect, DDLDialect) or not dialect.matches_legacy_target(identity, authority.database):
             raise TargetChangedError()
     return binding
 
@@ -157,7 +152,6 @@ class MigrationExecutionCoordinator:
         *,
         repository: MigrationRepository,
         connection_access: ProductConnectionAccess,
-        postgres: PostgresGateway,
         workspaces: WorkspaceRepository,
         designs: DesignRepository,
         lease_ttl: timedelta = timedelta(minutes=2),
@@ -168,7 +162,6 @@ class MigrationExecutionCoordinator:
             raise ValueError("migration execution lease TTL must be positive")
         self._repository = repository
         self._connections = connection_access
-        self._postgres = postgres
         self._workspaces = workspaces
         self._designs = designs
         self._lease_ttl = lease_ttl
@@ -350,7 +343,7 @@ class MigrationExecutionCoordinator:
             "reconciliation_required",
         }:
             return execution
-        if not execution.transaction_id:
+        if execution.status == "reserved" and not execution.transaction_id:
             # Cancelling queued work still requires approval after the receipt
             # lock. Known transaction outcomes must always be recorded.
             return self._transition_execution(
@@ -414,15 +407,6 @@ class MigrationExecutionCoordinator:
                 },
             )
 
-        executor = getattr(self._postgres, "execute_migration", None)
-        if not callable(executor):
-            return self._fail_before_apply(
-                execution_record,
-                "postgres_migration_execution_unavailable",
-                "The configured PostgreSQL gateway does not support migrations",
-                status=503,
-            )
-
         # Resolve the reviewed IDs against the pre-migration catalog. Never
         # infer lock targets from SQL text or silently skip a missing target.
         rebuild_ids = frozenset(record.authority.rebuild_table_ids)
@@ -474,56 +458,47 @@ class MigrationExecutionCoordinator:
             # Both the target writer locks and the durable receipt can wait.
             authorize()
 
-        def on_intended(catalog: Any) -> None:
+        def on_intended(catalog: SchemaModel) -> None:
             nonlocal execution_record
-            inspected_candidate, issues, complete = new_baseline_content(
-                catalog,
-                record.authority.merged_content,
-            )
-            physical_order_mismatches = physical_column_order_mismatches(
-                inspected_candidate,
-                record.authority.merged_content,
-                rebuild_ids,
-            )
-            candidate = preserve_column_display_order(
-                inspected_candidate,
-                record.authority.merged_content,
-            )
-            remaining, blockers = compile_migration_steps(
-                record.authority.namespace,
-                candidate,
-                record.authority.merged_content,
-            )
+            if (
+                catalog.identity != binding.identity
+                or catalog.database != record.authority.database
+                or catalog.namespace != record.authority.namespace
+            ):
+                raise TargetChangedError()
+            inspected_candidate, issues, complete = catalog_design(catalog, ddl.desired)
+            comparison = dialect.compare_ddl(ddl, inspected_candidate)
+            candidate = preserve_column_display_order(inspected_candidate, ddl.desired)
             if (
                 not complete
                 or issues
-                or remaining
-                or blockers
-                or physical_order_mismatches
+                or comparison.remaining_step_count
+                or comparison.blockers
+                or comparison.physical_order_mismatches
             ):
                 raise MigrationServiceError(
                     409,
                     "migration_result_mismatch",
                     "PostgreSQL did not produce the complete reviewed schema; the transaction was rolled back",
                     details={
-                        "remainingStepCount": len(remaining),
+                        "remainingStepCount": comparison.remaining_step_count,
                         "issues": [
                             item.model_dump(mode="json", by_alias=True)
                             for item in issues
                         ],
                         "blockers": [
                             item.model_dump(mode="json", by_alias=True)
-                            for item in blockers
+                            for item in comparison.blockers
                         ],
-                        "physicalOrderMismatches": physical_order_mismatches,
+                        "physicalOrderMismatches": list(comparison.physical_order_mismatches),
                     },
                 )
             intended.update(
                 {
-                    "catalog": catalog.model_dump(mode="json"),
+                    "catalog": json.loads(dialect.dump_schema(catalog)),
                     "content": candidate.model_dump(mode="json"),
                     "catalogFingerprint": catalog.fingerprint,
-                    "designFingerprint": content_fingerprint(candidate),
+                    "designFingerprint": design_fingerprint(candidate),
                 }
             )
             execution_record = self._transition_execution(
@@ -537,38 +512,25 @@ class MigrationExecutionCoordinator:
 
         try:
             binding = check_plan_target(self._connections, record, TargetOperation.MIGRATION_APPLY)
+            ddl = reviewed_ddl(record, execution_record, binding)
             with self._connections.use_operation(
                 owner_id, record.authority.connection_id, TargetOperation.MIGRATION_APPLY,
                 expected=binding, check_access=check_sources,
             ) as target:
-                if target.connection.database != record.authority.database:
+                if target.adapter.database != record.authority.database:
                     raise TargetChangedError()
                 check_sources()
-                execution_arguments: dict[str, Any] = {
-                    "on_started": on_started,
-                    "on_intended": on_intended,
-                }
-                if record.authority.required_empty_tables:
-                    execution_arguments["required_empty_tables"] = (
-                        record.authority.required_empty_tables
-                    )
-                if rebuild_tables:
-                    execution_arguments["rebuild_tables"] = tuple(
-                        sorted(rebuild_tables.values())
-                    )
-                conversion_ids = {item.table_id for item in plan.column_type_conversions if item.strategy and not item.validation_error}
-                if conversion_ids:
-                    execution_arguments["conversion_tables"] = tuple(
-                        table.name for table in record.authority.live_content.tables if table.id in conversion_ids
-                    )
-                result = executor(
-                    target.connection,
-                    record.authority.namespace,
-                    record.authority.live_catalog.fingerprint,
-                    [step.sql for step in plan.steps],
-                    **execution_arguments,
-                )
-        except PostgresMigrationStaleError as error:
+                with target.adapter.session(record.authority.namespace) as session:
+                    if not isinstance(session, DDLSession) or not isinstance(target.adapter.dialect, DDLDialect):
+                        return self._fail_before_apply(
+                            execution_record,
+                            "postgres_migration_execution_unavailable",
+                            "The configured database does not support migrations",
+                            status=503,
+                        )
+                    dialect = target.adapter.dialect
+                    result = session.apply_ddl(ddl, on_started, on_intended)
+        except MigrationStaleError as error:
             self._transition_execution(
                 execution_record,
                 status="failed",
@@ -582,7 +544,7 @@ class MigrationExecutionCoordinator:
                 str(error),
                 details={"currentCatalogFingerprint": error.current_fingerprint},
             ) from error
-        except PostgresMigrationPreconditionError as error:
+        except MigrationPreconditionError as error:
             details = {"tables": list(error.tables)}
             self._transition_execution(
                 execution_record,
@@ -597,7 +559,7 @@ class MigrationExecutionCoordinator:
                 str(error),
                 details=details,
             ) from error
-        except PostgresCommitUncertainError as error:
+        except CommitUncertainError as error:
             return self._transition_execution(
                 execution_record,
                 status="uncertain",
@@ -607,7 +569,7 @@ class MigrationExecutionCoordinator:
             ).execution
         except MigrationServiceError:
             raise
-        except PostgresMigrationExecutionError as error:
+        except MigrationExecutionError as error:
             callback_error = error.__cause__
             if isinstance(callback_error, TARGET_ERRORS):
                 return self._authorization_rollback(execution_record, callback_error)
@@ -632,7 +594,7 @@ class MigrationExecutionCoordinator:
                 error_detail=details,
             )
             raise MigrationServiceError(409, error.code, str(error), details=details) from error
-        except PostgresConnectionCapacityError as error:
+        except ConnectionCapacityError as error:
             details = {
                 "resource": "postgres_connections",
                 "limitName": error.limit_name,
@@ -676,7 +638,7 @@ class MigrationExecutionCoordinator:
             ) from error
         except TARGET_ERRORS as error:
             return self._authorization_rollback(execution_record, error)
-        except PostgresGatewayError as error:
+        except GatewayError as error:
             code = error.code
             self._transition_execution(
                 execution_record,
@@ -704,7 +666,7 @@ class MigrationExecutionCoordinator:
         self, execution_record: ExecutionRecord, error: Exception,
     ) -> MigrationExecution:
         # Only pre-commit checks enter this branch. A lost commit acknowledgement
-        # always goes through PostgresCommitUncertainError and reconciliation.
+        # always goes through CommitUncertainError and reconciliation.
         return self._transition_execution(
             execution_record,
             status="failed",
@@ -714,13 +676,6 @@ class MigrationExecutionCoordinator:
 
     def _recover_claimed(self, execution_record: ExecutionRecord) -> MigrationExecution:
         execution = execution_record.execution
-        if not execution.transaction_id:
-            return self._transition_execution(
-                execution_record,
-                status="failed",
-                commit_outcome="rolled_back",
-                error_code="migration_never_started",
-            ).execution
         return self._reconcile_transaction(
             execution_record.owner_id,
             self._plan(execution_record.owner_id, execution.plan_id),
@@ -745,35 +700,33 @@ class MigrationExecutionCoordinator:
         sources: tuple[ApprovedSource, ...] = (),
     ) -> MigrationExecution:
         execution = execution_record.execution
-        assert execution.transaction_id is not None
-        status_reader = getattr(self._postgres, "transaction_status", None)
-        if not callable(status_reader):
-            if automatic:
-                return self._transition_execution(
-                    execution_record,
-                    status="reconciliation_required",
-                    commit_outcome="uncertain",
-                    error_code="postgres_transaction_status_unavailable",
-                ).execution
-            raise MigrationServiceError(
-                503,
-                "postgres_transaction_status_unavailable",
-                "The configured PostgreSQL gateway cannot reconcile transactions",
-            )
         try:
             binding = self._recovery_target(plan)
 
             def check_sources() -> None:
                 check_assistant_target(self._connections, binding, expected, TargetOperation.MIGRATION_REVIEW, sources=sources)
 
+            check_sources()
+            if not execution.transaction_id or not execution_record.target_identity:
+                return self._transition_execution(
+                    execution_record,
+                    status="reconciliation_required",
+                    commit_outcome="uncertain",
+                    error_code="migration_target_identity_changed",
+                    error_detail={"reconciliationRequired": True},
+                    recover_expired=not automatic,
+                ).execution
             with self._connections.use_operation(
                 owner_id, plan.authority.connection_id, TargetOperation.MIGRATION_APPLY,
                 expected=binding, check_access=check_sources,
             ) as target:
-                if target.connection.database != plan.authority.database:
+                if target.adapter.database != plan.authority.database:
                     raise TargetChangedError()
                 check_sources()
-                recovery = status_reader(target.connection, execution.transaction_id)
+                with target.adapter.session(plan.authority.namespace) as session:
+                    if not isinstance(session, DDLSession):
+                        raise TransactionStatusError()
+                    recovery = session.transaction_status(execution.transaction_id)
                 self._connections.check_operation(
                     owner_id, plan.authority.connection_id,
                     TargetOperation.MIGRATION_APPLY, expected=binding,
@@ -789,7 +742,7 @@ class MigrationExecutionCoordinator:
                 commit_outcome="uncertain",
                 error_code=problem.code,
             ).execution
-        except PostgresGatewayError as error:
+        except GatewayError as error:
             if automatic:
                 return self._transition_execution(
                     execution_record,
@@ -803,10 +756,7 @@ class MigrationExecutionCoordinator:
                 str(error),
                 retryable=True,
             ) from error
-        if (
-            execution_record.target_identity is None
-            or recovery.target_identity != execution_record.target_identity
-        ):
+        if recovery.target_identity != execution_record.target_identity:
             return self._transition_execution(
                 execution_record,
                 status="reconciliation_required",
@@ -880,12 +830,12 @@ class MigrationExecutionCoordinator:
                 error_code=migration_target_error(error).code,
             ).execution
         merged = SchemiiDesignContent.model_validate(intended["content"])
-        catalog = PostgresCatalog.model_validate_json(
-            json.dumps(intended["catalog"], ensure_ascii=False)
-        )
+        catalog = registry.dialect(
+            record.authority.live_catalog.engine, record.authority.live_catalog.version,
+        ).load_schema(json.dumps(intended["catalog"], ensure_ascii=False))
         design = self._design(owner_id, record.plan.workspace_id)
         design_conflict = False
-        if design.fingerprint != content_fingerprint(merged):
+        if design.fingerprint != design_fingerprint(merged):
             if (
                 design.revision != record.plan.design_revision
                 or design.fingerprint != record.plan.design_fingerprint
@@ -944,7 +894,7 @@ class MigrationExecutionCoordinator:
                         error_code="post_commit_baseline_changed",
                     ).execution
         latest_design = self._design(owner_id, record.plan.workspace_id)
-        if latest_design.fingerprint != content_fingerprint(merged):
+        if latest_design.fingerprint != design_fingerprint(merged):
             design_conflict = True
         if design_conflict:
             return self._transition_execution(

@@ -10,14 +10,15 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_sqlite_id, is_working_id
+from schemii.common.backends import TargetResource
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id, is_sqlite_id, is_working_id
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.routes import discovery_errors
 from schemii.common.metadata.models import get_current_principal
-from schemii.common.sqlite.http import SnapshotRequestBudget as SnapshotWriteBudget
-from schemii.common.sqlite.reader import ReadBudget
+from schemii.common.connections.file_http import SnapshotRequestBudget as SnapshotWriteBudget
+from schemii.common.backends.budgets import ReadBudget
 from .service import (COOKIE, SESSION_SECONDS, PROVISIONER_ROLE_ID, PROVISION_CAPABILITY, SCHEMER_AUTHOR,
-                      DIRECT_ROLE_PREFIX, account_grants, grant_transaction, has_sqlite, password_matches, public_access, public_user,
+                      DIRECT_ROLE_PREFIX, account_grants, grant_transaction, has_managed_files, password_matches, public_access, public_user,
                       require_provisioner, role_rights)
 
 router = APIRouter(prefix='/api/v1')
@@ -56,9 +57,9 @@ class ConnectionGrant(Input):
 
     @field_validator("allow_authoring", mode="before")
     @classmethod
-    def explicit_sqlite_access(cls, value, info):
-        if is_sqlite_id(info.data.get("connection_id", "")) and type(value) is not bool:
-            raise ValueError("SQLite access requires an explicit boolean")
+    def explicit_file_access(cls, value, info):
+        if is_file_id(info.data.get("connection_id", "")) and type(value) is not bool:
+            raise ValueError("Managed file access requires an explicit boolean")
         return value
 
 
@@ -280,13 +281,13 @@ def _validated_account(
     direct = data.direct_access.model_dump() if data.direct_access is not None else None
     review, roles = auth(request).review_account_grants(user_id, data, direct, budget or ReadBudget.start())
     with discovery_errors(for_grant=True), _grant_guard(request, review.budget):
-        targets = {}
+        targets: dict[str, TargetResource] = {}
         if direct is not None:
             validate_access(request, direct, actor, reduction=review.direct_reduction, targets=targets,
                             budget=review.budget)
         for role in roles:
             # Joining a mixed role does not republish its PostgreSQL or report grants.
-            access = {key: [g for g in role[key] if is_sqlite_id(g['connection_id'])]
+            access = {key: [g for g in role[key] if is_file_id(g['connection_id'])]
                       for key in ('connections', 'dashboards')}
             access['capabilities'] = role['capabilities']
             validate_access(request, access, actor, targets=targets, budget=review.budget)
@@ -334,7 +335,7 @@ def validate_access(request, access, actor, *, reduction=False, targets=None, bu
         for grant in access['connections']:
             if budget:
                 budget.check()
-            if is_sqlite_id(grant['connection_id']) and (reduction or grant['connection_id'] in targets):
+            if is_file_id(grant['connection_id']) and (reduction or grant['connection_id'] in targets):
                 continue
             binding = services.connections.check_managed_operation(
                 actor, grant['connection_id'], TargetOperation.ASSIGN_ROLE, **options,
@@ -345,6 +346,10 @@ def validate_access(request, access, actor, *, reduction=False, targets=None, bu
         for grant in access['dashboards']:
             if budget:
                 budget.check()
+            # A strict reduction cannot introduce another dashboard or target.
+            # Recheck that subset under the writer lock, even for an offline file.
+            if reduction and is_file_id(grant['connection_id']):
+                continue
             dashboard = services.dashboards.get(grant['owner_id'], grant['dashboard_id'])
             if budget:
                 budget.check()
@@ -373,8 +378,8 @@ def save_role(request, data, actor, role_id=None, *, budget=None):
         raise HTTPException(403,'Reserved application role cannot be edited')
     expected = getattr(data, 'expected', None)
     role = data.model_dump(exclude={'expected'})
-    sqlite = has_sqlite(role)
-    budget = (budget or ReadBudget.start()) if sqlite else None
+    managed_files = has_managed_files(role)
+    budget = (budget or ReadBudget.start()) if managed_files else None
     if role_id and expected is not None and _matches_role(role, expected):
         # A follow-up policy retry only needs to confirm the previously saved role.
         # A read-only transaction neither republishes its grants nor writes an audit.
@@ -387,15 +392,15 @@ def save_role(request, data, actor, role_id=None, *, budget=None):
             _check_expected_role(previous, expected)
             return public_access(previous)
     reduction = False
-    if role_id and (sqlite or (expected and role['connections'])):
+    if role_id and (managed_files or (expected and role['connections'])):
         with auth(request).store.transaction() as state:
             previous = state['roles'].get(role_id)
             _check_expected_role(previous, expected)
-            reduction = sqlite and previous is not None and role_rights(role) < role_rights(previous)
+            reduction = managed_files and previous is not None and role_rights(role) < role_rights(previous)
     with discovery_errors(for_grant=True), _grant_guard(request, budget):
         validate_access(request, role, actor, reduction=reduction, budget=budget)
         with grant_transaction(auth(request).store, budget) as state:
-            if sqlite:
+            if managed_files:
                 require_provisioner(state, actor)
             _check_expected_role(state['roles'].get(role_id), expected)
             if role_id is not None and role_id not in state['roles']: raise HTTPException(404,'Role not found')
@@ -440,7 +445,7 @@ def runtime_observation(request: Request, actor: str = Depends(admin)) -> dict:
     """Read aggregate process-local ownership; never query user data or database activity."""
     services = request.app.state.services
     sources = {}
-    for name, owner in (("source", services.postgres), ("console", services.console),
+    for name, owner in (("source", services.backends), ("console", services.console),
                         ("raw", getattr(request.app.state, "raw_console", None))):
         snapshot = getattr(owner, "observation_snapshot", None)
         sources[name] = ({"status": "available", "counts": snapshot()} if callable(snapshot)

@@ -1,127 +1,206 @@
-"""PostgreSQL target operations using the application's existing gateway."""
+"""PostgreSQL adapter and synchronous operation-bound sessions."""
 
-from collections.abc import Callable, Iterator, Sequence
+from __future__ import annotations
+
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import ClassVar
+from dataclasses import replace
+from typing import NoReturn
 
-from schemii.common.backends import TargetIdentity, TargetOperation, TargetResource
+from pydantic import BaseModel
+
+from schemii.common.backends import (
+    BackendUnavailableError,
+    TargetIdentity,
+    TargetOperation as Op,
+    TargetResource,
+)
+from schemii.common.backends.adapter import ConnectionTest, Namespace
+from schemii.common.backends.errors import CatalogValidationError
+from schemii.common.backends.results import (
+    BrowseRequest,
+    RowPage,
+    RowPatch,
+    Statement,
+    TableAccess,
+)
+from schemii.common.backends.schema import ReadableSchema, SchemaModel
 from schemii.common.connections.models import (
     PostgresConnectionProfile,
     ResolvedPostgresConnection,
 )
+from schemii.common.connections.operations import OperationScope, TargetChangedError
+from schemii.common.connections.policy import ConnectionTargetForbiddenError
 
-from .console.execution import ConsoleQueryResult
-from .errors import PostgresDriverUnavailableError
-from .gateway import PostgresConsoleReadSession, PostgresGateway, quote_identifier
-from .models import PostgresCatalog, PostgresConnectionTestResult, PostgresNamespace
+from .admission import PostgresRuntime, cancellation, operation
+from .codec import normalize
+from .console.session import ConsoleSession
+from .ddl.session import PostgresDDL
+from .dialect import PostgresDialect
+from .gateway import PsycopgPostgresGateway, quote_identifier
+
+
+def identity_for(target: BaseModel) -> TargetIdentity:
+    if not isinstance(target, (PostgresConnectionProfile, ResolvedPostgresConnection)):
+        raise BackendUnavailableError()
+    return TargetIdentity(
+        resource=TargetResource(
+            "postgresql", (target.host, target.port, target.database)
+        ),
+        owner_id=target.owner_id,
+        profile_id=target.id,
+        revision=target.revision,
+        role=target.username,
+    )
 
 
 class PostgresAdapter:
-    """Bound only for the authorized use. The gateway owns all admission limits."""
-
-    profile_type: ClassVar[type] = PostgresConnectionProfile
-    resolved_type: ClassVar[type] = ResolvedPostgresConnection
-    profile_version: ClassVar[int] = 1
-    # New operations require an explicit opt-in, even on PostgreSQL.
-    operations: ClassVar[frozenset[TargetOperation]] = frozenset(
+    operations = frozenset(
         {
-            TargetOperation.TEST_CONNECTION,
-            TargetOperation.LIST_NAMESPACES,
-            TargetOperation.INSPECT_CATALOG,
-            TargetOperation.INSPECT_READABLE,
-            TargetOperation.BROWSE_ROWS,
-            TargetOperation.CONSOLE_READ,
-            TargetOperation.EXPLAIN,
-            TargetOperation.RAW_SESSION,
-            TargetOperation.MIGRATION_REVIEW,
-            TargetOperation.MIGRATION_APPLY,
-            TargetOperation.BULK_IMPORT,
-            TargetOperation.CSV_EXPORT,
-            TargetOperation.MODEL_READ,
-            TargetOperation.REPORT_READ,
-            TargetOperation.REPORT_EXPORT,
-            TargetOperation.AI_READ,
-            TargetOperation.AI_WRITE,
-            TargetOperation.ASSIGN_ROLE,
+            Op.TEST_CONNECTION,
+            Op.LIST_NAMESPACES,
+            Op.INSPECT_CATALOG,
+            Op.INSPECT_READABLE,
+            Op.BROWSE_ROWS,
+            Op.CONSOLE_READ,
+            Op.EXPLAIN,
+            Op.RAW_SESSION,
+            Op.MIGRATION_REVIEW,
+            Op.MIGRATION_APPLY,
+            Op.BULK_IMPORT,
+            Op.CSV_EXPORT,
+            Op.MODEL_READ,
+            Op.REPORT_READ,
+            Op.REPORT_EXPORT,
+            Op.AI_READ,
+            Op.AI_WRITE,
+            Op.ASSIGN_ROLE,
         }
     )
+    dialect = PostgresDialect()
 
     def __init__(
-        self, target: ResolvedPostgresConnection, gateway: PostgresGateway
+        self,
+        target: ResolvedPostgresConnection,
+        scope: OperationScope,
+        runtime: PostgresRuntime,
     ) -> None:
         self._target = target
-        self._postgres = gateway
+        self._scope = scope
+        self._runtime = runtime
+        self.identity = identity_for(target)
+        self.database = target.database
 
-    @property
-    def identity(self) -> TargetIdentity:
-        return self.identity_for(self._target)
+    def test_connection(self) -> ConnectionTest:
+        self._scope.require(Op.TEST_CONNECTION)
+        with operation(self._scope) as scope:
+            result = PsycopgPostgresGateway(self._runtime, scope).test_connection(
+                self._target
+            )
+            scope.recheck()
+            return result
 
-    @staticmethod
-    def identity_for(
-        target: PostgresConnectionProfile | ResolvedPostgresConnection,
-    ) -> TargetIdentity:
-        return TargetIdentity(
-            resource=TargetResource(
-                "postgresql", (target.host, target.port, target.database)
-            ),
-            owner_id=target.owner_id,
-            profile_id=target.id,
-            revision=target.revision,
-            role=target.username,
-        )
+    def validate_grant(self) -> None:
+        # A grant references a saved profile. It never opens a target connection.
+        self._scope.require(Op.ASSIGN_ROLE)
 
-    def _gateway(self, operation: str) -> PostgresGateway:
-        if not callable(getattr(self._postgres, operation, None)):
-            raise PostgresDriverUnavailableError()
-        return self._postgres
-
-    def test_connection(self) -> PostgresConnectionTestResult:
-        return self._gateway("test_connection").test_connection(self._target)
-
-    def list_namespaces(self) -> tuple[PostgresNamespace, ...]:
-        return self._gateway("list_namespaces").list_namespaces(self._target)
-
-    def inspect_catalog(self, namespace: str) -> PostgresCatalog:
-        return self._gateway("introspect").introspect(self._target, namespace)
-
-    def inspect_readable(
-        self, namespace: str
-    ) -> tuple[PostgresCatalog, set[tuple[str, str]]]:
-        """Keep the grant mask paired with its full, same-snapshot catalog."""
-        return self._gateway("introspect_readable").introspect_readable(
-            self._target, namespace
-        )
-
-    quote_identifier = staticmethod(quote_identifier)
-
-    def execute_read(
-        self,
-        namespace: str,
-        statements: Sequence[str],
-        *,
-        on_started: Callable[[int], bool],
-    ) -> tuple[ConsoleQueryResult, ...]:
-        return self._gateway("execute_console").execute_console(
-            self._target, namespace, statements, on_started=on_started
-        )
+    def list_namespaces(self) -> tuple[Namespace, ...]:
+        self._scope.require(Op.LIST_NAMESPACES)
+        with operation(self._scope) as scope:
+            result = PsycopgPostgresGateway(self._runtime, scope).list_namespaces(
+                self._target
+            )
+            scope.recheck()
+            return result
 
     @contextmanager
-    def open_read(
+    def session(
+        self, namespace: str, *, limits: object | None = None
+    ) -> Iterator[PostgresSession]:
+        with operation(self._scope) as scope:
+            gateway = PsycopgPostgresGateway(self._runtime, scope)
+            try:
+                yield PostgresSession(self._target, gateway, namespace)
+            finally:
+                # Detaching transfers lifetime to the execution record. An
+                # abandoned transaction or failed acquisition remains ours.
+                active = gateway.active
+                if active is not None:
+                    active.close()
+
+
+def _unsupported_edit() -> NoReturn:
+    raise ConnectionTargetForbiddenError(
+        "Row editing is unavailable on this target.",
+        code="target_operation_unsupported",
+    )
+
+
+class PostgresSession(ConsoleSession, PostgresDDL):
+    def __init__(
         self,
+        target: ResolvedPostgresConnection,
+        gateway: PsycopgPostgresGateway,
         namespace: str,
-        statements: Sequence[str],
-        *,
-        on_started: Callable[[int], bool],
-        page_memory_bytes: int,
-    ) -> Iterator[PostgresConsoleReadSession]:
-        session = self._gateway("open_console_read_session").open_console_read_session(
-            self._target,
-            namespace,
-            statements,
-            on_started=on_started,
-            page_memory_bytes=page_memory_bytes,
+    ) -> None:
+        self._target = target
+        self._gateway = gateway
+        self._scope = gateway.scope
+        self._namespace = gateway._validated_namespace(namespace)
+
+    def inspect_catalog(self) -> SchemaModel:
+        binding = self._scope.require(Op.INSPECT_CATALOG, Op.MIGRATION_REVIEW)
+        native = self._gateway.introspect(self._target, self._namespace)
+        schema = normalize(native, identity=binding.identity)
+        self._scope.recheck()
+        return schema
+
+    def inspect_readable(self) -> ReadableSchema:
+        binding = self._scope.require(Op.INSPECT_READABLE)
+        native, allowed = self._gateway.introspect_readable(
+            self._target, self._namespace
         )
-        try:
-            yield session
-        finally:
-            session.close()
+        schema = normalize(native, identity=binding.identity)
+        result = ReadableSchema(schema=schema, allowed_columns=frozenset(allowed))
+        self._scope.recheck()
+        return result
+
+    def browse(self, request: BrowseRequest) -> RowPage:
+        binding = self._scope.require(Op.BROWSE_ROWS)
+        schema = request.schema
+        if schema is not None:
+            if (
+                schema.identity != binding.identity
+                or schema.namespace != self._namespace
+            ):
+                raise TargetChangedError()
+            if not any(
+                item.name == request.table
+                for item in (*schema.tables, *schema.views, *schema.materialized_views)
+            ):
+                raise CatalogValidationError()
+        self._gateway._validated_table_names((request.table,))
+        if type(request.limit) is not int or request.limit < 1:
+            raise ValueError("A page requires a positive row limit")
+        table = f"{quote_identifier(self._namespace)}.{quote_identifier(request.table)}"
+        query = PostgresDialect.paginate(
+            f"SELECT * FROM {table}", request.limit + 1, request.offset
+        )
+        (result,) = self._execute_read((Statement(query),))
+        has_more = result.truncated or len(result.rows) > request.limit
+        page = RowPage(
+            TableAccess(request.table, stable_key=False),
+            replace(result, rows=result.rows[: request.limit], truncated=has_more),
+            has_more,
+        )
+        self._scope.recheck()
+        return page
+
+    def row(self, table: str, key: str) -> NoReturn:
+        _unsupported_edit()
+
+    def update_row(self, patch: RowPatch) -> NoReturn:
+        _unsupported_edit()
+
+    def cancel(self) -> None:
+        cancellation(self._scope).cancel()

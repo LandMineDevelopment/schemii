@@ -12,6 +12,7 @@ import time
 import anyio
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.backends.errors import ConsoleCancelledError
 from schemii.schemoo.service import document, load_model, model_catalog, plan_query
 from .admission import join, run_cleanup, run_native
 
@@ -112,7 +113,7 @@ async def _stop_materializing(console, owner, receipt, work):
             await work  # Includes the worker's final result closes.
         except ApiProblem as error:
             # Only the expected stop may be superseded by the caller's error.
-            if error.code not in {"report_cancelled", "postgres_console_cancelled"}:
+            if error.code not in {"report_cancelled", ConsoleCancelledError.code}:
                 raise
 
 
@@ -141,10 +142,10 @@ async def execute_prepared(services, owner, model, plan, row_limit, request, *, 
 async def _execute(services, owner, model, plan, row_limit, started):
     started = time.monotonic() if started is None else started
     console = services.console
-    receipt = await reserve_read(console, owner, model, [plan["sql"]])
+    receipt = await reserve_read(console, owner, model, [plan.statement])
     stopped = threading.Event()
     work = asyncio.create_task(run_native(
-        _materialize, console, owner, receipt, plan, row_limit, stopped))
+        _materialize, console, owner, receipt, plan.document, row_limit, stopped))
     access = getattr(services, "report_access", None)
     try:
         while not work.done():

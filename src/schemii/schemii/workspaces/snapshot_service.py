@@ -12,15 +12,12 @@ from pydantic import Field
 
 from schemii.common.api.models import ApiModel
 from schemii.common.backends import BackendUnavailableError, TargetOperation
-from schemii.common.connections.operations import (
-    AuthorizedSnapshot,
-    TargetBinding,
-    TargetChangedError,
-)
+from schemii.common.backends.budgets import ReadBudget
+from schemii.common.backends.files import SnapshotError, SnapshotReadError
+from schemii.common.backends.registry import dialect
+from schemii.common.backends.schema import SchemaModel
+from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.service import ProductConnectionAccess
-from schemii.common.sqlite.catalog import SQLiteCatalog, SQLiteObject
-from schemii.common.sqlite.errors import SnapshotError
-from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
 
 from .snapshot_models import (
     SnapshotLayoutUpdate,
@@ -77,7 +74,7 @@ class DiagramCatalog(ApiModel):
 
     version: Literal[1]
     namespace: Literal["main"]
-    objects: tuple[SQLiteObject, ...]
+    objects: tuple[dict[str, object], ...]
     warnings: tuple[str, ...]
     fingerprint: str
 
@@ -110,19 +107,12 @@ def _summary(saved: SnapshotWorkspaceSummary) -> GrantedDiagram:
 
 def _validated_catalog(
     binding: TargetBinding, document: str, fingerprint: str
-) -> SQLiteCatalog:
-    # The store checks the envelope. Native validation also recomputes each
-    # object's fingerprint and the complete main schema fingerprint.
+) -> SchemaModel:
     try:
-        recorded, _ = catalog_evidence(binding, document)
-        catalog = SQLiteCatalog.model_validate_json(document)
+        catalog = catalog_evidence(binding, document)
     except (ValueError, KeyError, TypeError, RecursionError):
         raise WorkspaceStorageUnavailableError("Invalid snapshot catalog") from None
-    if (
-        catalog.identity != binding.identity
-        or catalog.fingerprint != recorded
-        or recorded != fingerprint
-    ):
+    if catalog.fingerprint != fingerprint:
         raise WorkspaceStorageUnavailableError("Invalid snapshot catalog")
     return catalog
 
@@ -169,7 +159,7 @@ class SnapshotWorkspaceService:
     @contextmanager
     def _inspect(
         self, binding: TargetBinding, budget: ReadBudget
-    ) -> Iterator[SQLiteCatalog]:
+    ) -> Iterator[SchemaModel]:
         if not valid_snapshot_binding(self.actor, binding):
             raise TargetChangedError()
         with self.connections.use_operation(
@@ -180,19 +170,12 @@ class SnapshotWorkspaceService:
             deadline=budget.deadline,
             cancel=budget.cancel,
         ) as target:
-            if not isinstance(target, AuthorizedSnapshot):
+            with target.adapter.session("main") as session:
+                catalog = session.inspect_catalog()
+            if catalog.identity != binding.identity or catalog.namespace != "main":
                 raise TargetChangedError()
-            catalog = target.backend.inspect_catalog("main")
-            if (
-                type(catalog) is not SQLiteCatalog
-                or catalog.identity != binding.identity
-            ):
-                raise TargetChangedError()
-            verified = _validated_catalog(
-                binding, catalog.model_dump_json(), catalog.fingerprint
-            )
             budget.check()
-            yield verified
+            yield catalog
             # The operation context checks both the approved digest and the
             # grant after persistence and serialization, before returning.
 
@@ -220,7 +203,7 @@ class SnapshotWorkspaceService:
                 self.actor,
                 name=name,
                 binding=binding,
-                catalog_json=catalog.model_dump_json(),
+                catalog_json=dialect(catalog.engine, catalog.version).dump_schema(catalog),
                 authorize=authorize,
                 check=budget.check,
             )
@@ -234,7 +217,7 @@ class SnapshotWorkspaceService:
         workspace_id: str,
         *,
         observe: Callable[[TargetBinding], None] | None = None,
-    ) -> tuple[SnapshotWorkspace, SQLiteCatalog]:
+    ) -> tuple[SnapshotWorkspace, SchemaModel]:
         """Load only the owner's original, validated document under its saved grant."""
 
         def authorize(binding: TargetBinding) -> None:
@@ -252,10 +235,11 @@ class SnapshotWorkspaceService:
         catalog = _validated_catalog(
             saved.binding, saved.catalog_json, saved.fingerprint
         )
+        self.authorize(saved.binding)
         return saved, catalog
 
     def _document(
-        self, saved: SnapshotWorkspace, catalog: SQLiteCatalog | None = None
+        self, saved: SnapshotWorkspace, catalog: SchemaModel | None = None
     ) -> str:
         if catalog is None:
             catalog = _validated_catalog(
@@ -264,12 +248,8 @@ class SnapshotWorkspaceService:
         document = SnapshotDiagram(
             workspace=_summary(saved),
             tables=saved.tables,
-            catalog=DiagramCatalog(
-                version=catalog.version,
-                namespace=catalog.namespace,
-                objects=catalog.objects,
-                warnings=catalog.warnings,
-                fingerprint=catalog.fingerprint,
+            catalog=DiagramCatalog.model_validate(
+                dialect(catalog.engine, catalog.version).schema_document(catalog)
             ),
         ).model_dump_json(by_alias=True)
         self.authorize(saved.binding)

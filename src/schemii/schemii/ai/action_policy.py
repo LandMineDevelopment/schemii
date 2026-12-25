@@ -1,6 +1,7 @@
 """Product action authority and outcome vocabulary shared by API, tools and UI."""
 from dataclasses import dataclass
 
+from schemii.common.backends.registry import console_dialect
 from schemii.common.connections.operations import TargetOperation
 
 from .source_decision import ApprovedSource, LiveSource
@@ -42,30 +43,30 @@ def policy_kind(action_type, action):
     return "structured_query" if action_type == "data_read" and (action.get("structuredQueries") or action.get("structuredRead")) else action_type
 
 
-def requires_approval(capabilities, action_type, action):
+def requires_approval(capabilities, action_type, action, binding):
     modes = action_modes(capabilities)
     if action_type == "design_change" and "requiredActions" not in action:
         # Previously saved proposals lack the effect classification. Never
         # infer automatic authority from an absent marker; execution rechecks.
         return True
-    return any(modes[key] == "ask" for key in required_action_ids(action_type, action))
+    return any(modes[key] == "ask" for key in required_action_ids(action_type, action, binding))
 
 
-def read_capabilities(action):
+def read_capabilities(action, binding):
     """Infer diagnostics from SQL, retaining server-recorded replay origins.
 
     Replayed structured SQL must keep its structured authority rather than
     acquiring raw SQL permission. Diagnostic authority is always checked from
     SQL as well, including historical proposals without diagnostic markers.
     """
-    from schemii.common.postgres.query_plans import query_authorities
     origins = list(action.get("replayCapabilities") or [])
     if action.get("structuredQueries") or action.get("structuredRead"):
         origins.append("structured_query")
     else:
         queries = action.get("queries") or [{"sql": action.get("sql", "")}]
+        dialect = console_dialect(binding.identity.resource.backend)
         for query in queries:
-            for authority in query_authorities(query["sql"]):
+            for authority in dialect.query_authorities(query["sql"]):
                 if authority == "read":
                     if not action.get("replayCapabilities"):
                         origins.append("raw_sql_read")
@@ -74,11 +75,11 @@ def read_capabilities(action):
     return tuple(dict.fromkeys(origins))
 
 
-def read_operations(action):
-    capabilities = read_capabilities(action)
+def read_operations(action, binding):
+    capabilities = read_capabilities(action, binding)
     operations = [TargetOperation.CONSOLE_READ]
     if "structured_query" in capabilities:
-        operations.append(TargetOperation.BROWSE_ROWS)
+        operations.extend((TargetOperation.BROWSE_ROWS, TargetOperation.INSPECT_CATALOG, TargetOperation.INSPECT_READABLE))
     if {"explain_queries", "analyze_queries"}.intersection(capabilities):
         operations.append(TargetOperation.EXPLAIN)
     return operations
@@ -174,7 +175,7 @@ def historical_messages(messages, proposals, operations):
             for item in messages]
 
 
-def historical_operation(operation, *, authorized=True):
+def historical_operation(operation, *, authorized=True, app_action=None):
     # Older application receipts persisted entire inventories. Never expose
     # those copies through history, progress, or delayed approval responses.
     if operation.kind == "raw_console":
@@ -188,6 +189,10 @@ def historical_operation(operation, *, authorized=True):
                           and {"connections", "workspaces"}.intersection(operation.result_summary or {})):
         return operation.model_copy(update={"result_summary": None, "resource_id": None,
                                             "resource_kind": None, "error_message": None})
+    if operation.kind == "app_action" and app_action:
+        summary = historical_workspace_result(app_action, operation.result_summary)
+        if summary is not operation.result_summary:
+            return operation.model_copy(update={"result_summary": summary})
     return operation
 
 
@@ -231,7 +236,7 @@ PERMISSIONS = {
 
 from .raw_actions import OPERATIONS, raw_status
 PERMISSIONS.update({f"console.{op}": (op.replace("_", " ").title() + " console", "Database console", "raw_console", "raw_console_approval_required") for op in OPERATIONS})
-from .app_actions import APP_PERMISSIONS, INVENTORIES, InventoryBinding, WORKSPACE_METADATA, targets_database
+from .app_actions import APP_PERMISSIONS, INVENTORIES, InventoryBinding, WORKSPACE_METADATA, historical_workspace_result, targets_database
 PERMISSIONS.update(APP_PERMISSIONS)
 
 
@@ -270,10 +275,10 @@ def action_modes(capabilities):
             for key, (_, _, enabled, approval) in PERMISSIONS.items()}
 
 
-def required_action_ids(kind, action):
+def required_action_ids(kind, action, binding):
     if kind == "raw_console":
         from .raw_actions import required_actions
-        return required_actions(action)
+        return required_actions(action, binding)
     if kind == "app_action":
         from .app_actions import permission_id
         return (permission_id(action),)
@@ -285,12 +290,40 @@ def required_action_ids(kind, action):
     if kind == "data_read":
         return tuple({"structured_query": "query.browse", "raw_sql_read": "query.read",
                       "explain_queries": "query.explain", "analyze_queries": "query.analyze"}[origin]
-                     for origin in read_capabilities(action))
+                     for origin in read_capabilities(action, binding))
+    if kind == "sql_write":
+        dialect = console_dialect(binding.identity.resource.backend)
+        diagnostics = dict.fromkeys("query." + authority for sql in action["statements"]
+                                    for authority in dialect.query_authorities(sql)
+                                    if authority in {"explain", "analyze"})
+        return ("query.write", *diagnostics)
     return ({"migration_review": "migration.review", "migration_apply": "migration.apply",
              "migration_resolve": "migration.resolve", "migration_reconcile": "migration.reconcile",
-             "structured_query": "query.browse", "sql_write": "query.write", "console_script": "query.draft"}[kind],)
+             "structured_query": "query.browse", "console_script": "query.draft"}[kind],)
 
 
-def disabled_action_ids(capabilities, kind, action):
+def disabled_action_ids(capabilities, kind, action, binding=None):
     modes = action_modes(capabilities)
-    return tuple(key for key in required_action_ids(kind, action) if modes.get(key, "disabled") == "disabled")
+    return tuple(key for key in required_action_ids(kind, action, binding) if modes.get(key, "disabled") == "disabled")
+
+
+def target_operations(kind, action, binding):
+    """Require these grants on the same binding, always in addition to AI_READ."""
+    if kind == "app_action":
+        from .app_actions import target_operations as app_operations
+        return app_operations(action["operation"])
+    if kind == "raw_console" and action["operation"] not in {"close", "cancel"}:
+        from .raw_actions import target_operations as raw_operations
+        return raw_operations(action, binding)
+    if kind == "data_read":
+        return read_operations(action, binding)
+    if kind == "sql_write":
+        operations = [TargetOperation.RAW_SESSION, TargetOperation.AI_WRITE]
+        if {"query.explain", "query.analyze"}.intersection(required_action_ids(kind, action, binding)):
+            operations.append(TargetOperation.EXPLAIN)
+        return operations
+    if kind == "migration_apply":
+        return (TargetOperation.AI_WRITE, TargetOperation.MIGRATION_APPLY)
+    if kind in {"migration_review", "migration_resolve", "migration_reconcile"}:
+        return (TargetOperation.MIGRATION_REVIEW,)
+    return ()

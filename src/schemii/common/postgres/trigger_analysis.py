@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 from pglast import ast, parse_sql
@@ -17,33 +16,7 @@ from pglast.enums import (
 from pglast.parser import ParseError
 from pglast.stream import RawStream
 
-
-class TriggerDefinitionError(ValueError):
-    """A trigger definition cannot be represented safely by Schemii."""
-
-    def __init__(self, message: str, *, code: str) -> None:
-        super().__init__(message)
-        self.code = code
-
-
-@dataclass(frozen=True, slots=True)
-class TriggerDefinition:
-    """Metadata derived entirely from one CREATE TRIGGER statement."""
-
-    name: str
-    relation_name: str
-    timing: str
-    events: tuple[str, ...]
-    orientation: str
-    function_name: str
-    function_arguments: tuple[str, ...]
-    update_columns: tuple[str, ...]
-    referenced_columns: tuple[str, ...]
-    when_expression: str | None
-    transition_relations: tuple[str, ...]
-    constraint: bool
-    deferrable: bool
-    initially_deferred: bool
+from schemii.common.backends.analysis import TriggerDefinition, TriggerDefinitionError
 
 
 def _render(node: object) -> str:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from threading import RLock
@@ -22,7 +21,6 @@ from schemii.common.connections.postgres_store import PostgresConnectionReposito
 from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import ConnectionInUseError, ConnectionNotFoundError
 from schemii.common.errors import MetadataStorageUnavailableError
-from schemii.common.postgres.adapter import PostgresAdapter
 from .models import (ExploreUpdate, LayoutUpdate, ModelCreate, ModelDuplicate, ModelUpdate, SchemooModel,
                      ModelSummary, PreviewCreate, PreviewUpdate, SavedPreview)
 
@@ -95,6 +93,10 @@ def _check_preview_name(previews, name, replacing_id=None):
         raise PreviewNameConflictError()
 
 
+class SourceCheck(Protocol):
+    def __call__(self, *, locked: LockedConnection | None = None) -> TargetBinding: ...
+
+
 class ModelWriteApproval(Protocol):
     binding: TargetBinding
 
@@ -106,7 +108,7 @@ class ModelRepository(Protocol):
     def list(self, owner_id: str) -> list[ModelSummary]: ...
     def get(self, owner_id: str, model_id: str) -> SchemooModel: ...
     def create(self, owner_id: str, request: ModelCreate, *, connection_owner_id: str | None = None,
-               check_source: Callable[[], TargetBinding] | None = None, require_account: bool = False,
+               check_source: SourceCheck | None = None, require_account: bool = False,
                approval: ModelWriteApproval | None = None) -> SchemooModel: ...
     def duplicate(self, owner_id: str, model_id: str, request: ModelDuplicate, *, require_account: bool = False,
                   approval: ModelWriteApproval | None = None) -> SchemooModel: ...
@@ -388,11 +390,9 @@ class PostgresModelRepository(_Dependencies):
     def create(self, owner_id, request, *, connection_owner_id=None, check_source=None, require_account=False, approval=None):
         request = ModelCreate.model_validate(request)
         _check_documents(request.model_dump(mode="json"), self._maximum_document_bytes)
-        # Do not borrow a second metadata connection while holding a row lock.
-        binding = check_source() if check_source is not None else None
         with self._transaction() as cursor:
             connection_owner_id = connection_owner_id or owner_id
-            self._lock_creation(cursor, owner_id, request, connection_owner_id, require_account, binding,
+            self._lock_creation(cursor, owner_id, request, connection_owner_id, require_account, check_source,
                                 approval=approval)
             model_id = f"model_{secrets.token_hex(16)}"
             return self._insert_model(cursor, owner_id, model_id, request, connection_owner_id)
@@ -417,7 +417,7 @@ class PostgresModelRepository(_Dependencies):
         approval.check_write(owner_id, model, locked)
         return model
 
-    def _lock_creation(self, cursor, owner_id, request, connection_owner_id, require_account, binding=None,
+    def _lock_creation(self, cursor, owner_id, request, connection_owner_id, require_account, check_source=None,
                        *, approval=None, model_id=None):
         # Match workspace import and layout writers. Lock the profile before the
         # owner's quota row, then recheck authority after all row lock waits.
@@ -431,15 +431,15 @@ class PostgresModelRepository(_Dependencies):
             raise ModelNotFoundError("The selected connection no longer exists or its database changed")
         if approval is not None:
             approval.check_write(owner_id, request, locked)
-        else:
-            if binding is not None:
-                binding.require_current(TargetBinding(owner_id, "schemoo", PostgresAdapter.identity_for(locked.profile)))
-            if connection_owner_id != owner_id:
-                if connection_owner_id != SCHEMII_CONNECTION_OWNER_ID or not AuthService.lock_authoring_grant(
-                        cursor, owner_id, request.connection_id, "schemoo"):
-                    raise ModelNotFoundError("The selected connection is no longer available")
-            elif require_account and not AuthService.lock_capability(cursor, owner_id, "schemoo:access"):
+        elif check_source is not None:
+            # Use the same locked profile and writer cursor after both waits.
+            check_source(locked=locked)
+        elif connection_owner_id != owner_id:
+            if connection_owner_id != SCHEMII_CONNECTION_OWNER_ID or not AuthService.lock_authoring_grant(
+                    cursor, owner_id, request.connection_id, "schemoo"):
                 raise ModelNotFoundError("The selected connection is no longer available")
+        elif require_account and not AuthService.lock_capability(cursor, owner_id, "schemoo:access"):
+            raise ModelNotFoundError("The selected connection is no longer available")
         cursor.execute("SELECT count(*) AS count FROM schemoo.models WHERE owner_id = %s", (owner_id,))
         if cursor.fetchone()["count"] >= self._maximum:
             raise ModelLimitError(self._maximum)

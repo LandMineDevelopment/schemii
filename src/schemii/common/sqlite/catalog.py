@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from schemii.common.backends import TargetIdentity
+from schemii.common.backends.files import SnapshotReadError
 
-from .policy import SnapshotReadError, _MAX_SQL
+from .policy import _MAX_SQL
 
 if TYPE_CHECKING:
     from .reader import _Query
@@ -120,7 +121,7 @@ class SQLiteObject(_Fingerprinted):
 
 
 class SQLiteCatalog(_Fingerprinted):
-    version: Literal[1] = 1
+    version: int = Field(strict=True, ge=1, le=1)
     identity: TargetIdentity
     namespace: Literal["main"] = "main"
     objects: tuple[SQLiteObject, ...]
@@ -492,5 +493,8 @@ def _inspect(identity: TargetIdentity, query: _Query) -> SQLiteCatalog:
     if tables:
         coverage.add("table_constraints_in_sql")
     return SQLiteCatalog(
-        identity=identity, objects=tuple(objects), warnings=tuple(sorted(coverage))
+        version=1,
+        identity=identity,
+        objects=tuple(objects),
+        warnings=tuple(sorted(coverage)),
     )

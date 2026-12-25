@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Iterator, Protocol
 
-from schemii.common.postgres.console.execution import ConsoleQueryResult
-from schemii.common.postgres.console.models import (
+from schemii.common.backends.results import QueryResult
+from schemii.common.backends.console import (
     ConsoleExecution,
     ConsoleResultColumn,
     ConsoleResultSummary,
@@ -67,7 +67,6 @@ class ConsoleExecutionRecord:
     target: ConsoleTarget
     statements: tuple[str, ...]
     page_size: int
-    backend_pid: int | None = None
     cancel_requested: bool = False
     report_only: bool = False
 
@@ -78,7 +77,6 @@ class ConsoleTransactionRecord:
     transaction: ConsoleTransaction
     workspace_revision: int
     target: ConsoleTarget
-    backend_pid: int
     maximum_expires_at: datetime
 
 
@@ -133,7 +131,6 @@ class ConsoleRepository(Protocol):
         console_id: str,
         workspace_revision: int,
         target: ConsoleTarget,
-        backend_pid: int,
         created_at: datetime,
         expires_at: datetime,
         maximum_expires_at: datetime,
@@ -171,13 +168,13 @@ class ConsoleRepository(Protocol):
 
     def claim(self, owner_id: str, execution_id: str, now: datetime) -> ConsoleExecutionRecord | None: ...
 
-    def publish_backend(self, owner_id: str, execution_id: str, backend_pid: int, now: datetime) -> bool: ...
+    def publish_dispatch(self, owner_id: str, execution_id: str, now: datetime) -> bool: ...
 
     def succeed(
         self,
         owner_id: str,
         execution_id: str,
-        results: tuple[ConsoleQueryResult, ...],
+        results: tuple[QueryResult, ...],
         expires_at: datetime,
         now: datetime,
     ) -> ConsoleExecutionRecord: ...
@@ -450,7 +447,7 @@ class InMemoryConsoleRepository:
 
     def create_transaction(
         self, owner_id, workspace_id, console_id, workspace_revision, target,
-        backend_pid, created_at, expires_at, maximum_expires_at,
+        created_at, expires_at, maximum_expires_at,
     ):
         with self._lock:
             if any(
@@ -479,7 +476,6 @@ class InMemoryConsoleRepository:
                 ),
                 workspace_revision=workspace_revision,
                 target=target,
-                backend_pid=backend_pid,
                 maximum_expires_at=maximum_expires_at,
             )
             self._transactions[identifier] = record
@@ -582,7 +578,7 @@ class InMemoryConsoleRepository:
             self._records[execution_id] = updated
             return updated
 
-    def publish_backend(self, owner_id, execution_id, backend_pid, now):
+    def publish_dispatch(self, owner_id, execution_id, now):
         with self._lock:
             record = self._record(owner_id, execution_id)
             if record.execution.status != "running":
@@ -592,7 +588,6 @@ class InMemoryConsoleRepository:
                 execution=record.execution.model_copy(
                     update={"revision": record.execution.revision + 1, "updated_at": now}
                 ),
-                backend_pid=backend_pid,
             )
             self._records[execution_id] = updated
             return not updated.cancel_requested
@@ -644,7 +639,6 @@ class InMemoryConsoleRepository:
                     now=now,
                     results=summaries,
                 ),
-                backend_pid=None,
             )
             self._records[execution_id] = updated
             return updated
@@ -665,7 +659,6 @@ class InMemoryConsoleRepository:
                     error_message=message,
                     error_statement_index=statement_index,
                 ),
-                backend_pid=None,
                 cancel_requested=cancelled or record.cancel_requested,
             )
             self._records[execution_id] = updated
@@ -848,7 +841,6 @@ class InMemoryConsoleRepository:
             "target": record.target,
             "statements": record.statements,
             "page_size": record.page_size,
-            "backend_pid": record.backend_pid,
             "cancel_requested": record.cancel_requested,
             "report_only": record.report_only,
             **changes,
@@ -865,7 +857,6 @@ class InMemoryConsoleRepository:
             "transaction": record.transaction,
             "workspace_revision": record.workspace_revision,
             "target": record.target,
-            "backend_pid": record.backend_pid,
             "maximum_expires_at": record.maximum_expires_at,
             **changes,
         }
@@ -951,7 +942,6 @@ class PostgresConsoleRepository:
                     """
                     UPDATE schemii.console_executions
                     SET status = 'failed', revision = revision + 1,
-                        backend_pid = NULL,
                         error_code = 'console_execution_interrupted',
                         error_message = 'Console execution stopped before producing a result',
                         updated_at = %s
@@ -1100,7 +1090,7 @@ class PostgresConsoleRepository:
 
     def create_transaction(
         self, owner_id, workspace_id, console_id, workspace_revision, target,
-        backend_pid, created_at, expires_at, maximum_expires_at,
+        created_at, expires_at, maximum_expires_at,
     ):
         identifier = f"ctx_{secrets.token_hex(16)}"
         with self._transaction() as connection:
@@ -1110,17 +1100,17 @@ class PostgresConsoleRepository:
                     INSERT INTO schemii.console_transactions (
                         id, owner_id, workspace_id, console_id, workspace_revision,
                         connection_owner_id, connection_id, connection_revision, database_name, namespace,
-                        backend_pid, status, created_at, updated_at, expires_at,
+                        status, created_at, updated_at, expires_at,
                         maximum_expires_at
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                              %s, 'open', %s, %s, %s, %s)
+                              'open', %s, %s, %s, %s)
                     RETURNING *
                     """,
                     (
                         identifier, owner_id, workspace_id, console_id,
                         workspace_revision, target.connection_owner_id or owner_id, target.connection_id,
                         target.connection_revision, target.database, target.namespace,
-                        backend_pid, created_at, created_at, expires_at,
+                        created_at, created_at, expires_at,
                         maximum_expires_at,
                     ),
                 )
@@ -1231,17 +1221,17 @@ class PostgresConsoleRepository:
                 row = cursor.fetchone()
                 return None if row is None else self._record_from_row(row)
 
-    def publish_backend(self, owner_id, execution_id, backend_pid, now):
+    def publish_dispatch(self, owner_id, execution_id, now):
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     """
                     UPDATE schemii.console_executions
-                    SET backend_pid = %s, revision = revision + 1, updated_at = %s
+                    SET revision = revision + 1, updated_at = %s
                     WHERE owner_id = %s AND id = %s AND status = 'running'
                     RETURNING cancel_requested
                     """,
-                    (backend_pid, now, owner_id, execution_id),
+                    (now, owner_id, execution_id),
                 )
                 row = cursor.fetchone()
                 return row is not None and not bool(row["cancel_requested"])
@@ -1303,7 +1293,7 @@ class PostgresConsoleRepository:
                     """
                     UPDATE schemii.console_executions
                     SET status = 'succeeded', revision = revision + 1,
-                        completed_statement_indexes = %s, backend_pid = NULL,
+                        completed_statement_indexes = %s,
                         updated_at = %s
                     WHERE owner_id = %s AND id = %s AND status = 'running'
                     RETURNING *
@@ -1348,7 +1338,7 @@ class PostgresConsoleRepository:
                     SELECT id, owner_id, workspace_id, console_id, transaction_id,
                            revision, workspace_revision, connection_id, connection_revision,
                            connection_owner_id, database_name, namespace, status, page_size,
-                           completed_statement_indexes, backend_pid, cancel_requested, report_only,
+                           completed_statement_indexes, cancel_requested, report_only,
                            error_code, error_message, error_statement_index, created_at, updated_at,
                            (SELECT json_agg(shape ORDER BY shape.statement_index)
                             FROM (
@@ -1625,7 +1615,7 @@ class PostgresConsoleRepository:
         cursor.execute(
             """
             UPDATE schemii.console_executions
-            SET status = %s, revision = revision + 1, backend_pid = NULL,
+            SET status = %s, revision = revision + 1,
                 cancel_requested = cancel_requested OR %s,
                 error_code = %s, error_message = %s,
                 error_statement_index = %s, updated_at = %s
@@ -1691,7 +1681,6 @@ class PostgresConsoleRepository:
                 connection_owner_id=(row.get("connection_owner_id") if row.get("connection_owner_id") != row["owner_id"] else None),
             ),
             statements=tuple(row["statements"]), page_size=int(row["page_size"]),
-            backend_pid=row["backend_pid"],
             cancel_requested=bool(row["cancel_requested"]),
             report_only=row.get("report_only", row["workspace_id"] is None),
         )
@@ -1727,6 +1716,5 @@ class PostgresConsoleRepository:
                 namespace=row["namespace"],
                 connection_owner_id=(row.get("connection_owner_id") if row.get("connection_owner_id") != row["owner_id"] else None),
             ),
-            backend_pid=int(row["backend_pid"]),
             maximum_expires_at=row["maximum_expires_at"],
         )

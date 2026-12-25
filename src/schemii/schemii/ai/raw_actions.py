@@ -4,6 +4,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from schemii.common.ai.targets import check_source, fingerprint
 from schemii.common.api.errors import ApiProblem
+from schemii.common.backends.registry import console_dialect
 from schemii.common.connections.operations import TargetOperation
 from .source_decision import LiveSource
 
@@ -30,7 +31,7 @@ class RawConsoleAction(BaseModel):
         return self
 
 
-def required_actions(action):
+def required_actions(action, binding):
     operation = action['operation']
     ids = [f'console.{operation}']
     if operation == 'explain':
@@ -41,51 +42,34 @@ def required_actions(action):
     if executes and action.get('commitMode', 'manual') != 'manual':
         ids.append('console.commit')
     if operation == 'execute':
-        from schemii.common.postgres.query_plans import query_authorities
-        ids.extend('query.' + authority for authority in query_authorities(action['sql']) if authority in {'explain', 'analyze'})
-        from pglast import parse_sql
-        from pglast.enums import TransactionStmtKind as Kind
-        try:
-            nodes = parse_sql(action['sql'])
-        except Exception:
-            # PostgreSQL may accept syntax newer than our parser. Unknown SQL
-            # cannot silently acquire transaction or diagnostic authority.
+        dialect = console_dialect(binding.identity.resource.backend)
+        diagnostics = dialect.query_authorities(action["sql"])
+        ids.extend("query." + kind for kind in diagnostics if kind in {"explain", "analyze"})
+        controls = dialect.transaction_actions(action["sql"])
+        if controls is None:
+            # A server may accept syntax newer than our parser.
             ids.extend(("console.begin", "console.commit", "console.rollback", "query.explain", "query.analyze"))
-            nodes = ()
-        for node in nodes:
-            if type(node.stmt).__name__ == 'TransactionStmt':
-                kind = node.stmt.kind
-                ids.append('console.commit' if kind in {Kind.TRANS_STMT_COMMIT, Kind.TRANS_STMT_COMMIT_PREPARED, Kind.TRANS_STMT_PREPARE} else 'console.rollback' if kind in {Kind.TRANS_STMT_ROLLBACK, Kind.TRANS_STMT_ROLLBACK_PREPARED, Kind.TRANS_STMT_ROLLBACK_TO} else 'console.begin')
+        else:
+            ids.extend("console." + control for control in controls)
     return tuple(dict.fromkeys(ids))
 
 
-def target_operations(action):
+def target_operations(action, binding):
     name = action["operation"]
     required = [TargetOperation.RAW_SESSION]
     if name == "copy_upload":
         required.append(TargetOperation.BULK_IMPORT)
     if name == "copy_download":
         required.append(TargetOperation.CSV_EXPORT)
-    if name == "explain" or name == "execute" and {"query.analyze", "query.explain"}.intersection(required_actions(action)):
+    if name == "explain" or name == "execute" and {"query.analyze", "query.explain"}.intersection(required_actions(action, binding)):
         required.append(TargetOperation.EXPLAIN)
     # Unrestricted SQL and measured plans can change data. COPY TO can
     # also wrap a data-modifying statement with RETURNING.
     if (name in {"execute", "commit", "copy_upload"} or name == "explain" and action.get("analyze")
             or name == "copy_download" and (action.get("commitMode", "manual") != "manual"
-                                           or _copy_can_write(action["sql"]))):
+                                           or console_dialect(binding.identity.resource.backend).copy_can_write(action["sql"]))):
         required.append(TargetOperation.AI_WRITE)
     return tuple(required)
-
-
-def _copy_can_write(sql):
-    from pglast import parse_sql
-    try:
-        statement, = parse_sql(sql)
-        query = statement.stmt.query
-    except Exception:
-        return True
-    # Even a SELECT in a raw session can invoke a function with side effects.
-    return query is not None
 
 
 def raw_status(summary):
@@ -112,7 +96,7 @@ def _execution_metadata(receipt):
     return {key: receipt[key] for key in fields if key in receipt}
 
 
-def execute(ai, owner, chat, action, authorized, *, expected, sources=None):
+def execute(ai, owner, chat, action, authorized, *, expected, sources):
     from schemii.schemii.console.raw_session import SessionCreate, SqlCreate
     from schemii.schemii.console.raw_session import build_raw_explain_sql
     request = RawConsoleAction.model_validate(action)
@@ -125,22 +109,22 @@ def execute(ai, owner, chat, action, authorized, *, expected, sources=None):
     if operation == 'create':
         workspace = ai.services.workspaces.get(owner, chat.workspace_id)
         return manager.create(owner, chat.workspace_id, SessionCreate(console_id='con_' + uuid4().hex,
-            expected_workspace_revision=workspace.revision, expected_settings_revision=ai.services.console.settings(owner).revision), expected=expected)
+            expected_workspace_revision=workspace.revision, expected_settings_revision=ai.services.console.settings(owner).revision), expected=expected, check_session=check)
     if operation == 'list':
-        sessions = manager.list_sessions(owner, chat.workspace_id)
+        sessions = manager.list_sessions(owner, chat.workspace_id, check_session=check)
         check()
         return sessions
     session = manager.get(owner, chat.workspace_id, request.sessionId,
-                          validate_target=operation not in {'close', 'cancel'}, expected=expected)
+                          validate_target=operation not in {'close', 'cancel'}, expected=expected, check_session=check)
     if operation == 'inspect':
         def inspect():
-            result = {'session': manager.view(session), 'activity': manager.activity(session)}
+            result = {'session': manager.view(session), 'activity': manager.activity(session, check_session=check)}
             check()
             return result
 
         if not request.executionId:
             return inspect()
-        with manager.execution_receipt(session, request.executionId) as receipt:
+        with manager.execution_receipt(session, request.executionId, check_session=check) as receipt:
             return {**inspect(), 'execution': _execution_metadata(receipt)}
     if operation == 'cancel':
         with session['signalLock']:
@@ -152,28 +136,29 @@ def execute(ai, owner, chat, action, authorized, *, expected, sources=None):
     if operation == 'close':
         manager.close_session(session, expected_revision=request.expectedRevision)
         return {'sessionId': session['id'], 'closed': True, 'pendingWorkRolledBack': True}
-    sql = {'begin': 'BEGIN', 'commit': 'COMMIT', 'rollback': 'ROLLBACK'}.get(operation, request.sql)
+    sql = request.sql
+    if operation in {"begin", "commit", "rollback"}:
+        sql = console_dialect(expected.identity.resource.backend).transaction_sql(operation)
     if operation == 'explain':
-        sql = build_raw_explain_sql(sql, analyze=request.analyze)
+        sql = build_raw_explain_sql(session, sql, analyze=request.analyze)
     body = SqlCreate(sql=sql, commit_mode=request.commitMode, expected_revision=request.expectedRevision)
     if operation.startswith('copy_'):
         # A browser chooses/uploads a file or downloads the stream. Models never
         # receive file bytes or an arbitrary filesystem/network capability.
         direction = 'upload' if operation == 'copy_upload' else 'download'
         ticket = manager.ticket(session, body, direction, is_authorized=authorized, approved_sources=sources)
+        check()
         base = f'/api/v1/schemii/workspaces/{chat.workspace_id}/console/sessions/{session["id"]}/copy/{direction}s/{ticket["id"]}'
         return {'effect': 'browser_copy_handoff', 'direction': direction, 'sessionId': session['id'], 'ticketId': ticket['id'], 'url': base, 'method': 'PUT' if direction == 'upload' else 'GET', 'sql': sql, 'sqlExecuted': False}
     check()
-    execution = manager.reserve(session, body, approved_sources=sources)
-    from schemii.common.query_executions.cancellation import cancellable_connection
+    execution = manager.reserve(session, body, approved_sources=sources, check_session=check)
     try:
-        with cancellable_connection(session["raw"].connection):
-            manager.run(session, execution, body, is_authorized=authorized)
+        manager.run(session, execution, body, is_authorized=authorized)
     finally:
         if execution["status"] == "reserved":
             execution.update(status="cancelled")
             manager.release(session)
-    with manager.execution_receipt(session, execution["id"]) as receipt:
+    with manager.execution_receipt(session, execution["id"], check_session=check) as receipt:
         summary = _execution_metadata(receipt)
         check()
         return summary
@@ -184,14 +169,21 @@ class RawResults(BaseModel):
     executionId: str = Field(pattern=r'^rex_[0-9a-f]{32}$')
 
 
-def results(ai, owner, chat, arguments, *, sources=None):
+def results(ai, owner, chat, arguments, *, expected, sources=None):
     request = RawResults.model_validate(arguments)
     if not chat.capabilities.structured_data_read:
         raise ApiProblem(403, 'ai_permission_required', 'Enable Analyze query results')
     workspace = ai.services.workspaces.get(owner, chat.workspace_id)
-    binding = check_source(ai.connection_access, owner, workspace, TargetOperation.RAW_SESSION)
-    session = ai.raw_console.get(owner, chat.workspace_id, request.sessionId, expected=binding)
-    with ai.raw_console.execution_receipt(session, request.executionId, sources=sources) as receipt:
+    binding = check_source(ai.connection_access, owner, workspace, TargetOperation.RAW_SESSION, expected=expected)
+
+    def check():
+        current = ai.repository.get_chat(owner, chat.id)
+        if current.revision != chat.revision or not current.capabilities.structured_data_read:
+            raise ApiProblem(409, 'ai_permission_changed', 'Result access changed during inspection')
+        ai._check_delivery(binding, TargetOperation.RAW_SESSION)
+
+    session = ai.raw_console.get(owner, chat.workspace_id, request.sessionId, expected=binding, check_session=check)
+    with ai.raw_console.execution_receipt(session, request.executionId, sources=sources, check_session=check) as receipt:
         if sources is not None:
             digest = fingerprint(binding)
             sources.add(LiveSource(digest, result=TargetOperation.RAW_SESSION))
@@ -199,10 +191,7 @@ def results(ai, owner, chat, arguments, *, sources=None):
                 if request.executionId in session["plans"]:
                     sources.add(LiveSource(digest, result=TargetOperation.EXPLAIN))
         response = _sample_results(ai.policy, request, receipt)
-        current = ai.repository.get_chat(owner, chat.id)
-        if current.revision != chat.revision or not current.capabilities.structured_data_read:
-            raise ApiProblem(409, 'ai_permission_changed', 'Result access changed during inspection')
-        ai._check_delivery(binding)
+        check()
         return response
 
 

@@ -16,9 +16,12 @@ from copy import deepcopy
 from typing import Any, Literal
 
 from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr, create_model, model_validator
-from psycopg import sql
+from sqlglot import exp
 
 from schemii.common.api.models import ApiModel
+from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.adapter import AnalyticsDialect
+from schemii.common.backends.registry import dialect
 from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.store import WriteCheck
 from schemii.schemii.ai.source_decision import ApprovedSource
@@ -119,36 +122,12 @@ class MigrationReconcileAction(MigrationReconciliationRequest):
     execution_id: str = Field(pattern=r"^mex_[0-9a-f]{32}$")
 
 
-def relation_browser(
-    services: Any,
-    *,
-    connection_access: Any | None = None,
-) -> RelationBrowserService:
-    return RelationBrowserService(
-        workspaces=services.workspaces,
-        connections=(
-            connection_access
-            if connection_access is not None
-            else services.connections
-        ),
-    )
-
-
 def relation_read_query(
-    services: Any, owner: str, workspace: str, action: RelationRead,
-    *, connection_access: Any | None = None,
+    browser: RelationBrowserService, owner: str, workspace: str, action: RelationRead,
+    *, binding: TargetBinding,
 ) -> dict[str, str]:
-    """Resolve fresh live facts, then feed the ordinary batched-read pipeline.
-
-    This returns SQL only: execution, approval, result sampling, replay and row
-    privacy all stay with the existing Console/AI read workflow.
-    """
-
-    relation = relation_browser(
-        services, connection_access=connection_access
-    ).detail(
-        owner, workspace, action.relation_ref
-    ).relation
+    """Generate only reviewed, authorized columns for the ordinary read pipeline."""
+    relation = browser.resolve(owner, workspace, action.relation_ref)
     names = {column.name for column in relation.columns}
     selected = action.columns if action.columns is not None else [column.name for column in relation.columns]
     if not selected or len(selected) != len(set(selected)) or any(name not in names for name in selected):
@@ -156,43 +135,43 @@ def relation_read_query(
 
     if any(item.column not in names for item in [*action.filters, *action.order_by]):
         raise RelationBrowserError(422, "invalid_relation_columns", "Filter and order columns must exist in the current live relation")
-    projection = sql.SQL('COUNT(*) AS "row_count"') if action.count_only else sql.SQL(", ").join(sql.Identifier(name) for name in selected)
-    statement = sql.SQL("SELECT {} FROM {}.{}").format(projection, sql.Identifier(relation.namespace), sql.Identifier(relation.name))
-    predicates = []
-    operators = {"eq": "=", "ne": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
+    def column(name):
+        return exp.column(exp.to_identifier(name, quoted=True))
+
+    def parameter(value):
+        values.append(value)
+        return exp.Placeholder(this=str(len(values)))
+
+    values: list[Scalar] = []
+    operators = {"eq": exp.EQ, "ne": exp.NEQ, "lt": exp.LT, "lte": exp.LTE, "gt": exp.GT, "gte": exp.GTE}
+    projection = ([exp.alias_(exp.Count(this=exp.Star()), "row_count", quoted=True)]
+                  if action.count_only else [column(name) for name in selected])
+    query = exp.select(*projection).from_(exp.Table(
+        this=exp.to_identifier(relation.name, quoted=True),
+        db=exp.to_identifier(relation.namespace, quoted=True),
+    ))
     for item in action.filters:
-        identifier = sql.Identifier(item.column)
+        identifier = column(item.column)
+        predicate: exp.Expression
         if item.operator in {"is_null", "is_not_null"}:
-            predicate = sql.SQL("{} IS {}NULL").format(identifier, sql.SQL("NOT " if item.operator == "is_not_null" else ""))
+            predicate = exp.Is(this=identifier, expression=exp.Null())
+            if item.operator == "is_not_null":
+                predicate = exp.Not(this=predicate)
         elif item.operator == "in":
-            predicate = sql.SQL("{} IN ({})").format(identifier, sql.SQL(", ").join(sql.Literal(value) for value in item.value))
+            predicate = exp.In(this=identifier, expressions=[parameter(value) for value in item.value])
         else:
-            predicate = sql.SQL("{} {} {}").format(identifier, sql.SQL(operators[item.operator]), sql.Literal(item.value))
-        predicates.append(predicate)
-    if predicates:
-        statement += sql.SQL(" WHERE ") + sql.SQL(" AND ").join(predicates)
+            predicate = operators[item.operator](this=identifier, expression=parameter(item.value))
+        query.where(predicate, copy=False)
     if action.order_by and not action.count_only:
-        statement += sql.SQL(" ORDER BY ") + sql.SQL(", ").join(
-            sql.SQL("{} {}").format(sql.Identifier(item.column), sql.SQL(item.direction.upper())) for item in action.order_by
-        )
-    statement += sql.SQL(" LIMIT {} ").format(sql.Literal(action.limit))
-    return {"label": f"{'Count' if action.count_only else 'Rows'} from {relation.name}"[:200], "sql": statement.as_string()}
-
-
-def list_relations(
-    services: Any,
-    owner: str,
-    workspace: str,
-    action: RelationListAction,
-    *,
-    connection_access: Any | None = None,
-) -> Any:
-    return relation_browser(
-        services, connection_access=connection_access
-    ).list(
-        owner, workspace, cursor=action.cursor, page_size=action.page_size,
-        search=action.search,
-    )
+        query.order_by(*(exp.Ordered(this=column(item.column), desc=item.direction == "desc",
+                                     nulls_first=item.direction == "desc") for item in action.order_by), copy=False)
+    query.limit(action.limit, copy=False)
+    compiler = dialect(binding.identity.resource.backend)
+    if not isinstance(compiler, AnalyticsDialect):
+        raise BackendUnavailableError()
+    statement = compiler.compile(query, tuple(values))
+    label = f"{'Count' if action.count_only else 'Rows'} from {relation.name}"
+    return {"label": label[:200], "sql": compiler.display_sql(statement)}
 
 
 def execute_history(

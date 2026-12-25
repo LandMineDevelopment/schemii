@@ -2,32 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from pglast import ast, parse_sql
 from pglast.enums import FunctionParameterMode
 from pglast.parser import ParseError
 from pglast.stream import RawStream
 
-
-class RoutineDefinitionError(ValueError):
-    """A routine definition cannot be represented safely by Schemii."""
-
-    def __init__(self, message: str, *, code: str) -> None:
-        super().__init__(message)
-        self.code = code
-
-
-@dataclass(frozen=True, slots=True)
-class RoutineDefinition:
-    """Metadata derived entirely from one CREATE FUNCTION/PROCEDURE statement."""
-
-    name: str
-    kind: str
-    arguments: str
-    identity_arguments: str
-    return_type: str | None
-    language: str
+from schemii.common.backends.analysis import RoutineDefinition, RoutineDefinitionError
 
 
 def _render(node: object) -> str:

@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+import secrets
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+from schemii.common.backends import BackendUnavailableError, registry
+from schemii.common.backends.ddl import DDLDialect, DDLPlanningError, DDLRequest, DDLSession, MigrationWarning
+from schemii.common.backends.design import DesignValidationError, SchemiiDesignContent, design_fingerprint
+from schemii.common.backends.errors import GatewayError
+from schemii.common.backends.schema import SchemaModel
 from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
 from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
-from schemii.common.connections.store import ConnectionNotFoundError, WriteCheck
+from schemii.common.connections.store import WriteCheck
 from schemii.common.metadata.limit_events import LimitEventRecorder
-from schemii.common.postgres import PostgresGateway
-from schemii.common.postgres.errors import PostgresGatewayError
-from schemii.common.postgres.gateway import ColumnConversionBatch
-from schemii.common.postgres.models import PostgresCatalog
 from schemii.schemii.ai.source_decision import ApprovedSource, check_approved_sources
-from schemii.schemii.designs.importer import import_postgres_catalog
+from schemii.schemii.designs.importer import import_catalog
 from schemii.schemii.designs.history import design_change_summary
 from schemii.schemii.designs.models import (
     DesignBaselineResetPreview,
@@ -27,7 +29,6 @@ from schemii.schemii.designs.models import (
     DesignHistoryState,
     DesignHistoryTransitionRequest,
     DesignWorkspaceSnapshot,
-    SchemiiDesignContent,
     SchemiiDesignReplace,
 )
 from schemii.schemii.designs.store import (
@@ -35,9 +36,7 @@ from schemii.schemii.designs.store import (
     DesignHistoryBoundaryError,
     DesignMutationBlockedError,
     DesignRepository,
-    DesignValidationError,
     DesignWorkspaceNotFoundError,
-    design_fingerprint,
 )
 from schemii.schemii.workspaces.store import (
     WorkspaceDesignBootstrap,
@@ -61,8 +60,6 @@ from .execution import (
 from .models import (
     ColumnTypeAnalysis,
     ColumnTypeAnalysisRequest,
-    ColumnTypeConversion,
-    MigrationColumnOrderRebuild,
     MigrationDriftResolution,
     MigrationDriftResolutionRequest,
     MigrationExecution,
@@ -70,19 +67,9 @@ from .models import (
     MigrationPlan,
     MigrationPlanCreate,
     MigrationReconciliationRequest,
-    MigrationWarning,
 )
-from .conversions import CompiledConversion, compile_conversion, conversion_candidates, quote
-from .type_changes import classify_type_change
-from .planner import (
-    column_order_differences,
-    compile_migration_steps,
-    content_fingerprint,
-    import_warnings,
-    random_plan_id,
-    reconcile_designs,
-    tables_requiring_empty_for_required_columns,
-)
+from .planner import import_warnings, reconcile_designs
+from .review import review_digest
 from .repository import (
     ExecutionRecord,
     MigrationConflictError,
@@ -148,13 +135,13 @@ def _create_import_workspace(
     owner_id: str,
     request: WorkspaceCreateRecord,
     connection_revision: int,
-    catalog: PostgresCatalog,
+    catalog: SchemaModel,
 ) -> SchemiiWorkspace:
     """Build and persist one imported design through its atomic repository boundary."""
 
     # The initial desired design and baseline share source identities. Only
     # subsequent inspections need to align new IDs against an existing design.
-    imported = import_postgres_catalog(catalog)
+    imported = import_catalog(catalog)
     try:
         return workspaces.create_import(
             owner_id,
@@ -199,7 +186,6 @@ class MigrationService:
         *,
         repository: MigrationRepository,
         connection_access: ProductConnectionAccess,
-        postgres: PostgresGateway,
         workspaces: WorkspaceRepository,
         designs: DesignRepository,
         plan_ttl: timedelta = timedelta(minutes=15),
@@ -213,7 +199,6 @@ class MigrationService:
             raise ValueError("migration execution lease TTL must be positive")
         self._repository = repository
         self._connections = connection_access
-        self._postgres = postgres
         self._workspaces = workspaces
         self._designs = designs
         self._plan_ttl = plan_ttl
@@ -222,7 +207,6 @@ class MigrationService:
         self._execution_coordinator = MigrationExecutionCoordinator(
             repository=repository,
             connection_access=connection_access,
-            postgres=postgres,
             workspaces=workspaces,
             designs=designs,
             lease_ttl=execution_lease_ttl,
@@ -249,7 +233,7 @@ class MigrationService:
         owner_id: str,
         request: WorkspaceCreateRecord,
         binding: TargetBinding,
-        catalog: PostgresCatalog,
+        catalog: SchemaModel,
         *,
         expected: TargetBinding | None = None,
         sources: tuple[ApprovedSource, ...] = (),
@@ -262,7 +246,8 @@ class MigrationService:
                 request.connection_id is None
                 or (request.connection_owner_id or owner_id) != binding.identity.owner_id
                 or binding.product != "schemii"
-                or binding.identity.resource.backend != "postgresql"
+                or binding.identity.resource.backend != catalog.engine
+                or catalog.identity != binding.identity
                 or request.database != catalog.database
                 or request.namespace != catalog.namespace
             ):
@@ -382,7 +367,7 @@ class MigrationService:
                 ),
                 operation_kind="baseline_reset",
                 expected_baseline_id=(
-                    preview.baseline.id if preview.baseline.kind == "postgresql" else None
+                    None if preview.baseline.kind == "workspace_start" else preview.baseline.id
                 ),
             )
         except DesignConflictError as error:
@@ -482,7 +467,7 @@ class MigrationService:
             ) as target:
                 binding = target.binding
                 if (
-                    target.connection.database != workspace.database
+                    target.adapter.database != workspace.database
                     or binding.identity.owner_id != (workspace.connection_owner_id or owner_id)
                 ):
                     raise MigrationServiceError(
@@ -491,9 +476,42 @@ class MigrationService:
                         "The connection no longer targets the workspace database",
                     )
                 check_assistant()
-                catalog = target.backend.inspect_catalog(workspace.namespace)
-                if catalog.database != workspace.database or catalog.namespace != workspace.namespace:
-                    raise TargetChangedError()
+                with target.adapter.session(workspace.namespace) as session:
+                    if not isinstance(session, DDLSession):
+                        raise BackendUnavailableError()
+                    catalog = session.inspect_catalog()
+                    if (
+                        catalog.identity != binding.identity
+                        or catalog.database != workspace.database
+                        or catalog.namespace != workspace.namespace
+                    ):
+                        raise TargetChangedError()
+                    if (
+                        request.expected_catalog_fingerprint is not None
+                        and request.expected_catalog_fingerprint != catalog.fingerprint
+                    ):
+                        raise MigrationServiceError(
+                            409,
+                            "catalog_changed",
+                            "PostgreSQL changed after the catalog shown in the browser",
+                            details={"currentCatalogFingerprint": catalog.fingerprint},
+                        )
+
+                    reconciliation = reconcile_designs(
+                        baseline.content,
+                        design.content,
+                        catalog,
+                    )
+                    merged = reconciliation.merged or design.content
+                    ddl = session.plan_ddl(DDLRequest(
+                        catalog=catalog,
+                        live=reconciliation.live,
+                        desired=merged,
+                        conversions=tuple(request.column_type_conversions),
+                        rebuild_table_ids=(
+                            tuple(request.rebuild_table_ids) if request.rebuild_table_ids is not None else None
+                        ),
+                    ))
                 connection_revision = binding.identity.revision
                 self._connections.check_operation(
                     owner_id, workspace.connection_id, operation, expected=binding,
@@ -501,189 +519,13 @@ class MigrationService:
                 check_assistant()
         except TARGET_ERRORS as error:
             raise migration_target_error(error) from error
-        except PostgresGatewayError as error:
+        except DDLPlanningError as error:
+            raise MigrationServiceError(
+                502 if error.retryable else 409, error.code, str(error), retryable=error.retryable,
+            ) from error
+        except GatewayError as error:
             raise MigrationServiceError(502, "postgres_inspection_failed", str(error), retryable=True) from error
 
-        if (
-            request.expected_catalog_fingerprint is not None
-            and request.expected_catalog_fingerprint != catalog.fingerprint
-        ):
-            raise MigrationServiceError(
-                409,
-                "catalog_changed",
-                "PostgreSQL changed after the catalog shown in the browser",
-                details={"currentCatalogFingerprint": catalog.fingerprint},
-            )
-
-        reconciliation = reconcile_designs(
-            baseline.content,
-            design.content,
-            catalog,
-        )
-        merged = reconciliation.merged or design.content
-        order_differences = column_order_differences(
-            workspace.namespace,
-            reconciliation.live,
-            merged,
-        )
-        required_empty_tables = tables_requiring_empty_for_required_columns(
-            reconciliation.live,
-            merged,
-        )
-        empty_tables: frozenset[str] = frozenset()
-        inspected_table_names = frozenset({
-            *required_empty_tables,
-            *(item.table_name for item in order_differences),
-        })
-        rebuild_blockers: dict[str, tuple[str, ...]] = {}
-        if inspected_table_names:
-            try:
-                with self._connections.use_operation(
-                    owner_id, workspace.connection_id, operation, expected=binding,
-                    check_access=check_assistant,
-                ) as target:
-                    check_assistant()
-                    emptiness = self._postgres.table_emptiness(
-                        target.connection,
-                        workspace.namespace,
-                        tuple(inspected_table_names),
-                    )
-                    empty_tables = frozenset(
-                        name for name, is_empty in emptiness.items() if is_empty
-                    )
-                    rebuild_safety_names = tuple(
-                        item.table_name
-                        for item in order_differences
-                        if not item.blocking_reasons
-                    )
-                    if rebuild_safety_names:
-                        self._connections.check_operation(
-                            owner_id, workspace.connection_id, operation, expected=binding,
-                        )
-                        check_assistant()
-                        rebuild_blockers = self._postgres.table_column_rebuild_blockers(
-                            target.connection,
-                            workspace.namespace,
-                            rebuild_safety_names,
-                        )
-            except TARGET_ERRORS as error:
-                raise migration_target_error(error) from error
-            except PostgresGatewayError as error:
-                raise MigrationServiceError(
-                    502,
-                    "postgres_emptiness_check_failed",
-                    str(error),
-                    retryable=True,
-                ) from error
-        requested_rebuild_ids = (
-            set(request.rebuild_table_ids)
-            if request.rebuild_table_ids is not None
-            else {
-                item.table_id
-                for item in order_differences
-                if item.table_name in empty_tables
-                and not item.blocking_reasons
-                and not rebuild_blockers.get(item.table_name)
-            }
-        )
-        known_rebuild_ids = {item.table_id for item in order_differences}
-        invalid_rebuild_ids = sorted(requested_rebuild_ids - known_rebuild_ids)
-        order_rebuilds: list[MigrationColumnOrderRebuild] = []
-        eligible_rebuild_ids: set[str] = set()
-        populated_rebuild_ids: set[str] = set()
-        selected_rebuild_blockers: list[MigrationWarning] = []
-        for difference in order_differences:
-            reasons = [
-                *difference.blocking_reasons,
-                *rebuild_blockers.get(difference.table_name, ()),
-            ]
-            selected = difference.table_id in requested_rebuild_ids
-            eligible = not reasons
-            contains_data = difference.table_name not in empty_tables
-            order_rebuilds.append(MigrationColumnOrderRebuild(
-                table_id=difference.table_id,
-                table_name=difference.table_name,
-                current_order=list(difference.current_order),
-                desired_order=list(difference.desired_order),
-                selected=selected,
-                eligible=eligible,
-                contains_data=contains_data,
-                blocking_reasons=list(reasons),
-            ))
-            if selected and eligible:
-                eligible_rebuild_ids.add(difference.table_id)
-                if contains_data:
-                    populated_rebuild_ids.add(difference.table_id)
-            elif selected:
-                selected_rebuild_blockers.append(MigrationWarning(
-                    code="physical_column_order_rebuild_blocked",
-                    message=(
-                        f"PostgreSQL column order for {difference.table_name} cannot be rebuilt: "
-                        + " ".join(reasons)
-                    ),
-                    object_path=f"tables.{difference.table_name}.column_order",
-                ))
-        for table_id in invalid_rebuild_ids:
-            selected_rebuild_blockers.append(MigrationWarning(
-                code="physical_column_order_not_available",
-                message="The requested table no longer has a physical column-order difference.",
-                object_path=f"tables.{table_id}.column_order",
-            ))
-        selected_empty_rebuild_names = {
-            item.table_name
-            for item in order_rebuilds
-            if item.selected and item.eligible and not item.contains_data
-        }
-        required_empty_preconditions = frozenset({
-            *(required_empty_tables & empty_tables),
-            *selected_empty_rebuild_names,
-        })
-        conversion_reviews = []
-        pending_conversions = []
-        choices = {choice.column_id: choice for choice in request.column_type_conversions}
-        for before, after, old, new in conversion_candidates(reconciliation.live, merged):
-            choice = choices.pop(new.id, None)
-            validation_error = None
-            if choice:
-                try:
-                    compiled = compile_conversion(workspace.namespace, before, after, old, new, choice)
-                except ValueError as error:
-                    validation_error = str(error)
-                else:
-                    pending_conversions.append(compiled)
-                    conversion_reviews.append(compiled.review)
-                    continue
-            conversion_reviews.append(ColumnTypeConversion(
-                column_id=new.id, table_id=after.id, table_name=after.name,
-                column_name=new.name, source_type=old.data_type, target_type=new.data_type,
-                reason=classify_type_change(old.data_type, new.data_type).reason,
-                default_expression=f"{quote(new.name)}::{new.data_type}",
-                strategy=choice.strategy if choice else None,
-                expression=choice.expression if choice else None,
-                validation_error=validation_error,
-            ))
-        if choices:
-            raise MigrationServiceError(409, "column_conversion_changed", "A selected column no longer requires conversion. Refresh the review.")
-
-        conversions = self._validate_conversions(pending_conversions, binding, check_assistant)
-        conversion_blockers = [
-            MigrationWarning(
-                code="column_type_conversion_invalid", message=review.validation_error,
-                object_path=f"tables.{review.table_name}.columns.{review.column_name}",
-            )
-            for review in conversion_reviews if review.validation_error
-        ]
-        steps, compiler_blockers = compile_migration_steps(
-            workspace.namespace,
-            reconciliation.live,
-            merged,
-            empty_tables=empty_tables,
-            rebuild_table_ids=eligible_rebuild_ids,
-            populated_rebuild_table_ids=populated_rebuild_ids,
-            column_type_conversions=conversions,
-            order_differences=order_differences,
-        )
-        compiler_blockers.extend(conversion_blockers)
         warnings = list(reconciliation.warnings)
         if reconciliation.external_changes:
             warnings.insert(
@@ -697,8 +539,8 @@ class MigrationService:
                     object_path="schema",
                 ),
             )
-        blocking = [*compiler_blockers, *selected_rebuild_blockers]
-        destructive = any(step.destructive for step in steps)
+        blocking = list(ddl.blockers)
+        destructive = any(step.destructive for step in ddl.steps)
         if destructive and not request.allow_destructive:
             blocking.append(
                 MigrationWarning(
@@ -726,63 +568,28 @@ class MigrationService:
             if reconciliation.external_changes
             else "none"
         )
-        complete = (
-            not reconciliation.conflicts
-            and not compiler_blockers
-            and not selected_rebuild_blockers
-        )
-        merged_fingerprint = content_fingerprint(merged)
+        complete = not reconciliation.conflicts and not ddl.blockers
+        merged_fingerprint = design_fingerprint(merged)
         apply_capable = complete and (request.allow_destructive or not destructive)
         now = self._clock()
-        plan_id = random_plan_id()
-        digest_document = {
-            "version": 2,
-            "targetBinding": asdict(binding),
-            "planId": plan_id,
-            "workspaceId": workspace_id,
-            "workspaceRevision": workspace.revision,
-            "designRevision": design.revision,
-            "designFingerprint": design.fingerprint,
-            "baselineId": baseline.id,
-            "baselineRevision": baseline.revision,
-            "catalogFingerprint": catalog.fingerprint,
-            "mergedDesignFingerprint": merged_fingerprint,
-            "connectionId": workspace.connection_id,
-            "connectionRevision": connection_revision,
-            "database": workspace.database,
-            "namespace": workspace.namespace,
-            "allowDestructive": request.allow_destructive,
-            "columnTypeConversions": [item.model_dump(mode="json", by_alias=True) for item in conversion_reviews],
-            "rebuildTableIds": sorted(eligible_rebuild_ids),
-            "requiredEmptyTables": sorted(required_empty_preconditions),
-            "columnOrderRebuilds": [
-                item.model_dump(mode="json", by_alias=True) for item in order_rebuilds
-            ],
-            "steps": [step.model_dump(mode="json", by_alias=True) for step in steps],
-            "externalChanges": [
-                item.model_dump(mode="json", by_alias=True)
-                for item in reconciliation.external_changes
-            ],
-            "conflicts": [
-                item.model_dump(mode="json", by_alias=True)
-                for item in reconciliation.conflicts
-            ],
-            "warnings": [item.model_dump(mode="json", by_alias=True) for item in warnings],
-            "blockingDifferences": [
-                item.model_dump(mode="json", by_alias=True) for item in blocking
-            ],
-        }
-        review_digest = hashlib.sha256(
-            json.dumps(
-                digest_document,
-                ensure_ascii=False,
-                allow_nan=False,
-                separators=(",", ":"),
-                sort_keys=True,
-            ).encode("utf-8")
-        ).hexdigest()
-        plan = MigrationPlan(
-            id=plan_id,
+        authority = PlanAuthority(
+            baseline_content=baseline.content,
+            desired_content=design.content,
+            merged_content=merged,
+            live_content=reconciliation.live,
+            live_catalog=catalog,
+            allow_destructive=request.allow_destructive,
+            connection_id=workspace.connection_id,
+            connection_owner_id=binding.identity.owner_id,
+            connection_revision=connection_revision,
+            target_binding=binding,
+            database=workspace.database,
+            namespace=workspace.namespace,
+            required_empty_tables=ddl.required_empty_tables,
+            rebuild_table_ids=ddl.rebuild_table_ids,
+        )
+        fields = dict(
+            id=f"mpl_{secrets.token_hex(16)}",
             workspace_id=workspace_id,
             status="reviewable" if apply_capable else "blocked",
             workspace_revision=workspace.revision,
@@ -791,15 +598,14 @@ class MigrationService:
             baseline_revision=baseline.revision,
             catalog_fingerprint=catalog.fingerprint,
             merged_design_fingerprint=merged_fingerprint,
-            review_digest=review_digest,
             drift_status=drift_status,
             complete=complete,
             apply_capable=apply_capable,
             destructive=destructive,
-            column_type_conversions=conversion_reviews,
+            column_type_conversions=ddl.conversions,
             requires_external_change_acknowledgement=bool(reconciliation.external_changes),
-            column_order_rebuilds=order_rebuilds,
-            steps=steps,
+            column_order_rebuilds=ddl.rebuilds,
+            steps=ddl.steps,
             external_changes=reconciliation.external_changes,
             conflicts=reconciliation.conflicts,
             warnings=warnings,
@@ -807,6 +613,7 @@ class MigrationService:
             created_at=now,
             expires_at=now + self._plan_ttl,
         )
+        plan = MigrationPlan(**fields, review_digest=review_digest(fields, authority, baseline.id))
 
         def authorize_review(locked: LockedConnection | None = None) -> None:
             self._connections.check_operation(
@@ -821,22 +628,7 @@ class MigrationService:
                     owner_id=owner_id,
                     baseline_id=baseline.id,
                     plan=plan,
-                    authority=PlanAuthority(
-                        baseline_content=baseline.content,
-                        desired_content=design.content,
-                        merged_content=merged,
-                        live_content=reconciliation.live,
-                        live_catalog=catalog,
-                        allow_destructive=request.allow_destructive,
-                        connection_id=workspace.connection_id,
-                        connection_owner_id=binding.identity.owner_id,
-                        connection_revision=connection_revision,
-                        target_binding=binding,
-                        database=workspace.database,
-                        namespace=workspace.namespace,
-                        required_empty_tables=tuple(sorted(required_empty_preconditions)),
-                        rebuild_table_ids=tuple(sorted(eligible_rebuild_ids)),
-                    ),
+                    authority=authority,
                 ),
                 authorize=writer_authorization(authorize_review, check_turn),
             )
@@ -849,50 +641,6 @@ class MigrationService:
         except MigrationStorageUnavailableError as error:
             raise self._storage_error(error) from error
 
-    def _validate_conversions(
-        self,
-        pending: list[CompiledConversion],
-        binding: TargetBinding,
-        check_assistant: Callable[[], None],
-    ) -> dict[str, CompiledConversion]:
-        if not pending:
-            return {}
-        validated = {}
-        owner_id = binding.actor_id
-        connection_id = binding.identity.profile_id
-        operation = TargetOperation.MIGRATION_REVIEW
-        try:
-            # Keep one bounded connection. Release it before the owner lock,
-            # and recheck grants between probes without acquiring another lock.
-            with (
-                self._connections.use_operation(
-                    owner_id, connection_id, operation, expected=binding,
-                    check_access=check_assistant,
-                ) as target,
-                ColumnConversionBatch() as batch,
-            ):
-                for index, compiled in enumerate(pending):
-                    if index:
-                        current = self._connections.check_operation(owner_id, connection_id, operation)
-                        if current.identity.owner_id != binding.identity.owner_id:
-                            raise MigrationServiceError(
-                                409, "workspace_target_changed", "The workspace PostgreSQL identity changed",
-                            )
-                        binding.require_current(current)
-                    check_assistant()
-                    compiled.review.validation_error = self._postgres.validate_column_conversion(
-                        target.connection, compiled.validation_sql, batch=batch,
-                    )
-                    if not compiled.review.validation_error:
-                        validated[compiled.review.column_id] = compiled
-        except TargetChangedError as error:
-            raise migration_target_error(error) from error
-        except (PostgresGatewayError, ConnectionNotFoundError) as error:
-            raise MigrationServiceError(502, "conversion_validation_unavailable", str(error), retryable=True) from error
-        except TARGET_ERRORS as error:
-            raise migration_target_error(error) from error
-        return validated
-
     def analyze_column_type(self, owner_id: str, workspace_id: str, request: ColumnTypeAnalysisRequest) -> ColumnTypeAnalysis:
         workspace = self._workspace(owner_id, workspace_id)
         try:
@@ -900,9 +648,12 @@ class MigrationService:
         except MigrationStorageUnavailableError as error:
             raise self._storage_error(error) from error
         source = next((column for table in baseline.content.tables for column in table.columns if column.id == request.column_id), None) if baseline else None
-        if source is None:
+        if baseline is None or source is None:
             return ColumnTypeAnalysis(requires_conversion=False, source_type=None, target_type=request.target_type, reason="This column has no live baseline to convert.")
-        decision = classify_type_change(source.data_type, request.target_type)
+        dialect = registry.dialect(baseline.catalog.engine, baseline.catalog.version)
+        if not isinstance(dialect, DDLDialect):
+            raise MigrationServiceError(409, "database_design_required", "This design does not support migrations")
+        decision = dialect.assess_type_change(source.data_type, request.target_type)
         return ColumnTypeAnalysis(requires_conversion=decision.disposition == "blocked", source_type=source.data_type, target_type=request.target_type, reason=decision.reason)
 
     def get_plan(self, owner_id: str, plan_id: str) -> MigrationPlan:
@@ -993,14 +744,17 @@ class MigrationService:
                 owner_id, record.authority.connection_id, operation, expected=binding,
                 check_access=check_sources,
             ) as target:
-                if target.connection.database != record.authority.database:
+                if target.adapter.database != record.authority.database:
                     raise TargetChangedError()
                 check_sources()
-                current_catalog = target.backend.inspect_catalog(record.authority.namespace)
+                with target.adapter.session(record.authority.namespace) as session:
+                    current_catalog = session.inspect_catalog()
+                    if current_catalog.identity != binding.identity:
+                        raise TargetChangedError()
                 authorize_drift()
         except TARGET_ERRORS as error:
             raise migration_target_error(error) from error
-        except PostgresGatewayError as error:
+        except GatewayError as error:
             raise MigrationServiceError(502, "postgres_inspection_failed", str(error), retryable=True) from error
         if (
             current_catalog.database != record.authority.database

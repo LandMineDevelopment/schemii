@@ -10,30 +10,21 @@ from datetime import date
 import math
 from uuid import UUID
 
+from .join_types import type_family
 from .models import Derivation
 
 
-ARITHMETIC = {"add": "+", "subtract": "-", "multiply": "*", "divide": "/"}
+ARITHMETIC = {"add", "subtract", "multiply", "divide"}
 AGGREGATES = {"list", "count", "count_distinct", "sum", "avg", "min", "max"}
-NUMERIC_TYPES = {"smallint", "integer", "bigint", "decimal", "numeric", "real", "double precision", "int2", "int4", "int8", "float4", "float8"}
 
 
 def unique_keys(model, source):
     table = model.table_details[model.nodes[source]["table"]]
     keys = [key for key in table.get("uniqueKeys", []) if key and all(
-        model.column_details[table["name"]].get(column, {}).get("nullable") is False for column in key)]
+        model.column_details[table["name"]][column].nullable is False for column in key)]
     if table.get("primaryKey"):
         keys.append(table["primaryKey"])
     return keys
-
-
-def type_family(details):
-    value = details.get("dataType", details.get("data_type", "")).lower().split("(")[0].strip()
-    if value in NUMERIC_TYPES:
-        return "numeric"
-    if value in {"text", "varchar", "character varying", "char", "character"}:
-        return "text"
-    return value
 
 
 def validate_conditions(model, output, owner, kind):
@@ -47,9 +38,9 @@ def validate_conditions(model, output, owner, kind):
             model.validate(condition)
             continue
         details = model.column_details[model.nodes[node]["table"]][column]
-        data_type = details.get("dataType", details.get("data_type", "")).lower().split("(")[0].strip()
+        data_type = details.family
         if condition.get("valueSource") == "today":
-            if data_type and data_type != "date" and not data_type.startswith("timestamp"):
+            if data_type not in {"date", "timestamp"}:
                 raise ValueError("Today conditions require a date or timestamp source column.")
             continue
         domain = condition.get("domain")
@@ -76,7 +67,7 @@ def validate_conditions(model, output, owner, kind):
             if isinstance(member, str) and "\x00" in member:
                 raise ValueError("Condition values cannot contain null bytes.")
             try:
-                if data_type in NUMERIC_TYPES:
+                if type_family(details) == "numeric":
                     if isinstance(member, bool):
                         raise ValueError()
                     if not math.isfinite(float(member)):
@@ -86,7 +77,7 @@ def validate_conditions(model, output, owner, kind):
                 elif data_type == "uuid":
                     UUID(str(member))
             except (ValueError, TypeError):
-                raise ValueError(f"The condition on {model.nodes[node]['label']}.{column} requires a valid {data_type} value.") from None
+                raise ValueError(f"The condition on {model.nodes[node]['label']}.{column} requires a valid {details.data_type} value.") from None
 
 
 def configure(model):
@@ -148,9 +139,9 @@ def configure(model):
             if operation in ARITHMETIC and output.get("operand"):
                 numeric_columns.append(output["operand"])
             for column in numeric_columns:
-                details = model.column_details[model.nodes[contributor]["table"]].get(column, {})
-                kind = details.get("dataType", details.get("data_type", "")).lower().split("(")[0].strip()
-                if kind and kind not in NUMERIC_TYPES:
+                details = model.column_details[model.nodes[contributor]["table"]].get(column)
+                if details and type_family(details) != "numeric":
+                    kind = details.data_type
                     raise ValueError(f"{operation} requires numeric columns; {model.nodes[contributor]['label']}.{column} has type {kind}.")
             if definition["kind"] == "row":
                 if contributor != source or output["operation"] not in ARITHMETIC:
@@ -195,18 +186,3 @@ def attach(model):
                                 "derived": True, "enabled": True}
         model.graph[key].append((target, edge_id))
         model.graph[target].append((key, edge_id))
-
-
-def expression(output, value, operand, identifier, literal):
-    operation = output["operation"]
-    if operation in ARITHMETIC:
-        # Division uses numeric arithmetic and returns NULL for a zero divisor.
-        if operation == "divide":
-            return f"(CAST({value} AS NUMERIC) / NULLIF({operand}, 0))"
-        return f"({value} {ARITHMETIC[operation]} {operand})"
-    distinct = "DISTINCT " if output.get("distinct") or operation == "count_distinct" else ""
-    if operation == "list":
-        value = f"CAST({value} AS TEXT)"
-        return f"STRING_AGG({distinct}{value}, {literal(output.get('delimiter', ', '))} ORDER BY {value})"
-    function = "COUNT" if operation == "count_distinct" else operation.upper()
-    return f"{function}({distinct}{value})"

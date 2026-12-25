@@ -8,7 +8,15 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, model_validator
 
 from schemii.common.api.models import ApiModel
-from schemii.schemii.designs.models import DesignIdentifier, DesignObjectId
+from schemii.common.backends.ddl import (
+    ColumnTypeConversion,
+    ColumnTypeConversionChoice,
+    MigrationColumnOrderRebuild,
+    MigrationObjectKind,
+    MigrationStep,
+    MigrationWarning,
+)
+from schemii.common.backends.design import DesignObjectId
 
 
 MigrationPlanStatus = Literal[
@@ -27,20 +35,6 @@ MigrationExecutionStatus = Literal[
     "uncertain",
     "reconciliation_required",
 ]
-MigrationObjectKind = Literal[
-    "schema",
-    "type",
-    "table",
-    "column",
-    "constraint",
-    "index",
-    "relationship",
-    "function",
-    "procedure",
-    "view",
-    "materialized_view",
-    "trigger",
-]
 
 
 class ColumnTypeAnalysisRequest(ApiModel):
@@ -53,34 +47,6 @@ class ColumnTypeAnalysis(ApiModel):
     source_type: str | None
     target_type: str
     reason: str
-
-
-class ColumnTypeConversionChoice(ApiModel):
-    column_id: DesignObjectId
-    strategy: Literal["strict", "custom"]
-    expression: Annotated[str, Field(min_length=1, max_length=8192)] | None = None
-
-    @model_validator(mode="after")
-    def explicit_expression(self) -> "ColumnTypeConversionChoice":
-        if self.strategy == "custom" and not (self.expression or "").strip():
-            raise ValueError("a custom conversion requires a USING expression")
-        if self.strategy == "strict" and self.expression is not None:
-            raise ValueError("the server supplies the strict conversion expression")
-        return self
-
-
-class ColumnTypeConversion(ApiModel):
-    column_id: DesignObjectId
-    table_id: DesignObjectId
-    table_name: DesignIdentifier
-    column_name: DesignIdentifier
-    source_type: str
-    target_type: str
-    reason: str
-    default_expression: str
-    strategy: Literal["strict", "custom"] | None = None
-    expression: str | None = None
-    validation_error: str | None = None
 
 
 class MigrationPlanCreate(ApiModel):
@@ -107,14 +73,6 @@ class MigrationPlanCreate(ApiModel):
         if self.rebuild_table_ids is not None and len(self.rebuild_table_ids) != len(set(self.rebuild_table_ids)):
             raise ValueError("each table may be selected for physical reordering once")
         return self
-
-
-class MigrationWarning(ApiModel):
-    """One source-derived operational or drift warning."""
-
-    code: Annotated[str, Field(min_length=1, max_length=128)]
-    message: Annotated[str, Field(min_length=1, max_length=2048)]
-    object_path: str | None = Field(default=None, max_length=1024)
 
 
 class MigrationExternalChange(ApiModel):
@@ -145,35 +103,6 @@ class MigrationConflict(ApiModel):
         default_factory=lambda: ["pull_live", "keep_design"],
         min_length=1,
         max_length=2,
-    )
-
-
-class MigrationStep(ApiModel):
-    """One exact ordered SQL statement compiled and validated by the server."""
-
-    index: Annotated[int, Field(strict=True, ge=1)]
-    object_kind: MigrationObjectKind
-    object_path: Annotated[str, Field(min_length=1, max_length=1024)]
-    operation: Annotated[str, Field(min_length=1, max_length=128)]
-    sql: Annotated[str, Field(min_length=1, max_length=1024 * 1024)]
-    destructive: bool
-    requires_lock: bool
-    data_movement: bool = False
-
-
-class MigrationColumnOrderRebuild(ApiModel):
-    """One explicit physical-order reconstruction choice derived by the server."""
-
-    table_id: DesignObjectId
-    table_name: DesignIdentifier
-    current_order: list[DesignIdentifier] = Field(min_length=1, max_length=1600)
-    desired_order: list[DesignIdentifier] = Field(min_length=1, max_length=1600)
-    selected: bool
-    eligible: bool
-    contains_data: bool
-    blocking_reasons: list[Annotated[str, Field(min_length=1, max_length=2048)]] = Field(
-        default_factory=list,
-        max_length=100,
     )
 
 

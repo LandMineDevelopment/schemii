@@ -96,7 +96,7 @@ def discover(base_ref, report):
     checks = [
         ("test lines", partial(check_tests, report["test_lines"])),
         ("file sizes", partial(check_sizes, paths, base)),
-        ("common imports", partial(check_imports, files)),
+        ("import boundaries", partial(check_imports, files)),
     ]
     python = [str(p) for p in paths if p.suffix == ".py"]
     executable = os.getenv("SCHEMII_CI_PYTHON") or (
@@ -126,6 +126,7 @@ def discover(base_ref, report):
         "compile": python,
         "commands": [cmd for _, cmd in commands],
         "common_imports": "src/schemii/common",
+        "provider_imports": "checkout Python, stubs and shell Python heredocs",
         "file_limit": FILE_LIMIT,
         "test_lines": report["test_lines"],
         "test_limit_exclusive": TEST_LIMIT,

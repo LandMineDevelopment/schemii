@@ -52,22 +52,10 @@ class _PostgresModel(BaseModel):
         alias_generator=to_camel,
         extra="forbid",
         frozen=True,
+        hide_input_in_errors=True,
         populate_by_name=True,
         strict=True,
     )
-
-
-class PostgresConnectionTestResult(_PostgresModel):
-    ok: Literal[True] = True
-    database: PostgresIdentifier
-    server_version: CatalogText
-
-
-class PostgresNamespace(_PostgresModel):
-    """One schema visible to the PostgreSQL role behind a saved connection."""
-
-    name: PostgresIdentifier
-    system: bool
 
 
 class PostgresObjectIdentity(_PostgresModel):

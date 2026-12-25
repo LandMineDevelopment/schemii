@@ -11,8 +11,8 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_sqlite_id, is_working_id
-from schemii.common.sqlite.reader import ReadBudget
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id, is_working_id
+from schemii.common.backends.budgets import ReadBudget
 from . import sessions
 from .sessions import public_user, SESSION_SECONDS as SESSION_SECONDS
 from .store import AuthStore
@@ -79,14 +79,14 @@ def assign_direct_access(state, user_id, username, access):
         connections=access['connections'], dashboards=access['dashboards'])
 
 
-def has_sqlite(access):
-    return any(is_sqlite_id(g['connection_id'])
+def has_managed_files(access):
+    return any(is_file_id(g['connection_id'])
                for key in ('connections', 'dashboards') for g in access[key])
 
 
 def role_rights(role, *, include_members=True):
     """Compare permissions independent of database row order, including optional rights."""
-    rights = {('capability', c) for c in role['capabilities']}
+    rights: set[tuple[str, ...]] = {('capability', c) for c in role['capabilities']}
     if include_members:
         rights.update(('member', member) for member in role.get('user_ids', ()))
     for grant in role['connections']:
@@ -97,12 +97,12 @@ def role_rights(role, *, include_members=True):
         if grant.get('allow_row_updates') is True:
             rights.add(('row_updates', *key))
     for grant in role['dashboards']:
-        key = (grant['owner_id'], grant['dashboard_id'],
-               grant['connection_owner_id'], grant['connection_id'])
-        rights.add(('dashboard', *key))
+        dashboard = (grant['owner_id'], grant['dashboard_id'],
+                     grant['connection_owner_id'], grant['connection_id'])
+        rights.add(('dashboard', *dashboard))
         for permission in ('can_export', 'can_drill'):
             if grant[permission]:
-                rights.add((permission, *key))
+                rights.add((permission, *dashboard))
     return frozenset(rights)
 
 
@@ -158,10 +158,10 @@ def _check_expected_roles(state, user_id, data):
         raise HTTPException(409, 'Selected roles changed. Reload the roles and try again.')
 
 
-def _sqlite_memberships(selected, user_id):
+def _file_memberships(selected, user_id):
     """Only joining a role conveys its grants. Retention and removal need no probe."""
     return {key: role_rights(role) for key, role in selected.items()
-            if user_id not in role['user_ids'] and has_sqlite(role)}
+            if user_id not in role['user_ids'] and has_managed_files(role)}
 
 
 @dataclass(frozen=True)
@@ -173,7 +173,7 @@ class AccountGrantReview:
 
     def check_account(self, state, actor, direct_access, user_id=None, data=None):
         _check_expected_roles(state, user_id, data)
-        if self.memberships or (direct_access and has_sqlite(direct_access)):
+        if self.memberships or (direct_access and has_managed_files(direct_access)):
             require_provisioner(state, actor)
         if self.direct_reduction and not _reduces_direct_access(state, user_id, data, direct_access):
             raise HTTPException(409, 'Direct access changed. Reload the account and try again.')
@@ -181,11 +181,7 @@ class AccountGrantReview:
 
 @contextmanager
 def grant_transaction(store, budget: ReadBudget | None):
-    """Check after waiting for the writer and before the store persists staged edits.
-
-    Only check the clock and stop signal under the identity lock. Once the store
-    starts flushing, a later timeout cannot establish whether it committed.
-    """
+    """Check the clock and stop signal under lock, while rollback is still possible."""
     if budget:
         budget.check()
     with store.transaction(write=True) as state:
@@ -205,7 +201,7 @@ def require_provisioner(state, actor):
 def assign_roles(state, user_id, role_ids, review):
     """Check even an empty review: a previously PostgreSQL-only role may have changed."""
     selected = _selected_roles(state, role_ids)
-    if _sqlite_memberships(selected, user_id) != review.memberships:
+    if _file_memberships(selected, user_id) != review.memberships:
         raise HTTPException(409, 'Role access changed. Reload the account and try again.')
     for role_id, role in state['roles'].items():
         if role_id == PROVISIONER_ROLE_ID or role_id.startswith(DIRECT_ROLE_PREFIX):
@@ -251,11 +247,7 @@ class AuthService:
             return not self.store.state["users"]
 
     def read_snapshot(self):
-        """Read current account authority once for a bounded inventory request.
-
-        The detached transaction state is never retained between requests.
-        Individual authorization paths and inventory use the same policy below.
-        """
+        """Read current account authority once for a bounded inventory request."""
         with self.store.transaction() as state:
             return _AuthReadSnapshot(self.enabled, state)
 
@@ -264,7 +256,9 @@ class AuthService:
             rows=self.store.query("SELECT a.user_id AS id,a.username,a.is_admin,a.disabled,u.display_name FROM metadata.auth_accounts a JOIN metadata.users u ON u.id=a.user_id WHERE a.user_id=%s AND NOT a.disabled",(user_id,))
             return public_user(rows[0]) if rows else None
         with self.store.lock:
-            user = self.store.state["users"].get(user_id)
+            users = self.store.state["users"]
+            assert isinstance(users, dict)
+            user = users.get(user_id)
             return public_user(user) if user and not user["disabled"] else None
 
     def is_admin(self, user_id):
@@ -278,11 +272,17 @@ class AuthService:
             return sorted({c for row in rows for c in row['capabilities']})
         return self.store.memory_capabilities(user_id)
 
+    def has_capabilities(self, user_id, required):
+        if self.store.factory:
+            return bool(self.store.query(_CAPABILITIES_QUERY + ' AND r.capabilities ?& %s LIMIT 1',
+                                         (user_id, list(required))))
+        return any(set(required) <= set(r['capabilities']) for r in self.store.memory_actor_roles(user_id).values())
+
     @staticmethod
-    def lock_capability(cursor, user_id, capability):
+    def lock_capability(cursor, user_id, capability, *additional):
         """Hold one qualifying account membership through the caller's write."""
-        cursor.execute(_CAPABILITIES_QUERY + ' AND r.capabilities ? %s LIMIT 1 FOR SHARE',
-                       (user_id, capability))
+        cursor.execute(_CAPABILITIES_QUERY + ' AND r.capabilities ?& %s LIMIT 1 FOR SHARE',
+                       (user_id, [capability, *additional]))
         return cursor.fetchone() is not None
 
     @classmethod
@@ -302,11 +302,7 @@ class AuthService:
         return cursor.fetchone() is not None
 
     def connection_access(self, user_id, connection_id, product):
-        """Resolve one managed profile whose grant and product rights belong to the same role.
-
-        Private profiles belong to the caller and are resolved by ConnectionService.
-        Different matching database identities are ambiguous and must fail closed.
-        """
+        """Resolve one unambiguous managed profile with all rights on the same role."""
         if self.store.factory:
             query, parameters = self._authoring_grant_query(user_id, product)
             rows = self.store.query(
@@ -377,19 +373,19 @@ class AuthService:
 
     def review_account_grants(self, user_id, data, direct_access, budget=None):
         """Reject stale selections before probing targets that may no longer exist."""
-        sqlite = bool(direct_access and has_sqlite(direct_access))
-        can_reduce = user_id is not None and sqlite
+        managed_files = bool(direct_access and has_managed_files(direct_access))
+        can_reduce = user_id is not None and managed_files
         expected = getattr(data, 'expected', None)
         precheck = expected and direct_access and direct_access['connections']
         if not data.role_ids and not data.expected_roles and not can_reduce and not precheck:
-            return AccountGrantReview(budget=budget if sqlite else None), []
+            return AccountGrantReview(budget=budget if managed_files else None), []
         with self.store.transaction() as state:
             _check_expected_account(state, user_id, expected)
             _check_expected_roles(state, user_id, data)
             selected = _selected_roles(state, data.role_ids or [])
-            memberships = _sqlite_memberships(selected, user_id)
+            memberships = _file_memberships(selected, user_id)
             reduction = can_reduce and _reduces_direct_access(state, user_id, data, direct_access)
-            review = AccountGrantReview(memberships, reduction, budget if sqlite or memberships else None)
+            review = AccountGrantReview(memberships, reduction, budget if managed_files or memberships else None)
             return review, [selected[key] for key in memberships]
 
     def create_user(self, data, actor=None, setup_token=None, *, review=None):
@@ -517,7 +513,7 @@ class _AuthReadSnapshot:
         self.users = state['users']
         self.roles = state['roles']
         self.active_user_ids = tuple(user_id for user_id, user in self.users.items() if not user['disabled'])
-        self._user_roles = {}
+        self._user_roles: dict[str, list[dict]] = {}
         for role in self.roles.values():
             for user_id in role['user_ids']:
                 self._user_roles.setdefault(user_id, []).append(role)
@@ -536,6 +532,10 @@ class _AuthReadSnapshot:
 
     def authorized_connection_ids(self, user_id, product):
         return {grant['connection_id'] for _, grant in self.authoring_grants(user_id, product)}
+
+    def has_capabilities(self, user_id, required):
+        return bool(self.user(user_id)) and any(
+            set(required) <= set(r['capabilities']) for r in self._user_roles.get(user_id, ()))
 
     def authoring_grants(self, user_id, product):
         capability = f'{product}:access'

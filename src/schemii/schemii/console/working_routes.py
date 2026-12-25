@@ -20,16 +20,18 @@ from schemii.common.api.models import ApiModel
 from schemii.common.auth.service import COOKIE
 from schemii.common.auth.sessions import SessionEndedError, WriteSession
 from schemii.common.backends import TargetOperation
-from schemii.common.connections.operations import AuthorizedWorking, TargetChangedError
+from schemii.common.backends.adapter import DatabaseSession
+from schemii.common.backends.budgets import ReadBudget
+from schemii.common.backends.files import SnapshotReadError, WorkingError
+from schemii.common.backends.results import BrowseRequest, RowPatch
+from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata import Principal, get_current_principal
-from schemii.common.sqlite.errors import WorkingError
-from schemii.common.sqlite.http import (
+from schemii.common.connections.file_http import (
     SnapshotRequestBudget,
     budget_options,
     working_problem,
 )
-from schemii.common.sqlite.reader import ReadBudget, SnapshotReadError
 
 from .snapshot_values import PAGE_LIMIT, Blob, Scalar, format_rows
 from .working_service import Outcome, WorkingOutcomes
@@ -235,44 +237,76 @@ class _Access:
         self.actor = principal.user_id
         self.session = WriteSession(request.app.state.auth, request.cookies.get(COOKIE))
         self.copies = request.app.state.services.connections.working
+        self.access = request.app.state.services.connections.for_product("schemii")
         self.outcomes: WorkingOutcomes = request.app.state.working_outcomes
         self.budget = budget
+
+    def _options(self, body: Binding) -> dict:
+        if body.actor_id != self.actor:
+            raise ApiProblem(403, "working_denied", "The signed-in account changed.")
+        return dict(
+            write_session=self.session, expected_revision=body.revision,
+            **budget_options(self.budget),
+        )
 
     def run(
         self,
         connection_id: str,
         body: Binding,
         operation: TargetOperation,
-        build: Callable[[AuthorizedWorking], ApiModel],
+        build: Callable[[DatabaseSession, bool], ApiModel],
     ) -> Response:
-        if body.actor_id != self.actor:
-            raise ApiProblem(403, "working_denied", "The signed-in account changed.")
-
+        options = self._options(body)
         with (
             _errors(),
-            self.copies.use_operation(
-                self.actor,
-                connection_id,
-                operation,
-                self.session,
-                expected_revision=body.revision,
-                **budget_options(self.budget),
-            ) as target,
+            self.access.use_operation(self.actor, connection_id, operation, **options) as target,
+            target.adapter.session("main") as session,
         ):
-            binding = target.binding
-            editable = target.allow_row_updates
-            data = build(target)
+            binding, permissions = target.binding, target.permissions
+            data = build(session, permissions.allow_row_updates)
 
         def confirm() -> None:
-            # An outcome remains useful even if the operator has since
-            # taken the file offline. Data always requires the same file.
-            self.copies.confirm(
-                binding,
-                self.session,
-                allow_row_updates=editable,
-                require_file=not isinstance(data, Result),
-                **budget_options(self.budget),
+            self.access.check_operation(
+                self.actor, connection_id, operation, expected=binding,
+                expected_permissions=permissions, **options,
             )
+
+        return _CheckedResponse(data, confirm)
+
+    def outcome(self, connection_id: str, body: Save | Status) -> Response:
+        # Replays and status remain useful when a file is offline. Only the
+        # winner of the durable operation-ID claim may open a live writer.
+        options = self._options(body)
+
+        def checked(expected: TargetBinding | None = None) -> TargetBinding:
+            return self.access.check_outcome(self.actor, connection_id, expected=expected, **options)
+
+        def update() -> None:
+            assert isinstance(body, Save)
+            patch = RowPatch(
+                body.table, body.key.value, body.schema_fingerprint, body.row_digest,
+                {c.column: (c.value.storage_class, c.value.value) for c in body.changes},
+            )
+            with (
+                self.access.use_operation(
+                    self.actor, connection_id, TargetOperation.UPDATE_ROW, expected=binding, **options
+                ) as target,
+                target.adapter.session("main") as session,
+            ):
+                session.update_row(patch)
+
+        with _errors():
+            binding = checked()
+            if isinstance(body, Save):
+                outcome = self.outcomes.save(
+                    binding, body.operation_id, body.model_dump_json().encode(), update,
+                )
+            else:
+                outcome = self.outcomes.status(binding, body.operation_id)
+            data = Result(operation_id=body.operation_id, outcome=outcome)
+
+        def confirm() -> None:
+            checked(binding)
 
         return _CheckedResponse(data, confirm)
 
@@ -311,11 +345,11 @@ def list_copies(access: Access) -> Response:
 
 @router.post("/{connection_id}/catalog", response_model=Catalog)
 def catalog(connection_id: ProfileId, body: Binding, access: Access) -> Response:
-    def inspect(target: AuthorizedWorking) -> Catalog:
-        tables = target.backend.inspect_catalog("main").tables
+    def inspect(session: DatabaseSession, editable: bool) -> Catalog:
+        tables = session.inspect_catalog().tables
         return Catalog(
-            tables=[table.name for table in tables],
-            allow_row_updates=target.allow_row_updates,
+            tables=[table.name for table in tables if table.browsable],
+            allow_row_updates=editable,
         )
 
     return access.run(connection_id, body, TargetOperation.INSPECT_CATALOG, inspect)
@@ -323,9 +357,10 @@ def catalog(connection_id: ProfileId, body: Binding, access: Access) -> Response
 
 @router.post("/{connection_id}/browse", response_model=Page)
 def browse(connection_id: ProfileId, body: Browse, access: Access) -> Response:
-    def read(target: AuthorizedWorking) -> Page:
-        page = target.backend.browse(body.table, body.offset, body.limit)
+    def read(session: DatabaseSession, editable: bool) -> Page:
+        page = session.browse(BrowseRequest(body.table, body.offset, body.limit))
         table = page.table
+        columns = [column.name for column in page.result.columns]
         rows = format_rows(page.result, check=access.budget.check)
         for row, lengths in zip(rows, page.truncated, strict=True):
             for cell, length in zip(row, lengths, strict=True):
@@ -335,14 +370,14 @@ def browse(connection_id: ProfileId, body: Browse, access: Access) -> Response:
                         cell["byte_length"] = length
         return Page.model_validate(
             dict(
-                columns=page.result.columns,
+                columns=columns,
                 rows=rows,
                 offset=body.offset,
                 limit=body.limit,
                 stable_key=table.stable_key,
                 has_more=page.has_more,
-                allow_row_updates=target.allow_row_updates,
-                key_index=page.result.columns.index(table.key)
+                allow_row_updates=editable,
+                key_index=columns.index(table.key)
                 if table.key is not None
                 else None,
                 read_only_reason=table.reason,
@@ -355,8 +390,8 @@ def browse(connection_id: ProfileId, body: Browse, access: Access) -> Response:
 
 @router.post("/{connection_id}/row", response_model=Record)
 def read_row(connection_id: ProfileId, body: ReadRow, access: Access) -> Response:
-    def read(target: AuthorizedWorking) -> Record:
-        record = target.backend.row(body.table, body.key.value)
+    def read(session: DatabaseSession, editable: bool) -> Record:
+        record = session.row(body.table, body.key.value)
         (row,) = format_rows(record.result, check=access.budget.check)
         fields = [
             EditableField.model_validate(field, from_attributes=True)
@@ -366,7 +401,7 @@ def read_row(connection_id: ProfileId, body: ReadRow, access: Access) -> Respons
         ]
         return Record.model_validate(
             dict(
-                columns=record.result.columns,
+                columns=[column.name for column in record.result.columns],
                 row=row,
                 fields=fields,
                 schema_fingerprint=record.schema_fingerprint,
@@ -382,32 +417,9 @@ def read_row(connection_id: ProfileId, body: ReadRow, access: Access) -> Respons
 
 @router.post("/{connection_id}/save", response_model=Result)
 def save(connection_id: ProfileId, body: Save, access: Access) -> Response:
-    def edit(target: AuthorizedWorking) -> Result:
-        changes: dict[str, tuple[str, str | None]] = {
-            item.column: (item.value.storage_class, item.value.value)
-            for item in body.changes
-        }
-        outcome = access.outcomes.save(
-            target.binding,
-            body.operation_id,
-            body.model_dump_json().encode(),
-            lambda: target.backend.update_row(
-                body.table,
-                body.key.value,
-                body.schema_fingerprint,
-                body.row_digest,
-                changes,
-            ),
-        )
-        return Result(operation_id=body.operation_id, outcome=outcome)
-
-    return access.run(connection_id, body, TargetOperation.UPDATE_ROW, edit)
+    return access.outcome(connection_id, body)
 
 
 @router.post("/{connection_id}/status", response_model=Result)
 def status(connection_id: ProfileId, body: Status, access: Access) -> Response:
-    def recover(target: AuthorizedWorking) -> Result:
-        outcome = access.outcomes.status(target.binding, body.operation_id)
-        return Result(operation_id=body.operation_id, outcome=outcome)
-
-    return access.run(connection_id, body, TargetOperation.UPDATE_ROW, recover)
+    return access.outcome(connection_id, body)

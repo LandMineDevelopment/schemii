@@ -1,67 +1,23 @@
-"""Conservative equality compatibility for authored connections, without casts."""
+"""Semantic field families and conservative equality checks for authored joins."""
 
-import re
-
-_NUMERIC = {"smallint", "integer", "bigint", "numeric", "real", "double precision"}
-_ALIASES = {
-    "int2": "smallint",
-    "int4": "integer",
-    "int": "integer",
-    "int8": "bigint",
-    "decimal": "numeric",
-    "float4": "real",
-    "float8": "double precision",
-    "varchar": "character varying",
-    "bool": "boolean",
-    "timestamp": "timestamp without time zone",
-    "timestamptz": "timestamp with time zone",
-    "time": "time without time zone",
-    "timetz": "time with time zone",
-}
-_EQUALITY = _NUMERIC | {
-    "text",
-    "character varying",
-    "character",
-    "boolean",
-    "uuid",
-    "date",
-    "timestamp without time zone",
-    "timestamp with time zone",
-    "time without time zone",
-    "time with time zone",
-    "interval",
-    "bytea",
-    "jsonb",
-    "inet",
-    "cidr",
-    "macaddr",
-    "macaddr8",
-    "bit",
-    "bit varying",
-    "money",
-    "oid",
-}
+from schemii.common.backends.adapter import AnalyticsDialect
+from schemii.common.backends.schema import SchemaColumn
 
 
-def normalized_type(value: str | None) -> str:
-    value = re.sub(r"\s+", " ", (value or "").strip().lower())
-    value = re.sub(r"\(\s*\d+(?:\s*,\s*\d+)?\s*\)", "", value).strip()
-    return _ALIASES.get(value, value)
+def type_family(column: SchemaColumn) -> str:
+    if column.family in {"integer", "float", "numeric"}:
+        return "numeric"
+    if column.family == "text":
+        return "text"
+    # A broad family like 'other' does not establish equality compatibility.
+    return column.data_type.lower().split("(")[0].strip()
 
 
-def comparable_types(left: str | None, right: str | None) -> bool:
-    left, right = normalized_type(left), normalized_type(right)
-    if left not in _EQUALITY or right not in _EQUALITY:
-        return False
-    return (
-        left == right
-        or {left, right} <= _NUMERIC
-        or {left, right} <= {"text", "character varying"}
-    )
-
-
-def validate_join_types(left: str | None, right: str | None) -> None:
-    if not comparable_types(left, right):
+def validate_join_types(
+    dialect: AnalyticsDialect, left: str, right: str, *, comparison: bool = False
+) -> None:
+    if not dialect.comparable_types(left, right):
+        label = "Comparison" if comparison else "Connection"
         raise ValueError(
-            f"Connection columns must have comparable types without casts ({left or 'unknown'} and {right or 'unknown'})."
+            f"{label} columns must have comparable types without casts ({left or 'unknown'} and {right or 'unknown'})."
         )

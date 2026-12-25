@@ -23,9 +23,9 @@ from schemii.common.ai.limits import record_ai_limit
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.query_executions.cancellation import QueryCancellationRegistry, check_query_authority
-from schemii.common.postgres.errors import PostgresConsoleCancelledError
-from schemii.common.postgres.console.models import ConsoleExecutionCreate
-from schemii.schemii.designs.models import (
+from schemii.common.backends.errors import ConnectionCapacityError, ConsoleCancelledError
+from schemii.schemii.catalog.service import inspect_workspace_catalog, visible_catalog_document
+from schemii.common.backends.design import (
     DesignCheckConstraint,
     DesignColumn,
     DesignFunction,
@@ -36,8 +36,8 @@ from schemii.schemii.designs.models import (
     DesignTrigger,
     DesignType,
     DesignView,
-    SchemiiDesignReplace,
 )
+from schemii.schemii.designs.models import SchemiiDesignReplace
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
 from .models import (
@@ -55,14 +55,15 @@ from . import reads
 from . import actions
 from .action_policy import (
     ACTION_POLICIES, ActionReference, HISTORICAL_ACTIONS, TEMPORARY_ANSWER, disabled_action_ids,
-    read_operations, restore_sources, source_evidence,
-    historical_messages, historical_operation, required_action_ids, target_action,
+    action_modes, read_operations, restore_sources, source_evidence,
+    historical_messages, historical_operation, required_action_ids, target_action, target_operations,
 )
 from .app_actions import GUARDED_ACTIONS, InventoryBinding, WORKSPACE_METADATA, inventory_targets, inventory
-from .source_decision import DIRECT_OPERATIONS, ApprovedSource, LiveSource, check_approved_sources, current_targets, source_snapshot
+from .source_decision import CATALOG_OPERATIONS, DIRECT_OPERATIONS, ApprovedSource, LiveSource, check_approved_sources, current_targets, source_snapshot
 from .design_permissions import design_permission_ids
 from .write_actions import execute_write
 from .tools import (
+    DIRECT_TOOLS,
     authority_manifest,
     normalize_tool_call,
     permission_label,
@@ -143,13 +144,9 @@ class AiService:
         self.repository = repository
         self.runtime = runtime
         self.services = services
-        if connection_access is None:
-            connections = getattr(services, "connections", None)
-            for_product = getattr(connections, "for_product", None)
-            connection_access = (
-                for_product("schemii") if callable(for_product) else connections
-            )
-        self.connection_access = connection_access
+        self.connection_access: ProductConnectionAccess = (
+            connection_access if connection_access is not None else services.connections.for_product("schemii")
+        )
         self.raw_console = None
         self.policy = services.admin_config.ai
         self._streams: dict[tuple[str, str, str], _Stream] = {}
@@ -186,18 +183,19 @@ class AiService:
             return {}
         return result
 
-    def _delivery_allowed(self, owner, chat_id, sources, binding, *, capture=None):
+    def _delivery_allowed(self, owner, chat_id, sources, binding, *, capture=None, grants=()):
         required = set(sources)
         if binding is not None:
             required.add(binding)
-        return required <= self._current_sources(owner, chat_id, required, capture=capture)
+        operations = {binding: set(grants)} if grants else {}
+        return required <= self._current_sources(owner, chat_id, required, capture=capture, operations=operations)
 
-    def _current_sources(self, owner, chat_id, sources, proposals=(), *, capture=None):
+    def _current_sources(self, owner, chat_id, sources, proposals=(), *, capture=None, operations=None):
         """Resolve action-specific permissions first, then decide the whole disclosure together."""
         reviews = [p for p in proposals if target_action(p)]
         if not sources and not reviews:
             return set()
-        if capture is None and not reviews and all(isinstance(item, TargetBinding) for item in sources):
+        if not operations and capture is None and not reviews and all(isinstance(item, TargetBinding) for item in sources):
             return set(current_targets(self.services.connections, owner, sources))
         chat = self.repository.get_chat(owner, chat_id)
         # A proposal carries the flat set disclosed to its generating request.
@@ -211,33 +209,35 @@ class AiService:
                        and not disabled_action_ids(chat.capabilities, "app_action",
                                                    {"operation": item.operation, "args": {}})}
         selections = inventory_targets(self.services, owner, inventories)
-        operations = {}
-        required = {item: item for item in sources if isinstance(item, TargetBinding)}
+        operations = operations or {}
+        required: dict[Any, TargetBinding | None] = {
+            item: item for item in sources if isinstance(item, TargetBinding)
+        }
         for item in sources:
             if isinstance(item, LiveSource):
+                grants: tuple[TargetOperation, ...]
                 if item.result is not None:
                     if not chat.capabilities.structured_data_read:
                         continue
-                    operation = item.result
+                    grants = (item.result,)
                 elif item.tool is None:
                     if not chat.capabilities.live_catalog:
                         continue
-                    operation = TargetOperation.INSPECT_CATALOG
+                    grants = CATALOG_OPERATIONS
                 elif tool_enabled(item.tool, chat.capabilities):
-                    operation = DIRECT_OPERATIONS.get(item.tool)
-                    if operation is None:
+                    grants = DIRECT_OPERATIONS.get(item.tool, ())
+                    if not grants:
                         continue
                 else:
                     continue
                 try:
                     workspace = self.services.workspaces.get(owner, chat.workspace_id)
-                    binding = check_source(self.connection_access, owner, workspace, operation)
+                    binding = check_source(self.connection_access, owner, workspace, *grants)
                 except (ApiProblem, WorkspaceNotFoundError):
                     continue
                 if fingerprint(binding) == item.digest:
                     required[item] = binding
-                    if capture is not None:
-                        operations.setdefault(binding, set()).add(operation)
+                    operations.setdefault(binding, set()).update(grants)
 
         ids = {item.proposal_id for item in sources if isinstance(item, ActionReference)}
         reviews.extend(self._reviews_for(owner, chat_id, ids - {p.id for p in reviews}))
@@ -249,9 +249,9 @@ class AiService:
             if isinstance(binding, InventoryBinding):
                 # Historical list receipts never carry inventory contents.
                 binding = None
-            if capture is not None and binding is not None:
+            if binding is not None:
                 operations.setdefault(binding, set()).update(
-                    self._target_operations(proposal.action_type, proposal.details))
+                    target_operations(proposal.action_type, proposal.details, binding))
             required[proposal.id] = binding
             if proposal.status == "succeeded":
                 required[ActionReference(proposal.id, proposal.digest)] = binding
@@ -261,7 +261,7 @@ class AiService:
         targets = {binding for binding in required.values() if binding is not None}
         targets.update(binding for group in selections.values() for binding in group)
         retained = (item for item in sources if isinstance(item, ApprovedSource))
-        current, matched = source_snapshot(self.services.connections, owner, targets, retained)
+        current, matched = source_snapshot(self.services.connections, owner, targets, retained, grants=operations)
         required.update(matched)
         if capture is not None:
             for source, binding in matched.items():
@@ -301,15 +301,19 @@ class AiService:
     def _project_history(proposals, operations, current):
         """Preserve the status of unavailable actions without disclosing their destination."""
         allowed = {}
+        app_actions = {}
         visible = []
         for proposal in proposals:
             if target_action(proposal) and proposal.id not in current:
                 visible.append(proposal.model_copy(update={"details": {}, "summary": "Database action unavailable"}))
                 continue
             allowed[proposal.id] = proposal.action_type
+            if proposal.action_type == "app_action":
+                app_actions[proposal.id] = proposal.details.get("operation")
             visible.append(proposal)
         return visible, [
-            historical_operation(item, authorized=allowed.get(item.proposal_id) == item.kind
+            historical_operation(item, app_action=app_actions.get(item.proposal_id),
+                                 authorized=allowed.get(item.proposal_id) == item.kind
                                  or (item.kind == "app_action" and item.status == "succeeded"
                                      and ("receipt", item.proposal_id) in current))
             for item in operations
@@ -470,9 +474,12 @@ class AiService:
         self._stop_chat_work(owner, chat_id, session_id)
         return updated
 
-    def _query_authorized(self, owner, chat_id, turn_id, revision):
+    def _query_authorized(self, owner, chat_id, turn_id, revision, required=()):
         try:
-            return (self.repository.get_chat(owner, chat_id).revision == revision
+            chat = self.repository.get_chat(owner, chat_id)
+            modes = action_modes(chat.capabilities) if required else {}
+            return (chat.revision == revision
+                    and all(modes.get(key, "disabled") != "disabled" for key in required)
                     and self.repository.get_turn(owner, chat_id, turn_id).status != "cancelled")
         except Exception:
             return False
@@ -564,15 +571,23 @@ class AiService:
 
     def _live_catalog(self, workspace, binding, chat_id, sources):
         actor = binding.actor_id
-        captured = []
+        captured: list[ApprovedSource] = []
         if sources and not self._delivery_allowed(actor, chat_id, sources, binding, capture=captured):
             raise AiServiceError(409, "ai_permission_changed", "A source changed. Request a fresh catalog.")
         approved = tuple(captured)
-        with use_probe(self.connection_access, binding, TargetOperation.INSPECT_CATALOG,
-                       check_sources=lambda: check_approved_sources(
-                           self.connection_access, actor, approved)) as target:
-            catalog = target.backend.inspect_catalog(workspace.namespace)
-        return catalog.model_dump(by_alias=True)
+
+        def check():
+            check_query_authority()
+            if not self.repository.get_chat(actor, chat_id).capabilities.live_catalog:
+                raise AiServiceError(403, "ai_permission_changed", "Live catalog access changed.")
+            self._check_delivery(binding, TargetOperation.INSPECT_CATALOG)
+            check_approved_sources(self.connection_access, actor, approved)
+
+        with use_probe(self.connection_access, binding, TargetOperation.INSPECT_READABLE, check_sources=check) as target:
+            catalog = inspect_workspace_catalog(target, workspace.namespace)
+            if catalog.database != workspace.database or catalog.namespace != workspace.namespace:
+                raise AiServiceError(409, "target_changed", "The workspace target changed.")
+            return visible_catalog_document(catalog)
 
     def _zen_scope(self, owner: str, workspace_id: str) -> tuple[str, str | None, str | None]:
         workspace = self.services.workspaces.get(owner, workspace_id)
@@ -724,7 +739,7 @@ class AiService:
             with self._query_cancellation.scope(owner, chat_id, turn_id,
                     is_authorized=lambda: self._query_authorized(owner, chat_id, turn_id, revision)):
                 return self._run_turn(owner, chat_id, turn_id)
-        except PostgresConsoleCancelledError:
+        except ConsoleCancelledError:
             self._discard_stream((owner, chat_id, turn_id))
             # Stop may race background dispatch, before _run_turn claims work.
             try:
@@ -924,7 +939,7 @@ class AiService:
                 pass
             code = getattr(error, "code", "ai_turn_failed")
             message = ("Database connection slots are in use. Close unused console sessions or wait for active queries to finish, then retry."
-                       if code == "postgres_connection_capacity_reached" else str(error) if isinstance(error, (PiError, AiServiceError))
+                       if code == ConnectionCapacityError.code else str(error) if isinstance(error, (PiError, AiServiceError))
                        else "The assistant turn could not be completed. Try again; no unvalidated action was applied.")
             try:
                 record_stage("response", "failed", "Assistant turn stopped")
@@ -956,28 +971,13 @@ class AiService:
         if kind == "app_action":
             from .app_actions import action_target
             return action_target(self.services, owner, chat.workspace_id, action, expected=expected)
-        operations = self._target_operations(kind, action)
+        if expected is None and (kind in {"sql_write", "data_read"} or
+                kind == "raw_console" and action["operation"] not in {"close", "cancel"}):
+            expected = check_source(self.connection_access, owner, workspace, expected=expected)
+        operations = target_operations(kind, action, expected)
         if operations:
             return check_source(self.connection_access, owner, workspace, *operations, expected=expected)
         return None
-
-    @staticmethod
-    def _target_operations(kind, action):
-        if kind == "app_action":
-            from .app_actions import target_operations
-            return target_operations(action["operation"])
-        if kind == "raw_console" and action["operation"] not in {"close", "cancel"}:
-            from .raw_actions import target_operations
-            return target_operations(action)
-        if kind == "data_read":
-            return read_operations(action)
-        if kind == "sql_write":
-            return (TargetOperation.AI_WRITE,)
-        if kind == "migration_apply":
-            return (TargetOperation.AI_WRITE, TargetOperation.MIGRATION_APPLY)
-        if kind in {"migration_review", "migration_resolve", "migration_reconcile"}:
-            return (TargetOperation.MIGRATION_REVIEW,)
-        return ()
 
     @staticmethod
     def _proposal_digest(chat, workspace_revision, design_revision, capability, kind, action, binding, evidence=()):
@@ -1015,10 +1015,11 @@ class AiService:
     def _checked_review(self, owner, chat, proposal, action):
         # The saved effect classification is digest-bound. Only dispatch
         # re-applies the design edit against the current design.
-        if disabled_action_ids(chat.capabilities, proposal.action_type, action):
-            raise AiServiceError(403, "ai_permission_required", "Action permission changed.")
         workspace = self.services.workspaces.get(owner, chat.workspace_id)
-        return self._reviewed_target(owner, chat, workspace, proposal, action, require_digest=True)
+        binding = self._reviewed_target(owner, chat, workspace, proposal, action, require_digest=True)
+        if disabled_action_ids(chat.capabilities, proposal.action_type, action, binding):
+            raise AiServiceError(403, "ai_permission_required", "Action permission changed.")
+        return binding
 
     def _can_resume_action(self, owner, chat, proposal, action, operation, *, targets=None):
         """Validate the saved action against its own current destination, without executing it."""
@@ -1045,12 +1046,13 @@ class AiService:
 
     def _read_target(self, owner, chat, operation, *, sources=None):
         proposal = self.repository.get_proposal(owner, chat.id, operation.proposal_id)
+        # Inspecting a retained result and issuing its SQL are distinct actions.
         workspace = self.services.workspaces.get(owner, chat.workspace_id)
         binding = self._reviewed_target(owner, chat, workspace, proposal, proposal.details)
         self._require_proposal_sources(owner, chat, proposal, binding)
         if sources is not None:
             sources.update(restore_sources(proposal.source_evidence))
-            sources.update(LiveSource(fingerprint(binding), result=op) for op in read_operations(proposal.details))
+            sources.update(LiveSource(fingerprint(binding), result=op) for op in read_operations(proposal.details, binding))
         return binding, proposal
 
     def _require_proposal_sources(self, owner, chat, proposal, binding, *, capture=None):
@@ -1059,14 +1061,20 @@ class AiService:
             # An owner can still stop the exact session. This never delivers
             # its activity, execution or results.
             return
-        if evidence and not self._delivery_allowed(owner, chat.id, restore_sources(evidence), binding, capture=capture):
+        if not evidence and (capture is None or binding is None):
+            return
+        grants = target_operations(proposal.action_type, proposal.details, binding) if isinstance(binding, TargetBinding) else ()
+        if not self._delivery_allowed(owner, chat.id, restore_sources(evidence), binding, capture=capture, grants=grants):
             raise AiServiceError(409, "ai_permission_changed", "A source changed. Request a fresh proposal.")
 
     def _save_tool_proposal(self, owner, chat, turn_id, name, arguments, *, rerun_of=None, replay_capabilities=None, expected=None, sources=()):
         current = self.repository.get_chat(owner, chat.id)
         if current.revision != chat.revision:
             raise AiServiceError(409, "ai_policy_changed", "Permissions changed; no action was saved")
-        proposed = normalize_tool_call(name, arguments)
+        workspace = self.services.workspaces.get(owner, chat.workspace_id)
+        if name in {"schemii_read_query", "schemii_explain_query"}:
+            expected = check_source(self.connection_access, owner, workspace, expected=expected)
+        proposed = normalize_tool_call(name, arguments, expected)
         if replay_capabilities is not None:
             # Only the server can attach origins. The public tool schema never
             # accepts this marker, and its contents participate in the digest.
@@ -1082,15 +1090,21 @@ class AiService:
             if rerun_of:
                 proposed.action["rerunOf"] = rerun_of
         all_prior = self.repository.list_proposals(owner, chat.id)
-        workspace = self.services.workspaces.get(owner, chat.workspace_id)
         design = self.services.designs.get(owner, chat.workspace_id)
-        authorized_action, _ = self._authorize_action(current.capabilities, proposed.action_type, proposed.action, design)
+        binding = self._action_target(owner, chat, workspace, proposed.action_type, proposed.action, expected=expected)
+        authorized_action, _ = self._authorize_action(current.capabilities, proposed.action_type, proposed.action, design, binding)
         if (proposed.action_type == "raw_console" and authorized_action.get("operation") == "inspect"
                 and authorized_action.get("executionId")):
             # A review can disclose diagnostics from a different chat.
             sources = set(sources)
-            session = self.raw_console.get(owner, chat.workspace_id, authorized_action["sessionId"])
-            with self.raw_console.execution_receipt(session, authorized_action["executionId"], sources=sources):
+
+            def check():
+                check_query_authority()
+                self._check_delivery(binding, TargetOperation.RAW_SESSION)
+
+            session = self.raw_console.get(owner, chat.workspace_id, authorized_action["sessionId"],
+                                           expected=binding, check_session=check)
+            with self.raw_console.execution_receipt(session, authorized_action["executionId"], sources=sources, check_session=check):
                 pass
         evidence = source_evidence(sources)
         proposed = replace(proposed, action=authorized_action,
@@ -1126,7 +1140,6 @@ class AiService:
             raise AiServiceError(413, "ai_proposal_size_limit_reached", "This turn reached its proposal-size limit; split the request",
                 limit_event=LimitEventNotice(limit_name=f"ai.{name}", configured_limit=getattr(self.policy, name),
                     observed_value=size if name == "proposal_bytes" else used + size, resource="ai_turn"))
-        binding = self._action_target(owner, chat, workspace, proposed.action_type, proposed.action, expected=expected)
         digest = self._proposal_digest(chat, workspace.revision, design.revision,
                                        proposed.capability, proposed.action_type, proposed.action, binding, evidence)
         saved = self.repository.create_proposal(owner, chat.id, turn_id, proposed.capability,
@@ -1152,45 +1165,30 @@ class AiService:
 
     def _read_tool_result(self, owner, chat_id, name, arguments, turn_id, *, expected=None, sources=None):
         chat = self.repository.get_chat(owner, chat_id)
-        from .tools import DIRECT_TOOLS
         if name in DIRECT_TOOLS and not tool_enabled(name, chat.capabilities, arguments):
             raise AiServiceError(403, "ai_permission_required", f"Enable the action for {name} in Assistant settings")
         if name in DIRECT_OPERATIONS:
             workspace = self.services.workspaces.get(owner, chat.workspace_id)
-            binding = check_source(self.connection_access, owner, workspace, DIRECT_OPERATIONS[name], expected=expected)
-            result = self._direct_result(owner, chat, name, arguments, sources=sources)
-            self._check_delivery(binding, DIRECT_OPERATIONS[name])
-            return result
-        return self._direct_result(owner, chat, name, arguments, turn_id, sources=sources)
+            grants = DIRECT_OPERATIONS[name]
+            binding = check_source(self.connection_access, owner, workspace, *grants, expected=expected)
 
-    def _direct_result(self, owner, chat, name, arguments, turn_id=None, *, sources=None):
+            def check():
+                check_query_authority()
+                current = self.repository.get_chat(owner, chat_id)
+                if current.revision != chat.revision or not tool_enabled(name, current.capabilities, arguments):
+                    raise AiServiceError(403, "ai_permission_changed", "The request's permissions changed")
+                if not self._delivery_allowed(owner, chat.id, sources or (), binding, grants=grants):
+                    raise AiServiceError(409, "ai_permission_changed", "A source changed. Request a fresh inspection.")
+
+            check()
+            result = reads.direct_result(self, owner, chat, name, arguments, binding, sources, check)
+            check()
+            return result
         if name == "schemii_raw_results":
-            # Raw results check assistant access inside the receipt's delivery checks.
             from .raw_actions import results
-            return results(self, owner, chat, arguments, sources=sources)
-        if name == "schemii_query_activity":
-            from .tools import QueryActivity
-            request = QueryActivity.model_validate(arguments)
-            # Resolve through the chat workspace before inspecting the shared execution.
-            capture = {"sources": sources} if sources is not None else {}
-            self.services.console.get(owner, chat.workspace_id, request.executionId, **capture)
-            return self.services.console.activity(owner, request.executionId)
-        if name == "schemii_get_migration_plan":
-            return actions.migration_plan(self.services, owner, chat.workspace_id,
-                actions.MigrationPlanReference.model_validate(arguments)).model_dump(mode="json", by_alias=True)
-        if name == "schemii_list_relations":
-            return actions.list_relations(
-                self.services,
-                owner,
-                chat.workspace_id,
-                actions.RelationListAction.model_validate(arguments),
-                connection_access=self.connection_access,
-            ).model_dump(mode="json", by_alias=True)
+            return results(self, owner, chat, arguments, expected=expected, sources=sources)
         if name == "schemii_preview_reset":
             return actions.preview_baseline_reset(self.services, owner, chat.workspace_id).model_dump(mode="json", by_alias=True)
-        if name == "schemii_migration_status":
-            return actions.migration_status(self.services, owner, chat.workspace_id,
-                actions.MigrationStatusAction.model_validate(arguments)).model_dump(mode="json", by_alias=True)
         return reads.tool_result(self, owner, chat.id, name, arguments, turn_id, sources=sources)
 
     def _migration_execution_context(self, owner, workspace_id):
@@ -1253,8 +1251,8 @@ class AiService:
                     or proposal.expected_workspace_revision != workspace.revision):
                 raise AiServiceError(409, "ai_batch_changed", "The reviewed batch changed or expired; review it again")
             action = self.repository.proposal_action(owner, chat_id, proposal.id)
-            self._authorize_action(chat.capabilities, proposal.action_type, action, design)
             binding = self._reviewed_target(owner, chat, workspace, proposal, action)
+            self._authorize_action(chat.capabilities, proposal.action_type, action, design, binding)
             self._require_proposal_sources(owner, chat, proposal, binding)
         results = []
         revision = design.revision
@@ -1294,34 +1292,43 @@ class AiService:
                 "ai_context_changed",
                 "The workspace or design changed; request a fresh proposal",
             )
-        authorized_action, candidate = self._authorize_action(chat.capabilities, proposal.action_type, action, design)
         binding = self._reviewed_target(owner, chat, workspace, proposal, action)
+        authorized_action, candidate = self._authorize_action(chat.capabilities, proposal.action_type, action, design, binding)
         # Writers and discovery probes need the original evidence after a
         # queue, metadata lock or target connection wait.
         guarded = proposal.action_type.startswith("migration_") or (
             proposal.action_type == "app_action" and action["operation"] in GUARDED_ACTIONS
         ) or proposal.action_type in {"data_read", "raw_console", "sql_write"}
-        sources = [] if guarded else None
+        sources: list[ApprovedSource] | None = [] if guarded else None
         self._require_proposal_sources(owner, chat, proposal, binding, capture=sources)
+        approved = tuple(sources or ())
+        required = required_action_ids(proposal.action_type, authorized_action, binding)
+        grants = target_operations(proposal.action_type, action, binding)
+        cleanup = proposal.action_type == "raw_console" and action["operation"] in {"close", "cancel"}
         if binding is not None:
             self._require_instance_access(owner, chat.provider_id, chat.model_id,
                                           chat.reasoning_effort, chat.workspace_id)
 
         def authorized(*, delivery=False):
-            if not self._query_authorized(owner, chat_id, proposal.turn_id, chat.revision):
+            if not self._query_authorized(owner, chat_id, proposal.turn_id, chat.revision, required):
                 return False
+            if cleanup:
+                return True
             if binding is not None or getattr(proposal, "source_evidence", ()):
                 try:
                     current = self.services.workspaces.get(owner, chat.workspace_id)
                     self._require_instance_access(owner, chat.provider_id, chat.model_id,
                                                   chat.reasoning_effort, chat.workspace_id)
-                    self._action_target(owner, chat, current, proposal.action_type, action, expected=binding)
-                    if getattr(proposal, "source_evidence", ()):
-                        self._require_proposal_sources(owner, chat, proposal, binding)
-                        return True
+                    if proposal.action_type == "app_action":
+                        self._action_target(owner, chat, current, proposal.action_type, action, expected=binding)
+                    elif binding is not None:
+                        check_source(self.connection_access, owner, current, *grants, expected=binding)
+                    self._require_proposal_sources(owner, chat, proposal, binding)
+                    if approved:
+                        check_approved_sources(self.connection_access, owner, approved)
                     # A single returned receipt also needs a decision after the
                     # target lookup. Inventories already do this in inventory().
-                    if delivery and isinstance(binding, TargetBinding):
+                    if delivery and not approved and isinstance(binding, TargetBinding):
                         return binding in current_targets(self.services.connections, owner, [binding])
                 except Exception:
                     return False
@@ -1330,7 +1337,7 @@ class AiService:
         try:
             with self._query_cancellation.scope(owner, chat_id, proposal.turn_id, is_authorized=authorized):
                 result = self._dispatch(owner, chat, workspace, proposal, body, authorized_action,
-                                        design, candidate, binding, authorized, tuple(sources or ()))
+                                        design, candidate, binding, authorized, approved, required)
             # An automatic tool's result stays in memory across provider rounds.
             # Retain its exact dispatch guard without retaining a target session.
             protected = binding is not None or getattr(proposal, "source_evidence", ())
@@ -1341,11 +1348,11 @@ class AiService:
                     and not authorized(delivery=True)):
                 return historical_operation(result, authorized=False)
             return result
-        except PostgresConsoleCancelledError as error:
+        except ConsoleCancelledError as error:
             raise AiServiceError(409, "ai_request_cancelled", "The request was stopped or its permissions changed. Remaining queries were not run.") from error
 
     def _dispatch(self, owner, chat, workspace, proposal, body, authorized_action,
-                  design, candidate, binding, authorized, sources):
+                  design, candidate, binding, authorized, sources, required):
         chat_id, proposal_id = chat.id, proposal.id
         operation, proposal, action = self.repository.begin_operation(
             owner,
@@ -1356,7 +1363,7 @@ class AiService:
             body.expected_chat_revision,
             proposal.capability,
             datetime.now(timezone.utc),
-            required_actions=required_action_ids(proposal.action_type, authorized_action),
+            required_actions=required,
         )
         # The repository returns the digest-bound payload; only the server's
         # effect classifier can attach design permission IDs for older proposals.
@@ -1377,10 +1384,9 @@ class AiService:
             if (binding is not None or proposal.action_type == "app_action"
                     or getattr(proposal, "source_evidence", ())) and not authorized():
                 raise AiServiceError(409, "ai_request_cancelled", "The request was stopped or its permissions changed")
-            retained = sources if getattr(proposal, "source_evidence", ()) else None
             if proposal.action_type == "raw_console":
                 from .raw_actions import execute as execute_raw
-                summary = execute_raw(self, owner, chat, action, authorized, expected=binding, sources=retained)
+                summary = execute_raw(self, owner, chat, action, authorized, expected=binding, sources=sources)
                 resource_kind = "rawConsoleSession"
                 resource_id = summary.get("sessionId") or summary.get("id")
             elif proposal.action_type == "app_action":
@@ -1434,11 +1440,11 @@ class AiService:
                 summary = {"effect": "design_history_updated", "designRevision": self.services.designs.get(owner, chat.workspace_id).revision, "liveDatabaseChanged": False}
             elif proposal.action_type == "sql_write":
                 summary = execute_write(self.services, owner, chat.workspace_id, workspace.revision, action,
-                    expected=binding, is_authorized=authorized, sources=retained)
+                    expected=binding, is_authorized=authorized, sources=sources)
                 resource_kind, resource_id = "consoleTransaction", summary["transactionId"]
             elif proposal.action_type == "data_read":
                 summary = reads.execute_batch(self, owner, chat, proposal, operation, action,
-                                              expected=binding, sources=retained)
+                                              expected=binding, sources=sources)
                 resource_kind = "consoleResult"
                 resource_id = next((item.get("resultId") for item in summary["results"] if item.get("resultId")), None)
             elif proposal.action_type == "console_script":
@@ -1476,12 +1482,12 @@ class AiService:
                 pass  # Deleted chats have no receipt to update; retain the cause.
             raise
 
-    def _authorize_action(self, capabilities, kind, action, design=None):
+    def _authorize_action(self, capabilities, kind, action, design=None, binding=None):
         candidate = None
         if kind == "design_change":
             candidate = self._design_candidate(design, action)
             action = {**action, "requiredActions": design_permission_ids(design.content, candidate)}
-        disabled = disabled_action_ids(capabilities, kind, action)
+        disabled = disabled_action_ids(capabilities, kind, action, binding)
         if disabled:
             raise AiServiceError(403, "ai_permission_required",
                 "Enable these actions in Assistant settings: " + ", ".join(disabled),
@@ -1683,38 +1689,6 @@ class AiService:
                     return True
         return False
 
-    def _run_query(
-        self, owner: str, workspace_id: str, workspace_revision: int, sql: str, *, expected: TargetBinding,
-        sources: tuple[ApprovedSource, ...] | None = None,
-    ) -> Any:
-        check_target(self.connection_access, owner, expected.identity.profile_id,
-                     TargetOperation.CONSOLE_READ, expected=expected)
-        execution = self.services.console.reserve(
-            owner,
-            workspace_id,
-            ConsoleExecutionCreate(
-                console_id=f"con_{secrets.token_hex(16)}",
-                expected_workspace_revision=workspace_revision,
-                expected_settings_revision=self.services.console.settings(owner).revision,
-                mode="managed_read",
-                statements=[sql],
-            ),
-            expected=expected,
-            approved_sources=sources,
-        )
-        self.services.console.run(owner, execution.id)
-        # Console records cancellation as a terminal receipt instead of raising.
-        # Preserve the stop signal for the surrounding AI batch as well.
-        check_query_authority()
-        completed = self.services.console.get(owner, workspace_id, execution.id)
-        if completed.status != "succeeded" or not completed.results:
-            raise AiServiceError(
-                422,
-                completed.error_code or "ai_query_failed",
-                completed.error_message or "The query failed",
-            )
-        return completed
-
     def query_result(
         self,
         owner: str,
@@ -1739,6 +1713,7 @@ class AiService:
         chat = self.repository.get_chat(owner, chat_id)
         summary = operation.result_summary or {}
         binding, proposal = self._read_target(owner, chat, operation, sources=sources)
+        check = reads.read_guard(self, owner, chat, operation, binding)
         rerun = False
         try:
             page = self.services.console.page(
@@ -1746,7 +1721,7 @@ class AiService:
                 chat.workspace_id,
                 summary["executionId"],
                 summary["resultId"],
-                cursor,
+                cursor, check_session=check,
             )
         except Exception as error:
             if (
@@ -1755,12 +1730,12 @@ class AiService:
             ):
                 raise
             workspace = self.services.workspaces.get(owner, chat.workspace_id)
-            self._authorize_action(chat.capabilities, "data_read", action)
-            captured = []
+            self._authorize_action(chat.capabilities, "data_read", action, binding=binding)
+            captured: list[ApprovedSource] = []
             self._require_proposal_sources(owner, chat, proposal, binding, capture=captured)
-            execution = self._run_query(
-                owner, chat.workspace_id, workspace.revision, action["sql"], expected=binding,
-                sources=tuple(captured) if proposal.source_evidence else None,
+            execution = reads.run_query(
+                self, owner, chat.workspace_id, workspace.revision, action["sql"], expected=binding,
+                sources=tuple(captured), check=check,
             )
             result = execution.results[0]
             self.repository.finish_operation(
@@ -1778,7 +1753,7 @@ class AiService:
                 },
             )
             page = self.services.console.page(
-                owner, chat.workspace_id, execution.id, result.id, None
+                owner, chat.workspace_id, execution.id, result.id, None, check_session=check
             )
             rerun = True
             self.repository.add_event(
@@ -1794,9 +1769,8 @@ class AiService:
                 },
             )
 
-        self._check_delivery(binding, TargetOperation.CONSOLE_READ)
-        self._require_proposal_sources(owner, chat, proposal, binding)
         rows = self._bounded_rows(page.rows)
+        check()
         freshness_notice = None
         if rerun:
             freshness_notice = (

@@ -1,8 +1,8 @@
-"""Schemii policy over the shared bounded PostgreSQL Console gateway."""
+"""Product authority, receipts and bounded leases for console executions."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import csv
@@ -16,7 +16,6 @@ from typing import Callable, Iterator, Mapping
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import BackendUnavailableError
-from schemii.common.connections.models import PostgresConnectionProfile, ResolvedPostgresConnection
 from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.service import ConnectionService, ProductConnectionAccess
@@ -31,25 +30,21 @@ from schemii.common.metadata.limit_events import (
     LimitEventRecorder,
     new_limit_event,
 )
-from schemii.common.postgres import (
-    PostgresConsoleCancelledError,
-    PostgresConsoleLimitError,
-    PostgresConsoleQueryError,
-    PostgresConsoleReadSession,
-    PostgresConsoleTransaction,
-    PostgresCommitUncertainError,
-    PostgresConnectionCapacityError,
-    PostgresGateway,
-    PostgresGatewayError,
+from schemii.common.backends.adapter import ManagedTransaction, RawAccess, RetainedRead, RetainedSession
+from schemii.common.backends.budgets import ReadCancellation
+from schemii.common.backends.errors import (
+    ConsoleCancelledError,
+    ConsoleLimitError,
+    ConsoleQueryError,
+    CommitUncertainError,
+    ConnectionCapacityError,
+    GatewayError,
 )
-from schemii.common.postgres.admission import admission_scope
-from schemii.common.postgres.console.execution import (
+from schemii.common.backends.registry import BackendRegistry, console_dialect
+from schemii.common.backends.results import QueryResult, Statement
+from schemii.common.backends.console import (
     ConsoleStatementValidationError,
     MAX_CONSOLE_STATEMENTS,
-    validate_read_only_statements,
-    validate_transaction_statements,
-)
-from schemii.common.postgres.console.models import (
     ConsoleExecution,
     ConsoleExecutionCreate,
     ManagedReadCreate,
@@ -61,8 +56,6 @@ from schemii.common.postgres.console.models import (
     ConsoleTransactionCreate,
     ConsoleTransactionExecutionCreate,
 )
-from schemii.common.postgres.console.execution import ConsoleQueryResult
-from schemii.common.postgres.query_plans import query_authorities
 from schemii.schemii.workspaces.store import (
     WorkspaceNotFoundError,
     WorkspaceRepository,
@@ -98,17 +91,6 @@ DEFAULT_CONSOLE_SETTINGS = ConsoleSettings(
 LOGGER = logging.getLogger(__name__)
 CONSOLE_TRANSACTION_IDLE_TTL = timedelta(minutes=5)
 CONSOLE_TRANSACTION_MAXIMUM_TTL = timedelta(minutes=30)
-
-
-def matches_target(
-    owner_id: str, target: ConsoleTarget, profile: PostgresConnectionProfile | ResolvedPostgresConnection,
-) -> bool:
-    """Check a profile fetched by the reserved connection ID against its binding."""
-    return (
-        profile.revision == target.connection_revision
-        and profile.database == target.database
-        and (getattr(profile, "owner_id", None) or owner_id) == (target.connection_owner_id or owner_id)
-    )
 
 
 @contextmanager
@@ -156,6 +138,7 @@ class _ExecutionScope:
     check_sources: Callable[[], None] | None = field(default=None, repr=False)
     source_entries: Mapping[str, object] | None = field(default=None, repr=False)
     approved_sources: tuple[ApprovedSource, ...] | None = field(default=None, repr=False)
+    parameters: tuple[tuple[object, ...], ...] = field(default=(), repr=False)
 
     def check(self, record: ConsoleExecutionRecord, access) -> None:
         if self.report_id != getattr(access, "resource_id", None):
@@ -165,7 +148,7 @@ class _ExecutionScope:
             check_target(access, record.owner_id, record.target, TargetOperation.EXPLAIN, expected=self.binding)
 
 
-class _StatementAccessError(PostgresConsoleQueryError):
+class _StatementAccessError(ConsoleQueryError):
     """Carry an access denial through the gateway's statement cleanup path."""
 
     def __init__(self, error: ConsoleServiceError | ApiProblem, index: int):
@@ -175,10 +158,12 @@ class _StatementAccessError(PostgresConsoleQueryError):
 
 @dataclass(slots=True)
 class _ActiveConsoleExecution:
-    # Available for independent monitoring and cancellation only inside use_operation.
-    target: ResolvedPostgresConnection | None = field(default=None, repr=False)
-    control_lock: threading.Lock = field(default_factory=threading.Lock)
-    cancelled: bool = False
+    cancel: ReadCancellation = field(default_factory=ReadCancellation)
+    lease: RetainedRead | ManagedTransaction | None = None
+
+    @property
+    def cancelled(self) -> bool:
+        return self.cancel.cancelled
 
 
 @dataclass(slots=True)
@@ -187,7 +172,7 @@ class _ActiveConsoleTransaction:
     workspace_id: str
     console_id: str
     binding: TargetBinding
-    postgres: PostgresConsoleTransaction
+    lease: ManagedTransaction
     lock: threading.RLock
     rollback_only: bool = False
 
@@ -198,10 +183,10 @@ class _TransientConsoleResult:
     workspace_id: str | None
     execution_id: str
     result_id: str
-    query: ConsoleQueryResult
+    query: QueryResult
     page_size: int
     expires_at: datetime
-    read_session: PostgresConsoleReadSession | None = None
+    read_session: RetainedRead | None = None
     first_page_requested: bool = False
     active_exports: int = 0
     pending_close: bool = False
@@ -213,7 +198,7 @@ class _ActiveConsoleReadSession:
     workspace_id: str | None
     connection_id: str
     connection_revision: int
-    postgres: PostgresConsoleReadSession
+    lease: RetainedRead
     fetch_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -320,7 +305,7 @@ class ConsoleService:
         *,
         repository: ConsoleRepository,
         connection_access: ProductConnectionAccess,
-        postgres: PostgresGateway,
+        backends: BackendRegistry,
         workspaces: WorkspaceRepository,
         result_ttl: timedelta = timedelta(minutes=15),
         row_page_size: int = 100,
@@ -357,7 +342,6 @@ class ConsoleService:
             raise ValueError("Saved query limit must be positive")
         self._repository = repository
         self._connections = connection_access
-        self._postgres = postgres
         self._workspaces = workspaces
         self._result_ttl = result_ttl
         self._row_page_size = row_page_size
@@ -394,20 +378,18 @@ class ConsoleService:
             self._clock() - self._result_ttl
         )
         self._repository.prune_history(self._query_history_limit)
-        register_reclaimer = getattr(self._postgres, "register_retained_connection_reclaimer", None)
-        if callable(register_reclaimer):
-            register_reclaimer(self._reclaim_read_session)
+        backends.register_retained_connection_reclaimer(self._reclaim_read_session)
 
     def observation_snapshot(self) -> dict:
         """Nonblocking owner snapshots; domains are not a global transaction."""
-        counts = {}
+        counts: dict[str, object] = {}
         if self._transient_results_lock.acquire(blocking=False):
             try:
                 counts.update(readRegistryStatus="available", readSessionHandles=len(self._active_read_sessions),
                               resultPageTokens=len(self._result_cursors), transientResults=len(self._transient_results))
-                cursors = []
+                cursors: list[dict] = []
                 for active in self._active_read_sessions.values():
-                    snapshot = getattr(active.postgres, "observation_snapshot", None)
+                    snapshot = getattr(active.lease, "observation_snapshot", None)
                     cursor = snapshot() if callable(snapshot) else {"status": "unavailable"}
                     cursors.append(cursor)
                 if all(cursor["status"] == "available" for cursor in cursors):
@@ -587,6 +569,8 @@ class ConsoleService:
         *,
         expected: TargetBinding | None = None,
         approved_sources: tuple[ApprovedSource, ...] | None = None,
+        explain_analyze: bool | None = None,
+        check_session=None,
     ) -> ConsoleExecution:
         workspace, target = self._workspace_target(
             owner_id, workspace_id, request.expected_workspace_revision
@@ -594,7 +578,7 @@ class ConsoleService:
         return self._reserve_read(
             owner_id, workspace_id, workspace.revision, target, request,
             self._connections, TargetOperation.CONSOLE_READ, expected,
-            approved_sources=approved_sources,
+            approved_sources=approved_sources, explain_analyze=explain_analyze, check_session=check_session,
         )
 
     def reserve_read_target(
@@ -605,7 +589,7 @@ class ConsoleService:
         database: str,
         namespace: str,
         console_id: str,
-        statements: list[str],
+        statements: list[str | Statement],
         row_page_size: int | None = None,
         protect_result: bool = False,
         connection_access=None,
@@ -615,7 +599,7 @@ class ConsoleService:
         """Reserve product-compiled reads without manufacturing a Schemii workspace.
 
         The caller owns model/parameter authorization. This boundary still resolves
-        the owner's credentials, validates read-only SQL, and uses the same bounded
+        current operation authority, validates read-only SQL, and uses the same bounded
         execution runtime as the SQL Console. Receipts expire normally; these reads
         do not enter the workspace's human-authored query history.
         """
@@ -628,7 +612,7 @@ class ConsoleService:
                     "schemii": TargetOperation.CONSOLE_READ,
                     "schemoo": TargetOperation.MODEL_READ,
                     "schemer": TargetOperation.REPORT_READ,
-                }.get(getattr(access, "product", None))
+                }.get(getattr(access, "product", ""))
         if operation not in (
             TargetOperation.CONSOLE_READ, TargetOperation.EXPLAIN, TargetOperation.MODEL_READ,
             TargetOperation.REPORT_READ, TargetOperation.REPORT_EXPORT,
@@ -642,24 +626,31 @@ class ConsoleService:
             )
         if not namespace or "\x00" in namespace:
             raise ConsoleServiceError(422, "invalid_namespace", "A valid schema is required")
+        # A receipt stores only SQL text. Generated values belong to the
+        # original in-process dispatch and its retained native read.
+        parameters = tuple(item.parameters if isinstance(item, Statement) else () for item in statements)
         request = ManagedReadCreate(
             console_id=console_id,
             expected_settings_revision=self.settings(owner_id).revision,
             mode="managed_read",
-            statements=statements,
+            statements=[item.sql if isinstance(item, Statement) else item for item in statements],
         )
         target = ConsoleTarget(profile.id, profile.revision, database, namespace,
                                getattr(profile, "owner_id", None) if getattr(profile, "owner_id", None) != owner_id else None)
         # Result leases can expire while their receipts still contain diagnostics.
         # Persist the report boundary atomically with the reservation.
         return self._reserve_read(owner_id, None, None, target, request, access, operation,
-                                  expected, row_page_size=row_page_size, protect_result=protect_result)
+                                  expected, row_page_size=row_page_size, protect_result=protect_result,
+                                  parameters=parameters if any(parameters) else ())
 
     def _reserve_read(
         self, owner_id: str, workspace_id: str | None, workspace_revision: int | None,
         target: ConsoleTarget, request: ManagedReadCreate, access, operation: TargetOperation,
         expected: TargetBinding | None, *, row_page_size: int | None = None, protect_result: bool = False,
         approved_sources: tuple[ApprovedSource, ...] | None = None,
+        explain_analyze: bool | None = None,
+        parameters: tuple[tuple[object, ...], ...] = (),
+        check_session=None,
     ) -> ConsoleExecution:
         if row_page_size is not None and (type(row_page_size) is not int or not 1 <= row_page_size <= self._row_page_size):
             raise ConsoleServiceError(422, "console_page_size_limit",
@@ -678,11 +669,13 @@ class ConsoleService:
                 "Only managed read mode is available",
             )
         preferences = self._validate_settings_revision(owner_id, request.expected_settings_revision)
+        with console_access_errors():
+            dialect = console_dialect(access.get(owner_id, target.connection_id).backend)
         try:
-            statements = validate_read_only_statements(
-                request.statements,
-                statement_limit=self._statement_limit,
-            )
+            submitted = request.statements
+            if explain_analyze is not None:
+                submitted = [dialect.build_explain_sql(submitted[0], explain_analyze)]
+            statements = dialect.validate_read_only(submitted, statement_limit=self._statement_limit)
         except ConsoleStatementValidationError as error:
             raise ConsoleServiceError(
                 422,
@@ -691,7 +684,13 @@ class ConsoleService:
                 details=self._statement_error_details(error),
                 limit_event=self._statement_limit_event(error),
             ) from error
-        scope = self._bind_execution(access, owner_id, target, operation, statements, expected, approved_sources)
+        scope = self._bind_execution(dialect, access, owner_id, target, operation, statements, expected, approved_sources)
+        if parameters:
+            if len(parameters) != len(statements):
+                raise ConsoleServiceError(422, "console_single_statement", "Submit one command per statement.")
+            scope = replace(scope, parameters=parameters)
+        if check_session is not None:
+            check_session()
         try:
             record = self._repository.reserve(
                 owner_id,
@@ -710,14 +709,16 @@ class ConsoleService:
         return record.execution
 
     @staticmethod
-    def _bind_execution(access, owner_id, target, operation, statements, expected, approved_sources=None) -> _ExecutionScope:
+    def _bind_execution(dialect, access, owner_id, target, operation, statements, expected, approved_sources=None) -> _ExecutionScope:
         # Recognize plans submitted as SQL, including mixed scripts and ANALYZE.
-        authorities = {kind for sql in statements for kind in query_authorities(sql)}
+        authorities = {kind for sql in statements for kind in dialect.query_authorities(sql)}
         if operation is TargetOperation.EXPLAIN and "read" in authorities:
             raise ConsoleServiceError(422, "console_explain_required", "Expected a query plan request.")
         if operation is TargetOperation.CONSOLE_READ and "read" not in authorities:
             operation = TargetOperation.EXPLAIN
         binding = check_target(access, owner_id, target, operation, expected=expected)
+        if binding.identity.resource.backend != dialect.engine:
+            raise ConsoleServiceError(409, "console_target_changed", "The database target changed")
         also_explain = operation is not TargetOperation.EXPLAIN and bool(authorities - {"read"})
         if also_explain:
             check_target(access, owner_id, target, TargetOperation.EXPLAIN, expected=binding)
@@ -797,108 +798,92 @@ class ConsoleService:
         check_query_authority()
         with self._active_targets_lock:
             if self._active_targets[record.execution.id].cancelled:
-                raise PostgresConsoleCancelledError()
+                raise ConsoleCancelledError()
+
+    @contextmanager
+    def _execution_session(self, record, access, *, export=False, active=None, check_session=None):
+        """Resolve this operation afresh. Retained leases never retain the resolver."""
+        scope = self._scope(record.execution.id)
+
+        def check():
+            if active is None:
+                self._authorize_record(record, access, export=export)
+                if check_session is not None:
+                    check_session()
+            else:
+                self._check_statement(record, access, check_session, 0)
+
+        with (
+            console_access_errors(),
+            access.use_operation(
+                record.owner_id, record.target.connection_id, scope.operation,
+                expected=scope.binding, check_access=check,
+                cancel=active.cancel if active is not None else None,
+            ) as use,
+            use.adapter.session(record.target.namespace) as session,
+        ):
+            if use.adapter.database != record.target.database:
+                raise TargetChangedError()
+            check()
+            yield session
 
     def run(self, owner_id: str, execution_id: str, *, connection_access=None, check_session=None) -> None:
-        """Execute one previously returned receipt; failures become durable state."""
-
+        """Transfer the read lease to the bounded registry before releasing authority."""
+        record = read = None
         try:
             record = self._repository.claim(owner_id, execution_id, self._clock())
             if record is None:
                 return
-            access = self._connections if connection_access is None else connection_access
-            scope = self._authorize_record(record, access)
             if record.execution.transaction_id is not None:
                 raise ConsoleServiceError(409, "console_transaction_required", "Use the original transaction.")
+            access = self._connections if connection_access is None else connection_access
+            active = _ActiveConsoleExecution()
 
             def authorize(index: int) -> None:
                 self._check_statement(record, access, check_session, index)
 
-            with console_access_errors(), access.use_operation(
-                owner_id, record.target.connection_id, scope.operation, expected=scope.binding,
-            ) as authorized:
-                target = authorized.connection
-                if check_session is not None:
-                    check_session()
-                if not matches_target(owner_id, record.target, target):
-                    raise ConsoleServiceError(
-                        409, "console_target_changed",
-                        "PostgreSQL connection changed before execution began",
-                    )
-                # The primary operation alone does not cover mixed EXPLAIN
-                # scripts or the contributing sources of an assistant read.
-                with (
-                    self._dispatch(execution_id, _ActiveConsoleExecution(), target),
-                    admission_scope(target, lambda: authorize(0)),
-                ):
+            def publish(lease: RetainedRead) -> bool:
+                with self._active_targets_lock:
+                    active.lease = lease
+                    self._activity.setdefault(execution_id, {})["backendObservedAt"] = self._clock()
+                accepted = self._repository.publish_dispatch(owner_id, execution_id, self._clock())
+                if accepted:
+                    self._record_history(record)
+                    authorize(0)
+                return accepted
 
-                    def publish(backend_pid: int) -> bool:
-                        with self._active_targets_lock:
-                            self._activity.setdefault(execution_id, {})["backendObservedAt"] = self._clock()
-                        accepted = self._repository.publish_backend(
-                            owner_id,
-                            execution_id,
-                            backend_pid,
-                            self._clock(),
-                        )
-                        if accepted:
-                            self._record_history(record)
-                            # Connection admission and history can both block.
-                            authorize(0)
-                        return accepted
-
-                    open_read_session = getattr(
-                        self._postgres, "open_console_read_session", None
+            with (
+                self._dispatch(execution_id, active),
+                self._execution_session(record, access, active=active, check_session=check_session) as session,
+            ):
+                if not isinstance(session, RetainedSession):
+                    raise BackendUnavailableError()
+                self._make_read_session_capacity(record.target)
+                parameters = self._scope(execution_id).parameters or ((),) * len(record.statements)
+                statements = tuple(Statement(sql, args) for sql, args in zip(record.statements, parameters, strict=True))
+                with self._operation(execution_id, "preparing", authorize=authorize):
+                    read = session.open_read(
+                        statements,
+                        on_started=publish, page_memory_bytes=self._page_memory_bytes,
                     )
-                    read_session: PostgresConsoleReadSession | None = None
-                    if callable(open_read_session):
-                        self._make_read_session_capacity(record.target)
-                        self._authorize_record(record, access)
-                        with self._operation(execution_id, "preparing", authorize=authorize):
-                            read_session = open_read_session(
-                                target,
-                                record.target.namespace,
-                                record.statements,
-                                on_started=publish,
-                                page_memory_bytes=self._page_memory_bytes,
-                            )
-                        results = read_session.results
-                    else:
-                        self._authorize_record(record, access)
-                        with self._operation(execution_id, "executing", authorize=authorize):
-                            results = self._postgres.execute_console(
-                                target,
-                                record.target.namespace,
-                                record.statements,
-                                on_started=publish,
-                            )
-            self._authorize_record(record, access)
-            expires_at = self._clock() + self._result_ttl
-            completed = self._repository.succeed(
-                owner_id,
-                execution_id,
-                results,
-                expires_at,
-                self._clock(),
-            )
-            if completed.execution.status == "cancelled":
-                if read_session is not None:
-                    read_session.close()
-                return
-            if scope.check_sources is not None or scope.approved_sources is not None:
-                # Receipt publication can wait. Recheck before exposing a lease.
-                self._authorize_record(record, access)
-            self._retain_results(
-                record,
-                completed.execution,
-                results,
-                expires_at,
-                read_session=read_session,
-            )
+                authorize(0)
+                expires_at = self._clock() + self._result_ttl
+                completed = self._repository.succeed(owner_id, execution_id, read.results, expires_at, self._clock())
+                if completed.execution.status == "cancelled":
+                    return
+                authorize(0)
+                with self._transient_results_lock:
+                    if active.cancelled:
+                        raise ConsoleCancelledError()
+                    self._retain_results(record, completed.execution, read.results, expires_at, read_session=read)
+                    read = None
         except Exception as error:
-            if "read_session" in locals() and read_session is not None:
-                read_session.close()
+            if record is not None:
+                self._retire_local_results(owner_id, record.execution.workspace_id, execution_id)
             self._record_run_failure(owner_id, execution_id, error)
+        finally:
+            if read is not None:
+                read.close()
 
     def create_transaction(
         self,
@@ -907,6 +892,7 @@ class ConsoleService:
         request: ConsoleTransactionCreate,
         *,
         expected: TargetBinding | None = None,
+        check_session=None,
     ) -> ConsoleTransaction:
         """Open one exact-target PostgreSQL transaction and durable ownership receipt."""
 
@@ -934,73 +920,86 @@ class ConsoleService:
                     if session.console_id == request.console_id and record.target == target:
                         check_target(self._connections, owner_id, target, TargetOperation.RAW_SESSION,
                                      expected=session.binding)
+                        if check_session is not None:
+                            check_session()
                         return record.transaction
                     raise ConsoleServiceError(
                         409,
                         "console_transaction_active",
                         "This workspace already has an open Console transaction",
                     )
-            postgres_transaction: PostgresConsoleTransaction | None = None
+            transaction: ManagedTransaction | None = None
+
+            def check():
+                self._check_workspace(owner_id, workspace_id, target)
+                check_target(self._connections, owner_id, target, TargetOperation.RAW_SESSION, expected=binding)
+                if check_session is not None:
+                    check_session()
+                check_query_authority()
+
             try:
-                with console_access_errors(), self._connections.use_operation(
-                    owner_id, target.connection_id, TargetOperation.RAW_SESSION,
-                    expected=binding,
-                ) as authorized:
-                    resolved = authorized.connection
-                    if not matches_target(owner_id, target, resolved):
-                        raise ConsoleServiceError(
-                            409,
-                            "console_target_changed",
-                            "PostgreSQL connection changed while opening the transaction",
-                        )
-                    postgres_transaction = self._postgres.open_console_transaction(
-                        resolved,
-                        target.namespace,
-                    )
-                    # Admission can wait for a backend after profile selection.
-                    check_target(self._connections, owner_id, target, TargetOperation.RAW_SESSION,
-                                 expected=binding)
+                with (
+                    console_access_errors(),
+                    self._connections.use_operation(
+                        owner_id, target.connection_id, TargetOperation.RAW_SESSION,
+                        expected=binding, check_access=check,
+                    ) as use,
+                    use.adapter.session(target.namespace) as scoped,
+                ):
+                    if not isinstance(scoped, RawAccess):
+                        raise BackendUnavailableError()
+                    transaction = scoped.open_transaction()
+                    check()
                     record = self._repository.create_transaction(
                         owner_id,
                         workspace_id,
                         request.console_id,
                         workspace.revision,
                         target,
-                        postgres_transaction.backend_pid,
                         now,
                         expires_at,
                         maximum_expires_at,
                     )
+                    try:
+                        check()
+                    except Exception:
+                        self._repository.expire_transaction(owner_id, record.transaction.id, self._clock())
+                        raise
                     self._active_transactions[record.transaction.id] = (
                         _ActiveConsoleTransaction(
                             owner_id=owner_id,
                             workspace_id=workspace_id,
                             console_id=request.console_id,
                             binding=binding,
-                            postgres=postgres_transaction,
+                            lease=transaction,
                             lock=threading.RLock(),
                         )
                     )
-                    postgres_transaction = None
+                    transaction = None
                     return record.transaction
             except ConsoleRepositoryError as error:
                 raise self._repository_error(error) from error
-            except PostgresGatewayError as error:
-                raise self._postgres_error(error) from error
+            except GatewayError as error:
+                raise self._gateway_error(error) from error
             finally:
-                if postgres_transaction is not None:
+                if transaction is not None:
                     try:
-                        postgres_transaction.rollback()
-                    except PostgresGatewayError:
-                        postgres_transaction.close()
+                        transaction.rollback()
+                    except GatewayError:
+                        transaction.close()
 
     def get_transaction(
         self,
         owner_id: str,
         workspace_id: str,
         transaction_id: str,
+        *,
+        check_session=None,
     ) -> ConsoleTransaction:
-        return self._transaction_record(owner_id, workspace_id, transaction_id).transaction
+        record = self._transaction_record(owner_id, workspace_id, transaction_id)
+        if check_session is not None:
+            check_session()
+        return record.transaction
 
     def reserve_transaction_execution(
         self,
@@ -1010,9 +1009,12 @@ class ConsoleService:
         request: ConsoleTransactionExecutionCreate,
         *,
         approved_sources: tuple[ApprovedSource, ...] | None = None,
+        check_session=None,
     ) -> ConsoleExecution:
         try:
-            script = validate_transaction_statements(
+            session = self._session(owner_id, workspace_id, transaction_id)
+            dialect = console_dialect(session.binding.identity.resource.backend)
+            script = dialect.validate_transaction(
                 request.statements,
                 statement_limit=self._statement_limit,
             )
@@ -1036,7 +1038,6 @@ class ConsoleService:
                 "console_statement_empty",
                 "Enter at least one PostgreSQL statement",
             )
-        session = self._session(owner_id, workspace_id, transaction_id)
         with session.lock:
             record = self._transaction_record(owner_id, workspace_id, transaction_id)
             if session.rollback_only or record.transaction.status == "failed":
@@ -1051,7 +1052,7 @@ class ConsoleService:
                     "console_transaction_not_open",
                     "The Console transaction is not open",
                 )
-            self._authorize_transaction(record, session)
+            self._authorize_transaction(record, session, check_session)
             if record.transaction.revision != request.expected_revision:
                 raise ConsoleServiceError(
                     409,
@@ -1072,9 +1073,11 @@ class ConsoleService:
                     "The Console transaction reached its maximum lifetime",
                 )
             scope = self._bind_execution(
-                self._connections, owner_id, record.target, TargetOperation.RAW_SESSION,
+                dialect, self._connections, owner_id, record.target, TargetOperation.RAW_SESSION,
                 script.statements, session.binding, approved_sources,
             )
+            if check_session is not None:
+                check_session()
             try:
                 execution = self._repository.reserve(
                     owner_id,
@@ -1110,7 +1113,7 @@ class ConsoleService:
                 keep_for_rollback = False
                 try:
                     if not active.cancelled and not isinstance(
-                        error, (_StatementAccessError, PostgresConsoleCancelledError, ConsoleServiceError)
+                        error, (_StatementAccessError, ConsoleCancelledError, ConsoleServiceError)
                     ):
                         failed = self._repository.fail_transaction(session.owner_id, transaction_id, self._clock())
                         keep_for_rollback = failed.transaction.status == "failed"
@@ -1130,7 +1133,7 @@ class ConsoleService:
             if record is None:
                 return
             transaction_id = record.execution.transaction_id
-            if transaction_id is None:
+            if transaction_id is None or record.execution.workspace_id is None:
                 raise RuntimeError("Transaction execution has no transaction receipt")
             session = self._session(
                 owner_id,
@@ -1153,22 +1156,22 @@ class ConsoleService:
                 def authorize(index: int) -> None:
                     self._check_statement(record, self._connections, check_session, index)
 
-                # Keep the independent cancellation lane live only for this
-                # dispatch. Between requests the transaction holds no password.
-                with console_access_errors(), self._connections.use_operation(
-                    owner_id, record.target.connection_id, TargetOperation.RAW_SESSION,
-                    expected=session.binding,
-                ) as authorized:
-                    with self._dispatch(execution_id, active, authorized.connection):
-                        if not self._repository.publish_backend(
-                            owner_id, execution_id, transaction.backend_pid, self._clock(),
-                        ):
-                            raise PostgresConsoleCancelledError()
-                        self._record_history(record)
-                        with self._operation(execution_id, "executing", authorize=authorize):
-                            authorize(0)
-                            results = session.postgres.execute(record.statements)
-                        self._authorize_record(record, self._connections)
+                active.lease = session.lease
+                with (
+                    self._dispatch(execution_id, active),
+                    self._execution_session(
+                        record, self._connections, active=active, check_session=check_session
+                    ) as scoped,
+                ):
+                    if not self._repository.publish_dispatch(owner_id, execution_id, self._clock()):
+                        raise ConsoleCancelledError()
+                    self._record_history(record)
+                    with self._operation(execution_id, "executing", authorize=authorize):
+                        authorize(0)
+                        results = session.lease.execute(
+                            tuple(Statement(sql) for sql in record.statements), session=scoped
+                        )
+                    authorize(0)
                 expires_at = self._clock() + self._result_ttl
                 completed = self._repository.succeed(
                     owner_id,
@@ -1231,9 +1234,9 @@ class ConsoleService:
         for transaction_id, session in sessions:
             with session.lock:
                 try:
-                    session.postgres.rollback()
-                except PostgresGatewayError:
-                    session.postgres.close()
+                    session.lease.rollback()
+                except GatewayError:
+                    session.lease.close()
                 try:
                     self._repository.expire_transaction(
                         session.owner_id,
@@ -1244,7 +1247,7 @@ class ConsoleService:
                     pass
         with self._transient_results_lock:
             read_sessions = [
-                active.postgres for active in self._active_read_sessions.values()
+                active.lease for active in self._active_read_sessions.values()
             ]
             self._active_read_sessions.clear()
             self._execution_scopes.clear()
@@ -1301,9 +1304,11 @@ class ConsoleService:
             raise ConsoleServiceError(404, "console_execution_not_found", "Console execution was not found")
         return record
 
-    def get(self, owner_id: str, workspace_id: str | None, execution_id: str, *, sources=None) -> ConsoleExecution:
+    def get(self, owner_id: str, workspace_id: str | None, execution_id: str, *, sources=None, check_session=None) -> ConsoleExecution:
         record = self._workspace_record(owner_id, workspace_id, execution_id)
         scope = self._authorize_record(record, self._connections)
+        if check_session is not None:
+            check_session()
         if sources is not None and scope.approved_sources is not None:
             sources.update(scope.approved_sources)
         return record.execution
@@ -1337,28 +1342,23 @@ class ConsoleService:
     ) -> ConsoleExecution | ReportCancellation:
         """Interrupt by exact owner, independently of permission to see the receipt."""
         try:
-            record = self._repository.request_cancel(
-                owner_id, execution_id, self._clock()
-            )
+            record = self._repository.request_cancel(owner_id, execution_id, self._clock())
         except ConsoleRepositoryError as error:
             raise self._repository_error(error) from error
-        if record.execution.status == "running" and record.backend_pid is not None:
-            with self._active_targets_lock:
-                active = self._active_targets.get(execution_id)
-                if active is not None:
-                    active.cancelled = True
-            if active is not None:
-                try:
-                    with active.control_lock:
-                        if active.target is not None:
-                            self._postgres.cancel_console(active.target, record.backend_pid)
-                except PostgresGatewayError:
-                    pass
+        # The receipt can be terminal just before the result lease is published.
+        with self._active_targets_lock:
+            active = self._active_targets.get(execution_id)
+        if active is not None:
+            try:
+                active.cancel.cancel()
+            except GatewayError:
+                pass
         with self._transient_results_lock:
             retained = self._active_read_sessions.get(execution_id)
             self._protected_results.pop(execution_id, None)
         if retained is not None:
             self._interrupt_read(retained)
+            self._retire_local_results(owner_id, record.execution.workspace_id, execution_id)
         # A running worker can publish its terminal state while being signalled.
         if record.execution.status == "running":
             record = self._owned_record(owner_id, execution_id)
@@ -1371,32 +1371,28 @@ class ConsoleService:
                 pass
         return ReportCancellation(id=record.execution.id, status=record.execution.status)
 
-    def _interrupt_read(self, retained: _ActiveConsoleReadSession) -> None:
-        cancel_read = getattr(retained.postgres, "cancel", None)
-        if callable(cancel_read):
-            cancel_read()
+    @staticmethod
+    def _interrupt_read(retained: _ActiveConsoleReadSession) -> None:
+        retained.lease.cancel()
 
     @contextmanager
-    def _dispatch(self, execution_id, active, connection):
-        """Join any in-flight control operation before leaving the credential scope."""
+    def _dispatch(self, execution_id, active):
         # A result's retention period must not become a query timeout. Keep the
         # reservation pinned while the gateway owns dispatch and cleanup.
         with self._transient_results_lock:
             scope = self._scope(execution_id)
             self._execution_scopes[execution_id] = (scope, None)
         with self._active_targets_lock:
-            active.target = connection
             self._active_targets[execution_id] = active
         try:
             yield
         finally:
             with self._active_targets_lock:
                 self._active_targets.pop(execution_id, None)
-            with active.control_lock:
-                active.target = None
             with self._transient_results_lock:
                 if execution_id in self._execution_scopes:
-                    self._execution_scopes[execution_id] = (scope, self._clock() + self._result_ttl)
+                    if self._execution_scopes[execution_id][1] is None:
+                        self._execution_scopes[execution_id] = (replace(scope, parameters=()), self._clock() + self._result_ttl)
 
     @contextmanager
     def _operation(self, execution_id: str, phase: str, statement_index=None, *, authorize=None):
@@ -1417,7 +1413,7 @@ class ConsoleService:
                 # The gateway also checks its own turn before progress(0),
                 # after the first statement's admission check has returned.
                 if authorize is not None and not completed and self._active_targets[execution_id].cancelled:
-                    raise PostgresConsoleCancelledError()
+                    raise ConsoleCancelledError()
                 if completed:
                     indexes = state.setdefault("completedStatementIndexes", [])
                     if index not in indexes:
@@ -1427,7 +1423,7 @@ class ConsoleService:
                 yield state
         except Exception as error:
             with self._active_targets_lock:
-                state["phase"] = "cancelled" if isinstance(error, PostgresConsoleCancelledError) else "failed"
+                state["phase"] = "cancelled" if isinstance(error, ConsoleCancelledError) else "failed"
             raise
         finally:
             with self._active_targets_lock:
@@ -1436,10 +1432,12 @@ class ConsoleService:
                 if state["active"] == 0 and state["phase"] == phase:
                     state["phase"] = "ready"
 
-    def activity(self, owner_id: str, execution_id: str) -> dict:
-        return self._activity_for(self._owned_record(owner_id, execution_id))
+    def activity(self, owner_id: str, execution_id: str, *, check_session=None) -> dict:
+        return self._activity_for(self._owned_record(owner_id, execution_id), check_session=check_session)
 
-    def _activity_for(self, record: ConsoleExecutionRecord, access=None) -> dict:
+    def _activity_for(self, record: ConsoleExecutionRecord, access=None, *, check_session=None) -> dict:
+        access = self._connections if access is None else access
+        self._authorize_record(record, access)
         receipt = record.execution
         execution_id = receipt.id
         with self._active_targets_lock:
@@ -1463,53 +1461,36 @@ class ConsoleService:
         }
         if receipt.status in {"failed", "cancelled"}:
             result["phase"] = receipt.status
-        if receipt.transaction_id:
+        if receipt.transaction_id and receipt.workspace_id is not None:
             result["transactionStatus"] = self.get_transaction(record.owner_id, receipt.workspace_id, receipt.transaction_id).status
-        monitor = getattr(self._postgres, "console_activity", None)
-        backend_pid = retained.postgres.backend_pid if retained is not None else record.backend_pid
-        if active and (execution is not None or retained is not None) and backend_pid and callable(monitor):
-            access = self._connections if access is None else access
-            scope = self._authorize_record(record, access)
-            started = state.get("backendObservedAt", receipt.created_at)
-
-            def check() -> None:
-                self._authorize_record(record, access)
-
-            def inspect(connection: ResolvedPostgresConnection) -> None:
-                # Polling runs outside the worker's context. Recheck the full
-                # execution (including mixed plans) after control, capacity and
-                # login waits without acquiring the worker's target lease again.
-                check()
-                with admission_scope(connection, check):
-                    result.update(monitor(connection, backend_pid, started_before=started))
-
+        lease = retained.lease if retained is not None else execution.lease if execution is not None else None
+        if active and lease is not None:
             try:
-                if execution is not None:
-                    with execution.control_lock:
-                        if execution.target is not None:
-                            inspect(execution.target)
-                else:
-                    with console_access_errors(), access.use_operation(
-                        record.owner_id, record.target.connection_id, scope.operation,
-                        expected=scope.binding,
-                    ) as target:
-                        inspect(target.connection)
-            except PostgresGatewayError:
+                with self._execution_session(record, access, check_session=check_session) as session:
+                    result.update(lease.activity(
+                        session=session, started_before=state.get("backendObservedAt", receipt.created_at),
+                    ))
+            except GatewayError:
                 result["monitoringMessage"] = "Database activity is temporarily unavailable; execution continues."
-            check()
+        self._authorize_record(record, access)
+        if check_session is not None:
+            check_session()
         return result
 
     def page(self, owner_id, workspace_id, execution_id, result_id, cursor, *,
-             page_size=None, connection_access=None) -> ConsoleResultPage:
+             page_size=None, connection_access=None, check_session=None) -> ConsoleResultPage:
         record = self._workspace_record(owner_id, workspace_id, execution_id)
         access = self._connections if connection_access is None else connection_access
-        return self._page(record, access, result_id, cursor, page_size)
+        return self._page(record, access, result_id, cursor, page_size, check_session=check_session)
 
     def _page(
         self, record: ConsoleExecutionRecord, access, result_id: str, cursor: str | None, page_size: int | None,
+        *, check_session=None,
     ) -> ConsoleResultPage:
         owner_id, execution_id = record.owner_id, record.execution.id
         self._authorize_record(record, access)
+        if check_session is not None:
+            check_session()
         now = self._clock()
         with self._transient_results_lock:
             self._purge_transient_results(now)
@@ -1541,8 +1522,14 @@ class ConsoleService:
             with self._operation(execution_id, "fetching", result.query.statement_index) as state:
                 with active.fetch_lock if active is not None else nullcontext():
                     self._authorize_record(record, access)
-                    rows = result.query.rows[offset:offset + batch_size] if result.read_session is None else result.read_session.page(result.query.statement_index, offset, batch_size)
-                    buffered = getattr(result.read_session, "has_buffered_rows", lambda _: False)(result.query.statement_index)
+                    index = result.query.statement_index
+                    if result.read_session is None:
+                        rows = result.query.rows[offset:offset + batch_size]
+                        buffered = False
+                    else:
+                        with self._execution_session(record, access, check_session=check_session) as session:
+                            rows = result.read_session.page(index, offset, batch_size, session=session)
+                            buffered = result.read_session.has_buffered_rows(index, session=session)
                 with self._active_targets_lock:
                     state["fetchedRows"] = state.get("fetchedRows", 0) + len(rows)
             self._authorize_record(record, access)
@@ -1559,16 +1546,20 @@ class ConsoleService:
                 if has_more and not result.pending_close:
                     next_cursor = f"crc_{secrets.token_hex(16)}"
                     self._result_cursors[next_cursor] = (result_id, next_offset, result.expires_at)
-            return ConsoleResultPage(execution_id=execution_id, result_id=result_id,
+            page = ConsoleResultPage(execution_id=execution_id, result_id=result_id,
                 columns=list(result.query.columns), rows=[list(row) for row in rows],
                 next_cursor=next_cursor, truncated=result.query.truncated, expires_at=result.expires_at)
-        except PostgresGatewayError as error:
-            if isinstance(error, (PostgresConsoleCancelledError, PostgresConsoleQueryError, PostgresConsoleLimitError)):
+            self._authorize_record(record, access)
+            if check_session is not None:
+                check_session()
+            return page
+        except GatewayError as error:
+            if isinstance(error, (ConsoleCancelledError, ConsoleQueryError, ConsoleLimitError)):
                 with self._transient_results_lock:
                     for item in self._transient_results.values():
                         if item.execution_id == execution_id:
                             item.pending_close = True
-            raise self._postgres_error(error) from error
+            raise self._gateway_error(error) from error
         finally:
             with self._transient_results_lock:
                 result.active_exports -= 1
@@ -1621,7 +1612,7 @@ class ConsoleService:
                 del self._protected_results[execution_id]
             active = self._active_read_sessions.get(execution_id)
             if active is not None and active.owner_id == owner_id and active.workspace_id == workspace_id:
-                self._active_read_sessions.pop(execution_id).postgres.close()
+                self._active_read_sessions.pop(execution_id).lease.close()
 
     def export_csv(
         self,
@@ -1683,17 +1674,14 @@ class ConsoleService:
                                 offset : offset + result.page_size
                             ]
                         else:
-                            export_page = getattr(
-                                result.read_session, "export_page", result.read_session.page
-                            )
                             assert active is not None
                             with export.fetching(active.fetch_lock) as accepted:
                                 if not accepted:
                                     return
-                                self._authorize_record(record, access, export=True)
-                                rows = export_page(
-                                    result.query.statement_index, offset, result.page_size
-                                )
+                                with self._execution_session(record, access, export=True) as session:
+                                    rows = result.read_session.export_page(
+                                        result.query.statement_index, offset, result.page_size, session=session
+                                    )
                             with self._active_targets_lock:
                                 state["fetchedRows"] = state.get("fetchedRows", 0) + len(rows)
                         if not rows:
@@ -1709,7 +1697,7 @@ class ConsoleService:
                         indexes = state.setdefault("completedStatementIndexes", [])
                         if result.query.statement_index not in indexes:
                             indexes.append(result.query.statement_index)
-                except (PostgresConsoleCancelledError, PostgresConsoleQueryError, PostgresConsoleLimitError):
+                except (ConsoleCancelledError, ConsoleQueryError, ConsoleLimitError):
                     with self._transient_results_lock:
                         for item in self._transient_results.values():
                             if item.execution_id == execution_id:
@@ -1751,14 +1739,14 @@ class ConsoleService:
         self,
         record: ConsoleExecutionRecord,
         execution: ConsoleExecution,
-        results: tuple[ConsoleQueryResult, ...],
+        results: tuple[QueryResult, ...],
         expires_at: datetime,
         *,
-        read_session: PostgresConsoleReadSession | None = None,
+        read_session: RetainedRead | None = None,
     ) -> None:
         summaries = {item.statement_index: item for item in execution.results}
         with self._transient_results_lock:
-            self._execution_scopes[execution.id] = (self._scope(execution.id), expires_at)
+            self._execution_scopes[execution.id] = (replace(self._scope(execution.id), parameters=()), expires_at)
             self._purge_transient_results(self._clock())
             if not summaries:
                 self._protected_results.pop(execution.id, None)
@@ -1782,13 +1770,10 @@ class ConsoleService:
                     workspace_id=execution.workspace_id,
                     connection_id=record.target.connection_id,
                     connection_revision=record.target.connection_revision,
-                    postgres=read_session,
+                    lease=read_session,
                 )
                 self._active_read_sessions.move_to_end(execution.id)
-                while (
-                    len(self._active_read_sessions)
-                    > self._maximum_live_read_sessions
-                ):
+                while len(self._active_read_sessions) > self._maximum_live_read_sessions:
                     candidate = next(((key, value) for key, value in self._active_read_sessions.items()
                         if key != execution.id and self._read_session_evictable(key)), None)
                     if candidate is None:
@@ -1798,8 +1783,7 @@ class ConsoleService:
                         self._protected_results.pop(execution.id, None)
                         for key in [key for key, value in self._transient_results.items() if value.execution_id == execution.id]:
                             self._transient_results.pop(key)
-                        read_session.close()
-                        raise PostgresConnectionCapacityError("console.results.maximum_live_read_sessions",
+                        raise ConnectionCapacityError("console.results.maximum_live_read_sessions",
                             self._maximum_live_read_sessions, len(self._active_read_sessions) + 1)
                     evicted_execution, evicted = candidate
                     self._active_read_sessions.pop(evicted_execution)
@@ -1840,7 +1824,7 @@ class ConsoleService:
         for execution_id in list(self._active_read_sessions):
             if execution_id in referenced:
                 continue
-            self._active_read_sessions.pop(execution_id).postgres.close()
+            self._active_read_sessions.pop(execution_id).lease.close()
             self._protected_results.pop(execution_id, None)
 
     def _reclaim_read_session(self, connection_id, connection_revision, global_capacity=False):
@@ -1879,7 +1863,7 @@ class ConsoleService:
                 while len(matching) >= limit:
                     candidate = next((value for value in matching if self._read_session_evictable(value[0])), None)
                     if candidate is None:
-                        raise PostgresConnectionCapacityError(limit_name, limit, len(matching) + 1)
+                        raise ConnectionCapacityError(limit_name, limit, len(matching) + 1)
                     execution_id, active = candidate
                     self._active_read_sessions.pop(execution_id)
                     self._evict_read_session(execution_id, active, limit_name=limit_name, limit=limit)
@@ -1893,7 +1877,7 @@ class ConsoleService:
         limit_name: str = "console.results.maximum_live_read_sessions",
         limit: int | None = None,
     ) -> None:
-        active.postgres.close()
+        active.lease.close()
         result_ids = {
             result_id for result_id, transient in self._transient_results.items()
             if transient.execution_id == execution_id
@@ -1946,7 +1930,7 @@ class ConsoleService:
         *,
         error_code: str,
         owner_id: str,
-        workspace_id: str,
+        workspace_id: str | None,
     ) -> None:
         if self._limit_events is None:
             return
@@ -1997,16 +1981,28 @@ class ConsoleService:
             terminal_status = "committed" if action == "commit" else "rolled_back"
             try:
                 if action == "commit":
-                    self._authorize_transaction(record, session, check_session)
-                    session.postgres.commit()
+                    def check():
+                        self._authorize_transaction(record, session, check_session)
+                        check_query_authority()
+
+                    check()
+                    with (
+                        console_access_errors(),
+                        self._connections.use_operation(
+                            owner_id, record.target.connection_id, TargetOperation.RAW_SESSION,
+                            expected=session.binding, check_access=check,
+                        ) as use,
+                        use.adapter.session(record.target.namespace) as scoped,
+                    ):
+                        session.lease.commit(session=scoped)
                 else:
-                    session.postgres.rollback()
-            except PostgresConsoleCancelledError as error:
+                    session.lease.rollback()
+            except ConsoleCancelledError as error:
                 # The shared gateway fences a stopped AI before COMMIT is
                 # dispatched. Keep the still-open transaction available for
                 # the user's explicit commit/rollback instead of orphaning it.
-                raise self._postgres_error(error) from error
-            except PostgresCommitUncertainError as error:
+                raise self._gateway_error(error) from error
+            except CommitUncertainError as error:
                 try:
                     uncertain = self._repository.finish_transaction(
                         owner_id,
@@ -2025,9 +2021,9 @@ class ConsoleService:
                     "The connection ended before PostgreSQL confirmed the commit outcome",
                     details={"transactionRevision": uncertain.transaction.revision},
                 ) from error
-            except PostgresGatewayError as error:
+            except GatewayError as error:
                 self._drop_session(transaction_id)
-                raise self._postgres_error(error) from error
+                raise self._gateway_error(error) from error
             self._drop_session(transaction_id)
             try:
                 finished = self._repository.finish_transaction(
@@ -2086,7 +2082,7 @@ class ConsoleService:
             self._check_workspace(session.owner_id, session.workspace_id, record.target)
             check_target(self._connections, session.owner_id, record.target, TargetOperation.RAW_SESSION,
                          expected=session.binding)
-        except ConsoleServiceError:
+        except (ConsoleServiceError, ApiProblem):
             self._expire_live_transaction(session.owner_id, record.transaction.id, session, self._clock())
             raise
 
@@ -2145,9 +2141,9 @@ class ConsoleService:
         session.rollback_only = True
         self._drop_session(transaction_id)
         try:
-            session.postgres.rollback()
-        except PostgresGatewayError:
-            session.postgres.close()
+            session.lease.rollback()
+        except GatewayError:
+            session.lease.close()
         try:
             self._repository.expire_transaction(owner_id, transaction_id, now)
         except Exception:
@@ -2220,8 +2216,8 @@ class ConsoleService:
         return preferences
 
     @staticmethod
-    def _postgres_error(error: PostgresGatewayError) -> ConsoleServiceError:
-        if isinstance(error, PostgresConsoleLimitError) and error.limit is not None:
+    def _gateway_error(error: GatewayError) -> ConsoleServiceError:
+        if isinstance(error, ConsoleLimitError) and error.limit is not None:
             return ConsoleServiceError(
                 422,
                 error.code,
@@ -2240,7 +2236,7 @@ class ConsoleService:
                     observed_value=error.observed,
                 ),
             )
-        if isinstance(error, PostgresConnectionCapacityError):
+        if isinstance(error, ConnectionCapacityError):
             return ConsoleServiceError(
                 503,
                 error.code,
@@ -2259,7 +2255,7 @@ class ConsoleService:
                     observed_value=error.observed,
                 ),
             )
-        if isinstance(error, PostgresConsoleQueryError):
+        if isinstance(error, ConsoleQueryError):
             return ConsoleServiceError(502, error.code, str(error), details={
                 "sqlstate": error.sqlstate, "statementIndex": error.statement_index,
                 "timeoutReason": "statement_timeout" if "statement timeout" in str(error).lower() else "lock_timeout" if "lock timeout" in str(error).lower() else None,
@@ -2279,13 +2275,13 @@ class ConsoleService:
         try:
             current = self._repository.get(owner_id, execution_id)
             cancelled = current.cancel_requested or isinstance(
-                error, PostgresConsoleCancelledError
+                error, ConsoleCancelledError
             )
-            if isinstance(error, (PostgresConsoleQueryError, PostgresConsoleLimitError)):
+            if isinstance(error, (ConsoleQueryError, ConsoleLimitError)):
                 statement_index = error.statement_index
                 code = error.code
                 message = str(error)
-                if isinstance(error, PostgresConsoleLimitError) and error.limit is not None:
+                if isinstance(error, ConsoleLimitError) and error.limit is not None:
                     self._record_limit_event(
                         LimitEventNotice(
                             resource=error.resource,
@@ -2301,11 +2297,11 @@ class ConsoleService:
                 statement_index = None
                 code = "console_connection_revoked"
                 message = "Access to the PostgreSQL connection was revoked"
-            elif isinstance(error, (PostgresGatewayError, ConsoleServiceError, ApiProblem)):
+            elif isinstance(error, (GatewayError, ConsoleServiceError, ApiProblem)):
                 statement_index = None
                 code = error.code
                 message = str(error)
-                if isinstance(error, PostgresConnectionCapacityError):
+                if isinstance(error, ConnectionCapacityError):
                     self._record_limit_event(
                         LimitEventNotice(
                             resource="postgres_connections",

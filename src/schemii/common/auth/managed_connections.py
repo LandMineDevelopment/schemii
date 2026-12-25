@@ -27,7 +27,7 @@ from schemii.common.connections.store import (
     ConnectionLimitError,
     ConnectionNotFoundError,
 )
-from schemii.common.sqlite.http import SnapshotRequestBudget, budget_options
+from schemii.common.connections.file_http import SnapshotRequestBudget, budget_options
 
 from .routes import admin
 

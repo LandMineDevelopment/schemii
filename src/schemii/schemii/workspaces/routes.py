@@ -1,19 +1,24 @@
 """Schemii workspace lifecycle routes and retained prototype adapters."""
 
+from collections.abc import Callable
+
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from pydantic import Field
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
-from schemii.common.connections.operations import TargetBinding, TargetOperation
+from schemii.common.backends import TargetOperation
+from schemii.common.backends.schema import SchemaModel
+from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.routes import discovery_errors
 from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
 from schemii.common.connections.store import WriteCheck
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
-from schemii.common.postgres.models import PostgresCatalog
 from schemii.schemii.ai.source_decision import ApprovedSource, check_approved_sources
-from schemii.schemii.catalog.service import live_backend
+from schemii.schemii.catalog.service import (
+    inspect_readable_catalog, inspect_workspace_catalog, visible_catalog_document,
+)
 from schemii.schemii.designs.models import SchemiiDesign, SchemiiDesignLayout
 from schemii.schemii.designs.store import DesignRepository
 from schemii.schemii.migrations.service import MigrationServiceError
@@ -23,8 +28,7 @@ from .models import (
     SchemiiWorkspaceCreate,
     SchemiiPostgresWorkspaceOpen,
     SchemiiWorkspaceLayoutUpdate,
-    TableColumnDisplayOrder,
-    TablePosition,
+    WorkspaceCatalogResponse,
     WorkspaceCreateRecord,
     WorkspaceMetadataUpdate,
 )
@@ -42,28 +46,14 @@ from .store import (
 
 
 router = APIRouter(prefix="/workspaces", tags=["schemii-workspaces"])
-legacy_design_router = APIRouter(
-    prefix="/workspaces",
-    tags=["schemii-schema-design"],
-)
-legacy_database_browser_router = APIRouter(
-    prefix="/workspaces",
-    tags=["schemii-database-browser"],
-)
+legacy_design_router = APIRouter(prefix="/workspaces", tags=["schemii-schema-design"])
+legacy_database_browser_router = APIRouter(prefix="/workspaces", tags=["schemii-database-browser"])
 
 
 class WorkspaceListResponse(ApiModel):
     """Owner-visible Schemii workspaces."""
 
     workspaces: list[SchemiiWorkspace]
-
-
-class WorkspaceCatalogResponse(ApiModel):
-    """Live PostgreSQL catalog paired with a workspace's usable positions."""
-
-    workspace: SchemiiWorkspace
-    catalog: PostgresCatalog
-    positions: list[TablePosition]
 
 
 class SchemiiPostgresWorkspaceResponse(ApiModel):
@@ -87,6 +77,7 @@ class AssistantWorkspacePrincipal(Principal):
     target: TargetBinding = Field(exclude=True, repr=False)
     sources: tuple[ApprovedSource, ...] = Field(default=(), exclude=True, repr=False)
     check_turn: WriteCheck | None = Field(default=None, exclude=True, repr=False)
+    check_session: Callable[[], None] | None = Field(default=None, exclude=True, repr=False)
 
 
 def _assistant_target(principal: Principal) -> TargetBinding | None:
@@ -112,6 +103,8 @@ def _check_assistant_access(
             expected=principal.target, locked=locked,
         )
         check_approved_sources(access, principal.user_id, principal.sources, locked=locked)
+        if locked is None and principal.check_session is not None:
+            principal.check_session()
 
 
 def _catalog_admission(request: Request, principal: Principal):
@@ -129,8 +122,8 @@ def _workspace_not_found(error: WorkspaceNotFoundError) -> ApiProblem:
 
 
 def _require_workspace_target(
-    workspace: SchemiiWorkspace, binding: TargetBinding, database: str, namespace: str | None = None,
-) -> None:
+    workspace: SchemiiWorkspace, binding: TargetBinding, database: str | None, namespace: str | None = None,
+) -> str:
     if (
         workspace.connection_id != binding.identity.profile_id
         or (workspace.connection_owner_id or binding.actor_id) != binding.identity.owner_id
@@ -139,6 +132,7 @@ def _require_workspace_target(
         or (namespace is not None and workspace.namespace != namespace)
     ):
         raise ApiProblem(409, "workspace_target_changed", "The workspace connection identity changed")
+    return workspace.namespace
 
 
 def _recheck_catalog_access(
@@ -151,6 +145,19 @@ def _recheck_catalog_access(
         expected=binding, locked=locked,
     )
     _check_assistant_access(request, principal, locked=locked)
+
+
+def _workspace_inspection(request: Request, principal: Principal, connection_id: str):
+    expected = _assistant_target(principal)
+    operation = TargetOperation.INSPECT_READABLE if expected else TargetOperation.INSPECT_CATALOG
+
+    def approve() -> None:
+        if expected is not None:
+            _recheck_catalog_access(request, principal, expected)
+
+    return _connections(request).use_operation(
+        principal.user_id, connection_id, operation, expected=expected, check_access=approve,
+    )
 
 
 def _workspace_limit(error: WorkspaceLimitError) -> ApiProblem:
@@ -182,30 +189,6 @@ def _workspace_conflict(error: WorkspaceConflictError) -> ApiProblem:
     )
 
 
-def _reconcile_column_orders(
-    workspace: SchemiiWorkspace,
-    catalog: PostgresCatalog,
-) -> list[TableColumnDisplayOrder]:
-    """Keep saved live names in preference order and append new columns by attnum."""
-
-    saved = {order.name: order.columns for order in workspace.column_orders}
-    reconciled: list[TableColumnDisplayOrder] = []
-    for table in catalog.tables:
-        preferred = saved.get(table.name)
-        if preferred is None:
-            continue
-        physical = [
-            column.name
-            for column in sorted(table.columns, key=lambda item: item.ordinal)
-        ]
-        live = set(physical)
-        ordered = [column for column in preferred if column in live]
-        included = set(ordered)
-        ordered.extend(column for column in physical if column not in included)
-        reconciled.append(TableColumnDisplayOrder(name=table.name, columns=ordered))
-    return reconciled
-
-
 @router.get("", response_model=WorkspaceListResponse)
 def list_workspaces(
     request: Request,
@@ -213,9 +196,7 @@ def list_workspaces(
 ) -> WorkspaceListResponse:
     """List Schemii workspaces belonging to the current owner."""
 
-    return WorkspaceListResponse(
-        workspaces=_workspaces(request).list(principal.user_id)
-    )
+    return WorkspaceListResponse(workspaces=_workspaces(request).list(principal.user_id))
 
 
 @router.post("", response_model=SchemiiWorkspace, status_code=status.HTTP_201_CREATED)
@@ -260,14 +241,14 @@ def open_postgres_workspace(
             check_access=_catalog_admission(request, principal),
         ) as target:
             binding = target.binding
-            database = target.connection.database
+            database = target.adapter.database
             workspace = _workspaces(request).find_by_target(
                 actor, body.connection_id, database, body.namespace
             )
             created = False
             if workspace is None:
                 _recheck_catalog_access(request, principal, binding)
-                catalog = live_backend(target).inspect_catalog(body.namespace)
+                catalog = inspect_workspace_catalog(target, body.namespace)
                 _check_assistant_access(request, principal)
                 migrations = request.app.state.services.migrations
                 assert migrations is not None
@@ -295,10 +276,11 @@ def open_postgres_workspace(
             _require_workspace_target(workspace, binding, database, body.namespace)
             design = _designs(request).get(actor, workspace.id)
             layout = _designs(request).get_layout(actor, workspace.id)
-            _recheck_catalog_access(request, principal, binding)
-            return SchemiiPostgresWorkspaceResponse(
+            result = SchemiiPostgresWorkspaceResponse(
                 created=created, workspace=workspace, design=design, layout=layout
             )
+            _recheck_catalog_access(request, principal, binding)
+            return result
     except WorkspaceLimitError as error:
         raise _workspace_limit(error) from error
     except MigrationServiceError as error:
@@ -346,7 +328,7 @@ def get_workspace(
 
 
 def _validate_layout_tables(
-    body: SchemiiWorkspaceLayoutUpdate, catalog: PostgresCatalog,
+    body: SchemiiWorkspaceLayoutUpdate, catalog: SchemaModel, *, full: SchemaModel | None = None,
 ) -> None:
     """Check positions and display orders against the same live tables."""
     live_tables = {table.name: table for table in catalog.tables}
@@ -361,6 +343,9 @@ def _validate_layout_tables(
             details={"tables": unknown_tables},
         )
 
+    # Partial read grants must neither authorize an incomplete saved order nor
+    # reveal the names of the columns that prevented the save.
+    counts = {t.name: len(t.columns) for t in full.tables} if full is not None else {}
     mismatches = []
     for order in body.column_orders or ():
         table = live_tables.get(order.name)
@@ -372,7 +357,7 @@ def _validate_layout_tables(
             supplied = set(order.columns)
             missing = sorted(expected - supplied)
             unknown = sorted(supplied - expected)
-            if not missing and not unknown:
+            if not missing and not unknown and counts.get(order.name, len(expected)) == len(expected):
                 continue
         mismatches.append(
             {
@@ -416,38 +401,46 @@ def update_workspace_layout(
                 "Local workspace layout requires the planned design repository",
                 details={"capability": "schemii.local-layout", "status": "planned"},
             )
-        with discovery_errors(), _connections(request).use_operation(
-            principal.user_id,
-            workspace.connection_id,
-            TargetOperation.INSPECT_CATALOG,
-            expected=_assistant_target(principal),
-            check_access=_catalog_admission(request, principal),
-        ) as target:
-            connection = target.connection
-            _require_workspace_target(workspace, target.binding, connection.database)
-            if connection.revision != body.expected_connection_revision:
+        with discovery_errors(), _workspace_inspection(request, principal, workspace.connection_id) as target:
+            revision = target.binding.identity.revision
+            namespace = _require_workspace_target(workspace, target.binding, target.adapter.database)
+            if revision != body.expected_connection_revision:
                 raise ApiProblem(
                     409,
                     "connection_conflict",
                     "The workspace connection changed before the layout could be saved",
-                    details={"currentRevision": connection.revision},
+                    details={"currentRevision": revision},
                 )
-            _check_assistant_access(request, principal)
-            catalog = live_backend(target).inspect_catalog(workspace.namespace)
-            _recheck_catalog_access(request, principal, target.binding)
+            readable = target.operation is TargetOperation.INSPECT_READABLE
+
+            def authorize(locked: LockedConnection | None = None) -> None:
+                _recheck_catalog_access(request, principal, target.binding, locked=locked)
+                if readable:
+                    _connections(request).check_operation(
+                        principal.user_id, target.binding.identity.profile_id, TargetOperation.INSPECT_READABLE,
+                        expected=target.binding, locked=locked,
+                    )
+
+            full = None
+            if readable:
+                inspection = inspect_readable_catalog(target, namespace)
+                catalog, full = inspection.visible(), inspection.schema
+            else:
+                catalog = inspect_workspace_catalog(target, namespace)
+            authorize()
             _require_workspace_target(workspace, target.binding, catalog.database, catalog.namespace)
-            _validate_layout_tables(body, catalog)
+            _validate_layout_tables(body, catalog, full=full)
             saved = _workspaces(request).update_layout(
                 principal.user_id, workspace_id, body,
                 guard=WorkspaceLayoutGuard(
                     target=WorkspaceTarget.from_workspace(workspace),
                     check_turn=principal.check_turn if isinstance(principal, AssistantWorkspacePrincipal) else None,
-                    authorize=lambda locked: _recheck_catalog_access(
-                        request, principal, target.binding, locked=locked,
-                    ),
+                    authorize=authorize,
                 ),
             )
-            _recheck_catalog_access(request, principal, target.binding)
+            if readable:
+                saved, _ = saved.project_layout(catalog, readable_only=True)
+            authorize()
             return saved
     except WorkspaceNotFoundError as error:
         raise _workspace_not_found(error) from error
@@ -495,7 +488,7 @@ def get_workspace_catalog(
     request: Request,
     principal: Principal = Depends(get_current_principal),
 ) -> WorkspaceCatalogResponse:
-    """Read the live PostgreSQL catalog and pair it with valid saved positions."""
+    """Read the authorized catalog and pair it with valid saved positions."""
 
     try:
         workspace = _workspaces(request).get(principal.user_id, workspace_id)
@@ -507,33 +500,15 @@ def get_workspace_catalog(
             "workspace_target_required",
             "Database catalogs are available only in PostgreSQL-backed workspaces",
         )
-    with discovery_errors(), _connections(request).use_operation(
-        principal.user_id,
-        workspace.connection_id,
-        TargetOperation.INSPECT_CATALOG,
-        expected=_assistant_target(principal),
-        check_access=_catalog_admission(request, principal),
-    ) as target:
-        connection = target.connection
-        _require_workspace_target(workspace, target.binding, connection.database)
-        _check_assistant_access(request, principal)
-        catalog = live_backend(target).inspect_catalog(workspace.namespace)
-        _require_workspace_target(workspace, target.binding, catalog.database, catalog.namespace)
+    with discovery_errors(), _workspace_inspection(request, principal, workspace.connection_id) as target:
         binding = target.binding
-    live_tables = {table.name for table in catalog.tables}
-    positions = [
-        position
-        for position in workspace.tables
-        if position.name in live_tables
-    ]
-    workspace = workspace.model_copy(
-        update={"column_orders": _reconcile_column_orders(workspace, catalog)},
-        deep=True,
-    )
-    with discovery_errors():
-        _recheck_catalog_access(request, principal, binding)
-    return WorkspaceCatalogResponse(
-        workspace=workspace,
-        catalog=catalog,
-        positions=positions,
-    )
+        namespace = _require_workspace_target(workspace, binding, target.adapter.database)
+        catalog = inspect_workspace_catalog(target, namespace)
+        _require_workspace_target(workspace, binding, catalog.database, catalog.namespace)
+        readable = target.operation is TargetOperation.INSPECT_READABLE
+        payload = (
+            visible_catalog_document(catalog)
+            if readable else target.adapter.dialect.schema_document(catalog)
+        )
+        workspace, positions = workspace.project_layout(catalog, readable_only=readable)
+        return WorkspaceCatalogResponse(workspace=workspace, catalog=payload, positions=positions)

@@ -78,7 +78,7 @@ def use_probe(
     actor, key = binding.actor_id, binding.identity.profile_id
 
     def check_access():
-        check_target(access, actor, key, expected=binding)
+        check_target(access, actor, key, operation, expected=binding)
         if check_sources is not None:
             check_sources()
 
@@ -88,9 +88,7 @@ def use_probe(
         ) as target:
             check_access()
             yield target
-        check_target(access, actor, key, operation, expected=binding)
-        if check_sources is not None:
-            check_sources()
+        check_access()
 
 
 def list_namespaces(
