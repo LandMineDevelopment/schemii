@@ -46,6 +46,7 @@ def is_test(path: Path) -> bool:
         return False
     return (
         name == "scripts/smoke-runtime-api.py"
+        or path.match("test*.py")
         or bool(TEST_DIRS.intersection(path.parts[:-1]))
         or bool(TEST_NAME.search(path.stem))
         or (
@@ -78,9 +79,11 @@ def check_imports(files: list[Path]) -> None:
             else:
                 continue
             for target in targets:
-                root, _, rest = target.partition(".")
+                # The checkout root also exposes src.schemii as a namespace.
+                normalized = target.removeprefix("src.")
+                root, _, rest = normalized.partition(".")
                 product = rest.partition(".")[0] if root == "schemii" else root
-                if product in PRODUCTS or target == "schemii.*":
+                if product in PRODUCTS or normalized == "schemii.*":
                     raise ValueError(
                         f"{path}:{node.lineno}: common cannot import {target}"
                     )
