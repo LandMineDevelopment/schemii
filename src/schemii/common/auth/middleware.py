@@ -1,5 +1,5 @@
 """Authenticate APIs and enforce product capabilities at the HTTP boundary."""
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 import re
 import os
 from urllib.parse import urlsplit
@@ -12,7 +12,6 @@ from starlette.responses import JSONResponse
 from schemii.common.api.errors import metadata_storage_error_response
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.metadata.models import Principal
-from schemii.schemer.admission import run_native
 from .service import COOKIE, PRODUCT_CAPABILITIES, SCHEMER_AUTHOR, PROVISION_CAPABILITY
 from .sessions import SessionIdentity
 
@@ -82,16 +81,24 @@ def _session_identity(service, token):
     return SessionIdentity(user, service.capabilities(user["id"])) if user else None
 
 
+_Decision = tuple[SessionIdentity | None, bool]
+
+
 class AuthenticationMiddleware:
     """Authorize before dispatch and pass through body frames without re-streaming."""
 
     def __init__(
-        self, app: ASGIApp, *, on_denied: Callable[[SessionIdentity], None] | None = None
+        self,
+        app: ASGIApp,
+        *,
+        run_native: Callable[..., Awaitable[_Decision]],
+        on_denied: Callable[[SessionIdentity], None] | None = None,
     ) -> None:
         self.app = app
+        self.run_native = run_native
         self.on_denied = on_denied
 
-    def _decision(self, service, token, path, method) -> tuple[SessionIdentity | None, bool]:
+    def _decision(self, service, token, path, method) -> _Decision:
         identity = _session_identity(service, token)
         if not identity:
             return None, False
@@ -137,7 +144,7 @@ class AuthenticationMiddleware:
         if path in PUBLIC:
             return None
         try:
-            identity, allowed = await run_native(
+            identity, allowed = await self.run_native(
                 self._decision, service, request.cookies.get(COOKIE), path, request.method
             )
         except MetadataStorageUnavailableError as error:

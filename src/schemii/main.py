@@ -12,10 +12,7 @@ from schemii.schemii.bulk_jobs.service import BulkJobService
 from schemii.schemii.bulk_jobs.routes import router as bulk_jobs_router
 from fastapi import APIRouter, FastAPI
 
-from schemii.common.api import (
-    install_api_error_handlers,
-    install_api_middleware,
-)
+from schemii.common.api import install_api_error_handlers, install_api_middleware
 from schemii.common.api.models import ApiErrorResponse
 from schemii.common.api.routes import router as runtime_router
 from schemii.common.api.runtime import RuntimeConfig
@@ -42,12 +39,12 @@ from schemii.common.postgres import (
     PostgresGateway,
     PsycopgPostgresGateway,
 )
-from schemii.schemer.admission import ReportAdmission, ReportAdmissionMiddleware
+from schemii.schemer.admission import ReportAdmission, ReportAdmissionMiddleware, run_native
 from schemii.schemer.routes import router as schemer_router
 from schemii.schemii.designs.postgres_store import PostgresDesignRepository
 from schemii.schemii.designs.store import DesignRepository, InMemoryDesignRepository
 from schemii.schemii.frontend import install_schemii_frontend
-from schemii.common.frontend import install_common_frontend
+from schemii.common.frontend import COMMON_IMPORT_MAP, install_common_frontend
 from schemii.schemii.ai.repository import AiRepository, InMemoryAiRepository, PostgresAiRepository
 from schemii.schemii.ai.service import AiService
 from schemii.schemii.console.repository import (
@@ -75,7 +72,7 @@ from schemii.schemii.workspaces.store import (
 from schemii.schemii.workspaces.postgres_store import PostgresWorkspaceRepository
 from schemii.schemoo.routes import router as schemoo_router
 from schemii.schemoo.frontend import install_schemoo_frontend
-from schemii.schemer.frontend import install_schemer_frontend
+from schemii.schemer.frontend import SCHEMER_IMPORT_MAP, install_schemer_frontend
 from schemii.schemoo.catalog import ModelCatalogs
 from schemii.schemoo.store import ModelRepository, InMemoryModelRepository, PostgresModelRepository
 from schemii.schemoo.metadata.migrations import MIGRATION_PACKAGE as SCHEMOO_METADATA_MIGRATION_PACKAGE
@@ -529,7 +526,9 @@ def create_app(
         if "schemii:access" not in identity.capabilities:
             application.state.snapshot_reads.retire_actor(identity.user["id"])
 
-    application.add_middleware(AuthenticationMiddleware, on_denied=on_denied)
+    application.add_middleware(
+        AuthenticationMiddleware, run_native=run_native, on_denied=on_denied
+    )
     application.state.report_admission = ReportAdmission()
     application.add_middleware(ReportAdmissionMiddleware)
     application.include_router(auth_router)
@@ -603,7 +602,7 @@ def create_app(
     application.include_router(schemoo_ai_router)
     application.include_router(schemer_ai_router)
     application.state.migration_worker = migration_worker
-    install_api_middleware(application)
+    install_api_middleware(application, import_maps=(COMMON_IMPORT_MAP, SCHEMER_IMPORT_MAP))
     install_api_error_handlers(application)
 
     for router in COMMON_ROUTERS:
