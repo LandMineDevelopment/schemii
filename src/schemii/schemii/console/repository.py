@@ -884,13 +884,11 @@ class PostgresConsoleRepository:
     def _transaction(self) -> Iterator[Any]:
         connection = self._connection_factory()
         try:
-            yield connection
-            connection.commit()
+            with connection:
+                yield connection
         except ConsoleRepositoryError:
-            connection.rollback()
             raise
         except Exception as error:
-            connection.rollback()
             if getattr(error, "sqlstate", None) == "23505":
                 constraint = getattr(getattr(error, "diag", None), "constraint_name", None)
                 if constraint == "console_transactions_one_active_workspace":
@@ -915,8 +913,6 @@ class PostgresConsoleRepository:
             raise ConsoleStorageUnavailableError(
                 "Console metadata is temporarily unavailable"
             ) from error
-        finally:
-            connection.close()
 
     def recover_interrupted(self, now):
         with self._transaction() as connection:

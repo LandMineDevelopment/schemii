@@ -34,6 +34,7 @@ from . import routes
 from .catalog import assistant_inspections
 from .models import Contract, ExploreState, ExploreUpdate, LayoutUpdate, ModelDuplicate, ModelPatch, ModelUpdate, PreviewCreate, PreviewUpdate, SelectedField
 from .service import AssistantModelAccess
+from .store import ModelConflictError
 
 SYSTEM_PROMPT = """You are Schemoo's semantic modeling assistant. Help the user build,
 inspect, repair and explore semantic models with clear explanations and evidence.
@@ -284,7 +285,7 @@ ACTIONS = {
     "update_layout": _descriptor("Save model layout", "/models/{model_id}/layout", "PUT", mutates=True,
         description="Save positions using the model's layoutRevision as expectedRevision."),
     "update_explore": _descriptor("Save exploration", "/models/{model_id}/explore", "PUT", mutates=True,
-        description="Save exploration using the model's exploreRevision as expectedRevision."),
+        description="Use exploreRevision as expectedRevision. Omit unchanged settings. An empty fields list clears outputs."),
     "list_previews": _descriptor("List saved previews", "/models/{model_id}/previews", "GET", group="Previews",
         description="Read this model's named test configurations and their own revisions. Includes exploration inputs, never query result rows."),
     "create_preview": _descriptor("Save a named preview", "/models/{model_id}/previews", "POST", group="Previews", mutates=True,
@@ -370,8 +371,8 @@ def tool_definitions():
 def validate_action(action):
     """Reject invented operations, extra fields and invalid product payloads."""
     parsed = _ACTION.validate_python(action)
-    if parsed.operation == "create_model":
-        # The source contract distinguishes omitted evidence from an explicit null or empty value.
+    if parsed.operation in {"create_model", "update_explore"}:
+        # Keep omission distinct from an explicit clear through approval and replay.
         return parsed.model_dump(mode="json", by_alias=True, exclude_unset=True)
     return parsed.model_dump(mode="json", by_alias=True, exclude_none=True)
 
@@ -547,7 +548,8 @@ def _resolve(services, owner, model_id, parsed):
         selected = args.model_id or model_id
         if not selected:
             raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
-        binding = check_source(access, owner, services.models.get(owner, selected))
+        read = services.models.get(owner, selected)
+        binding = check_source(access, owner, read)
     operations = action_operations(name, binding)
     check_target(access, owner, binding.identity.profile_id, *operations, expected=binding)
     return binding, read
@@ -598,11 +600,7 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
     if name == "get_result_page":
         return _bounded_page(services, _json(read.page(args.result_id, args.cursor, page_size=None)))
     if name == "export_model":
-        if not (args.model_id or current_model_id):
-            raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
-        with routes.api_errors():
-            model = services.models.get(owner, args.model_id or current_model_id)
-        return {"effect": "browser_download", "url": f"/api/v1/schemoo/models/{model.id}", "filename": "semantic-model.json"}
+        return {"effect": "browser_download", "url": f"/api/v1/schemoo/models/{read.id}", "filename": "semantic-model.json"}
     if name == "export_result":
         execution = read.execution
         if not any(item.id == args.result_id for item in execution.results):
@@ -613,16 +611,17 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
     principal = Principal(user_id=owner, authentication_source="local_prototype")
     kwargs = {"request": request, "principal": principal}
-    if isinstance(args, ModelReference) or "model_id" in type(args).model_fields:
-        model_id = args.model_id or current_model_id
-        if not model_id:
-            raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
-        kwargs["model_id"] = model_id
+    if "model_id" in type(args).model_fields:
+        kwargs["model_id"] = read.id
     if name in _BODIES:
-        kwargs["body"] = _BODIES[name].model_validate(args.model_dump(exclude={"model_id", "preview_id"}))
-    elif name == "delete_model":
-        kwargs["expected_revision"] = args.expected_revision
-    elif name == "delete_preview":
+        body = args.model_dump(exclude={"model_id", "preview_id"}, exclude_unset=name == "update_explore")
+        if name == "update_explore":
+            # Merge the approved revision only. The store rechecks it when saving.
+            if read.explore_revision != args.expected_revision:
+                raise ModelConflictError(read.explore_revision)
+            body["explore"] = {**read.explore.model_dump(), **body["explore"]}
+        kwargs["body"] = _BODIES[name].model_validate(body)
+    elif name in {"delete_model", "delete_preview"}:
         kwargs["expected_revision"] = args.expected_revision
     elif name in {"cancel_execution", "close_result"}:
         kwargs.update(args.model_dump())
