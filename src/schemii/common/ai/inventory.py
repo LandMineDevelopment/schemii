@@ -159,9 +159,11 @@ class TurnInventory:
         self.entries[key] = entry
 
     def require(self, key, entry, operations):
-        self.retain(
-            key, replace(entry, operations=tuple(sorted(op.value for op in operations)))
-        )
+        # Results and diagnostics of an operation-gated action must not
+        # survive as unguarded history, even when the action is a write.
+        names = tuple(sorted({op.value for op in operations}))
+        self.temporary |= bool(names)
+        self.retain(key, replace(entry, operations=names))
 
     def observe(self, result, *, selected=()):
         if not isinstance(result, dict):

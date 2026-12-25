@@ -21,7 +21,7 @@ from .access import available_dashboards
 from .dashboard_models import DashboardUpdate
 from .dashboard_routes import report_planning
 from .ai_decision import action_guard, authorize, dashboard_inventory, report_target
-from .viewer import check_viewer_parameter, parameter_lookup_errors, viewer_dashboard, viewer_planning, viewer_scopes
+from .viewer import check_viewer_parameter, parameter_lookup_errors, readable_fields, viewer_dashboard, viewer_planning, viewer_scopes
 from .dashboard_store import DashboardConflictError
 from .streaming import viewer_plan
 from .tile_queries import tile_plan
@@ -227,14 +227,17 @@ def _dashboard_summary(bundle, *, with_fields=False):
                     for condition in alternative.conditions)]}
             for alternative in scope.alternatives]}
         for scope in scopes if scope.id in exposed and scope.requirement == "optional"]
-    if with_fields and bundle.permissions["edit"]:
+    if with_fields and model is not None:
         catalog = model_catalog(bundle.services, bundle.owner, model, fresh=True)
+        readable = readable_fields(model.definition, catalog)
         result["modelFields"] = {
-            "nodes": [{"id": node.id, "table": node.table} for node in model.definition.nodes],
+            "nodes": [{"id": node.id, "table": node.table} for node in model.definition.nodes
+                      if readable.get(node.id)],
             "tables": [{"name": table["name"], "columns": [
                 {key: column.get(key) for key in ("name", "dataType", "type", "nullable") if key in column}
                 for column in table.get("columns", [])]} for table in catalog.document.get("tables", [])],
-            "exposedFields": [_json(field) for field in model.definition.exposedFields]
+            "exposedFields": [_json(field) for field in model.definition.exposedFields
+                              if field.column in readable.get(field.table, ())]
                 if model.definition.exposedFields is not None else None,
         }
     return result

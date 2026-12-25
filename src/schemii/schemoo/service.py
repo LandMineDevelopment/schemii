@@ -171,8 +171,15 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
     current, profile = _load_with_profile(services, owner, model_id, body.expected_revision)
     _check_database(current, profile.database)
     definition = body.definition
-    # Assistant reads omit the drift baseline. Only the editor may change it.
+    # Offline assistant reads cannot disclose the original catalog projection.
+    # Preserve both the baseline and any field restrictions across a rebuild.
     contract = current.definition.sourceContract if assistant else definition.sourceContract
+    if assistant and current.definition.exposedFields is not None:
+        restricted = current.definition.exposedFields
+        if definition.exposedFields is not None and definition.exposedFields != restricted:
+            raise ApiProblem(422, "invalid_model_definition",
+                             "Use a targeted model patch to change field restrictions.")
+        definition = definition.model_copy(update={"exposedFields": restricted})
     logical = any(edge.kind == "logical" for edge in definition.edges)
     if assistant or logical or contract is None:
         catalog = services.model_catalogs.get(

@@ -243,7 +243,12 @@ def validate_definition(catalog: ModelCatalog, definition: dict) -> dict:
     if cycles:
         raise ModelValidationError("Enabled relationships contain cycles or ambiguous paths. Disable cycle edges or create separate aliases.", cycleEdges=cycles)
     for field in definition.get("exposedFields") or []:
-        model.validate(field)
+        try:
+            model.validate(field)
+        except ValueError as error:
+            if catalog.assistant:
+                raise ValueError("An exposed field is unavailable. Review field restrictions in the model editor.") from error
+            raise
     for scope in definition.get("scopes", []):
         alternatives = scope.get("alternatives", [])
         if not alternatives or len({a["id"] for a in alternatives}) != len(alternatives):

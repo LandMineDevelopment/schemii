@@ -95,8 +95,8 @@ Both columns must have compatible types without casts and report filters require
 both columns exposed. allowNull includes NULLs in the left column only.
 Example: {"table":"orders","column":"delivered_at","operator":"gt","compareColumn":"promised_at"}.
 Cross-source and calculated-output comparisons are unsupported.
-Schema baseline copies are omitted from assistant model reads: use catalog for
-physical columns, types and foreign-key definitions when needed. Layout and
+Model reads omit schema baselines and generated field lists. Use catalog for
+readable columns. Change restricted fields only with patch_model. Layout and
 exploration have separate layoutRevision and exploreRevision values, which their
 save operations use as expectedRevision. Named saved previews are reusable test
 configurations: their output order, measures, filters and parameter values are
@@ -461,12 +461,12 @@ def _source_metadata(services, owner, current_model_id, args, binding, sources):
             "namespaces": names[:_NAMESPACE_LIMIT], "truncated": len(names) > _NAMESPACE_LIMIT}
 
 
-def _model_context(value):
-    """The physical schema baseline is storage metadata, not another model copy."""
-    result = _json(value)
-    if "definition" in result:
-        result = {**result, "definition": {key: member for key, member in result["definition"].items()
-                                           if key != "sourceContract"}}
+def _model_context(model):
+    """Offline reads cannot prove visibility of lists seeded by the editor's catalog."""
+    result = model.model_dump(mode="json", by_alias=True,
+        exclude={"definition": {"sourceContract", "exposedFields"}, "explore": {"fields"}})
+    result["fieldExposureRestricted"] = model.definition.exposedFields is not None
+    result["exploreFieldCount"] = len(model.explore.fields)
     return result
 
 
@@ -644,12 +644,11 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
         return _run_query(services, owner, binding, tasks, result)
     if name in {"duplicate_model", "update_model", "patch_model", "update_layout", "update_explore"}:
         return _model_receipt(result)
-    result = _json(result)
     if name in {"create_preview", "update_preview"}:
-        return _preview_receipt(result)
+        return _preview_receipt(_json(result))
     if name == "get_model":
         return _model_context(result)
-    return result
+    return _json(result)
 
 
 def _run_query(services, owner, binding, tasks, result):

@@ -164,7 +164,7 @@ def check_viewer_parameter(scopes, body):
         )
 
 
-def _viewer_fields(definition, catalog):
+def readable_fields(definition, catalog):
     columns = {
         table["name"]: {c["name"] for c in table["columns"]}
         for table in catalog.document["tables"]
@@ -201,7 +201,7 @@ def viewer_dashboard(services, actor, dashboard):
 def project_viewer_dashboard(model, dashboard, catalog):
     """Project the report and its controls against the same authorized catalog."""
     scopes = viewer_scopes(model, dashboard, catalog)
-    fields = _viewer_fields(model.definition, catalog)
+    fields = readable_fields(model.definition, catalog)
     exposed = model.definition.exposedFields
     allowed = (
         {(field.table, field.column) for field in exposed}

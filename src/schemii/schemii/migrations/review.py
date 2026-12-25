@@ -166,10 +166,8 @@ def verified_design(
     return candidate
 
 
-def verified_result(
-    record: PlanRecord, receipt: ExecutionRecord, binding: TargetBinding
-) -> tuple[SchemaModel, SchemiiDesignContent] | None:
-    """Recover only a complete receipt from this execution of the reviewed plan."""
+def bound_intent(receipt: ExecutionRecord) -> dict[str, Any] | None:
+    """Identify the transaction before interpreting either commit or rollback."""
     intended = receipt.intended_result
     execution = receipt.execution
     if (
@@ -178,7 +176,19 @@ def verified_result(
         or intended.get("transactionId") != execution.transaction_id
         or intended.get("executionId") != execution.id
         or intended.get("reviewDigest") != receipt.confirmed_review_digest
-        or execution.completed_step_count != len(record.plan.steps)
+    ):
+        return None
+    return intended
+
+
+def verified_result(
+    record: PlanRecord, receipt: ExecutionRecord, binding: TargetBinding
+) -> tuple[SchemaModel, SchemiiDesignContent] | None:
+    """Recover only a complete receipt from this execution of the reviewed plan."""
+    intended = bound_intent(receipt)
+    if (
+        intended is None
+        or receipt.execution.completed_step_count != len(record.plan.steps)
         or not receipt.target_identity
         or receipt.target_identity != record.authority.target_identity
     ):

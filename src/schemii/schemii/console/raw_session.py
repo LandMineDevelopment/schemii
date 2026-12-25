@@ -937,10 +937,18 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
             ticket.update(status="uncertain", errorMessage=message)
             raise ApiProblem(502, "console_copy_uncertain", message, details={"status": "uncertain"}) from error
         except BaseException as error:
-            ticket.update(status="failed", errorMessage=str(error)[:2048] or "COPY upload interrupted")
+            # A database diagnostic may contain input values or protected schema
+            # details. Keep the ticket generic until every delivery check passes.
+            ticket.update(status="failed", errorMessage="COPY upload interrupted")
             if isinstance(error, ApiProblem) or not isinstance(error, Exception):
                 raise
-            manager.authorize_ticket(ticket)
+            try:
+                with _raw_access_errors():
+                    authorize()
+            except ConsoleCancelledError as stopped:
+                raise ApiProblem(409, "console_session_cancelled", "COPY upload stopped.") from stopped
+            if isinstance(error, GatewayError):
+                ticket["errorMessage"] = str(error)[:2048]
             raise ApiProblem(422, "console_copy_failed", ticket["errorMessage"]) from error
         else:
             # Preserve the accepted write, but withhold its details after a late denial.

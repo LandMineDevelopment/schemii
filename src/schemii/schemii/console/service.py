@@ -779,11 +779,10 @@ class ConsoleService:
         scope = self._scope(execution_id)
         if binding.product != "schemoo" or binding.actor_id != owner_id or scope.binding != binding:
             raise ConsoleServiceError(404, "console_execution_not_found", "Console execution was not found")
-        if scope.check_sources is None:
-            return ()  # A non-assistant query has no additional contributors.
-        if not scope.source_entries:
+        if scope.check_sources is not None and not scope.source_entries:
             raise ConsoleServiceError(410, "console_result_replay_required", "Run the query again.")
-        return scope.source_entries.items()
+        operations = (scope.operation, TargetOperation.EXPLAIN) if scope.also_explain else (scope.operation,)
+        return (scope.source_entries or {}).items(), operations
 
     def authorize_managed_result(self, owner_id: str, execution_id: str, connection_access) -> None:
         """Recheck a product's database grant before serving retained data."""
@@ -1184,44 +1183,23 @@ class ConsoleService:
             self._record_run_failure(owner_id, execution_id, error)
 
     def commit_transaction(
-        self,
-        owner_id: str,
-        workspace_id: str,
-        transaction_id: str,
-        request: ConsoleTransactionCommand,
-        *,
-        check_session=None,
+        self, owner_id: str, workspace_id: str, transaction_id: str,
+        request: ConsoleTransactionCommand, *, check_session=None,
     ) -> ConsoleTransaction:
         return self._finish_transaction(
-            owner_id,
-            workspace_id,
-            transaction_id,
-            request.expected_revision,
-            "commit",
-            check_session=check_session,
+            owner_id, workspace_id, transaction_id, request.expected_revision, "commit", check_session=check_session,
         )
 
     def rollback_transaction(
-        self,
-        owner_id: str,
-        workspace_id: str,
-        transaction_id: str,
-        request: ConsoleTransactionCommand,
+        self, owner_id: str, workspace_id: str, transaction_id: str, request: ConsoleTransactionCommand,
     ) -> ConsoleTransaction:
-        return self._finish_transaction(
-            owner_id,
-            workspace_id,
-            transaction_id,
-            request.expected_revision,
-            "rollback",
-        )
+        return self._finish_transaction(owner_id, workspace_id, transaction_id, request.expected_revision, "rollback")
 
     def close(self) -> None:
         """Roll back every process-bound transaction during application shutdown."""
 
         with self._active_transactions_lock:
             sessions = list(self._active_transactions.items())
-            self._active_transactions.clear()
         now = self._clock()
         for transaction_id, session in sessions:
             with session.lock:
@@ -1972,17 +1950,14 @@ class ConsoleService:
             )
 
     def _finish_transaction(
-        self,
-        owner_id: str,
-        workspace_id: str,
-        transaction_id: str,
-        expected_revision: int,
-        action: str,
-        *,
-        check_session=None,
+        self, owner_id: str, workspace_id: str, transaction_id: str, expected_revision: int,
+        action: str, *, check_session=None,
     ) -> ConsoleTransaction:
         session = self._session(owner_id, workspace_id, transaction_id)
-        with session.lock:
+        if not session.lock.acquire(blocking=False):
+            raise ConsoleServiceError(409, "console_transaction_active",
+                                      "A transaction command is still running. Refresh its status before continuing.")
+        try:
             record = self._transaction_record(owner_id, workspace_id, transaction_id)
             if record.transaction.revision != expected_revision:
                 raise ConsoleServiceError(
@@ -1991,6 +1966,8 @@ class ConsoleService:
                     "The Console transaction changed after the confirmation opened",
                     details={"currentRevision": record.transaction.revision},
                 )
+            if record.commit_pending:
+                raise ConsoleServiceError(409, "console_transaction_active", "Commit is already in progress.")
             if record.transaction.status not in {"open", "failed"}:
                 return record.transaction
             if action == "commit" and (session.rollback_only or record.transaction.status == "failed"):
@@ -2005,6 +1982,8 @@ class ConsoleService:
                     def check():
                         self._authorize_transaction(record, session, check_session)
                         check_query_authority()
+                        if session.expires_at <= self._clock():
+                            raise ConsoleServiceError(409, "console_transaction_expired", "The transaction expired.")
 
                     check()
                     with (
@@ -2015,7 +1994,16 @@ class ConsoleService:
                         ) as use,
                         use.adapter.session(record.target.namespace) as scoped,
                     ):
-                        session.lease.commit(session=scoped)
+                        # Keep the active workspace claim until COMMIT is recorded.
+                        # Saving the checkpoint can block, so recheck before dispatch.
+                        claim = owner_id, workspace_id, transaction_id, expected_revision
+                        self._repository.set_commit_pending(*claim, True)
+                        try:
+                            check()
+                            session.lease.commit(session=scoped)
+                        except ConsoleCancelledError:
+                            self._repository.set_commit_pending(*claim, False)
+                            raise
                 else:
                     session.lease.rollback()
             except ConsoleCancelledError as error:
@@ -2023,37 +2011,39 @@ class ConsoleService:
                 # dispatched. Keep the still-open transaction available for
                 # the user's explicit commit/rollback instead of orphaning it.
                 raise self._gateway_error(error) from error
-            except CommitUncertainError as error:
-                try:
-                    uncertain = self._repository.finish_transaction(
-                        owner_id, workspace_id, transaction_id, expected_revision, "uncertain", self._clock(),
-                    )
-                except ConsoleRepositoryError:
-                    uncertain = record
-                self._drop_session(transaction_id)
-                raise ConsoleServiceError(
-                    502,
-                    "console_transaction_commit_uncertain",
-                    "The connection ended before PostgreSQL confirmed the commit outcome",
-                    details={"transactionRevision": uncertain.transaction.revision},
-                ) from error
-            except GatewayError as error:
-                self._drop_session(transaction_id)
-                raise self._gateway_error(error) from error
-            self._drop_session(transaction_id)
+            except CommitUncertainError:
+                terminal_status = "uncertain"
+            except Exception as error:
+                self._expire_live_transaction(owner_id, transaction_id, session, self._clock())
+                if isinstance(error, ConsoleRepositoryError):
+                    raise self._repository_error(error) from error
+                if isinstance(error, GatewayError):
+                    raise self._gateway_error(error) from error
+                raise
+            # Keep ownership visible to expiry checks until the receipt is durable.
             try:
                 finished = self._repository.finish_transaction(
                     owner_id, workspace_id, transaction_id, expected_revision, terminal_status, self._clock(),
                 )
-            except ConsoleRepositoryError as error:
+            except (ConsoleRepositoryError, MetadataStorageUnavailableError) as error:
+                if terminal_status != "uncertain":
+                    raise ConsoleServiceError(
+                        503, "console_transaction_receipt_unavailable",
+                        f"PostgreSQL {terminal_status.replace('_', ' ')}, but its receipt could not be saved",
+                        details={"outcome": terminal_status},
+                    ) from error
+                finished = record
+            finally:
+                self._drop_session(transaction_id)
+            if terminal_status == "uncertain":
                 raise ConsoleServiceError(
-                    503,
-                    "console_transaction_receipt_unavailable",
-                    f"PostgreSQL {terminal_status.replace('_', ' ')}, but its receipt could not be saved",
-                    details={"outcome": terminal_status},
-                    retryable=True,
-                ) from error
+                    502, "console_transaction_commit_uncertain",
+                    "The connection ended before PostgreSQL confirmed the commit outcome",
+                    details={"transactionRevision": finished.transaction.revision},
+                )
             return finished.transaction
+        finally:
+            session.lock.release()
 
     def _session(
         self,
@@ -2064,21 +2054,15 @@ class ConsoleService:
         record = self._transaction_record(owner_id, workspace_id, transaction_id)
         with self._active_transactions_lock:
             session = self._active_transactions.get(transaction_id)
-        if (
-            session is None
-            or session.owner_id != owner_id
-            or session.workspace_id != workspace_id
-        ):
-            if record.transaction.status in {"open", "failed"}:
-                try:
-                    self._repository.expire_transaction(owner_id, transaction_id, self._clock())
-                except ConsoleRepositoryError:
-                    pass
-            raise ConsoleServiceError(
-                409,
-                "console_transaction_interrupted",
-                "The server process owning this transaction ended; PostgreSQL rolled it back",
-            )
+        if session is None or session.owner_id != owner_id or session.workspace_id != workspace_id:
+            if record.transaction.status not in {"open", "failed"}:
+                raise ConsoleServiceError(409, "console_transaction_not_open", "This transaction has already ended.")
+            try:
+                self._repository.expire_transaction(owner_id, transaction_id, self._clock())
+            except ConsoleRepositoryError:
+                pass
+            raise ConsoleServiceError(409, "console_transaction_interrupted",
+                                      "The transaction session ended. Check its outcome before continuing.")
         return session
 
     def _authorize_transaction(self, record, session: _ActiveConsoleTransaction, check_session=None) -> None:
@@ -2117,18 +2101,14 @@ class ConsoleService:
             )
         now = self._clock()
         if (record.transaction.status in {"open", "failed"}
-                and min(record.transaction.expires_at, record.maximum_expires_at) <= now):
+                and (record.commit_pending or min(record.transaction.expires_at, record.maximum_expires_at) <= now)):
             with self._active_transactions_lock:
                 session = self._active_transactions.get(transaction_id)
-            if session is not None:
-                self._expire_if_idle(transaction_id, session, now)
-            else:
-                try:
-                    self._repository.expire_transaction(owner_id, transaction_id, now)
-                except ConsoleRepositoryError as error:
-                    raise self._repository_error(error) from error
             try:
-                return self._repository.get_transaction(owner_id, transaction_id)
+                if session is None:
+                    return self._repository.expire_transaction(owner_id, transaction_id, now)
+                if not record.commit_pending and self._expire_if_idle(transaction_id, session, now):
+                    return self._repository.get_transaction(owner_id, transaction_id)
             except ConsoleRepositoryError as error:
                 raise self._repository_error(error) from error
         return record
@@ -2140,18 +2120,23 @@ class ConsoleService:
         session: _ActiveConsoleTransaction,
         now: datetime,
     ) -> None:
+        with self._active_transactions_lock:
+            if self._active_transactions.get(transaction_id) is not session:
+                return
         session.rollback_only = True
-        self._drop_session(transaction_id)
         try:
-            session.lease.rollback()
-        except GatewayError:
-            session.lease.close()
-        try:
-            self._repository.expire_transaction(owner_id, transaction_id, now)
-        except Exception:
-            # Expiry is best effort. Preserve the original execution failure
-            # even when the metadata connection itself is unavailable.
-            LOGGER.warning("Could not record expiry of a retired Console transaction")
+            rolled_back = False
+            try:
+                session.lease.rollback()
+                rolled_back = True
+            except GatewayError:
+                session.lease.close()
+            try:
+                self._repository.expire_transaction(owner_id, transaction_id, now, rolled_back=rolled_back)
+            except Exception:
+                LOGGER.warning("Could not record expiry of a retired Console transaction")
+        finally:
+            self._drop_session(transaction_id)
 
     def _drop_session(self, transaction_id: str) -> None:
         with self._active_transactions_lock:

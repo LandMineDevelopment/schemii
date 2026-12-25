@@ -54,7 +54,7 @@ from .models import (
     MigrationExecutionStatus,
     MigrationReconciliationRequest,
 )
-from .review import require_review, reviewed_ddl, verified_design, verified_result
+from .review import bound_intent, require_review, reviewed_ddl, verified_design, verified_result
 from .repository import (
     BaselineRecord,
     ExecutionRecord,
@@ -752,6 +752,16 @@ class MigrationExecutionCoordinator:
                     "expectedTargetIdentity": execution_record.target_identity,
                     "currentTargetIdentity": recovery.target_identity,
                 },
+                recover_expired=not automatic,
+            ).execution
+        # A transaction may abort before recording intent. A conflicting
+        # receipt, however, makes even a positive abort unsafe to attribute.
+        if execution_record.intended_result is not None and bound_intent(execution_record) is None:
+            return self._transition_execution(
+                execution_record,
+                status="reconciliation_required",
+                commit_outcome="uncertain",
+                error_code="migration_result_evidence_missing",
                 recover_expired=not automatic,
             ).execution
         transaction_status = recovery.status
