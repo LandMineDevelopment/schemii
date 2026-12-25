@@ -63,6 +63,20 @@ test('real provider keeps simultaneous owners credentials and context isolated',
   }
 });
 
+function toolResponse(id, name, { deltas, done, response = 'resp_tool' }) {
+  const item = { type: 'function_call', id: `fc_${id}`, call_id: `call_${id}`, name, arguments: '' };
+  const events = [];
+  const args = deltas?.join('') ?? '{}';
+  if (deltas) {
+    events.push({ type: 'response.output_item.added', output_index: 0, item });
+    for (const delta of deltas) events.push({ type: 'response.function_call_arguments.delta', output_index: 0, delta });
+    if (done) events.push({ type: 'response.function_call_arguments.done', output_index: 0, arguments: args });
+  }
+  events.push({ type: 'response.output_item.done', output_index: 0, item: { ...item, arguments: args } });
+  events.push({ type: 'response.completed', response: { id: response, status: 'completed' } });
+  return sse(events);
+}
+
 async function continueTool(provider, runner, request, result, output, reply) {
   const [tool] = result.toolCalls;
   request.context.messages.push(result.assistantMessage, {
@@ -78,17 +92,7 @@ async function continueTool(provider, runner, request, result, output, reply) {
 
 test('real provider transforms tool declarations and decodes streamed function arguments', async (t) => {
   const runner = await setup();
-  const provider = capture(t, () => {
-    const item = { type: 'function_call', id: 'fc_lookup', call_id: 'call_lookup', name: 'lookup', arguments: '' };
-    return sse([
-      { type: 'response.output_item.added', output_index: 0, item },
-      { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"city":' },
-      { type: 'response.function_call_arguments.delta', output_index: 0, delta: '"Boston"}' },
-      { type: 'response.function_call_arguments.done', output_index: 0, arguments: '{"city":"Boston"}' },
-      { type: 'response.output_item.done', output_index: 0, item: { ...item, arguments: '{"city":"Boston"}' } },
-      { type: 'response.completed', response: { id: 'resp_tool', status: 'completed' } },
-    ]);
-  });
+  const provider = capture(t, () => toolResponse('lookup', 'lookup', { deltas: ['{"city":', '"Boston"}'], done: true }));
   const parameters = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'], additionalProperties: false };
   const request = turn('alice');
   request.context.tools = [{ name: 'lookup', description: 'Look up a city', parameters }];
@@ -203,13 +207,7 @@ test('permission revision changes during a real provider request reject the resp
 
 test('unadvertised provider calls stay inert and receive the server denial on continuation', async (t) => {
   const runner = await setup();
-  const provider = capture(t, () => sse([
-    { type: 'response.output_item.done', output_index: 0, item: {
-      type: 'function_call', id: 'fc_unauthorized', call_id: 'call_unauthorized',
-      name: 'delete_everything', arguments: '{}',
-    } },
-    { type: 'response.completed', response: { id: 'resp_denied', status: 'completed' } },
-  ]));
+  const provider = capture(t, () => toolResponse('unauthorized', 'delete_everything', { response: 'resp_denied' }));
   const request = turn('alice');
   const result = await runner.run(request);
   assert.deepEqual(result.toolCalls, [{ id: 'call_unauthorized|fc_unauthorized',
@@ -261,18 +259,11 @@ test('private reasoning replay uses the context budget, not the answer budget', 
   const runner = await setup();
   const signature = 'encrypted-replay-'.repeat(200);
   const reasoning = { id: 'rs_test', type: 'reasoning', summary: [], encrypted_content: signature };
-  t.mock.method(globalThis, 'fetch', async () => sse([
+  t.mock.method(globalThis, 'fetch', async () => textResponse('Done', { id: 'msg_answer', output_index: 1, prefix: [
     { type: 'response.output_item.added', output_index: 0, item: reasoning },
     { type: 'response.reasoning_summary_text.delta', output_index: 0, delta: 'r'.repeat(1500) },
     { type: 'response.output_item.done', output_index: 0, item: reasoning },
-    { type: 'response.output_item.added', output_index: 1,
-      item: { id: 'msg_answer', type: 'message', role: 'assistant', content: [] } },
-    { type: 'response.output_text.delta', output_index: 1, content_index: 0, delta: 'Done' },
-    { type: 'response.output_item.done', output_index: 1,
-      item: { id: 'msg_answer', type: 'message', role: 'assistant',
-        content: [{ type: 'output_text', text: 'Done', annotations: [] }] } },
-    { type: 'response.completed', response: { id: 'resp_test', status: 'completed' } },
-  ]));
+  ] }));
   const text = [];
   const reply = await runner.run(turn('alice', {
     limits: { responseBytes: 1024, contextBytes: 16384 }, onText: delta => text.push(delta),
@@ -295,13 +286,7 @@ test('private reasoning replay uses the context budget, not the answer budget', 
 test('oversized tool arguments remain bounded and report numeric accounting', async (t) => {
   const runner = await setup();
   const args = JSON.stringify({ value: 'x'.repeat(2048) });
-  const item = { type: 'function_call', id: 'fc_large', call_id: 'call_large', name: 'inspect', arguments: '' };
-  t.mock.method(globalThis, 'fetch', async () => sse([
-    { type: 'response.output_item.added', output_index: 0, item },
-    { type: 'response.function_call_arguments.delta', output_index: 0, delta: args },
-    { type: 'response.output_item.done', output_index: 0, item: { ...item, arguments: args } },
-    { type: 'response.completed', response: { id: 'resp_tool', status: 'completed' } },
-  ]));
+  t.mock.method(globalThis, 'fetch', async () => toolResponse('large', 'inspect', { deltas: [args] }));
   await assert.rejects(runner.run(turn('alice', { limits: { responseBytes: 1024 } })), error => {
     assert.equal(error.code, 'response_too_large');
     assert.deepEqual(error.limit, { name: 'response_bytes', source: 'response_stream',

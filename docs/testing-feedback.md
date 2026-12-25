@@ -9,10 +9,45 @@ Preview the checks with `./ci.sh --plan --base origin/main`. This reads the
 checkout without running checks or writing a receipt. Use `--base REF` to
 compare with a different branch. The default is `origin/main`.
 
-Run `./ci.sh` or `npm test` for offline feedback in **under 60 seconds**.
-Checks time out and fail after 55 seconds, leaving time for cleanup. CI checks
-the diff, compiles changed Python and checks JavaScript and shell syntax.
-Python application changes also load the app with in-memory metadata.
+The plan lists paths that selected each suite in `selection`, including
+untracked files, deleted files and both sides of a rename. Follow `prepare`
+in order for the selected suites.
+
+When Artisan is selected, run `npm ci` in the current worktree to install
+dependencies from its `package-lock.json`. Then run
+`./node_modules/.bin/playwright install chromium` for the matching Chromium
+build. Do this before the first UI run and whenever the lockfile changes.
+
+| Selected suites | How to run |
+| --- | --- |
+| None, including documentation only | Run `./ci.sh` or `npm test` for static checks. |
+| Adapters | Run `./start.sh --prepare-adapters` to warm missing or stale fixture images, then `./ci.sh`. |
+| Artisan | Run `./start.sh --prepare-artisan --base origin/main`. It prepares a fresh isolated HTTPS instance and runs `./ci.sh` under its lease. |
+| Both | Warm the adapter images first, then run the Artisan command. It checks adapter readiness before preparing the instance. |
+
+Use the same base for planning and execution. Preparation is outside the timed
+gate and may require network access. In a linked checkout without a local
+`.venv`, set `SCHEMII_CI_PYTHON` to the project environment's Python executable.
+The gate has a budget of **under 60 seconds**, including teardown. The runner
+fails at 55 seconds and the shell guard stops it at 58 seconds. Missing images
+or a missing or stale UI lease fail the selected check. Use the preparation
+commands in the plan to recover.
+
+Python, SQL, migrations, dependency and fixture changes select the shared
+adapter suite. Each registered engine must report the same 40–60 distinct
+cases and per-case timings with no skips. The launcher provides disposable
+PostgreSQL and managed SQLite fixtures.
+
+Web assets, frontend registration, document handling and the Artisan sweep
+select a single UI run. It checks eight views at 1440 and 390 pixels, then
+retires the instance before the next check. Inspect all 16 captures in the
+private Artisan evidence directory printed by the launcher. If cleanup is
+uncertain, keep the ownership records and investigate before running again.
+
+## Static checks
+
+CI checks the diff, compiles changed Python and checks JavaScript and shell
+syntax. Python application changes also load the app with in-memory metadata.
 
 - Across `src/schemii/common`, Python imports must stay independent of Schemii,
   Schemoo, Schemer and the AI product. For example, `from schemii.common import ai`
@@ -36,7 +71,8 @@ Python application changes also load the app with in-memory metadata.
   Python's default `unittest` pattern `test*.py`, `dev/*_contract.py` and
   `scripts/smoke-*.py`. This includes the launcher's `--test-ai-metadata`
   contract and the tests in `ai/prototype/test/`. Count source under
-  `testing/`, including load and browser verification code.
+  `testing/`, including load, browser verification, fixtures, ownership
+  checks and cleanup helpers.
 
   Exclude manual QA, database setup, agent and CI infrastructure (including
   `scripts/ci/test_selection.py`), ignored files and generated data. Named tests
@@ -47,9 +83,9 @@ Python application changes also load the app with in-memory metadata.
 
 On success or failure, `.schemii/local-ci/run-*/receipt.json` records the
 revision, dirty flag, comparison base, timings, step outcomes and test inventory
-privately for Insights. CI reports zero tests run and marks checks skipped
-after a failure as `not_run`. This feedback provides no deployment or release
-acceptance.
+privately for Insights. For selected suites, check the source fingerprint,
+actual case and view counts, and verified cleanup. Steps after a failure are
+`not_run`. The receipt provides no deployment or release acceptance.
 
 For behavior, keep a disposable example under ignored `.schemii/`. Exercise
 the affected operation and its most important failure or recovery case.

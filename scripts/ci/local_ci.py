@@ -1,6 +1,7 @@
-"""Fast, offline checks for the files in this change. Manual QA uses ./test.sh."""
+"""Run local checks selected by the diff. Manual QA uses ./test.sh."""
 
 import argparse
+import ast
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from functools import partial
@@ -15,20 +16,23 @@ import time
 
 from guardrails import (
     FILE_LIMIT,
+    REGISTRY,
     SOURCE,
     TEST_LIMIT,
     check_imports,
     check_tests,
+    fixed_entries,
     is_test,
 )
 
 
-def run(command, *, capture=False, env=None):
+def run(command, *, capture=False, env=None, stdout=None, pass_fds=()):
     # Kill the whole check, including children holding pipes open, on timeout.
     with subprocess.Popen(
         command,
         start_new_session=True,
-        stdout=subprocess.PIPE if capture else None,
+        stdout=subprocess.PIPE if capture else stdout,
+        pass_fds=pass_fds,
         env=env,
     ) as process:
         try:
@@ -76,6 +80,188 @@ def offline(command):
     run(command, env=env)
 
 
+UI_PATHS = {
+    "src/schemii/common/api/middleware.py",
+    "src/schemii/common/ai/prototype.py",
+    "dev/instances.sh",
+    "testing/artisan.mjs",
+    "testing/artisan.sh",
+    "testing/supervise.sh",
+}
+DEPENDENCIES = {
+    "pyproject.toml",
+    "constraints.docker.txt",
+    "package.json",
+    "package-lock.json",
+    "Dockerfile",
+}
+
+
+def select_suites(changed, new, base):
+    # Selection uses all names, even removed paths and non-source assets.
+    ui, adapters = [], []
+    for path in sorted(changed):
+        if path.suffix.lower() in {".md", ".rst"}:
+            continue
+        name = str(path)
+        if name in UI_PATHS or (
+            path.is_relative_to("src/schemii")
+            and ("web" in path.parts or path.name == "frontend.py")
+        ):
+            ui.append(name)
+        # Avoid selecting Artisan for unrelated backend wiring in main.py.
+        if name == "src/schemii/main.py" and (
+            path in new
+            or git(
+                "diff",
+                "--name-only",
+                "--no-renames",
+                r"-Gfrontend|_IMPORT_MAP|install_api_middleware|\.mount\(",
+                base,
+                "--",
+                name,
+            )
+        ):
+            ui.append(name)
+        if (
+            path.suffix in {".py", ".pyi", ".sql"}
+            or "migrations" in path.parts
+            or path.name in DEPENDENCIES
+            or name in {"start.sh", "testing/supervise.sh"}
+            or name.startswith(("testing/adapters", "dev/sqlite-", "dev/compose."))
+        ):
+            adapters.append(name)
+    return {
+        name: paths
+        for name, paths in (("artisan", ui), ("adapters", adapters))
+        if paths
+    }
+
+
+def source_identity():
+    script = (
+        "import {sourceIdentity} from './testing/harness/deployment.mjs';"
+        "console.log(JSON.stringify(sourceIdentity(process.cwd())))"
+    )
+    return json.loads(run(["node", "--input-type=module", "-e", script], capture=True))
+
+
+def unique_fields(items):
+    fields = dict(items)
+    if len(fields) != len(items):
+        raise ValueError("Duplicate field in suite report")
+    return fields
+
+
+def read_record(line):
+    try:
+        data = json.loads(line, object_pairs_hook=unique_fields)
+        json.dumps(data, allow_nan=False)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def record_suite(name, lines, report):
+    summary: dict = {"cleanup": "unverified"}
+    report["suites"][name] = summary
+    records = [read_record(line) for line in lines]
+    # Only the launcher's separate, final record can confirm adapter cleanup.
+    cleanup = {"cleanup": "passed"}
+    if name == "adapters" and (len(records) > 1 or records == [cleanup]):
+        if records.pop() == cleanup:
+            summary.update(cleanup)
+    if len(records) != 1 or records[0].get("suite") != name:
+        return
+    data = records[0]
+    if name == "adapters":
+        timings = data.get("timings_ms")
+        if not isinstance(timings, dict) or not all(
+            isinstance(t, dict) for t in timings.values()
+        ):
+            return
+        # Preserve partial attempts even if the runner failed or cleanup timed out.
+        counts = {engine: len(times) for engine, times in timings.items()}
+        summary.update(
+            cases=list(next(iter(timings.values()), {})),
+            engines=counts,
+            tests_run=sum(counts.values()),
+        )
+        report["tests_run"] += summary["tests_run"]
+        if data.keys() - {"suite", "status", "timings_ms", "error", "lines"}:
+            return
+    elif isinstance(data.get("views"), list):
+        report["tests_run"] += len(data["views"])
+    summary.update(data)
+
+
+def validate_summary(name, summary):
+    if (
+        summary.get("suite") != name
+        or summary.get("status") != "passed"
+        or summary.get("cleanup") != "passed"
+        or summary.get("skipped", 0) != 0
+        or "error" in summary
+    ):
+        raise ValueError(f"{name}: missing or failed suite or cleanup report")
+    if name == "artisan":
+        views = summary.get("views")
+        expected = {
+            f"{width}-{page}"
+            for width in (390, 1440)
+            for page in "login account welcome workspaces connections sql schemoo schemer".split()
+        }
+        if (
+            not isinstance(views, list)
+            or len(views) != 16
+            or type(summary.get("tests_run")) is not int
+            or summary["tests_run"] != len(views)
+            or set(views) != expected
+        ):
+            raise ValueError("Artisan did not report all 16 views")
+        return
+    entries = fixed_entries(REGISTRY, ast.parse(REGISTRY.read_bytes()))
+    required = {
+        ast.literal_eval(kw.value)
+        for entry in entries
+        for kw in entry.keywords
+        if kw.arg == "name"
+    }
+    cases = summary["cases"]
+    timings = summary["timings_ms"]
+    if (
+        timings.keys() != required
+        or not 40 <= len(cases) <= 60
+        or not all(k.strip() for k in cases)
+    ):
+        raise ValueError("Missing engines or invalid adapter case inventory")
+    for engine, times in timings.items():
+        if list(times) != cases or any(
+            type(t) not in (int, float) or t < 0 for t in times.values()
+        ):
+            raise ValueError(f"Incomplete {engine} adapter results")
+
+
+def run_suite(name, command, report):
+    # Capture the runner report even if the launcher is interrupted during cleanup.
+    Path(".schemii").mkdir(exist_ok=True)
+    with tempfile.TemporaryFile(dir=".schemii") as output:
+        try:
+            # Only the leased Artisan launcher receives the prepared instance handle.
+            if name == "artisan" and not os.getenv("SCHEMII_ARTISAN_LANE"):
+                raise ValueError(
+                    "Missing Artisan lease. Run the prepare commands shown by ./ci.sh --plan"
+                )
+            fds = (7,) if name == "artisan" else ()
+            run(command, stdout=output, pass_fds=fds)
+        finally:
+            output.seek(0)
+            record_suite(name, output.readlines(), report)
+    summary = report["suites"][name]
+    validate_summary(name, summary)
+    print(f"{name}: {summary['tests_run']} executed, cleanup verified")
+
+
 def discover(base_ref, report):
     report["source"]["commit"] = git("rev-parse", "HEAD").strip()
     report["source"]["dirty"] = bool(git("status", "--porcelain", "-uall"))
@@ -91,7 +277,8 @@ def discover(base_ref, report):
 
     base = git("merge-base", "HEAD", base_ref).strip()
     report["source"]["base"] = base
-    changed = new | git_paths("diff", "--name-only", "--diff-filter=ACMRT", base, "--")
+    changed = new | git_paths("diff", "--name-only", "--no-renames", base, "--")
+    selection = select_suites(changed, new, base)
     paths = [p for p in files if p in changed]
     checks = [
         ("test lines", partial(check_tests, report["test_lines"])),
@@ -121,10 +308,22 @@ def discover(base_ref, report):
             ("app import", [executable, "-B", "-c", "from schemii.main import app"])
         )
     checks.extend((label, partial(offline, cmd)) for label, cmd in commands)
+    suites = {name: ["./start.sh", f"--test-{name}"] for name in selection}
+    prepare = []
+    if "adapters" in suites:
+        prepare.append(["./start.sh", "--prepare-adapters"])
+    if "artisan" in suites:
+        prepare.append(["./start.sh", "--prepare-artisan", "--base", base_ref])
+    # Consume the UI lease first, including teardown, even if static checks fail.
+    checks[:0] = [
+        (name, partial(run_suite, name, cmd, report)) for name, cmd in suites.items()
+    ]
     plan = {
         "base": base,
+        "selection": selection,
+        "prepare": prepare,
         "compile": python,
-        "commands": [cmd for _, cmd in commands],
+        "commands": [*suites.values(), *(cmd for _, cmd in commands)],
         "common_imports": "src/schemii/common",
         "provider_imports": "checkout Python, stubs and shell Python heredocs",
         "file_limit": FILE_LIMIT,
@@ -162,7 +361,11 @@ def save(report):
 
 
 def timeout(signum, frame):
-    raise TimeoutError("offline check timed out after 55 seconds")
+    raise TimeoutError("local check timed out after 55 seconds")
+
+
+def interrupt(signum, frame):
+    raise InterruptedError("Local checks interrupted")
 
 
 def main():
@@ -177,7 +380,7 @@ def main():
     os.environ.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
     start = time.monotonic()
     steps: list[dict] = [{"command": ["discovery"]}]
-    report = {
+    report: dict = {
         "schema": 1,
         "mode": "feedback",
         "acceptance": False,
@@ -185,11 +388,13 @@ def main():
         "started_at": datetime.now(timezone.utc).isoformat(),
         "status": "failed",
         "tests_run": 0,
+        "suites": {},
         "test_lines": None,
         "test_files": None,
         "commands": steps,
     }
     signal.signal(signal.SIGALRM, timeout)
+    signal.signal(signal.SIGTERM, interrupt)
     signal.alarm(55)
     try:
         with timed(steps[0]):
@@ -197,24 +402,39 @@ def main():
         if args.plan:
             print(json.dumps(plan, indent=2))
             return 0
+        report["selection"] = plan["selection"]
         steps.extend(
             {"command": [label], "status": "not_run", "duration_ms": 0}
             for label, _ in checks
         )
+        if os.getenv("SCHEMII_ARTISAN_LANE") and "artisan" not in plan["selection"]:
+            raise ValueError("Artisan selection changed since preparation")
+        if plan["selection"]:
+            source = source_identity()
+            if any(source[key] != report["source"][key] for key in ("commit", "dirty")):
+                raise ValueError("Source changed during discovery")
+            report["source"]["fingerprint"] = source["fingerprint"]
         for step, (label, check) in zip(steps[1:], checks):
             print("+", label, flush=True)
             with timed(step):
                 check()
+        if plan["selection"] and source_identity() != source:
+            raise ValueError("Source changed during checks")
         report["status"] = "passed"
     except Exception as error:
-        print(f"Offline checks failed: {error}", file=sys.stderr)
+        report["failure"] = type(error).__name__
+        if isinstance(error, subprocess.CalledProcessError):
+            report["exit_code"] = error.returncode
+        print(f"Local checks failed: {error}", file=sys.stderr)
         return 124 if isinstance(error, TimeoutError) else 1
     finally:
         signal.alarm(0)
         if not args.plan:
             report["duration_ms"] = elapsed(start)
             save(report)
-    print(f"Offline checks passed in {elapsed(start) / 1000:.1f}s")
+    print(
+        f"Local checks passed in {elapsed(start) / 1000:.1f}s, {report['tests_run']} tests executed"
+    )
     return 0
 
 
