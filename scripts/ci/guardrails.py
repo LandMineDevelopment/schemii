@@ -59,7 +59,7 @@ def is_test(path: Path) -> bool:
 def check_tests(lines: int) -> None:
     if lines >= TEST_LIMIT:
         raise ValueError(f"{lines} automated test lines, must be below {TEST_LIMIT}")
-    print(f"{lines} automated test lines (limit <{TEST_LIMIT}), 0 tests executed")
+    print(f"{lines} automated test lines (limit <{TEST_LIMIT})")
 
 
 COMMON = Path("src/schemii/common")

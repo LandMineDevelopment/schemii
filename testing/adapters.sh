@@ -1,0 +1,149 @@
+# Sourced only by start.sh. No application stack, inherited DSN or published port.
+[[ ${BASH_SOURCE[1]-} -ef "$ROOT_DIR/start.sh" ]] || exit 2
+[[ $# == 1 ]] || fail "$1 takes no arguments"
+set +x
+umask 077
+cd "$ROOT_DIR"
+ensure_docker_access
+source dev/sqlite-snapshots.sh
+source dev/sqlite-writable.sh
+source testing/supervise.sh
+pg_image=postgres:17-alpine@sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73
+tag=schemii-adapters:$(sha256sum Dockerfile pyproject.toml constraints.docker.txt testing/adapters.sh | sha256sum | cut -c1-64)
+if [[ $1 == --prepare-adapters ]]; then
+  docker pull "$pg_image"
+  cat Dockerfile - <<'BUILD' | docker build --label "org.schemii.inputs=$tag" -t "$tag" -f - .
+USER root
+RUN --mount=type=bind,source=pyproject.toml,target=/pyproject.toml \
+    --mount=type=bind,source=constraints.docker.txt,target=/constraints.docker.txt \
+    python -c 'import tomllib; print(*tomllib.load(open("/pyproject.toml","rb"))["project"]["optional-dependencies"]["dev"], sep="\n")' > /tmp/dev.txt \
+    && pip install --no-cache-dir -c /constraints.docker.txt -r /tmp/dev.txt && pip check
+USER 10001:10001
+BUILD
+  exit
+fi
+image=$(timeout 3 docker image inspect --format '{{index .Config.Labels "org.schemii.inputs"}} {{.Id}}' "$tag") &&
+  [[ ${image% *} == "$tag" ]] && timeout 3 docker image inspect "$pg_image" >/dev/null ||
+  fail "prepare the pinned fixture images with ./start.sh --prepare-adapters"
+runner=${image##* }
+if [[ $1 == --check-adapters ]]; then exit 0; fi
+
+state=$ROOT_DIR/.schemii/adapter-fixtures
+[[ $(realpath -m "$state") == "$state" ]] || fail "unexpected link in fixture state"
+mkdir -pm 700 "$state"
+[[ $(stat -c %u:%a "$state") == "$UID:700" ]] || fail "unsafe fixture state"
+exec 7<"$state"
+flock -n 7 || fail "adapter fixtures already in use"
+fixture=(--rm --pull never --restart=no --read-only --init --log-driver none --tmpfs /tmp:size=16m,mode=1777
+         --cap-drop ALL --security-opt no-new-privileges --no-healthcheck)
+
+# A stale receipt survives supervisor or host loss. Never retire by name alone.
+retire() {
+  local receipt=$1 root=${1%.owner} id role label probe
+  local token=${root##*/}
+  [[ $token =~ ^[a-f0-9]{32}$ && -f $receipt && ! -L $receipt && -O $receipt &&
+     -d $root && ! -L $root && -O $root && $(stat -c %d:%i:%W "$root") == "$(<"$receipt")" ]] ||
+    fail "fixture ownership changed, retained $receipt"
+  label=org.schemii.fixture.$token
+  for role in runner postgres; do
+    id=$(timeout -k 1 2 docker ps -aq --no-trunc --filter "label=$label=$role")
+    [[ -n $id ]] || continue
+    [[ $id =~ ^[a-f0-9]{64}$ ]] || fail "ambiguous fixture ownership"
+    if ! timeout -k 1 2 docker rm -fv "$id" >/dev/null; then
+      id=$(timeout -k 1 2 docker ps -aq --filter "id=$id")
+      [[ -z $id ]] || fail "cannot stop fixture $role, retained $receipt"
+    fi
+  done
+  # A killed writable probe can leave an unreadable UID 10001 temporary directory.
+  for probe in "$root"/.schemii/sqlite-writable/canonical/active/writable_*/tmp*; do
+    [[ -d $probe ]] || continue
+    [[ $(realpath -e "$probe") == "$probe" && $(stat -c %u "$probe") == 10001 ]] || fail "unknown probe"
+    timeout -k 1 3 docker run "${fixture[@]}" --network none --user 10001:10001 --label "$label=runner" \
+      --group-add "$(stat -c %g "$probe")" --mount "type=bind,src=${probe%/*},dst=/probe" \
+      "$runner" rm -rf -- "/probe/${probe##*/}"
+  done
+  id=$(timeout -k 1 2 docker ps -aq --filter "label=$label")
+  [[ -z $id ]] || fail "fixture still attached, retained $receipt"
+  find "$root" -xdev -type d -uid "$UID" -exec chmod u+w '{}' +
+  rm -rf --one-file-system -- "$root"
+  rm -- "$receipt"
+}
+
+exercise() {
+  local old token root db writer reader seed suite
+  for old in "$state"/*.owner; do [[ ! -e $old ]] || retire "$old"; done
+  token=$(openssl rand -hex 16)
+  root=$state/$token
+  mkdir "$root"
+  stat -c %d:%i:%W "$root" > "$root.owner"
+  receipt=$root.owner
+  local label=org.schemii.fixture.$token
+  db=$(timeout -k 1 4 docker run -d "${fixture[@]}" --label "$label=postgres" --network none --user postgres \
+    --tmpfs /var/lib/postgresql/data:size=128m,mode=1777 "$pg_image" timeout -s KILL 25 sh -ec '
+      export PGDATA=$PGDATA/cluster
+      initdb --no-sync --auth-local=peer --auth-host=scram-sha-256 --encoding=UTF8
+      exec postgres -h 127.0.0.1 -k /tmp')
+  seed="CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+        INSERT INTO notes VALUES (1,'one'),(2,'Café'),(3,'three');"
+  sqlite3 -batch -init /dev/null "$root/seed.sqlite" "$seed"
+  SCHEMII_PRIMARY_WORKTREE_ROOT=$root
+  snapshot_operator --snapshot-add "$root/seed.sqlite" Notes >&2
+  writable_operator --writable-add "$root/seed.sqlite" Notes >&2
+  snapshot_prepare
+  writable_prepare
+  writer=$(openssl rand -hex 24)
+  reader=$(openssl rand -hex 24)
+  printf '%s\n' "$writer" "$reader" > "$root/logins"
+  chgrp "$SCHEMII_WRITABLE_GID" "$root/logins"
+  chmod 440 "$root/logins"
+  if ! timeout -k 1 4 docker exec -i "$db" sh -ec '
+    read -r password
+    until pg_isready -q -h /tmp; do sleep .1; done
+    psql -Xq -h /tmp -v ON_ERROR_STOP=1 >/dev/null 2>&1
+    export PGHOST=127.0.0.1 PGDATABASE=conformance PGUSER=writer
+    test "$(PGPASSWORD=$password psql -XAtc "SELECT count(*) FROM notes")" = 3
+    PGPASSWORD=wrong psql -Xwc "SELECT 1" 2>&1 | grep -q "password authentication failed"' <<SQL
+$writer
+CREATE DATABASE conformance;
+\connect conformance
+CREATE ROLE writer LOGIN PASSWORD '$writer';
+CREATE ROLE reader LOGIN PASSWORD '$reader';
+ALTER SCHEMA public OWNER TO writer;
+CREATE TABLE secrets(id INTEGER);
+SET ROLE writer;
+$seed
+GRANT SELECT ON notes TO reader;
+SQL
+  then fail "PostgreSQL fixture failed to initialize or authenticate"; fi
+  snapshot_check_identity
+  writable_check_identity
+  suite=$(timeout -k 1 4 docker create "${fixture[@]}" --label "$label=runner" --network "container:$db" \
+    --user 10001:10001 --group-add "$SCHEMII_WRITABLE_GID" \
+    --env PYTHONPATH=/src --env PYTHONPYCACHEPREFIX=/tmp --env SQLITE_TMPDIR=/tmp \
+    --env SCHEMII_SQLITE_SNAPSHOT_ROOT=/run/schemii/snapshots --env SCHEMII_SQLITE_WRITABLE_PIN \
+    --env SCHEMII_SQLITE_WRITABLE_ROOT=/run/schemii/writable \
+    --mount "type=bind,src=$SCHEMII_SNAPSHOT_DIRECTORY,dst=/run/schemii/snapshots,readonly" \
+    --mount "type=bind,src=$SCHEMII_WRITABLE_DIRECTORY,dst=/run/schemii/writable" \
+    --mount "type=bind,src=$root/logins,dst=/run/logins,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/src,dst=/src,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/suite.py,readonly" \
+    "$runner" timeout -k 1 17 sh -ec '
+      python -c "import schemii,sys; sys.exit(not __debug__ or schemii.__file__ != \"/src/schemii/__init__.py\")"
+      python -m schemii.common.sqlite.preflight snapshots >&2
+      python -m schemii.common.sqlite.preflight writable >&2
+      exec python /suite.py')
+  timeout --foreground -k 1 20 docker start -a "$suite" &
+  wait "$!"
+  snapshot_check_identity
+  writable_check_identity
+}
+
+finish() {
+  if [[ -n $receipt ]]; then
+    retire "$receipt"
+    echo '{"cleanup":"passed"}'
+  fi
+}
+
+receipt=
+supervise 23

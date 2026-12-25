@@ -33,7 +33,7 @@ ensure_docker_access() {
     account_groups=" $(id -nG "$account_name") "
     if [[ "$current_groups" != *" docker "* && "$account_groups" == *" docker "* ]]; then
       command -v newgrp >/dev/null 2>&1 || fail "the account has Docker access, but this session is stale and newgrp is unavailable; start a new login session"
-      printf "Refreshing this process with the account's Docker group membership...\n"
+      printf "Refreshing this process with the account's Docker group membership...\n" >&2
       printf -v restart_command 'exec %q' "${ROOT_DIR}/start.sh"
       for restart_argument in "${ORIGINAL_ARGUMENTS[@]}"; do
         printf -v escaped_restart_argument ' %q' "$restart_argument"
@@ -104,6 +104,10 @@ fi
 
 SCHEMII_STACK_PROJECT=schemii-test
 case "${1-}" in
+  --prepare-adapters|--check-adapters|--test-adapters|--prepare-artisan|--test-artisan)
+    [[ $# == ${#ORIGINAL_ARGUMENTS[@]} ]] || fail "$1 takes no launch options"
+    source "$ROOT_DIR/testing/${1##*-}.sh"
+    exit ;;
   --snapshot-add|--snapshot-refresh|--snapshot-retire|--snapshot-list|--writable-add|--writable-retire|--writable-list)
     [[ -z "$port_option" ]] || fail "SQLite management takes no --port; select isolated instances by --name"
     case "$1:$#" in
@@ -210,6 +214,7 @@ SCHEMII_PI_PROTOTYPE_URL=http://ai-prototype-runtime:4097
 usage() {
   printf 'Usage: %s [--port N] [--demo | --prepare-testing | --reset-testing SPACE | --check-testing-reset SPACE | --verify-testing [SPACE] | --prepare-testing-writable ACCOUNT | --reset-testing-writable ACCOUNT | --verify-testing-writable ACCOUNT | --backup [NEW_DIRECTORY] | --verify-backup DIRECTORY | --restore-backup-new DIRECTORY | --ai-prototype | --reset-demo [SCENARIO] | --reset-migration-demo | --list-demo-scenarios | --logs SERVICE | --test-ai-prototype | --test-ai-metadata | --remove-legacy-ai-data]\n' "$0"
   printf '  Isolated start: [--port N|auto] [--name NAME] [--no-auto-admin]\n'
+  printf '  Verification: --prepare-adapters | --check-adapters | --test-adapters | --prepare-artisan [--base REF] | --test-artisan\n'
   printf '  Manage: --name NAME [--logs SERVICE | --stop [--destroy-data --yes]]\n'
   printf '  Token: --name NAME [--show-setup-token | --rotate-setup-token | --show-admin-credentials]\n'
   printf '  Inventory: --list. --port overrides SCHEMII_TEST_APP_PORT (default %s).\n' "$CANONICAL_PORT"
@@ -847,13 +852,8 @@ fi
 export SCHEMII_SOURCE_COMMIT
 printf 'Building the current Schemii application image...\n'
 startup_timing_next build passed
-if [[ -n "$SCHEMII_PI_PROTOTYPE_URL" ]]; then
-  if ! docker "${compose_args[@]}" build schemii ai-prototype-runtime; then
-    fail "the application or AI prototype runtime image could not be built; the running deployment was left unchanged"
-  fi
-elif ! docker "${compose_args[@]}" build schemii ai-prototype-runtime; then
-  fail "the application image could not be built; the running deployment was left unchanged"
-fi
+docker "${compose_args[@]}" build schemii ai-prototype-runtime ||
+  fail "the application or AI prototype runtime image could not be built; the running deployment was left unchanged"
 
 if (( sqlite_snapshots )); then snapshot_probe_image; fi
 if (( sqlite_writable )); then writable_probe_image; fi

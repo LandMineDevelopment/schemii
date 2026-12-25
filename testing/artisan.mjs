@@ -1,0 +1,214 @@
+// Run from the reviewed checkout while the launcher holds the isolated instance lease.
+import assert from "node:assert/strict";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { chromium, expect } from "@playwright/test";
+
+process.umask(0o077);
+const mounts = {
+  "/assets/": "src/schemii/schemii/web/assets", "/assets/common/": "src/schemii/common/web/assets",
+  "/schemoo-assets/": "src/schemii/schemoo/web", "/schemer-assets/": "src/schemii/schemer/web",
+};
+const assets = new Map();
+for (const [prefix, root] of Object.entries(mounts)) {
+  for (const file of readdirSync(root, { recursive: true }))
+    if (lstatSync(join(root, file)).isFile()) assets.set(prefix + file, join(root, file));
+}
+const [, , lane, origin, spki, credentials] = process.argv;
+const file = lstatSync(credentials);
+assert(file.isFile() && file.uid === process.getuid() && !(file.mode & 0o077), "Unsafe input");
+const { port } = new URL(origin);
+assert(origin === `https://localhost:${port}` && Number(port) >= 1024 && port !== "8001");
+assert(/^[A-Za-z0-9+/]{43}=$/.test(spki), "Missing launcher certificate pin");
+const login = /^username=(admin)\npassword=([a-f0-9]{64})\n?$/.exec(readFileSync(credentials, "utf8"));
+assert(login, "Missing isolated bootstrap identity");
+writeFileSync(join(lane, "receipt.json"), JSON.stringify({ origin, spki, credentials }), { flag: "wx" });
+mkdirSync(join(lane, "views"), { mode: 0o700 });
+
+function inspect(focusOnly) {
+  const root = document.querySelector("dialog:modal") || document.body;
+  const errors = [];
+  const focused = document.activeElement;
+  const style = getComputedStyle(focused);
+  const { x, y, width, height } = focused.getBoundingClientRect();
+  const target = document.elementFromPoint(x + width / 2, y + height / 2);
+  const outline = parseFloat(style.outlineWidth) > 0 && style.outlineColor !== "rgba(0, 0, 0, 0)";
+  if (!root.contains(focused) || !focused.contains(target) || !focused.matches(":focus-visible") ||
+      (!outline && style.boxShadow === "none")) errors.push("no visible keyboard focus indicator");
+  if (focusOnly) return errors;
+  if (document.documentElement.scrollWidth > innerWidth || document.body.scrollWidth > innerWidth)
+    errors.push("horizontal page overflow");
+
+  const boxes = [];
+  const controls = 'a[href],button,summary,input,select,textarea,[role="button"],[role="combobox"]';
+  for (const node of root.querySelectorAll(controls)) {
+    if (!node.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    const rect = node.getBoundingClientRect().toJSON();
+    const key = node.id || node.getAttribute("aria-label") || node.localName;
+    function clip(from, to, start, size, overflow, offset, extent) {
+      if (overflow === "visible" || rect[to] <= rect[from]) return;
+      const scroll = /auto|scroll/.test(overflow);
+      const min = scroll ? start - offset : start;
+      const max = scroll ? min + extent : start + size;
+      if (rect[from] < min - 1 || rect[to] > max + 1 || rect[to] - rect[from] > size + 1)
+        errors.push(`${key} clipped along ${from}–${to}`);
+      rect[from] = Math.max(rect[from], start);
+      rect[to] = Math.min(rect[to], start + size);
+    }
+    for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+      const box = parent.getBoundingClientRect();
+      const { overflowX, overflowY } = getComputedStyle(parent);
+      clip("left", "right", box.left + parent.clientLeft, parent.clientWidth,
+        overflowX, parent.scrollLeft, parent.scrollWidth);
+      clip("top", "bottom", box.top + parent.clientTop, parent.clientHeight,
+        overflowY, parent.scrollTop, parent.scrollHeight);
+      if (parent === root) break;
+    }
+    clip("left", "right", 0, innerWidth, "clip");
+    rect.top = Math.max(0, rect.top);
+    rect.bottom = Math.min(innerHeight, rect.bottom);
+    if (!rect.width || !rect.height) errors.push(`${key} collapsed`);
+    if (node.matches("button,a,summary") && node.scrollWidth > node.clientWidth + 1)
+      errors.push(`${key} content clipped`);
+    for (const other of boxes) {
+      if (other.node.contains(node)) continue;
+      const dx = Math.min(rect.right, other.rect.right) - Math.max(rect.left, other.rect.left);
+      const dy = Math.min(rect.bottom, other.rect.bottom) - Math.max(rect.top, other.rect.top);
+      if (dx > 1 && dy > 1) errors.push(`${key} overlaps ${other.key}`);
+    }
+    boxes.push({ node, key, rect });
+  }
+  return errors;
+}
+
+async function sweep(browser, width) {
+  const page = await browser.newPage({
+    baseURL: origin, serviceWorkers: "block", viewport: { width, height: width === 390 ? 844 : 900 },
+    locale: "en-US", timezoneId: "UTC", deviceScaleFactor: 1, reducedMotion: "reduce",
+  });
+  page.setDefaultTimeout(4000);
+  await page.clock.setFixedTime(new Date("2026-01-01T12:00:00Z"));
+  const failures = [];
+  const verified = new Set();
+  const reads = [];
+  page.on("console", message => message.type() === "error" && failures.push("console error"));
+  page.on("pageerror", error => failures.push(`page error ${error.name}`));
+  page.on("request", r => {
+    if (new URL(r.url()).origin !== origin) failures.push("Unexpected external request");
+  });
+  page.on("requestfailed", r => failures.push(
+    `${r.method()} ${new URL(r.url()).pathname} ${r.failure().errorText}`));
+  page.on("response", response => {
+    const { pathname } = new URL(response.url());
+    const status = response.status();
+    if (status >= 400) return failures.push(`HTTP ${status} ${pathname}`);
+    if (!Object.keys(mounts).some(prefix => pathname.startsWith(prefix))) return;
+    const direct = assets.has(pathname) && response.url() === origin + pathname && !response.request().redirectedFrom();
+    if (direct && status === 304 && verified.has(pathname)) return;
+    if (!direct || status !== 200) return failures.push(`Unexpected asset response ${status} ${pathname}`);
+    reads.push(response.body().then(body => {
+      if (readFileSync(assets.get(pathname)).equals(body)) verified.add(pathname);
+      else failures.push(`Stale asset ${pathname}`);
+    }).catch(() => failures.push(`Unreadable asset ${pathname}`)));
+  });
+  const activity = [];
+  page.on("requestfinished", r => {
+    if (r.url() === origin + "/api/v1/activity" && r.frame() === page.mainFrame() && !r.redirectedFrom())
+      activity.push([new URL(page.url()).pathname, r.method(), r.existingResponse()?.status()]);
+  });
+
+  const locate = page.locator.bind(page);
+  async function view(name, selector) {
+    await locate(selector).waitFor();
+    await page.waitForLoadState("networkidle");
+    await Promise.all(reads.splice(0));
+    await page.mouse.move(0, 0);
+    await page.keyboard.press("Tab");
+    await page.evaluate(() => document.fonts.ready);
+    const capture = () => page.screenshot({ animations: "disabled", caret: "hide" });
+    const image = await capture();
+    const id = `${width}-${name}`;
+    writeFileSync(join(lane, "views", id + ".png"), image, { flag: "wx" });
+    if (!image.equals(await capture())) failures.push(`${id} unstable pixels`);
+    for (const error of await page.evaluate(inspect)) failures.push(`${id} ${error}`);
+    console.log(JSON.stringify({ view: id }));
+  }
+
+  await page.goto("/login?next=%2Faccount");
+  await view("login", "input[autocomplete=username]");
+  assert.equal(new URL(page.url()).origin, origin);
+  await locate("input[autocomplete=username]").fill(login[1]);
+  await locate("input[autocomplete=current-password]").fill(login[2])
+    .catch(() => assert.fail("Isolated password entry failed"));
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.waitForURL(origin + "/account");
+  await view("account", ".account-access");
+  await expect(locate(".account-profile code")).toHaveText(login[1]);
+  await expect(locate(".account-profile")).toContainText("Administrator");
+  for (const path of ["/", "/schemoo", "/schemer"])
+    await expect(locate(`.account-access a[href="${path}"]`)).toBeVisible();
+
+  await locate('.account-access a[href="/"]').click();
+  await view("welcome", ".workspace-welcome");
+  for (const [name, trigger, ready] of [
+    ["workspaces", "[data-open]", "#workspaces-dialog .workspace-empty"],
+    ["connections", "[data-connect]", '#connections-count:text-is("0 connections")'],
+  ]) {
+    await locate(`.workspace-welcome ${trigger}`).click();
+    await view(name, ready);
+    await page.keyboard.press("Escape");
+    await expect(locate("dialog:modal")).toHaveCount(0);
+  }
+  await locate('[data-layer="sql"]').click();
+  await view("sql", "#sql-draft");
+
+  await page.goto("/schemoo");
+  const library = '#model-library[open] #library-content a[href="/"]';
+  await locate(library).waitFor();
+  await page.keyboard.press("Escape");
+  const open = locate("#open-models");
+  await open.press("Enter");
+  await view("schemoo", library);
+  await page.keyboard.press("Escape");
+  await expect(open).toBeFocused();
+  await expect(locate("#model-library")).toBeHidden();
+  assert.deepEqual(await page.evaluate(inspect, true), [], "Missing ring after library dismissal");
+  await page.goto("/schemer");
+  await view("schemer", "#welcome-create");
+
+  await page.goto("/system-map?stage=database&entry=get:/api/v1/readiness", { waitUntil: "networkidle" });
+  await expect(locate("#flow-description")).toHaveText("/api/v1/readiness");
+  const empty = "No target database call found";
+  const stage = locate('[data-journey-stage="database"]');
+  await expect(stage).toHaveAttribute("title", new RegExp(empty));
+  await expect(locate("#step-state")).toContainText(empty);
+  await expect(locate("#step-state")).toContainText("No provider call appears in the inspected source");
+  if (width === 390) await locate("#entry-picker-trigger").click();
+  await locate('[data-entry-id="patch:/api/v1/connections/{connection_id}"]').click();
+  await stage.click();
+  await expect(locate("#flow-list").getByText("Database boundary", { exact: true }).first()).toBeVisible();
+  await Promise.all(reads.splice(0));
+  assert.deepEqual(failures, [], `Artisan ${width}: ${failures.join(", ")}`);
+  for (const file of ["system-map.js", "system-graph.js", "common/user-activity.js"])
+    assert(verified.has("/assets/" + file), `Missing asset ${file}`);
+  const missing = [...assets.keys()].filter(path => !verified.has(path));
+  await page.evaluate(paths => Promise.all(paths.map(async path => { await (await fetch(path)).arrayBuffer(); })), missing);
+  await Promise.all(reads);
+  await page.close();
+  assert.deepEqual(failures, [], `Artisan ${width}: ${failures.join(", ")}`);
+  for (const path of assets.keys()) assert(verified.has(path), `Missing asset ${path}`);
+  assert.deepEqual(activity, [["/", "POST", 204], ["/system-map", "POST", 204]]);
+}
+
+// Keep the native network stack. Only the exact leased origin can bypass this dead proxy.
+const browser = await chromium.launch({ args: [
+  `--ignore-certificate-errors-spki-list=${spki}`,
+  "--proxy-server=http://blocked.invalid:9",
+  "--host-resolver-rules=MAP blocked.invalid ~NOTFOUND",
+  `--proxy-bypass-list=<-loopback>;${origin}`,
+] });
+try {
+  await Promise.all([1440, 390].map(width => sweep(browser, width)));
+} finally {
+  await browser.close();
+}

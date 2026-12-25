@@ -9,7 +9,7 @@ instance_root() {
   [[ "$primary" == /* && -d "$primary" ]] || fail "the primary Git worktree is unavailable for isolated stack state"
   SCHEMII_PRIMARY_WORKTREE_ROOT="$primary"
   instance_directory="$primary/.schemii/isolated"
-  [[ ! -L "$instance_directory" ]] || fail "the isolated instance directory must not be symbolic"
+  [[ ! -L "$instance_directory" && ! -L "${instance_directory%/*}" ]] || fail "the isolated instance directory must not be symbolic"
 }
 
 instance_last_port() {
@@ -104,11 +104,18 @@ instance_allocate() {
 
 instance_check_new_project() {
   local resource matches
+  local -a flags=()
   # An independent checkout can share this Docker daemon without sharing
   # our registry. Never adopt a project that already owns engine resources.
-  for resource in network volume; do
-    matches="$(docker "$resource" ls --filter "label=com.docker.compose.project=$SCHEMII_STACK_PROJECT" \
-      --format '{{.Name}}')" || fail "could not verify ownership of $SCHEMII_STACK_PROJECT"
+  for resource in network volume container; do
+    if [[ $resource == container ]]; then
+      flags=(--all)
+    else
+      matches=$(docker "$resource" ls -q --filter "name=^${SCHEMII_STACK_PROJECT}_")
+      [[ -z $matches ]] || fail "project $SCHEMII_STACK_PROJECT has conflicting $resource names"
+    fi
+    matches="$(docker "$resource" ls "${flags[@]}" -q --filter "label=com.docker.compose.project=$SCHEMII_STACK_PROJECT")" ||
+      fail "could not verify ownership of $SCHEMII_STACK_PROJECT"
     [[ -z "$matches" ]] || fail "project $SCHEMII_STACK_PROJECT already has Docker resources; choose another --name"
   done
 }
@@ -116,6 +123,7 @@ instance_check_new_project() {
 instance_resolve() {
   local action="$1" state count=0 cap="${SCHEMII_MAX_INSTANCES-}" sequence=1
   instance_root
+  instance_down_args=()
   if [[ "$action" == list ]]; then
     instance_list
     return
@@ -145,6 +153,9 @@ instance_resolve() {
   [[ "$SCHEMII_STACK_PROJECT" != schemii-test ]] || fail "refusing the canonical Compose project"
   isolated_state="$instance_directory/$instance_name"
   [[ ! -L "$isolated_state" ]] || fail "isolated instance directory must not be symbolic"
+  if [[ -n ${SCHEMII_ARTISAN_LANE-} || -e $isolated_state/.artisan || -L $isolated_state/.artisan ]]; then
+    source "$ROOT_DIR/testing/artisan.sh" "$action"
+  fi
   if [[ "$action" != start ]]; then
     [[ -d "$isolated_state" ]] || fail "no recorded instance matches this name; start the instance first"
     SCHEMII_TEST_APP_PORT=
@@ -163,7 +174,11 @@ instance_resolve() {
     instance_check_new_project
   fi
   instance_allocate
-  if [[ ! -d "$isolated_state" ]]; then mkdir -m 700 -- "$isolated_state"; fi
+  if [[ -n ${SCHEMII_ARTISAN_LANE-} ]]; then
+    artisan_register
+  elif [[ ! -d "$isolated_state" ]]; then
+    mkdir -m 700 -- "$isolated_state"
+  fi
   if (( count >= 3 )); then
     printf 'Warning: %s isolated instances are recorded. Each runs a full stack. Default steady-service limits (CPU/RAM): app 2/2g, metadata PostgreSQL 1/1g, target PostgreSQL 2/2g, ingress 0.5/128m, Pi 1/512m.\n' "$count" >&2
   fi
@@ -208,6 +223,7 @@ instance_stop() {
   local -a volumes=()
   instance_verify_stop_target
   if (( destroy_data )); then
+    if [[ -n ${SCHEMII_ARTISAN_LANE-} ]]; then project_images verify; fi
     # Only the two declared volume names are eligible. Inspect their actual
     # labels before stopping services, and never ask Compose to remove volumes.
     for key in schemii-test-postgres schemii-test-demo-postgres; do
@@ -223,12 +239,14 @@ instance_stop() {
     done
     # Down releases project networks as well as containers so the name can
     # be registered again. Only the checked volumes below may be deleted.
-    docker "${compose_args[@]}" --profile ai-prototype-runtime down
+    docker "${compose_args[@]}" --profile ai-prototype-runtime down "${instance_down_args[@]}"
     for volume in "${volumes[@]}"; do
       docker volume rm "$volume" || fail "could not remove volume $volume; instance state retained"
     done
+    if [[ -n ${SCHEMII_ARTISAN_LANE-} ]]; then artisan_verify_cleanup; fi
     instance_verify_stop_target
     rm -rf -- "$isolated_state"
+    [[ ! -e $isolated_state && ! -L $isolated_state ]] || fail "isolated state still present"
     printf 'Destroyed instance %s: containers, database volumes and local state removed\n' "$instance_name"
   else
     docker "${compose_args[@]}" --profile ai-prototype-runtime rm --stop --force

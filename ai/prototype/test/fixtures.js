@@ -60,14 +60,14 @@ export function sse(events) {
   });
 }
 
-export function textResponse(text) {
-  const item = { id: 'msg_test', type: 'message', role: 'assistant', content: [] };
+export function textResponse(text, { id = 'msg_test', output_index = 0, prefix } = {}) {
+  const item = { id, type: 'message', role: 'assistant', content: [] };
   const content = [{ type: 'output_text', text, annotations: [] }];
   return sse([
-    { type: 'response.created', response: { id: 'resp_test' } },
-    { type: 'response.output_item.added', output_index: 0, item },
-    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: text },
-    { type: 'response.output_item.done', output_index: 0, item: { ...item, content } },
+    ...(prefix ?? [{ type: 'response.created', response: { id: 'resp_test' } }]),
+    { type: 'response.output_item.added', output_index, item },
+    { type: 'response.output_text.delta', output_index, content_index: 0, delta: text },
+    { type: 'response.output_item.done', output_index, item: { ...item, content } },
     { type: 'response.completed', response: { id: 'resp_test', status: 'completed' } },
   ]);
 }
