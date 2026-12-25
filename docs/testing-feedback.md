@@ -5,12 +5,42 @@ If the check needs more time, narrow the example and record what remains unverif
 
 ## During development
 
-Run `./ci.sh --plan` to see the files and commands. Run `./ci.sh` or `npm test`
-to check the diff, compile changed Python and check changed JavaScript and shell
-syntax. Python application edits also load the app with in-memory metadata.
-Use `--base REF` to choose a comparison branch. The default is `origin/main`.
-The command includes local edits and untracked source files. It stops after
-175 seconds. A timeout is a failed check.
+Preview the checks with `./ci.sh --plan --base origin/main`. This reads the
+checkout without running checks or writing a receipt. Use `--base REF` to
+compare with a different branch. The default is `origin/main`.
+
+Run `./ci.sh` or `npm test` for offline feedback in **under 60 seconds**.
+Checks time out and fail after 55 seconds, leaving time for cleanup. CI checks
+the diff, compiles changed Python and checks JavaScript and shell syntax.
+Python application changes also load the app with in-memory metadata.
+
+- Across `src/schemii/common`, Python imports must stay independent of Schemii,
+  Schemoo, Schemer and the AI product. For example, `from schemii.common import ai`
+  passes and `from schemii import ai` fails. The same rule covers relative
+  imports and imports through `src.schemii`.
+- New and changed Python, JS/TS, shell, SQL, HTML and CSS files may have up to
+  500 physical lines. A larger file may only stay at or below its length at
+  the same path in the Git merge base. Local edits and untracked files count.
+- Keep automated tests **under 5,000 physical lines** across the checkout,
+  including blanks, comments and helpers. 4,999 passes and 5,000 fails.
+  Count test, spec, unit and e2e directories, conventional test/spec filenames,
+  Python's default `unittest` pattern `test*.py`, `dev/*_contract.py` and
+  `scripts/smoke-*.py`. This includes the launcher's `--test-ai-metadata`
+  contract and the tests in `ai/prototype/test/`. Count source under
+  `testing/`, including load and browser verification code.
+
+  Exclude manual QA, database setup, agent and CI infrastructure (including
+  `scripts/ci/test_selection.py`), ignored files and generated data. Named tests
+  still count inside the harness and database directories. The inventory also
+  excludes the benchmark `scripts/console_memory_probe.py`, static analysis
+  in `scripts/check_python_quality.py` and `scripts/check_runtime_parity.py`,
+  and backup and restore commands in `dev/recovery/`.
+
+On success or failure, `.schemii/local-ci/run-*/receipt.json` records the
+revision, dirty flag, comparison base, timings, step outcomes and test inventory
+privately for Insights. CI reports zero tests run and marks checks skipped
+after a failure as `not_run`. This feedback provides no deployment or release
+acceptance.
 
 For behavior, keep a disposable example under ignored `.schemii/`. Exercise
 the affected operation and its most important failure or recovery case.
