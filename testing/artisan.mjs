@@ -88,7 +88,8 @@ async function sweep(browser, width) {
   page.setDefaultTimeout(4000);
   await page.clock.setFixedTime(new Date("2026-01-01T12:00:00Z"));
   const failures = [];
-  const served = new Map();
+  const verified = new Set();
+  const reads = [];
   page.on("console", message => message.type() === "error" && failures.push("console error"));
   page.on("pageerror", error => failures.push(`page error ${error.name}`));
   page.on("request", r => {
@@ -98,8 +99,16 @@ async function sweep(browser, width) {
     `${r.method()} ${new URL(r.url()).pathname} ${r.failure().errorText}`));
   page.on("response", response => {
     const { pathname } = new URL(response.url());
-    if (response.status() >= 400) failures.push(`HTTP ${response.status()} ${pathname}`);
-    if (assets.has(pathname)) served.set(pathname, response);
+    const status = response.status();
+    if (status >= 400) return failures.push(`HTTP ${status} ${pathname}`);
+    if (!assets.has(pathname)) return;
+    const direct = response.url() === origin + pathname && !response.request().redirectedFrom();
+    if (direct && status === 304 && verified.has(pathname)) return;
+    if (!direct || status !== 200) return failures.push(`Unexpected asset response ${status} ${pathname}`);
+    reads.push(response.body().then(body => {
+      if (readFileSync(assets.get(pathname)).equals(body)) verified.add(pathname);
+      else failures.push(`Stale asset ${pathname}`);
+    }).catch(() => failures.push(`Unreadable asset ${pathname}`)));
   });
   const activity = [];
   page.on("requestfinished", r => {
@@ -111,6 +120,7 @@ async function sweep(browser, width) {
   async function view(name, selector) {
     await locate(selector).waitFor();
     await page.waitForLoadState("networkidle");
+    await Promise.all(reads.splice(0));
     await page.mouse.move(0, 0);
     await page.keyboard.press("Tab");
     await page.evaluate(() => document.fonts.ready);
@@ -175,13 +185,10 @@ async function sweep(browser, width) {
   await locate('[data-entry-id="patch:/api/v1/connections/{connection_id}"]').click();
   await stage.click();
   await expect(locate("#flow-list").getByText("Database boundary", { exact: true }).first()).toBeVisible();
-  for (const [path, file] of assets) {
-    const response = served.get(path);
-    assert(response, `Missing asset ${path}`);
-    assert(readFileSync(file).equals(await response.body()), `Stale asset ${path}`);
-  }
+  await Promise.all(reads);
   await page.close();
   assert.deepEqual(failures, [], `Artisan ${width}: ${failures.join(", ")}`);
+  for (const path of assets.keys()) assert(verified.has(path), `Missing asset ${path}`);
   assert.deepEqual(activity, [["/", "POST", 204], ["/system-map", "POST", 204]]);
 }
 
