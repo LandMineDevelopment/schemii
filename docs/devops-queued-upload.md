@@ -1,5 +1,9 @@
 # Queue sealed local-CI receipts for later upload
 
+> **Historical reference.** These instructions cover the [retired DevOps tools](https://github.com/LandMineDevelopment/schemii/tree/a8474034da161645b59bffea42c05c411cf7fe9a/scripts/devops)
+> and [former test suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821).
+> For current checks, see [targeted verification](testing-feedback.md).
+
 The collector can enqueue an approved local-CI manifest while the analytics
 target is unavailable. Enqueue and backlog inspection are local operations.
 The spool retains the original manifest selection, its SHA-256, the importer's

@@ -1,6 +1,8 @@
 # GitHub PR lifecycle projection
 
-> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+> **Historical reference.** These instructions cover the [retired DevOps tools](https://github.com/LandMineDevelopment/schemii/tree/a8474034da161645b59bffea42c05c411cf7fe9a/scripts/devops)
+> and [former test suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821).
+> For current checks, see [targeted verification](testing-feedback.md).
 
 This offline adapter covers the collection and evidence boundary of
 [#281](https://github.com/LandMineDevelopment/schemii/issues/281). It takes
