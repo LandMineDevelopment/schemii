@@ -1,28 +1,29 @@
 // Run from the reviewed checkout while the launcher holds the isolated instance lease.
 import assert from "node:assert/strict";
-import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium, expect } from "@playwright/test";
 
 process.umask(0o077);
-const assets = new Map([
-  ["/assets/system-map.js", "src/schemii/schemii/web/assets/system-map.js"],
-  ["/assets/system-graph.js", "src/schemii/schemii/web/assets/system-graph.js"],
-  ["/assets/common/user-activity.js", "src/schemii/common/web/assets/user-activity.js"],
-]);
-const [, , receipt, output] = process.argv;
-function privateText(path) {
-  const file = lstatSync(path);
-  assert(file.isFile() && file.uid === process.getuid() && !(file.mode & 0o077), "Unsafe input");
-  return readFileSync(path, "utf8");
+const mounts = {
+  "/assets/": "src/schemii/schemii/web/assets", "/assets/common/": "src/schemii/common/web/assets",
+  "/schemoo-assets/": "src/schemii/schemoo/web", "/schemer-assets/": "src/schemii/schemer/web",
+};
+const assets = new Map();
+for (const [prefix, root] of Object.entries(mounts)) {
+  for (const file of readdirSync(root, { recursive: true }))
+    if (lstatSync(join(root, file)).isFile()) assets.set(prefix + file, join(root, file));
 }
-const { origin, spki, credentials } = JSON.parse(privateText(receipt));
+const [, , lane, origin, spki, credentials] = process.argv;
+const file = lstatSync(credentials);
+assert(file.isFile() && file.uid === process.getuid() && !(file.mode & 0o077), "Unsafe input");
 const { port } = new URL(origin);
 assert(origin === `https://localhost:${port}` && Number(port) >= 1024 && port !== "8001");
 assert(/^[A-Za-z0-9+/]{43}=$/.test(spki), "Missing launcher certificate pin");
-const login = /^username=(admin)\npassword=([a-f0-9]{64})\n?$/.exec(privateText(credentials));
+const login = /^username=(admin)\npassword=([a-f0-9]{64})\n?$/.exec(readFileSync(credentials, "utf8"));
 assert(login, "Missing isolated bootstrap identity");
-mkdirSync(output, { mode: 0o700 });
+writeFileSync(join(lane, "receipt.json"), JSON.stringify({ origin, spki, credentials }), { flag: "wx" });
+mkdirSync(join(lane, "views"), { mode: 0o700 });
 
 function inspect(focusOnly) {
   const root = document.querySelector("dialog:modal") || document.body;
@@ -101,8 +102,8 @@ async function sweep(browser, width) {
     const { pathname } = new URL(response.url());
     const status = response.status();
     if (status >= 400) return failures.push(`HTTP ${status} ${pathname}`);
-    if (!assets.has(pathname)) return;
-    const direct = response.url() === origin + pathname && !response.request().redirectedFrom();
+    if (!Object.keys(mounts).some(prefix => pathname.startsWith(prefix))) return;
+    const direct = assets.has(pathname) && response.url() === origin + pathname && !response.request().redirectedFrom();
     if (direct && status === 304 && verified.has(pathname)) return;
     if (!direct || status !== 200) return failures.push(`Unexpected asset response ${status} ${pathname}`);
     reads.push(response.body().then(body => {
@@ -127,9 +128,10 @@ async function sweep(browser, width) {
     const capture = () => page.screenshot({ animations: "disabled", caret: "hide" });
     const image = await capture();
     const id = `${width}-${name}`;
-    writeFileSync(join(output, id + ".png"), image, { flag: "wx" });
+    writeFileSync(join(lane, "views", id + ".png"), image, { flag: "wx" });
     if (!image.equals(await capture())) failures.push(`${id} unstable pixels`);
     for (const error of await page.evaluate(inspect)) failures.push(`${id} ${error}`);
+    console.log(JSON.stringify({ view: id }));
   }
 
   await page.goto("/login?next=%2Faccount");
@@ -185,6 +187,12 @@ async function sweep(browser, width) {
   await locate('[data-entry-id="patch:/api/v1/connections/{connection_id}"]').click();
   await stage.click();
   await expect(locate("#flow-list").getByText("Database boundary", { exact: true }).first()).toBeVisible();
+  await Promise.all(reads.splice(0));
+  assert.deepEqual(failures, [], `Artisan ${width}: ${failures.join(", ")}`);
+  for (const file of ["system-map.js", "system-graph.js", "common/user-activity.js"])
+    assert(verified.has("/assets/" + file), `Missing asset ${file}`);
+  const missing = [...assets.keys()].filter(path => !verified.has(path));
+  await page.evaluate(paths => Promise.all(paths.map(async path => { await (await fetch(path)).arrayBuffer(); })), missing);
   await Promise.all(reads);
   await page.close();
   assert.deepEqual(failures, [], `Artisan ${width}: ${failures.join(", ")}`);
@@ -201,7 +209,6 @@ const browser = await chromium.launch({ args: [
 ] });
 try {
   await Promise.all([1440, 390].map(width => sweep(browser, width)));
-  console.log("Artisan passed 16 views and both developer map labels at both widths");
 } finally {
   await browser.close();
 }

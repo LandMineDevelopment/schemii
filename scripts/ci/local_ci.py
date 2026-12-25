@@ -166,33 +166,44 @@ def record_suite(name, lines, report):
     summary: dict = {"cleanup": "unverified"}
     report["suites"][name] = summary
     records = [read_record(line) for line in lines]
-    # Only the launcher's separate, final record can confirm adapter cleanup.
+    # Only the launcher's separate, final record confirms retirement.
     cleanup = {"cleanup": "passed"}
-    if name == "adapters" and (len(records) > 1 or records == [cleanup]):
-        if records.pop() == cleanup:
-            summary.update(cleanup)
+    if records and records[-1] == cleanup:
+        summary.update(records.pop())
+    elif name == "adapters" and len(records) == 2:
+        # A damaged retirement record cannot invalidate completed case timings.
+        records.pop()
+    if name == "artisan":
+        views = [
+            event["view"]
+            for event in records
+            if event.keys() == {"view"} and isinstance(event["view"], str)
+        ]
+        report["tests_run"] += len(views)
+        summary.update(suite=name, status="failed", tests_run=len(views), views=views)
+        if len(records) == len(views) + 1 and records[-1] == {
+            "suite": name,
+            "status": "passed",
+        }:
+            summary["status"] = "passed"
+        return
     if len(records) != 1 or records[0].get("suite") != name:
         return
     data = records[0]
-    if name == "adapters":
-        timings = data.get("timings_ms")
-        if not isinstance(timings, dict) or not all(
-            isinstance(t, dict) for t in timings.values()
-        ):
-            return
-        # Preserve partial attempts even if the runner failed or cleanup timed out.
-        counts = {engine: len(times) for engine, times in timings.items()}
-        summary.update(
-            cases=list(next(iter(timings.values()), {})),
-            engines=counts,
-            tests_run=sum(counts.values()),
-        )
-        report["tests_run"] += summary["tests_run"]
-        if data.keys() - {"suite", "status", "timings_ms", "error", "lines"}:
-            return
-    elif isinstance(data.get("views"), list):
-        report["tests_run"] += len(data["views"])
-    summary.update(data)
+    timings = data.get("timings_ms")
+    if not isinstance(timings, dict) or not all(
+        isinstance(t, dict) for t in timings.values()
+    ):
+        return
+    counts = {engine: len(times) for engine, times in timings.items()}
+    summary.update(
+        cases=list(next(iter(timings.values()), {})),
+        engines=counts,
+        tests_run=sum(counts.values()),
+    )
+    report["tests_run"] += summary["tests_run"]
+    if not data.keys() - {"suite", "status", "timings_ms", "error", "lines"}:
+        summary.update(data)
 
 
 def validate_summary(name, summary):

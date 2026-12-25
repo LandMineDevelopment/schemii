@@ -63,12 +63,12 @@ def fixtures(admin):
 
     writer, reader = Path("/run/logins").read_text().splitlines()
     yield ("postgresql", "public", server("reader", reader), server("writer", writer),
-           SERVER, SERVER, add_column)
+           SERVER, SERVER, add_column, 4)
     snapshot = register("/admin/schemii-snapshots", "snapshots", "snapshotId", "generation")
     copy = register("/admin/schemii-working-copies", "workingCopies", "writableId")
     sql = "CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL, memo TEXT)"
     edit = DefinitionEdit(kind="table", name="notes", sql=sql)
-    yield ("sqlite", "main", snapshot, copy, SNAPSHOT, WORKING, lambda _: (edit,))
+    yield ("sqlite", "main", snapshot, copy, SNAPSHOT, WORKING, lambda _: (edit,), 2)
 
 
 @contextmanager
@@ -78,19 +78,19 @@ def refusal(errors, *codes):
     assert result.exception.code in codes
 
 
-class CancelBeforeDelivery(ReadCancellation):
-    """Finish SQL, then cancel before the public interrupt detaches."""
+class BeforeDelivery(ReadCancellation):
+    """Run a check while the completed statement still owns its permit."""
     releases = 0
 
     @contextmanager
     def attach(self, interrupt):
         with super().attach(interrupt):
             yield
-            self.stop()
+            self.check()
         self.releases += 1
 
 
-def exercise(state, admin, user, timings, engine, namespace, reader, writer, reads, writes, edit):
+def exercise(state, admin, user, timings, engine, namespace, reader, writer, reads, writes, edit, slots):
     @contextmanager
     def case(name, op=None, policy=reads, *, product=False):
         assert name not in timings
@@ -212,14 +212,21 @@ def exercise(state, admin, user, timings, engine, namespace, reader, writer, rea
             assert read.page(0, 2, 2, session=db) == ROWS[2:]
             assert read.export_page(0, 0, 3, session=db) == ROWS
     with case("cancel-started"):
-        signal, start = CancelBeforeDelivery(), monotonic()
+        signal, start = BeforeDelivery(), monotonic()
         with refusal((ConsoleCancelledError, SnapshotReadError), "postgres_console_cancelled", "snapshot_cancelled"):
             with session(cancel=signal) as db:
-                signal.stop = db.cancel
+                signal.check = db.cancel
                 db.execute((SELECT,))
         assert signal.cancelled and signal.releases == 1 and monotonic() - start < 2
-    with case("reuse"), session() as db:
-        assert db.execute((SELECT,))[0].rows == ROWS
+    def fill(remaining):
+        signal = BeforeDelivery()
+        signal.check = lambda: fill(remaining - 1) if remaining > 1 else None
+        with session(cancel=signal) as db:
+            assert db.execute((SELECT,))[0].rows == ROWS
+        assert signal.releases == 1
+
+    with case("reuse"):
+        fill(slots)
 
     with case("restricted-transaction", Op.RAW_SESSION), session(Op.RAW_SESSION) as db:
         with closing(db.open_transaction()) as tx, raises(ConsoleQueryError) as error:

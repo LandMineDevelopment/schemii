@@ -14,10 +14,7 @@ finish() {
   timeout -k 2 "${2:-12}" ./start.sh --name "$SCHEMII_ARTISAN_LANE" --stop --destroy-data --yes >"$lane/stop.log" 2>&1 ||
     fail "Artisan cleanup uncertain, retained $lane"
   mv "$lane/registered" "$lane/removed"
-  [[ ${1-} == --test-artisan ]] || return 0
-  python3 -c 'import json,pathlib,sys
-views = [p.stem for p in pathlib.Path(sys.argv[1]).glob("*.png")]
-print(json.dumps(dict(suite="artisan",status=sys.argv[2],views=views,tests_run=len(views),cleanup="passed")))' "$lane/views" "$status" >&5
+  if [[ ${1-} == --test-artisan ]]; then echo '{"cleanup":"passed"}'; fi
 }
 snapshot() {
   source_id | cmp -s - "$lane/source.json" || fail "Artisan source changed"
@@ -100,8 +97,6 @@ if [[ $1 != --test-artisan ]]; then
 else
   [[ $# == 1 ]] || fail "--test-artisan takes no arguments"
   mkdir "$lane/claimed"
-  status=failed
-  exec 5>&1
   trap 'finish --test-artisan' EXIT
   source dev/instances.sh
   instance_root
@@ -120,9 +115,7 @@ port=$(instance_last_port "$isolated_state")
 [[ $port =~ ^8[1-9][0-9]{2}$ ]] || fail "invalid Artisan port"
 pin=$(openssl x509 -in "$isolated_state/tls/localhost.crt" -pubkey -noout |
       openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64)
-node -e 'const [origin,spki,credentials] = process.argv.slice(1)
-  console.log(JSON.stringify({origin,spki,credentials}))' "https://localhost:$port" "$pin" \
-  "$isolated_state/secrets/instance_admin_credentials" >"$lane/receipt.json"
-timeout --foreground -k 1 26 node testing/artisan.mjs "$lane/receipt.json" "$lane/views" >"$lane/sweep.log" 2>&1
+timeout --foreground -k 1 26 node testing/artisan.mjs "$lane" "https://localhost:$port" "$pin" \
+  "$isolated_state/secrets/instance_admin_credentials" 2>"$lane/sweep.log"
 snapshot | cmp -s - "$lane/identity"
-status=passed
+echo '{"suite":"artisan","status":"passed"}'
