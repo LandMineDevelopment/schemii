@@ -1,6 +1,8 @@
 # PostgreSQL DevOps storage v1
 
-> Automated test commands and CI receipts here refer to the [previous suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821). For current checks see [targeted verification](testing-feedback.md).
+> **Historical reference.** These instructions cover the [retired DevOps tools](https://github.com/LandMineDevelopment/schemii/tree/a8474034da161645b59bffea42c05c411cf7fe9a/scripts/devops)
+> and [former test suite](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821).
+> For current checks, see [targeted verification](testing-feedback.md).
 
 This is the storage foundation for [#278](https://github.com/LandMineDevelopment/schemii/issues/278),
 part of [#277](https://github.com/LandMineDevelopment/schemii/issues/277). It installs
@@ -18,7 +20,7 @@ version boundary; real verification currently covers **18.6 only**. No database,
 profile, credentials or shared service is discovered automatically.
 
 1. An administrator approves a **new dedicated database** and reserves the five
-   cluster role names. Inspect [provision.sql](../scripts/devops/provision.sql).
+   cluster role names. Inspect [provision.sql](https://github.com/LandMineDevelopment/schemii/blob/a8474034da161645b59bffea42c05c411cf7fe9a/scripts/devops/provision.sql).
    It refuses occupied database/role names and invalid names/UUIDs before writing.
    Run it in an exclusive provisioning window, with explicit host/port/user/admin
    database arguments, `psql -X -v ON_ERROR_STOP=1`, `-v db_name=devops_analytics_NAME`
@@ -90,7 +92,7 @@ attempted. A validated status is not application acceptance.
 
 ## Tables and identities for #279
 
-Read [001_foundation.sql](../scripts/devops/migrations/001_foundation.sql) as the
+Read [001_foundation.sql](https://github.com/LandMineDevelopment/schemii/blob/a8474034da161645b59bffea42c05c411cf7fe9a/scripts/devops/migrations/001_foundation.sql) as the
 frozen field/type/privilege contract. There is no generic JSON input, event graph,
 framework or importer CLI. Ordinary parameterized INSERTs in collector transactions
 are the ingestion boundary.
