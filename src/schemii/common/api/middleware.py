@@ -10,8 +10,6 @@ from fastapi import FastAPI, Request
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from schemii.common.frontend import COMMON_IMPORT_MAP
-from schemii.schemer.frontend import SCHEMER_IMPORT_MAP
 
 from .observability import (
     REQUEST_ID_PATTERN,
@@ -23,42 +21,41 @@ from .observability import (
 
 LOCAL_PROTOTYPE_HOSTS = ("127.0.0.1", "localhost")
 FRONTEND_DOCUMENT_PATHS = frozenset(("/", "/api-map", "/db-map", "/system-map", "/ai-prototype", "/schemoo", "/schemer", "/login", "/account", "/admin"))
-IMPORT_MAP_DIGEST = base64.b64encode(hashlib.sha256(COMMON_IMPORT_MAP.encode()).digest()).decode()
-SCHEMER_IMPORT_MAP_DIGEST = base64.b64encode(hashlib.sha256(SCHEMER_IMPORT_MAP.encode()).digest()).decode()
-
-
-FRONTEND_CONTENT_SECURITY_POLICY = "; ".join(
-    (
-        "default-src 'self'",
-        "base-uri 'self'",
-        "connect-src 'self'",
-        "font-src 'self'",
-        "form-action 'self'",
-        "frame-ancestors 'none'",
-        "img-src 'self' data:",
-        "object-src 'none'",
-        f"script-src 'self' 'sha256-{IMPORT_MAP_DIGEST}' 'sha256-{SCHEMER_IMPORT_MAP_DIGEST}'",
-        "style-src 'self' 'unsafe-inline'",
-    )
-)
 LOGGER = logging.getLogger("schemii.http")
 
 
-def install_api_middleware(application: FastAPI) -> None:
+def install_api_middleware(application: FastAPI, *, import_maps: tuple[str, ...]) -> None:
     application.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=LOCAL_PROTOTYPE_HOSTS,
         www_redirect=False,
     )
 
-    application.add_middleware(RequestContextMiddleware)
+    script_sources = ["'self'"]
+    for import_map in import_maps:
+        digest = base64.b64encode(hashlib.sha256(import_map.encode()).digest()).decode()
+        script_sources.append(f"'sha256-{digest}'")
+    policy = (
+        "default-src 'self'; "
+        "base-uri 'self'; "
+        "connect-src 'self'; "
+        "font-src 'self'; "
+        "form-action 'self'; "
+        "frame-ancestors 'none'; "
+        "img-src 'self' data:; "
+        "object-src 'none'; "
+        f"script-src {' '.join(script_sources)}; "
+        "style-src 'self' 'unsafe-inline'"
+    )
+    application.add_middleware(RequestContextMiddleware, content_security_policy=policy)
 
 
 class RequestContextMiddleware:
     """Decorate headers only. The response producer owns the final body frame."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, content_security_policy: str) -> None:
         self.app = app
+        self.content_security_policy = content_security_policy
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -102,8 +99,7 @@ class RequestContextMiddleware:
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
             )
 
-    @staticmethod
-    def _set_headers(request: Request, status_code: int, headers: MutableHeaders) -> None:
+    def _set_headers(self, request: Request, status_code: int, headers: MutableHeaders) -> None:
         path = request.url.path
         is_asset = path.startswith(("/assets/", "/schemoo-assets/", "/schemer-assets/"))
         if is_asset and status_code in (200, 206, 304):
@@ -121,5 +117,5 @@ class RequestContextMiddleware:
         headers["X-Content-Type-Options"] = "nosniff"
         headers["X-Frame-Options"] = "DENY"
         if path in FRONTEND_DOCUMENT_PATHS or is_asset:
-            headers["Content-Security-Policy"] = FRONTEND_CONTENT_SECURITY_POLICY
+            headers["Content-Security-Policy"] = self.content_security_policy
         headers["X-Request-ID"] = request.state.request_id
