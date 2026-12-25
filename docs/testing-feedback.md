@@ -24,11 +24,17 @@ Python application changes also load the app with in-memory metadata.
 - Keep automated tests **under 5,000 physical lines** across the checkout,
   including blanks, comments and helpers. 4,999 passes and 5,000 fails.
   Count test, spec, unit and e2e directories, conventional test/spec filenames,
-  Python's default `unittest` pattern `test*.py`, `scripts/smoke-runtime-api.py`
-  and source under `testing/`, including load and browser verification code.
+  Python's default `unittest` pattern `test*.py`, `dev/*_contract.py` and
+  `scripts/smoke-*.py`. This includes the launcher's `--test-ai-metadata`
+  contract and the tests in `ai/prototype/test/`. Count source under
+  `testing/`, including load and browser verification code.
+
   Exclude manual QA, database setup, agent and CI infrastructure (including
   `scripts/ci/test_selection.py`), ignored files and generated data. Named tests
-  still count inside the harness and database directories.
+  still count inside the harness and database directories. The inventory also
+  excludes the benchmark `scripts/console_memory_probe.py`, static analysis
+  in `scripts/check_python_quality.py` and `scripts/check_runtime_parity.py`,
+  and backup and restore commands in `dev/recovery/`.
 
 On success or failure, `.schemii/local-ci/run-*/receipt.json` records the
 revision, dirty flag, comparison base, timings, step outcomes and test inventory

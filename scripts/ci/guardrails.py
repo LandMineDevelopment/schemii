@@ -27,6 +27,7 @@ SOURCE = {
 PRODUCTS = {"schemii", "schemoo", "schemer", "ai"}
 TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "e2e", "unit"}
 TEST_NAME = re.compile(r"(^|[-_.])(tests?|specs?|unit|conftest)([-_.]|$)")
+TEST_SCRIPTS = ("test*.py", "dev/*_contract.py", "scripts/smoke-*.py")
 INFRASTRUCTURE = {
     "test.sh",
     "testing/test.sh",
@@ -45,8 +46,7 @@ def is_test(path: Path) -> bool:
     if name in INFRASTRUCTURE:
         return False
     return (
-        name == "scripts/smoke-runtime-api.py"
-        or path.match("test*.py")
+        any(path.match(pattern) for pattern in TEST_SCRIPTS)
         or bool(TEST_DIRS.intersection(path.parts[:-1]))
         or bool(TEST_NAME.search(path.stem))
         or (
