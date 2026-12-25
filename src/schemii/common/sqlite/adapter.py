@@ -115,15 +115,19 @@ class SQLiteAdapter:
             with self._storage._database(self._target, budget, write) as connection:
                 # Pin the actual file first. No metadata transaction waits for SQLite.
                 self._require(operation)
-                with self._scope.commit_guard() if write else nullcontext():
+                guard = self._scope.commit_guard() if write else nullcontext()
+                with guard as recheck_session:
+                    if write and not callable(recheck_session):
+                        raise WorkingError("working_denied")
                     query_budget = ReadBudget.start(
                         min(budget.deadline, monotonic() + QUERY_SECONDS), budget.cancel
                     )
                     yield connection, query_budget
-                    if write:
+                    if recheck_session is not None:
                         # The same one-use profile and grant pins cover dispatch
                         # and commit. Reject a replacement even while pins hold.
                         self._storage._verify(self._target, query_budget)
+                        recheck_session()
                         commit(connection, query_budget)
                         self._committed = True
             self._storage._verify(self._target, budget)

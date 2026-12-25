@@ -142,8 +142,8 @@ class PlanAuthority:
     required_empty_tables: tuple[str, ...] = ()
     rebuild_table_ids: tuple[str, ...] = ()
     connection_owner_id: str | None = None
-    # Older PostgreSQL reviews persisted only the owner, profile, revision and database.
     target_binding: TargetBinding | None = None
+    target_identity: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2083,14 +2083,13 @@ class PostgresMigrationRepository:
 
     @staticmethod
     def _authority_document(authority: PlanAuthority) -> dict[str, Any]:
+        dialect = registry.dialect(authority.live_catalog.engine, authority.live_catalog.version)
         return {
             "baselineContent": authored_content_document(authority.baseline_content),
             "desiredContent": authored_content_document(authority.desired_content),
             "mergedContent": authored_content_document(authority.merged_content),
             "liveContent": authored_content_document(authority.live_content),
-            "liveCatalog": json.loads(registry.dialect(
-                authority.live_catalog.engine, authority.live_catalog.version,
-            ).dump_schema(authority.live_catalog)),
+            "liveCatalog": json.loads(dialect.dump_schema(authority.live_catalog)),
             "allowDestructive": authority.allow_destructive,
             "connectionId": authority.connection_id,
             "connectionOwnerId": authority.connection_owner_id,
@@ -2100,6 +2099,7 @@ class PostgresMigrationRepository:
             "requiredEmptyTables": list(authority.required_empty_tables),
             "rebuildTableIds": list(authority.rebuild_table_ids),
             **({"targetBinding": asdict(authority.target_binding)} if authority.target_binding else {}),
+            "targetIdentity": authority.target_identity,
         }
 
     def _baseline(self, row: dict[str, Any]) -> BaselineRecord:
@@ -2136,6 +2136,7 @@ class PostgresMigrationRepository:
                 ),
                 allow_destructive=authority["allowDestructive"],
                 connection_id=authority["connectionId"],
+                target_identity=authority.get("targetIdentity"),
                 connection_owner_id=authority.get("connectionOwnerId") or row["owner_id"],
                 connection_revision=authority["connectionRevision"],
                 database=authority["database"], namespace=authority["namespace"],

@@ -191,7 +191,7 @@ def open_operation(
         once = Lock()
 
         @contextmanager
-        def commit_guard() -> Iterator[None]:
+        def commit_guard() -> Iterator[Callable[[], None]]:
             if (
                 type(target) is not ResolvedWorkingCopy
                 or write_session is None
@@ -206,10 +206,12 @@ def open_operation(
             scope.recheck()
             with (
                 store.pin_working(target) as cursor,
-                write_session.pin_working(connections._auth, cursor, selected.binding),
+                write_session.pin_working(
+                    connections._auth, cursor, selected.binding
+                ) as recheck_session,
             ):
                 budget.check()
-                yield
+                yield recheck_session
 
         scope = OperationScope(
             selected.binding,

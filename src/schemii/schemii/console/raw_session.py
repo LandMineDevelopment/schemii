@@ -21,6 +21,7 @@ from schemii.common.api.models import ApiModel
 from schemii.common.connections.operations import TargetBinding, TargetOperation
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.metadata.models import Principal, get_current_principal
+from schemii.common.query_executions.streaming import QueryExportStreamingResponse
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.backends.adapter import CopyAccess, RawAccess
 from schemii.common.backends.console import ConsoleStatementValidationError
@@ -150,33 +151,6 @@ class CopyDownload:
                                                private=self.ticket.get("approvedSources") is not None)
             finally:
                 self.finish()
-
-
-class CopyStreamingResponse(StreamingResponse):
-    """Disconnects cancel PostgreSQL before waiting for blocking COPY reads."""
-
-    def __init__(self, download, **kwargs):
-        self.download = download
-        super().__init__(download, **kwargs)
-
-    async def __call__(self, scope, receive, send):
-        try:
-            async with anyio.create_task_group() as group:
-                async def stream():
-                    try:
-                        await self.stream_response(send)
-                    finally:
-                        group.cancel_scope.cancel()
-
-                group.start_soon(stream)
-                await self.listen_for_disconnect(receive)
-                await anyio.to_thread.run_sync(self.download.cancel)
-                group.cancel_scope.cancel()
-        finally:
-            # The thread running next() has finished before the task group exits.
-            # Shield cleanup from the disconnected request's cancellation scope.
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(self.download.close)
 
 
 class RawSessionService:
@@ -957,6 +931,11 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
                 authorize()
                 dispatched = True
                 accepted = session["raw"].copy_upload(ticket["sql"], chunks(), session=scoped)
+        except CommitUncertainError as error:
+            # The safe outcome remains available even if the data grant just ended.
+            message = "COPY upload outcome is unknown. Check the target table before uploading again to avoid duplicate rows."
+            ticket.update(status="uncertain", errorMessage=message)
+            raise ApiProblem(502, "console_copy_uncertain", message, details={"status": "uncertain"}) from error
         except BaseException as error:
             ticket.update(status="failed", errorMessage=str(error)[:2048] or "COPY upload interrupted")
             if isinstance(error, ApiProblem) or not isinstance(error, Exception):
@@ -1007,7 +986,7 @@ def download_copy(workspace_id: str, session_id: str, ticket_id: str, request: R
     session = owned(request, principal, workspace_id, session_id)
     ticket = service(request).find_ticket(session, ticket_id, "download")
     download = service(request).download(session, ticket, check_session=worker_session_check(request, principal.user_id))
-    return CopyStreamingResponse(download, media_type="application/octet-stream",
+    return QueryExportStreamingResponse(download, media_type="application/octet-stream",
                              headers={"Content-Disposition": 'attachment; filename="query-copy.dat"', "Cache-Control": "no-store"})
 
 

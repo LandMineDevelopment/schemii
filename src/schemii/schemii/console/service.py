@@ -173,6 +173,7 @@ class _ActiveConsoleTransaction:
     console_id: str
     binding: TargetBinding
     lease: ManagedTransaction
+    expires_at: datetime
     lock: threading.RLock
     rollback_only: bool = False
 
@@ -188,6 +189,7 @@ class _TransientConsoleResult:
     expires_at: datetime
     read_session: RetainedRead | None = None
     first_page_requested: bool = False
+    streaming_export_claimed: bool = False
     active_exports: int = 0
     pending_close: bool = False
 
@@ -378,6 +380,7 @@ class ConsoleService:
             self._clock() - self._result_ttl
         )
         self._repository.prune_history(self._query_history_limit)
+        backends.register_retained_connection_reclaimer(self._reclaim_expired_transaction)
         backends.register_retained_connection_reclaimer(self._reclaim_read_session)
 
     def observation_snapshot(self) -> dict:
@@ -951,29 +954,17 @@ class ConsoleService:
                     transaction = scoped.open_transaction()
                     check()
                     record = self._repository.create_transaction(
-                        owner_id,
-                        workspace_id,
-                        request.console_id,
-                        workspace.revision,
-                        target,
-                        now,
-                        expires_at,
-                        maximum_expires_at,
+                        owner_id, workspace_id, request.console_id, workspace.revision,
+                        target, now, expires_at, maximum_expires_at,
                     )
                     try:
                         check()
                     except Exception:
                         self._repository.expire_transaction(owner_id, record.transaction.id, self._clock())
                         raise
-                    self._active_transactions[record.transaction.id] = (
-                        _ActiveConsoleTransaction(
-                            owner_id=owner_id,
-                            workspace_id=workspace_id,
-                            console_id=request.console_id,
-                            binding=binding,
-                            lease=transaction,
-                            lock=threading.RLock(),
-                        )
+                    self._active_transactions[record.transaction.id] = _ActiveConsoleTransaction(
+                        owner_id=owner_id, workspace_id=workspace_id, console_id=request.console_id,
+                        binding=binding, lease=transaction, expires_at=expires_at, lock=threading.RLock(),
                     )
                     transaction = None
                     return record.transaction
@@ -1094,6 +1085,7 @@ class ConsoleService:
                 )
             except ConsoleRepositoryError as error:
                 raise self._repository_error(error) from error
+            session.expires_at = expires_at
             self._remember_scope(execution.execution.id, scope)
             return execution.execution
 
@@ -1233,18 +1225,7 @@ class ConsoleService:
         now = self._clock()
         for transaction_id, session in sessions:
             with session.lock:
-                try:
-                    session.lease.rollback()
-                except GatewayError:
-                    session.lease.close()
-                try:
-                    self._repository.expire_transaction(
-                        session.owner_id,
-                        transaction_id,
-                        now,
-                    )
-                except ConsoleRepositoryError:
-                    pass
+                self._expire_live_transaction(session.owner_id, transaction_id, session, now)
         with self._transient_results_lock:
             read_sessions = [
                 active.lease for active in self._active_read_sessions.values()
@@ -1652,10 +1633,20 @@ class ConsoleService:
                     "console_result_replay_required",
                     "This result is no longer available; run the query again before exporting",
                 )
+            # Only a forward-only export owns a single cursor. Reserve before
+            # sending CSV headers, independently of the UI pagination cursor.
+            if result.read_session is not None and result.query.row_count is None:
+                if result.streaming_export_claimed:
+                    raise ConsoleServiceError(409, "console_export_already_started",
+                        "This CSV export has already started. Run the query again to start another export.")
+                result.streaming_export_claimed = True
             result.active_exports += 1
             active = self._active_read_sessions.get(execution_id)
 
+        fetch_started = False
+
         def stream() -> Iterator[bytes]:
+            nonlocal fetch_started
             with self._operation(execution_id, "exporting", result.query.statement_index) as state:
                 offset = 0
                 try:
@@ -1679,6 +1670,7 @@ class ConsoleService:
                                 if not accepted:
                                     return
                                 with self._execution_session(record, access, export=True) as session:
+                                    fetch_started = True
                                     rows = result.read_session.export_page(
                                         result.query.statement_index, offset, result.page_size, session=session
                                     )
@@ -1706,6 +1698,8 @@ class ConsoleService:
 
         def release():
             with self._transient_results_lock:
+                if not fetch_started:
+                    result.streaming_export_claimed = False
                 result.active_exports -= 1
                 self._purge_transient_results(self._clock())
 
@@ -1826,6 +1820,33 @@ class ConsoleService:
                 continue
             self._active_read_sessions.pop(execution_id).lease.close()
             self._protected_results.pop(execution_id, None)
+
+    def _reclaim_expired_transaction(self, connection_id, connection_revision, global_capacity=False):
+        """At capacity, retire an expired transaction before evicting a live read."""
+        now = self._clock()
+        with self._active_transactions_lock:
+            candidates = tuple(self._active_transactions.items())
+        for identifier, session in candidates:
+            identity = session.binding.identity
+            if not global_capacity and (identity.profile_id, identity.revision) != (connection_id, connection_revision):
+                continue
+            if self._expire_if_idle(identifier, session, now):
+                return True
+        return False
+
+    def _expire_if_idle(self, identifier: str, session: _ActiveConsoleTransaction, now: datetime) -> bool:
+        # A command can hold this lock through COMMIT or extend the deadline
+        # during reservation. Neither may race a stale receipt poll or eviction.
+        if not session.lock.acquire(blocking=False):
+            return False
+        try:
+            with self._active_transactions_lock:
+                if self._active_transactions.get(identifier) is not session or session.expires_at > now:
+                    return False
+            self._expire_live_transaction(session.owner_id, identifier, session, now)
+            return True
+        finally:
+            session.lock.release()
 
     def _reclaim_read_session(self, connection_id, connection_revision, global_capacity=False):
         """Release one inactive read cursor for shared retained-session admission."""
@@ -2005,12 +2026,7 @@ class ConsoleService:
             except CommitUncertainError as error:
                 try:
                     uncertain = self._repository.finish_transaction(
-                        owner_id,
-                        workspace_id,
-                        transaction_id,
-                        expected_revision,
-                        "uncertain",
-                        self._clock(),
+                        owner_id, workspace_id, transaction_id, expected_revision, "uncertain", self._clock(),
                     )
                 except ConsoleRepositoryError:
                     uncertain = record
@@ -2027,12 +2043,7 @@ class ConsoleService:
             self._drop_session(transaction_id)
             try:
                 finished = self._repository.finish_transaction(
-                    owner_id,
-                    workspace_id,
-                    transaction_id,
-                    expected_revision,
-                    terminal_status,
-                    self._clock(),
+                    owner_id, workspace_id, transaction_id, expected_revision, terminal_status, self._clock(),
                 )
             except ConsoleRepositoryError as error:
                 raise ConsoleServiceError(
@@ -2060,11 +2071,7 @@ class ConsoleService:
         ):
             if record.transaction.status in {"open", "failed"}:
                 try:
-                    self._repository.expire_transaction(
-                        owner_id,
-                        transaction_id,
-                        self._clock(),
-                    )
+                    self._repository.expire_transaction(owner_id, transaction_id, self._clock())
                 except ConsoleRepositoryError:
                     pass
             raise ConsoleServiceError(
@@ -2109,17 +2116,12 @@ class ConsoleService:
                 "Console transaction was not found",
             )
         now = self._clock()
-        if (
-            record.transaction.status in {"open", "failed"}
-            and (
-                record.transaction.expires_at <= now
-                or record.maximum_expires_at <= now
-            )
-        ):
+        if (record.transaction.status in {"open", "failed"}
+                and min(record.transaction.expires_at, record.maximum_expires_at) <= now):
             with self._active_transactions_lock:
                 session = self._active_transactions.get(transaction_id)
             if session is not None:
-                self._expire_live_transaction(owner_id, transaction_id, session, now)
+                self._expire_if_idle(transaction_id, session, now)
             else:
                 try:
                     self._repository.expire_transaction(owner_id, transaction_id, now)

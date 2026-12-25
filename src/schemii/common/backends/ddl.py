@@ -124,6 +124,7 @@ class DDLPlan:
     """Exact provider statements and preconditions stored with the human review."""
 
     binding: TargetBinding
+    target_identity: dict[str, Any]
     namespace: str
     catalog_fingerprint: str
     live: SchemiiDesignContent

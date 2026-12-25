@@ -112,7 +112,12 @@ def execute_incremental(
 
 
 @contextmanager
-def console_errors(statement_index: int, check: Callable[[], None] | None = None) -> Iterator[None]:
+def console_errors(
+    statement_index: int,
+    check: Callable[[], None] | None = None,
+    *,
+    statement: Statement | None = None,
+) -> Iterator[None]:
     """Map only native failures. Preserve the caller's scoped access denials."""
     try:
         yield
@@ -127,8 +132,16 @@ def console_errors(statement_index: int, check: Callable[[], None] | None = None
         # timeout without an owner stop still carries its original SQLSTATE.
         if check is not None:
             check()
+        # Even the primary diagnostic can quote an entire bound value or a
+        # transformed fragment. Keep only fixed text for parameterized SQL.
+        message = error.diag.message_primary
+        if statement is not None and statement.parameters and message not in (
+            "canceling statement due to statement timeout",
+            "canceling statement due to lock timeout",
+        ):
+            message = "PostgreSQL rejected the parameterized query"
         raise ConsoleQueryError(
-            error.diag.message_primary or "PostgreSQL rejected the query",
+            message or "PostgreSQL rejected the query",
             statement_index=statement_index, sqlstate=error.sqlstate,
         ) from None
 
@@ -181,7 +194,7 @@ def execute_console_statements(
                 )
             rows.append(converted)
 
-        with console_errors(index, check):
+        with console_errors(index, check, statement=statement):
             description, status = execute_incremental(connection, statement, check, consume)
             check()
             columns = result_columns(connection, description)

@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import Field, SerializeAsAny
+from pydantic import Field
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
@@ -25,6 +25,7 @@ from .file_http import (
 )
 from .models import (
     ConnectionProfile,
+    ManagedFileProfile,
     ManagedSnapshotProfile,
     PostgresConnectionCreate,
     PostgresConnectionProfile,
@@ -47,10 +48,13 @@ class MutationPrincipal(Principal):
     authorize: WriteCheck = Field(exclude=True, repr=False)
 
 
+ConnectionResponse = PostgresConnectionProfile | ManagedFileProfile
+
+
 class ConnectionListResponse(ApiModel):
     """Visible, credential-free workspace connection profiles."""
 
-    connections: list[SerializeAsAny[ConnectionProfile]]
+    connections: list[ConnectionResponse]
 
 
 class SnapshotListResponse(ApiModel):
@@ -173,11 +177,10 @@ def list_connections(
     product: Literal["schemii", "schemoo", "schemer"] = Query("schemii"),
     principal: Principal = Depends(get_current_principal),
 ) -> ConnectionListResponse:
-    """List the current owner's non-secret PostgreSQL connection profiles."""
+    """List the caller's visible connection profiles without credentials."""
 
-    return ConnectionListResponse(
-        connections=_product_service(request, product).list(principal.user_id)
-    )
+    profiles = _product_service(request, product).list(principal.user_id)
+    return ConnectionListResponse.model_validate({"connections": profiles})
 
 
 @router.post("", response_model=PostgresConnectionProfile, status_code=status.HTTP_201_CREATED)
@@ -224,7 +227,7 @@ def list_granted_snapshots(
     return SnapshotListResponse(snapshots=profiles)
 
 
-@router.get("/{connection_id}", response_model=SerializeAsAny[ConnectionProfile])
+@router.get("/{connection_id}", response_model=ConnectionResponse)
 def get_connection(
     connection_id: str,
     request: Request,

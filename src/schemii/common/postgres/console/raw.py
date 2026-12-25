@@ -24,6 +24,35 @@ COPY_DOWNLOAD_BATCH_BYTES = 64 * 1024
 COPY_DOWNLOAD_BATCH_BLOCKS = 256
 
 
+def _acknowledged_command(statement: str, result: dict) -> bool:
+    """A terminal command or successful autocommit has a known outcome."""
+    if result["errorMessage"] or len(result["results"]) != 1:
+        return False
+    command = result["results"][0]["command"].partition(" ")[0]
+    if command == "COMMIT":
+        return True
+    if result["transactionStatus"] != "idle" or command in {"SHOW", "FETCH"}:
+        return False
+    if command not in {"SELECT", "EXPLAIN"}:
+        return True
+    # PostgreSQL tags a data-modifying WITH by its outer SELECT, and a
+    # measured plan by EXPLAIN even when it actually executed a write.
+    try:
+        parsed, = parse_sql(statement)
+    except (ParseError, ValueError):
+        return False
+    node = parsed.stmt
+    if command == "EXPLAIN":
+        if "analyze" not in query_authorities(statement):
+            return False
+        node = node.query
+    if type(node).__name__ != "SelectStmt":
+        return True
+    return bool(node.intoClause or (node.withClause and any(
+        type(item.ctequery).__name__ != "SelectStmt" for item in node.withClause.ctes
+    )))
+
+
 def _copy_download_batches(source, cancelled):
     """Send the first block promptly, then bound both bytes and native reads per batch."""
     buffer = bytearray()
@@ -104,9 +133,11 @@ class RawSession(RetainedLease):
         session, notices: list[dict] | None = None,
     ) -> dict:
         """Send one script using single-row mode. Never expose driver diagnostics."""
+        pending_notices: list[dict] = []
+
         def notice(diagnostic):
-            if notices is not None and len(notices) < 100:
-                notices.append({
+            if notices is not None and len(notices) + len(pending_notices) < 100:
+                pending_notices.append({
                     "severity": diagnostic.severity,
                     "message": (diagnostic.message_primary or "")[:2048],
                 })
@@ -117,15 +148,20 @@ class RawSession(RetainedLease):
                 result = self._execute(statement, publish, session)
             finally:
                 self._lease.remove_notice_handler(notice)
-            # A stop arriving after PostgreSQL acknowledged COMMIT cannot undo
-            # the write. Only this terminal acknowledgement carries no data.
-            receipts = result["results"]
-            if (not result["errorMessage"] and len(receipts) == 1
-                    and receipts[0]["command"] == "COMMIT" and not receipts[0]["columns"]):
+            try:
+                self._authorize(session)
+                if query_authorities(statement) != ("read",):
+                    session._scope.require_also(Op.EXPLAIN)
+            except Exception:
+                # A late stop or grant loss can forbid RETURNING and notices,
+                # but cannot undo an acknowledged write. Keep its receipt.
+                if not _acknowledged_command(statement, result):
+                    raise
+                receipt = result["results"][0]
+                receipt.update(rows=[], columns=[], truncated=bool(receipt["columns"]))
                 return result
-            self._authorize(session)
-            if query_authorities(statement) != ("read",):
-                session._scope.require_also(Op.EXPLAIN)
+            if notices is not None:
+                notices.extend(pending_notices)
             return result
 
     def _execute(self, statement, publish, session):

@@ -26,7 +26,11 @@ from schemii.common.backends.errors import (
 )
 from schemii.common.backends.schema import SchemaModel
 from schemii.common.connections.models import ResolvedPostgresConnection
-from schemii.common.connections.operations import OperationScope, TargetChangedError
+from schemii.common.connections.operations import (
+    OperationScope,
+    TargetBinding,
+    TargetChangedError,
+)
 
 from ..codec import normalize
 from ..gateway import (
@@ -50,6 +54,19 @@ class PostgresDDL:
     _gateway: PsycopgPostgresGateway
     _namespace: str
     _target: ResolvedPostgresConnection
+    _review: tuple[str, dict[str, Any]] | None = None
+
+    def _inspect_ddl_catalog(self, binding: TargetBinding) -> SchemaModel:
+        """Read the catalog and physical identity on the very same connection."""
+        self._review = None
+        gateway = self._gateway
+        snapshot = gateway._catalog_snapshot(self._target, self._namespace)
+        with snapshot as (lease, native):
+            identity = physical_identity(gateway, lease, self._target.database)
+        schema = normalize(native, identity=binding.identity)
+        self._scope.recheck()
+        self._review = schema.fingerprint, identity
+        return schema
 
     def plan_ddl(self, request: DDLRequest) -> DDLPlan:
         binding = self._scope.require(TargetOperation.MIGRATION_REVIEW)
@@ -58,6 +75,11 @@ class PostgresDDL:
             or request.catalog.namespace != self._namespace
             or request.catalog.database != self._target.database
         ):
+            raise TargetChangedError()
+        if self._review is None:
+            self._inspect_ddl_catalog(binding)
+        review = self._review
+        if review is None or review[0] != request.catalog.fingerprint:
             raise TargetChangedError()
         order_differences = column_order_differences(
             self._namespace,
@@ -254,6 +276,7 @@ class PostgresDDL:
         self._scope.recheck()
         return DDLPlan(
             binding=binding,
+            target_identity=review[1].copy(),
             namespace=self._namespace,
             catalog_fingerprint=request.catalog.fingerprint,
             live=request.live,
@@ -382,6 +405,8 @@ class PostgresDDL:
             identity = physical_identity(
                 gateway, database_connection, self._target.database
             )
+            if identity != plan.target_identity:
+                raise TargetChangedError()
             xid_row = gateway._one(
                 gateway._execute_rows(
                     database_connection,

@@ -9,8 +9,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from schemii.common.backends import BackendUnavailableError, registry
-from schemii.common.backends.ddl import DDLDialect, DDLSession
-from schemii.common.backends.design import SchemiiDesignContent, design_fingerprint
+from schemii.common.backends.ddl import DDLDialect, DDLSession, TransactionEvidence
+from schemii.common.backends.design import design_fingerprint
 from schemii.common.backends.errors import (
     CommitUncertainError,
     ConnectionCapacityError,
@@ -54,8 +54,7 @@ from .models import (
     MigrationExecutionStatus,
     MigrationReconciliationRequest,
 )
-from .planner import catalog_design, preserve_column_display_order
-from .review import reviewed_ddl
+from .review import require_review, reviewed_ddl, verified_design, verified_result
 from .repository import (
     BaselineRecord,
     ExecutionRecord,
@@ -201,6 +200,7 @@ class MigrationExecutionCoordinator:
             operation = TargetOperation.MIGRATION_APPLY
             binding = check_plan_target(self._connections, record, operation)
             check_assistant_target(self._connections, binding, expected, TargetOperation.AI_WRITE, sources=sources)
+            require_review(record, binding, request.review_digest)
 
             def authorize(locked: LockedConnection | None) -> None:
                 self._connections.check_operation(
@@ -330,6 +330,8 @@ class MigrationExecutionCoordinator:
                 retryable=True,
             )
         if execution.commit_outcome == "committed":
+            if execution.sync_status == "succeeded":
+                return execution
             return self._sync_committed(
                 owner_id,
                 plan or self._plan(owner_id, execution.plan_id),
@@ -466,35 +468,12 @@ class MigrationExecutionCoordinator:
                 or catalog.namespace != record.authority.namespace
             ):
                 raise TargetChangedError()
-            inspected_candidate, issues, complete = catalog_design(catalog, ddl.desired)
-            comparison = dialect.compare_ddl(ddl, inspected_candidate)
-            candidate = preserve_column_display_order(inspected_candidate, ddl.desired)
-            if (
-                not complete
-                or issues
-                or comparison.remaining_step_count
-                or comparison.blockers
-                or comparison.physical_order_mismatches
-            ):
-                raise MigrationServiceError(
-                    409,
-                    "migration_result_mismatch",
-                    "PostgreSQL did not produce the complete reviewed schema; the transaction was rolled back",
-                    details={
-                        "remainingStepCount": comparison.remaining_step_count,
-                        "issues": [
-                            item.model_dump(mode="json", by_alias=True)
-                            for item in issues
-                        ],
-                        "blockers": [
-                            item.model_dump(mode="json", by_alias=True)
-                            for item in comparison.blockers
-                        ],
-                        "physicalOrderMismatches": list(comparison.physical_order_mismatches),
-                    },
-                )
+            candidate = verified_design(ddl, catalog, dialect)
             intended.update(
                 {
+                    "executionId": execution_record.execution.id,
+                    "transactionId": execution_record.execution.transaction_id,
+                    "reviewDigest": execution_record.confirmed_review_digest,
                     "catalog": json.loads(dialect.dump_schema(catalog)),
                     "content": candidate.model_dump(mode="json"),
                     "catalogFingerprint": catalog.fingerprint,
@@ -756,7 +735,13 @@ class MigrationExecutionCoordinator:
                 str(error),
                 retryable=True,
             ) from error
-        if recovery.target_identity != execution_record.target_identity:
+        if (
+            recovery.target_identity != execution_record.target_identity
+            or (
+                plan.authority.target_identity is not None
+                and plan.authority.target_identity != recovery.target_identity
+            )
+        ):
             return self._transition_execution(
                 execution_record,
                 status="reconciliation_required",
@@ -786,16 +771,10 @@ class MigrationExecutionCoordinator:
                 error_code="migration_transaction_in_progress",
                 recover_expired=not automatic,
             ).execution
-        committed = self._transition_execution(
-            execution_record,
-            status="succeeded",
-            commit_outcome="committed",
-            sync_status="pending",
-            error_code=None,
-            error_detail=None,
-            recover_expired=not automatic,
+        return self._sync_committed(
+            owner_id, plan, execution_record, expected=expected, sources=sources,
+            recovery=recovery, recover_expired=not automatic,
         )
-        return self._sync_committed(owner_id, plan, committed, expected=expected, sources=sources)
 
     def _sync_committed(
         self,
@@ -805,34 +784,53 @@ class MigrationExecutionCoordinator:
         *,
         expected: TargetBinding | None = None,
         sources: tuple[ApprovedSource, ...] = (),
+        recovery: TransactionEvidence | None = None,
+        recover_expired: bool = False,
     ) -> MigrationExecution:
         execution = execution_record.execution
-        intended = execution_record.intended_result
-        if not intended:
+        committed = execution.commit_outcome == "committed"
+        if not committed and (recovery is None or recovery.status != "committed"):
             return self._transition_execution(
                 execution_record,
                 status="reconciliation_required",
-                commit_outcome="committed",
-                sync_status="failed",
-                error_code="migration_result_evidence_missing",
+                commit_outcome="uncertain",
+                error_code=TransactionStatusError.code,
+                recover_expired=recover_expired,
             ).execution
         try:
             binding = self._recovery_target(record)
             check_assistant_target(self._connections, binding, expected, TargetOperation.MIGRATION_REVIEW, sources=sources)
+            result = verified_result(record, execution_record, binding)
         except TARGET_ERRORS as error:
-            # The target has committed. Leave metadata sync recoverable without
-            # ever scheduling the reviewed statements again.
+            # Only an already acknowledged commit can enter sync-only recovery.
             return self._transition_execution(
+                execution_record,
+                status="succeeded" if committed else "reconciliation_required",
+                commit_outcome="committed" if committed else "uncertain",
+                sync_status="failed" if committed else None,
+                error_code=migration_target_error(error).code,
+                recover_expired=recover_expired,
+            ).execution
+        if result is None:
+            return self._transition_execution(
+                execution_record,
+                status="reconciliation_required",
+                commit_outcome="committed" if committed else "uncertain",
+                sync_status="failed" if committed else None,
+                error_code="migration_result_evidence_missing",
+                recover_expired=recover_expired,
+            ).execution
+        catalog, merged = result
+        if not committed:
+            execution_record = self._transition_execution(
                 execution_record,
                 status="succeeded",
                 commit_outcome="committed",
-                sync_status="failed",
-                error_code=migration_target_error(error).code,
-            ).execution
-        merged = SchemiiDesignContent.model_validate(intended["content"])
-        catalog = registry.dialect(
-            record.authority.live_catalog.engine, record.authority.live_catalog.version,
-        ).load_schema(json.dumps(intended["catalog"], ensure_ascii=False))
+                sync_status="pending",
+                error_code=None,
+                error_detail=None,
+                recover_expired=recover_expired,
+            )
         design = self._design(owner_id, record.plan.workspace_id)
         design_conflict = False
         if design.fingerprint != design_fingerprint(merged):

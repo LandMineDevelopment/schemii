@@ -27,6 +27,7 @@ class AssistantModelAccess:
     """One approved action, including catalog reads, Console callbacks and writes."""
 
     product = "schemoo"
+    assistant = True
 
     def __init__(self, connections, binding: TargetBinding, operations, *, check_sources=None, source_entries=None):
         self._connections = connections
@@ -260,7 +261,14 @@ class QueryPlanner:
 
     @cached_property
     def issues(self):
-        return source_issues(self.catalog.document, self.rules)
+        issues = source_issues(self.catalog.document, self.rules)
+        if self.catalog.assistant and issues:
+            # The saved baseline can name columns and keys absent from the
+            # readable projection. Preserve blocking validation and warn once.
+            blocked = any(issue.get("severity", "breaking") == "breaking" for issue in issues)
+            return [{"kind": "source_changed", "severity": "breaking" if blocked else "warning",
+                     "message": "The saved schema differs from the readable source. Review it in the model editor."}]
+        return issues
 
     @cached_property
     def preview(self):

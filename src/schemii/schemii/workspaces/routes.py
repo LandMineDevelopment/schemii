@@ -24,6 +24,7 @@ from schemii.schemii.designs.store import DesignRepository
 from schemii.schemii.migrations.service import MigrationServiceError
 
 from .models import (
+    MAX_LAYOUT_TABLES,
     SchemiiWorkspace,
     SchemiiWorkspaceCreate,
     SchemiiPostgresWorkspaceOpen,
@@ -31,6 +32,8 @@ from .models import (
     WorkspaceCatalogResponse,
     WorkspaceCreateRecord,
     WorkspaceMetadataUpdate,
+    reconcile_column_orders,
+    replace_visible,
 )
 from .store import (
     WorkspaceConflictError,
@@ -327,14 +330,13 @@ def get_workspace(
         raise _workspace_not_found(error) from error
 
 
-def _validate_layout_tables(
-    body: SchemiiWorkspaceLayoutUpdate, catalog: SchemaModel, *, full: SchemaModel | None = None,
-) -> None:
-    """Check positions and display orders against the same live tables."""
+def _layout_replacement(
+    workspace: SchemiiWorkspace, body: SchemiiWorkspaceLayoutUpdate,
+    catalog: SchemaModel, *, full: SchemaModel | None,
+) -> SchemiiWorkspaceLayoutUpdate:
+    """Validate the visible update and retain hidden entries from the guarded revision."""
     live_tables = {table.name: table for table in catalog.tables}
-    unknown_tables = sorted(
-        table.name for table in body.tables if table.name not in live_tables
-    )
+    unknown_tables = sorted(table.name for table in body.tables if table.name not in live_tables)
     if unknown_tables:
         raise ApiProblem(
             422,
@@ -343,9 +345,18 @@ def _validate_layout_tables(
             details={"tables": unknown_tables},
         )
 
-    # Partial read grants must neither authorize an incomplete saved order nor
-    # reveal the names of the columns that prevented the save.
-    counts = {t.name: len(t.columns) for t in full.tables} if full is not None else {}
+    # A position needs a visible table. Replacing its column order requires
+    # every column. An unchanged projection can round-trip as a no-op.
+    editable = set(live_tables)
+    echoes: dict[str, list[str]] = {}
+    if full is not None and body.column_orders is not None:
+        editable = {
+            table.name for table in full.tables
+            if table.namespace == catalog.namespace and table.name in live_tables
+            and len(table.columns) == len(live_tables[table.name].columns)
+        }
+        if body.column_orders and len(editable) != len(live_tables):
+            echoes = {order.name: order.columns for order in reconcile_column_orders(workspace, catalog)}
     mismatches = []
     for order in body.column_orders or ():
         table = live_tables.get(order.name)
@@ -357,15 +368,11 @@ def _validate_layout_tables(
             supplied = set(order.columns)
             missing = sorted(expected - supplied)
             unknown = sorted(supplied - expected)
-            if not missing and not unknown and counts.get(order.name, len(expected)) == len(expected):
+            if not missing and not unknown and (
+                order.name in editable or order.columns == echoes.get(order.name)
+            ):
                 continue
-        mismatches.append(
-            {
-                "table": order.name,
-                "missingColumns": missing,
-                "unknownColumns": unknown,
-            }
-        )
+        mismatches.append({"table": order.name, "missingColumns": missing, "unknownColumns": unknown})
     if mismatches:
         raise ApiProblem(
             422,
@@ -373,6 +380,17 @@ def _validate_layout_tables(
             "Custom display order must contain every live table column exactly once",
             details={"tables": mismatches},
         )
+    if full is None:
+        return body
+    positions = replace_visible(workspace.tables, body.tables, set(live_tables))
+    if len(positions) > MAX_LAYOUT_TABLES:
+        raise WorkspaceLimitError("table position", MAX_LAYOUT_TABLES)
+    orders = body.column_orders
+    if orders is not None:
+        orders = replace_visible(workspace.column_orders, orders, editable)
+        if len(orders) > MAX_LAYOUT_TABLES:
+            raise WorkspaceLimitError("column display order entry", MAX_LAYOUT_TABLES)
+    return body.model_copy(update={"tables": positions, "column_orders": orders})
 
 
 @legacy_design_router.put(
@@ -429,9 +447,9 @@ def update_workspace_layout(
                 catalog = inspect_workspace_catalog(target, namespace)
             authorize()
             _require_workspace_target(workspace, target.binding, catalog.database, catalog.namespace)
-            _validate_layout_tables(body, catalog, full=full)
+            replacement = _layout_replacement(workspace, body, catalog, full=full)
             saved = _workspaces(request).update_layout(
-                principal.user_id, workspace_id, body,
+                principal.user_id, workspace_id, replacement,
                 guard=WorkspaceLayoutGuard(
                     target=WorkspaceTarget.from_workspace(workspace),
                     check_turn=principal.check_turn if isinstance(principal, AssistantWorkspacePrincipal) else None,

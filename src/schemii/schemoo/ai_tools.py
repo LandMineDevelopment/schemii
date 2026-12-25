@@ -18,7 +18,7 @@ from fastapi import BackgroundTasks, Response
 from pydantic import Field, TypeAdapter, create_model
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.ai.conversations import Inventory
+from schemii.common.ai.inventory import Inventory, covers, granted_operations, requirements
 from schemii.common.ai.targets import check_source, check_target, fingerprint, list_namespaces
 from schemii.common.connections.operations import TargetChangedError, TargetOperation
 from schemii.common.connections.service import ProductConnectionAccess
@@ -31,6 +31,7 @@ from schemii.common.backends.console import ReportCancellation
 from schemii.common.connections.models import ConnectionId
 from schemii.common.query_executions import routes as query_routes
 from . import routes
+from .catalog import assistant_inspections
 from .models import Contract, ExploreState, ExploreUpdate, LayoutUpdate, ModelDuplicate, ModelPatch, ModelUpdate, PreviewCreate, PreviewUpdate, SelectedField
 from .service import AssistantModelAccess
 
@@ -402,7 +403,8 @@ def _inventory(services, owner, *, models=True, keys=None, cursor=None):
                 identity = fingerprint(binding)
                 if keys is None or item.id in keys:
                     connections.add({"id": item.id, "name": item.name, "database": item.database,
-                                     "revision": item.revision}, identity)
+                                     "revision": item.revision}, identity,
+                                    granted_operations(services.connections, item, binding, keys[item.id]) if keys else ())
                 if library:
                     services.connections.check_profile_operation(
                         owner, "schemoo", item, TargetOperation.MODEL_READ, expected=binding)
@@ -428,8 +430,8 @@ def inventory_evidence(services, owner, scope, keys, *, cursor=None):
 
 
 def _check_sources(metadata, owner, sources, *, cursor=None):
-    current = inventory_evidence(metadata, owner, None, sources.keys(), cursor=cursor)
-    if not sources.items() <= current.items():
+    current = inventory_evidence(metadata, owner, None, requirements(sources), cursor=cursor)
+    if not covers(current, sources):
         raise TargetChangedError()
 
 
@@ -446,6 +448,9 @@ def _source_metadata(services, owner, current_model_id, args, binding, sources):
     if isinstance(args, CatalogArguments):
         catalog = routes.inspect_model_source(_approved_services(services, binding, "catalog", sources), owner,
                                               args.connectionId, args.namespace, expected=binding)
+        for table in catalog["tables"]:
+            table["columns"] = [{key: column[key] for key in ("name", "ordinal", "dataType", "nullable")}
+                                for column in table["columns"]]
         return {key: value for key, value in catalog.items() if key not in {"workspaceId", "positions"}}
 
     check = partial(_check_sources, services, owner, sources) if sources else None
@@ -478,15 +483,12 @@ def _preview_receipt(result):
 
 COMPILED_READS = {"execute_model", "explain_model", "analyze_model", "parameter_values", "domain_values"}
 RETAINED_READS = {"get_execution", "get_activity", "get_result_page", "export_result"}
-LIVE_READS = COMPILED_READS | RETAINED_READS | {"list_namespaces", "catalog", "validate_model", "plan_model"}
 
 
-def _operations(name, binding):
+def action_operations(name, binding, *, args=None):
     if name in COMPILED_READS or name in {"catalog", "create_model", "update_model", "patch_model",
                                     "validate_model", "plan_model"}:
-        inspect = (TargetOperation.INSPECT_READABLE if binding.identity.owner_id != binding.actor_id
-                   else TargetOperation.INSPECT_CATALOG)
-        operations = (TargetOperation.MODEL_READ, inspect)
+        operations = (TargetOperation.MODEL_READ, *assistant_inspections(binding))
         return (*operations, TargetOperation.EXPLAIN) if name in {"explain_model", "analyze_model"} else operations
     if name == "list_namespaces":
         return (TargetOperation.LIST_NAMESPACES,)
@@ -503,7 +505,7 @@ def _approved_services(services, binding, name, sources=None):
         sources = MappingProxyType(dict(sources))
         metadata = SimpleNamespace(connections=services.connections, models=services.models)
         check_sources = partial(_check_sources, metadata, binding.actor_id, sources)
-    access = AssistantModelAccess(services.connections, binding, _operations(name, binding),
+    access = AssistantModelAccess(services.connections, binding, action_operations(name, binding),
                                   check_sources=check_sources, source_entries=sources)
     return SimpleNamespace(**{**vars(services), "connections": access})
 
@@ -546,9 +548,8 @@ def _resolve(services, owner, model_id, parsed):
         if not selected:
             raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
         binding = check_source(access, owner, services.models.get(owner, selected))
-    operations = _operations(name, binding)
-    if operations:
-        check_target(access, owner, binding.identity.profile_id, *operations, expected=binding)
+    operations = action_operations(name, binding)
+    check_target(access, owner, binding.identity.profile_id, *operations, expected=binding)
     return binding, read
 
 
@@ -580,7 +581,7 @@ def execute_action(services, owner, current_model_id, action, *, expected=None, 
         result = _execute(services, owner, current_model_id, parsed, binding, read, sources)
         if binding is not None and not ACTIONS[name]["mutates"] and name not in COMPILED_READS:
             check_target(services.connections.for_product("schemoo"), owner,
-                         binding.identity.profile_id, *_operations(name, binding), expected=binding)
+                         binding.identity.profile_id, *action_operations(name, binding), expected=binding)
         return result
 
 

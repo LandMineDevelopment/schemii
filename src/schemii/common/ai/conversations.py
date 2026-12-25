@@ -5,8 +5,8 @@ contains user messages, non-sensitive replies, reviewable actions and small rece
 """
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from io import StringIO
 import json
 import secrets
@@ -15,6 +15,7 @@ import time
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.limit_events import LimitEventNotice
+from schemii.common.ai.inventory import InventoryEntry, TurnInventory, covers, requirements
 from schemii.common.ai.models import AiChatCancellation
 from schemii.common.ai.pi import PiError
 from schemii.common.ai.targets import check_target, fingerprint
@@ -28,112 +29,6 @@ from schemii.common.backends.errors import ConsoleCancelledError
 def now(): return datetime.now(timezone.utc).isoformat()
 def uid(prefix): return f"{prefix}_{secrets.token_hex(16)}"
 def size(value): return len(json.dumps(value, ensure_ascii=False, default=str).encode())
-
-
-@dataclass(frozen=True)
-class InventoryEntry:
-    authority: str
-    revision: int
-    layout_revision: int | None = None
-    explore_revision: int | None = None
-
-    @classmethod
-    def from_item(cls, item, authority):
-        return cls(authority, item["revision"], item.get("layoutRevision"), item.get("exploreRevision"))
-
-
-class Inventory(list):
-    """The provider sees a JSON list. Only the server retains its evidence."""
-
-    def __init__(self):
-        super().__init__()
-        self.evidence: dict[str, InventoryEntry] = {}
-
-    def add(self, item, authority):
-        self.append(item)
-        self.evidence[item["id"]] = InventoryEntry.from_item(item, authority)
-
-
-@dataclass
-class _TurnInventory:
-    """Record only entries actually disclosed, once across all rounds and reviews."""
-
-    entries: dict[str, InventoryEntry] = field(default_factory=dict)
-    temporary: bool = False
-    deleted_model: str | None = None
-
-    def proof(self):
-        # IDs bound the next metadata read. Only a digest of the exact grants,
-        # identities and revisions survives, never a catalog or a native prompt.
-        return {"keys": list(self.entries), "temporary": self.temporary, "digest": fingerprint(self)}
-
-    @staticmethod
-    def proof_keys(record):
-        proof = record.get("sourceProof")
-        if (isinstance(proof, dict) and isinstance(proof.get("keys"), list)
-                and all(isinstance(key, str) for key in proof["keys"])
-                and isinstance(proof.get("temporary"), bool) and isinstance(proof.get("digest"), str)):
-            return proof["keys"]
-        return None  # A legacy review is not evidence of an empty selection.
-
-    @classmethod
-    def verified(cls, record, current):
-        keys = cls.proof_keys(record)
-        if keys is None or not set(keys) <= current.keys():
-            return None
-        proof = record["sourceProof"]
-        candidate = cls({key: current[key] for key in keys}, proof["temporary"])
-        return candidate if candidate.proof() == proof else None
-
-    def retain(self, key, entry):
-        if self.entries.setdefault(key, entry) != entry:
-            raise PiError("permission_changed", status=409)
-
-    def observe(self, result, *, selected=()):
-        if not isinstance(result, dict):
-            return
-        for listing in result.values():
-            if isinstance(listing, Inventory):
-                for key, entry in listing.evidence.items():
-                    self.retain(key, entry)
-                    if key not in selected:
-                        self.temporary = True
-
-    def observe_source(self, binding):
-        # Live source data and secondary models are temporary even with lists off.
-        self.temporary = True
-        authority = fingerprint(binding)
-        self.retain(binding.identity.profile_id, InventoryEntry(authority, binding.identity.revision))
-        return authority
-
-    def record_revision(self, operation, result, *, model_id=None, secondary=None):
-        # Only a successful write by this turn can advance an observed revision.
-        # Never replace other entries or unrelated revisions with a fresh list.
-        if not isinstance(result, dict):
-            return
-        if operation == "delete_model" and model_id and result.get("status") == "succeeded":
-            self.entries.pop(model_id, None)
-            self.deleted_model = model_id
-            return
-        fields = {
-            "update_model": ("revision", "revision"),
-            "patch_model": ("revision", "revision"),
-            "update_layout": ("layout_revision", "layoutRevision"),
-            "update_explore": ("explore_revision", "exploreRevision"),
-            "update_dashboard": ("revision", "dashboardRevision"),
-        }
-        key = result.get("dashboardId" if operation == "update_dashboard" else "id")
-        if secondary and (operation in fields or operation in {"get_model", "create_model", "duplicate_model"}):
-            # An independent layout/definition edit must block subsequent delivery,
-            # without turning the receipt for a committed write into a failure.
-            self.entries.setdefault(key, InventoryEntry.from_item(result, secondary))
-        if operation not in fields:
-            return
-        entry = self.entries.get(key)
-        field, receipt = fields[operation]
-        previous = getattr(entry, field, None)
-        if previous is not None and result.get(receipt) == previous + 1:
-            self.entries[key] = replace(entry, **{field: result[receipt]})
 
 
 class Conversations:
@@ -305,15 +200,15 @@ class Conversations:
                 return check
             except Exception as error:
                 raise PiError("permission_changed", status=409) from error
-        current = self._current_inventory(owner, state["scope"], expected.keys())
-        if not expected.items() <= current.items():
+        current = self._current_inventory(owner, state["scope"], requirements(expected))
+        if not covers(current, expected):
             raise PiError("permission_changed", status=409)
 
-    def _observe_model_source(self, owner, inventory, binding, model_id):
+    def _observe_model_source(self, owner, inventory, binding, model_id, operations=()):
         # An explicit model can first appear in a proposed action. The target
         # digest alone cannot distinguish revisions or peers on one profile.
         with self.lock:
-            authority = inventory.observe_source(binding)
+            authority = inventory.observe_source(binding, operations)
         if model_id and model_id not in inventory.entries:
             model = self.services.models.get(owner, model_id)
             with self.lock:
@@ -326,10 +221,10 @@ class Conversations:
         # after the store transaction, including for cleanup after access loss.
         receipts = value["activity"]
         if current is None:
-            keys = {key for item in receipts for key in _TurnInventory.proof_keys(item) or ()}
+            keys = requirements(records=receipts)
             current = self._current_inventory(owner, scope, keys)
         for item in receipts:
-            verified = _TurnInventory.verified(item, current)
+            verified = TurnInventory.verified(item, current)
             item.pop("sourceProof", None)
             if not verified:
                 for key in item.keys() - {"id", "operation", "status", "createdAt", self.subject_key}:
@@ -352,7 +247,6 @@ class Conversations:
             targets = set(state["targets"]) if value["stream"] else set()
             stream_inventory = dict(state["inventory"].entries) if value["stream"] else {}
             retained = []
-            keys = set(stream_inventory)
             cached_progress=self.transient.get((owner,chat_id,"progress"))
             value["progress"] = deepcopy(state.get("progress")) if state else (
                 json.loads(cached_progress[1]) if cached_progress else None)
@@ -361,18 +255,16 @@ class Conversations:
                 if cached:
                     text, bindings, inventory, _ = cached[1]
                     retained.append((message, text, bindings, inventory))
-                    keys.update(inventory)
         scoped = self._scope(owner, value[self.subject_key], scope)
         pending = value["pending"]
         if pending:
-            keys.update(_TurnInventory.proof_keys(pending) or ())
             try:
                 digests, _ = self._review_targets(owner, value, scoped, pending["actions"])
                 reviewed = digests == pending.get("targetDigests")
             except Exception:
                 reviewed = False
-        for item in value["activity"]:
-            keys.update(_TurnInventory.proof_keys(item) or ())
+        keys = requirements(stream_inventory, *(entry[3] for entry in retained),
+                            records=[*value["activity"], pending or {}])
         # Individual target checks may wait. Finish with the joint decision,
         # without another metadata lookup between that decision and disclosure.
         denied = set()
@@ -382,13 +274,13 @@ class Conversations:
             except ApiProblem:
                 denied.add(binding)
         current = self._current_inventory(owner, scope, keys)
-        if targets & denied or not stream_inventory.items() <= current.items():
+        if targets & denied or not covers(current, stream_inventory):
             value["stream"] = ""
         for message, text, bindings, inventory in retained:
-            if not bindings & denied and inventory.items() <= current.items():
+            if not bindings & denied and covers(current, inventory):
                 message["text"] = text
         if pending:
-            if not reviewed or not _TurnInventory.verified(pending, current):
+            if not reviewed or not TurnInventory.verified(pending, current):
                 value["pending"] = {"id": pending["id"], "createdAt": pending["createdAt"], "actions": [],
                     "summary": "Source access or content changed. Cancel this review and request a new proposal."}
             else:
@@ -401,7 +293,7 @@ class Conversations:
 
     def _start_progress(self, owner, chat_id, turn_id, scope, reviewed, prior=()):
         self.active[owner,chat_id]={"turnId":turn_id,"scope":scope,"reviewed":reviewed,
-            "inventory":_TurnInventory(),
+            "inventory":TurnInventory(),
             "targets":set(reviewed).union(prior) - {None}, "stream":StringIO(), "progress":{
             "turnId":turn_id,"startedAt":now(),"state":"working","stages":[]}}
         self.transient.pop((owner,chat_id,"progress"),None)
@@ -462,7 +354,7 @@ class Conversations:
             with self.lock:
                 state = self.active[owner, value["id"]]
                 targets = frozenset(state["targets"])
-                inventory = state["inventory"].entries
+                inventory = dict(state["inventory"].entries)
                 length = len(text.encode()) + size(inventory)
                 self.transient[owner,value["id"],message["id"]]=(time.monotonic(), (text, targets, inventory, length))
                 self._prune_transient(added=True)
@@ -585,7 +477,7 @@ class Conversations:
             if not pending or pending["id"] != body["pendingId"]:
                 raise ApiProblem(409,"ai_approval_stale","This approval is no longer pending.")
             if body["approved"]:
-                if _TurnInventory.proof_keys(pending) is None:
+                if not TurnInventory.verified(pending, self._current_inventory(owner, scope, requirements(records=[pending]))):
                     raise ApiProblem(409, "ai_approval_stale", "Source evidence is unavailable. Request a fresh proposal.")
                 evidence, reviewed = self._review_targets(owner, previous, scoped, pending["actions"])
                 if evidence != pending.get("targetDigests"):
@@ -614,23 +506,31 @@ class Conversations:
         return self._activity(owner, scope, value), actions, not body["approved"]
 
     def _authorized(self, owner, chat_id, turn_id):
-        with self.lock:
-            state = self.active.get((owner,chat_id),{})
-            if state.get("turnId") != turn_id: return False
-            try:
+        try:
+            with self.lock:
+                state = self.active.get((owner, chat_id))
+                if not state or state["turnId"] != turn_id:
+                    return False
                 self._require_product_access(owner)
                 scoped = None
                 if hasattr(self.adapter, "authorize"):
-                    scoped = self._scope(owner, self.store.subject(owner, chat_id), state.get("scope"))
+                    scoped = self._scope(owner, self.store.subject(owner, chat_id), state["scope"])
                 self._check_delivery(owner, scoped, state["targets"])
-            except Exception:
-                return False
-            return True
+            # Finish with a joint decision on the exact original authority,
+            # including each tool's additional operations after provider waits.
+            if check := state.get("report_check"):
+                check()
+            else:
+                self._require_inventory(owner, state)
+            with self.lock:
+                return self.active.get((owner, chat_id)) is state
+        except Exception:
+            return False
 
     def _turn_chat(self, owner, chat_id, turn_id):
         """Under self.lock, get the chat and fresh resource decision for one step."""
         state = self.active.get((owner, chat_id))
-        if not state or state["turnId"] != turn_id:
+        if state is None or state["turnId"] != turn_id:
             raise PiError("permission_changed")
         self._require_product_access(owner)
         chat = self.store.get(owner, chat_id)
@@ -654,7 +554,8 @@ class Conversations:
                 if mode == "disabled" or mode == "ask" and not approved:
                     results.append({"operation":operation,"error":"permission_denied","requiredPermission":operation,"message":f"Enable {self.adapter.ACTIONS[operation]['label']} in Assistant settings, using Ask or Automatic. No action was taken."}); continue
                 self._progress(state, "tools", f"{self.adapter.ACTIONS[operation]['label']} · {index+1}/{len(actions)}")
-            report_check = self._require_inventory(owner, state, report=scoped)
+            if scoped is None:
+                self._require_inventory(owner, state)
             with self.lock:
                 if self.active.get((owner, chat_id)) is not state:
                     raise PiError("cancelled")
@@ -679,8 +580,11 @@ class Conversations:
                     with self.lock:
                         state["targets"].add(binding)
                         self._check_delivery(owner, scoped, state["targets"])
-                        if scoped is not None and operation in self.adapter.LIVE_READS:
-                            inventory.temporary = True
+                        operations = self.adapter.action_operations(operation, binding, args=action["args"])
+                        if scoped is not None:
+                            inventory.require(scoped.dashboard.id,
+                                InventoryEntry(fingerprint(scoped.version), scoped.dashboard.revision), operations)
+                            inventory.temporary |= operation in self.adapter.LIVE_READS
                     if self.product == "schemoo":
                         if operation in self.adapter.RETAINED_READS:
                             # A different chat can consume a lease. Its destination alone
@@ -693,13 +597,10 @@ class Conversations:
                         selected = chat[self.subject_key]
                         explicit = action["args"].get("modelId")
                         model_id = explicit or selected
-                        if (binding != state["reviewed"][0] or model_id != selected
-                                or operation in self.adapter.LIVE_READS
-                                or selected and operation in {"create_model", "duplicate_model"}):
-                            secondary = self._observe_model_source(owner, inventory, binding, explicit)
+                        secondary = self._observe_model_source(owner, inventory, binding, explicit, operations)
                 # Action resolution can itself wait on metadata. Finish the
                 # admission with one current decision for every contributor.
-                self._require_inventory(owner, state)
+                report_check = self._require_inventory(owner, state, report=scoped)
                 with self.lock:
                     if self.active.get((owner, chat_id)) is not state:
                         raise PiError("cancelled")
@@ -806,20 +707,9 @@ class Conversations:
         with self.lock:
             turn = self.active.get((owner, chat_id))
 
-        def query_authorized():
-            if not self._authorized(owner, chat_id, turn_id):
-                return False
-            # The gateway checks this again after connection and statement
-            # waits. Do not hold the conversation lock during the joint read.
-            try:
-                if self.product == "schemoo":
-                    self._require_inventory(owner, turn)
-                elif check := turn.get("report_check"):
-                    check()
-            except Exception:
-                return False
-            return self.active.get((owner, chat_id)) is turn
-
+        if turn is None or turn["turnId"] != turn_id:
+            return
+        query_authorized = partial(self._authorized, owner, chat_id, turn_id)
         state = "failed"
         try:
             try:
@@ -834,10 +724,10 @@ class Conversations:
                 # after Console returns. A provider failure alone must not
                 # invalidate a read whose own contributors are still current.
                 reads = turn["joined"]
-                keys = {key for entries in reads.values() for key in entries}
+                keys = requirements(*reads.values())
                 current = self._current_inventory(owner, turn["scope"], keys)
                 for execution_id, entries in reads.items():
-                    if not entries.items() <= current.items():
+                    if not covers(current, entries):
                         self.services.console.retire_read_target(owner, execution_id)
         finally:
             # No storage access here: a failed terminal write must keep its
@@ -878,8 +768,8 @@ class Conversations:
                     self._prune_transient()
                     cached=self.continuations.pop((owner,chat_id),None)
                 review = state["review"]
-                current = self._current_inventory(owner, state["scope"], _TurnInventory.proof_keys(review) or ())
-                inventory = _TurnInventory.verified(review, current)
+                current = self._current_inventory(owner, state["scope"], requirements(records=[review]))
+                inventory = TurnInventory.verified(review, current)
                 if inventory is None:
                     raise PiError("permission_changed", status=409)
                 state["inventory"] = inventory
@@ -969,14 +859,7 @@ class Conversations:
                     summary += " These are server receipts for the reviewed batch; do not repeat completed actions. Earlier transient results were discarded. Rerun reads if needed and tell the user data may have changed."
                     if rejected: summary += " The user declined this batch. Do not retry without a new user request."
                     messages.append({"role":"user","content":summary+" Answer the user's original question; fetch result pages if needed.","timestamp":int(time.time()*1000)})
-            def provider_authorized():
-                # Pi calls this again after its own queue and credential waits.
-                if not self._authorized(owner, chat_id, turn_id):
-                    return False
-                self._require_inventory(owner, state)
-                with self.lock:
-                    return self.active.get((owner, chat_id)) is state
-
+            provider_authorized = partial(self._authorized, owner, chat_id, turn_id)
             started=time.monotonic()
             # Reserve a tools-disabled synthesis round, as Schemii does. Reaching
             # the action budget must not hide the result of already completed work.
@@ -1053,7 +936,8 @@ class Conversations:
                                     for action, binding in zip(actions, bindings[1:]):
                                         explicit = action["args"].get("modelId")
                                         if binding and (binding != bindings[0] or explicit and explicit != current[self.subject_key]):
-                                            self._observe_model_source(owner, state["inventory"], binding, explicit)
+                                            self._observe_model_source(owner, state["inventory"], binding, explicit,
+                                                self.adapter.action_operations(action["operation"], binding))
                                 self._require_inventory(owner, state)
                                 review_id = uid("approval")
                                 proof = state["inventory"].proof()

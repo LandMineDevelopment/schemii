@@ -583,6 +583,7 @@ class MigrationService:
             connection_owner_id=binding.identity.owner_id,
             connection_revision=connection_revision,
             target_binding=binding,
+            target_identity=ddl.target_identity,
             database=workspace.database,
             namespace=workspace.namespace,
             required_empty_tables=ddl.required_empty_tables,

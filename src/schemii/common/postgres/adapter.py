@@ -150,6 +150,8 @@ class PostgresSession(ConsoleSession, PostgresDDL):
 
     def inspect_catalog(self) -> SchemaModel:
         binding = self._scope.require(Op.INSPECT_CATALOG, Op.MIGRATION_REVIEW)
+        if self._scope.operation is Op.MIGRATION_REVIEW:
+            return self._inspect_ddl_catalog(binding)
         native = self._gateway.introspect(self._target, self._namespace)
         schema = normalize(native, identity=binding.identity)
         self._scope.recheck()

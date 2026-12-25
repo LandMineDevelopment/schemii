@@ -79,8 +79,8 @@ class OperationScope:
     )
     deadline: float | None = None
     cancel: ReadCancellation | None = field(default=None, repr=False)
-    commit_guard: Callable[[], AbstractContextManager[object]] = field(
-        default=nullcontext, repr=False
+    commit_guard: Callable[[], AbstractContextManager[Callable[[], None] | None]] = (
+        field(default=nullcontext, repr=False)
     )
     permissions: TargetPermissions = TargetPermissions()
     _closed: Event = field(default_factory=Event, repr=False, init=False)

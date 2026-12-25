@@ -42,6 +42,14 @@ class ModelCatalog:
     document: dict
     columns: dict[str, dict[str, SchemaColumn]]
     dialect: AnalyticsDialect
+    assistant: bool = False
+
+
+def assistant_inspections(binding):
+    """Private AI access needs the original catalog grant and a readable projection."""
+    if binding.identity.owner_id == binding.actor_id:
+        return (TargetOperation.INSPECT_CATALOG, TargetOperation.INSPECT_READABLE)
+    return (TargetOperation.INSPECT_READABLE,)
 
 
 class ModelCatalogs:
@@ -59,10 +67,11 @@ class ModelCatalogs:
         binding = access.check_operation(owner, connection_id, read, expected=expected)
         if expected_profile is not None and access.get(owner, connection_id) != expected_profile:
             raise ApiProblem(409, "model_source_changed", "The database connection changed. Reload its source.")
-        managed = binding.identity.owner_id != owner
-        inspect = TargetOperation.INSPECT_READABLE if managed else TargetOperation.INSPECT_CATALOG
+        assistant = getattr(access, "assistant", False)
+        restricted = assistant or binding.identity.owner_id != owner
+        inspect = TargetOperation.INSPECT_READABLE if restricted else TargetOperation.INSPECT_CATALOG
         key = (binding, namespace)
-        if not managed and not fresh and expected_profile is None:
+        if not restricted and not fresh and expected_profile is None:
             with self._lock:
                 cached = self._cache.get(key)
                 if cached and monotonic() - cached[0] < self.refresh_seconds:
@@ -84,7 +93,7 @@ class ModelCatalogs:
             if not isinstance(dialect, AnalyticsDialect):
                 raise ApiProblem(403, "model_source_forbidden", "This source does not support models.")
             with target.adapter.session(namespace) as session:
-                if managed:
+                if restricted:
                     readable = session.inspect_readable()
                     live = readable.schema
                     projected = readable.visible()
@@ -129,10 +138,10 @@ class ModelCatalogs:
                   "tables": tables, "relationships": relationships,
                   "notice": f"Live schema · {omitted} composite or cross-schema relationships omitted. Model saves never change the database.",
                   "positions": []}
-        result = ModelCatalog(document, columns, dialect)
+        result = ModelCatalog(document, columns, dialect, assistant)
         access.check_operation(owner, connection_id, inspect, expected=binding)
         check_read()
-        if not managed:
+        if not restricted:
             with self._lock:
                 if expected_profile is not None:
                     # A subsequent editor preview must not reuse known-stale metadata.

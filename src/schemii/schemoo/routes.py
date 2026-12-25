@@ -130,8 +130,10 @@ def get_catalog(request: Request, connection_id: ConnectionId,
 def inspect_model_source(services, owner, connection_id, namespace, *, expected: TargetBinding | None = None):
     access = model_access(services)
     binding = access.check_operation(owner, connection_id, TargetOperation.MODEL_READ, expected=expected)
-    catalog = initial_positions(services, owner, services.model_catalogs.get(
-        services, owner, connection_id, namespace, fresh=True, expected=binding).document)
+    catalog = services.model_catalogs.get(
+        services, owner, connection_id, namespace, fresh=True, expected=binding).document
+    if not assistant_access(services):
+        initial_positions(services, owner, catalog)
     access.check_operation(owner, connection_id, TargetOperation.MODEL_READ, expected=binding)
     return {**catalog, "sourceToken": source_token(binding, namespace, catalog)}
 

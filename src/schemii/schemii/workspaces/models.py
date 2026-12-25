@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, TypeVar
 
 from pydantic import Field, field_validator, model_validator
 
@@ -16,6 +16,7 @@ from schemii.common.connections.models import ConnectionId, DatabaseName
 WorkspaceIdentifier = Annotated[DatabaseName, Field(max_length=63)]
 WorkspaceName = Annotated[str, Field(min_length=1, max_length=128)]
 Coordinate = Annotated[float, Field(strict=True, ge=-1_000_000, le=1_000_000)]
+MAX_LAYOUT_TABLES = 10_000
 
 
 class TablePosition(ApiModel):
@@ -126,10 +127,10 @@ class SchemiiWorkspaceLayoutUpdate(ApiModel):
 
     expected_revision: Annotated[int, Field(strict=True, ge=1)]
     expected_connection_revision: Annotated[int, Field(strict=True, ge=1)]
-    tables: list[TablePosition] = Field(max_length=10_000)
+    tables: list[TablePosition] = Field(max_length=MAX_LAYOUT_TABLES)
     column_orders: list[TableColumnDisplayOrder] | None = Field(
         default=None,
-        max_length=10_000,
+        max_length=MAX_LAYOUT_TABLES,
     )
 
     @model_validator(mode="after")
@@ -193,7 +194,7 @@ class SchemiiWorkspace(ApiModel):
         """Pair the live diagram with saved positions for the authorized schema."""
         live_tables = {table.name for table in catalog.tables}
         positions = [item for item in self.tables if item.name in live_tables]
-        updates: dict[str, object] = {"column_orders": _reconcile_column_orders(self, catalog)}
+        updates: dict[str, object] = {"column_orders": reconcile_column_orders(self, catalog)}
         if readable_only:
             # Hidden names can also occur in saved layout and import history.
             updates.update(tables=positions, import_summary=None)
@@ -208,7 +209,23 @@ class WorkspaceCatalogResponse(ApiModel):
     positions: list[TablePosition]
 
 
-def _reconcile_column_orders(
+_Entry = TypeVar("_Entry", TablePosition, TableColumnDisplayOrder)
+
+
+def replace_visible(saved: list[_Entry], submitted: list[_Entry], editable: set[str]) -> list[_Entry]:
+    """Replace editable slots in request order, retaining inaccessible preferences."""
+    replacements = iter(item for item in submitted if item.name in editable)
+    merged: list[_Entry] = []
+    for item in saved:
+        if item.name not in editable:
+            merged.append(item)
+        elif (replacement := next(replacements, None)) is not None:
+            merged.append(replacement)
+    merged.extend(replacements)
+    return merged
+
+
+def reconcile_column_orders(
     workspace: SchemiiWorkspace,
     catalog: SchemaModel,
 ) -> list[TableColumnDisplayOrder]:

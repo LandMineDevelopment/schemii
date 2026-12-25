@@ -329,7 +329,7 @@ class InMemoryConsoleRepository:
                             "revision": record.transaction.revision + 1,
                             "status": "expired",
                             "updated_at": now,
-                            "expires_at": now,
+                            "expires_at": min(now, record.maximum_expires_at),
                         }
                     ),
                 )
@@ -509,7 +509,7 @@ class InMemoryConsoleRepository:
                         "revision": record.transaction.revision + 1,
                         "status": terminal_status,
                         "updated_at": now,
-                        "expires_at": now,
+                        "expires_at": min(now, record.maximum_expires_at),
                     }
                 ),
             )
@@ -546,7 +546,7 @@ class InMemoryConsoleRepository:
                         "revision": record.transaction.revision + 1,
                         "status": "expired",
                         "updated_at": now,
-                        "expires_at": now,
+                        "expires_at": min(now, record.maximum_expires_at),
                     }
                 ),
             )
@@ -1153,7 +1153,7 @@ class PostgresConsoleRepository:
                     """
                     UPDATE schemii.console_transactions
                     SET status = %s, revision = revision + 1,
-                        updated_at = %s, expires_at = %s
+                        updated_at = %s, expires_at = LEAST(%s, maximum_expires_at)
                     WHERE owner_id = %s AND id = %s AND revision = %s
                     RETURNING *
                     """,
@@ -1197,7 +1197,7 @@ class PostgresConsoleRepository:
                     """
                     UPDATE schemii.console_transactions
                     SET status = 'expired', revision = revision + 1,
-                        updated_at = %s, expires_at = %s
+                        updated_at = %s, expires_at = LEAST(%s, maximum_expires_at)
                     WHERE owner_id = %s AND id = %s
                     RETURNING *
                     """,

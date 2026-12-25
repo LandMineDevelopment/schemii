@@ -263,8 +263,13 @@ class ConnectionService:
         self, actor_id: str, connection_id: str, operation: TargetOperation,
         *, deadline: float | None = None, cancel: ReadCancellation | None = None,
     ) -> TargetBinding:
-        """Grant validation includes the provider's live resource probe."""
-        with ProductConnectionAccess(self, "admin").use_operation(
+        """Grant saved metadata without resolving credentials. Files also need a live probe."""
+        access = ProductConnectionAccess(self, "admin")
+        if operation is TargetOperation.ASSIGN_ROLE and not is_file_id(connection_id):
+            return access.check_operation(
+                actor_id, connection_id, operation, deadline=deadline, cancel=cancel,
+            )
+        with access.use_operation(
             actor_id, connection_id, operation, deadline=deadline, cancel=cancel,
         ) as use:
             if operation is TargetOperation.ASSIGN_ROLE:
@@ -424,6 +429,7 @@ class ProductConnectionAccess:
         if self.product == "admin":
             self._connections._require_admin(actor_id)
             profile = self._connections.get(SCHEMII_CONNECTION_OWNER_ID, connection_id)
+            self._connections._require_admin(actor_id)
             if profile.id != connection_id or profile.owner_id != SCHEMII_CONNECTION_OWNER_ID:
                 raise ConnectionNotFoundError("Connection was not found")
             return profile

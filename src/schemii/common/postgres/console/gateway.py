@@ -24,6 +24,10 @@ from .incremental import console_errors, execute_console_statements, result_colu
 from .lease import RetainedLease
 
 
+class _UnexpectedOffset(QueryError):
+    """Rejected before consuming or opening a portal, safe to keep paging."""
+
+
 @dataclass(slots=True)
 class _ReadCursor:
     cursor: Any | None
@@ -79,7 +83,7 @@ class Portals:
                 continue
 
             statement_progress(index)
-            with console_errors(index, check):
+            with console_errors(index, check, statement=statement):
                 check()
                 cursor = self._open_cursor(statement, index)
                 description = tuple(cursor.description or ())
@@ -120,7 +124,7 @@ class Portals:
         reader = self.readers.get(index)
         if reader is None or offset < 0 or size < 1:
             raise QueryError()
-        with console_errors(index, check):
+        with console_errors(index, check, statement=reader.statement):
             return self._fetch_forward(
                 reader, statement_index=index, offset=offset, page_size=size, export=export, check=check,
             )
@@ -141,7 +145,7 @@ class Portals:
         if reader.statement is None:
             return reader.rows[offset : offset + page_size]
         if offset != position:
-            raise QueryError()
+            raise _UnexpectedOffset()
         if cursor is None:
             if not export:
                 # Only export may open a second portal. Never replay a lost page.
@@ -245,6 +249,12 @@ class RetainedRead(RetainedLease):
                 )
                 check()
                 return rows
+        except _UnexpectedOffset:
+            # A second export cannot rewind this portal. Its refusal leaves
+            # the independent UI cursor intact unless a stop raced the request.
+            if self._cancelled.is_set():
+                self.close()
+            raise
         except BaseException:
             # A partially consumed cursor must never be retried or exposed.
             self.close()
