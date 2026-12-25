@@ -1,23 +1,20 @@
-"""Turn-scoped cancellation of in-use PostgreSQL connections, shared by products.
-
-Scopes retain no query data and do not cancel by backend PID: a retained result
-connection is registered only while executing/fetching for this exact turn.
-"""
+"""Turn-scoped cancellation. Only the provider touches a native connection."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
 import threading
 from collections.abc import Callable, Iterator
-from typing import Any
+
+from schemii.common.backends.errors import ConsoleCancelledError
 
 _current: ContextVar["_Scope | None"] = ContextVar("query_cancellation", default=None)
 _log = logging.getLogger(__name__)
 
 
 class _Registration:
-    def __init__(self, connection: Any) -> None:
-        self.connection = connection
+    def __init__(self, cancel: Callable[[], None]) -> None:
+        self.signal: Callable[[], None] | None = cancel
         self.lock = threading.Lock()
 
     def cancel(self) -> None:
@@ -25,20 +22,16 @@ class _Registration:
         # connection can be used by another turn. Never hold the registry lock
         # during network I/O.
         with self.lock:
-            if self.connection is None:
+            if self.signal is None:
                 return
             try:
-                cancel_safe = getattr(self.connection, "cancel_safe", None)
-                if callable(cancel_safe):
-                    cancel_safe(timeout=1.0)
-                else:
-                    self.connection.cancel()
+                self.signal()
             except Exception:
-                _log.warning("PostgreSQL query cancellation signal failed")
+                _log.warning("Query cancellation signal failed")
 
     def detach(self) -> None:
         with self.lock:
-            self.connection = None
+            self.signal = None
 
 
 class _Scope:
@@ -51,11 +44,7 @@ class _Scope:
 
     def check(self) -> None:
         if self.stopped.is_set() or not self.authorized():
-            # Import lazily: the PostgreSQL package exposes gateway classes,
-            # which themselves consume this product-neutral scope.
-            from schemii.common.postgres.errors import PostgresConsoleCancelledError
-
-            raise PostgresConsoleCancelledError()
+            raise ConsoleCancelledError()
 
     def cancel(self) -> None:
         self.stopped.set()
@@ -104,24 +93,21 @@ def check_query_authority() -> None:
 
 
 @contextmanager
-def cancellable_connection(connection: Any) -> Iterator[None]:
+def cancellable_query(cancel: Callable[[], None]) -> Iterator[None]:
     scope = _current.get()
     if scope is None:
         yield
         return
     scope.check()
-    registration = _Registration(connection)
+    registration = _Registration(cancel)
     with scope.lock:
         scope.registrations.add(registration)
     try:
         # Stop can precede registration (or connection acquisition).
         scope.check()
-        try:
-            yield
-        except Exception:
-            scope.check()
-            raise
-        scope.check()
+        # Only the provider knows whether COMMIT was dispatched. A late stop
+        # cannot overwrite either an acknowledgement or an uncertain outcome.
+        yield
     finally:
         registration.detach()
         with scope.lock:

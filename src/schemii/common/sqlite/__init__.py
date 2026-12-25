@@ -1,1 +1,1 @@
-"""Internal storage for operator-managed SQLite snapshots. No registered backend."""
+"""SQLite adapter for operator-managed snapshots and writable copies."""

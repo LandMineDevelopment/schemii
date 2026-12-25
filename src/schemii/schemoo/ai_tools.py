@@ -18,7 +18,7 @@ from fastapi import BackgroundTasks, Response
 from pydantic import Field, TypeAdapter, create_model
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.ai.conversations import Inventory
+from schemii.common.ai.inventory import Inventory, covers, granted_operations, requirements
 from schemii.common.ai.targets import check_source, check_target, fingerprint, list_namespaces
 from schemii.common.connections.operations import TargetChangedError, TargetOperation
 from schemii.common.connections.service import ProductConnectionAccess
@@ -27,12 +27,14 @@ from schemii.common.ai.tool_schema import provider_schema
 from schemii.common.ai.results import bounded_page as _bounded_page
 from schemii.common.connections import routes as connection_routes
 from schemii.common.metadata.models import Principal
-from schemii.common.postgres.console.models import ReportCancellation
+from schemii.common.backends.console import ReportCancellation
+from schemii.common.connections.models import ConnectionId
 from schemii.common.query_executions import routes as query_routes
 from . import routes
+from .catalog import assistant_inspections
 from .models import Contract, ExploreState, ExploreUpdate, LayoutUpdate, ModelDuplicate, ModelPatch, ModelUpdate, PreviewCreate, PreviewUpdate, SelectedField
 from .service import AssistantModelAccess
-
+from .store import ModelConflictError
 
 SYSTEM_PROMPT = """You are Schemoo's semantic modeling assistant. Help the user build,
 inspect, repair and explore semantic models with clear explanations and evidence.
@@ -94,8 +96,8 @@ Both columns must have compatible types without casts and report filters require
 both columns exposed. allowNull includes NULLs in the left column only.
 Example: {"table":"orders","column":"delivered_at","operator":"gt","compareColumn":"promised_at"}.
 Cross-source and calculated-output comparisons are unsupported.
-Schema baseline copies are omitted from assistant model reads: use catalog for
-physical columns, types and foreign-key definitions when needed. Layout and
+Model reads omit schema baselines and generated field lists. Use catalog for
+readable columns. Change restricted fields only with patch_model. Layout and
 exploration have separate layoutRevision and exploreRevision values, which their
 save operations use as expectedRevision. Named saved previews are reusable test
 configurations: their output order, measures, filters and parameter values are
@@ -126,7 +128,7 @@ actions need preceding receipts, so use another tool round to obtain fresh IDs o
 revisions. Do not repeat completed actions after approval or a failed later step.
 
 Semantic models are saved metadata; their rules, layout and aliases never create
-or modify PostgreSQL tables. There are no raw SQL, schema-write, filesystem or
+or modify database tables. There are no raw SQL, schema-write, filesystem or
 shell tools. Query planning compiles saved model rules and exploration inputs;
 execution cannot replace those rules. Preserve exposed-field restrictions and
 repair source drift explicitly without inventing a replacement catalog contract.
@@ -152,10 +154,9 @@ Enabled alias/relationship paths must remain acyclic. Use distinct occurrences
 of a physical table when separate roles require them; do not assume disabling
 every cycle edge implements the user's intended model.
 
-For a PostgreSQL daterange column, use operator=range_contains_date to test whether
+For a date range column, use operator=range_contains_date to test whether
 the range contains a date. Bind a date input with defaultValue=today for a dynamic
-as-of filter, or supply a YYYY-MM-DD literal. This generates column @> DATE value;
-it does not create columns or indexes. Inspect the live catalog first. Do not
+as-of filter, or supply a YYYY-MM-DD literal. Inspect the live catalog first. Do not
 silently replace paired date predicates unless the range's bounds and null
 semantics are known to match. Keep the existing scope kind and rowBehavior.
 Text contains is a separate operator and must not be used for date ranges.
@@ -189,7 +190,7 @@ Do not embed returned row collections into model metadata, pending action payloa
 or durable prose. Result values and answers derived from them remain temporary.
 Value browsing reads the physical source and does not prove unpublished draft
 scopes were enforced. Schemoo's private semantic rules are modeling behavior;
-PostgreSQL permissions remain authoritative for database access.
+Database permissions remain authoritative.
 """
 
 
@@ -199,7 +200,7 @@ class ModelReference(Contract):
 
 
 class ConnectionArguments(Contract):
-    connectionId: str = Field(strict=True, pattern=r"^pg_[0-9a-f]{32}$")
+    connectionId: ConnectionId
 
 
 class CatalogArguments(ConnectionArguments):
@@ -284,7 +285,7 @@ ACTIONS = {
     "update_layout": _descriptor("Save model layout", "/models/{model_id}/layout", "PUT", mutates=True,
         description="Save positions using the model's layoutRevision as expectedRevision."),
     "update_explore": _descriptor("Save exploration", "/models/{model_id}/explore", "PUT", mutates=True,
-        description="Save exploration using the model's exploreRevision as expectedRevision."),
+        description="Use exploreRevision as expectedRevision. Omit unchanged settings. An empty fields list clears outputs."),
     "list_previews": _descriptor("List saved previews", "/models/{model_id}/previews", "GET", group="Previews",
         description="Read this model's named test configurations and their own revisions. Includes exploration inputs, never query result rows."),
     "create_preview": _descriptor("Save a named preview", "/models/{model_id}/previews", "POST", group="Previews", mutates=True,
@@ -292,7 +293,7 @@ ACTIONS = {
     "update_preview": _descriptor("Update a saved preview", "/models/{model_id}/previews/{preview_id}", "PUT", group="Previews", mutates=True,
         description="Rename or replace one saved test configuration using its own current preview revision as expectedRevision, not the model revision."),
     "delete_preview": _descriptor("Delete a saved preview", "/models/{model_id}/previews/{preview_id}", "DELETE", group="Previews", mutates=True,
-        description="Delete one saved test using its own current revision. Does not delete the model or change PostgreSQL data."),
+        description="Delete one saved test using its own current revision. Does not delete the model or change source data."),
     "validate_model": _descriptor("Validate model rules", "/models/{model_id}/validate", "POST",
         description="Validate the supplied definition and explore configuration. Include the user's chosen root, output fields, aggregates, and limit in explore. If no outputs were chosen, ask first; never fill them from catalog or exposed fields."),
     "plan_model": _descriptor("Plan model query", "/models/{model_id}/plan", "POST",
@@ -363,15 +364,15 @@ def _action_schema():
 
 def tool_definitions():
     return [{"name": "schemoo_actions",
-             "description": "Use the existing Schemoo API through typed actions. Actions execute in order, each under its own permission. Independent actions may share a batch; dependent mutations need the preceding receipt's actual revision. Model writes update semantic metadata, never PostgreSQL schema. Query actions use saved rules, never raw SQL. Use existing object IDs; omit consoleId to allocate it on the server.",
+             "description": "Use the existing Schemoo API through typed actions. Actions execute in order, each under its own permission. Independent actions may share a batch; dependent mutations need the preceding receipt's actual revision. Model writes update semantic metadata, never the source schema. Query actions use saved rules, never raw SQL. Use existing object IDs; omit consoleId to allocate it on the server.",
              "parameters": deepcopy(_action_schema())}]
 
 
 def validate_action(action):
     """Reject invented operations, extra fields and invalid product payloads."""
     parsed = _ACTION.validate_python(action)
-    if parsed.operation == "create_model":
-        # The source contract distinguishes omitted evidence from an explicit null or empty value.
+    if parsed.operation in {"create_model", "update_explore"}:
+        # Keep omission distinct from an explicit clear through approval and replay.
         return parsed.model_dump(mode="json", by_alias=True, exclude_unset=True)
     return parsed.model_dump(mode="json", by_alias=True, exclude_none=True)
 
@@ -403,7 +404,8 @@ def _inventory(services, owner, *, models=True, keys=None, cursor=None):
                 identity = fingerprint(binding)
                 if keys is None or item.id in keys:
                     connections.add({"id": item.id, "name": item.name, "database": item.database,
-                                     "revision": item.revision}, identity)
+                                     "revision": item.revision}, identity,
+                                    granted_operations(services.connections, item, binding, keys[item.id]) if keys else ())
                 if library:
                     services.connections.check_profile_operation(
                         owner, "schemoo", item, TargetOperation.MODEL_READ, expected=binding)
@@ -429,8 +431,8 @@ def inventory_evidence(services, owner, scope, keys, *, cursor=None):
 
 
 def _check_sources(metadata, owner, sources, *, cursor=None):
-    current = inventory_evidence(metadata, owner, None, sources.keys(), cursor=cursor)
-    if not sources.items() <= current.items():
+    current = inventory_evidence(metadata, owner, None, requirements(sources), cursor=cursor)
+    if not covers(current, sources):
         raise TargetChangedError()
 
 
@@ -447,6 +449,9 @@ def _source_metadata(services, owner, current_model_id, args, binding, sources):
     if isinstance(args, CatalogArguments):
         catalog = routes.inspect_model_source(_approved_services(services, binding, "catalog", sources), owner,
                                               args.connectionId, args.namespace, expected=binding)
+        for table in catalog["tables"]:
+            table["columns"] = [{key: column[key] for key in ("name", "ordinal", "dataType", "nullable")}
+                                for column in table["columns"]]
         return {key: value for key, value in catalog.items() if key not in {"workspaceId", "positions"}}
 
     check = partial(_check_sources, services, owner, sources) if sources else None
@@ -457,12 +462,12 @@ def _source_metadata(services, owner, current_model_id, args, binding, sources):
             "namespaces": names[:_NAMESPACE_LIMIT], "truncated": len(names) > _NAMESPACE_LIMIT}
 
 
-def _model_context(value):
-    """The physical schema baseline is storage metadata, not another model copy."""
-    result = _json(value)
-    if "definition" in result:
-        result = {**result, "definition": {key: member for key, member in result["definition"].items()
-                                           if key != "sourceContract"}}
+def _model_context(model):
+    """Offline reads cannot prove visibility of lists seeded by the editor's catalog."""
+    result = model.model_dump(mode="json", by_alias=True,
+        exclude={"definition": {"sourceContract", "exposedFields"}, "explore": {"fields"}})
+    result["fieldExposureRestricted"] = model.definition.exposedFields is not None
+    result["exploreFieldCount"] = len(model.explore.fields)
     return result
 
 
@@ -479,15 +484,12 @@ def _preview_receipt(result):
 
 COMPILED_READS = {"execute_model", "explain_model", "analyze_model", "parameter_values", "domain_values"}
 RETAINED_READS = {"get_execution", "get_activity", "get_result_page", "export_result"}
-LIVE_READS = COMPILED_READS | RETAINED_READS | {"list_namespaces", "catalog", "validate_model", "plan_model"}
 
 
-def _operations(name, binding):
+def action_operations(name, binding, *, args=None):
     if name in COMPILED_READS or name in {"catalog", "create_model", "update_model", "patch_model",
                                     "validate_model", "plan_model"}:
-        inspect = (TargetOperation.INSPECT_READABLE if binding.identity.owner_id != binding.actor_id
-                   else TargetOperation.INSPECT_CATALOG)
-        operations = (TargetOperation.MODEL_READ, inspect)
+        operations = (TargetOperation.MODEL_READ, *assistant_inspections(binding))
         return (*operations, TargetOperation.EXPLAIN) if name in {"explain_model", "analyze_model"} else operations
     if name == "list_namespaces":
         return (TargetOperation.LIST_NAMESPACES,)
@@ -504,7 +506,7 @@ def _approved_services(services, binding, name, sources=None):
         sources = MappingProxyType(dict(sources))
         metadata = SimpleNamespace(connections=services.connections, models=services.models)
         check_sources = partial(_check_sources, metadata, binding.actor_id, sources)
-    access = AssistantModelAccess(services.connections, binding, _operations(name, binding),
+    access = AssistantModelAccess(services.connections, binding, action_operations(name, binding),
                                   check_sources=check_sources, source_entries=sources)
     return SimpleNamespace(**{**vars(services), "connections": access})
 
@@ -546,10 +548,10 @@ def _resolve(services, owner, model_id, parsed):
         selected = args.model_id or model_id
         if not selected:
             raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
-        binding = check_source(access, owner, services.models.get(owner, selected))
-    operations = _operations(name, binding)
-    if operations:
-        check_target(access, owner, binding.identity.profile_id, *operations, expected=binding)
+        read = services.models.get(owner, selected)
+        binding = check_source(access, owner, read)
+    operations = action_operations(name, binding)
+    check_target(access, owner, binding.identity.profile_id, *operations, expected=binding)
     return binding, read
 
 
@@ -581,7 +583,7 @@ def execute_action(services, owner, current_model_id, action, *, expected=None, 
         result = _execute(services, owner, current_model_id, parsed, binding, read, sources)
         if binding is not None and not ACTIONS[name]["mutates"] and name not in COMPILED_READS:
             check_target(services.connections.for_product("schemoo"), owner,
-                         binding.identity.profile_id, *_operations(name, binding), expected=binding)
+                         binding.identity.profile_id, *action_operations(name, binding), expected=binding)
         return result
 
 
@@ -598,11 +600,7 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
     if name == "get_result_page":
         return _bounded_page(services, _json(read.page(args.result_id, args.cursor, page_size=None)))
     if name == "export_model":
-        if not (args.model_id or current_model_id):
-            raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
-        with routes.api_errors():
-            model = services.models.get(owner, args.model_id or current_model_id)
-        return {"effect": "browser_download", "url": f"/api/v1/schemoo/models/{model.id}", "filename": "semantic-model.json"}
+        return {"effect": "browser_download", "url": f"/api/v1/schemoo/models/{read.id}", "filename": "semantic-model.json"}
     if name == "export_result":
         execution = read.execution
         if not any(item.id == args.result_id for item in execution.results):
@@ -613,16 +611,17 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
     principal = Principal(user_id=owner, authentication_source="local_prototype")
     kwargs = {"request": request, "principal": principal}
-    if isinstance(args, ModelReference) or "model_id" in type(args).model_fields:
-        model_id = args.model_id or current_model_id
-        if not model_id:
-            raise ApiProblem(422, "ai_model_required", "Choose a semantic model or provide modelId.")
-        kwargs["model_id"] = model_id
+    if "model_id" in type(args).model_fields:
+        kwargs["model_id"] = read.id
     if name in _BODIES:
-        kwargs["body"] = _BODIES[name].model_validate(args.model_dump(exclude={"model_id", "preview_id"}))
-    elif name == "delete_model":
-        kwargs["expected_revision"] = args.expected_revision
-    elif name == "delete_preview":
+        body = args.model_dump(exclude={"model_id", "preview_id"}, exclude_unset=name == "update_explore")
+        if name == "update_explore":
+            # Merge the approved revision only. The store rechecks it when saving.
+            if read.explore_revision != args.expected_revision:
+                raise ModelConflictError(read.explore_revision)
+            body["explore"] = {**read.explore.model_dump(), **body["explore"]}
+        kwargs["body"] = _BODIES[name].model_validate(body)
+    elif name in {"delete_model", "delete_preview"}:
         kwargs["expected_revision"] = args.expected_revision
     elif name in {"cancel_execution", "close_result"}:
         kwargs.update(args.model_dump())
@@ -644,12 +643,11 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
         return _run_query(services, owner, binding, tasks, result)
     if name in {"duplicate_model", "update_model", "patch_model", "update_layout", "update_explore"}:
         return _model_receipt(result)
-    result = _json(result)
     if name in {"create_preview", "update_preview"}:
-        return _preview_receipt(result)
+        return _preview_receipt(_json(result))
     if name == "get_model":
         return _model_context(result)
-    return result
+    return _json(result)
 
 
 def _run_query(services, owner, binding, tasks, result):

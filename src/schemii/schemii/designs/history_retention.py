@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol, Sequence
+from typing import Any, Protocol, Sequence, TypeVar
 
 
 MAX_RETAINED_HISTORY_ACTIONS = 100
@@ -11,8 +11,14 @@ MAX_RETAINED_HISTORY_TRANSITIONS = MAX_RETAINED_HISTORY_ACTIONS * 2
 
 
 class HistoryEntry(Protocol):
-    id: int
-    operation_group_id: str | None
+    @property
+    def id(self) -> int: ...
+
+    @property
+    def operation_group_id(self) -> str | None: ...
+
+
+Entry = TypeVar("Entry", bound=HistoryEntry)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,9 +75,9 @@ def history_target_index(
 
 
 def retained_history_entries(
-    entries: Sequence[HistoryEntry],
+    entries: Sequence[Entry],
     retained_limit: int = MAX_RETAINED_HISTORY_ACTIONS,
-) -> list[HistoryEntry]:
+) -> list[Entry]:
     """Keep the immutable root, one snapshot per action, and the undo boundary.
 
     A grouped action can produce several saves while a gesture is in progress. Only
@@ -81,7 +87,7 @@ def retained_history_entries(
 
     if not entries:
         return []
-    compacted: list[HistoryEntry] = [entries[0]]
+    compacted: list[Entry] = [entries[0]]
     for entry in entries[1:]:
         if len(compacted) > 1 and history_group(compacted[-1]) == history_group(entry):
             compacted[-1] = entry

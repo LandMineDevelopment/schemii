@@ -10,16 +10,14 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 
 from schemii.common.auth.sessions import WriteSession
+from schemii.common.backends.design import SchemiiDesignContent
+from schemii.common.backends.schema import SchemaModel
 from schemii.common.connections.dependencies import ConnectionDependentResource
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import WriteCheck
 from schemii.common.errors import MetadataStorageUnavailableError
-from schemii.common.postgres.models import PostgresCatalog
-from schemii.schemii.designs.models import (
-    SchemiiDesignContent,
-    SchemiiDesignLayoutContent,
-)
+from schemii.schemii.designs.models import SchemiiDesignLayoutContent
 from schemii.schemii.designs.store import DesignRepository
 
 from .models import (
@@ -109,7 +107,7 @@ class WorkspaceImportBaseline:
 
     connection_revision: int
     content: SchemiiDesignContent
-    catalog: PostgresCatalog
+    catalog: SchemaModel
     complete: bool
     issues: list[dict[str, Any]]
 
@@ -213,8 +211,7 @@ def prepare_snapshot(
     name = SchemiiWorkspaceCreate(name=name).name
     if "\x00" in name:
         raise ValueError("Invalid workspace name")
-    fingerprint, _ = catalog_evidence(binding, catalog_json)
-    return name, fingerprint
+    return name, catalog_evidence(binding, catalog_json).fingerprint
 
 
 def validate_snapshot_layout(
@@ -233,7 +230,7 @@ def prepare_snapshot_design(
         raise WorkspaceNotFoundError("Snapshot workspace was not found")
     if type(expected_revision) is not int or expected_revision < 1:
         raise ValueError("Invalid snapshot revision")
-    validate_design_json(design_json)
+    validate_design_json(binding, design_json)
 
 
 def require_snapshot_source(
@@ -248,7 +245,7 @@ def saved_snapshot_design(
 ) -> SnapshotDesignState:
     if design_json is not None:
         try:
-            validate_design_json(design_json)
+            validate_design_json(workspace.binding, design_json)
         except ValueError:
             raise WorkspaceStorageUnavailableError("Invalid saved snapshot design") from None
     return SnapshotDesignState(workspace, design_json)
@@ -258,12 +255,12 @@ def snapshot_source_names(
     current: SnapshotWorkspaceSummary, catalog_json: str,
 ) -> set[str]:
     try:
-        fingerprint, names = catalog_evidence(current.binding, catalog_json)
+        catalog = catalog_evidence(current.binding, catalog_json)
     except (ValueError, KeyError, TypeError, RecursionError):
         raise WorkspaceStorageUnavailableError("Invalid saved snapshot document") from None
-    if fingerprint != current.fingerprint:
+    if catalog.fingerprint != current.fingerprint:
         raise WorkspaceStorageUnavailableError("Invalid saved snapshot document")
-    return names
+    return {item.name for item in (*catalog.tables, *catalog.views)}
 
 
 def snapshot_dependency(provider: str, workspace_id: str, revision: int) -> ConnectionDependentResource:
@@ -832,7 +829,7 @@ class InMemoryWorkspaceRepository:
         with self._lock:
             return sum(
                 workspace.connection_id == connection_id
-                and (getattr(workspace, "connection_owner_id", None) or actor_id) == owner_id
+                and (workspace.connection_owner_id or actor_id) == owner_id
                 for actor_id, workspaces in self._records.items()
                 for workspace in workspaces.values()
             ) + sum(1 for _ in self._profile_snapshots(owner_id, connection_id))
@@ -848,7 +845,7 @@ class InMemoryWorkspaceRepository:
                 for workspace in workspaces.values():
                     if (
                         workspace.connection_id != connection_id
-                        or (getattr(workspace, "connection_owner_id", None) or actor_id) != owner_id
+                        or (workspace.connection_owner_id or actor_id) != owner_id
                     ):
                         continue
                     blocked = self._mutation_blocked(actor_id, workspace.id)

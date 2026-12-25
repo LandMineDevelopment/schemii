@@ -27,17 +27,11 @@ from schemii.common.connections.policy import (
     InternalOnlyConnectionTargetPolicy,
 )
 from schemii.common.connections.service import ConnectionService
-from schemii.common.connections.snapshots import snapshot_registry_from_environment
-from schemii.common.sqlite import writable
+from schemii.common.backends.registry import BackendRegistry
 from schemii.common.developer_inspection import install_developer_inspection
 from schemii.common.metadata import MetadataRepositories, create_metadata_repositories
 from schemii.common.metadata.migrations import (
     MIGRATION_PACKAGE as COMMON_METADATA_MIGRATION_PACKAGE,
-)
-from schemii.common.postgres import (
-    PostgresCatalogLimits,
-    PostgresGateway,
-    PsycopgPostgresGateway,
 )
 from schemii.schemer.admission import ReportAdmission, ReportAdmissionMiddleware, run_native
 from schemii.schemer.routes import router as schemer_router
@@ -89,7 +83,7 @@ CHAT_MAINTENANCE_SECONDS = 60
 class ApplicationServices:
     metadata: MetadataRepositories
     connections: ConnectionService
-    postgres: PostgresGateway
+    backends: BackendRegistry
     workspaces: WorkspaceRepository
     designs: DesignRepository
     migrations: MigrationService | None = None
@@ -173,65 +167,17 @@ def create_services(
     mutation_guard = getattr(designs, "set_mutation_guard", None)
     if callable(mutation_guard):
         mutation_guard(migration_repository.has_active_execution)
-    postgres = PsycopgPostgresGateway(
-        limits=PostgresCatalogLimits(
-            max_namespaces=selected_admin.postgres_catalog.maximum_namespaces,
-            max_tables=selected_admin.postgres_catalog.maximum_tables,
-            max_columns=selected_admin.postgres_catalog.maximum_columns,
-            max_constraints=selected_admin.postgres_catalog.maximum_constraints,
-            max_indexes=selected_admin.postgres_catalog.maximum_indexes,
-            max_triggers=selected_admin.postgres_catalog.maximum_triggers,
-            max_functions=selected_admin.postgres_catalog.maximum_functions,
-            max_views=selected_admin.postgres_catalog.maximum_views,
-            max_types=selected_admin.postgres_catalog.maximum_types,
-            max_total_objects=(
-                selected_admin.postgres_catalog.maximum_total_objects
-            ),
-            max_definition_bytes=(
-                selected_admin.postgres_catalog.maximum_definition_bytes
-            ),
-            max_total_text_bytes=(
-                selected_admin.postgres_catalog.maximum_total_text_bytes
-            ),
-        ),
-        maximum_connections=selected_admin.postgres_connections.maximum_total,
-        maximum_connections_per_identity=(
-            selected_admin.postgres_connections.maximum_per_identity
-        ),
-        connection_acquire_timeout=(
-            selected_admin.postgres_connections.acquire_timeout_seconds
-        ),
-        maximum_console_statements=(
-            selected_admin.console.maximum_statements_per_run
-        ),
-        console_page_memory_bytes=selected_admin.console_results.page_memory_bytes,
-        console_maximum_cell_bytes=(
-            selected_admin.console_results.maximum_cell_bytes
-        ),
-        catalog_statement_timeout_seconds=(
-            selected_admin.postgres_timeouts.catalog_statement_seconds
-        ),
-        migration_statement_timeout_seconds=(
-            selected_admin.postgres_timeouts.migration_statement_seconds
-        ),
-        lock_timeout_seconds=selected_admin.postgres_timeouts.lock_wait_seconds,
-        console_idle_transaction_seconds=(
-            selected_admin.console.transaction_idle_seconds
-        ),
-    )
+    backends = BackendRegistry.from_config(selected_admin)
     connections = ConnectionService(
         metadata.connections,
         (workspaces, models),
-        postgres=postgres,
+        backends=backends,
         target_policy=target_policy,
-        snapshot_registry=snapshot_registry_from_environment(),
-        working_enabled=writable.enabled(),
     )
     schemii_connections = connections.for_product("schemii")
     migrations = MigrationService(
         repository=migration_repository,
         connection_access=schemii_connections,
-        postgres=postgres,
         workspaces=workspaces,
         designs=designs,
         plan_ttl=timedelta(seconds=selected_admin.migrations.review_ttl_seconds),
@@ -250,7 +196,7 @@ def create_services(
     console = ConsoleService(
         repository=console_repository,
         connection_access=schemii_connections,
-        postgres=postgres,
+        backends=backends,
         workspaces=workspaces,
         result_ttl=timedelta(
             seconds=selected_admin.console_results.result_ttl_seconds
@@ -285,7 +231,7 @@ def create_services(
     return ApplicationServices(
         metadata=metadata,
         connections=connections,
-        postgres=postgres,
+        backends=backends,
         workspaces=workspaces,
         designs=designs,
         migrations=migrations,
@@ -340,7 +286,6 @@ def create_app(
             migrations=MigrationService(
                 repository=migration_repository,
                 connection_access=schemii_connections,
-                postgres=active_services.postgres,
                 workspaces=active_services.workspaces,
                 designs=active_services.designs,
                 plan_ttl=timedelta(
@@ -352,14 +297,13 @@ def create_app(
                 limit_events=active_services.metadata.limit_events,
             ),
         )
-    assert active_services.migrations is not None
     if active_services.console is None:
         active_services = replace(
             active_services,
             console=ConsoleService(
                 repository=InMemoryConsoleRepository(),
                 connection_access=schemii_connections,
-                postgres=active_services.postgres,
+                backends=active_services.backends,
                 workspaces=active_services.workspaces,
                 result_ttl=timedelta(
                     seconds=active_services.admin_config.console_results.result_ttl_seconds
@@ -395,8 +339,10 @@ def create_app(
                 limit_events=active_services.metadata.limit_events,
             ),
         )
+    migrations = active_services.migrations
+    assert migrations is not None
     migration_worker = MigrationExecutionWorker(
-        active_services.migrations.execution_coordinator,
+        migrations.execution_coordinator,
         poll_interval_seconds=active_services.admin_config.migrations.worker_poll_seconds,
     )
 
@@ -422,7 +368,7 @@ def create_app(
                     except Exception:
                         logging.getLogger(__name__).exception("Product chat maintenance failed")
         chat_maintenance=asyncio.create_task(maintain_chats(), name="product-chat-maintenance")
-        active_services.migrations.set_execution_waker(migration_worker.notify)
+        migrations.set_execution_waker(migration_worker.notify)
         await migration_worker.start()
         credential_worker = CredentialExpiryWorker(
             active_services.metadata.ai_credentials,
@@ -455,8 +401,9 @@ def create_app(
                 # or reports its own failure; native leases still own release.
                 async with AsyncExitStack() as cleanup:
                     cleanup.push_async_callback(asyncio.to_thread, active_services.metadata.close)
+                    cleanup.push_async_callback(asyncio.to_thread, active_services.backends.close)
                     cleanup.push_async_callback(migration_worker.stop)
-                    cleanup.callback(active_services.migrations.set_execution_waker, None)
+                    cleanup.callback(migrations.set_execution_waker, None)
                     assert active_services.console is not None
                     cleanup.callback(active_services.console.close)
                     cleanup.push_async_callback(asyncio.to_thread, application.state.raw_console.close)
@@ -508,7 +455,7 @@ def create_app(
     # These long-lived services also run outside HTTP requests. Give them an
     # explicit product scope so queued work rechecks the role before opening DB.
     if services is not None and services.migrations is not None:
-        active_services.migrations.set_connection_access(schemii_connections)
+        migrations.set_connection_access(schemii_connections)
     if services is not None and services.console is not None:
         set_console_connection_access = getattr(
             active_services.console, "set_connection_access", None
@@ -547,11 +494,11 @@ def create_app(
         else None
     )
     from schemii.schemii.console.raw_session import RawSessionService, router as raw_console_router
-    application.state.raw_console = RawSessionService(active_services.console, schemii_connections, active_services.postgres)
+    application.state.raw_console = RawSessionService(active_services.console, schemii_connections)
     application.include_router(raw_console_router)
     application.state.bulk_jobs = BulkJobService(
         JobRepository(active_services.metadata.connection_factory),
-        active_services.console, schemii_connections, active_services.postgres,
+        active_services.console, schemii_connections,
     )
     register_workspace_guard = getattr(
         active_services.workspaces, "add_mutation_guard", None

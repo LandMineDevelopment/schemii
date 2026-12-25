@@ -1,44 +1,24 @@
-"""Bounded application-neutral read-only SQL execution values."""
+"""PostgreSQL classification, statement validation and result conversion."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import json
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
-from pglast import parse_sql
+from pglast import parse_sql, split
 from pglast.enums import TransactionStmtKind
 from pglast.parser import ParseError
-from pglast.stream import RawStream
 
-from .models import ConsoleResultColumn
+from schemii.common.backends.console import (
+    ConsoleStatementValidationError,
+    ConsoleTransactionScript,
+    MAX_CONSOLE_STATEMENTS,
+)
 
-
-MAX_CONSOLE_STATEMENTS = 20
-MAX_CONSOLE_RESULT_BYTES = 4 * 1024 * 1024
 MAX_CONSOLE_CELL_BYTES = 256 * 1024
-
-
-class ConsoleStatementValidationError(ValueError):
-    """One editor submission is not a supported read-only statement."""
-
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        statement_index: int,
-        *,
-        limit: int | None = None,
-        observed: int | None = None,
-    ) -> None:
-        self.code = code
-        self.statement_index = statement_index
-        self.limit = limit
-        self.observed = observed
-        super().__init__(message)
 
 
 class ConsoleValueLimitError(ValueError):
@@ -50,25 +30,6 @@ class ConsoleValueLimitError(ValueError):
         super().__init__(
             f"One PostgreSQL result value is {observed} bytes, above the configured Console cell limit of {limit} bytes. Narrow or cast the value, or ask the administrator to raise console.results.maximum_cell_bytes."
         )
-
-
-@dataclass(frozen=True, slots=True)
-class ConsoleQueryResult:
-    statement_index: int
-    command: str
-    columns: tuple[ConsoleResultColumn, ...]
-    rows: tuple[tuple[Any, ...], ...]
-    truncated: bool
-    row_count: int | None = None
-    replayable: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class ConsoleTransactionScript:
-    """Parsed write statements plus an optional final transaction action."""
-
-    statements: tuple[str, ...]
-    terminal_action: Literal["commit", "rollback"] | None = None
 
 
 def validate_read_only_statements(
@@ -235,7 +196,10 @@ def validate_transaction_statements(
                         "COMMIT AND CHAIN and ROLLBACK AND CHAIN cannot replace the server-owned transaction",
                         statement_index,
                     )
-            parsed_statements.append((RawStream()(node), terminal_action))
+            # Keep the original PostgreSQL spelling, including dollar quoting and
+            # comments. The AST classifies statements, it never rewrites user SQL.
+            end = raw.stmt_location + raw.stmt_len if raw.stmt_len else len(text)
+            parsed_statements.append((text[raw.stmt_location:end].strip(), terminal_action))
             if len(parsed_statements) > statement_limit:
                 raise ConsoleStatementValidationError(
                     "console_statement_limit",
@@ -289,3 +253,136 @@ def json_console_value(value: Any, *, maximum_bytes: int = MAX_CONSOLE_CELL_BYTE
     if observed > maximum_bytes:
         raise ConsoleValueLimitError(maximum_bytes, observed)
     return converted
+
+
+def split_script(text: str) -> tuple[tuple[str, ...], str | None]:
+    """Let PostgreSQL diagnose invalid commands, preserving scanner boundaries."""
+    try:
+        # pglast's return type includes slices only for only_slices=True.
+        return cast(tuple[str, ...], split(text, with_parser=False)), None
+    except ParseError as error:
+        return (), str(error)[:2048]
+
+
+def _transaction_kinds(text: str) -> tuple[TransactionStmtKind, ...] | None:
+    try:
+        return tuple(
+            node.stmt.kind for node in parse_sql(text)
+            if type(node.stmt).__name__ == "TransactionStmt"
+        )
+    except ParseError:
+        return None
+
+
+def transaction_control(text: str) -> bool:
+    return bool(_transaction_kinds(text))
+
+
+def transaction_action(text: str) -> str | None:
+    """Only a terminal transaction boundary clears the pending statement list."""
+    kinds = _transaction_kinds(text)
+    if not kinds:
+        return None
+    return {
+        TransactionStmtKind.TRANS_STMT_COMMIT: "commit",
+        TransactionStmtKind.TRANS_STMT_ROLLBACK: "rollback",
+        TransactionStmtKind.TRANS_STMT_PREPARE: "prepare",
+    }.get(kinds[0])
+
+
+def transaction_actions(text: str) -> tuple[str, ...] | None:
+    """Report all required controls, distinguishing unparseable SQL from none."""
+    kinds = _transaction_kinds(text)
+    if kinds is None:
+        return None
+    actions = {
+        TransactionStmtKind.TRANS_STMT_COMMIT: "commit",
+        TransactionStmtKind.TRANS_STMT_COMMIT_PREPARED: "commit",
+        TransactionStmtKind.TRANS_STMT_PREPARE: "commit",
+        TransactionStmtKind.TRANS_STMT_ROLLBACK: "rollback",
+        TransactionStmtKind.TRANS_STMT_ROLLBACK_PREPARED: "rollback",
+        TransactionStmtKind.TRANS_STMT_ROLLBACK_TO: "rollback",
+    }
+    return tuple(actions.get(kind, "begin") for kind in kinds)
+
+
+def validate_bulk(text: str, *, statement_limit: int) -> tuple[str, ...]:
+    script = validate_transaction_statements([text], statement_limit=statement_limit)
+    if transaction_control(text):
+        raise ConsoleStatementValidationError(
+            "bulk_transaction_control",
+            "Each batch owns one transaction. Remove BEGIN, COMMIT, ROLLBACK and savepoint commands.",
+            0,
+        )
+    return script.statements
+
+
+def _copy(text: str):
+    try:
+        statement, = parse_sql(text)
+    except (ParseError, ValueError):
+        return None
+    command = statement.stmt
+    if type(command).__name__ == "CopyStmt" and command.filename is None:
+        return command
+    return None
+
+
+def valid_copy(text: str, direction: str) -> bool:
+    command = _copy(text)
+    return command is not None and direction == ("upload" if command.is_from else "download")
+
+
+def copy_can_write(text: str) -> bool:
+    # A query-form COPY TO can invoke functions with side effects.
+    command = _copy(text)
+    return command is None or command.is_from or command.query is not None
+
+
+def build_raw_explain_sql(text: str, analyze: bool = False) -> str:
+    statements, _ = split_script(text)
+    if len(statements) != 1:
+        raise ConsoleStatementValidationError(
+            "console_explain_single_statement", "Select one statement to explain", 0,
+        )
+    options = ", ANALYZE, BUFFERS" if analyze else ""
+    return f"EXPLAIN (FORMAT JSON, VERBOSE, COSTS{options}) {statements[0]}"
+
+
+def transaction_sql(action: str) -> str:
+    return {"begin": "BEGIN", "commit": "COMMIT", "rollback": "ROLLBACK"}[action]
+
+
+def plan_sample(columns, rows, *, max_rows: int) -> list | None:
+    """Keep useful node evidence when a single JSON plan exceeds the cell budget."""
+    if len(columns) != 1 or columns[0].name != "QUERY PLAN" or not rows or not rows[0] or max_rows < 1:
+        return None
+    document = rows[0][0]
+    if isinstance(document, str):
+        try:
+            document = json.loads(document)
+        except (ValueError, TypeError):
+            return None
+    if not isinstance(document, list) or not document or not isinstance(document[0], dict):
+        return None
+    root = document[0]
+    if not isinstance(root.get("Plan"), dict):
+        return None
+    fields = ("Node Type", "Relation Name", "Index Name", "Join Type", "Startup Cost",
+              "Total Cost", "Plan Rows", "Actual Startup Time", "Actual Total Time",
+              "Actual Rows", "Actual Loops", "Rows Removed by Filter",
+              "Shared Hit Blocks", "Shared Read Blocks", "Temp Read Blocks", "Temp Written Blocks")
+    rows = [[{"summary": {key: root[key] for key in ("Planning Time", "Execution Time") if key in root}}]]
+    stack: list[tuple[dict, int | None, int]] = [(root["Plan"], None, 0)]
+    while stack and len(rows) < max_rows:
+        node, parent, depth = stack.pop()
+        node_id = len(rows)
+        rows.append([{"node": node_id, "parent": parent, "depth": depth,
+                      **{key: node[key] for key in fields if key in node}}])
+        children = node.get("Plans")
+        if isinstance(children, list):
+            stack.extend(
+                (child, node_id, depth + 1) for child in reversed(children)
+                if isinstance(child, dict)
+            )
+    return rows

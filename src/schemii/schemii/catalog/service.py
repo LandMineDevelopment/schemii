@@ -6,23 +6,19 @@ import base64
 import binascii
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from schemii.common.backends import BackendUnavailableError, TargetOperation
+from schemii.common.backends.analysis import QueryAnalysis
+from schemii.common.backends.registry import analysis_dialect, dialect
+from schemii.common.backends.results import BrowseRequest
+from schemii.common.backends.schema import ReadableSchema, SchemaModel, SchemaObject
 from schemii.common.connections.operations import (
-    AuthorizedSnapshot, AuthorizedTarget, TargetBinding, TargetChangedError, TargetOperation,
+    AuthorizedTarget, TargetBinding, TargetChangedError,
 )
-from schemii.common.connections.service import ConnectionService, ProductConnectionAccess
-from schemii.common.postgres.adapter import PostgresAdapter
-from schemii.common.postgres.models import (
-    PostgresCatalog,
-    PostgresMaterializedView,
-    PostgresTable,
-    PostgresView,
-)
-from schemii.common.postgres.query_analysis import analyze_query_definition
-from schemii.common.postgres.query_models import QueryAnalysis
-from schemii.schemii.workspaces.models import SchemiiWorkspace
+from schemii.common.connections.service import ProductConnectionAccess
 from schemii.schemii.workspaces.store import WorkspaceRepository
 
 from .models import (
@@ -36,14 +32,49 @@ from .models import (
 )
 
 
-LiveRelation = PostgresTable | PostgresView | PostgresMaterializedView
-
-
-def live_backend(target: AuthorizedTarget | AuthorizedSnapshot) -> PostgresAdapter:
-    """Live workspace operations require a live target, even for stored references."""
-    if not isinstance(target, AuthorizedTarget):
+def _verify_inspection(target: AuthorizedTarget, catalog: SchemaModel) -> None:
+    identity = target.binding.identity
+    if catalog.engine != identity.resource.backend or catalog.identity != identity:
         raise TargetChangedError()
-    return target.backend
+
+
+def inspect_readable_catalog(target: AuthorizedTarget, namespace: str) -> ReadableSchema:
+    """Keep the live privileges and catalog together for layout validation."""
+    with target.adapter.session(namespace) as session:
+        readable = session.inspect_readable()
+    _verify_inspection(target, readable.schema)
+    return readable
+
+
+def inspect_workspace_catalog(target: AuthorizedTarget, namespace: str) -> SchemaModel:
+    """Only the scoped inspection may supply live catalog evidence."""
+    if target.operation is TargetOperation.INSPECT_READABLE:
+        return inspect_readable_catalog(target, namespace).visible()
+    with target.adapter.session(namespace) as session:
+        catalog = session.inspect_catalog()
+    _verify_inspection(target, catalog)
+    return catalog
+
+
+def visible_catalog_document(catalog: SchemaModel) -> dict[str, object]:
+    """Render a grant-filtered projection for assistant actions and context."""
+    if catalog.identity is not None or catalog.evidence:
+        raise TargetChangedError()
+
+    def relation(item: SchemaObject) -> dict[str, object]:
+        return item.model_dump(mode="json", by_alias=True, include={
+            "namespace": True, "name": True, "kind": True,
+            "columns": {"__all__": {"name", "ordinal", "data_type", "nullable"}},
+        })
+
+    return {
+        **catalog.model_dump(mode="json", by_alias=True, include={
+            "database", "namespace", "fingerprint", "captured_at",
+        }),
+        "tables": [relation(item) for item in catalog.tables],
+        "views": [relation(item) for item in catalog.views],
+        "materializedViews": [relation(item) for item in catalog.materialized_views],
+    }
 
 
 class RelationBrowserError(ValueError):
@@ -56,25 +87,50 @@ class RelationBrowserError(ValueError):
 @dataclass(frozen=True, slots=True)
 class _ResolvedRelation:
     ref: str
-    kind: str
-    value: LiveRelation
+    value: SchemaObject
+
+    @property
+    def fingerprint(self) -> str:
+        # Cursor continuity depends on the original provider serialization.
+        if self.value.fingerprint is None:
+            raise TargetChangedError()
+        return self.value.fingerprint
 
 
-class RelationBrowserService:
-    """Resolve browser state from fresh PostgreSQL catalog evidence."""
+@dataclass(frozen=True, slots=True)
+class _Inspection:
+    catalog: SchemaModel
+    binding: TargetBinding
+    scope: str
+    relations: list[_ResolvedRelation]
 
-    def __init__(
-        self,
-        *,
-        workspaces: WorkspaceRepository,
-        connections: ConnectionService | ProductConnectionAccess,
-    ) -> None:
-        self._workspaces = workspaces
-        self._connections = (
-            connections.for_product("schemii")
-            if isinstance(connections, ConnectionService)
-            else connections
+    def resolve(self, ref: str) -> _ResolvedRelation:
+        for item in self.relations:
+            if item.ref == ref:
+                return item
+        raise RelationBrowserError(
+            404, "relation_not_found", "The relation was not found in the current PostgreSQL catalog",
         )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RelationBrowserService:
+    """Resolve browser state from a fresh, authorized catalog inspection."""
+
+    workspaces: WorkspaceRepository
+    connections: ProductConnectionAccess
+    # The assistant supplies its previously authorized selection and an action
+    # check. Its query builder receives only the live readable projection.
+    expected: TargetBinding | None = None
+    check_access: Callable[[], None] | None = None
+
+    def __post_init__(self) -> None:
+        if (self.expected is None) != (self.check_access is None):
+            raise TargetChangedError()
+
+    @property
+    def _inspection_operation(self) -> TargetOperation:
+        return TargetOperation.INSPECT_READABLE if self.expected else TargetOperation.INSPECT_CATALOG
 
     @staticmethod
     def _digest(value: Any) -> str:
@@ -82,67 +138,55 @@ class RelationBrowserService:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     @classmethod
-    def _relation_fingerprint(cls, relation: LiveRelation) -> str:
-        return cls._digest(relation.model_dump(mode="json"))
-
-    @classmethod
-    def _ref(cls, scope: str, catalog: PostgresCatalog, kind: str, name: str) -> str:
-        digest = cls._digest([scope, catalog.fingerprint, kind, name])
-        return f"rel_{scope}_{digest[:32]}"
-
-    @staticmethod
-    def _kind(relation: LiveRelation) -> str:
-        if isinstance(relation, PostgresMaterializedView):
-            return "materialized_view"
-        if isinstance(relation, PostgresView):
-            return "view"
-        return relation.kind
-
-    @classmethod
-    def _relations(cls, scope: str, catalog: PostgresCatalog) -> list[_ResolvedRelation]:
-        values: list[LiveRelation] = [
-            *catalog.tables,
-            *catalog.views,
-            *catalog.materialized_views,
-        ]
+    def _relations(cls, scope: str, catalog: SchemaModel) -> list[_ResolvedRelation]:
         resolved = []
-        for value in values:
-            kind = cls._kind(value)
-            resolved.append(
-                _ResolvedRelation(
-                    ref=cls._ref(scope, catalog, kind, value.name),
-                    kind=kind,
-                    value=value,
-                )
-            )
+        for value in (*catalog.tables, *catalog.views, *catalog.materialized_views):
+            digest = cls._digest([scope, catalog.fingerprint, value.kind, value.name])
+            resolved.append(_ResolvedRelation(f"rel_{scope}_{digest[:32]}", value))
         order = {"table": 0, "partitioned_table": 0, "view": 1, "materialized_view": 2}
-        return sorted(resolved, key=lambda item: (order.get(item.kind, 9), item.value.name.casefold()))
+        return sorted(resolved, key=lambda item: (order.get(item.value.kind, 9), item.value.name.casefold()))
 
     def _catalog(
         self, owner_id: str, workspace_id: str, *,
         relation_ref: str | None = None, cursor: str | None = None,
         rows: bool = False,
-    ) -> tuple[SchemiiWorkspace, PostgresCatalog, TargetBinding, str]:
-        workspace = self._workspaces.get(owner_id, workspace_id)
-        if workspace.connection_id is None or workspace.database is None or workspace.namespace is None:
-            raise RelationBrowserError(409, "workspace_target_required", "Relation browsing requires a PostgreSQL-backed workspace")
-        expected = None
+    ) -> _Inspection:
+        workspace = self.workspaces.get(owner_id, workspace_id)
+        connection_id = workspace.connection_id
+        if connection_id is None or workspace.database is None or workspace.namespace is None:
+            raise RelationBrowserError(
+                409, "workspace_target_required", "Relation browsing requires a PostgreSQL-backed workspace",
+            )
+        expected = self.expected
         if rows:
             # Refuse disabled row access before performing even a catalog query.
-            expected = self._connections.check_operation(
-                owner_id, workspace.connection_id, TargetOperation.BROWSE_ROWS,
+            expected = self.connections.check_operation(
+                owner_id, connection_id, TargetOperation.BROWSE_ROWS, expected=expected,
             )
-        with self._connections.use_operation(
-            owner_id, workspace.connection_id, TargetOperation.INSPECT_CATALOG,
-            expected=expected,
+
+        def approval() -> None:
+            if rows:
+                self.connections.check_operation(
+                    owner_id, connection_id, TargetOperation.BROWSE_ROWS, expected=expected,
+                )
+            self._check_approval()
+
+        with self.connections.use_operation(
+            owner_id, connection_id, self._inspection_operation,
+            expected=expected, check_access=approval,
         ) as target:
             binding = target.binding
             if (
-                target.connection.database != workspace.database
+                target.adapter.database != workspace.database
+                or binding.actor_id != owner_id
+                or binding.identity.profile_id != connection_id
                 or binding.identity.owner_id != (workspace.connection_owner_id or owner_id)
                 or binding.product != "schemii"
             ):
-                raise RelationBrowserError(409, "workspace_target_changed", "The workspace connection no longer targets its saved database")
+                raise RelationBrowserError(
+                    409, "workspace_target_changed",
+                    "The workspace connection no longer targets its saved database",
+                )
             # Reject retained references before SQL even when schemas are identical.
             scope = self._digest([workspace_id, workspace.namespace, asdict(binding)])[:32]
             if relation_ref is not None and not relation_ref.startswith(f"rel_{scope}_"):
@@ -153,15 +197,26 @@ class RelationBrowserService:
                 raise RelationBrowserError(
                     409, "relation_cursor_stale", "The relation page changed; restart browsing from the first page",
                 )
-            catalog = live_backend(target).inspect_catalog(workspace.namespace)
+            catalog = inspect_workspace_catalog(target, workspace.namespace)
             if catalog.database != workspace.database or catalog.namespace != workspace.namespace:
                 raise TargetChangedError()
-        return workspace, catalog, binding, scope
+        return _Inspection(catalog, binding, scope, self._relations(scope, catalog))
 
-    def _check(self, binding: TargetBinding, operation: TargetOperation) -> None:
-        self._connections.check_operation(
-            binding.actor_id, binding.identity.profile_id, operation, expected=binding,
+    def _check_approval(self) -> None:
+        if self.expected is not None:
+            for operation in (TargetOperation.AI_READ, TargetOperation.INSPECT_CATALOG):
+                self.connections.check_operation(
+                    self.expected.actor_id, self.expected.identity.profile_id,
+                    operation, expected=self.expected,
+                )
+        if self.check_access is not None:
+            self.check_access()
+
+    def _check(self, binding: TargetBinding) -> None:
+        self.connections.check_operation(
+            binding.actor_id, binding.identity.profile_id, self._inspection_operation, expected=binding,
         )
+        self._check_approval()
 
     @classmethod
     def _cursor(cls, scope: str, offset: int, fingerprint: str, search: str) -> str:
@@ -184,14 +239,22 @@ class RelationBrowserService:
                 raise ValueError
             return offset
         except (binascii.Error, KeyError, TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
-            raise RelationBrowserError(409, "relation_cursor_stale", "The relation page changed; restart browsing from the first page") from None
+            raise RelationBrowserError(
+                409, "relation_cursor_stale", "The relation page changed; restart browsing from the first page",
+            ) from None
 
-    def list(self, owner_id: str, workspace_id: str, *, cursor: str | None, page_size: int, search: str | None) -> RelationListResponse:
-        _, catalog, binding, scope = self._catalog(owner_id, workspace_id, cursor=cursor)
+    def list(
+        self, owner_id: str, workspace_id: str, *, cursor: str | None, page_size: int, search: str | None,
+    ) -> RelationListResponse:
+        inspection = self._catalog(owner_id, workspace_id, cursor=cursor)
+        catalog = inspection.catalog
         normalized = (search or "").strip().casefold()
-        items = self._relations(scope, catalog)
+        items = inspection.relations
         if normalized:
-            items = [item for item in items if normalized in item.value.name.casefold() or normalized in item.kind.replace("_", " ")]
+            items = [
+                item for item in items
+                if normalized in item.value.name.casefold() or normalized in item.value.kind.replace("_", " ")
+            ]
         offset = self._read_cursor(cursor, catalog.fingerprint, normalized)
         page = items[offset:offset + page_size]
         next_offset = offset + len(page)
@@ -202,114 +265,148 @@ class RelationBrowserService:
                 RelationSummary(
                     ref=item.ref,
                     name=item.value.name,
-                    kind=item.kind,
+                    kind=item.value.kind,
                     column_count=len(item.value.columns),
-                    fingerprint=self._relation_fingerprint(item.value),
+                    fingerprint=item.fingerprint,
                 )
                 for item in page
             ],
             next_cursor=(
-                self._cursor(scope, next_offset, catalog.fingerprint, normalized)
+                self._cursor(inspection.scope, next_offset, catalog.fingerprint, normalized)
                 if next_offset < len(items) else None
             ),
         )
-        self._check(binding, TargetOperation.INSPECT_CATALOG)
+        self._check(inspection.binding)
         return result
 
-    @staticmethod
-    def _resolve(relations: list[_ResolvedRelation], relation_ref: str) -> _ResolvedRelation:
-        relation = next((item for item in relations if item.ref == relation_ref), None)
-        if relation is None:
-            raise RelationBrowserError(404, "relation_not_found", "The relation was not found in the current PostgreSQL catalog")
-        return relation
+    def resolve(self, owner_id: str, workspace_id: str, relation_ref: str) -> SchemaObject:
+        """Return typed facts for structured queries, independent of HTTP aliases."""
+        if self.expected is None:
+            raise TargetChangedError()
+        inspection = self._catalog(owner_id, workspace_id, relation_ref=relation_ref)
+        relation = inspection.resolve(relation_ref)
+        self._check(inspection.binding)
+        return relation.value
 
     def detail(self, owner_id: str, workspace_id: str, relation_ref: str) -> RelationDetailResponse:
-        _, catalog, binding, scope = self._catalog(owner_id, workspace_id, relation_ref=relation_ref)
-        relation = self._resolve(self._relations(scope, catalog), relation_ref)
-        self._check(binding, TargetOperation.INSPECT_CATALOG)
-        return RelationDetailResponse(workspace_id=workspace_id, catalog_fingerprint=catalog.fingerprint, relation_ref=relation.ref, relation=relation.value)
+        if self.expected is not None:
+            raise TargetChangedError()
+        inspection = self._catalog(owner_id, workspace_id, relation_ref=relation_ref)
+        relation = inspection.resolve(relation_ref)
+        catalog = inspection.catalog
+        codec = dialect(catalog.engine, catalog.version)
+        response = RelationDetailResponse(
+            workspace_id=workspace_id, catalog_fingerprint=catalog.fingerprint,
+            relation_ref=relation.ref, relation=codec.relation_document(catalog, relation.value.name),
+        )
+        self._check(inspection.binding)
+        return response
 
     @staticmethod
-    def _analysis_relations(catalog: PostgresCatalog) -> list[dict[str, Any]]:
-        values: list[LiveRelation] = [*catalog.tables, *catalog.views, *catalog.materialized_views]
-        return [{"namespace": item.namespace, "name": item.name, "kind": RelationBrowserService._kind(item), "columns": [{"name": column.name, "data_type": column.data_type} for column in item.columns]} for item in values]
+    def _analysis_relations(catalog: SchemaModel) -> list[dict[str, Any]]:
+        return [
+            {
+                "namespace": item.namespace, "name": item.name, "kind": item.kind,
+                "columns": [{"name": col.name, "data_type": col.data_type} for col in item.columns],
+            }
+            for item in (*catalog.tables, *catalog.views, *catalog.materialized_views)
+        ]
 
     def lineage(self, owner_id: str, workspace_id: str, relation_ref: str) -> RelationLineageResponse:
-        _, catalog, binding, scope = self._catalog(owner_id, workspace_id, relation_ref=relation_ref)
-        relations = self._relations(scope, catalog)
-        relation = self._resolve(relations, relation_ref)
-        refs_by_name: dict[str, str] = {}
-        for item in relations:
-            refs_by_name.setdefault(item.value.name, item.ref)
-        nodes = [RelationLineageNode(id="selected", kind="relation", label=relation.value.name, relation_ref=relation.ref)]
+        if self.expected is not None:
+            raise TargetChangedError()
+        inspection = self._catalog(owner_id, workspace_id, relation_ref=relation_ref)
+        catalog = inspection.catalog
+        relation = inspection.resolve(relation_ref)
+        refs = {(item.value.namespace, item.value.name): item.ref for item in inspection.relations}
+        nodes = [RelationLineageNode(
+            id="selected", kind="relation", label=relation.value.name, relation_ref=relation.ref,
+        )]
         edges: list[RelationLineageEdge] = []
         analysis = None
         warnings: list[str] = []
-        if isinstance(relation.value, (PostgresView, PostgresMaterializedView)):
-            analysis = QueryAnalysis.model_validate(analyze_query_definition(relation.value.query_definition, self._analysis_relations(catalog), current_namespace=catalog.namespace))
+        if relation.value.kind in ("view", "materialized_view"):
+            if relation.value.query_definition is None:
+                raise TargetChangedError()
+            codec = analysis_dialect({"engine": catalog.engine, "version": catalog.version})
+            definition = codec.analyze_definition(
+                "query", relation.value.query_definition,
+                namespace=catalog.namespace, relations=self._analysis_relations(catalog),
+            )
+            if not isinstance(definition, QueryAnalysis):
+                raise BackendUnavailableError()
+            analysis = definition
             warnings.extend(analysis.warnings)
-            for index, source in enumerate(analysis.sources):
+            for index, query_source in enumerate(analysis.sources):
                 node_id = f"source-{index}"
-                nodes.append(RelationLineageNode(id=node_id, kind="relation", label=source.name, relation_ref=refs_by_name.get(source.name)))
-                edges.append(RelationLineageEdge(source_id=node_id, target_id="selected", classification="dependency", verified=source.resolved))
-        elif isinstance(relation.value, PostgresTable):
-            relevant = [fk for fk in catalog.relationships if fk.source_table == relation.value.name or fk.target_table == relation.value.name]
-            for index, fk in enumerate(relevant):
-                other = fk.target_table if fk.source_table == relation.value.name else fk.source_table
-                node_id = f"relation-{index}"
-                nodes.append(RelationLineageNode(id=node_id, kind="relation", label=other, relation_ref=refs_by_name.get(other)))
-                source_id, target_id = ("selected", node_id) if fk.source_table == relation.value.name else (node_id, "selected")
-                edges.append(RelationLineageEdge(source_id=source_id, target_id=target_id, classification="dependency", verified=True))
-        self._check(binding, TargetOperation.INSPECT_CATALOG)
-        return RelationLineageResponse(
+                nodes.append(RelationLineageNode(
+                    id=node_id, kind="relation", label=query_source.name,
+                    relation_ref=refs.get((query_source.namespace, query_source.name)),
+                ))
+                edges.append(RelationLineageEdge(
+                    source_id=node_id, target_id="selected", classification="dependency", verified=query_source.resolved,
+                ))
+        else:
+            selected = (relation.value.namespace, relation.value.name)
+            for fk in catalog.relationships:
+                source = (fk.source_namespace, fk.source_table)
+                target = (fk.target_namespace, fk.target_table)
+                if selected not in (source, target):
+                    continue
+                other = target if source == selected else source
+                node_id = f"relation-{len(edges)}"
+                nodes.append(RelationLineageNode(
+                    id=node_id, kind="relation", label=other[1], relation_ref=refs.get(other),
+                ))
+                source_id, target_id = ("selected", node_id) if source == selected else (node_id, "selected")
+                edges.append(RelationLineageEdge(
+                    source_id=source_id, target_id=target_id, classification="dependency", verified=True,
+                ))
+        response = RelationLineageResponse(
             workspace_id=workspace_id,
             relation_ref=relation.ref,
-            relation_fingerprint=self._relation_fingerprint(relation.value),
+            relation_fingerprint=relation.fingerprint,
             complete=not warnings,
             warnings=warnings,
             nodes=nodes,
             edges=edges,
             analysis=analysis,
         )
+        self._check(inspection.binding)
+        return response
 
-    def rows(self, owner_id: str, workspace_id: str, relation_ref: str, *, cursor: str | None, page_size: int) -> RelationRowPage:
-        workspace, catalog, binding, scope = self._catalog(
+    def rows(
+        self, owner_id: str, workspace_id: str, relation_ref: str, *, cursor: str | None, page_size: int,
+    ) -> RelationRowPage:
+        if self.expected is not None:
+            raise TargetChangedError()
+        inspection = self._catalog(
             owner_id, workspace_id, relation_ref=relation_ref, cursor=cursor, rows=True,
         )
-        relation = self._resolve(self._relations(scope, catalog), relation_ref)
-        fingerprint = self._relation_fingerprint(relation.value)
-        offset = self._read_cursor(cursor, fingerprint, relation.ref)
-        assert workspace.connection_id is not None and workspace.namespace is not None
-
-        def authorize_read(_pid: int) -> bool:
-            self._check(binding, TargetOperation.BROWSE_ROWS)
-            return True
-
-        self._check(binding, TargetOperation.INSPECT_CATALOG)
-        with self._connections.use_operation(
-            owner_id, workspace.connection_id, TargetOperation.BROWSE_ROWS,
-            expected=binding,
+        relation = inspection.resolve(relation_ref)
+        offset = self._read_cursor(cursor, relation.fingerprint, relation.ref)
+        binding = inspection.binding
+        with self.connections.use_operation(
+            owner_id, binding.identity.profile_id, TargetOperation.BROWSE_ROWS,
+            expected=binding, check_access=lambda: self._check(binding),
         ) as target:
-            quote = target.backend.quote_identifier
-            statement = (
-                f"SELECT * FROM {quote(workspace.namespace)}.{quote(relation.value.name)} "
-                f"OFFSET {offset} LIMIT {page_size + 1}"
+            with target.adapter.session(inspection.catalog.namespace) as session:
+                page = session.browse(BrowseRequest(
+                    table=relation.value.name, offset=offset, limit=page_size,
+                    schema=inspection.catalog,
+                ))
+            result = page.result
+            has_more = page.has_more or result.truncated
+            response = RelationRowPage(
+                workspace_id=workspace_id,
+                relation_ref=relation.ref,
+                relation_fingerprint=relation.fingerprint,
+                columns=list(result.columns),
+                rows=[list(row) for row in result.rows],
+                next_cursor=(
+                    self._cursor(inspection.scope, offset + len(result.rows), relation.fingerprint, relation.ref)
+                    if has_more else None
+                ),
+                truncated=has_more,
             )
-            results = live_backend(target).execute_read(
-                workspace.namespace,
-                (statement,),
-                on_started=authorize_read,
-            )
-        result = results[0]
-        rows = list(result.rows[:page_size])
-        has_more = len(result.rows) > page_size or result.truncated
-        self._check(binding, TargetOperation.BROWSE_ROWS)
-        return RelationRowPage(
-            workspace_id=workspace_id,
-            relation_ref=relation.ref,
-            relation_fingerprint=fingerprint,
-            columns=list(result.columns),
-            rows=[list(row) for row in rows],
-            next_cursor=self._cursor(scope, offset + len(rows), fingerprint, relation.ref) if has_more else None,
-            truncated=has_more,
-        )
+        return response

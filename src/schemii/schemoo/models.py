@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import ConfigDict, Field, model_validator
 from schemii.common.api.models import ApiModel
+from schemii.common.connections.models import ConnectionId
 
 Identifier = Annotated[str, Field(min_length=1, max_length=200)]
 Scalar = Annotated[str, Field(max_length=4000)] | int | float | bool | None
@@ -235,7 +236,7 @@ class ExploreState(Contract):
 
 class ModelCreate(Contract):
     name: str = Field(min_length=1, max_length=128)
-    connection_id: str = Field(pattern=r"^pg_[0-9a-f]{32}$")
+    connection_id: ConnectionId
     database: str = Field(min_length=1, max_length=63)
     namespace: str = Field(min_length=1, max_length=63)
     definition: ModelDefinition = Field(default_factory=ModelDefinition)

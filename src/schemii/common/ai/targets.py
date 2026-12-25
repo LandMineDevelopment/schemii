@@ -4,6 +4,10 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from hashlib import sha256
 import json
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import BackendUnavailableError
@@ -78,7 +82,7 @@ def use_probe(
     actor, key = binding.actor_id, binding.identity.profile_id
 
     def check_access():
-        check_target(access, actor, key, expected=binding)
+        check_target(access, actor, key, operation, expected=binding)
         if check_sources is not None:
             check_sources()
 
@@ -88,9 +92,7 @@ def use_probe(
         ) as target:
             check_access()
             yield target
-        check_target(access, actor, key, operation, expected=binding)
-        if check_sources is not None:
-            check_sources()
+        check_access()
 
 
 def list_namespaces(
@@ -105,7 +107,7 @@ def list_namespaces(
         return namespace_result(target)
 
 
-def fingerprint(binding: TargetBinding) -> str:
+def fingerprint(binding: "DataclassInstance") -> str:
     """Only an opaque comparison value may enter a durable review document."""
     return sha256(
         json.dumps(asdict(binding), sort_keys=True, separators=(",", ":")).encode()

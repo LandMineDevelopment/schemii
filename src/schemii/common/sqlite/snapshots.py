@@ -21,10 +21,10 @@ import re
 import stat
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 import unicodedata
 
-from .errors import SnapshotError
+from schemii.common.backends.files import SnapshotError, SnapshotInfo
 
 if TYPE_CHECKING:
     import sqlite3
@@ -67,15 +67,6 @@ class _Budget:
             yield
         finally:
             lock.release()
-
-
-@dataclass(frozen=True)
-class SnapshotInfo:
-    snapshot_id: str
-    generation: int
-    label: str
-    refreshed_at: str
-    mode: Literal["read_only"] = "read_only"
 
 
 @dataclass(frozen=True)
@@ -583,17 +574,16 @@ class SnapshotRegistry:
         budget.remaining()
         return entry
 
-    def validate(
+    def registration(
         self,
         snapshot_id: str,
         generation: int,
         *,
         deadline: float | None = None,
         check: Callable[[], None] | None = None,
-    ) -> SnapshotInfo:
-        return self._checked(
-            snapshot_id, generation, _Budget.read(deadline, check)
-        ).info
+    ) -> tuple[SnapshotInfo, str]:
+        entry = self._checked(snapshot_id, generation, _Budget.read(deadline, check))
+        return entry.info, entry.digest
 
     def fingerprint(
         self,
@@ -614,7 +604,7 @@ class SnapshotRegistry:
         snapshot_id: str,
         generation: int,
         *,
-        expected_sha256: str | None = None,
+        expected_sha256: str,
         deadline: float | None = None,
         check: Callable[[], None] | None = None,
     ) -> Iterator[sqlite3.Connection]:
@@ -622,9 +612,7 @@ class SnapshotRegistry:
         budget = _Budget.read(deadline, check)
         with ExitStack() as lifetime:
             entry = self._checked(snapshot_id, generation, budget, lifetime)
-            if expected_sha256 is not None and (
-                type(expected_sha256) is not str or expected_sha256 != entry.digest
-            ):
+            if type(expected_sha256) is not str or expected_sha256 != entry.digest:
                 raise SnapshotError("snapshot_stale")
             connection = _connect(self._root, entry, inspect=False, budget=budget)
             lifetime.callback(connection.close)

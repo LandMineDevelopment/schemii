@@ -8,7 +8,6 @@ opening one to inspect its schema could recover (and remove) a hot journal.
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
@@ -18,7 +17,11 @@ import re
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 import unicodedata
+
+if TYPE_CHECKING:
+    from schemii.common.backends.files import WritableInfo
 
 MOUNT = Path("/run/schemii/writable")
 APP_UID = 10001
@@ -252,23 +255,21 @@ def inventory(
     return entries, pin
 
 
-@dataclass(frozen=True)
-class WritableInfo:
-    writable_id: str
-    label: str
-
-
 def enabled() -> bool:
     return os.getenv("SCHEMII_SQLITE_WRITABLE_ROOT") == str(MOUNT) and bool(
         os.getenv("SCHEMII_SQLITE_WRITABLE_PIN")
     )
 
 
-def _live(selected: str | None = None) -> tuple[WritableInfo, ...]:
+def _live(expected_pin: str, selected: str | None = None) -> tuple[WritableInfo, ...]:
+    from schemii.common.backends.files import WritableInfo
+
     try:
         _require(enabled())
         info, before, entries, pin = _manifest(MOUNT)
-        _require(entries and pin == os.getenv("SCHEMII_SQLITE_WRITABLE_PIN"))
+        _require(
+            entries and pin == expected_pin == os.getenv("SCHEMII_SQLITE_WRITABLE_PIN")
+        )
         verified = []
         for entry in entries:
             key = entry["writable_id"]
@@ -285,16 +286,14 @@ def _live(selected: str | None = None) -> tuple[WritableInfo, ...]:
         raise InvalidStorage("working database unavailable") from None
 
 
-def list_databases() -> tuple[WritableInfo, ...]:
-    if os.getenv("SCHEMII_SQLITE_WRITABLE_ROOT") is None:
-        return ()
-    return _live()
+def list_databases(expected_pin: str) -> tuple[WritableInfo, ...]:
+    return _live(expected_pin)
 
 
-def database_path(writable_id: str) -> Path:
+def database_path(writable_id: str, expected_pin: str) -> Path:
     """Only an approved manifest entry can select a live file."""
     _require(type(writable_id) is str)
-    (entry,) = _live(writable_id)
+    (entry,) = _live(expected_pin, writable_id)
     return MOUNT / entry.writable_id / DATABASE
 
 

@@ -6,12 +6,12 @@ import json
 import secrets
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Callable, Iterator, Protocol
 
-from schemii.common.postgres.console.execution import ConsoleQueryResult
-from schemii.common.postgres.console.models import (
+from schemii.common.backends.results import QueryResult
+from schemii.common.backends.console import (
     ConsoleExecution,
     ConsoleResultColumn,
     ConsoleResultSummary,
@@ -67,7 +67,6 @@ class ConsoleExecutionRecord:
     target: ConsoleTarget
     statements: tuple[str, ...]
     page_size: int
-    backend_pid: int | None = None
     cancel_requested: bool = False
     report_only: bool = False
 
@@ -78,8 +77,8 @@ class ConsoleTransactionRecord:
     transaction: ConsoleTransaction
     workspace_revision: int
     target: ConsoleTarget
-    backend_pid: int
     maximum_expires_at: datetime
+    commit_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,7 +132,6 @@ class ConsoleRepository(Protocol):
         console_id: str,
         workspace_revision: int,
         target: ConsoleTarget,
-        backend_pid: int,
         created_at: datetime,
         expires_at: datetime,
         maximum_expires_at: datetime,
@@ -144,6 +142,10 @@ class ConsoleRepository(Protocol):
         owner_id: str,
         transaction_id: str,
     ) -> ConsoleTransactionRecord: ...
+
+    def set_commit_pending(
+        self, owner_id: str, workspace_id: str, transaction_id: str, expected_revision: int, pending: bool,
+    ) -> None: ...
 
     def finish_transaction(
         self,
@@ -163,21 +165,18 @@ class ConsoleRepository(Protocol):
     ) -> ConsoleTransactionRecord: ...
 
     def expire_transaction(
-        self,
-        owner_id: str,
-        transaction_id: str,
-        now: datetime,
+        self, owner_id: str, transaction_id: str, now: datetime, *, rolled_back: bool = False,
     ) -> ConsoleTransactionRecord: ...
 
     def claim(self, owner_id: str, execution_id: str, now: datetime) -> ConsoleExecutionRecord | None: ...
 
-    def publish_backend(self, owner_id: str, execution_id: str, backend_pid: int, now: datetime) -> bool: ...
+    def publish_dispatch(self, owner_id: str, execution_id: str, now: datetime) -> bool: ...
 
     def succeed(
         self,
         owner_id: str,
         execution_id: str,
-        results: tuple[ConsoleQueryResult, ...],
+        results: tuple[QueryResult, ...],
         expires_at: datetime,
         now: datetime,
     ) -> ConsoleExecutionRecord: ...
@@ -323,19 +322,7 @@ class InMemoryConsoleRepository:
     def recover_transactions(self, now: datetime) -> None:
         with self._lock:
             for identifier, record in list(self._transactions.items()):
-                if record.transaction.status not in {"open", "failed"}:
-                    continue
-                self._transactions[identifier] = self._replace_transaction(
-                    record,
-                    transaction=record.transaction.model_copy(
-                        update={
-                            "revision": record.transaction.revision + 1,
-                            "status": "expired",
-                            "updated_at": now,
-                            "expires_at": now,
-                        }
-                    ),
-                )
+                self.expire_transaction(record.owner_id, identifier, now)
 
     def prune_operational_receipts(self, before: datetime) -> None:
         with self._lock:
@@ -395,7 +382,7 @@ class InMemoryConsoleRepository:
                 transaction_record = self._transaction_record(owner_id, transaction_id)
                 if transaction_record.transaction.workspace_id != workspace_id:
                     raise ConsoleNotFoundError()
-                if transaction_record.transaction.status != "open":
+                if transaction_record.transaction.status != "open" or transaction_record.commit_pending:
                     raise ConsoleConflictError(
                         "console_transaction_not_open",
                         "The Console transaction is not open",
@@ -432,7 +419,7 @@ class InMemoryConsoleRepository:
             )
             self._records[identifier] = record
             if transaction_record is not None:
-                self._transactions[transaction_id] = self._replace_transaction(
+                self._transactions[transaction_id] = replace(
                     transaction_record,
                     transaction=transaction_record.transaction.model_copy(
                         update={
@@ -450,7 +437,7 @@ class InMemoryConsoleRepository:
 
     def create_transaction(
         self, owner_id, workspace_id, console_id, workspace_revision, target,
-        backend_pid, created_at, expires_at, maximum_expires_at,
+        created_at, expires_at, maximum_expires_at,
     ):
         with self._lock:
             if any(
@@ -479,7 +466,6 @@ class InMemoryConsoleRepository:
                 ),
                 workspace_revision=workspace_revision,
                 target=target,
-                backend_pid=backend_pid,
                 maximum_expires_at=maximum_expires_at,
             )
             self._transactions[identifier] = record
@@ -488,6 +474,15 @@ class InMemoryConsoleRepository:
     def get_transaction(self, owner_id, transaction_id):
         with self._lock:
             return self._transaction_record(owner_id, transaction_id)
+
+    def set_commit_pending(self, owner_id, workspace_id, transaction_id, expected_revision, pending):
+        with self._lock:
+            record = self._transaction_record(owner_id, transaction_id)
+            transaction = record.transaction
+            if (transaction.workspace_id != workspace_id or transaction.revision != expected_revision
+                    or transaction.status != "open" or record.commit_pending == pending):
+                raise ConsoleConflictError("console_transaction_changed", "The Console transaction changed")
+            self._transactions[transaction_id] = replace(record, commit_pending=pending)
 
     def finish_transaction(
         self, owner_id, workspace_id, transaction_id, expected_revision,
@@ -499,21 +494,20 @@ class InMemoryConsoleRepository:
             record = self._transaction_record(owner_id, transaction_id)
             if record.transaction.workspace_id != workspace_id:
                 raise ConsoleNotFoundError()
-            if record.transaction.revision != expected_revision:
+            if (record.transaction.revision != expected_revision or record.transaction.status not in {"open", "failed"}
+                    or record.commit_pending != (terminal_status != "rolled_back")):
                 raise ConsoleConflictError(
                     "console_transaction_changed",
                     "The Console transaction changed after the confirmation opened",
                 )
-            if record.transaction.status not in {"open", "failed"}:
-                return record
-            updated = self._replace_transaction(
-                record,
+            updated = replace(
+                record, commit_pending=False,
                 transaction=record.transaction.model_copy(
                     update={
                         "revision": record.transaction.revision + 1,
                         "status": terminal_status,
                         "updated_at": now,
-                        "expires_at": now,
+                        "expires_at": min(now, record.maximum_expires_at),
                     }
                 ),
             )
@@ -523,10 +517,10 @@ class InMemoryConsoleRepository:
     def fail_transaction(self, owner_id, transaction_id, now):
         with self._lock:
             record = self._transaction_record(owner_id, transaction_id)
-            if record.transaction.status != "open":
+            if record.transaction.status != "open" or record.commit_pending:
                 return record
-            updated = self._replace_transaction(
-                record,
+            updated = replace(
+                record, commit_pending=False,
                 transaction=record.transaction.model_copy(
                     update={
                         "revision": record.transaction.revision + 1,
@@ -538,19 +532,19 @@ class InMemoryConsoleRepository:
             self._transactions[transaction_id] = updated
             return updated
 
-    def expire_transaction(self, owner_id, transaction_id, now):
+    def expire_transaction(self, owner_id, transaction_id, now, *, rolled_back=False):
         with self._lock:
             record = self._transaction_record(owner_id, transaction_id)
             if record.transaction.status not in {"open", "failed"}:
                 return record
-            updated = self._replace_transaction(
-                record,
+            updated = replace(
+                record, commit_pending=False,
                 transaction=record.transaction.model_copy(
                     update={
                         "revision": record.transaction.revision + 1,
-                        "status": "expired",
+                        "status": "uncertain" if record.commit_pending and not rolled_back else "expired",
                         "updated_at": now,
-                        "expires_at": now,
+                        "expires_at": min(now, record.maximum_expires_at),
                     }
                 ),
             )
@@ -582,7 +576,7 @@ class InMemoryConsoleRepository:
             self._records[execution_id] = updated
             return updated
 
-    def publish_backend(self, owner_id, execution_id, backend_pid, now):
+    def publish_dispatch(self, owner_id, execution_id, now):
         with self._lock:
             record = self._record(owner_id, execution_id)
             if record.execution.status != "running":
@@ -592,7 +586,6 @@ class InMemoryConsoleRepository:
                 execution=record.execution.model_copy(
                     update={"revision": record.execution.revision + 1, "updated_at": now}
                 ),
-                backend_pid=backend_pid,
             )
             self._records[execution_id] = updated
             return not updated.cancel_requested
@@ -644,7 +637,6 @@ class InMemoryConsoleRepository:
                     now=now,
                     results=summaries,
                 ),
-                backend_pid=None,
             )
             self._records[execution_id] = updated
             return updated
@@ -665,7 +657,6 @@ class InMemoryConsoleRepository:
                     error_message=message,
                     error_statement_index=statement_index,
                 ),
-                backend_pid=None,
                 cancel_requested=cancelled or record.cancel_requested,
             )
             self._records[execution_id] = updated
@@ -848,28 +839,11 @@ class InMemoryConsoleRepository:
             "target": record.target,
             "statements": record.statements,
             "page_size": record.page_size,
-            "backend_pid": record.backend_pid,
             "cancel_requested": record.cancel_requested,
             "report_only": record.report_only,
             **changes,
         }
         return ConsoleExecutionRecord(**values)
-
-    @staticmethod
-    def _replace_transaction(
-        record: ConsoleTransactionRecord,
-        **changes: Any,
-    ) -> ConsoleTransactionRecord:
-        values = {
-            "owner_id": record.owner_id,
-            "transaction": record.transaction,
-            "workspace_revision": record.workspace_revision,
-            "target": record.target,
-            "backend_pid": record.backend_pid,
-            "maximum_expires_at": record.maximum_expires_at,
-            **changes,
-        }
-        return ConsoleTransactionRecord(**values)
 
 
 class PostgresConsoleRepository:
@@ -910,13 +884,11 @@ class PostgresConsoleRepository:
     def _transaction(self) -> Iterator[Any]:
         connection = self._connection_factory()
         try:
-            yield connection
-            connection.commit()
+            with connection:
+                yield connection
         except ConsoleRepositoryError:
-            connection.rollback()
             raise
         except Exception as error:
-            connection.rollback()
             if getattr(error, "sqlstate", None) == "23505":
                 constraint = getattr(getattr(error, "diag", None), "constraint_name", None)
                 if constraint == "console_transactions_one_active_workspace":
@@ -941,8 +913,6 @@ class PostgresConsoleRepository:
             raise ConsoleStorageUnavailableError(
                 "Console metadata is temporarily unavailable"
             ) from error
-        finally:
-            connection.close()
 
     def recover_interrupted(self, now):
         with self._transaction() as connection:
@@ -951,7 +921,6 @@ class PostgresConsoleRepository:
                     """
                     UPDATE schemii.console_executions
                     SET status = 'failed', revision = revision + 1,
-                        backend_pid = NULL,
                         error_code = 'console_execution_interrupted',
                         error_message = 'Console execution stopped before producing a result',
                         updated_at = %s
@@ -1013,7 +982,8 @@ class PostgresConsoleRepository:
                 cursor.execute(
                     """
                     UPDATE schemii.console_transactions
-                    SET status = 'expired', revision = revision + 1,
+                    SET status = CASE WHEN commit_pending THEN 'uncertain' ELSE 'expired' END,
+                        commit_pending = false, revision = revision + 1,
                         updated_at = %s, expires_at = LEAST(%s, maximum_expires_at)
                     WHERE status IN ('open', 'failed')
                     """,
@@ -1035,7 +1005,7 @@ class PostgresConsoleRepository:
                     )
                     if transaction_row["workspace_id"] != workspace_id:
                         raise ConsoleNotFoundError()
-                    if transaction_row["status"] != "open":
+                    if transaction_row["status"] != "open" or transaction_row["commit_pending"]:
                         raise ConsoleConflictError(
                             "console_transaction_not_open",
                             "The Console transaction is not open",
@@ -1100,7 +1070,7 @@ class PostgresConsoleRepository:
 
     def create_transaction(
         self, owner_id, workspace_id, console_id, workspace_revision, target,
-        backend_pid, created_at, expires_at, maximum_expires_at,
+        created_at, expires_at, maximum_expires_at,
     ):
         identifier = f"ctx_{secrets.token_hex(16)}"
         with self._transaction() as connection:
@@ -1110,17 +1080,17 @@ class PostgresConsoleRepository:
                     INSERT INTO schemii.console_transactions (
                         id, owner_id, workspace_id, console_id, workspace_revision,
                         connection_owner_id, connection_id, connection_revision, database_name, namespace,
-                        backend_pid, status, created_at, updated_at, expires_at,
+                        status, created_at, updated_at, expires_at,
                         maximum_expires_at
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                              %s, 'open', %s, %s, %s, %s)
+                              'open', %s, %s, %s, %s)
                     RETURNING *
                     """,
                     (
                         identifier, owner_id, workspace_id, console_id,
                         workspace_revision, target.connection_owner_id or owner_id, target.connection_id,
                         target.connection_revision, target.database, target.namespace,
-                        backend_pid, created_at, created_at, expires_at,
+                        created_at, created_at, expires_at,
                         maximum_expires_at,
                     ),
                 )
@@ -1141,6 +1111,21 @@ class PostgresConsoleRepository:
                     raise ConsoleNotFoundError()
                 return self._transaction_from_row(cursor, row)
 
+    def set_commit_pending(self, owner_id, workspace_id, transaction_id, expected_revision, pending):
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE schemii.console_transactions SET commit_pending = %s
+                    WHERE owner_id = %s AND workspace_id = %s AND id = %s AND revision = %s
+                      AND status = 'open' AND commit_pending <> %s
+                    RETURNING id
+                    """,
+                    (pending, owner_id, workspace_id, transaction_id, expected_revision, pending),
+                )
+                if cursor.fetchone() is None:
+                    raise ConsoleConflictError("console_transaction_changed", "The Console transaction changed")
+
     def finish_transaction(
         self, owner_id, workspace_id, transaction_id, expected_revision,
         terminal_status, now,
@@ -1152,9 +1137,8 @@ class PostgresConsoleRepository:
                 row = self._locked_transaction(cursor, owner_id, transaction_id)
                 if row["workspace_id"] != workspace_id:
                     raise ConsoleNotFoundError()
-                if row["status"] not in {"open", "failed"}:
-                    return self._transaction_from_row(cursor, row)
-                if int(row["revision"]) != expected_revision:
+                if (int(row["revision"]) != expected_revision or row["status"] not in {"open", "failed"}
+                        or row["commit_pending"] != (terminal_status != "rolled_back")):
                     raise ConsoleConflictError(
                         "console_transaction_changed",
                         "The Console transaction changed after the confirmation opened",
@@ -1162,8 +1146,8 @@ class PostgresConsoleRepository:
                 cursor.execute(
                     """
                     UPDATE schemii.console_transactions
-                    SET status = %s, revision = revision + 1,
-                        updated_at = %s, expires_at = %s
+                    SET status = %s, commit_pending = false, revision = revision + 1,
+                        updated_at = %s, expires_at = LEAST(%s, maximum_expires_at)
                     WHERE owner_id = %s AND id = %s AND revision = %s
                     RETURNING *
                     """,
@@ -1184,7 +1168,7 @@ class PostgresConsoleRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 row = self._locked_transaction(cursor, owner_id, transaction_id)
-                if row["status"] != "open":
+                if row["status"] != "open" or row["commit_pending"]:
                     return self._transaction_from_row(cursor, row)
                 cursor.execute(
                     """
@@ -1197,7 +1181,7 @@ class PostgresConsoleRepository:
                 )
                 return self._transaction_from_row(cursor, cursor.fetchone())
 
-    def expire_transaction(self, owner_id, transaction_id, now):
+    def expire_transaction(self, owner_id, transaction_id, now, *, rolled_back=False):
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 row = self._locked_transaction(cursor, owner_id, transaction_id)
@@ -1206,12 +1190,13 @@ class PostgresConsoleRepository:
                 cursor.execute(
                     """
                     UPDATE schemii.console_transactions
-                    SET status = 'expired', revision = revision + 1,
-                        updated_at = %s, expires_at = %s
+                    SET status = CASE WHEN commit_pending AND NOT %s THEN 'uncertain' ELSE 'expired' END,
+                        commit_pending = false, revision = revision + 1,
+                        updated_at = %s, expires_at = LEAST(%s, maximum_expires_at)
                     WHERE owner_id = %s AND id = %s
                     RETURNING *
                     """,
-                    (now, now, owner_id, transaction_id),
+                    (rolled_back, now, now, owner_id, transaction_id),
                 )
                 return self._transaction_from_row(cursor, cursor.fetchone())
 
@@ -1231,17 +1216,17 @@ class PostgresConsoleRepository:
                 row = cursor.fetchone()
                 return None if row is None else self._record_from_row(row)
 
-    def publish_backend(self, owner_id, execution_id, backend_pid, now):
+    def publish_dispatch(self, owner_id, execution_id, now):
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     """
                     UPDATE schemii.console_executions
-                    SET backend_pid = %s, revision = revision + 1, updated_at = %s
+                    SET revision = revision + 1, updated_at = %s
                     WHERE owner_id = %s AND id = %s AND status = 'running'
                     RETURNING cancel_requested
                     """,
-                    (backend_pid, now, owner_id, execution_id),
+                    (now, owner_id, execution_id),
                 )
                 row = cursor.fetchone()
                 return row is not None and not bool(row["cancel_requested"])
@@ -1303,7 +1288,7 @@ class PostgresConsoleRepository:
                     """
                     UPDATE schemii.console_executions
                     SET status = 'succeeded', revision = revision + 1,
-                        completed_statement_indexes = %s, backend_pid = NULL,
+                        completed_statement_indexes = %s,
                         updated_at = %s
                     WHERE owner_id = %s AND id = %s AND status = 'running'
                     RETURNING *
@@ -1348,7 +1333,7 @@ class PostgresConsoleRepository:
                     SELECT id, owner_id, workspace_id, console_id, transaction_id,
                            revision, workspace_revision, connection_id, connection_revision,
                            connection_owner_id, database_name, namespace, status, page_size,
-                           completed_statement_indexes, backend_pid, cancel_requested, report_only,
+                           completed_statement_indexes, cancel_requested, report_only,
                            error_code, error_message, error_statement_index, created_at, updated_at,
                            (SELECT json_agg(shape ORDER BY shape.statement_index)
                             FROM (
@@ -1625,7 +1610,7 @@ class PostgresConsoleRepository:
         cursor.execute(
             """
             UPDATE schemii.console_executions
-            SET status = %s, revision = revision + 1, backend_pid = NULL,
+            SET status = %s, revision = revision + 1,
                 cancel_requested = cancel_requested OR %s,
                 error_code = %s, error_message = %s,
                 error_statement_index = %s, updated_at = %s
@@ -1691,7 +1676,6 @@ class PostgresConsoleRepository:
                 connection_owner_id=(row.get("connection_owner_id") if row.get("connection_owner_id") != row["owner_id"] else None),
             ),
             statements=tuple(row["statements"]), page_size=int(row["page_size"]),
-            backend_pid=row["backend_pid"],
             cancel_requested=bool(row["cancel_requested"]),
             report_only=row.get("report_only", row["workspace_id"] is None),
         )
@@ -1727,6 +1711,6 @@ class PostgresConsoleRepository:
                 namespace=row["namespace"],
                 connection_owner_id=(row.get("connection_owner_id") if row.get("connection_owner_id") != row["owner_id"] else None),
             ),
-            backend_pid=int(row["backend_pid"]),
             maximum_expires_at=row["maximum_expires_at"],
+            commit_pending=row["commit_pending"],
         )

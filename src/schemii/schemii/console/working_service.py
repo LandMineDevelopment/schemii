@@ -8,8 +8,7 @@ from uuid import UUID
 from schemii.common.auth.sessions import SessionEndedError
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.store import ConnectionNotFoundError
-from schemii.common.sqlite.errors import WorkingError
-from schemii.common.sqlite.reader import SnapshotReadError
+from schemii.common.backends.files import SnapshotReadError, WorkingError
 
 Outcome = Literal[
     "committed", "uncertain", "busy", "validation", "stale", "revoked", "rolled_back"

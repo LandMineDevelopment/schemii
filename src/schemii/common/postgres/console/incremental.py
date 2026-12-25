@@ -4,19 +4,28 @@ Cursor.stream() cannot supply command-only or empty-result receipts. This small
 driver boundary retains their final PGresult metadata without buffering rows.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+import json
 from typing import Any
 
-from psycopg import generators, pq
-from psycopg.adapt import Transformer
+from psycopg import Error, generators, pq
+from psycopg.adapt import PyFormat, Transformer
 from psycopg.errors import error_from_result
 
+from schemii.common.backends.console import ConsoleResultColumn
+from schemii.common.backends.errors import ConsoleLimitError, ConsoleQueryError
+from schemii.common.backends.results import QueryResult, Statement
+from schemii.common.query_executions.activity import statement_progress
 from schemii.common.query_executions.cancellation import check_query_authority
+
+from .execution import ConsoleValueLimitError, json_console_value
 
 
 def execute_incremental(
     connection: Any,
-    statement: str,
+    statement: Statement,
+    check: Callable[[], None],
     consume: Callable[[tuple[Any, ...]], None],
 ) -> tuple[tuple[tuple[str, int], ...], str]:
     """Dispatch exactly once, adapt one row, and restore protocol on all exits.
@@ -37,7 +46,15 @@ def execute_incremental(
         sent = False
         consumer_failed = False
         try:
-            pg.send_query_params(statement.encode(encoding), None)
+            # Native positional parameters ($1, $2, ...) keep SQL identical to
+            # the text parsed by pglast, including literal percent signs.
+            values = statement.parameters
+            parameters = transformer.dump_sequence(values, [PyFormat.AUTO] * len(values))
+            check()
+            pg.send_query_params(
+                statement.sql.encode(encoding), parameters,
+                param_types=transformer.types, param_formats=transformer.formats,
+            )
             sent = True
             pg.set_single_row_mode()
             connection.wait(generators.send(pg))
@@ -92,3 +109,99 @@ def execute_incremental(
                 except Exception:
                     # A broken transport must not retain an unusable permit.
                     connection.close()
+
+
+@contextmanager
+def console_errors(
+    statement_index: int,
+    check: Callable[[], None] | None = None,
+    *,
+    statement: Statement | None = None,
+) -> Iterator[None]:
+    """Map only native failures. Preserve the caller's scoped access denials."""
+    try:
+        yield
+    except ConsoleValueLimitError as error:
+        raise ConsoleLimitError(
+            str(error), statement_index=statement_index,
+            resource="console_result_cell", limit_name="console.results.maximum_cell_bytes",
+            limit=error.limit, observed=error.observed,
+        ) from error
+    except Error as error:
+        # A stopped lease must not look like an ordinary SQL error. A server
+        # timeout without an owner stop still carries its original SQLSTATE.
+        if check is not None:
+            check()
+        # Even the primary diagnostic can quote an entire bound value or a
+        # transformed fragment. Keep only fixed text for parameterized SQL.
+        message = error.diag.message_primary
+        if statement is not None and statement.parameters and message not in (
+            "canceling statement due to statement timeout",
+            "canceling statement due to lock timeout",
+        ):
+            message = "PostgreSQL rejected the parameterized query"
+        raise ConsoleQueryError(
+            message or "PostgreSQL rejected the query",
+            statement_index=statement_index, sqlstate=error.sqlstate,
+        ) from None
+
+
+def result_columns(connection, description: tuple[tuple[str, int], ...]) -> tuple[ConsoleResultColumn, ...]:
+    if not description:
+        return ()
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT oid::integer AS oid, pg_catalog.format_type(oid, NULL) AS data_type "
+            "FROM pg_catalog.pg_type WHERE oid = ANY(%s::oid[])",
+            (list({oid for _, oid in description}),),
+        )
+        names = {row["oid"]: row["data_type"] for row in cursor}
+    return tuple(
+        ConsoleResultColumn(name=name, data_type=names.get(oid, f"oid:{oid}"))
+        for name, oid in description
+    )
+
+
+def execute_console_statements(
+    connection: Any,
+    statements: tuple[Statement, ...],
+    *,
+    check: Callable[[], None],
+    maximum_result_bytes: int,
+    maximum_cell_bytes: int,
+    start: int = 0,
+) -> tuple[QueryResult, ...]:
+    """Execute each command once and materialize only bounded JSON-safe rows."""
+    results = []
+    for index, statement in enumerate(statements, start):
+        statement_progress(index)
+        rows = []
+        result_bytes = 0
+
+        def consume(raw_row):
+            nonlocal result_bytes
+            converted = tuple(
+                json_console_value(value, maximum_bytes=maximum_cell_bytes)
+                for value in raw_row
+            )
+            result_bytes += len(json.dumps(converted, ensure_ascii=False).encode("utf-8"))
+            if result_bytes > maximum_result_bytes:
+                raise ConsoleLimitError(
+                    f"This statement needs more than the configured {maximum_result_bytes}-byte Console memory page. Narrow the selected columns or use managed read and its streaming download.",
+                    statement_index=index, resource="console_result_memory",
+                    limit_name="console.results.page_memory_bytes",
+                    limit=maximum_result_bytes, observed=result_bytes,
+                )
+            rows.append(converted)
+
+        with console_errors(index, check, statement=statement):
+            description, status = execute_incremental(connection, statement, check, consume)
+            check()
+            columns = result_columns(connection, description)
+            results.append(QueryResult(
+                statement_index=index, command=status.split(" ", 1)[0],
+                columns=columns, rows=tuple(rows), truncated=False,
+            ))
+        statement_progress(index, True)
+    check()
+    return tuple(results)

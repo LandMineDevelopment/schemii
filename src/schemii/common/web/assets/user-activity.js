@@ -8,7 +8,9 @@ export function trackUserActivity({ document, window, fetch, now = Date.now }) {
     pending = true;
     lastSent = now();
     try {
-      await fetch('/api/v1/activity', { method: 'POST', cache: 'no-store' });
+      const response = await fetch('/api/v1/activity', { method: 'POST', cache: 'no-store' });
+      // Finish the request even when the 204 response contains no bytes.
+      await response.arrayBuffer();
     } catch { /* No background retry: the next user interaction may try again. */ }
     finally { pending = false; }
   }

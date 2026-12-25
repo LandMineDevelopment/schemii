@@ -1,0 +1,357 @@
+"""Mode-specific file identity, admission and native transaction lifetimes."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+import os
+from time import monotonic
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import BaseModel, ValidationError
+
+from schemii.common.backends import (
+    BackendUnavailableError,
+    TargetIdentity,
+    TargetOperation,
+    TargetResource,
+)
+from schemii.common.backends.budgets import ReadBudget
+from schemii.common.backends.files import (
+    FileRegistration,
+    SnapshotError,
+    SnapshotInfo,
+    SnapshotReadError,
+    WorkingError,
+    WritableInfo,
+)
+from schemii.common.connections.models import (
+    ManagedSnapshotMetadata,
+    ManagedSnapshotProfile,
+    ManagedWorkingMetadata,
+    ManagedWorkingProfile,
+    ResolvedManagedSnapshot,
+    ResolvedWorkingCopy,
+)
+
+from . import writable
+from .reader import admit
+from .snapshots import SnapshotRegistry, _configure
+
+if TYPE_CHECKING:
+    import sqlite3
+
+
+_SHARED = frozenset(
+    {
+        TargetOperation.ASSIGN_ROLE,
+        TargetOperation.TEST_CONNECTION,
+        TargetOperation.INSPECT_CATALOG,
+        TargetOperation.BROWSE_ROWS,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SQLiteTarget:
+    identity: TargetIdentity
+    name: str
+    mode: Literal["read_only", "read_write"]
+    sha256: str | None = field(default=None, repr=False)
+
+    @property
+    def resource(self) -> str:
+        (name,) = self.identity.resource.parts
+        if type(name) is not str:
+            raise BackendUnavailableError()
+        return name
+
+    @property
+    def generation(self) -> int:
+        generation = self.identity.resource.generation
+        if self.mode != "read_only" or generation is None:
+            raise BackendUnavailableError()
+        return generation
+
+
+class SnapshotFiles:
+    profile_type = ManagedSnapshotProfile
+    resolved_type = ResolvedManagedSnapshot
+    operations = _SHARED | {
+        TargetOperation.LIST_NAMESPACES,
+        TargetOperation.CONSOLE_READ,
+        TargetOperation.CSV_EXPORT,
+    }
+
+    def __init__(self, registry: SnapshotRegistry) -> None:
+        self._registry = registry
+
+    @staticmethod
+    def identity_for(profile: BaseModel) -> TargetIdentity:
+        if (
+            type(profile) is not ManagedSnapshotProfile
+            and type(profile) is not ResolvedManagedSnapshot
+        ):
+            raise BackendUnavailableError()
+        return TargetIdentity(
+            TargetResource("sqlite", (profile.snapshot_id,), profile.generation),
+            profile.owner_id,
+            profile.id,
+            profile.revision,
+            profile.mode,
+        )
+
+    def _target(self, value: BaseModel) -> SQLiteTarget:
+        if type(value) is not self.resolved_type:
+            raise BackendUnavailableError()
+        return SQLiteTarget(
+            self.identity_for(value), value.name, "read_only", value.sha256
+        )
+
+    def list_available(self, budget: ReadBudget) -> tuple[SnapshotInfo, ...]:
+        return self._registry.list_snapshots(
+            deadline=budget.deadline, check=budget.check
+        )
+
+    def refresh(self) -> None:
+        self._registry.refresh()
+
+    def register(
+        self,
+        actor_id: str,
+        resource: str,
+        budget: ReadBudget,
+        *,
+        generation: int | None = None,
+    ) -> FileRegistration:
+        if generation is None:
+            raise SnapshotError("snapshot_invalid")
+        with admit(budget, actor_id, resource):
+            info, digest = self._registry.registration(
+                resource, generation, deadline=budget.deadline, check=budget.check
+            )
+        return FileRegistration(
+            ManagedSnapshotMetadata(
+                backend="sqlite",
+                profile_version=1,
+                name=info.label,
+                snapshot_id=info.snapshot_id,
+                generation=info.generation,
+            ),
+            digest,
+        )
+
+    def validate(self, target: BaseModel, actor_id: str, budget: ReadBudget) -> None:
+        selected = self._target(target)
+        with admit(budget, actor_id, selected.resource):
+            self._verify(selected, budget)
+
+    def _verify(self, target: SQLiteTarget, budget: ReadBudget) -> None:
+        digest = self._registry.fingerprint(
+            target.resource,
+            target.generation,
+            deadline=budget.deadline,
+            check=budget.check,
+        )
+        if digest != target.sha256:
+            raise SnapshotError("snapshot_stale")
+
+    @contextmanager
+    def _database(
+        self, target: SQLiteTarget, budget: ReadBudget, write: bool
+    ) -> Iterator[sqlite3.Connection]:
+        if write or target.mode != "read_only" or not target.sha256:
+            raise SnapshotReadError("snapshot_denied")
+        try:
+            with (
+                self._registry.open_readonly(
+                    target.resource,
+                    target.generation,
+                    expected_sha256=target.sha256,
+                    deadline=budget.deadline,
+                    check=budget.check,
+                ) as db,
+                budget.cancel.attach(db.interrupt),
+            ):
+                budget.check()
+                yield db
+        except SnapshotError as error:
+            raise SnapshotReadError(error.code) from None
+        except MemoryError:
+            raise SnapshotReadError("snapshot_limit") from None
+        except (OverflowError, UnicodeError):
+            raise SnapshotReadError("snapshot_denied") from None
+        except (ValidationError, AttributeError):
+            raise SnapshotReadError("sqlite_unavailable") from None
+
+
+def _begin(db: sqlite3.Connection, write: bool) -> None:
+    _configure(db)
+    db.execute("PRAGMA foreign_keys=ON")
+    if db.execute("PRAGMA foreign_keys").fetchone() != (1,):
+        raise WorkingError("working_unavailable")
+    if db.execute("PRAGMA main.journal_mode").fetchone() != ("delete",):
+        raise WorkingError("working_unavailable")
+    if write:
+        db.execute("PRAGMA query_only=OFF")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("PRAGMA query_only=ON")
+    else:
+        db.execute("BEGIN")
+    # Pin a real read transaction now, before authorization is rechecked.
+    if db.execute("PRAGMA main.page_count").fetchone()[0] <= 0:
+        raise WorkingError("working_unavailable")
+    db.execute("PRAGMA busy_timeout=0")
+
+
+def commit(db: sqlite3.Connection, budget: ReadBudget) -> None:
+    budget.check()
+    try:
+        db.commit()
+    except Exception:
+        # A failed COMMIT with the transaction still open (e.g. SQLITE_BUSY
+        # or a deferred constraint) can be rolled back with certainty.
+        if not db.in_transaction:
+            raise WorkingError("working_uncertain") from None
+        raise
+
+
+def _rollback(db: sqlite3.Connection) -> None:
+    import sqlite3
+
+    if db.in_transaction:
+        try:
+            db.rollback()
+        except sqlite3.Error:
+            raise WorkingError("working_uncertain") from None
+
+
+@contextmanager
+def _diagnostics(budget: ReadBudget) -> Iterator[None]:
+    import sqlite3
+
+    try:
+        yield
+    except (SnapshotReadError, SnapshotError) as error:
+        raise WorkingError("working_" + error.code.partition("_")[2]) from None
+    except (writable.InvalidStorage, OSError, AttributeError, ValidationError):
+        raise WorkingError("working_unavailable") from None
+    except (OverflowError, UnicodeError):
+        raise WorkingError("working_invalid") from None
+    except MemoryError:
+        raise WorkingError("working_limit") from None
+    except sqlite3.Error as error:
+        try:
+            budget.check()
+        except SnapshotReadError as stop:
+            raise WorkingError(stop.code.replace("snapshot_", "working_")) from None
+        code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+        if code in (getattr(sqlite3, "SQLITE_BUSY"), getattr(sqlite3, "SQLITE_LOCKED")):
+            raise WorkingError("working_busy") from None
+        if isinstance(error, sqlite3.IntegrityError):
+            raise WorkingError("working_invalid") from None
+        raise WorkingError("working_unavailable") from None
+
+
+class WorkingFiles:
+    profile_type = ManagedWorkingProfile
+    resolved_type = ResolvedWorkingCopy
+    operations = _SHARED | {TargetOperation.UPDATE_ROW}
+
+    def __init__(self) -> None:
+        # A change of launcher selection requires a new runtime.
+        self._pin = os.environ["SCHEMII_SQLITE_WRITABLE_PIN"]
+
+    @staticmethod
+    def identity_for(profile: BaseModel) -> TargetIdentity:
+        if (
+            type(profile) is not ManagedWorkingProfile
+            and type(profile) is not ResolvedWorkingCopy
+        ):
+            raise BackendUnavailableError()
+        return TargetIdentity(
+            TargetResource("sqlite", (profile.writable_id,)),
+            profile.owner_id,
+            profile.id,
+            profile.revision,
+            "working",
+        )
+
+    def _target(self, value: BaseModel) -> SQLiteTarget:
+        if type(value) is not self.resolved_type:
+            raise BackendUnavailableError()
+        return SQLiteTarget(self.identity_for(value), value.name, "read_write")
+
+    def list_available(self, budget: ReadBudget) -> tuple[WritableInfo, ...]:
+        with _diagnostics(budget):
+            budget.check()
+            available = writable.list_databases(self._pin)
+            budget.check()
+            return available
+
+    def refresh(self) -> None:
+        # Working inventories are launch-pinned. They cannot be republished live.
+        raise WorkingError("working_denied")
+
+    def register(
+        self,
+        actor_id: str,
+        resource: str,
+        budget: ReadBudget,
+        *,
+        generation: int | None = None,
+    ) -> FileRegistration:
+        if generation is not None or type(resource) is not str:
+            raise WorkingError("working_invalid")
+        with admit(budget, actor_id, resource):
+            available = self.list_available(budget)
+            for item in available:
+                if item.writable_id == resource:
+                    return FileRegistration(
+                        ManagedWorkingMetadata(
+                            backend="sqlite",
+                            profile_version=1,
+                            name=item.label,
+                            writable_id=resource,
+                        )
+                    )
+        raise WorkingError("working_unavailable")
+
+    def validate(self, target: BaseModel, actor_id: str, budget: ReadBudget) -> None:
+        selected = self._target(target)
+        with admit(budget, actor_id, selected.resource):
+            self._verify(selected, budget)
+
+    def _verify(self, target: SQLiteTarget, budget: ReadBudget) -> None:
+        with _diagnostics(budget):
+            budget.check()
+            writable.database_path(target.resource, self._pin)
+            budget.check()
+
+    @contextmanager
+    def _database(
+        self, target: SQLiteTarget, budget: ReadBudget, write: bool
+    ) -> Iterator[sqlite3.Connection]:
+        import sqlite3
+
+        if target.mode != "read_write":
+            raise WorkingError("working_denied")
+        with _diagnostics(budget):
+            path = writable.database_path(target.resource, self._pin)
+            budget.check()
+            connection = sqlite3.connect(
+                path.as_uri() + "?mode=rw&cache=private",
+                uri=True,
+                timeout=min(0.5, budget.deadline - monotonic()),
+                isolation_level=None,
+                cached_statements=0,
+            )
+            with closing(connection), budget.cancel.attach(connection.interrupt):
+                budget.check()
+                _begin(connection, write)
+                try:
+                    self._verify(target, budget)
+                    yield connection
+                finally:
+                    _rollback(connection)

@@ -99,20 +99,21 @@ class _ReportTarget:
         return binding
 
     @contextmanager
-    def use_operation(self, actor, connection_id, operation, *, expected=None):
+    def use_operation(self, actor, connection_id, operation, *, expected=None, check_access=None,
+                      deadline=None, cancel=None):
         def check():
-            return self.check_operation(actor, connection_id, operation, expected=expected)
+            binding = self.check_operation(actor, connection_id, operation, expected=expected)
+            if check_access is not None:
+                check_access()
+            return binding
 
         try:
-            with self.services.connections.use_checked_operation(check, operation) as target:
+            with self.services.connections.use_checked_operation(
+                check, operation, deadline=deadline, cancel=cancel,
+            ) as target:
                 yield target
         except TargetChangedError as error:
             raise _changed() from error
-
-    @contextmanager
-    def use(self, actor, connection_id):
-        with self.use_operation(actor, connection_id, self.operation) as target:
-            yield target.connection
 
 
 class ReportAccess(_ReportTarget):
@@ -128,6 +129,7 @@ class ReportAccess(_ReportTarget):
             raise _forbidden()
         self.binding = None
         self.source = self._compare_source(profile, source, self.operation)
+        self._model = None
 
     def _compare_source(self, profile, source, operation, expected=None):
         if (self.grant["connection_owner_id"] != SCHEMII_CONNECTION_OWNER_ID
@@ -162,7 +164,24 @@ class ReportAccess(_ReportTarget):
             raise ApiProblem(409, "dashboard_revision_conflict", "The dashboard changed. Reload the report.")
         if self._compare_source(profile, source, operation, expected) != self.source:
             raise _changed()
+        # A shared viewer can lose fields or rows when the author edits the
+        # rules, even while the role, dashboard and source stay unchanged.
+        if self._model is not None and (not self.auth.store.factory
+                                        or row["model_revision"] != self._model.revision):
+            self.current_model()
         return self.binding
+
+    def current_model(self):
+        current = self.services.models.get(self.grant["owner_id"], self.model_id)
+        if ((current.connection_owner_id or current.owner_id) != self.source.owner_id
+                or current.connection_id != self.source.profile_id or current.database != self.profile.database):
+            raise _changed()
+        previous = self._model
+        if previous is not None and (previous.namespace != current.namespace
+                                     or previous.definition != current.definition):
+            raise ApiProblem(409, "model_revision_conflict", "The report model changed. Reload the report.")
+        self._model = current
+        return current
 
     def get(self, actor, connection_id):
         self.check_operation(actor, connection_id, self.operation)
@@ -178,11 +197,7 @@ class ReportModels:
         access.check()
         if actor != access.actor or model_id != access.model_id:
             raise ModelNotFoundError("The model was not found")
-        current = access.services.models.get(access.grant["owner_id"], model_id)
-        if ((current.connection_owner_id or current.owner_id) != access.source.owner_id
-                or current.connection_id != access.source.profile_id or current.database != access.profile.database):
-            raise _changed()
-        return current.model_copy(update={
+        return access.current_model().model_copy(update={
             "connection_id": access.profile.id,
             "connection_owner_id": access.connection_owner_id,
         })
@@ -280,7 +295,7 @@ def _decision_profiles(row):
     if row["model_id"] is None:
         raise ModelNotFoundError("Semantic model was not found")
     if row["profile"] is None or row["source"] is None:
-        raise ConnectionNotFoundError("PostgreSQL connection was not found")
+        raise ConnectionNotFoundError("Database connection was not found")
     profile = PostgresConnectionRepository.profile_from_row(
         dict(row["profile"], credential_stored=row.get("credential_stored", False)))
     source = PostgresConnectionRepository.profile_from_row(dict(row["source"], credential_stored=False))
@@ -353,7 +368,7 @@ class OwnerReportAccess(_ReportTarget):
                 if connection_id is not None:
                     expected = "user" if row["owner_id"] == actor else "schemii"
                     if row["id"] != connection_id or row["ownership"] != expected:
-                        raise ConnectionNotFoundError("PostgreSQL connection was not found")
+                        raise ConnectionNotFoundError("Database connection was not found")
                 return row
         else:
             user = self.auth.resolve(self.token)

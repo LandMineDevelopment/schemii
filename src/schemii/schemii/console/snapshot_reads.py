@@ -21,13 +21,10 @@ from typing import Literal, ParamSpec, TypeVar
 
 from schemii.common.backends import TargetOperation
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
-from schemii.common.sqlite.errors import SnapshotError
-from schemii.common.sqlite.reader import (
-    ReadBudget,
-    ReadCancellation,
-    ReadResult,
-    SnapshotReadError,
-)
+from schemii.common.backends.budgets import ReadBudget, ReadCancellation
+from schemii.common.backends.console import ConsoleResultColumn
+from schemii.common.backends.files import SnapshotError, SnapshotReadError
+from schemii.common.backends.results import QueryResult
 from schemii.schemii.workspaces.snapshot_models import valid_snapshot_binding
 
 _RESERVE_SECONDS = 30
@@ -56,7 +53,7 @@ class ReadReceipt:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class RetainedRead:
-    result: ReadResult
+    result: QueryResult
     truncated: bool = False
     stable_key: bool = False
 
@@ -76,18 +73,20 @@ def _result_bytes(read: RetainedRead) -> int:
         type(read) is not RetainedRead
         or type(read.truncated) is not bool
         or type(read.stable_key) is not bool
-        or type(read.result) is not ReadResult
+        or type(read.result) is not QueryResult
     ):
         raise SnapshotReadError("snapshot_denied")
     columns, rows = read.result.columns, read.result.rows
     if (
         type(columns) is not tuple
         or not columns
-        or any(type(name) is not str for name in columns)
+        or any(type(col) is not ConsoleResultColumn for col in columns)
         or type(rows) is not tuple
     ):
         raise SnapshotReadError("snapshot_denied")
-    size = getsizeof(columns) + sum(map(getsizeof, columns)) + getsizeof(rows)
+    size = getsizeof(columns) + getsizeof(rows)
+    for col in columns:
+        size += getsizeof(col) + getsizeof(vars(col)) + getsizeof(col.name) + getsizeof(col.data_type)
     for row in rows:
         if type(row) is not tuple or len(row) != len(columns):
             raise SnapshotReadError("snapshot_denied")

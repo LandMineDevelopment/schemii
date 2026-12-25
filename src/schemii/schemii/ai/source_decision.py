@@ -29,11 +29,12 @@ from schemii.common.connections.store import (
     InMemoryConnectionRepository,
 )
 
+CATALOG_OPERATIONS = (TargetOperation.INSPECT_CATALOG, TargetOperation.INSPECT_READABLE)
 DIRECT_OPERATIONS = {
-    "schemii_query_activity": TargetOperation.CONSOLE_READ,
-    "schemii_list_relations": TargetOperation.INSPECT_CATALOG,
-    "schemii_get_migration_plan": TargetOperation.MIGRATION_REVIEW,
-    "schemii_migration_status": TargetOperation.MIGRATION_REVIEW,
+    "schemii_query_activity": (TargetOperation.CONSOLE_READ,),
+    "schemii_list_relations": CATALOG_OPERATIONS,
+    "schemii_get_migration_plan": (TargetOperation.MIGRATION_REVIEW,),
+    "schemii_migration_status": (TargetOperation.MIGRATION_REVIEW,),
 }
 
 
@@ -133,6 +134,7 @@ def source_snapshot(
     actor: str,
     bindings: Iterable[TargetBinding],
     retained: Iterable[ApprovedSource],
+    *, grants: dict[TargetBinding, set[TargetOperation]] | None = None,
 ) -> tuple[dict[TargetBinding, datetime], dict[ApprovedSource, TargetBinding]]:
     """Resolve retained inputs and this chat's own sources in one final read."""
     expected = set(bindings)
@@ -151,6 +153,9 @@ def source_snapshot(
                 binding = connections.check_profile_operation(
                     actor, "schemii", profile, TargetOperation.AI_READ
                 )
+                if grants:
+                    for operation in grants.get(binding, ()):
+                        connections.check_profile_operation(actor, "schemii", profile, operation, expected=binding)
         except ApiProblem:
             continue
         if binding in expected:

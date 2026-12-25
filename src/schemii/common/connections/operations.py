@@ -1,20 +1,21 @@
-"""Operation checks shared by saved targets. Product and native grants still apply."""
+"""Evidence and authority for one saved target operation."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import KW_ONLY, dataclass, field
+from threading import Event
 from typing import TYPE_CHECKING
 
 from schemii.common.backends import TargetIdentity, TargetOperation
 
-from .models import ResolvedPostgresConnection
 from .policy import ConnectionTargetForbiddenError
 from .store import ConnectionNotFoundError
 
 if TYPE_CHECKING:
-    from schemii.common.postgres.adapter import PostgresAdapter
-    from schemii.common.sqlite.adapter import SQLiteAdapter
-    from schemii.common.sqlite.working import WorkingAdapter
+    from schemii.common.backends.adapter import DatabaseAdapter
+    from schemii.common.backends.budgets import ReadCancellation
 
 
 @dataclass(frozen=True)
@@ -26,7 +27,7 @@ class TargetBinding:
     identity: TargetIdentity
 
     def require_current(self, current: TargetBinding) -> None:
-        if current != self:
+        if type(current) is not TargetBinding or current != self:
             raise TargetChangedError()
 
 
@@ -39,31 +40,82 @@ class TargetChangedError(ConnectionNotFoundError):
         super().__init__("The database target changed. Reload the connection.")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class TargetPermissions:
+    """Additional grant evidence. Never infer a grant from adapter capabilities."""
+
+    allow_row_updates: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.allow_row_updates) is not bool:
+            raise TargetChangedError()
+
+
+@dataclass(frozen=True, slots=True)
 class AuthorizedTarget:
-    """One live use only. Keep just the binding for subsequent rechecks."""
+    """One live use. Keep only binding and permission evidence for rechecks."""
 
     binding: TargetBinding
     operation: TargetOperation
-    connection: ResolvedPostgresConnection = field(repr=False)
-    backend: PostgresAdapter = field(repr=False)
+    adapter: DatabaseAdapter = field(repr=False)
+    permissions: TargetPermissions = TargetPermissions()
 
 
-@dataclass(frozen=True)
-class AuthorizedSnapshot:
-    """Discovery only. Neither a driver connection nor a resolved record escapes."""
+@dataclass(frozen=True, slots=True)
+class OperationScope:
+    """Connections supply the fresh authority check, providers choose checkpoints.
+
+    The same check covers the grant, product approvals, revision and role.
+    Providers enforce their native deadline and cancellation around waits.
+    A retained read must detach its lease before this scope ends.
+    """
 
     binding: TargetBinding
     operation: TargetOperation
-    backend: SQLiteAdapter = field(repr=False)
+    check: Callable[[], TargetBinding] = field(repr=False)
+    _: KW_ONLY
+    check_operation: Callable[[TargetOperation], TargetBinding] | None = field(
+        default=None, repr=False
+    )
+    deadline: float | None = None
+    cancel: ReadCancellation | None = field(default=None, repr=False)
+    commit_guard: Callable[[], AbstractContextManager[Callable[[], None] | None]] = (
+        field(default=nullcontext, repr=False)
+    )
+    permissions: TargetPermissions = TargetPermissions()
+    _closed: Event = field(default_factory=Event, repr=False, init=False)
 
+    def recheck(self) -> TargetBinding:
+        if self._closed.is_set():
+            raise TargetChangedError()
+        current = self.check()
+        self.binding.require_current(current)
+        if self._closed.is_set():
+            raise TargetChangedError()
+        return current
 
-@dataclass(frozen=True)
-class AuthorizedWorking:
-    binding: TargetBinding
-    operation: TargetOperation
-    backend: WorkingAdapter = field(repr=False)
-    allow_row_updates: bool
+    def require(self, *allowed: TargetOperation) -> TargetBinding:
+        """Check before acquiring any native resource for a session method."""
+        if type(self.operation) is not TargetOperation or self.operation not in allowed:
+            raise ConnectionTargetForbiddenError(
+                "The requested operation is not authorized.",
+                code="target_operation_forbidden",
+            )
+        return self.recheck()
+
+    def require_also(self, operation: TargetOperation) -> TargetBinding:
+        """Intersect the active operation with a fresh additional grant."""
+        if self.check_operation is None or type(operation) is not TargetOperation:
+            raise ConnectionTargetForbiddenError(
+                "An additional operation grant is required.",
+                code="target_operation_forbidden",
+            )
+        self.recheck()
+        self.binding.require_current(self.check_operation(operation))
+        return self.recheck()
+
+    def close(self) -> None:
+        self._closed.set()
 
 
 # These are upper bounds on product workflows. For example, a report grant

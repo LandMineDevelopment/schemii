@@ -2,26 +2,20 @@
 
 from __future__ import annotations
 
-from schemii.common.postgres.query_analysis import (
-    QueryDefinitionError,
-    analyze_query_definition,
-    referenced_relations,
-)
+from schemii.common.backends.analysis import QueryAnalysis, QueryDefinitionError
+from schemii.common.backends.design import SchemiiDesignContent
+from schemii.common.backends.registry import analysis_dialect
 
 from .models import (
     DesignViewAnalysis,
     DesignViewAnalysisRequest,
-    SchemiiDesignContent,
 )
 
 
-def analyze_design_view(
-    content: SchemiiDesignContent,
-    request: DesignViewAnalysisRequest,
-) -> DesignViewAnalysis:
-    """Analyze a draft against the current design without persisting derived data."""
-
-    relations = [
+def query_relations(
+    content: SchemiiDesignContent, *, exclude: str | None = None,
+) -> list[dict[str, object]]:
+    relations: list[dict[str, object]] = [
         {
             "namespace": "desired",
             "name": table.name,
@@ -41,19 +35,33 @@ def analyze_design_view(
             "columns": [],
         }
         for view in content.views
-        if view.id != request.view_id
+        if view.id != exclude
     )
-    analysis = analyze_query_definition(
+    return relations
+
+
+def analyze_design_view(
+    content: SchemiiDesignContent,
+    request: DesignViewAnalysisRequest,
+) -> DesignViewAnalysis:
+    """Analyze a draft against the current design without persisting derived data."""
+
+    dialect = analysis_dialect({})
+    query = dialect.analyze_definition(
+        "query",
         request.definition,
-        relations,
-        current_namespace="desired",
+        namespace="desired",
+        relations=query_relations(content, exclude=request.view_id),
     )
+    if not isinstance(query, QueryAnalysis):
+        raise TypeError("Expected query analysis")
+    analysis = query.model_dump()
     consumers = []
     for view in content.views:
         if view.id == request.view_id:
             continue
         try:
-            references = referenced_relations(
+            references = dialect.referenced_relations(
                 view.definition,
                 current_namespace="desired",
             )

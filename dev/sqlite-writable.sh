@@ -1,7 +1,7 @@
 # Sourced only by start.sh under the selected instance's lifecycle locks.
 writable_operator() {
   command -v python3 >/dev/null 2>&1 || fail "Python 3 with sqlite3 is required for writable SQLite storage"
-  python3 -I "$ROOT_DIR/dev/sqlite-writable.py" "$SCHEMII_PRIMARY_WORKTREE_ROOT" "$instance_name" "$@"
+  python3 -I "$ROOT_DIR/src/schemii/common/sqlite/operator.py" "$SCHEMII_PRIMARY_WORKTREE_ROOT" "$instance_name" "$@"
 }
 
 writable_check_paths() {
@@ -51,17 +51,7 @@ writable_check_identity() {
 
 writable_probe_image() {
   writable_check_identity
-  if ! docker "${compose_args[@]}" run --rm --no-deps -T schemii python - <<'PY'
-import sys
-
-try:
-    from schemii.common.sqlite.writable import probe_image
-
-    version = probe_image()
-except Exception:
-    sys.exit("SQLite writable feature, mount or storage validation failed")
-print(f"SQLite {version} writable storage probe passed")
-PY
+  if ! docker "${compose_args[@]}" run --rm --no-deps -T schemii python -m schemii.common.sqlite.preflight writable
   then
     fail "SQLite writable image preflight failed; the running deployment was left unchanged"
   fi

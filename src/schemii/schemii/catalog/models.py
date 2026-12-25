@@ -5,13 +5,8 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from schemii.common.api.models import ApiModel
-from schemii.common.postgres.models import (
-    PostgresMaterializedView,
-    PostgresTable,
-    PostgresView,
-)
-from schemii.common.postgres.console.models import ConsoleResultColumn
-from schemii.common.postgres.query_models import QueryAnalysis
+from schemii.common.backends.analysis import QueryAnalysis
+from schemii.common.backends.console import ConsoleResultColumn
 
 
 RelationRef = Annotated[str, Field(pattern=r"^rel_[A-Za-z0-9_-]{16,256}$")]
@@ -28,7 +23,7 @@ class RelationSummary(ApiModel):
 
 
 class RelationListResponse(ApiModel):
-    """One fingerprint-bound page of live PostgreSQL relations."""
+    """One fingerprint-bound page of live relations."""
 
     workspace_id: str = Field(pattern=r"^ws_[0-9a-f]{32}$")
     catalog_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -42,7 +37,7 @@ class RelationDetailResponse(ApiModel):
     workspace_id: str = Field(pattern=r"^ws_[0-9a-f]{32}$")
     catalog_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     relation_ref: RelationRef
-    relation: PostgresTable | PostgresView | PostgresMaterializedView
+    relation: dict[str, object]
 
 
 class RelationLineageNode(ApiModel):

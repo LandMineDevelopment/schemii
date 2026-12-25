@@ -7,14 +7,17 @@ import secrets
 import threading
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from pglast import parse_sql
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.operations import TargetOperation
-from schemii.common.postgres.console.execution import validate_transaction_statements, ConsoleStatementValidationError
-from schemii.common.postgres.errors import PostgresGatewayError
+from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.adapter import BulkSession
+from schemii.common.backends.console import ConsoleStatementValidationError
+from schemii.common.backends.errors import GatewayError
+from schemii.common.backends.registry import console_dialect
+from schemii.common.backends.results import Statement
 from schemii.common.query_executions.cancellation import QueryCancellationRegistry, check_query_authority
 from schemii.common.query_executions.errors import ConsoleServiceError
-from schemii.schemii.console.service import check_target, console_access_errors, matches_target
+from schemii.schemii.console.service import check_target, console_access_errors
 
 
 def _reviewed_target(target, binding):
@@ -58,11 +61,10 @@ def stop_clock(value):
 
 
 class BulkJobService:
-    def __init__(self, repository, console, connections, postgres):
+    def __init__(self, repository, console, connections):
         self.repository = repository
         self.console = console
         self.connections = connections
-        self.postgres = postgres
         self.cancellation = QueryCancellationRegistry()
         self.lock = threading.RLock()
         self.active = {}
@@ -142,8 +144,9 @@ class BulkJobService:
         settings = self.console._validate_settings_revision(owner, body.expected_settings_revision)
         target, binding = self._target(owner, workspace, body.expected_workspace_revision)
         # Validate the entire plan before any SQL is submitted.
+        dialect = console_dialect(binding.identity.resource.backend)
         for batch in body.batches:
-            self.validate_batch(batch.sql, settings.statement_limit)
+            self.validate_batch(dialect, batch.sql, settings.statement_limit)
         timestamp = now()
         value = dict(id="bjob_" + secrets.token_hex(16), ownerId=owner, workspaceId=workspace,
                      consoleId=body.console_id, workspaceRevision=body.expected_workspace_revision,
@@ -154,12 +157,9 @@ class BulkJobService:
         return self.public(self.repository.create(value))
 
     @staticmethod
-    def validate_batch(sql, limit):
+    def validate_batch(dialect, sql, limit):
         try:
-            script = validate_transaction_statements([sql], statement_limit=limit)
-            if any(type(raw.stmt).__name__ == "TransactionStmt" for raw in parse_sql(sql)):
-                raise ApiProblem(422, "bulk_transaction_control", "Each batch owns one transaction. Remove BEGIN, COMMIT, ROLLBACK and savepoint commands.")
-            return script.statements
+            return dialect.validate_bulk(sql, statement_limit=limit)
         except ConsoleStatementValidationError as error:
             raise ApiProblem(422, error.code, str(error)) from error
 
@@ -202,9 +202,11 @@ class BulkJobService:
                     if identifier in self.active:
                         raise ApiProblem(409, "bulk_job_active", "Wait for the active worker to stop before continuing.")
                     if action == "resume":
-                        if status not in {"paused", "failed"}:
+                        if status not in {"paused", "failed"} or any(
+                            batch["status"] not in {"failed", "committed", "pending"} for batch in value["batches"]
+                        ):
                             raise ApiProblem(409, "bulk_job_not_resumable", "Resolve any uncertain batch before resuming.")
-                        if workspace_revision is None or settings_revision is None:
+                        if reviewed_target is None:
                             raise ApiProblem(422, "bulk_resume_review_required", "Review current workspace and settings revisions before resuming.")
                         _review_resume(value, *reviewed_target)
                         value["workspaceRevision"] = workspace_revision
@@ -297,12 +299,14 @@ class BulkJobService:
 
     def _run_batches(self, owner, workspace, identifier, stopped):
         while True:
-            transaction = None
-            committing = False
+            uncertain = False
             index = None
             try:
                 value = self.repository.get(owner, workspace, identifier)
                 index = next((i for i,b in enumerate(value["batches"]) if b["status"] != "committed"), None)
+                if index is not None and value["batches"][index]["status"] != "pending":
+                    uncertain = True
+                    raise RuntimeError("Batch requires reconciliation")
                 if index is None or stopped.is_set():
                     def finish(value):
                         value["status"] = "completed" if index is None else "paused"
@@ -312,57 +316,73 @@ class BulkJobService:
                     return
                 target, binding = self._batch_target(owner, workspace, value)
                 settings = self.console._validate_settings_revision(owner, value["settingsRevision"])
-                statements = self.validate_batch(value["batches"][index]["sql"], settings.statement_limit)
-                with console_access_errors(), self.connections.use_operation(
-                    owner, target.connection_id, TargetOperation.BULK_IMPORT, expected=binding,
-                ) as authorized:
-                    resolved = authorized.connection
-                    if not matches_target(owner, target, resolved):
-                        raise ApiProblem(409, "bulk_target_changed", "The saved database target changed.")
-                    check_query_authority()
-                    transaction = self.postgres.open_console_transaction(resolved, target.namespace)
-                    def started(value):
-                        value["batches"][index]["status"] = "running"
-                        touch(value)
-                    self.repository.change(owner, workspace, identifier, started)
-                    for statement in statements:
-                        self._batch_target(owner, workspace, value)
-                        transaction.execute((statement,))
+                def check():
+                    self._batch_target(owner, workspace, value)
                     if stopped.is_set():
                         raise RuntimeError("Batch cancelled before commit")
-                    def committing_batch(value):
-                        value["batches"][index]["status"] = "committing"
-                        touch(value)
-                    self.repository.change(owner, workspace, identifier, committing_batch)
-                    # The checkpoint can block. A denial here still precedes
-                    # COMMIT dispatch, so a successful rollback is conclusive.
-                    self._batch_target(owner, workspace, value)
-                    committing = True
-                    transaction.commit()
-                    transaction = None
-                    def committed(value):
-                        value["batches"][index]["status"] = "committed"
-                        value["batches"][index]["committedAt"] = now()
-                        value["batches"][index]["errorMessage"] = None
-                        # Checkpoint elapsed time without including later pauses.
-                        stop_clock(value)
-                        value["activeSince"] = now()
-                        touch(value)
-                    self.repository.change(owner, workspace, identifier, committed)
-            except Exception as error:
-                rollback_ok = transaction is None
-                if transaction is not None:
+
+                def checkpoint(status):
+                    def update(job):
+                        job["batches"][index]["status"] = status
+                        touch(job)
+                    self.repository.change(owner, workspace, identifier, update)
+
+                with (
+                    console_access_errors(),
+                    self.connections.use_operation(
+                        owner, target.connection_id, TargetOperation.BULK_IMPORT,
+                        expected=binding, check_access=check,
+                    ) as use,
+                    use.adapter.session(target.namespace) as session,
+                ):
+                    statements = self.validate_batch(
+                        use.adapter.dialect, value["batches"][index]["sql"], settings.statement_limit,
+                    )
+                    check()
+                    if not isinstance(session, BulkSession):
+                        raise BackendUnavailableError()
+                    transaction = session.bulk_transaction()
                     try:
-                        transaction.rollback()
-                        rollback_ok = True
+                        checkpoint("running")
+                        for statement in statements:
+                            check()
+                            transaction.execute((Statement(statement),))
+                        check()
+                        checkpoint("committing")
+                        # Cancellation or revocation during durable publication must
+                        # still stop dispatch. The provider checks again at COMMIT.
+                        check()
+                        transaction.commit()
                     except Exception:
-                        transaction.close()
-                uncertain = committing or not rollback_ok
+                        uncertain = True
+                        if not transaction.commit_dispatched:
+                            transaction.rollback()
+                            uncertain = False
+                        raise
+                    # Until the success checkpoint is durable, do not permit replay.
+                    uncertain = True
+
+                def committed(job):
+                    job["batches"][index].update(status="committed", committedAt=now(), errorMessage=None)
+                    stop_clock(job)
+                    job["activeSince"] = now()
+                    touch(job)
+
+                self.repository.change(owner, workspace, identifier, committed)
+            except Exception as error:
                 failure_message = (
-                    str(error)[:2048] if isinstance(error, (ApiProblem, ConsoleServiceError, PostgresGatewayError))
+                    str(error)[:2048] if isinstance(error, (ApiProblem, ConsoleServiceError, GatewayError))
                     else "The database batch failed. Review the batch before resuming."
                 )
                 def failed(value):
+                    # A metadata transport can fail after the checkpoint landed.
+                    if index is not None and value["batches"][index]["status"] == "committed":
+                        value["status"] = "completed" if all(
+                            b["status"] == "committed" for b in value["batches"]
+                        ) else "paused"
+                        stop_clock(value)
+                        touch(value)
+                        return
                     if uncertain:
                         value["status"] = "reconciliation_required"
                         message = "Commit outcome is uncertain. Verify this batch in PostgreSQL before reconciling; it will not be retried automatically."

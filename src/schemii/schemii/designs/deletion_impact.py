@@ -5,15 +5,16 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from schemii.common.postgres.query_analysis import (
-    QueryDefinitionError,
-    analyze_query_definition,
-)
+from schemii.common.backends.analysis import QueryAnalysis, QueryDefinitionError
+from schemii.common.backends.design import SchemiiDesignContent
+from schemii.common.backends.registry import analysis_dialect
 
+from .view_analysis import query_relations
 from .models import (
     DesignDeletionImpact,
     DesignDeletionImpactNode,
-    SchemiiDesignContent,
+    DesignDeletionSeverity,
+    DesignObjectKind,
 )
 
 
@@ -24,10 +25,10 @@ class DesignObjectNotFoundError(LookupError):
 @dataclass(frozen=True, slots=True)
 class _Object:
     object_id: str
-    kind: str
+    kind: DesignObjectKind
     name: str
     consequence: str
-    severity: str
+    severity: DesignDeletionSeverity
     context: str | None = None
     table_id: str | None = None
     table_name: str | None = None
@@ -56,31 +57,6 @@ def _mentions_type(value: str | None, type_name: str) -> bool:
         return False
     unquoted = re.sub(r'"((?:[^"]|"")+)"', lambda match: match.group(1).replace('""', '"'), value)
     return re.search(rf"(?<![A-Za-z0-9_$]){re.escape(type_name)}(?![A-Za-z0-9_$])", unquoted, re.IGNORECASE) is not None
-
-
-def _query_relations(content: SchemiiDesignContent) -> list[dict[str, object]]:
-    relations: list[dict[str, object]] = [
-        {
-            "namespace": "desired",
-            "name": table.name,
-            "kind": "table",
-            "columns": [
-                {"name": column.name, "data_type": column.data_type}
-                for column in table.columns
-            ],
-        }
-        for table in content.tables
-    ]
-    relations.extend(
-        {
-            "namespace": "desired",
-            "name": view.name,
-            "kind": view.kind,
-            "columns": [],
-        }
-        for view in content.views
-    )
-    return relations
 
 
 def _inventory(content: SchemiiDesignContent) -> _Inventory:
@@ -236,7 +212,7 @@ def _inventory(content: SchemiiDesignContent) -> _Inventory:
 
     for trigger in content.triggers:
         target_id = relations_by_name.get(trigger.relation_name)
-        target = tables_by_id.get(target_id) if target_id else None
+        trigger_table = tables_by_id.get(target_id) if target_id else None
         inventory.add(_Object(
             trigger.id,
             "trigger",
@@ -244,21 +220,21 @@ def _inventory(content: SchemiiDesignContent) -> _Inventory:
             f"Applying this change stops the automatic behavior on {trigger.relation_name}.",
             "behavior",
             trigger.relation_name,
-            target.id if target else None,
-            target.name if target else None,
+            trigger_table.id if trigger_table else None,
+            trigger_table.name if trigger_table else None,
         ))
         if target_id:
             inventory.link(target_id, trigger.id)
-        routine = next(
+        function = next(
             (item for item in content.functions if item.name == _routine_name(trigger.function_name)),
             None,
         )
-        if routine:
-            inventory.link(routine.id, trigger.id)
-        if target:
+        if function:
+            inventory.link(function.id, trigger.id)
+        if trigger_table:
             column_ids = {
                 column.id
-                for column in target.columns
+                for column in trigger_table.columns
                 if column.name in {*trigger.update_columns, *trigger.referenced_columns}
             }
             for column_id in column_ids:
@@ -268,29 +244,30 @@ def _inventory(content: SchemiiDesignContent) -> _Inventory:
         **{table.name: table.id for table in content.tables},
         **{view.name: view.id for view in content.views},
     }
-    column_ids = {
+    columns_by_name = {
         (table.name, column.name): column.id
         for table in content.tables
         for column in table.columns
     }
-    relations = _query_relations(content)
+    relations = query_relations(content)
+    dialect = analysis_dialect({})
     for view in content.views:
         try:
-            analysis = analyze_query_definition(
-                view.definition,
-                relations,
-                current_namespace="desired",
+            analysis = dialect.analyze_definition(
+                "query", view.definition, relations=relations, namespace="desired",
             )
         except QueryDefinitionError:
             continue
-        for source in analysis.get("sources", []):
-            relation_id = relation_ids.get(str(source.get("name", "")))
+        if not isinstance(analysis, QueryAnalysis):
+            raise TypeError("Expected query analysis")
+        for view_source in analysis.sources:
+            relation_id = relation_ids.get(view_source.name)
             if relation_id:
                 inventory.link(relation_id, view.id)
-            for column in source.get("columns", []):
-                column_id = column_ids.get((str(source.get("name", "")), str(column.get("name", ""))))
-                if column_id:
-                    inventory.link(column_id, view.id)
+            for view_column in view_source.columns:
+                view_column_id = columns_by_name.get((view_source.name, view_column.name))
+                if view_column_id:
+                    inventory.link(view_column_id, view.id)
 
     for design_type in content.types:
         for table in content.tables:

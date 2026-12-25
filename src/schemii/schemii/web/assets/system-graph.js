@@ -778,10 +778,10 @@ function journeyStageCopy(id, nodes, entry, responses) {
     return {
       label: "DB interface",
       eyebrow: "Data boundary",
-      title: gateway ? gateway.object.qualname : "No PostgreSQL call in this request",
+      title: gateway ? gateway.object.qualname : "No target database call found",
       summary: gateway
-        ? `${gateway.object.qualname}${sqlCount ? ` · ${sqlCount} SQL statement${sqlCount === 1 ? "" : "s"}` : " · connection boundary"}`
-        : "This path stops after application-owned metadata work.",
+        ? `${gateway.object.qualname}${sqlCount ? ` · ${sqlCount} SQL statement${sqlCount === 1 ? "" : "s"}` : " · database interface"}`
+        : "No provider call appears in the inspected source for this request.",
     };
   }
   const success = responses.success.map(responseLabel);
@@ -1103,7 +1103,7 @@ function sourceStepEyebrow(node, stageId) {
   if (kind === "outcome") return "Mapped error path";
   if (kind === "value") return "Typed value";
   if (kind === "repository") return "Repository operation";
-  if (kind === "database") return node.journey?.role === "database-call" ? "PostgreSQL boundary" : "Database implementation";
+  if (kind === "database") return node.journey?.role === "database-call" ? "Database boundary" : "Database implementation";
   return node.journey?.role === "application-call" ? "Application boundary" : "Internal implementation";
 }
 

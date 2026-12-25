@@ -1,63 +1,44 @@
-"""Shared, read-only PostgreSQL catalog gateway."""
+"""PostgreSQL queries within a single authorized operation."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 import secrets
-import threading
-import time
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from schemii.common.connections.models import (
-    MAX_CONNECT_TIMEOUT_SECONDS,
-    ResolvedPostgresConnection,
-)
-from schemii.common.query_executions.cancellation import check_query_authority
-
-from .admission import admission_check
-from .errors import (
+from schemii.common.backends.adapter import ConnectionTest, Namespace
+from schemii.common.backends.errors import (
+    CatalogLimitError,
+    CatalogValidationError,
+    ConnectionError,
+    ConnectionCapacityError,
+    ConsoleCancelledError,
+    DatabaseMismatchError,
+    GatewayError,
+    InvalidNamespaceError,
+    NamespaceNotFoundError,
+    QueryError,
     conversion_validation_message,
-    PostgresCatalogLimitError,
-    PostgresCatalogValidationError,
-    PostgresCommitUncertainError,
-    PostgresConnectionError,
-    PostgresConnectionCapacityError,
-    PostgresConsoleCancelledError,
-    PostgresDatabaseMismatchError,
-    PostgresDriverUnavailableError,
-    PostgresGatewayError,
-    PostgresInvalidNamespaceError,
-    PostgresMigrationExecutionError,
-    PostgresMigrationPreconditionError,
-    PostgresMigrationStaleError,
-    PostgresNamespaceNotFoundError,
-    PostgresQueryError,
-    PostgresTransactionStatusError,
 )
-from .console.execution import ConsoleQueryResult, validate_read_only_statements
-from .console.gateway import (
-    PostgresConsoleReadSession,
-    PostgresConsoleTransaction,
-    PsycopgConsoleReadSession,
-    PsycopgConsoleTransaction,
-    execute_console_statements,
-)
+from schemii.common.connections.models import ResolvedPostgresConnection
+from schemii.common.connections.operations import OperationScope
+
+from .admission import Lease, PostgresRuntime
 from .models import (
+    CatalogText,
+    PostgresIdentifier,
     PostgresCatalog,
     PostgresCheckConstraint,
     PostgresColumn,
-    PostgresConnectionTestResult,
     PostgresExclusionConstraint,
     PostgresForeignKeyRelationship,
     PostgresFunction,
     PostgresIndex,
     PostgresMaterializedView,
-    PostgresNamespace,
     PostgresNotNullConstraint,
     PostgresPrimaryKey,
     PostgresTable,
@@ -84,6 +65,9 @@ from .queries import (
 )
 
 
+_IDENTIFIER = TypeAdapter(PostgresIdentifier)
+_CATALOG_TEXT = TypeAdapter(CatalogText)
+_SYSTEM = TypeAdapter(bool)
 IDLE_TRANSACTION_TIMEOUT_MS = 30_000
 # Bound the width of generated SELECT lists and catalog predicates.
 _REVIEW_TABLE_BATCH_SIZE = 64
@@ -92,64 +76,6 @@ _REVIEW_TABLE_BATCH_SIZE = 64
 def quote_identifier(identifier: str) -> str:
     """Quote one PostgreSQL name part, preserving embedded dots and quotes."""
     return f'"{identifier.replace(chr(34), chr(34) * 2)}"'
-
-
-@dataclass(frozen=True)
-class PostgresCatalogLimits:
-    """Application-side limits that prevent unbounded catalog materialization."""
-
-    max_namespaces: int = 10_000
-    max_tables: int = 2_000
-    max_columns: int = 30_000
-    max_constraints: int = 20_000
-    max_indexes: int = 10_000
-    max_triggers: int = 10_000
-    max_functions: int = 5_000
-    max_views: int = 5_000
-    max_types: int = 5_000
-    max_total_objects: int = 60_000
-    max_definition_bytes: int = 256 * 1024
-    max_total_text_bytes: int = 16 * 1024 * 1024
-
-    def __post_init__(self) -> None:
-        hard_limits = {
-            "max_namespaces": 50_000,
-            "max_tables": 10_000,
-            "max_columns": 100_000,
-            "max_constraints": 100_000,
-            "max_indexes": 100_000,
-            "max_triggers": 100_000,
-            "max_functions": 50_000,
-            "max_views": 50_000,
-            "max_types": 50_000,
-            "max_total_objects": 250_000,
-            "max_definition_bytes": 1024 * 1024,
-            "max_total_text_bytes": 128 * 1024 * 1024,
-        }
-        for item in fields(self):
-            value = getattr(self, item.name)
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise TypeError(f"{item.name} must be an integer")
-            if value < 1 or value > hard_limits[item.name]:
-                raise ValueError(f"{item.name} is outside its supported range")
-
-
-@dataclass(frozen=True, slots=True)
-class PostgresMigrationResult:
-    """Commit evidence returned only after PostgreSQL confirms commit."""
-
-    catalog: PostgresCatalog
-    transaction_id: str
-    target_identity: dict[str, Any]
-    completed_step_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class PostgresTransactionRecovery:
-    """Transaction outcome bound to the PostgreSQL target that reported it."""
-
-    status: Literal["committed", "aborted", "in progress"]
-    target_identity: dict[str, Any]
 
 
 class ColumnConversionBatch(AbstractContextManager):
@@ -164,7 +90,7 @@ class ColumnConversionBatch(AbstractContextManager):
             self._database = connect(target)
             self._target = target
         elif target != self._target:
-            raise PostgresConnectionError()
+            raise ConnectionError()
         return self._database
 
     def __exit__(self, *exc: Any) -> None:
@@ -172,319 +98,58 @@ class ColumnConversionBatch(AbstractContextManager):
         self._database = self._target = None
 
 
-@runtime_checkable
-class PostgresGateway(Protocol):
-    def test_connection(
-        self,
-        connection: ResolvedPostgresConnection,
-    ) -> PostgresConnectionTestResult: ...
-
-    def namespace_exists(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-    ) -> bool: ...
-
-    def list_namespaces(
-        self,
-        connection: ResolvedPostgresConnection,
-    ) -> tuple[PostgresNamespace, ...]: ...
-
-    def introspect(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-    ) -> PostgresCatalog: ...
-
-    def introspect_readable(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-    ) -> tuple[PostgresCatalog, set[tuple[str, str]]]: ...
-
-    def table_emptiness(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-        table_names: Sequence[str],
-    ) -> dict[str, bool]: ...
-
-    def table_column_rebuild_blockers(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-        table_names: Sequence[str],
-    ) -> dict[str, tuple[str, ...]]: ...
-
-    def execute_console(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-        statements: Sequence[str],
-        *,
-        on_started: Callable[[int], bool],
-    ) -> tuple[ConsoleQueryResult, ...]: ...
-
-    def open_console_read_session(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-        statements: Sequence[str],
-        *,
-        on_started: Callable[[int], bool],
-        page_memory_bytes: int,
-    ) -> PostgresConsoleReadSession: ...
-
-    def open_console_transaction(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-    ) -> "PostgresConsoleTransaction": ...
-
-    def cancel_console(
-        self,
-        connection: ResolvedPostgresConnection,
-        backend_pid: int,
-    ) -> bool: ...
-
-    def validate_column_conversion(
-        self, connection: ResolvedPostgresConnection, query: str,
-        *, batch: ColumnConversionBatch | None = None,
-    ) -> str | None: ...
-
-    def execute_migration(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-        expected_catalog_fingerprint: str,
-        statements: Sequence[str],
-        *,
-        on_started: Callable[[str, dict[str, Any]], None],
-        on_intended: Callable[[PostgresCatalog], None],
-        required_empty_tables: Sequence[str] = (),
-        conversion_tables: Sequence[str] = (),
-        rebuild_tables: Sequence[str] = (),
-    ) -> PostgresMigrationResult: ...
-
-    def transaction_status(
-        self,
-        connection: ResolvedPostgresConnection,
-        transaction_id: str,
-    ) -> PostgresTransactionRecovery: ...
-
-
-def _portable_dict_row(cursor: Any) -> Callable[[Sequence[Any]], dict[str, Any]]:
-    """A psycopg-compatible row factory kept local for lazy driver loading."""
-
-    names = [column.name for column in cursor.description]
-    return lambda values: dict(zip(names, values))
-
-
-class _ConnectionCapacity:
-    """Process-local admission control; PostgreSQL remains the pool authority."""
-
-    def __init__(self, maximum_total: int, maximum_per_identity: int) -> None:
-        self._maximum_total = maximum_total
-        self._maximum_per_identity = maximum_per_identity
-        self._total = 0
-        self._connected = 0
-        self._by_identity: dict[str, int] = {}
-        self._retained_total = 0
-        self._retained_by_identity: dict[str, int] = {}
-        self._condition = threading.Condition()
-
-    def acquire(self, identity: str, timeout: float, *, retained: bool = False) -> tuple[str, int, int] | None:
-        deadline = time.monotonic() + timeout
-        with self._condition:
-            while True:
-                identity_count = self._by_identity.get(identity, 0)
-                retained_identity = self._retained_by_identity.get(identity, 0)
-                # All long-lived session types share this quota. Keep one of
-                # the existing slots for catalog, validation and ordinary work.
-                retained_per_identity = max(1, self._maximum_per_identity - 1)
-                retained_total = max(1, self._maximum_total - 1)
-                reached = None
-                if identity_count >= self._maximum_per_identity:
-                    reached = ("postgres.connections.maximum_per_identity", self._maximum_per_identity, identity_count)
-                elif self._total >= self._maximum_total:
-                    reached = ("postgres.connections.maximum_total", self._maximum_total, self._total)
-                elif retained and retained_identity >= retained_per_identity:
-                    reached = ("postgres.connections.maximum_per_identity", retained_per_identity, retained_identity)
-                elif retained and self._retained_total >= retained_total:
-                    reached = ("postgres.connections.maximum_total", retained_total, self._retained_total)
-                if reached is None:
-                    self._total += 1
-                    self._by_identity[identity] = identity_count + 1
-                    if retained:
-                        self._retained_total += 1
-                        self._retained_by_identity[identity] = retained_identity + 1
-                    return None
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not self._condition.wait(remaining):
-                    return reached
-
-    def snapshot(self) -> dict[str, int]:
-        """Count reservations separately from established native connections."""
-        with self._condition:
-            return {"permits": self._total, "retainedPermits": self._retained_total,
-                    "ordinaryPermits": self._total - self._retained_total,
-                    "connections": self._connected, "maximum": self._maximum_total,
-                    "maximumPerProfileRevision": self._maximum_per_identity}
-
-    def connected(self) -> None:
-        with self._condition:
-            self._connected += 1
-
-    def release(self, identity: str, *, retained: bool = False, connected: bool = False) -> None:
-        with self._condition:
-            count = self._by_identity.get(identity, 0)
-            if count <= 0:
-                return
-            self._total -= 1
-            if connected:
-                self._connected -= 1
-            if count == 1:
-                self._by_identity.pop(identity, None)
-            else:
-                self._by_identity[identity] = count - 1
-            if retained:
-                self._retained_total -= 1
-                retained_count = self._retained_by_identity.get(identity, 0)
-                if retained_count <= 1:
-                    self._retained_by_identity.pop(identity, None)
-                else:
-                    self._retained_by_identity[identity] = retained_count - 1
-            self._condition.notify_all()
-
-
-class _LeasedConnection:
-    def __init__(
-        self, connection: Any, capacity: _ConnectionCapacity, identity: str, *,
-        retained: bool = False, check_access: Callable[[], None] | None = None,
-    ) -> None:
-        self._connection = connection
-        self.check_access = check_access
-        self._capacity = capacity
-        self._identity = identity
-        self._retained = retained
-        self._closed = False
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._connection, name)
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self._connection.close()
-        finally:
-            self._capacity.release(self._identity, retained=self._retained, connected=True)
-
-
 class PsycopgPostgresGateway:
-    """Read PostgreSQL authority through psycopg without retaining snapshots."""
+    """Execute under one scope, sharing only limits and admission across users."""
 
-    def __init__(
-        self,
-        *,
-        connect_factory: Callable[..., Any] | None = None,
-        limits: PostgresCatalogLimits | None = None,
-        clock: Callable[[], datetime] | None = None,
-        maximum_connections: int = 20,
-        maximum_connections_per_identity: int = 4,
-        connection_acquire_timeout: float = 5.0,
-        maximum_console_statements: int = 20,
-        console_page_memory_bytes: int = 4 * 1024 * 1024,
-        console_maximum_cell_bytes: int = 256 * 1024,
-        catalog_statement_timeout_seconds: int = 15,
-        migration_statement_timeout_seconds: int = 120,
-        lock_timeout_seconds: int = 5,
-        console_idle_transaction_seconds: int = 300,
-    ) -> None:
-        if maximum_connections < 1:
-            raise ValueError("Maximum PostgreSQL connections must be positive")
-        if not 1 <= maximum_connections_per_identity <= maximum_connections:
-            raise ValueError("Per-identity PostgreSQL capacity is invalid")
-        if connection_acquire_timeout <= 0:
-            raise ValueError("PostgreSQL connection acquire timeout must be positive")
-        if maximum_console_statements < 1:
-            raise ValueError("Maximum Console statements must be positive")
-        self._connect_factory = connect_factory
-        self._limits = limits or PostgresCatalogLimits()
-        self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._connection_capacity = _ConnectionCapacity(
-            maximum_connections, maximum_connections_per_identity
-        )
-        self._retained_connection_reclaimers = []
-        self._monitor_capacity = _ConnectionCapacity(2, 1)
-        self._control_capacity = _ConnectionCapacity(2, 1)
-        self._connection_acquire_timeout = connection_acquire_timeout
-        self._maximum_console_statements = maximum_console_statements
-        self._console_page_memory_bytes = console_page_memory_bytes
-        self._console_maximum_cell_bytes = console_maximum_cell_bytes
-        self._catalog_statement_timeout_ms = catalog_statement_timeout_seconds * 1000
-        self._migration_statement_timeout_ms = migration_statement_timeout_seconds * 1000
-        self._lock_timeout_ms = lock_timeout_seconds * 1000
-        self._console_idle_transaction_timeout_ms = console_idle_transaction_seconds * 1000
+    def __init__(self, runtime: PostgresRuntime, scope: OperationScope) -> None:
+        self._runtime = runtime
+        self.scope = scope
+        self.active: Lease | None = None
+        config = runtime.config
+        self._limits = config.postgres_catalog
+        self._maximum_console_statements = config.console.maximum_statements_per_run
+        self._console_page_memory_bytes = config.console_results.page_memory_bytes
+        self._console_maximum_cell_bytes = config.console_results.maximum_cell_bytes
+        self._catalog_statement_timeout_ms = config.postgres_timeouts.catalog_statement_seconds * 1000
+        self._migration_statement_timeout_ms = config.postgres_timeouts.migration_statement_seconds * 1000
+        self._lock_timeout_ms = config.postgres_timeouts.lock_wait_seconds * 1000
+        self._console_idle_transaction_timeout_ms = config.console.transaction_idle_seconds * 1000
+
+    def _connect(
+        self, connection: ResolvedPostgresConnection, *, monitoring: bool = False,
+        retained: bool = False,
+    ) -> Lease:
+        return self._runtime.connect(self, connection, monitoring=monitoring, retained=retained)
 
     def test_connection(
         self,
         connection: ResolvedPostgresConnection,
-    ) -> PostgresConnectionTestResult:
+    ) -> ConnectionTest:
         database_connection: Any | None = None
         try:
             database_connection = self._connect(connection)
             self._begin_read_only(database_connection)
             row = self._one(self._execute_rows(database_connection, CONNECTION_TEST_QUERY))
             self._require_database(row, connection.database)
-            return PostgresConnectionTestResult(
+            return ConnectionTest(
                 database=row["database"],
-                server_version=row["server_version"],
+                server_version=_CATALOG_TEXT.validate_python(row["server_version"]),
             )
-        except PostgresGatewayError:
+        except GatewayError:
             raise
         except (KeyError, TypeError, ValidationError):
-            raise PostgresQueryError() from None
+            raise QueryError() from None
         finally:
             self._cleanup(database_connection)
-
-    def namespace_exists(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-    ) -> bool:
-        namespace = self._validated_namespace(namespace)
-        check = admission_check(connection)
-        database_connection: Any | None = None
-        try:
-            database_connection = self._connect(connection)
-            self._begin_read_only(database_connection)
-            metadata = self._one(self._execute_rows(database_connection, METADATA_QUERY))
-            self._require_database(metadata, connection.database)
-            row = self._one(
-                self._execute_rows(
-                    database_connection,
-                    NAMESPACE_EXISTS_QUERY,
-                    (namespace,),
-                )
-            )
-            if type(row.get("namespace_exists")) is not bool:
-                raise PostgresQueryError()
-        finally:
-            self._cleanup(database_connection)
-        if check is not None:
-            check()
-        return row["namespace_exists"]
 
     def list_namespaces(
         self,
         connection: ResolvedPostgresConnection,
-    ) -> tuple[PostgresNamespace, ...]:
+    ) -> tuple[Namespace, ...]:
         """Return visible non-temporary schemas through a bounded read-only query."""
 
         database_connection: Any | None = None
-        limit = self._limits.max_namespaces
+        limit = self._limits.maximum_namespaces
         try:
             database_connection = self._connect(connection)
             self._begin_read_only(database_connection)
@@ -496,18 +161,18 @@ class PsycopgPostgresGateway:
                 (limit + 1,),
             )
             if len(rows) > limit:
-                raise PostgresCatalogLimitError("namespaces", limit, len(rows))
+                raise CatalogLimitError("namespaces", limit, len(rows))
             return tuple(
-                PostgresNamespace(
-                    name=row["namespace_name"],
-                    system=row["is_system"],
+                Namespace(
+                    name=_IDENTIFIER.validate_python(row["namespace_name"]),
+                    system=_SYSTEM.validate_python(row["is_system"], strict=True),
                 )
                 for row in rows
             )
-        except PostgresGatewayError:
+        except GatewayError:
             raise
         except (KeyError, TypeError, ValidationError):
-            raise PostgresQueryError() from None
+            raise QueryError() from None
         finally:
             self._cleanup(database_connection)
 
@@ -526,12 +191,12 @@ class PsycopgPostgresGateway:
     ) -> tuple[PostgresCatalog, set[tuple[str, str]]]:
         """Read the catalog and its SELECT grants under the same target identity."""
         with self._catalog_snapshot(connection, namespace) as (database_connection, catalog):
-            limit = self._limits.max_columns
+            limit = self._limits.maximum_columns
             rows = self._execute_rows(
                 database_connection, READABLE_COLUMNS_QUERY, (catalog.namespace, limit + 1)
             )
             if len(rows) > limit:
-                raise PostgresCatalogLimitError("columns", limit, len(rows))
+                raise CatalogLimitError("columns", limit, len(rows))
             return catalog, {(row["relation_name"], row["column_name"]) for row in rows}
 
     @contextmanager
@@ -541,21 +206,18 @@ class PsycopgPostgresGateway:
         namespace: str,
     ) -> Iterator[tuple[Any, PostgresCatalog]]:
         namespace = self._validated_namespace(namespace)
-        check = admission_check(connection)
         database_connection: Any | None = None
         try:
             database_connection = self._connect(connection)
             self._begin_read_only(database_connection, repeatable_read=True)
             catalog = self._introspect_connection(database_connection, connection, namespace)
             yield database_connection, catalog
-        except PostgresGatewayError:
+        except GatewayError:
             raise
         except (KeyError, TypeError, ValueError, ValidationError):
-            raise PostgresCatalogValidationError() from None
+            raise CatalogValidationError() from None
         finally:
             self._cleanup(database_connection)
-        if check is not None:
-            check()
 
     def table_emptiness(
         self,
@@ -577,10 +239,10 @@ class PsycopgPostgresGateway:
                 names,
                 batch_size=_REVIEW_TABLE_BATCH_SIZE,
             )
-        except PostgresGatewayError:
+        except GatewayError:
             raise
         except (KeyError, TypeError, ValueError):
-            raise PostgresCatalogValidationError() from None
+            raise CatalogValidationError() from None
         finally:
             self._cleanup(database_connection)
 
@@ -726,7 +388,7 @@ class PsycopgPostgresGateway:
                 )
                 by_name = {row["table_name"]: row for row in rows}
                 if len(rows) != len(batch) or by_name.keys() != set(batch):
-                    raise PostgresCatalogValidationError()
+                    raise CatalogValidationError()
                 fields = {
                     "column_privileges": "Column-specific privileges would be lost.",
                     "column_comments": "Column comments would be lost.",
@@ -746,176 +408,13 @@ class PsycopgPostgresGateway:
                 for table_name in batch:
                     row = by_name[table_name]
                     if any(type(row.get(key)) is not bool for key in fields):
-                        raise PostgresCatalogValidationError()
+                        raise CatalogValidationError()
                     result[table_name] = tuple(
                         message for key, message in fields.items() if row[key]
                     )
             return result
         except (KeyError, TypeError, ValueError):
-            raise PostgresCatalogValidationError() from None
-
-    def execute_console(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-        statements: Sequence[str],
-        *,
-        on_started: Callable[[int], bool],
-    ) -> tuple[ConsoleQueryResult, ...]:
-        """Run bounded SELECT-shaped statements in one read-only transaction."""
-
-        namespace = self._validated_namespace(namespace)
-        validated = validate_read_only_statements(
-            list(statements), statement_limit=self._maximum_console_statements
-        )
-        database_connection: Any | None = None
-        try:
-            database_connection = self._connect(connection)
-            self._begin_read_only(database_connection, repeatable_read=True)
-            self._set_console_namespace(database_connection, namespace)
-            identity = self._one(
-                self._execute_rows(
-                    database_connection,
-                    "SELECT current_database() AS database, pg_backend_pid() AS backend_pid",
-                )
-            )
-            self._require_database(identity, connection.database)
-            backend_pid = identity.get("backend_pid")
-            if isinstance(backend_pid, bool) or not isinstance(backend_pid, int):
-                raise PostgresCatalogValidationError()
-            if not on_started(backend_pid):
-                raise PostgresConsoleCancelledError()
-            results = execute_console_statements(
-                database_connection,
-                validated,
-                maximum_result_bytes=self._console_page_memory_bytes,
-                maximum_cell_bytes=self._console_maximum_cell_bytes,
-            )
-            database_connection.rollback()
-            return results
-        except PostgresGatewayError:
-            raise
-        finally:
-            self._cleanup(database_connection)
-
-    def open_console_read_session(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-        statements: Sequence[str],
-        *,
-        on_started: Callable[[int], bool],
-        page_memory_bytes: int,
-    ) -> PostgresConsoleReadSession:
-        """Open PostgreSQL-owned, scrollable results for incremental paging."""
-
-        namespace = self._validated_namespace(namespace)
-        validated = validate_read_only_statements(
-            list(statements), statement_limit=self._maximum_console_statements
-        )
-        database_connection: Any | None = self._connect(connection, retained=True)
-        try:
-            self._begin_read_only(
-                database_connection,
-                repeatable_read=True,
-                idle_timeout_ms=self._console_idle_transaction_timeout_ms,
-            )
-            self._set_console_namespace(database_connection, namespace)
-            # Console reads optimize for delivering the next visible page, not
-            # for completing an unbounded result before the user sees rows.
-            self._execute_statement(
-                database_connection, "SET LOCAL cursor_tuple_fraction = 0.0001"
-            )
-            identity = self._one(
-                self._execute_rows(
-                    database_connection,
-                    "SELECT current_database() AS database, pg_backend_pid() AS backend_pid",
-                )
-            )
-            self._require_database(identity, connection.database)
-            backend_pid = identity.get("backend_pid")
-            if isinstance(backend_pid, bool) or not isinstance(backend_pid, int):
-                raise PostgresCatalogValidationError()
-            if not on_started(backend_pid):
-                raise PostgresConsoleCancelledError()
-            session = PsycopgConsoleReadSession(
-                database_connection,
-                backend_pid,
-                validated,
-                page_memory_bytes=page_memory_bytes,
-                maximum_cell_bytes=self._console_maximum_cell_bytes,
-            )
-            database_connection = None
-            return session
-        except PostgresGatewayError:
-            raise
-        except Exception:
-            raise PostgresConnectionError() from None
-        finally:
-            self._cleanup(database_connection)
-
-    def open_console_transaction(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-    ) -> PostgresConsoleTransaction:
-        """Open one bounded write transaction retained by the application process."""
-
-        namespace = self._validated_namespace(namespace)
-        database_connection: Any | None = self._connect(connection, retained=True)
-        try:
-            self._begin_console_write(database_connection)
-            self._set_console_namespace(database_connection, namespace)
-            identity = self._one(
-                self._execute_rows(
-                    database_connection,
-                    "SELECT current_database() AS database, pg_backend_pid() AS backend_pid",
-                )
-            )
-            self._require_database(identity, connection.database)
-            backend_pid = identity.get("backend_pid")
-            if isinstance(backend_pid, bool) or not isinstance(backend_pid, int):
-                raise PostgresCatalogValidationError()
-            transaction = PsycopgConsoleTransaction(
-                database_connection,
-                backend_pid,
-                maximum_result_bytes=self._console_page_memory_bytes,
-                maximum_cell_bytes=self._console_maximum_cell_bytes,
-            )
-            database_connection = None
-            return transaction
-        except PostgresGatewayError:
-            raise
-        except Exception:
-            raise PostgresConnectionError() from None
-        finally:
-            self._cleanup(database_connection)
-
-    def cancel_console(
-        self,
-        connection: ResolvedPostgresConnection,
-        backend_pid: int,
-    ) -> bool:
-        """Request cancellation of one backend on the already-authorized target."""
-
-        if isinstance(backend_pid, bool) or not isinstance(backend_pid, int) or backend_pid < 1:
-            raise PostgresQueryError()
-        database_connection: Any | None = None
-        try:
-            database_connection = self._connect(connection, control=True)
-            self._begin_read_only(database_connection)
-            row = self._one(
-                self._execute_rows(
-                    database_connection,
-                    "SELECT pg_cancel_backend(%s) AS cancelled",
-                    (backend_pid,),
-                )
-            )
-            if type(row.get("cancelled")) is not bool:
-                raise PostgresQueryError()
-            return row["cancelled"]
-        finally:
-            self._cleanup(database_connection)
+            raise CatalogValidationError() from None
 
     def console_activity(self, connection: ResolvedPostgresConnection, backend_pid: int, *, started_before: datetime) -> dict:
         """Use a small independent admission pool so saturated query slots remain observable."""
@@ -925,7 +424,7 @@ class PsycopgPostgresGateway:
             self._begin_read_only(database_connection)
             self._set_timeout_ceiling(database_connection, "statement_timeout", 1000)
             rows = self._execute_rows(database_connection,
-                "SELECT state, wait_event_type, wait_event, pg_blocking_pids(pid) AS blockers "
+                "SELECT state, wait_event_type, wait_event "
                 "FROM pg_stat_activity WHERE pid = %s AND datname = current_database() "
                 "AND usename = current_user AND application_name = 'schemii' AND backend_start <= %s",
                 (backend_pid, started_before))
@@ -935,7 +434,7 @@ class PsycopgPostgresGateway:
                 "databaseState": row.get("state"),
                 "waitEventType": row.get("wait_event_type"),
                 "waitEvent": row.get("wait_event"),
-                "blockerPids": list(row.get("blockers") or [])[:32],
+                "blockerPids": [],
                 "monitoringAvailable": visible,
                 "monitoringMessage": None if visible else "Database session ended or activity visibility is restricted.",
                 "statementTimeoutMs": None,
@@ -960,12 +459,12 @@ class PsycopgPostgresGateway:
                 self._execute_statement(database_connection, "SET LOCAL extra_float_digits = 3")
             else:
                 self._begin_read_only(database_connection, conversion=True)
-            self._check_admission(database_connection)
+            database_connection.check_access()
             try:
                 with database_connection.cursor() as cursor:
                     cursor.execute(query)
                     row = cursor.fetchone()
-            except PostgresConnectionCapacityError:
+            except (ConnectionCapacityError, ConsoleCancelledError):
                 raise
             except Exception as error:
                 return conversion_validation_message(getattr(error, "sqlstate", None))
@@ -976,9 +475,9 @@ class PsycopgPostgresGateway:
             if row.get("invalid") is False or (type(row.get("count")) is int and row["count"] >= 0):
                 return None
             return conversion_validation_message(None)
-        except PostgresConnectionCapacityError:
+        except (ConnectionCapacityError, ConsoleCancelledError):
             raise
-        except PostgresGatewayError as error:
+        except GatewayError as error:
             return conversion_validation_message(getattr(error, "sqlstate", None))
         finally:
             if batch is None:
@@ -989,299 +488,18 @@ class PsycopgPostgresGateway:
                 try:
                     database_connection.rollback()
                 except Exception:
-                    raise PostgresQueryError() from None
-
-    def execute_migration(
-        self,
-        connection: ResolvedPostgresConnection,
-        namespace: str,
-        expected_catalog_fingerprint: str,
-        statements: Sequence[str],
-        *,
-        on_started: Callable[[str, dict[str, Any]], None],
-        on_intended: Callable[[PostgresCatalog], None],
-        required_empty_tables: Sequence[str] = (),
-        conversion_tables: Sequence[str] = (),
-        rebuild_tables: Sequence[str] = (),
-    ) -> PostgresMigrationResult:
-        """Validate and apply one immutable server plan in one target transaction."""
-
-        namespace = self._validated_namespace(namespace)
-        empty_preconditions = self._validated_table_names(required_empty_tables)
-        conversion_locks = self._validated_table_names(conversion_tables)
-        rebuild_locks = self._validated_table_names(rebuild_tables)
-        lock_targets = sorted({*empty_preconditions, *conversion_locks, *rebuild_locks})
-        fresh_snapshots = bool(conversion_locks or rebuild_locks)
-        database_connection: Any | None = None
-        completed = 0
-        commit_attempted = False
-        try:
-            database_connection = self._connect(connection)
-            # A SERIALIZABLE snapshot taken by setup or the advisory lock can
-            # predate a writer's commit. Conversions and rebuilds need fresh
-            # snapshots after all their exclusive locks are held through commit.
-            self._begin_write(database_connection, fresh_snapshots=fresh_snapshots)
-            self._execute_rows(
-                database_connection,
-                "SELECT pg_advisory_xact_lock(hashtext(current_database()), hashtext(%s))",
-                (namespace,),
-            )
-            for table_name in lock_targets:
-                self._execute_statement(
-                    database_connection,
-                    f"LOCK TABLE {self._qualified(namespace, table_name)} IN ACCESS EXCLUSIVE MODE",
-                )
-            if fresh_snapshots:
-                # Fail if policies would silently filter staging or validation.
-                self._execute_statement(database_connection, "SET LOCAL row_security = off")
-            if conversion_locks:
-                self._execute_statement(database_connection, "SET LOCAL extra_float_digits = 3")
-            live = self._introspect_connection(database_connection, connection, namespace)
-            if live.fingerprint != expected_catalog_fingerprint:
-                raise PostgresMigrationStaleError(live.fingerprint)
-            if rebuild_locks:
-                # Inheritance can cross the inspected namespace. Like column
-                # grants and comments, it isn't covered by the fingerprint.
-                blockers = self._table_column_rebuild_blockers_connection(
-                    database_connection, namespace, rebuild_locks
-                )
-                if any(blockers.values()):
-                    raise PostgresMigrationStaleError(live.fingerprint)
-            emptiness = self._table_emptiness_connection(
-                database_connection,
-                namespace,
-                empty_preconditions,
-            )
-            nonempty = tuple(name for name, is_empty in emptiness.items() if not is_empty)
-            if nonempty:
-                raise PostgresMigrationPreconditionError(nonempty)
-            identity = self._target_identity(database_connection, connection)
-            xid_row = self._one(
-                self._execute_rows(
-                    database_connection,
-                    "SELECT pg_current_xact_id()::text AS transaction_id",
-                )
-            )
-            transaction_id = xid_row.get("transaction_id")
-            if not isinstance(transaction_id, str) or not transaction_id:
-                raise PostgresCatalogValidationError()
-            on_started(transaction_id, identity)
-            for statement in statements:
-                if not isinstance(statement, str) or not statement.strip():
-                    raise PostgresCatalogValidationError()
-                self._execute_statement(database_connection, statement)
-                completed += 1
-            result_catalog = self._introspect_connection(
-                database_connection,
-                connection,
-                namespace,
-            )
-            on_intended(result_catalog)
-            commit_attempted = True
-            try:
-                database_connection.commit()
-            except Exception:
-                raise PostgresCommitUncertainError() from None
-            return PostgresMigrationResult(
-                catalog=result_catalog,
-                transaction_id=transaction_id,
-                target_identity=identity,
-                completed_step_count=completed,
-            )
-        except (
-            PostgresMigrationStaleError,
-            PostgresMigrationPreconditionError,
-            PostgresCommitUncertainError,
-        ):
-            raise
-        except PostgresGatewayError as error:
-            if completed or commit_attempted:
-                raise PostgresMigrationExecutionError(completed, sqlstate=getattr(error, "sqlstate", None) if conversion_locks else None) from error
-            raise
-        except Exception as error:
-            if commit_attempted:
-                raise PostgresCommitUncertainError() from None
-            raise PostgresMigrationExecutionError(completed, sqlstate=getattr(error, "sqlstate", None) if conversion_locks else None) from error
-        finally:
-            self._cleanup(database_connection)
-
-    def transaction_status(
-        self,
-        connection: ResolvedPostgresConnection,
-        transaction_id: str,
-    ) -> PostgresTransactionRecovery:
-        if not isinstance(transaction_id, str) or not transaction_id.isdigit():
-            raise PostgresTransactionStatusError()
-        database_connection: Any | None = None
-        try:
-            database_connection = self._connect(connection)
-            self._begin_read_only(database_connection)
-            identity = self._target_identity(database_connection, connection)
-            row = self._one(
-                self._execute_rows(
-                    database_connection,
-                    "SELECT pg_xact_status(%s::xid8) AS status",
-                    (transaction_id,),
-                )
-            )
-            status = row.get("status")
-            if status not in {"committed", "aborted", "in progress"}:
-                raise PostgresTransactionStatusError()
-            return PostgresTransactionRecovery(
-                status=status,
-                target_identity=identity,
-            )
-        except (KeyError, TypeError, ValueError):
-            raise PostgresTransactionStatusError() from None
-        finally:
-            self._cleanup(database_connection)
-
-    def _target_identity(
-        self,
-        database_connection: Any,
-        connection: ResolvedPostgresConnection,
-    ) -> dict[str, Any]:
-        """Read the stable target evidence persisted before any migration DDL."""
-
-        identity = self._one(
-            self._execute_rows(
-                database_connection,
-                """
-                SELECT current_database() AS database,
-                       (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS database_oid,
-                       current_setting('server_version_num') AS server_version_num,
-                       COALESCE(inet_server_addr()::text, 'local') AS server_address,
-                       COALESCE(inet_server_port(), 0) AS server_port
-                """,
-            )
-        )
-        self._require_database(identity, connection.database)
-        if (
-            not isinstance(identity.get("database_oid"), str)
-            or not identity["database_oid"]
-            or not isinstance(identity.get("server_version_num"), str)
-            or not identity["server_version_num"].isdigit()
-            or not isinstance(identity.get("server_address"), str)
-            or not identity["server_address"]
-            or isinstance(identity.get("server_port"), bool)
-            or not isinstance(identity.get("server_port"), int)
-            or identity["server_port"] < 0
-        ):
-            raise PostgresCatalogValidationError()
-        return identity
-
-    def observation_snapshot(self) -> dict[str, dict[str, int]]:
-        """Aggregate each independent admission lane without disclosing profiles."""
-        return {"ordinary": self._connection_capacity.snapshot(),
-                "monitoring": self._monitor_capacity.snapshot(),
-                "control": self._control_capacity.snapshot()}
-
-    def register_retained_connection_reclaimer(self, reclaimer) -> None:
-        """Register each owner of evictable inactive cursor sessions."""
-        if reclaimer not in self._retained_connection_reclaimers:
-            self._retained_connection_reclaimers.append(reclaimer)
-
-    def _connect(
-        self, connection: ResolvedPostgresConnection, *, monitoring: bool = False,
-        control: bool = False, retained: bool = False,
-    ) -> Any:
-        factory = self._connect_factory
-        row_factory = _portable_dict_row
-        if factory is None:
-            try:
-                import psycopg
-                from psycopg.rows import dict_row
-            except ImportError:
-                raise PostgresDriverUnavailableError() from None
-            factory = psycopg.connect
-            row_factory = dict_row
-
-        parameters: dict[str, Any] = {
-            "host": connection.host,
-            "port": connection.port,
-            "dbname": connection.database,
-            "user": connection.username,
-            "sslmode": connection.ssl_mode.value,
-            "connect_timeout": min(
-                MAX_CONNECT_TIMEOUT_SECONDS,
-                max(1, connection.connect_timeout),
-            ),
-            "application_name": "schemii",
-            "autocommit": False,
-            "row_factory": row_factory,
-        }
-        if connection.password is not None:
-            parameters["password"] = connection.password.get_secret_value()
-        identity = f"{connection.id}:{connection.revision}"
-        capacity = self._control_capacity if control else self._monitor_capacity if monitoring else self._connection_capacity
-        if monitoring or control:
-            parameters["connect_timeout"] = min(2, parameters["connect_timeout"])
-        reached = capacity.acquire(identity, 0, retained=retained)
-        # Reclaim only idle, replayable managed cursors. Callback runs outside
-        # the capacity condition; raw sessions and user transactions are never
-        # candidates. Admission is rechecked atomically after each reclamation.
-        while reached and retained and self._retained_connection_reclaimers:
-            if not any(reclaimer(connection.id, connection.revision,
-                    reached[0] == "postgres.connections.maximum_total")
-                    for reclaimer in tuple(self._retained_connection_reclaimers)):
-                break
-            reached = capacity.acquire(identity, 0, retained=retained)
-        if reached:
-            reached = capacity.acquire(identity,
-                0.05 if monitoring or control else self._connection_acquire_timeout,
-                retained=retained)
-        if reached is not None:
-            limit_name, limit, observed = reached
-            raise PostgresConnectionCapacityError(limit_name, limit, observed)
-        # Every checked operation waits here. Owner cancellation uses an
-        # independent control lane even after revocation. Keep domain denials
-        # outside the capacity condition and driver error mapping.
-        check_access = None if control else admission_check(connection)
-        if check_access is not None:
-            try:
-                check_access()
-                check_query_authority()
-            except BaseException:
-                capacity.release(identity, retained=retained)
-                raise
-        try:
-            opened = factory(**parameters)
-            capacity.connected()
-            lease = _LeasedConnection(opened, capacity, identity, retained=retained, check_access=check_access)
-        except PostgresGatewayError:
-            capacity.release(identity, retained=retained)
-            raise
-        except Exception:
-            capacity.release(identity, retained=retained)
-            raise PostgresConnectionError() from None
-
-        if retained and check_access is not None:
-            # A retained session has its own per-statement and delivery
-            # checks. Never keep a request closure for the life of a cursor.
-            lease.check_access = None
-            try:
-                check_access()
-                check_query_authority()
-            except BaseException:
-                self._safe_close(lease)
-                raise
-        return lease
-
-    @staticmethod
-    def _check_admission(database_connection: Any) -> None:
-        if isinstance(database_connection, _LeasedConnection) and database_connection.check_access is not None:
-            database_connection.check_access()
-            check_query_authority()
+                    raise QueryError() from None
 
     @staticmethod
     def _execute_statement(database_connection: Any, query: str) -> None:
-        PsycopgPostgresGateway._check_admission(database_connection)
+        database_connection.check_access()
         cursor: Any | None = None
         try:
             cursor = database_connection.cursor()
             cursor.execute(query)
         except Exception as error:
-            raise PostgresQueryError(sqlstate=getattr(error, "sqlstate", None)) from None
+            database_connection.check_access()
+            raise QueryError(sqlstate=getattr(error, "sqlstate", None)) from None
         finally:
             PsycopgPostgresGateway._safe_close(cursor)
 
@@ -1343,23 +561,6 @@ class PsycopgPostgresGateway:
             for limit in limits:
                 self._set_timeout_ceiling(database_connection, *limit)
 
-    def _begin_write(self, database_connection: Any, *, fresh_snapshots: bool = False) -> None:
-        isolation = "READ COMMITTED" if fresh_snapshots else "SERIALIZABLE"
-        self._execute_statement(database_connection, f"BEGIN TRANSACTION ISOLATION LEVEL {isolation}")
-        self._set_timeout_ceiling(
-            database_connection,
-            "statement_timeout",
-            self._migration_statement_timeout_ms,
-        )
-        self._set_timeout_ceiling(
-            database_connection, "lock_timeout", self._lock_timeout_ms
-        )
-        self._set_timeout_ceiling(
-            database_connection,
-            "idle_in_transaction_session_timeout",
-            IDLE_TRANSACTION_TIMEOUT_MS,
-        )
-
     def _begin_console_write(self, database_connection: Any) -> None:
         """Begin a human-controlled transaction using PostgreSQL's normal isolation."""
 
@@ -1406,49 +607,49 @@ class PsycopgPostgresGateway:
         )
         if namespace_row.get("namespace_exists") is not True:
             if namespace_row.get("namespace_exists") is False:
-                raise PostgresNamespaceNotFoundError()
-            raise PostgresCatalogValidationError()
+                raise NamespaceNotFoundError()
+            raise CatalogValidationError()
 
         text_budget = [0]
         groups = [
             self._bounded_rows(
                 database_connection, "types", TYPES_QUERY, namespace,
-                self._limits.max_types, text_budget, ("definition",),
+                self._limits.maximum_types, text_budget, ("definition",),
             ),
             self._bounded_rows(
                 database_connection, "tables", TABLES_QUERY, namespace,
-                self._limits.max_tables, text_budget, ("partition_key",),
+                self._limits.maximum_tables, text_budget, ("partition_key",),
             ),
             self._bounded_rows(
                 database_connection, "columns", COLUMNS_QUERY, namespace,
-                self._limits.max_columns, text_budget, ("default_expression",),
+                self._limits.maximum_columns, text_budget, ("default_expression",),
             ),
             self._bounded_rows(
                 database_connection, "constraints", CONSTRAINTS_QUERY, namespace,
-                self._limits.max_constraints, text_budget, ("definition",),
+                self._limits.maximum_constraints, text_budget, ("definition",),
             ),
             self._bounded_rows(
                 database_connection, "indexes", INDEXES_QUERY, namespace,
-                self._limits.max_indexes, text_budget, ("definition", "predicate"),
+                self._limits.maximum_indexes, text_budget, ("definition", "predicate"),
             ),
             self._bounded_rows(
                 database_connection, "triggers", TRIGGERS_QUERY, namespace,
-                self._limits.max_triggers, text_budget, ("definition",),
+                self._limits.maximum_triggers, text_budget, ("definition",),
             ),
             self._bounded_rows(
                 database_connection, "functions", FUNCTIONS_QUERY, namespace,
-                self._limits.max_functions, text_budget,
+                self._limits.maximum_functions, text_budget,
                 ("identity_arguments", "arguments", "return_type", "definition"),
             ),
             self._bounded_rows(
                 database_connection, "views", VIEWS_QUERY, namespace,
-                self._limits.max_views, text_budget, ("query_definition",),
+                self._limits.maximum_views, text_budget, ("query_definition",),
             ),
         ]
-        if sum(len(rows) for rows in groups) > self._limits.max_total_objects:
-            raise PostgresCatalogLimitError(
+        if sum(len(rows) for rows in groups) > self._limits.maximum_total_objects:
+            raise CatalogLimitError(
                 "total_objects",
-                self._limits.max_total_objects,
+                self._limits.maximum_total_objects,
                 sum(len(rows) for rows in groups),
             )
         return self._build_catalog(
@@ -1473,7 +674,7 @@ class PsycopgPostgresGateway:
         maximum: int | None = None,
         row_consumer: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
-        PsycopgPostgresGateway._check_admission(database_connection)
+        database_connection.check_access()
         cursor: Any | None = None
         try:
             cursor = (
@@ -1509,26 +710,27 @@ class PsycopgPostgresGateway:
                         row_consumer(converted)
                     rows.append(converted)
             return rows
-        except PostgresGatewayError:
+        except GatewayError:
             raise
         except Exception:
-            raise PostgresQueryError() from None
+            database_connection.check_access()
+            raise QueryError() from None
         finally:
             PsycopgPostgresGateway._safe_close(cursor)
 
     @staticmethod
     def _one(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if len(rows) != 1:
-            raise PostgresQueryError()
+            raise QueryError()
         return rows[0]
 
     @staticmethod
     def _require_database(row: Mapping[str, Any], expected_database: str) -> None:
         database = row.get("database")
         if not isinstance(database, str):
-            raise PostgresQueryError()
+            raise QueryError()
         if database != expected_database:
-            raise PostgresDatabaseMismatchError()
+            raise DatabaseMismatchError()
 
     @staticmethod
     def _validated_namespace(namespace: str) -> str:
@@ -1538,7 +740,7 @@ class PsycopgPostgresGateway:
             or "\x00" in namespace
             or len(namespace.encode("utf-8")) > 63
         ):
-            raise PostgresInvalidNamespaceError()
+            raise InvalidNamespaceError()
         return namespace
 
     @classmethod
@@ -1551,7 +753,7 @@ class PsycopgPostgresGateway:
                 or "\x00" in name
                 or len(name.encode("utf-8")) > 63
             ):
-                raise PostgresCatalogValidationError()
+                raise CatalogValidationError()
         return names
 
     @staticmethod
@@ -1584,7 +786,7 @@ class PsycopgPostgresGateway:
             for name, alias in zip(batch, aliases):
                 value = row.get(alias)
                 if type(value) is not bool:
-                    raise PostgresCatalogValidationError()
+                    raise CatalogValidationError()
                 result[name] = value
         return result
 
@@ -1603,14 +805,14 @@ class PsycopgPostgresGateway:
                 byte_count = row.pop(f"{field_name}_bytes", None)
                 if byte_count is None:
                     if row.get(field_name) is not None:
-                        raise PostgresCatalogValidationError()
+                        raise CatalogValidationError()
                     continue
                 if type(byte_count) is not int or byte_count < 0:
-                    raise PostgresCatalogValidationError()
-                if byte_count > self._limits.max_definition_bytes:
-                    raise PostgresCatalogLimitError(
+                    raise CatalogValidationError()
+                if byte_count > self._limits.maximum_definition_bytes:
+                    raise CatalogLimitError(
                         "catalog_text",
-                        self._limits.max_definition_bytes,
+                        self._limits.maximum_definition_bytes,
                         byte_count,
                     )
             self._consume_text((row,), text_budget)
@@ -1619,7 +821,7 @@ class PsycopgPostgresGateway:
             database_connection,
             query,
             (
-                *(self._limits.max_definition_bytes for _ in bounded_text_fields),
+                *(self._limits.maximum_definition_bytes for _ in bounded_text_fields),
                 namespace,
                 limit + 1,
             ),
@@ -1627,7 +829,7 @@ class PsycopgPostgresGateway:
             row_consumer=consume,
         )
         if len(rows) > limit:
-            raise PostgresCatalogLimitError(category, limit, len(rows))
+            raise CatalogLimitError(category, limit, len(rows))
         return rows
 
     def _consume_text(
@@ -1638,10 +840,10 @@ class PsycopgPostgresGateway:
         def text_bytes(value: Any) -> int:
             if isinstance(value, str):
                 encoded = len(value.encode("utf-8"))
-                if encoded > self._limits.max_definition_bytes:
-                    raise PostgresCatalogLimitError(
+                if encoded > self._limits.maximum_definition_bytes:
+                    raise CatalogLimitError(
                         "catalog_text",
-                        self._limits.max_definition_bytes,
+                        self._limits.maximum_definition_bytes,
                         encoded,
                     )
                 return encoded
@@ -1653,10 +855,10 @@ class PsycopgPostgresGateway:
 
         for row in rows:
             text_budget[0] += text_bytes(row)
-            if text_budget[0] > self._limits.max_total_text_bytes:
-                raise PostgresCatalogLimitError(
+            if text_budget[0] > self._limits.maximum_total_text_bytes:
+                raise CatalogLimitError(
                     "catalog_text_total",
-                    self._limits.max_total_text_bytes,
+                    self._limits.maximum_total_text_bytes,
                     text_budget[0],
                 )
 
@@ -1737,7 +939,7 @@ class PsycopgPostgresGateway:
             kind = row["constraint_type"]
             if kind == "p":
                 if table_name in primary_keys:
-                    raise PostgresCatalogValidationError()
+                    raise CatalogValidationError()
                 primary_keys[table_name] = PostgresPrimaryKey(
                     **common,
                     deferrable=row["deferrable"],
@@ -1787,7 +989,7 @@ class PsycopgPostgresGateway:
                     )
                 )
             else:
-                raise PostgresCatalogValidationError()
+                raise CatalogValidationError()
 
         indexes: dict[str, list[PostgresIndex]] = {}
         for row in sorted(index_rows, key=lambda item: (item["table_name"], item["index_name"])):
@@ -1828,7 +1030,7 @@ class PsycopgPostgresGateway:
             | {relationship.source_table for relationship in relationships}
         )
         if not referenced_tables.issubset(table_names):
-            raise PostgresCatalogValidationError()
+            raise CatalogValidationError()
 
         tables = tuple(
             PostgresTable(
@@ -1885,9 +1087,9 @@ class PsycopgPostgresGateway:
                     )
                 )
             else:
-                raise PostgresCatalogValidationError()
+                raise CatalogValidationError()
         if relation_columns:
-            raise PostgresCatalogValidationError()
+            raise CatalogValidationError()
 
         functions = tuple(
             PostgresFunction(
@@ -1927,35 +1129,35 @@ class PsycopgPostgresGateway:
             functions=functions,
             views=tuple(views),
             materialized_views=tuple(materialized_views),
-            captured_at=self._clock(),
+            captured_at=datetime.now(timezone.utc),
         )
 
     @staticmethod
     def _identity_kind(value: Any) -> str | None:
         mapping = {"": None, None: None, "a": "always", "d": "by_default"}
         if value not in mapping:
-            raise PostgresCatalogValidationError()
+            raise CatalogValidationError()
         return mapping[value]
 
     @staticmethod
     def _generated_kind(value: Any) -> str | None:
         mapping = {"": None, None: None, "s": "stored", "v": "virtual"}
         if value not in mapping:
-            raise PostgresCatalogValidationError()
+            raise CatalogValidationError()
         return mapping[value]
 
     @staticmethod
     def _table_kind(value: Any) -> str:
         mapping = {"r": "table", "p": "partitioned_table"}
         if value not in mapping:
-            raise PostgresCatalogValidationError()
+            raise CatalogValidationError()
         return mapping[value]
 
     @staticmethod
     def _function_kind(value: Any) -> str:
         mapping = {"f": "function", "p": "procedure"}
         if value not in mapping:
-            raise PostgresCatalogValidationError()
+            raise CatalogValidationError()
         return mapping[value]
 
     @staticmethod
@@ -1968,21 +1170,21 @@ class PsycopgPostgresGateway:
             "d": "SET DEFAULT",
         }
         if value not in mapping:
-            raise PostgresCatalogValidationError()
+            raise CatalogValidationError()
         return mapping[value]
 
     @staticmethod
     def _foreign_key_match(value: Any) -> str:
         mapping = {"f": "FULL", "p": "PARTIAL", "s": "SIMPLE"}
         if value not in mapping:
-            raise PostgresCatalogValidationError()
+            raise CatalogValidationError()
         return mapping[value]
 
     @staticmethod
     def _trigger_enabled(value: Any) -> str:
         mapping = {"O": "origin", "D": "disabled", "R": "replica", "A": "always"}
         if value not in mapping:
-            raise PostgresCatalogValidationError()
+            raise CatalogValidationError()
         return mapping[value]
 
     @staticmethod

@@ -58,7 +58,7 @@ def viewer_plan(plan):
 
 async def reserve(services, owner, model, tiles, *, operation):
     return await reserve_read(services.console, owner, model,
-                              [tile["plan"]["sql"] for tile in tiles],
+                              [tile["plan"].statement for tile in tiles],
                               protect_result=True, operation=operation)
 
 
@@ -117,10 +117,13 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
     """Every yielded batch is bounded; no source lease survives the stream."""
     snapshot_at = datetime.now(timezone.utc).isoformat()
     # The reservation below still needs the original compiled statements.
-    visible_tiles = tiles
     access = getattr(services, "report_access", None)
-    if isinstance(access, ReportAccess):
-        visible_tiles = [{"tileId": tile["tileId"], "plan": viewer_plan(tile["plan"])} for tile in tiles]
+    visible_tiles = []
+    for tile in tiles:
+        document_plan = tile["plan"].document
+        if isinstance(access, ReportAccess):
+            document_plan = viewer_plan(document_plan)
+        visible_tiles.append({"tileId": tile["tileId"], "plan": document_plan})
     released = False
     console, receipt, execution, pending = services.console, None, None, None
     close_attempts: set[str] = set()
@@ -174,7 +177,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
                 page = await asyncio.shield(pending)
                 pending = None
                 columns = [document(column) for column in page.columns]
-                labels = tile["plan"].get("outputLabels", [])
+                labels = tile["plan"].document.get("outputLabels", [])
                 columns = [{**column, "name": labels[i] if i < len(labels) else column["name"]}
                            for i, column in enumerate(columns)]
                 accepted = []

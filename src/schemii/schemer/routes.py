@@ -24,7 +24,7 @@ def plan_report(body: ReportQuery, request: Request,
     with api_errors():
         services = owned_report_services(request, principal.user_id, body.model_id)
         _, plan = report_plan(services, principal.user_id, body)
-        return _deliver(services.report_access, plan)
+        return _deliver(services.report_access, plan.document)
 
 
 @router.post("/query")
@@ -78,7 +78,7 @@ def plan_tile(dashboard_id: str, tile_id: str, body: TileRequest, request: Reque
         with report_planning(permissions):
             _, plan = tile_plan(services, principal.user_id, dashboard, tile_id,
                                 selection=body.selection, planning=planning)
-        return _deliver(services.report_access, plan if permissions["edit"] else viewer_plan(plan))
+        return _deliver(services.report_access, plan.document if permissions["edit"] else viewer_plan(plan.document))
 
 
 @router.post("/dashboards/{dashboard_id}/tiles/{tile_id}/executions")
@@ -211,7 +211,7 @@ def dashboard_context(dashboard_id: str, request: Request,
             else:
                 scopes = viewer_scopes(model, dashboard, catalog)
             source["definition"] = {"scopes": [viewer_control(model, scope) for scope in scopes]}
-        context = {"model": source, "catalog": catalog, "permissions": permissions}
+        context = {"model": source, "catalog": catalog.document, "permissions": permissions}
         if include_dashboard:
             context["dashboard"] = dashboard
         return _deliver(services.report_access, context)

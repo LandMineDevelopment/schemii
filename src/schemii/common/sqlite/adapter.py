@@ -1,201 +1,284 @@
-"""Operation-scoped access to one authorized, immutable SQLite snapshot."""
+"""One operation-bound SQLite adapter over immutable and working storage."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from time import monotonic
+from typing import TYPE_CHECKING, NoReturn
 
-from pydantic import ValidationError
-
-from schemii.common.backends import (
-    BackendUnavailableError,
-    TargetIdentity,
-    TargetOperation,
-    TargetResource,
+from schemii.common.backends import TargetIdentity, TargetOperation
+from schemii.common.backends.adapter import ConnectionTest, Namespace
+from schemii.common.backends.budgets import ReadBudget
+from schemii.common.backends.files import (
+    MAX_BYTES,
+    MAX_ROWS,
+    QUERY_SECONDS,
+    SnapshotReadError,
+    WorkingError,
 )
-from schemii.common.connections.models import (
-    ManagedSnapshotProfile,
-    ResolvedManagedSnapshot,
+from schemii.common.backends.results import (
+    BrowseRequest,
+    EditableRow,
+    QueryResult,
+    RowPage,
+    RowPatch,
+    Statement,
+    TableAccess,
+    UpdateOutcome,
 )
-from schemii.common.connections.operations import TargetBinding, TargetChangedError
+from schemii.common.backends.schema import SchemaModel
+from schemii.common.connections.operations import OperationScope, TargetChangedError
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 
+from . import working_rows
+from .browse import compile_browse
+from .catalog import SQLiteCatalog, _inspect
+from .codec import native_catalog, normalize
+from .dialect import SQLiteDialect
+from .policy import Scope, validate_read
+from .reader import _execution, admit, probe
+from .storage import SQLiteTarget, SnapshotFiles, WorkingFiles, commit
+
 if TYPE_CHECKING:
-    from .catalog import SQLiteCatalog
-    from .reader import ReadBudget, ReadResult, SnapshotReader
-
-_CheckScope = Callable[[], AbstractContextManager[object]]
+    import sqlite3
 
 
-@dataclass(frozen=True)
-class SnapshotRuntime:
-    reader: SnapshotReader
-    operation: TargetOperation
-    check: Callable[[], TargetBinding]
-    budget: ReadBudget
-
-
-@dataclass(frozen=True)
-class SnapshotTestResult:
-    database: str
-    server_version: str
-    ok: bool = True
-
-
-@dataclass(frozen=True)
-class SnapshotNamespace:
-    name: str = "main"
-    system: bool = False
+def _unsupported() -> NoReturn:
+    raise ConnectionTargetForbiddenError(
+        "The requested operation is not supported by this database.",
+        code="target_operation_unsupported",
+    )
 
 
 class SQLiteAdapter:
-    """The reader owns admission, the pinned transaction and its cleanup."""
-
-    profile_type: ClassVar[type] = ManagedSnapshotProfile
-    resolved_type: ClassVar[type] = ResolvedManagedSnapshot
-    profile_version: ClassVar[int] = 1
-    operations: ClassVar[frozenset[TargetOperation]] = frozenset(
-        {
-            TargetOperation.ASSIGN_ROLE,
-            TargetOperation.TEST_CONNECTION,
-            TargetOperation.LIST_NAMESPACES,
-            TargetOperation.INSPECT_CATALOG,
-            TargetOperation.BROWSE_ROWS,
-            TargetOperation.CONSOLE_READ,
-            TargetOperation.CSV_EXPORT,
-        }
-    )
-
     def __init__(
-        self, target: ResolvedManagedSnapshot, runtime: SnapshotRuntime
+        self,
+        target: SQLiteTarget,
+        storage: SnapshotFiles | WorkingFiles,
+        scope: OperationScope,
     ) -> None:
-        if type(runtime) is not SnapshotRuntime:
-            raise BackendUnavailableError()
         self._target = target
-        self._runtime = runtime
-
-    @staticmethod
-    def identity_for(
-        profile: ManagedSnapshotProfile | ResolvedManagedSnapshot,
-    ) -> TargetIdentity:
-        if type(profile) not in (ManagedSnapshotProfile, ResolvedManagedSnapshot):
-            raise BackendUnavailableError()
-        try:
-            # Even frozen models can be copied with unchecked field updates.
-            profile = type(profile).model_validate(profile)
-        except ValidationError:
-            raise BackendUnavailableError() from None
-        return TargetIdentity(
-            resource=TargetResource(
-                "sqlite", (profile.snapshot_id,), profile.generation
-            ),
-            owner_id=profile.owner_id,
-            profile_id=profile.id,
-            revision=profile.revision,
-            role=profile.mode,
-        )
+        self._storage = storage
+        self._scope = scope
+        self._budget = ReadBudget.start(scope.deadline, scope.cancel)
+        self._committed = False
+        self.dialect = SQLiteDialect()
+        if not scope.binding.actor_id or scope.binding.identity != target.identity:
+            raise TargetChangedError()
+        if scope.binding.product not in ("admin", "schemii"):
+            _unsupported()
+        if scope.operation is TargetOperation.UPDATE_ROW and (
+            not scope.permissions.allow_row_updates or scope.commit_guard is nullcontext
+        ):
+            raise WorkingError("working_denied")
 
     @property
     def identity(self) -> TargetIdentity:
-        return self.identity_for(self._target)
+        return self._target.identity
 
-    def _require_operation(self, operation: TargetOperation) -> None:
-        if operation is not self._runtime.operation or operation not in self.operations:
-            raise ConnectionTargetForbiddenError(
-                "The requested operation is not authorized.",
-                code="target_operation_forbidden",
-            )
+    @property
+    def database(self) -> str:
+        return self._target.name
+
+    @property
+    def operations(self) -> frozenset[TargetOperation]:
+        return self._storage.operations
+
+    def _require(self, operation: TargetOperation) -> None:
+        self._budget.check()
+        if operation not in self.operations:
+            _unsupported()
+        self._scope.require(operation)
+        self._budget.check()
+
+    def _confirm(self) -> None:
+        """Fence both admission and delivery, including time spent formatting."""
+        self._require(self._scope.operation)
+        with admit(self._budget, self._scope.binding.actor_id, self._target.resource):
+            self._storage._verify(self._target, self._budget)
+        self._require(self._scope.operation)
+
+    @contextmanager
+    def _transaction(
+        self, operation: TargetOperation, budget: ReadBudget, *, write: bool = False
+    ) -> Iterator[tuple[sqlite3.Connection, ReadBudget]]:
+        self._require(operation)
+        if write and (
+            self._target.mode != "read_write"
+            or operation is not TargetOperation.UPDATE_ROW
+            or self._committed
+        ):
+            raise WorkingError("working_denied")
+        with admit(budget, self._scope.binding.actor_id, self._target.resource):
+            self._require(operation)
+            with self._storage._database(self._target, budget, write) as connection:
+                # Pin the actual file first. No metadata transaction waits for SQLite.
+                self._require(operation)
+                guard = self._scope.commit_guard() if write else nullcontext()
+                with guard as recheck_session:
+                    if write and not callable(recheck_session):
+                        raise WorkingError("working_denied")
+                    query_budget = ReadBudget.start(
+                        min(budget.deadline, monotonic() + QUERY_SECONDS), budget.cancel
+                    )
+                    yield connection, query_budget
+                    if recheck_session is not None:
+                        # The same one-use profile and grant pins cover dispatch
+                        # and commit. Reject a replacement even while pins hold.
+                        self._storage._verify(self._target, query_budget)
+                        recheck_session()
+                        commit(connection, query_budget)
+                        self._committed = True
+            self._storage._verify(self._target, budget)
+            self._require(operation)
 
     def _probe(self, operation: TargetOperation) -> str:
-        self._require_operation(operation)
-        return self._runtime.reader.probe(
-            self._runtime.check,
-            expected_sha256=self._target.sha256,
-            deadline=self._runtime.budget.deadline,
-            cancel=self._runtime.budget.cancel,
-        )
+        with self._transaction(operation, self._budget) as (db, budget):
+            return probe(db, budget)
 
-    def test_connection(self) -> SnapshotTestResult:
-        version = self._probe(TargetOperation.TEST_CONNECTION)
-        return SnapshotTestResult(self._target.name, version)
+    def test_connection(self) -> ConnectionTest:
+        return ConnectionTest(
+            self.database, self._probe(TargetOperation.TEST_CONNECTION)
+        )
 
     def validate_grant(self) -> None:
-        # A readable file may still be locked or unavailable to SQLite.
         self._probe(TargetOperation.ASSIGN_ROLE)
 
-    def list_namespaces(self) -> tuple[SnapshotNamespace, ...]:
+    def list_namespaces(self) -> tuple[Namespace, ...]:
         self._probe(TargetOperation.LIST_NAMESPACES)
-        return (SnapshotNamespace(),)
+        return (Namespace("main"),)
 
-    def inspect_catalog(self, namespace: str) -> SQLiteCatalog:
-        self._require_operation(TargetOperation.INSPECT_CATALOG)
+    @contextmanager
+    def session(
+        self, namespace: str, *, limits: object | None = None
+    ) -> Iterator[SQLiteSession]:
+        self._require(self._scope.operation)
         if namespace != "main":
-            raise ConnectionTargetForbiddenError(
-                "Snapshots expose only the main namespace.",
-                code="target_operation_unsupported",
+            _unsupported()
+        budget = self._budget
+        if limits is not None:
+            if not isinstance(limits, ReadBudget) or limits.cancel is not budget.cancel:
+                _unsupported()
+            # A child session may shorten the deadline, never detach the stop signal.
+            budget = ReadBudget.start(
+                min(limits.deadline, budget.deadline), budget.cancel
             )
-        return self._runtime.reader.inspect_catalog(
-            self._runtime.check,
-            expected_sha256=self._target.sha256,
-            deadline=self._runtime.budget.deadline,
-            cancel=self._runtime.budget.cancel,
-        )
+        session = SQLiteSession(self, budget)
+        try:
+            yield session
+        finally:
+            session._closed = True
 
-    def _read_check(
-        self, guard: Callable[[], None], check_scope: _CheckScope
-    ) -> Callable[[], TargetBinding]:
-        def check() -> TargetBinding:
-            # Let the owner observe loss at every native checkpoint, before
-            # the reader strips diagnostics and before a later regrant.
-            with check_scope():
-                binding = self._runtime.check()
-                if binding.product != "schemii" or binding.identity != self.identity:
-                    raise TargetChangedError()
-                guard()
-                return binding
 
-        return check
+class SQLiteSession:
+    """Each method owns its native transaction. No cursor survives the call."""
 
-    def browse(
-        self,
-        catalog: SQLiteCatalog,
-        table: str,
-        *,
-        guard: Callable[[], None],
-        check_scope: _CheckScope = nullcontext,
-    ) -> tuple[ReadResult, bool, bool]:
-        from .browse import compile_browse
-        from .reader import SnapshotReadError
+    def __init__(self, adapter: SQLiteAdapter, budget: ReadBudget) -> None:
+        self._adapter = adapter
+        self._budget = budget
+        self._closed = False
 
-        self._require_operation(TargetOperation.BROWSE_ROWS)
-        if catalog.identity != self.identity:
-            raise SnapshotReadError("snapshot_stale")
-        plan = compile_browse(catalog, table)
-        result = self._runtime.reader.read(
-            self._read_check(guard, check_scope),
-            plan.sql,
-            plan.parameters,
-            expected_sha256=self._target.sha256,
-            deadline=self._runtime.budget.deadline,
-            cancel=self._runtime.budget.cancel,
-        )
-        return result, plan.possibly_incomplete(result), plan.stable_key
+    @property
+    def _active(self) -> SQLiteAdapter:
+        if self._closed:
+            raise TargetChangedError()
+        return self._adapter
 
-    def query(
-        self,
-        sql: str,
-        *,
-        guard: Callable[[], None],
-        check_scope: _CheckScope = nullcontext,
-    ) -> ReadResult:
-        self._require_operation(TargetOperation.CONSOLE_READ)
-        return self._runtime.reader.read(
-            self._read_check(guard, check_scope),
-            sql,
-            (),
-            expected_sha256=self._target.sha256,
-            deadline=self._runtime.budget.deadline,
-            cancel=self._runtime.budget.cancel,
-        )
+    def cancel(self) -> None:
+        if not self._closed:
+            self._budget.cancel.cancel()
+
+    def _catalog(self, db: sqlite3.Connection, budget: ReadBudget) -> SQLiteCatalog:
+        with _execution(db, Scope.INSPECT, budget) as query:
+            catalog = _inspect(self._active.identity, query)
+            if len(catalog.model_dump_json().encode()) > MAX_BYTES:
+                raise SnapshotReadError("snapshot_limit")
+            return catalog
+
+    def inspect_catalog(self) -> SchemaModel:
+        with self._active._transaction(
+            TargetOperation.INSPECT_CATALOG, self._budget
+        ) as (db, budget):
+            return normalize(self._catalog(db, budget))
+
+    def inspect_readable(self) -> NoReturn:
+        _unsupported()
+
+    def execute(self, statements: tuple[Statement, ...]) -> tuple[QueryResult, ...]:
+        self._active._require(TargetOperation.CONSOLE_READ)
+        if (
+            type(statements) is not tuple
+            or len(statements) != 1
+            or type(statements[0]) is not Statement
+        ):
+            raise SnapshotReadError("snapshot_denied")
+        (statement,) = statements
+        parameters = validate_read(statement.sql, statement.parameters)
+        with (
+            self._active._transaction(TargetOperation.CONSOLE_READ, self._budget) as (
+                db,
+                budget,
+            ),
+            _execution(db, Scope.READ, budget) as query,
+        ):
+            return (query(statement.sql, parameters).as_query_result(),)
+
+    def browse(self, request: BrowseRequest) -> RowPage:
+        with self._active._transaction(TargetOperation.BROWSE_ROWS, self._budget) as (
+            db,
+            budget,
+        ):
+            if self._active._target.mode == "read_write":
+                return working_rows.browse(
+                    db,
+                    budget,
+                    self._catalog(db, budget),
+                    request.table,
+                    request.offset,
+                    request.limit,
+                )
+            # A snapshot page always starts from the reviewed catalog. The
+            # console slices retained rows; it never reruns the query to page.
+            if (
+                request.schema is None
+                or request.schema.identity != self._active.identity
+            ):
+                raise SnapshotReadError("snapshot_stale")
+            if (
+                type(request.offset) is not int
+                or request.offset != 0
+                or type(request.limit) is not int
+                or not 1 <= request.limit <= MAX_ROWS
+            ):
+                raise SnapshotReadError("snapshot_invalid")
+            plan = compile_browse(native_catalog(request.schema), request.table)
+            with _execution(db, Scope.READ, budget) as query:
+                page = query(plan.sql, (min(MAX_ROWS, request.limit + 1), 0))
+            result = page.as_query_result(page_size=request.limit)
+            return RowPage(
+                TableAccess(request.table, plan.stable_key),
+                result,
+                result.truncated,
+            )
+
+    def row(self, table: str, key: str) -> EditableRow:
+        with self._active._transaction(TargetOperation.UPDATE_ROW, self._budget) as (
+            db,
+            budget,
+        ):
+            return working_rows.read_row(
+                db, budget, self._catalog(db, budget), table, key
+            )
+
+    def update_row(self, patch: RowPatch) -> UpdateOutcome:
+        with self._active._transaction(
+            TargetOperation.UPDATE_ROW, self._budget, write=True
+        ) as (
+            db,
+            budget,
+        ):
+            return working_rows.update_row(db, budget, self._catalog(db, budget), patch)
+
+    def explain(self, statement: Statement, *, analyze: bool = False) -> NoReturn:
+        _unsupported()

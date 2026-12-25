@@ -10,6 +10,9 @@ from typing import Any, Callable, Iterator, Literal
 
 from schemii.common.auth.sessions import SessionEndedError, WriteSession
 from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.design import authored_content_document, design_fingerprint
+from schemii.common.backends.files import SnapshotReadError
+from schemii.common.backends.registry import design_dialect
 from schemii.common.connections.dependencies import ConnectionDependentResource
 from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
@@ -18,13 +21,7 @@ from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.snapshots import is_snapshot_id
 from schemii.common.connections.store import ConnectionInUseError, ConnectionNotFoundError, WriteCancelledError
 from schemii.common.metadata.users import ensure_local_metadata_user
-from schemii.common.sqlite.reader import SnapshotReadError
-from schemii.schemii.designs.store import (
-    authored_content_document,
-    design_fingerprint,
-    design_object_ids,
-    validate_design_content,
-)
+from schemii.schemii.designs.store import design_object_ids
 
 from . import snapshot_store
 from .models import (
@@ -484,7 +481,7 @@ class PostgresWorkspaceRepository:
     def _validate_bootstrap(bootstrap: WorkspaceDesignBootstrap | None) -> None:
         if bootstrap is None:
             return
-        validate_design_content(bootstrap.content)
+        design_dialect({}).validate_design(bootstrap.content)
         allowed = design_object_ids(bootstrap.content)
         if any(
             allowed.get(position.object_id) != position.layer
@@ -497,7 +494,7 @@ class PostgresWorkspaceRepository:
     @staticmethod
     def _lock_profile(
         cursor: Any, owner_id: str, connection_id: str,
-    ) -> dict[str, Any] | None:
+    ) -> LockedConnection | None:
         cursor.execute(
             """
             SELECT *
@@ -507,7 +504,11 @@ class PostgresWorkspaceRepository:
             """,
             (owner_id, connection_id),
         )
-        return cursor.fetchone()
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        profile = PostgresConnectionRepository.profile_from_row(dict(row, credential_stored=False))
+        return LockedConnection(cursor, profile)
 
     @classmethod
     def _lock_target_connection(
@@ -519,8 +520,8 @@ class PostgresWorkspaceRepository:
         expected_revision: int,
     ) -> None:
         current = cls._lock_profile(cursor, owner_id, connection_id)
-        current_revision = int(current["revision"]) if current is not None else None
-        current_database = current["database_name"] if current is not None else None
+        current_revision = current.profile.revision if current is not None else None
+        current_database = current.profile.database if current is not None else None
         if (
             current_revision != expected_revision
             or current_database != expected_database
@@ -588,15 +589,11 @@ class PostgresWorkspaceRepository:
                 expected = guard.target
                 if expected.connection_id is None:
                     raise ConnectionNotFoundError("PostgreSQL connection was not found")
-                profile = self._lock_profile(
+                locked = self._lock_profile(
                     cursor, expected.connection_owner_id or owner_id, expected.connection_id,
                 )
-                if profile is None:
+                if locked is None:
                     raise ConnectionNotFoundError("PostgreSQL connection was not found")
-                locked = LockedConnection(
-                    cursor,
-                    PostgresConnectionRepository.profile_from_row(dict(profile, credential_stored=False)),
-                )
                 ensure_local_metadata_user(cursor, owner_id)
                 cursor.execute(
                     """

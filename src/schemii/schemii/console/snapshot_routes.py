@@ -23,7 +23,8 @@ from schemii.common.connections.operations import TargetChangedError
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.routes import discovery_errors
 from schemii.common.connections.store import ConnectionNotFoundError
-from schemii.common.sqlite.reader import ReadBudget, ReadCancellation, SnapshotReadError
+from schemii.common.backends.budgets import ReadBudget, ReadCancellation
+from schemii.common.backends.files import SnapshotReadError
 from schemii.schemii.workspaces.snapshot_routes import Service, WorkspaceId
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 

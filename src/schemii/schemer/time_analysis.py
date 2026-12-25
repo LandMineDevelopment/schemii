@@ -1,78 +1,70 @@
-"""Calendar analysis over complete, filtered PostgreSQL aggregate results."""
+"""Calendar comparisons over the complete filtered aggregate, before paging."""
 
-import re
-from collections.abc import Mapping
 from typing import Any
 
-from sqlglot import exp, parse_one
+from sqlglot import exp
+
 from schemii.common.api.errors import ApiProblem
 from schemii.schemer.dashboard_models import DashboardTile, TimeAnalysis
-from schemii.schemoo.derived import type_family
+from schemii.schemoo.catalog import ModelCatalog
 from schemii.schemoo.models import ModelDefinition
-
-Catalog = Mapping[str, Any]
+from schemii.schemoo.query import GeneratedQuery
 
 
 def source_type(
-    catalog: Catalog,
+    catalog: ModelCatalog,
     definition: ModelDefinition,
     table: str,
     column: str,
-) -> str:
+    aggregate: str = "none",
+) -> tuple[str, str]:
+    """Return the semantic family and native declaration for a projected field."""
+    if aggregate in {
+        "count",
+        "count_distinct",
+        "sum",
+        "avg",
+        "add",
+        "subtract",
+        "multiply",
+        "divide",
+    }:
+        return "numeric", "numeric"
+    if aggregate == "list":
+        return "text", "text"
     node = next(node for node in definition.nodes if node.id == table)
     if node.derivation:
         output = next(
             (item for item in node.derivation.outputs if item.id == column), None
         )
         if output:
-            if output.operation in {
-                "count",
-                "count_distinct",
-                "sum",
-                "avg",
-                "add",
-                "subtract",
-                "multiply",
-                "divide",
-            }:
-                return "numeric"
-            if output.operation == "list":
-                return "text"
             return source_type(
                 catalog,
                 definition,
                 output.nodeId or node.derivation.source,
                 output.column,
+                output.operation,
             )
         return source_type(catalog, definition, node.derivation.source, column)
-    details = next(
-        c
-        for t in catalog["tables"]
-        if t["name"] == node.table
-        for c in t["columns"]
-        if c["name"] == column
+    details = catalog.columns[node.table][column]
+    family = (
+        "numeric"
+        if details.family in {"integer", "numeric", "float"}
+        else details.family
     )
-    return re.sub(
-        r"\(\d+\)", "", details.get("dataType", details.get("data_type", "")).lower()
-    ).strip()
+    return family, details.data_type
 
 
 def validate_time_analysis(
     tile: DashboardTile,
-    catalog: Catalog,
+    catalog: ModelCatalog,
     definition: ModelDefinition,
 ) -> str | None:
-    analysis = getattr(tile, "time_analysis", None)
+    analysis = tile.time_analysis
     if not analysis:
         return None
-    kind = source_type(catalog, definition, analysis.table, analysis.column)
-    if kind not in {
-        "date",
-        "timestamp",
-        "timestamp without time zone",
-        "timestamp with time zone",
-        "timestamptz",
-    }:
+    family, kind = source_type(catalog, definition, analysis.table, analysis.column)
+    if family not in {"date", "timestamp"}:
         raise ApiProblem(
             422,
             "invalid_time_analysis",
@@ -80,16 +72,10 @@ def validate_time_analysis(
         )
     if analysis.comparison != "none" or analysis.running_total:
         for field in tile.measures:
+            family, _ = source_type(catalog, definition, field.table, field.column)
             if (
                 field.aggregate not in {"count", "count_distinct"}
-                and type_family(
-                    {
-                        "dataType": source_type(
-                            catalog, definition, field.table, field.column
-                        )
-                    }
-                )
-                != "numeric"
+                and family != "numeric"
             ):
                 raise ApiProblem(
                     422,
@@ -100,48 +86,36 @@ def validate_time_analysis(
 
 
 def bucket_expression(
-    expression: exp.Expression,
-    analysis: TimeAnalysis,
-    kind: str,
+    plan: GeneratedQuery, expression: exp.Expression, analysis: TimeAnalysis, kind: str
 ) -> exp.Expression:
-    value = expression.sql(dialect="postgres")
-    if kind in {"timestamptz", "timestamp with time zone"}:
-        zone = exp.Literal.string(analysis.timezone).sql(dialect="postgres")
-        value = f"({value} AT TIME ZONE {zone})"
-    if analysis.granularity == "week" and analysis.week_start == "sunday":
-        value = f"DATE_TRUNC('week', {value} + INTERVAL '1 day') - INTERVAL '1 day'"
-    else:
-        value = f"DATE_TRUNC('{analysis.granularity}', {value})"
-    return parse_one(f"CAST({value} AS DATE)", read="postgres")
+    try:
+        return plan.dialect.bucket_time(
+            expression,
+            analysis.granularity,
+            analysis.timezone,
+            kind,
+            week_start=analysis.week_start,
+        )
+    except ValueError as error:
+        raise ApiProblem(422, "invalid_time_analysis", str(error)) from error
 
 
-def compile_time_analysis(
-    tile: DashboardTile,
-    statement: exp.Expression,
-    catalog: Catalog,
-    definition: ModelDefinition,
-) -> tuple[exp.Expression, dict[str, Any]]:
+def compile_time_analysis(tile: DashboardTile, plan: GeneratedQuery, kind: str) -> None:
     analysis = tile.time_analysis
     if analysis is None:
         raise ApiProblem(
             422, "invalid_time_analysis", "Choose a time field for this analysis."
-        )
-    if not isinstance(statement, exp.Select):
-        raise TypeError("Time analysis requires a SELECT statement.")
-    kind = validate_time_analysis(tile, catalog, definition)
-    if kind is None:
-        raise ApiProblem(
-            422, "invalid_time_analysis", "Time analysis has no supported date type."
         )
     time_index = next(
         i
         for i, field in enumerate(tile.dimensions)
         if (field.table, field.column) == (analysis.table, analysis.column)
     )
+    statement = plan.select
     outputs = statement.expressions
     labels = [output.alias_or_name for output in outputs]
     source = outputs[time_index].this.copy()
-    bucket = bucket_expression(source, analysis, kind)
+    bucket = bucket_expression(plan, source, analysis, kind)
     outputs[time_index].set("this", bucket)
     group = statement.args.get("group")
     if group:
@@ -149,99 +123,103 @@ def compile_time_analysis(
             "expressions",
             [bucket.copy() if item == source else item for item in group.expressions],
         )
-    statement = statement.where(
-        exp.Not(this=exp.Is(this=source, expression=exp.Null()))
-    )
+    statement.where(exp.not_(source.is_(exp.Null())), copy=False)
     aliases = [f"field_{i}" for i in range(len(outputs))]
-    statement.set(
-        "expressions",
-        [
-            output.this.as_(alias, quoted=True)
-            for output, alias in zip(outputs, aliases)
-        ],
+    for output, alias in zip(outputs, aliases):
+        output.set("alias", exp.to_identifier(alias, quoted=True))
+
+    def column(index: int, table: str = "current") -> exp.Column:
+        return exp.column(aliases[index], table=table, quoted=True)
+
+    partitions = [i for i in range(len(tile.dimensions)) if i != time_index]
+    projection: list[exp.Expression] = [column(i) for i in range(len(outputs))]
+    result = (
+        exp.Select()
+        .from_(exp.table_("buckets", alias="current"))
+        .with_("buckets", as_=statement, copy=False)
     )
-
-    def q(alias: str, prefix: str = "current") -> str:
-        return f'{prefix}."{alias}"'
-
-    time = q(aliases[time_index])
-    partitions = [q(aliases[i]) for i in range(len(tile.dimensions)) if i != time_index]
-    projection = [q(alias) for alias in aliases]
-    join = ""
     if analysis.comparison != "none":
-        interval = (
-            "1 year"
-            if analysis.comparison == "prior_year"
-            else f"1 {analysis.granularity}"
+        previous = plan.dialect.previous_period(
+            column(time_index),
+            analysis.granularity,
+            prior_year=analysis.comparison == "prior_year",
+            week_start=analysis.week_start,
         )
-        previous = f"({time} - INTERVAL '{interval}')"
-        if analysis.comparison == "prior_year" and analysis.granularity == "week":
-            previous = bucket_expression(
-                parse_one(previous, read="postgres"), analysis, "date"
-            ).sql(dialect="postgres")
-        conditions = [f"{q(aliases[time_index], 'previous')} = {previous}"]
-        conditions += [
-            f"{q(aliases[i], 'previous')} IS NOT DISTINCT FROM {q(aliases[i])}"
-            for i in range(len(tile.dimensions))
-            if i != time_index
-        ]
-        join = " LEFT JOIN buckets AS previous ON " + " AND ".join(conditions)
-    metadata = []
+        conditions: list[exp.Expression] = [column(time_index, "previous").eq(previous)]
+        conditions.extend(
+            exp.NullSafeEQ(this=column(i, "previous"), expression=column(i))
+            for i in partitions
+        )
+        result.join(
+            exp.table_("buckets", alias="previous"),
+            on=exp.and_(*conditions),
+            join_type="LEFT",
+            copy=False,
+        )
+    metadata: list[dict[str, Any]] = []
+    numeric = plan.dialect.exact_numeric
     for i in range(len(tile.measures)):
         index = len(tile.dimensions) + i
-        value = q(aliases[index])
+        calculations: list[tuple[str, str, exp.Expression]] = []
         if analysis.comparison != "none":
-            previous = q(aliases[index], "previous")
-            # Cast before subtraction: bigint sums/differences must not overflow.
-            difference = f"(CAST({value} AS NUMERIC) - CAST({previous} AS NUMERIC))"
-            for suffix, sql_expression in [
-                ("comparison", previous),
-                ("change", difference),
-                (
-                    "percent_change",
-                    f"100.0 * {difference} / NULLIF(CAST({previous} AS NUMERIC), 0)",
+            prior = column(index, "previous")
+            # Promote both inputs before subtraction to avoid integer overflow.
+            difference = exp.Sub(this=numeric(column(index)), expression=numeric(prior))
+            change = exp.Div(
+                this=exp.Mul(
+                    this=exp.Literal.number("100.0"),
+                    expression=exp.Paren(this=difference.copy()),
                 ),
-            ]:
-                metadata.append(
-                    {"outputIndex": len(projection), "measureIndex": i, "kind": suffix}
-                )
-                projection.append(sql_expression)
-                title = {
-                    "comparison": "Previous period"
-                    if analysis.comparison == "previous_period"
-                    else "Prior year",
-                    "change": "Change",
-                    "percent_change": "Change (%)",
-                }[suffix]
-                labels.append(f"{labels[index]} · {title}")
+                expression=exp.Nullif(
+                    this=numeric(prior), expression=exp.Literal.number(0)
+                ),
+                typed=True,
+            )
+            title = (
+                "Previous period"
+                if analysis.comparison == "previous_period"
+                else "Prior year"
+            )
+            calculations.extend(
+                [
+                    ("comparison", title, prior),
+                    ("change", "Change", difference),
+                    ("percent_change", "Change (%)", change),
+                ]
+            )
         if analysis.running_total:
-            partition = (
-                "PARTITION BY " + ", ".join(partitions) + " " if partitions else ""
+            total = exp.Window(
+                this=exp.Sum(this=numeric(column(index))),
+                partition_by=[column(j) for j in partitions],
+                order=exp.Order(
+                    expressions=[
+                        exp.Ordered(this=column(time_index), nulls_first=False)
+                    ]
+                ),
+                spec=exp.WindowSpec(
+                    kind="ROWS",
+                    start="UNBOUNDED",
+                    start_side="PRECEDING",
+                    end="CURRENT ROW",
+                ),
             )
+            calculations.append(("running_total", "Running total", total))
+        for suffix, title, expression in calculations:
             metadata.append(
-                {
-                    "outputIndex": len(projection),
-                    "measureIndex": i,
-                    "kind": "running_total",
-                }
+                {"outputIndex": len(projection), "measureIndex": i, "kind": suffix}
             )
-            projection.append(
-                f"SUM(CAST({value} AS NUMERIC)) OVER ({partition}ORDER BY {time} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
-            )
-            labels.append(f"{labels[index]} · Running total")
-    select = ", ".join(
-        f"{value} AS {exp.to_identifier(label, quoted=True).sql(dialect='postgres')}"
-        for value, label in zip(projection, labels)
+            projection.append(expression)
+            labels.append(f"{labels[index]} · {title}")
+    result.set(
+        "expressions",
+        [value.as_(label, quoted=True) for value, label in zip(projection, labels)],
     )
-    sql = parse_one(
-        f"WITH buckets AS ({statement.sql(dialect='postgres')}) SELECT {select} FROM buckets AS current{join}",
-        read="postgres",
+    plan.select = result
+    plan.metadata.update(
+        timeAnalysis=analysis.model_dump(mode="json", by_alias=True),
+        computedOutputs=metadata,
+        timeDimensionIndex=time_index,
     )
-    return sql, {
-        "timeAnalysis": analysis.model_dump(mode="json", by_alias=True),
-        "computedOutputs": metadata,
-        "timeDimensionIndex": time_index,
-        "warnings": [
-            "Time analysis omits missing periods and null dates; missing comparison values and zero-baseline percentages are NULL. Partial filtered periods are compared as-is, without prorating. Running totals sum period measures within each other-dimension group over the complete filtered query. Dates and timezone-free timestamps use their calendar values; zoned timestamps use the selected timezone."
-        ],
-    }
+    plan.metadata["warnings"].append(
+        "Time analysis omits missing periods and null dates; missing comparison values and zero-baseline percentages are NULL. Partial filtered periods are compared as-is, without prorating. Running totals sum period measures within each other-dimension group over the complete filtered query. Dates and timezone-free timestamps use their calendar values; zoned timestamps use the selected timezone."
+    )

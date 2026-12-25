@@ -8,9 +8,12 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
 from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
 from pydantic import ValidationError
-from sqlglot import exp, parse_one
+from sqlglot import exp
+from schemii.common.backends.adapter import ConsoleDialect
+from schemii.common.backends.results import Statement
+from .query import GeneratedQuery, QueryPlan, bind, contains
 from .catalog import catalog_contract, source_issues
-from .models import ModelDefinition, ModelUpdate, ExploreState, SourceContract
+from .models import ModelDefinition, ModelNode, ModelUpdate, ExploreState, SelectedField, SourceContract
 from .store import ModelConflictError
 from .prototype import PreparedPreview, validate_connections, validate_definition
 from .domain import domain_table
@@ -24,6 +27,7 @@ class AssistantModelAccess:
     """One approved action, including catalog reads, Console callbacks and writes."""
 
     product = "schemoo"
+    assistant = True
 
     def __init__(self, connections, binding: TargetBinding, operations, *, check_sources=None, source_entries=None):
         self._connections = connections
@@ -53,20 +57,22 @@ class AssistantModelAccess:
         if expected is not None:
             self.binding.require_current(expected)
         self._check_profile(actor, self._access.get(actor, connection_id), operation)
+        if self.check_sources is not None:
+            self.check_sources()
         return self.binding
 
     @contextmanager
-    def use_operation(self, actor, connection_id, operation, *, expected=None):
+    def use_operation(self, actor, connection_id, operation, *, expected=None, check_access=None,
+                      deadline=None, cancel=None):
         def check():
             binding = self.check_operation(actor, connection_id, operation, expected=expected)
-            if self.check_sources is not None:
-                self.check_sources()
+            if check_access is not None:
+                check_access()
             return binding
 
-        with self._connections.use_checked_operation(check, operation) as target:
-            # Target admission may have waited. The next call can inspect the
-            # live catalog immediately, without a Console statement callback.
-            check()
+        with self._connections.use_checked_operation(
+            check, operation, deadline=deadline, cancel=cancel,
+        ) as target:
             yield target
 
     def check_write(self, actor, model, locked: LockedConnection | None = None):
@@ -130,14 +136,14 @@ def model_catalog(services, owner, model, *, fresh=False, expected=None):
             raise ApiProblem(409, "model_source_changed", "The model's database identity changed. Reload its source.")
         options["expected"] = binding
     catalog = services.model_catalogs.get(services, owner, model.connection_id, model.namespace, fresh=fresh, **options)
-    _check_database(model, catalog["database"])
+    _check_database(model, catalog.document["database"])
     return catalog
 
 
 def with_source_contract(catalog, definition):
     """Validate only the new schema projection. Authored records are already typed."""
     try:
-        contract = SourceContract.model_validate(catalog_contract(catalog))
+        contract = SourceContract.model_validate(catalog_contract(catalog.document))
     except ValidationError as error:
         raise ApiProblem(422, "invalid_model_definition", "The source schema exceeds the model's bounds.") from error
     return definition.model_copy(update={"sourceContract": contract})
@@ -165,14 +171,21 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
     current, profile = _load_with_profile(services, owner, model_id, body.expected_revision)
     _check_database(current, profile.database)
     definition = body.definition
-    # Assistant reads omit the drift baseline. Only the editor may change it.
+    # Offline assistant reads cannot disclose the original catalog projection.
+    # Preserve both the baseline and any field restrictions across a rebuild.
     contract = current.definition.sourceContract if assistant else definition.sourceContract
+    if assistant and current.definition.exposedFields is not None:
+        restricted = current.definition.exposedFields
+        if definition.exposedFields is not None and definition.exposedFields != restricted:
+            raise ApiProblem(422, "invalid_model_definition",
+                             "Use a targeted model patch to change field restrictions.")
+        definition = definition.model_copy(update={"exposedFields": restricted})
     logical = any(edge.kind == "logical" for edge in definition.edges)
     if assistant or logical or contract is None:
         catalog = services.model_catalogs.get(
             services, owner, current.connection_id, current.namespace, fresh=True, expected_profile=profile,
             expected=assistant.binding if assistant else None)
-        _check_database(current, catalog["database"])
+        _check_database(current, catalog.document["database"])
         if assistant:
             validate_model_definition(catalog, definition)
         elif logical:
@@ -186,7 +199,7 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
         # only. The repository still compares the model revision under its lock.
         latest = _source_profile(services, owner, current)
         _check_database(current, latest.database)
-        if latest.revision != catalog["connectionRevision"]:
+        if latest.revision != catalog.document["connectionRevision"]:
             raise ApiProblem(409, "model_source_changed", "The database connection changed. Reload its source.")
     return services.models.update(owner, model_id, ModelUpdate(
         expected_revision=body.expected_revision, name=body.name, definition=definition,
@@ -220,7 +233,7 @@ def patch_model_definition(services, owner, model_id, body):
     if exposed is None and body.hide:
         # Unrestricted exposure becomes an explicit list only when something is
         # hidden. Merely exposing an already available field stays unrestricted.
-        tables = {table["name"]: table["columns"] for table in catalog["tables"]}
+        tables = {table["name"]: table["columns"] for table in catalog.document["tables"]}
         exposed = [{"table": node["id"], "column": column}
                    for node in definition["nodes"]
                    for column in ([output["id"] for output in node["derivation"]["outputs"]]
@@ -255,7 +268,14 @@ class QueryPlanner:
 
     @cached_property
     def issues(self):
-        return source_issues(self.catalog, self.rules)
+        issues = source_issues(self.catalog.document, self.rules)
+        if self.catalog.assistant and issues:
+            # The saved baseline can name columns and keys absent from the
+            # readable projection. Preserve blocking validation and warn once.
+            blocked = any(issue.get("severity", "breaking") == "breaking" for issue in issues)
+            return [{"kind": "source_changed", "severity": "breaking" if blocked else "warning",
+                     "message": "The saved schema differs from the readable source. Review it in the model editor."}]
+        return issues
 
     @cached_property
     def preview(self):
@@ -277,7 +297,7 @@ class QueryPlanner:
                              "Expose them in the model or remove them from the preview.",
                              details={"fields": [{"table": table, "column": column} for table, column in hidden]})
 
-    def plan(self, explore, *, bounded=True, participation_fields=None, scope_outer_nodes=None):
+    def plan(self, explore, *, bounded=True, participation_fields=None, scope_outer_nodes=None) -> GeneratedQuery:
         query = document(explore)
         if not query.get("root"):
             query["root"] = self.rules.get("root", "")
@@ -297,31 +317,36 @@ class QueryPlanner:
         except ValueError as error:
             raise ApiProblem(422, "invalid_model_query", str(error),
                              details={**diagnostics, **getattr(error, "details", {})}) from error
-        if self.fingerprint and self.fingerprint != self.catalog["fingerprint"]:
-            result["warnings"].append("The source schema changed since this model was saved. Referenced objects were revalidated; the model was not replaced.")
-        result["warnings"].extend(issue["message"] for issue in self.issues)
-        return {**diagnostics, **result, "sourceIssues": deepcopy(self.issues), "catalogFingerprint": self.catalog["fingerprint"]}
+        if self.fingerprint and self.fingerprint != self.catalog.document["fingerprint"]:
+            result.metadata["warnings"].append("The source schema changed since this model was saved. Referenced objects were revalidated; the model was not replaced.")
+        result.metadata["warnings"].extend(issue["message"] for issue in self.issues)
+        result.metadata.update(diagnostics, sourceIssues=deepcopy(self.issues),
+                               catalogFingerprint=self.catalog.document["fingerprint"])
+        return result
 
 
-def plan_query(catalog, definition, explore, fingerprint="", *, _bounded=True,
-               _participation_fields=None, _scope_outer_nodes=None):
-    return QueryPlanner(catalog, definition, fingerprint).plan(
-        explore, bounded=_bounded, participation_fields=_participation_fields, scope_outer_nodes=_scope_outer_nodes,
-    )
+def plan_query(catalog, definition, explore, fingerprint="", *, _bounded=True) -> QueryPlan:
+    return QueryPlanner(catalog, definition, fingerprint).plan(explore, bounded=_bounded).render()
 
 
-def execute_query(services, owner, model, console_id, plan, tasks, *, expected,
-                  operation=TargetOperation.MODEL_READ, row_page_size=None):
+def execute_query(services, owner, model, console_id, plan: QueryPlan, tasks, *, expected,
+                  explain=None, dialect=None):
     if services.console is None:
         raise ApiProblem(503, "console_unavailable", "Read preview execution is unavailable.")
-    options = {} if row_page_size is None else {"row_page_size": row_page_size}
+    statement = plan.statement
+    operation = TargetOperation.MODEL_READ
+    if explain is not None:
+        if not isinstance(dialect, ConsoleDialect):
+            raise ApiProblem(403, "model_source_forbidden", "This model source cannot explain queries.")
+        operation = TargetOperation.EXPLAIN
+        statement = Statement(dialect.build_explain_sql(statement.sql, explain), statement.parameters)
     receipt = services.console.reserve_read_target(
         owner, connection_id=model.connection_id, database=model.database,
-        namespace=model.namespace, console_id=console_id, statements=[plan["sql"]],
-        connection_access=services.connections, operation=operation, expected=expected, **options)
+        namespace=model.namespace, console_id=console_id, statements=[statement],
+        connection_access=services.connections, operation=operation, expected=expected)
     tasks.add_task(services.console.run, owner, receipt.id,
                    connection_access=services.connections)
-    return {"plan": plan, "execution": document(receipt),
+    return {"plan": plan.document, "execution": document(receipt),
             "executionUrl": f"/api/v1/common/query-executions/{receipt.id}"}
 
 
@@ -350,10 +375,10 @@ def domain_query(catalog, model, body):
         if not node or not condition.get("column"):
             raise ApiProblem(422, "parameter_unbound", "Bind this parameter to a source column before browsing values.")
         table, column = node["table"], condition["column"]
-        fk = next((r for r in catalog["relationships"] if (r["sourceTable"], r["sourceColumn"]) == (table, column)), None)
+        fk = next((r for r in catalog.document["relationships"] if (r["sourceTable"], r["sourceColumn"]) == (table, column)), None)
         if parameter["type"] != "source" and fk:
             table, column = fk["targetTable"], fk["targetColumn"]
-        columns = next((t["columns"] for t in catalog["tables"] if t["name"] == table), [])
+        columns: list[dict] = next((t["columns"] for t in catalog.document["tables"] if t["name"] == table), [])
         label = "name" if parameter["type"] != "source" and any(c["name"] == "name" for c in columns) else column
     return domain_values_plan(catalog, table, column, label, body.search)
 
@@ -362,20 +387,18 @@ def domain_values_plan(catalog, table, column, label, search=""):
     """Shared bounded lookup compiler for authoring and saved report inputs."""
     if not table or not column:
         raise ApiProblem(422, "parameter_unbound", "Choose a domain value column in the model parameter setup before browsing values.")
-    fields = [{"table": table, "column": c} for c in dict.fromkeys([column, label])]
-    fields.append({"table": table, "column": column, "aggregate": "count"})
-    rules = ModelDefinition(root=table, nodes=[{"id": table, "table": table, "label": table}])
-    plan = plan_query(catalog, rules, ExploreState(root=table, fields=fields))
+    fields = [SelectedField(table=table, column=c) for c in dict.fromkeys([column, label])]
+    fields.append(SelectedField(table=table, column=column, aggregate="count"))
+    rules = ModelDefinition(root=table, nodes=[ModelNode(id=table, table=table, label=table)])
+    plan = QueryPlanner(catalog, rules).plan(ExploreState(root=table, fields=fields))
     if search:
-        # Lookup text matches either the displayed label or the stored value.
-        # STRPOS treats %, _ and quotes literally; SQL AST literals handle escaping.
-        query = parse_one(plan["sql"], read="postgres")
-        alias = query.args["from_"].this.alias_or_name
-        predicates = [exp.GT(
-            this=exp.func("STRPOS",
-                exp.Lower(this=exp.Cast(this=exp.column(name, table=alias, quoted=True), to=exp.DataType.build("TEXT"))),
-                exp.Lower(this=exp.Literal.string(search))),
-            expression=exp.Literal.number(0)) for name in dict.fromkeys([label, column])]
-        query = query.where(exp.or_(*predicates))
-        plan["sql"] = query.sql(dialect="postgres", pretty=True) + ";"
-    return plan
+        # Literal substring search matches both stored values and display labels.
+        alias = plan.select.args["from_"].this.alias_or_name
+        try:
+            term = bind(plan.parameters, search)
+        except ValueError as error:
+            raise ApiProblem(422, "invalid_model_query", "Search terms must contain valid text.") from error
+        predicates = [contains(exp.column(name, table=alias, quoted=True), term.copy(), ignore_case=True)
+                      for name in dict.fromkeys([label, column])]
+        plan.select.where(exp.or_(*predicates), copy=False)
+    return plan.render()

@@ -1,0 +1,172 @@
+"""Typed semantic query construction. Only the selected provider emits SQL."""
+
+from dataclasses import dataclass
+from datetime import date
+import math
+import re
+
+from sqlglot import exp
+
+from schemii.common.backends.adapter import AnalyticsDialect
+from schemii.common.backends.results import Statement
+
+
+@dataclass(frozen=True)
+class QueryPlan:
+    """Keep execution parameters separate from the public, copyable plan."""
+
+    statement: Statement
+    document: dict
+
+
+@dataclass
+class GeneratedQuery:
+    select: exp.Select
+    dialect: AnalyticsDialect
+    parameters: list[object]
+    metadata: dict
+
+    def render(self) -> QueryPlan:
+        statement = self.dialect.compile(self.select, tuple(self.parameters))
+        return QueryPlan(
+            statement, {**self.metadata, "sql": self.dialect.display_sql(statement)}
+        )
+
+
+def validate_scalar(value: object) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Filter numbers must be finite.")
+    if not (
+        isinstance(value, (int, float))
+        or isinstance(value, str)
+        and "\x00" not in value
+    ):
+        raise ValueError(
+            "Filter values must be text, numbers, or booleans; use is_null for NULL."
+        )
+
+
+def bind(parameters: list[object], value: object) -> exp.Placeholder:
+    validate_scalar(value)
+    parameters.append(value)
+    return exp.Placeholder(this=str(len(parameters)))
+
+
+def filter_values(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= 500:
+        raise ValueError("IN and NOT IN require a list of 1 to 500 values.")
+    for member in value:
+        if member is None or isinstance(member, (list, dict)):
+            raise ValueError(
+                "IN values must be individual non-NULL values; use Include NULL rows separately."
+            )
+        if isinstance(member, str) and len(member) > 4000:
+            raise ValueError("Filter text values must be at most 4000 characters.")
+        validate_scalar(member)
+    return value
+
+
+def contains(column: exp.Expression, needle: exp.Expression, *, ignore_case=False):
+    text: exp.Expression = exp.Cast(this=column, to=exp.DataType.build("text"))
+    if ignore_case:
+        text = exp.Lower(this=text)
+        needle = exp.Lower(this=needle)
+    return exp.GT(
+        this=exp.StrPosition(this=text, substr=needle), expression=exp.Literal.number(0)
+    )
+
+
+def predicate(
+    item: dict,
+    aliases: dict | None,
+    parameters: list[object],
+    dialect: AnalyticsDialect,
+):
+    table = aliases[item["table"]] if aliases else None
+    column = exp.column(item["column"], table=table, quoted=True)
+    result: exp.Expression
+    operator = item.get("operator")
+    value = item.get("value")
+    operators = {
+        "eq": exp.EQ,
+        "ne": exp.NEQ,
+        "gt": exp.GT,
+        "gte": exp.GTE,
+        "lt": exp.LT,
+        "lte": exp.LTE,
+    }
+    allow_null = item.get("allowNull", False)
+    if type(allow_null) is not bool:
+        raise ValueError("Allow null must be a boolean.")
+    if operator in ("is_null", "not_null"):
+        result = column.is_(exp.Null())
+        return exp.not_(result) if operator == "not_null" else result
+    if operator in ("in", "not_in"):
+        result = exp.In(
+            this=column, expressions=[bind(parameters, v) for v in filter_values(value)]
+        )
+        if operator == "not_in":
+            result = exp.not_(result)
+    elif operator == "range_contains_date":
+        try:
+            if not isinstance(value, str) or not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}", value
+            ):
+                raise ValueError()
+            date.fromisoformat(value)
+        except ValueError:
+            raise ValueError(
+                "Contains date requires a valid date in YYYY-MM-DD format."
+            ) from None
+        result = dialect.contains_date(column, bind(parameters, value))
+    elif operator == "contains":
+        if not isinstance(value, str):
+            raise ValueError("Contains filters require text.")
+        result = contains(column, bind(parameters, value))
+    elif isinstance(operator, str) and operator in operators:
+        operand = (
+            exp.column(item["compareColumn"], table=table, quoted=True)
+            if item.get("compareColumn") is not None
+            else bind(parameters, value)
+        )
+        result = operators[operator](this=column, expression=operand)
+    else:
+        raise ValueError("Unsupported filter operator.")
+    return exp.or_(result, column.is_(exp.Null())) if allow_null else result
+
+
+def aggregate(
+    value: exp.Expression, operation: str, *, distinct=False
+) -> exp.Expression:
+    if operation == "count_distinct":
+        operation = "count"
+        distinct = True
+    if distinct:
+        value = exp.Distinct(expressions=[value])
+    function = {
+        "count": exp.Count,
+        "sum": exp.Sum,
+        "avg": exp.Avg,
+        "min": exp.Min,
+        "max": exp.Max,
+    }
+    return function[operation](this=value)
+
+
+def calculated(output, value, operand, dialect: AnalyticsDialect, parameters):
+    operation = output["operation"]
+    if operation == "divide":
+        return exp.Div(
+            this=dialect.exact_numeric(value),
+            expression=exp.Nullif(this=operand, expression=exp.Literal.number(0)),
+            typed=True,
+        )
+    arithmetic = {"add": exp.Add, "subtract": exp.Sub, "multiply": exp.Mul}
+    if operation in arithmetic:
+        return arithmetic[operation](this=value, expression=operand)
+    distinct = output.get("distinct", False)
+    if operation == "list":
+        return dialect.list_aggregate(
+            value, bind(parameters, output.get("delimiter", ", ")), distinct=distinct
+        )
+    return aggregate(value, operation, distinct=distinct)

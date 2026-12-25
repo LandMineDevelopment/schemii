@@ -3,17 +3,33 @@
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
 import hashlib
 import json
 import re
 from typing import TYPE_CHECKING
 
+from schemii.common.backends.budgets import ReadBudget
+from schemii.common.backends.files import (
+    MAX_BYTES,
+    MAX_VALUE,
+    Row,
+    Scalar,
+    WorkingError,
+    size,
+)
+from schemii.common.backends.results import (
+    EditableField,
+    EditableRow,
+    RowPage,
+    RowPatch,
+    TableAccess,
+    UpdateOutcome,
+)
+
 from .browse import _quote, _table, compile_browse, rowid_key
 from .catalog import SQLiteCatalog, SQLiteObject, _fold
-from .errors import WorkingError
-from .policy import Row, Scalar, Scope, SnapshotReadError, _MAX_SQL, _MAX_VALUE, size
-from .reader import ReadBudget, ReadResult, _execution, _MAX_BYTES
+from .policy import Scope, _MAX_SQL
+from .reader import _execution
 
 if TYPE_CHECKING:
     import sqlite3
@@ -22,48 +38,7 @@ _TOO_LARGE = "This record exceeds the 65,536-byte editing limit."
 _NO_FIELDS = "This record has no editable text or integer fields."
 
 
-@dataclass(frozen=True, repr=False)
-class WorkingTable:
-    name: str
-    stable_key: bool
-    key: str | None
-    reason: str | None
-
-
-@dataclass(frozen=True, repr=False)
-class WorkingCatalog:
-    fingerprint: str
-    tables: tuple[WorkingTable, ...]
-    namespace: str = "main"
-
-
-@dataclass(frozen=True, repr=False)
-class WorkingPage:
-    table: WorkingTable
-    result: ReadResult
-    has_more: bool
-    row_reasons: tuple[str | None, ...]
-    truncated: tuple[tuple[int | None, ...], ...]
-
-
-@dataclass(frozen=True, repr=False)
-class WorkingField:
-    name: str
-    kind: str | None
-    nullable: bool
-
-
-@dataclass(frozen=True, repr=False)
-class WorkingRow:
-    result: ReadResult
-    fields: tuple[WorkingField, ...]
-    schema_fingerprint: str
-    row_digest: str
-
-
-def _describe(
-    catalog: SQLiteCatalog, table: SQLiteObject, stable: bool
-) -> WorkingTable:
+def _describe(catalog: SQLiteCatalog, table: SQLiteObject, stable: bool) -> TableAccess:
     key = rowid_key(catalog, table)
     reason = None
     if not key:
@@ -85,24 +60,10 @@ def _describe(
                     and any(_fold(name) != _fold(key) for name in fk.target_columns)
                 ):
                     reason = "Updating this table could change other records."
-    return WorkingTable(table.name, stable, key, reason)
+    return TableAccess(table.name, stable, key, reason)
 
 
-def describe(catalog: SQLiteCatalog) -> WorkingCatalog:
-    tables = []
-    for item in catalog.objects:
-        if item.kind != "table":
-            continue
-        try:
-            plan = compile_browse(catalog, item.name)
-        except SnapshotReadError:
-            # Share the snapshot reader's proof of an ordinary, visible table.
-            continue
-        tables.append(_describe(catalog, item, plan.stable_key))
-    return WorkingCatalog(catalog.fingerprint, tuple(tables))
-
-
-def _fields(table: SQLiteObject, row: Row) -> tuple[WorkingField, ...]:
+def _fields(table: SQLiteObject, row: Row) -> tuple[EditableField, ...]:
     fields = []
     for column, value in zip(table.columns or (), row, strict=True):
         kind = None
@@ -112,7 +73,7 @@ def _fields(table: SQLiteObject, row: Row) -> tuple[WorkingField, ...]:
             elif type(value) is int or (value is None and column.affinity == "INTEGER"):
                 kind = "integer"
         fields.append(
-            WorkingField(
+            EditableField(
                 column.name,
                 kind,
                 not column.not_null and not column.primary_key_position,
@@ -128,7 +89,7 @@ def browse(
     table: str,
     offset: int,
     limit: int,
-) -> WorkingPage:
+) -> RowPage:
     if (
         type(limit) is not int
         or not 1 <= limit <= 100
@@ -145,7 +106,7 @@ def browse(
     truncated: list[tuple[int | None, ...]] = []
     # Bound the whole page, including a lookahead, even for wide rows.
     width = len(target.columns or ())
-    chars = min(1024, (_MAX_BYTES - _MAX_VALUE) // (limit + 1) // width // 4)
+    chars = min(1024, (MAX_BYTES - MAX_VALUE) // (limit + 1) // width // 4)
 
     def preview(row: Row) -> Row:
         clipped: list[Scalar] = []
@@ -163,7 +124,7 @@ def browse(
             clipped.append(shown)
             lengths.append(length if shown != value else None)
         reason = info.reason
-        if total > _MAX_VALUE:
+        if total > MAX_VALUE:
             reason = _TOO_LARGE
         elif not reason and not any(field.kind for field in _fields(target, row)):
             reason = _NO_FIELDS
@@ -171,14 +132,13 @@ def browse(
         truncated.append(tuple(lengths))
         return tuple(clipped)
 
-    with _execution(
-        db, Scope.PREVIEW, budget.cancel, budget.deadline, preview=preview
-    ) as query:
+    with _execution(db, Scope.PREVIEW, budget, preview=preview) as query:
         page = query(plan.sql, (limit + 1, offset))
-    return WorkingPage(
+    result = page.as_query_result(page_size=limit)
+    return RowPage(
         info,
-        ReadResult(page.columns, page.rows[:limit]),
-        len(page.rows) > limit,
+        result,
+        result.truncated,
         tuple(reasons[:limit]),
         tuple(truncated[:limit]),
     )
@@ -194,8 +154,8 @@ def _integer(value: str | None) -> int:
     return int(value)
 
 
-def _digest(row: Row) -> str:
-    if sum(map(size, row)) > _MAX_VALUE:
+def _digest(row: tuple[object, ...]) -> str:
+    if sum(map(size, row)) > MAX_VALUE:
         raise WorkingError("working_limit")
     # JSON distinguishes integers, reals, text and null. Only a BLOB can be
     # represented by an object. Hash the complete bytes, never their preview.
@@ -211,22 +171,24 @@ def read_row(
     catalog: SQLiteCatalog,
     table: str,
     key: str,
-) -> WorkingRow:
+) -> EditableRow:
     target = _table(catalog, table)
     info = _describe(catalog, target, True)
     if info.reason or not info.key:
         raise WorkingError("working_invalid")
     sql = f'SELECT * FROM "main".{_quote(table)} WHERE {_quote(info.key)} = ?'
-    with _execution(db, Scope.READ, budget.cancel, budget.deadline) as query:
+    with _execution(db, Scope.READ, budget) as query:
         result = query(sql, (_integer(key),))
     if len(result.rows) != 1:
         raise WorkingError("working_stale")
     row = result.rows[0]
     digest = _digest(row)
-    return WorkingRow(result, _fields(target, row), catalog.fingerprint, digest)
+    return EditableRow(
+        result.as_query_result(), _fields(target, row), catalog.fingerprint, digest
+    )
 
 
-def _patch_value(field: WorkingField, change: tuple[str, str | None]) -> Scalar:
+def _patch_value(field: EditableField, change: tuple[str, str | None]) -> Scalar:
     if not field.kind or type(change) is not tuple or len(change) != 2:
         raise WorkingError("working_invalid")
     kind, value = change
@@ -241,24 +203,19 @@ def update_row(
     db: sqlite3.Connection,
     budget: ReadBudget,
     catalog: SQLiteCatalog,
-    table: str,
-    key: str,
-    schema_fingerprint: str,
-    row_digest: str,
-    changes: dict[str, tuple[str, str | None]],
-) -> WorkingRow:
+    request: RowPatch,
+) -> UpdateOutcome:
     import sqlite3
 
-    if schema_fingerprint != catalog.fingerprint:
+    table, key, changes = request.table, request.key, request.changes
+    if request.schema_fingerprint != catalog.fingerprint:
         raise WorkingError("working_stale")
     current = read_row(db, budget, catalog, table, key)
-    if current.row_digest != row_digest:
+    if current.row_digest != request.row_digest:
         raise WorkingError("working_stale")
-    if (
-        type(changes) is not dict
-        or not changes
-        or not changes.keys() <= set(current.result.columns)
-    ):
+    if not changes or not changes.keys() <= {
+        column.name for column in current.result.columns
+    }:
         raise WorkingError("working_invalid")
     expected = list(current.result.rows[0])
     patch = {}
@@ -280,8 +237,7 @@ def update_row(
     with _execution(
         db,
         Scope.UPDATE,
-        budget.cancel,
-        budget.deadline,
+        budget,
         update=(table, frozenset(patch)),
     ):
         before = db.total_changes
@@ -296,4 +252,4 @@ def update_row(
     if saved.row_digest != expected_digest:
         # SQLite affinity conversions must not silently change a submitted type.
         raise WorkingError("working_invalid")
-    return saved
+    return UpdateOutcome(saved)

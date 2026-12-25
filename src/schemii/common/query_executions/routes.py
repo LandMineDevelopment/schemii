@@ -11,8 +11,7 @@ from fastapi.responses import StreamingResponse
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal, get_current_principal
-from schemii.common.postgres.console import ConsoleExecution, ConsoleResultPage
-from schemii.common.postgres.console.models import ReportCancellation
+from schemii.common.backends.console import ConsoleExecution, ConsoleResultPage, ReportCancellation
 from .errors import ConsoleServiceError
 from .streaming import QueryExportStreamingResponse
 

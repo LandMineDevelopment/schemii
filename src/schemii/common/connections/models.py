@@ -1,11 +1,12 @@
-"""Versioned target metadata and the PostgreSQL connection API."""
+"""Versioned target metadata and saved profile identifiers."""
 
 from __future__ import annotations
 
+import unicodedata
+from abc import ABC, abstractmethod
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Literal
-import unicodedata
+from typing import Annotated, Literal, TypeVar
 
 from pydantic import (
     AfterValidator,
@@ -19,7 +20,7 @@ from pydantic import (
 )
 from pydantic.alias_generators import to_camel
 
-
+ConnectionId = Annotated[str, Field(strict=True, pattern=r"^(?:pg|file)_[0-9a-f]{32}$")]
 ConnectionName = Annotated[str, Field(min_length=1, max_length=128)]
 Host = Annotated[str, Field(min_length=1, max_length=255)]
 MAX_CONNECT_TIMEOUT_SECONDS = 30
@@ -89,6 +90,20 @@ class _TargetMetadata(_ConnectionModel):
     name: ConnectionName
 
 
+class ConnectionProfile(_TargetMetadata):
+    """A credential-free, workspace-selectable connection."""
+
+    id: ConnectionId
+    owner_id: str | None
+    ownership: ConnectionOwnership
+    backend: str
+    profile_version: ProfileVersion
+    revision: Annotated[int, Field(strict=True, ge=1)]
+    database: DatabaseName
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
 class PostgresConnectionMetadata(_TargetMetadata):
     """Keep the flat PostgreSQL contract for legacy and explicitly tagged input."""
 
@@ -133,12 +148,16 @@ def is_sqlite_id(connection_id: str) -> bool:
     return connection_id.startswith("sqlite_") or is_working_id(connection_id)
 
 
-class _ManagedSQLiteMetadata(_TargetMetadata):
+def is_file_id(connection_id: str) -> bool:
+    return connection_id.startswith("file_") or is_sqlite_id(connection_id)
+
+
+class ManagedMetadata(_TargetMetadata):
     """Operator-managed reference only. No file locations or connection credentials."""
 
     model_config = ConfigDict(frozen=True, revalidate_instances="always")
 
-    backend: Literal["sqlite"]
+    backend: str
     profile_version: ProfileVersion
 
     @field_validator("name")
@@ -151,20 +170,23 @@ class _ManagedSQLiteMetadata(_TargetMetadata):
             or normalized in {".", ".."}
             or any(char in normalized for char in "/\\:")
         ):
-            raise ValueError("SQLite name must be a public label")
+            raise ValueError("Managed file name must be a public label")
         return value
 
 
-class ManagedSnapshotMetadata(_ManagedSQLiteMetadata):
+class ManagedSnapshotMetadata(ManagedMetadata):
+    backend: Literal["sqlite"]
     snapshot_id: str = Field(strict=True, pattern=r"^snapshot_[0-9a-f]{32}$")
     generation: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
 
 
-class ManagedWorkingMetadata(_ManagedSQLiteMetadata):
+class ManagedWorkingMetadata(ManagedMetadata):
+    backend: Literal["sqlite"]
     writable_id: str = Field(strict=True, pattern=r"^writable_[0-9a-f]{32}$")
 
 
-class _ManagedSQLiteProfile(_ManagedSQLiteMetadata):
+class ManagedProfile(ManagedMetadata):
+    id: str
     owner_id: str
     ownership: Literal["schemii"]
     revision: Annotated[int, Field(strict=True, ge=1)]
@@ -172,33 +194,41 @@ class _ManagedSQLiteProfile(_ManagedSQLiteMetadata):
     updated_at: AwareDatetime
 
     @model_validator(mode="after")
-    def valid_binding(self) -> "_ManagedSQLiteProfile":
+    def valid_binding(self) -> "ManagedProfile":
         if self.owner_id != SCHEMII_CONNECTION_OWNER_ID:
-            raise ValueError("SQLite profiles require the managed connection owner")
+            raise ValueError("File profiles require the managed connection owner")
         if self.updated_at < self.created_at:
             raise ValueError("updated_at cannot be earlier than created_at")
         return self
 
 
-class ManagedWorkingProfile(ManagedWorkingMetadata, _ManagedSQLiteProfile):
+FileProfile = TypeVar("FileProfile", bound=ManagedProfile)
+
+
+class ResolvedFile(ManagedProfile, ABC):
+    @abstractmethod
+    def public_profile(self) -> ManagedProfile: ...
+
+
+class ManagedWorkingProfile(ManagedWorkingMetadata, ManagedProfile):
     id: str = Field(strict=True, pattern=r"^work_[0-9a-f]{32}$")
 
 
-class ResolvedWorkingCopy(ManagedWorkingProfile):
+class ResolvedWorkingCopy(ManagedWorkingProfile, ResolvedFile):
     """A working copy needs no credential, generation or content digest."""
 
     def public_profile(self) -> ManagedWorkingProfile:
         return ManagedWorkingProfile.model_validate(self.model_dump())
 
 
-class ManagedSnapshotProfile(ManagedSnapshotMetadata, _ManagedSQLiteProfile):
+class ManagedSnapshotProfile(ManagedSnapshotMetadata, ManagedProfile):
     """Public metadata for one immutable, Schemii-owned snapshot binding."""
 
     id: str = Field(strict=True, pattern=r"^sqlite_[0-9a-f]{32}$")
     mode: Literal["read_only"] = "read_only"
 
 
-class ResolvedManagedSnapshot(ManagedSnapshotProfile):
+class ResolvedManagedSnapshot(ManagedSnapshotProfile, ResolvedFile):
     """Internal identity for comparison with the operator registry on every use."""
 
     model_config = ConfigDict(hide_input_in_errors=True)
@@ -209,12 +239,37 @@ class ResolvedManagedSnapshot(ManagedSnapshotProfile):
         return ManagedSnapshotProfile.model_validate(self.model_dump())
 
 
-# Retain the explicit backend tag even for legacy-compatible PostgreSQL
-# metadata. Both SQLite shapes use "sqlite" and reject one another's fields.
-TargetProfileMetadata = Annotated[
-    PostgresConnectionMetadata | ManagedSnapshotMetadata,
-    Field(discriminator="backend"),
-] | ManagedWorkingMetadata
+class ManagedFileMetadata(ManagedMetadata):
+    """Provider-neutral registration. The resource is never a filesystem path."""
+
+    backend: str = Field(strict=True, pattern=r"^[a-z][a-z0-9_]{0,31}$")
+    resource_id: str = Field(strict=True, pattern=r"^resource_[0-9a-f]{32}$")
+    generation: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+
+    @model_validator(mode="after")
+    def registered(self) -> "ManagedFileMetadata":
+        from schemii.common.backends.registry import managed_file_versions
+
+        if (self.backend, self.profile_version) not in managed_file_versions():
+            raise ValueError("Unsupported managed file profile")
+        return self
+
+
+class ManagedFileProfile(ManagedFileMetadata, ManagedProfile, ConnectionProfile):
+    owner_id: str
+    ownership: Literal["schemii"]
+    id: str = Field(strict=True, pattern=r"^file_[0-9a-f]{32}$")
+
+    @model_validator(mode="after")
+    def valid_resource(self) -> "ManagedFileProfile":
+        if self.database != self.resource_id:
+            raise ValueError("Database reference does not match the registered file")
+        return self
+
+
+class ResolvedManagedFile(ManagedFileProfile, ResolvedFile):
+    def public_profile(self) -> ManagedFileProfile:
+        return ManagedFileProfile.model_validate(self.model_dump())
 
 
 class PostgresConnectionCreate(PostgresConnectionMetadata):
@@ -264,9 +319,10 @@ class PostgresConnectionUpdate(_ConnectionModel):
         return self
 
 
-class PostgresConnectionProfile(PostgresConnectionMetadata):
+class PostgresConnectionProfile(PostgresConnectionMetadata, ConnectionProfile):
     """Public connection metadata; credentials are intentionally absent."""
 
+    backend: Literal["postgresql"] = Field(default="postgresql", frozen=True)
     id: str = Field(pattern=r"^pg_[0-9a-f]{32}$")
     owner_id: str | None = None
     ownership: ConnectionOwnership = "user"

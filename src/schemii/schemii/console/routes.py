@@ -8,7 +8,9 @@ from fastapi.responses import StreamingResponse
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.service import COOKIE
-from schemii.common.postgres.console import (
+from schemii.common.backends.console import (
+    ConsoleStatementValidationError,
+    ReportCancellation,
     ConsoleExecution,
     ConsoleExecutionCreate,
     ConsoleResultPage,
@@ -28,9 +30,6 @@ from .models import (
     ConsoleSavedQueryUpdate,
 )
 from .service import ConsoleService, ConsoleServiceError
-from schemii.common.postgres.query_plans import build_explain_sql
-from schemii.common.postgres.console.execution import ConsoleStatementValidationError
-from schemii.common.postgres.console.models import ReportCancellation
 from schemii.common.query_executions.streaming import QueryExportStreamingResponse
 
 
@@ -257,15 +256,14 @@ def explain_console_query(
     and timeout boundaries as a normal console read. Never joins a write session.
     """
     try:
-        sql = build_explain_sql(body.sql, body.analyze)
         execution = _service(request).reserve(
             principal.user_id, workspace_id,
             ConsoleExecutionCreate(
                 console_id=body.console_id,
                 expected_workspace_revision=body.expected_workspace_revision,
                 expected_settings_revision=body.expected_settings_revision,
-                mode="managed_read", statements=[sql],
-            ),
+                mode="managed_read", statements=[body.sql],
+            ), explain_analyze=body.analyze,
         )
     except ConsoleStatementValidationError as error:
         raise ApiProblem(422, error.code, str(error)) from error

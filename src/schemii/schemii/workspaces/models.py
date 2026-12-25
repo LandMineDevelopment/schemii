@@ -3,59 +3,42 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, TypeVar
 
 from pydantic import Field, field_validator, model_validator
 
 from schemii.common.api.models import ApiModel
-from schemii.common.connections.models import DatabaseName
-from schemii.common.postgres.models import PostgresObjectIdentity
+from schemii.common.backends.schema import ObjectIdentity, SchemaModel
+from schemii.common.connections.models import ConnectionId, DatabaseName
 
 
-NamespaceName = Annotated[str, Field(min_length=1, max_length=63)]
-TableName = Annotated[str, Field(min_length=1, max_length=63)]
-ColumnName = Annotated[str, Field(min_length=1, max_length=63)]
+# The workspace metadata columns cap each stored name at 63 UTF-8 bytes.
+WorkspaceIdentifier = Annotated[DatabaseName, Field(max_length=63)]
 WorkspaceName = Annotated[str, Field(min_length=1, max_length=128)]
 Coordinate = Annotated[float, Field(strict=True, ge=-1_000_000, le=1_000_000)]
-
-
-def _identifier(value: str) -> str:
-    if not value or "\x00" in value or len(value.encode("utf-8")) > 63:
-        raise ValueError("value must be a valid PostgreSQL identifier")
-    return value
+MAX_LAYOUT_TABLES = 10_000
 
 
 class TablePosition(ApiModel):
-    """Saved canvas coordinates for one live PostgreSQL table."""
+    """Saved canvas coordinates for one live table."""
 
-    name: TableName
+    name: WorkspaceIdentifier
     x: Coordinate
     y: Coordinate
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        return _identifier(value)
 
 
 class TableColumnDisplayOrder(ApiModel):
     """Presentation-only column order for one database-backed table."""
 
-    name: TableName
-    columns: list[ColumnName] = Field(min_length=1, max_length=1600)
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        return _identifier(value)
+    name: WorkspaceIdentifier
+    columns: list[WorkspaceIdentifier] = Field(min_length=1, max_length=1600)
 
     @field_validator("columns")
     @classmethod
     def validate_columns(cls, values: list[str]) -> list[str]:
-        validated = [_identifier(value) for value in values]
-        if len(validated) != len(set(validated)):
+        if len(values) != len(set(values)):
             raise ValueError("column display order must contain unique names")
-        return validated
+        return values
 
 
 class WorkspaceImportIssue(ApiModel):
@@ -65,8 +48,8 @@ class WorkspaceImportIssue(ApiModel):
     object_name: Annotated[str, Field(min_length=1, max_length=255)]
     reason: Annotated[str, Field(min_length=1, max_length=1024)]
     feature_code: str = "legacy_unrepresented_object"
-    identity: PostgresObjectIdentity | None = None
-    protected_scope: list[PostgresObjectIdentity] = Field(default_factory=list)
+    identity: ObjectIdentity | None = None
+    protected_scope: list[ObjectIdentity] = Field(default_factory=list)
     dependency_complete: bool = Field(default=False, strict=True)
     unknown_reasons: list[str] = Field(default_factory=list)
 
@@ -111,20 +94,17 @@ class WorkspaceMetadataUpdate(SchemiiWorkspaceCreate):
 
 
 class WorkspaceCreateRecord(SchemiiWorkspaceCreate):
-    """Internal creation record with an optional fixed PostgreSQL identity."""
+    """Internal creation record with an optional fixed database identity."""
 
-    connection_id: str | None = Field(default=None, pattern=r"^pg_[0-9a-f]{32}$")
+    connection_id: ConnectionId | None = None
     connection_owner_id: str | None = Field(default=None, exclude=True)
     database: DatabaseName | None = None
-    namespace: NamespaceName | None = None
-
-    @field_validator("database", "namespace")
-    @classmethod
-    def normalize_target(cls, value: str | None) -> str | None:
-        return _identifier(value) if value is not None else None
+    namespace: WorkspaceIdentifier | None = None
 
     @model_validator(mode="after")
     def complete_optional_target(self) -> "WorkspaceCreateRecord":
+        if self.connection_owner_id is not None and self.connection_id is None:
+            raise ValueError("connection owner requires a target")
         target = (self.connection_id, self.database, self.namespace)
         if any(value is not None for value in target) and not all(
             value is not None for value in target
@@ -136,15 +116,10 @@ class WorkspaceCreateRecord(SchemiiWorkspaceCreate):
 
 
 class SchemiiPostgresWorkspaceOpen(ApiModel):
-    """Open one personal design bound to an exact saved PostgreSQL account."""
+    """Open one personal design bound to an exact saved account."""
 
-    connection_id: str = Field(pattern=r"^pg_[0-9a-f]{32}$")
-    namespace: NamespaceName
-
-    @field_validator("namespace")
-    @classmethod
-    def normalize_target(cls, value: str) -> str:
-        return _identifier(value)
+    connection_id: ConnectionId
+    namespace: WorkspaceIdentifier
 
 
 class SchemiiWorkspaceLayoutUpdate(ApiModel):
@@ -152,10 +127,10 @@ class SchemiiWorkspaceLayoutUpdate(ApiModel):
 
     expected_revision: Annotated[int, Field(strict=True, ge=1)]
     expected_connection_revision: Annotated[int, Field(strict=True, ge=1)]
-    tables: list[TablePosition] = Field(max_length=10_000)
+    tables: list[TablePosition] = Field(max_length=MAX_LAYOUT_TABLES)
     column_orders: list[TableColumnDisplayOrder] | None = Field(
         default=None,
-        max_length=10_000,
+        max_length=MAX_LAYOUT_TABLES,
     )
 
     @model_validator(mode="after")
@@ -175,10 +150,10 @@ class SchemiiWorkspace(ApiModel):
     id: str = Field(pattern=r"^ws_[0-9a-f]{32}$")
     revision: Annotated[int, Field(strict=True, ge=1)]
     name: WorkspaceName
-    connection_id: str | None = Field(default=None, pattern=r"^pg_[0-9a-f]{32}$")
+    connection_id: ConnectionId | None = None
     connection_owner_id: str | None = Field(default=None, exclude=True)
     database: DatabaseName | None = None
-    namespace: NamespaceName | None = None
+    namespace: WorkspaceIdentifier | None = None
     tables: list[TablePosition]
     column_orders: list[TableColumnDisplayOrder] = Field(default_factory=list)
     import_summary: WorkspaceImportSummary | None = None
@@ -202,6 +177,8 @@ class SchemiiWorkspace(ApiModel):
         order_names = [order.name for order in self.column_orders]
         if len(order_names) != len(set(order_names)):
             raise ValueError("workspace column display orders must have unique table names")
+        if self.connection_owner_id is not None and self.connection_id is None:
+            raise ValueError("connection owner requires a target")
         target = (self.connection_id, self.database, self.namespace)
         if any(value is not None for value in target) and not all(
             value is not None for value in target
@@ -210,3 +187,63 @@ class SchemiiWorkspace(ApiModel):
         if self.import_summary is not None and self.connection_id is None:
             raise ValueError("import provenance requires a targeted design workspace")
         return self
+
+    def project_layout(
+        self, catalog: SchemaModel, *, readable_only: bool,
+    ) -> tuple[SchemiiWorkspace, list[TablePosition]]:
+        """Pair the live diagram with saved positions for the authorized schema."""
+        live_tables = {table.name for table in catalog.tables}
+        positions = [item for item in self.tables if item.name in live_tables]
+        updates: dict[str, object] = {"column_orders": reconcile_column_orders(self, catalog)}
+        if readable_only:
+            # Hidden names can also occur in saved layout and import history.
+            updates.update(tables=positions, import_summary=None)
+        return self.model_copy(update=updates, deep=True), positions
+
+
+class WorkspaceCatalogResponse(ApiModel):
+    """The authorized catalog and presentation state for the same workspace."""
+
+    workspace: SchemiiWorkspace
+    catalog: dict[str, object]
+    positions: list[TablePosition]
+
+
+_Entry = TypeVar("_Entry", TablePosition, TableColumnDisplayOrder)
+
+
+def replace_visible(saved: list[_Entry], submitted: list[_Entry], editable: set[str]) -> list[_Entry]:
+    """Replace editable slots in request order, retaining inaccessible preferences."""
+    replacements = iter(item for item in submitted if item.name in editable)
+    merged: list[_Entry] = []
+    for item in saved:
+        if item.name not in editable:
+            merged.append(item)
+        elif (replacement := next(replacements, None)) is not None:
+            merged.append(replacement)
+    merged.extend(replacements)
+    return merged
+
+
+def reconcile_column_orders(
+    workspace: SchemiiWorkspace,
+    catalog: SchemaModel,
+) -> list[TableColumnDisplayOrder]:
+    """Keep saved live names in preference order and append new columns by ordinal."""
+
+    saved = {order.name: order.columns for order in workspace.column_orders}
+    reconciled: list[TableColumnDisplayOrder] = []
+    for table in catalog.tables:
+        preferred = saved.get(table.name)
+        if preferred is None:
+            continue
+        physical = [
+            column.name
+            for column in sorted(table.columns, key=lambda item: item.ordinal)
+        ]
+        live = set(physical)
+        ordered = [column for column in preferred if column in live]
+        included = set(ordered)
+        ordered.extend(column for column in physical if column not in included)
+        reconciled.append(TableColumnDisplayOrder(name=table.name, columns=ordered))
+    return reconciled

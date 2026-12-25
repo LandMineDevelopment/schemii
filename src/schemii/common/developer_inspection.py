@@ -16,11 +16,11 @@ from pydantic import TypeAdapter
 from schemii.common import system_inspection
 from schemii.common.api import inspection as route_inspection
 from schemii.common.frontend import matches_etag, select_encoding
-from schemii.common.postgres import inspection as database_inspection
 from schemii.common.source_inspection import SourceAnalysis
 
 
 DEVELOPER_INSPECTION_PATH = "/_developer/inspection"
+DEVELOPER_DATABASE_PATH = "/_developer/database"
 
 
 def _digest(value: Any) -> str:
@@ -39,9 +39,16 @@ def build_developer_inspection_snapshot(application: FastAPI) -> dict[str, Any]:
 
     analysis = SourceAnalysis(system_inspection.MAX_OBJECTS)
     documents = {
-        "routes": route_inspection.build_developer_route_document(application, analysis=analysis),
-        "database": database_inspection.build_developer_database_document(application, analysis=analysis),
-        "system": system_inspection.build_developer_system_document(application, analysis=analysis),
+        "routes": route_inspection.build_developer_route_document(
+            application, analysis=analysis
+        ),
+        "database": application.state.services.backends.diagnostics(
+            application=application,
+            analysis=analysis,
+        ),
+        "system": system_inspection.build_developer_system_document(
+            application, analysis=analysis
+        ),
         "openapi": application.openapi(),
     }
     document_digests = {
@@ -101,7 +108,7 @@ def install_developer_inspection(application: FastAPI) -> None:
     for key, path in (
         ("system", system_inspection.DEVELOPER_SYSTEM_PATH),
         ("routes", route_inspection.DEVELOPER_ROUTES_PATH),
-        ("database", database_inspection.DEVELOPER_DATABASE_PATH),
+        ("database", DEVELOPER_DATABASE_PATH),
     ):
         install(path, f"developer_{key}", snapshot["documents"][key], snapshot["documentDigests"][key])
     install(DEVELOPER_INSPECTION_PATH, "developer_inspection", snapshot, snapshot["snapshotId"])

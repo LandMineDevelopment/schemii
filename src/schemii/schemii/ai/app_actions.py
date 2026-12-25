@@ -6,7 +6,6 @@ responsible for validation, revisions and product-level ownership checks.
 """
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import partial
 from hashlib import sha256
 import inspect
 import json
@@ -22,13 +21,14 @@ from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.store import WriteCancelledError
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal
-from schemii.common.postgres.console.models import ReportCancellation
+from schemii.common.backends.console import ReportCancellation
 from schemii.common.connections import routes as connections
 from schemii.common.connections.models import PostgresConnectionCreate, PostgresConnectionUpdate
 from schemii.schemii.workspaces import routes as workspaces
 from schemii.schemii.designs import routes as designs
 from schemii.schemii.console import routes as console
-from .source_decision import check_approved_sources, check_mutation_sources, current_targets
+from schemii.common.query_executions.cancellation import check_query_authority
+from .source_decision import CATALOG_OPERATIONS, check_approved_sources, check_mutation_sources, current_targets
 
 
 @dataclass(frozen=True)
@@ -147,6 +147,30 @@ def _inventories(services, owner, names):
         yield selection("list_workspaces", workspaces.WorkspaceListResponse(workspaces=selected), identities)
 
 
+def _workspace_metadata(workspace):
+    # A metadata lookup has no live column mask. Discovery via get_catalog
+    # returns the visible layout and columns in the same authorized inspection.
+    if workspace.get("connectionId"):
+        return {**workspace, "tables": [], "columnOrders": [], "importSummary": None}
+    return workspace
+
+
+def historical_workspace_result(name, summary):
+    """An old receipt proves the profile, not current column visibility."""
+    if name not in {"open_postgres_workspace", "get_catalog"} or not summary:
+        return summary
+    workspace = summary.get("workspace")
+    if not isinstance(workspace, dict) or not workspace.get("connectionId"):
+        return None
+    metadata = _workspace_metadata(workspace)
+    if name == "open_postgres_workspace":
+        return {"created": summary.get("created"), "workspace": metadata}
+    catalog = summary.get("catalog") or {}
+    public = {key: catalog[key] for key in ("database", "namespace", "fingerprint", "capturedAt") if key in catalog}
+    public.update(tables=[], views=[], materializedViews=[])
+    return {"workspace": metadata, "catalog": public, "positions": []}
+
+
 def inventory(services, owner, name, *, expected=None):
     if name not in INVENTORIES:
         raise ValueError("Unknown inventory")
@@ -154,6 +178,8 @@ def inventory(services, owner, name, *, expected=None):
     if ((expected is not None and expected != current)
             or not targets.items() <= current_targets(services.connections, owner, targets).items()):
         raise ApiProblem(409, "target_changed", "The visible inventory changed. Request a fresh list.")
+    if name == "list_workspaces":
+        summary["workspaces"] = [_workspace_metadata(item) for item in summary["workspaces"]]
     return current, summary
 
 
@@ -218,6 +244,8 @@ def targets_database(name):
 
 
 def target_operations(name):
+    if name in {'get_catalog', 'update_browser_layout'}:
+        return CATALOG_OPERATIONS
     if name in _WORKSPACE_INSPECTIONS:
         return (TargetOperation.INSPECT_CATALOG,)
     return {
@@ -269,7 +297,11 @@ def execute_action(services, owner, workspace_id, action, *, expected=None, sour
     binding = action_target(services, owner, workspace_id, action, expected=expected, selected=selected)
     if parsed.operation in _CONNECTION_PROBES:
         access = services.connections.for_product("schemii")
-        check_sources = partial(check_approved_sources, access, owner, sources)
+
+        def check_sources():
+            check_approved_sources(access, owner, sources)
+            check_query_authority()
+
         if parsed.operation == 'list_namespaces':
             result = list_namespaces(access, binding, check_sources=check_sources)
         else:
@@ -308,7 +340,7 @@ def execute_action(services, owner, workspace_id, action, *, expected=None, sour
     elif parsed.operation in _WORKSPACE_INSPECTIONS:
         principal = workspaces.AssistantWorkspacePrincipal(
             user_id=owner, authentication_source='local_prototype', target=binding, sources=sources,
-            check_turn=check_turn if parsed.operation in WORKSPACE_WRITES else None,
+            check_turn=check_turn, check_session=check_query_authority,
         )
     else:
         principal = Principal(user_id=owner, authentication_source='local_prototype')
@@ -324,6 +356,13 @@ def execute_action(services, owner, workspace_id, action, *, expected=None, sour
         action_target(services, owner, workspace_id, action, expected=binding)
     if isinstance(value, Response):
         return {'status': 'succeeded', 'operation': parsed.operation, 'httpStatus': value.status_code}
+    if parsed.operation == 'open_postgres_workspace':
+        # Opening imports a design for its owner. This tool reports the opened
+        # workspace only, without disclosing the underlying catalog or design.
+        return {"created": value.created, "workspace": _workspace_metadata(value.workspace.model_dump(mode="json", by_alias=True))}
     if hasattr(value, 'model_dump'):
-        return value.model_dump(mode='json', by_alias=True)
+        result = value.model_dump(mode='json', by_alias=True)
+        if parsed.operation in WORKSPACE_METADATA:
+            return _workspace_metadata(result)
+        return result
     return value

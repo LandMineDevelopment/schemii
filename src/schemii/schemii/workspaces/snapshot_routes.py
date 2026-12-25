@@ -10,9 +10,9 @@ from pydantic import Field, field_validator, model_validator
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
+from schemii.common.backends.budgets import ReadBudget
 from schemii.common.connections.routes import discovery_errors
 from schemii.common.metadata.models import Principal, get_current_principal
-from schemii.common.sqlite.reader import ReadBudget
 
 from .routes import _workspace_conflict, _workspace_limit, _workspace_not_found
 from .snapshot_models import SnapshotLayoutUpdate

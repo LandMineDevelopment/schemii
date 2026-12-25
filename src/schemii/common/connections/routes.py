@@ -9,24 +9,29 @@ from pydantic import Field
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
-from schemii.common.api.postgres import postgres_api_problem
-from schemii.common.backends import BackendUnavailableError, TargetBackend
-from schemii.common.metadata.models import Principal, get_current_principal
+from schemii.common.api.targets import target_api_problem
+from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.errors import GatewayError
+from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
 from schemii.common.metadata.limit_events import LimitEventNotice
-from schemii.common.postgres.errors import PostgresGatewayError
-from schemii.common.sqlite.errors import SnapshotError, WorkingError
-from schemii.common.sqlite.http import (
-    SnapshotRequestBudget, budget_options, snapshot_budget, snapshot_problem, working_problem,
-)
-from schemii.common.sqlite.reader import SnapshotReadError
+from schemii.common.metadata.models import Principal, get_current_principal
 
+from .file_http import (
+    SnapshotRequestBudget,
+    budget_options,
+    snapshot_budget,
+    snapshot_problem,
+    working_problem,
+)
 from .models import (
+    ConnectionProfile,
+    ManagedFileProfile,
     ManagedSnapshotProfile,
     PostgresConnectionCreate,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
 )
-from .operations import AuthorizedSnapshot, AuthorizedTarget, AuthorizedWorking, TargetChangedError, TargetOperation
+from .operations import AuthorizedTarget, TargetChangedError, TargetOperation
 from .policy import ConnectionTargetForbiddenError
 from .service import ConnectionInUseError, ConnectionService, ProductConnectionAccess
 from .store import (
@@ -43,10 +48,13 @@ class MutationPrincipal(Principal):
     authorize: WriteCheck = Field(exclude=True, repr=False)
 
 
-class ConnectionListResponse(ApiModel):
-    """Owner-visible PostgreSQL connection profiles."""
+ConnectionResponse = PostgresConnectionProfile | ManagedFileProfile
 
-    connections: list[PostgresConnectionProfile]
+
+class ConnectionListResponse(ApiModel):
+    """Visible, credential-free workspace connection profiles."""
+
+    connections: list[ConnectionResponse]
 
 
 class SnapshotListResponse(ApiModel):
@@ -73,7 +81,7 @@ class NamespaceSummary(ApiModel):
 class ConnectionNamespaceListResponse(ApiModel):
     """Bounded namespaces read from one exact connection revision."""
 
-    connection_id: str = Field(pattern=r"^(pg|sqlite)_[0-9a-f]{32}$")
+    connection_id: str = Field(pattern=r"^(pg|sqlite|file)_[0-9a-f]{32}$")
     connection_revision: Annotated[int, Field(strict=True, ge=1)]
     namespaces: list[NamespaceSummary] = Field(max_length=10_000)
 
@@ -112,21 +120,16 @@ def _product_service(request: Request, product: Literal["schemii", "schemoo", "s
     return _service(request).for_product(product)
 
 
-def _backend(target: AuthorizedTarget | AuthorizedSnapshot | AuthorizedWorking) -> TargetBackend:
-    """Keep the bound gateway visible to source-derived route inspection."""
-    return target.backend
-
-
-def connection_test_result(target: AuthorizedTarget | AuthorizedSnapshot | AuthorizedWorking) -> ConnectionTestResponse:
+def connection_test_result(target: AuthorizedTarget) -> ConnectionTestResponse:
     """Return only the public probe fields for either authorized test route."""
-    result = _backend(target).test_connection()
+    result = target.adapter.test_connection()
     return ConnectionTestResponse(
         ok=result.ok, database=result.database, server_version=result.server_version,
     )
 
 
-def namespace_result(target: AuthorizedTarget | AuthorizedSnapshot) -> ConnectionNamespaceListResponse:
-    namespaces = _backend(target).list_namespaces()
+def namespace_result(target: AuthorizedTarget) -> ConnectionNamespaceListResponse:
+    namespaces = target.adapter.list_namespaces()
     return ConnectionNamespaceListResponse(
         connection_id=target.binding.identity.profile_id,
         connection_revision=target.binding.identity.revision,
@@ -164,8 +167,8 @@ def discovery_errors(*, for_grant: bool = False) -> Iterator[None]:
         if for_grant:
             raise HTTPException(422, "The selected database connection is unavailable") from error
         raise _not_found(error) from error
-    except PostgresGatewayError as error:
-        raise postgres_api_problem(error) from error
+    except GatewayError as error:
+        raise target_api_problem(error) from error
 
 
 @router.get("", response_model=ConnectionListResponse)
@@ -174,11 +177,10 @@ def list_connections(
     product: Literal["schemii", "schemoo", "schemer"] = Query("schemii"),
     principal: Principal = Depends(get_current_principal),
 ) -> ConnectionListResponse:
-    """List the current owner's non-secret PostgreSQL connection profiles."""
+    """List the caller's visible connection profiles without credentials."""
 
-    return ConnectionListResponse(
-        connections=_product_service(request, product).list(principal.user_id)
-    )
+    profiles = _product_service(request, product).list(principal.user_id)
+    return ConnectionListResponse.model_validate({"connections": profiles})
 
 
 @router.post("", response_model=PostgresConnectionProfile, status_code=status.HTTP_201_CREATED)
@@ -225,13 +227,13 @@ def list_granted_snapshots(
     return SnapshotListResponse(snapshots=profiles)
 
 
-@router.get("/{connection_id}", response_model=PostgresConnectionProfile)
+@router.get("/{connection_id}", response_model=ConnectionResponse)
 def get_connection(
     connection_id: str,
     request: Request,
     product: Literal["schemii", "schemoo", "schemer"] = Query("schemii"),
     principal: Principal = Depends(get_current_principal),
-) -> PostgresConnectionProfile:
+) -> ConnectionProfile:
     """Return one owner-scoped connection without exposing its credential."""
 
     try:

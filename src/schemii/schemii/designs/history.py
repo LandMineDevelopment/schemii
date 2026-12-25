@@ -5,12 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .models import DesignChangeItem, DesignChangeSummary, SchemiiDesignContent
+from schemii.common.backends.design import SchemiiDesignContent
+
+from .models import DesignChangeItem, DesignChangeSummary, DesignObjectKind
 
 
 @dataclass(frozen=True, slots=True)
 class _HistoryObject:
-    kind: str
+    kind: DesignObjectKind
     name: str
     value: Any
 

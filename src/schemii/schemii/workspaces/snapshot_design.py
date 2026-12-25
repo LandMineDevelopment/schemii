@@ -6,6 +6,10 @@ from dataclasses import dataclass, field
 import json
 import re
 
+from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.registry import design_dialect
+from schemii.common.connections.operations import TargetBinding
+
 from .snapshot_models import SnapshotWorkspace, _schema_fields
 
 
@@ -29,7 +33,7 @@ def _invalid_constant(value: str) -> None:
     raise ValueError("Invalid JSON number")
 
 
-def validate_design_json(design_json: str) -> None:
+def validate_design_json(binding: TargetBinding, design_json: str) -> None:
     """Check only the envelope of a server-validated document. Never reserialize it."""
     if (
         type(design_json) is not str
@@ -49,9 +53,7 @@ def validate_design_json(design_json: str) -> None:
         not isinstance(document, dict)
         or document.keys()
         != {"version", "engine", "namespace", "objects", "warnings", "fingerprint"}
-        or type(document["version"]) is not int
-        or document["version"] != 1
-        or document["engine"] != "sqlite"
+        or document["engine"] != binding.identity.resource.backend
         or document["namespace"] != "main"
         or not isinstance(document["objects"], list)
         or not all(isinstance(item, dict) for item in document["objects"])
@@ -61,3 +63,7 @@ def validate_design_json(design_json: str) -> None:
         or not re.fullmatch(r"[0-9a-f]{64}", document["fingerprint"])
     ):
         raise ValueError("Invalid snapshot design envelope")
+    try:
+        design_dialect(document)
+    except BackendUnavailableError:
+        raise ValueError("Invalid snapshot design dialect") from None

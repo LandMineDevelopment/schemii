@@ -11,10 +11,11 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, create_model, model_validator
 
 from schemii.common.api.models import ApiModel
+from schemii.common.backends.registry import console_dialect
 from . import actions
 from .write_actions import WriteBatch
 from .action_policy import ACTION_POLICIES, action_modes, permission_descriptors, read_capabilities
-from schemii.schemii.designs.models import (
+from schemii.common.backends.design import (
     DesignCheckConstraint,
     DesignColumn,
     DesignFunction,
@@ -284,8 +285,7 @@ TOOL_ACTIONS = {
 
 def tool_action_ids(name, arguments=None):
     if name == "schemii_raw_console":
-        from .raw_actions import required_actions
-        return required_actions(arguments) if arguments else tuple(f"console.{op}" for op in OPERATIONS)
+        return (f"console.{arguments.get('operation')}",) if arguments else tuple(f"console.{op}" for op in OPERATIONS)
     if name == "schemii_app_action":
         from .app_actions import APP_PERMISSIONS, permission_id
         return (permission_id(arguments),) if arguments else tuple(APP_PERMISSIONS)
@@ -317,7 +317,7 @@ def tool_enabled(name, capabilities, arguments=None):
 def tool_permission_label(name, arguments=None):
     ids = tool_action_ids(name, arguments)
     labels = {item["id"]: item["label"] for item in permission_descriptors()}
-    return " or ".join(labels[action_id] for action_id in ids) if ids else permission_label(TOOL_CAPABILITIES.get(name, "Unavailable tool"))
+    return " or ".join(labels.get(action_id, action_id) for action_id in ids) if ids else permission_label(TOOL_CAPABILITIES.get(name, "Unavailable tool"))
 
 
 def tools_for_capabilities(capabilities: Any) -> dict[str, bool]:
@@ -450,13 +450,13 @@ def _normalized_design_action(parsed: BaseModel) -> dict[str, Any]:
     return action
 
 
-def normalize_tool_call(name: str, value: dict[str, Any]) -> ToolProposal:
+def normalize_tool_call(name: str, value: dict[str, Any], binding=None) -> ToolProposal:
     """Convert untrusted model arguments into a typed proposal envelope."""
 
     if name == "schemii_explain_query":
-        from schemii.common.postgres.query_plans import build_explain_sql
+        dialect = console_dialect(binding.identity.resource.backend)
         request = ExplainQuery.model_validate(value)
-        sql = build_explain_sql(request.sql, analyze=request.analyze)
+        sql = dialect.build_explain_sql(request.sql, analyze=request.analyze)
         return ToolProposal("analyze_queries" if request.analyze else "explain_queries", "data_read", request.summary, {
             "queries": [{"label": "Measured PostgreSQL plan" if request.analyze else "Estimated PostgreSQL plan", "sql": sql}],
             "explainRequest": request.model_dump(),
@@ -507,7 +507,7 @@ def normalize_tool_call(name: str, value: dict[str, Any]) -> ToolProposal:
             raise ValueError("At least one read query is required")
         action = {"queries": [query.model_dump() for query in queries]}
         return ToolProposal(
-            read_capabilities(action)[0],
+            read_capabilities(action, binding)[0],
             "data_read",
             str(value.get("summary") or "Run read-only query")[:2048],
             action,

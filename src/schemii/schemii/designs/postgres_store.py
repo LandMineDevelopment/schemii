@@ -7,7 +7,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
 
-from .deletion_impact import validate_design_transition
+from schemii.common.backends.design import (
+    DesignValidationError, SchemiiDesignContent, canonical_content, design_fingerprint,
+)
+from schemii.common.backends.registry import design_dialect
+
+from .service import DesignService
 from .history_retention import history_target_index, prune_postgres_history
 from .models import (
     DesignHistoryBaseline,
@@ -15,7 +20,6 @@ from .models import (
     DesignWorkspaceSnapshot,
     DesignObjectPosition,
     SchemiiDesign,
-    SchemiiDesignContent,
     SchemiiDesignLayout,
     SchemiiDesignLayoutContent,
     SchemiiDesignLayoutReplace,
@@ -28,13 +32,9 @@ from .store import (
     DesignMutationBlockedError,
     DesignRepositoryError,
     DesignStorageUnavailableError,
-    DesignValidationError,
     DesignWorkspaceNotFoundError,
     _history_state,
-    authored_content_document,
-    design_fingerprint,
     design_object_ids,
-    validate_design_content,
 )
 
 
@@ -68,9 +68,9 @@ class PostgresDesignRepository:
     ) -> tuple[SchemiiDesign, SchemiiDesignLayout]:
         """Replace a pristine root so an import is the workspace starting point."""
 
-        validate_design_content(content)
+        design_dialect({}).validate_design(content)
         self._validate_layout(content, layout, initial=True)
-        serialized = self._content_json(content)
+        serialized = canonical_content(content)
         fingerprint = design_fingerprint(content)
         with self._transaction() as connection:
             with connection.cursor() as cursor:
@@ -136,9 +136,6 @@ class PostgresDesignRepository:
         operation_kind: str = "edit",
         expected_baseline_id: str | None = None,
     ) -> SchemiiDesign:
-        validate_design_content(request.content)
-        serialized = self._content_json(request.content)
-        fingerprint = design_fingerprint(request.content)
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 self._ensure_rows(cursor, owner_id, workspace_id)
@@ -150,6 +147,9 @@ class PostgresDesignRepository:
                 current_content = SchemiiDesignContent.model_validate(
                     self._json(current_row["content"])
                 )
+                updated = DesignService.authored(current_content).edit(request.content)
+                fingerprint = design_fingerprint(updated)
+                serialized = canonical_content(updated)
                 if (
                     operation_kind == "edit"
                     and design_fingerprint(current_content) == fingerprint
@@ -162,12 +162,6 @@ class PostgresDesignRepository:
                     )
                 if expected_baseline_id is not None:
                     self._check_baseline(cursor, owner_id, workspace_id, expected_baseline_id)
-                try:
-                    validate_design_transition(current_content, request.content)
-                except ValueError as error:
-                    raise DesignValidationError(
-                        str(error), details={"reason": "dependent_object"}
-                    ) from error
                 self._ensure_history(cursor, owner_id, workspace_id, current_row)
                 next_revision = current_revision + 1
                 cursor.execute(
@@ -215,7 +209,7 @@ class PostgresDesignRepository:
                 design = SchemiiDesign(
                     workspace_id=workspace_id,
                     revision=next_revision,
-                    content=request.content.model_copy(deep=True),
+                    content=updated.model_copy(deep=True),
                     fingerprint=fingerprint,
                 )
                 self._advance_layout(cursor, owner_id, workspace_id, design)
@@ -373,7 +367,7 @@ class PostgresDesignRepository:
                 content = self._history_contents(
                     cursor, owner_id, workspace_id, [target_id]
                 )[target_id]
-                validate_design_content(content)
+                design_dialect({}).validate_design(content)
                 next_revision = current_revision + 1
                 fingerprint = design_fingerprint(content)
                 cursor.execute(
@@ -384,7 +378,7 @@ class PostgresDesignRepository:
                     WHERE owner_id = %s AND workspace_id = %s
                     """,
                     (
-                        next_revision, self._content_json(content), fingerprint,
+                        next_revision, canonical_content(content), fingerprint,
                         owner_id, workspace_id,
                     ),
                 )
@@ -526,7 +520,7 @@ class PostgresDesignRepository:
             """,
             (
                 workspace_id, owner_id, int(design_row["revision"]),
-                self._content_json(content), fingerprint,
+                canonical_content(content), fingerprint,
             ),
         )
         entry_id = int(cursor.fetchone()["id"])
@@ -761,15 +755,6 @@ class PostgresDesignRepository:
         )
 
     @staticmethod
-    def _content_json(content: SchemiiDesignContent) -> str:
-        return json.dumps(
-            authored_content_document(content),
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
-
-    @staticmethod
     def _layout_json(content: SchemiiDesignLayoutContent) -> str:
         return json.dumps(
             content.model_dump(mode="json")["objects"],
@@ -792,7 +777,7 @@ class PostgresDesignRepository:
         try:
             yield connection
             connection.commit()
-        except DesignRepositoryError:
+        except (DesignRepositoryError, DesignValidationError):
             connection.rollback()
             raise
         except Exception as error:

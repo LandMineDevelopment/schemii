@@ -14,7 +14,7 @@ from starlette.background import BackgroundTasks
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from schemii.common.postgres.gateway import PostgresGateway
+from schemii.common.backends.registry import BackendRegistry
 from schemii.common.route_contexts import public_route_contexts
 from schemii.common.source_inspection import (
     SourceAnalysis,
@@ -71,7 +71,7 @@ def _implementation_kind(subject_type: type[object]) -> str:
     name = subject_type.__name__
     if "Repository" in name:
         return "repository-implementation"
-    if "Gateway" in name:
+    if issubclass(subject_type, BackendRegistry) or "Gateway" in name:
         return "gateway-implementation"
     if "Service" in name:
         return "service-implementation"
@@ -117,7 +117,6 @@ class RuntimeBindingIndex:
         self.null_fields: set[tuple[type[object], str]] = set()
         self.contracts_by_type: dict[type[object], set[type[object]]] = {}
         self.instances_by_type: dict[type[object], object] = {}
-        self.database_types: set[type[object]] = set()
         self.bindings: list[dict[str, Any]] = []
         self.truncated = False
         self._seen: set[int] = set()
@@ -159,11 +158,6 @@ class RuntimeBindingIndex:
             return
         self._seen.add(id(instance))
         self.instances_by_type.setdefault(instance_type, instance)
-        try:
-            if isinstance(instance, PostgresGateway):
-                self.database_types.add(instance_type)
-        except TypeError:
-            pass
         owner_id = self.registry.register(
             instance_type,
             kind=_implementation_kind(instance_type),
@@ -254,11 +248,11 @@ class RuntimeBindingIndex:
         owner_type = self._owner_type(inspect.unwrap(subject))
         if owner_type is None or owner_type not in self.instances_by_type:
             return None
-        if owner_type in self.database_types:
+        if issubclass(owner_type, BackendRegistry):
             return {
                 "stage": "database",
                 "role": "database-call",
-                "evidence": "installed-postgres-gateway",
+                "evidence": "installed-backend-registry",
             }
         return {
             "stage": "internals",
@@ -306,8 +300,9 @@ class RuntimeBindingIndex:
         self, node: ast.AST, *, callable_subject: object, depth: int = 0,
     ) -> tuple[type[object], ...]:
         """Follow installed receivers and simple helper returns without running code."""
-        if depth > _MAX_BINDING_DEPTH:
+        if depth > _MAX_BINDING_DEPTH or not callable(callable_subject):
             return ()
+        subject = inspect.unwrap(callable_subject)
         parts = attribute_parts(node)
         if parts and len(parts) >= 4 and parts[1:3] == ["app", "state"]:
             instance = self.application_state.get(parts[3])
@@ -326,8 +321,16 @@ class RuntimeBindingIndex:
                         return ()
                 return tuple(dict.fromkeys(type(candidate) for candidate in instances))
         if isinstance(node, ast.Name) and node.id in {"self", "cls"}:
-            owner = self._owner_type(inspect.unwrap(callable_subject))
+            owner = self._owner_type(subject)
             return (owner,) if owner is not None else ()
+        if isinstance(node, ast.Name) and node.id in self.top_level:
+            # Type-only imports can leave an installed service's annotation unresolved.
+            service = type(self.top_level[node.id])
+            declared = inspect.get_annotations(subject).get(node.id)
+            if declared == service.__name__:
+                declared = getattr(subject, "__globals__", {}).get(declared, service)
+            if declared is service:
+                return (service,)
         if isinstance(node, ast.Attribute):
             return tuple(dict.fromkeys(
                 child
@@ -336,13 +339,10 @@ class RuntimeBindingIndex:
                 )
                 for child in self.field_types.get((candidate, node.attr), ())
             ))
-        if not isinstance(node, ast.Call):
+        # Follow a module helper's return without executing it.
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
             return ()
-        # Module helpers are sufficient here; recursive/dynamic providers remain
-        # unresolved rather than being executed or guessed from method names.
-        if not isinstance(node.func, ast.Name):
-            return ()
-        provider = getattr(inspect.unwrap(callable_subject), "__globals__", {}).get(node.func.id)
+        provider = getattr(subject, "__globals__", {}).get(node.func.id)
         if provider is None or not inspect.isfunction(provider):
             return ()
         value = self._returned_expression(provider)

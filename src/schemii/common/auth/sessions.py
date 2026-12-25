@@ -1,7 +1,9 @@
 """Current session authority and narrowly scoped sign-in transactions."""
 
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 from itertools import islice
 from time import time
@@ -71,6 +73,11 @@ class WriteSession:
         self._auth = auth
         self._token_hash = _token_hash(token) if token else None
 
+    def _require_memory(self, actor: str) -> None:
+        user = _memory_user(self._auth.store, self._token_hash)
+        if not user or user["id"] != actor:
+            raise SessionEndedError()
+
     def require_on_cursor(self, cursor, actor: str, *, pin: bool) -> None:
         # The writer already holds the account and grant locks. Do not block
         # logout while the data UPDATE waits. At commit, pin the exact session
@@ -95,9 +102,7 @@ class WriteSession:
         store = auth.store
         if store.factory is None:
             with store.lock:
-                user = _memory_user(store, self._token_hash)
-                if not user or user["id"] != actor:
-                    raise SessionEndedError()
+                self._require_memory(actor)
                 rows = [
                     grant for _, grant in auth.read_snapshot().authoring_grants(actor, "schemii")
                     if is_working_id(grant["connection_id"])
@@ -122,7 +127,7 @@ class WriteSession:
             )
             if not rows:
                 raise SessionEndedError()
-        grants = {}
+        grants: dict[str, bool] = {}
         for row in rows:
             key = row["connection_id"]
             if key is not None:
@@ -130,8 +135,10 @@ class WriteSession:
         return grants
 
     @contextmanager
-    def pin_working(self, auth: "AuthService | None", cursor, binding: "TargetBinding"):
-        """Hold one edit grant and the initiating session through SQLite commit."""
+    def pin_working(
+        self, auth: "AuthService | None", cursor, binding: "TargetBinding",
+    ) -> Iterator[Callable[[], None]]:
+        """Pin grant and session. Time can still expire, so check again before commit."""
         if auth is not self._auth or auth is None or not auth.enabled:
             raise SessionEndedError()
         actor, profile = binding.actor_id, binding.identity.profile_id
@@ -141,14 +148,14 @@ class WriteSession:
             with auth.store.lock:
                 if not self.working_grants(auth, actor).get(profile):
                     raise ConnectionNotFoundError("Working copy was not found")
-                yield
+                yield partial(self._require_memory, actor)
             return
         if auth.store.factory is None or not auth.lock_authoring_grant(
             cursor, actor, profile, binding.product, row_updates=True,
         ):
             raise ConnectionNotFoundError("Working copy was not found")
         self.require_on_cursor(cursor, actor, pin=True)
-        yield
+        yield partial(self.require_on_cursor, cursor, actor, pin=False)
 
     @contextmanager
     def memory_write(self, binding: "TargetBinding"):
@@ -163,9 +170,7 @@ class WriteSession:
             grant = self._auth.connection_access(
                 actor, binding.identity.profile_id, binding.product
             )
-            user = _memory_user(store, self._token_hash)
-            if not user or user["id"] != actor:
-                raise SessionEndedError()
+            self._require_memory(actor)
             if grant is None:
                 raise ConnectionNotFoundError("Managed snapshot was not found")
             yield

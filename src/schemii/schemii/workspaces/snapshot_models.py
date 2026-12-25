@@ -12,6 +12,10 @@ from typing import Annotated
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from schemii.common.api.models import ApiModel
+from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.files import SnapshotReadError
+from schemii.common.backends.registry import dialect
+from schemii.common.backends.schema import SchemaModel
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.connections.operations import TargetBinding
 
@@ -59,16 +63,9 @@ def _schema_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def catalog_evidence(binding: TargetBinding, catalog_json: str) -> tuple[str, set[str]]:
-    """Bind a server-validated SQLiteCatalog dump, never client-supplied JSON.
-
-    Native definitions and fingerprints belong to the adapter. Only inspect the
-    envelope and positionable names here, keeping the original bytes for replay.
-    """
-    if (
-        not isinstance(catalog_json, str)
-        or len(catalog_json.encode()) > 16 * 1024 * 1024
-    ):
+def catalog_evidence(binding: TargetBinding, catalog_json: str) -> SchemaModel:
+    """Bind the saved envelope before the offline codec verifies its contents."""
+    if not isinstance(catalog_json, str) or len(catalog_json.encode()) > 16 * 1024 * 1024:
         raise ValueError("Invalid snapshot document size")
     document = json.loads(catalog_json, object_pairs_hook=_schema_fields)
     if (
@@ -78,17 +75,16 @@ def catalog_evidence(binding: TargetBinding, catalog_json: str) -> tuple[str, se
         or document["namespace"] != "main"
         or json.dumps(document["identity"], sort_keys=True)
         != json.dumps(asdict(binding.identity), sort_keys=True)
-        or not isinstance(document["fingerprint"], str)
-        or not re.fullmatch(r"[0-9a-f]{64}", document["fingerprint"])
-        or not isinstance(document["objects"], list)
     ):
         raise ValueError("Invalid snapshot document binding")
-    names = {
-        item["name"]
-        for item in document["objects"]
-        if item["kind"] in ("table", "view")
-    }
-    return document["fingerprint"], names
+    try:
+        codec = dialect(binding.identity.resource.backend, document["version"])
+        catalog = codec.load_schema(catalog_json)
+    except (BackendUnavailableError, SnapshotReadError):
+        raise ValueError("Invalid snapshot document") from None
+    if catalog.identity != binding.identity or catalog.fingerprint != document["fingerprint"]:
+        raise ValueError("Invalid snapshot catalog evidence")
+    return catalog
 
 
 class SnapshotTablePosition(ApiModel):

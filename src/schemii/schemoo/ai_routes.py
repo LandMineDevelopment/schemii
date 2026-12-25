@@ -3,6 +3,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 from schemii.common.ai.models import AiChatCancellation
+from schemii.common.connections.models import ConnectionId
 from schemii.common.metadata.models import Principal, get_current_principal
 from .routes import api_errors
 
@@ -18,7 +19,7 @@ class Preferences(BaseModel):
 
 class ChatCreate(Preferences):
     modelId: str=Field(default="", pattern=r"^(?:model_[0-9a-f]{32})?$")
-    sourceConnectionId: str | None=Field(default=None, pattern=r"^pg_[0-9a-f]{32}$")
+    sourceConnectionId: ConnectionId | None = None
     providerId: str=Field(min_length=1,max_length=128)
     aiModelId: str=Field(min_length=1,max_length=256)
 

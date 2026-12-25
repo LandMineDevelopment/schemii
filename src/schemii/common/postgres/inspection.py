@@ -6,14 +6,17 @@ import ast
 from collections.abc import Callable
 from functools import lru_cache
 import hashlib
-import importlib
+import importlib.util
 import inspect
 import re
+import sys
 from types import ModuleType
 from typing import Any
 
-from fastapi import FastAPI
-
+from schemii.common.backends.adapter import (
+    BulkSession, DatabaseAdapter, DatabaseSession, RawAccess, RetainedSession,
+)
+from schemii.common.backends.ddl import DDLSession
 from schemii.common.source_inspection import (
     SourceAnalysis,
     SourceInspectionLimits,
@@ -25,10 +28,12 @@ from schemii.common.source_inspection import (
     python_object_id,
 )
 
-from .gateway import PostgresGateway
+from .adapter import PostgresAdapter, PostgresSession
+from .admission import PostgresRuntime
+from .ddl import compiler, conversions, rebuilds, tables, type_changes
+from .gateway import PsycopgPostgresGateway
 
 
-DEVELOPER_DATABASE_PATH = "/_developer/database"
 _MAX_CALLABLES = 96
 _MAX_CALL_DEPTH = 8
 _MAX_CALLS_PER_CALLABLE = 64
@@ -37,6 +42,8 @@ _MAX_QUERY_CHARACTERS = 64_000
 _MAX_TOTAL_QUERY_CHARACTERS = 512_000
 _MAX_INLINE_STATEMENTS = 32
 _MAX_INLINE_EXPRESSION_CHARACTERS = 2_000
+_OFFLINE_PLANNERS = (compiler, conversions, rebuilds, tables, type_changes)
+_SQL_CALLS = ("execute", "_execute_rows", "_execute_statement", "_bounded_rows", "paginate")
 _SQL_MARKER = re.compile(r"/\*\s*([a-z][a-z0-9_]*)\s*\*/", re.IGNORECASE)
 _SQL_CATALOG_SOURCE = re.compile(
     r"\b(?:FROM|JOIN)\s+(pg_catalog\.[a-z_][a-z0-9_]*)",
@@ -83,32 +90,20 @@ def _return_annotation(subject: object) -> str:
     return callable_signature(subject)["returnAnnotation"]
 
 
-def _gateway_service(services: object) -> tuple[str, PostgresGateway]:
-    matches: list[tuple[str, PostgresGateway]] = []
-    for name, candidate in vars(services).items():
-        try:
-            if isinstance(candidate, PostgresGateway):
-                matches.append((name, candidate))
-        except TypeError:
-            continue
-    if len(matches) != 1:
-        raise RuntimeError("Developer database inspection requires one PostgreSQL gateway")
-    return matches[0]
-
-
-def _contract_methods() -> list[tuple[str, object]]:
-    return [
-        (name, subject)
-        for name, subject in vars(PostgresGateway).items()
-        if not name.startswith("_") and inspect.isfunction(subject)
-    ]
+def _contract_methods():
+    # The installed provider owns one adapter and one session class, with
+    # separately authorized console and migration capabilities.
+    for contract in (DatabaseAdapter, DatabaseSession, RetainedSession, RawAccess, BulkSession, DDLSession):
+        owner = PostgresAdapter if contract is DatabaseAdapter else PostgresSession
+        for name, subject in vars(contract).items():
+            if not name.startswith("_") and inspect.isfunction(subject):
+                yield name, subject, getattr(owner, name)
 
 
 def _resolve_callable(
     node: ast.AST,
     *,
     callable_subject: object,
-    gateway_type: type[object],
 ) -> tuple[object | None, str]:
     subject = inspect.unwrap(callable_subject)
     globals_by_name = getattr(subject, "__globals__", {})
@@ -118,10 +113,18 @@ def _resolve_callable(
         return None, "unresolved"
     parts = attribute_parts(node)
     if parts and len(parts) == 2 and parts[0] in {"self", "cls"}:
-        return getattr(gateway_type, parts[1], None), "runtime-binding"
+        for owner in (PostgresSession, PostgresAdapter, PsycopgPostgresGateway):
+            if hasattr(owner, parts[1]):
+                return getattr(owner, parts[1]), "runtime-binding"
+    if parts and (parts[:-1] == ["self", "_gateway"] or parts[:-1] == ["gateway"]):
+        return getattr(PsycopgPostgresGateway, parts[-1], None), "runtime-binding"
+    if parts and parts[:-1] == ["self", "_runtime"]:
+        return getattr(PostgresRuntime, parts[-1], None), "runtime-binding"
+    if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
+        if globals_by_name.get(node.value.func.id) is PsycopgPostgresGateway:
+            return getattr(PsycopgPostgresGateway, node.attr, None), "runtime-binding"
     if isinstance(node.value, ast.Name):
-        owner = globals_by_name.get(node.value.id)
-        return getattr(owner, node.attr, None), "module"
+        return getattr(globals_by_name.get(node.value.id), node.attr, None), "module"
     return None, "unresolved"
 
 
@@ -153,7 +156,7 @@ def _imported_symbol_module(
         relative = f"{'.' * node.level}{node.module or ''}"
         try:
             module_name = importlib.util.resolve_name(relative, module.__package__ or "")
-            return importlib.import_module(module_name)
+            return sys.modules.get(module_name)
         except (ImportError, ValueError):
             return None
     return None
@@ -434,15 +437,17 @@ def _sql_literal_expressions(node: ast.AST) -> list[ast.AST]:
     return [node] if _literal_sql(node).strip() else []
 
 
-def _inline_statements(subject: object, *, source_start_line: int | None) -> list[dict[str, Any]]:
-    try:
-        source = inspect.getsource(inspect.unwrap(subject))
-        tree = ast.parse(inspect.cleandoc(source))
-    except (IndentationError, OSError, SyntaxError, TypeError):
+def _inline_statements(
+    callable_id: str, tree: ast.Module | None, *, source_start_line: int | None,
+) -> list[dict[str, Any]]:
+    if tree is None:
         return []
     statements: list[dict[str, Any]] = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+        # Validation messages such as "Select one ..." are not SQL arguments.
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr not in _SQL_CALLS:
             continue
         for argument in [*node.args, *(keyword.value for keyword in node.keywords)]:
             for variant, expression_node in enumerate(_sql_literal_expressions(argument)):
@@ -453,7 +458,7 @@ def _inline_statements(subject: object, *, source_start_line: int | None) -> lis
                 expression = ast.unparse(expression_node)
                 statements.append(
                     {
-                        "id": f"inline:{python_object_id(subject)}:{node.lineno}:{node.col_offset}:{variant}",
+                        "id": f"inline:{callable_id}:{node.lineno}:{node.col_offset}:{variant}",
                         "statement": statement,
                         "expression": expression[:_MAX_INLINE_EXPRESSION_CHARACTERS],
                         "readOnly": statement in _READ_ONLY_STATEMENTS,
@@ -477,12 +482,10 @@ def _called_kind(subject: object) -> str | None:
 
 
 def build_developer_database_document(
-    application: FastAPI, *, analysis: SourceAnalysis | None = None,
+    application: object, *, analysis: SourceAnalysis | None = None,
 ) -> dict[str, Any]:
     """Describe the installed PostgreSQL contract and implementation from source."""
 
-    service_name, gateway = _gateway_service(application.state.services)
-    gateway_type = type(gateway)
     registry = SourceRegistry(
         SourceInspectionLimits(
             object_limit=240,
@@ -492,13 +495,12 @@ def build_developer_database_document(
         analysis=analysis,
     )
     query_registry = _QueryRegistry()
-    contract_id = registry.register(PostgresGateway, kind="gateway-contract")
-    implementation_id = registry.register(gateway_type, kind="gateway-implementation")
+    contract_id = registry.register(DatabaseAdapter, kind="gateway-contract")
+    implementation_id = registry.register(PostgresAdapter, kind="gateway-implementation")
     operations: list[dict[str, Any]] = []
     queued: list[tuple[object, int]] = []
 
-    for name, contract_method in _contract_methods():
-        implementation = getattr(gateway_type, name, None)
+    for name, contract_method, implementation in _contract_methods():
         if implementation is None or not is_first_party(implementation):
             continue
         contract_method_id = registry.register(contract_method, kind="gateway-contract")
@@ -547,7 +549,6 @@ def build_developer_database_document(
             called, resolution = _resolve_callable(
                 node,
                 callable_subject=callable_subject,
-                gateway_type=gateway_type,
             )
             if called is not None and is_first_party(called):
                 resolved[python_object_id(called)] = called
@@ -576,6 +577,14 @@ def build_developer_database_document(
             if called is None:
                 continue
             if inspect.isfunction(called) or inspect.ismethod(called):
+                # Show compiler source at the planning boundary. Recurse through
+                # the live checks, execution and recovery that touch the target.
+                if (
+                    callable_subject is PostgresSession.plan_ddl
+                    and inspect.getmodule(called) in _OFFLINE_PLANNERS
+                ):
+                    call["sourceOnly"] = True
+                    continue
                 queued.append((called, depth + 1))
         record = {
             "objectId": registered_id,
@@ -589,7 +598,7 @@ def build_developer_database_document(
                 )
             ),
             "inlineStatements": _inline_statements(
-                callable_subject,
+                registered_id, registry.source_tree(callable_subject),
                 source_start_line=metadata["location"]["sourceStartLine"],
             ),
             "truncated": {"calls": calls_truncated},
@@ -639,7 +648,7 @@ def build_developer_database_document(
             "generation": "application-startup",
             "callGraph": "recursive-first-party-calls",
             "queryDiscovery": "referenced-static-query-constants",
-            "serviceBinding": "runtime-protocol-match",
+            "serviceBinding": "registered-provider",
             "callableLimit": _MAX_CALLABLES,
             "callDepthLimit": _MAX_CALL_DEPTH,
             "callLimitPerCallable": _MAX_CALLS_PER_CALLABLE,
@@ -658,7 +667,7 @@ def build_developer_database_document(
             "syntaxHighlighting": "python-tokenize",
         },
         "gateway": {
-            "serviceName": service_name,
+            "serviceName": "backends",
             "contractObjectId": contract_id,
             "implementationObjectId": implementation_id,
         },
@@ -668,13 +677,3 @@ def build_developer_database_document(
         "inlineStatements": all_inline_statements,
         "objects": registry.objects,
     }
-
-
-def install_developer_database_inspection(application: FastAPI) -> None:
-    """Derive and install one hidden database document for this app run."""
-
-    document = build_developer_database_document(application)
-
-    @application.get(DEVELOPER_DATABASE_PATH, include_in_schema=False)
-    def developer_database() -> dict[str, Any]:
-        return document
