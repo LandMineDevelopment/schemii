@@ -110,3 +110,56 @@ export function createWorkspaceStateCommitter({ state, projectDesign, notify = (
     return transition;
   };
 }
+
+// Display the stable reference only where a name alone would be ambiguous.
+export function sourceLabels(items) {
+  const names = new Map();
+  for (const { name } of items) names.set(name, (names.get(name) || 0) + 1);
+  return item => names.get(item.name) > 1 ? `${item.name} · ${item.connectionId ?? item.id}` : item.name;
+}
+
+const revision = value => Number.isSafeInteger(value) && value > 0;
+const identifier = value => typeof value === "string" && /^[a-zA-Z0-9_-]+$/.test(value);
+
+function validSource({ mode, generation }) {
+  if (mode === "read_write") return generation === null;
+  return mode === "read_only" && typeof generation === "string"
+    && /^[1-9]\d{0,18}$/.test(generation) && BigInt(generation) < 2n ** 63n;
+}
+
+export function grantedDiagram(workspace) {
+  return workspace?.access === "granted" && identifier(workspace.id) && revision(workspace.revision)
+    && identifier(workspace.connectionId) && revision(workspace.connectionRevision)
+    && validSource(workspace) && typeof workspace.fingerprint === "string" && workspace.fingerprint.length > 0;
+}
+
+export function matchesDiagram(saved, selected) {
+  return grantedDiagram(saved) && saved.id === selected.id && saved.fingerprint === selected.fingerprint
+    && saved.connectionId === selected.connectionId && saved.connectionRevision === selected.connectionRevision
+    && saved.mode === selected.mode && saved.generation === selected.generation;
+}
+
+export function validDiagram(view) {
+  return grantedDiagram(view?.workspace) && view.catalog?.version === 1 && view.catalog.namespace === "main"
+    && view.catalog.fingerprint === view.workspace.fingerprint && Array.isArray(view.catalog.objects)
+    && Array.isArray(view.tables);
+}
+
+export function diagramInventory(index) {
+  const profiles = index.profiles.filter(profile =>
+    identifier(profile.id) && revision(profile.revision) && validSource(profile));
+  const workspaces = [];
+  for (const workspace of index.workspaces) {
+    if (grantedDiagram(workspace)) workspaces.push(workspace);
+    else if (workspace.access === "revoked" && identifier(workspace.id) && revision(workspace.revision)) {
+      workspaces.push({ id: workspace.id, revision: workspace.revision, access: "revoked" });
+    }
+  }
+  const notice = index.discoveryFailed ? "Live sources unavailable. Reload to try again. Saved diagrams are still available." : "";
+  return { profiles, workspaces, notice };
+}
+
+export function linkedProfile(index, saved) {
+  return index.profiles.find(profile => profile.id === saved.connectionId && profile.mode === saved.mode
+    && profile.revision === saved.connectionRevision && profile.generation === saved.generation);
+}

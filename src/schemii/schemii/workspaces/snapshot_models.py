@@ -28,7 +28,7 @@ SnapshotAuthorizer = Callable[[TargetBinding], None]
 _MAX_LAYOUT_BYTES = 4 * 1024 * 1024
 
 
-def valid_snapshot_binding(owner_id: str, binding: TargetBinding) -> bool:
+def valid_diagram_binding(owner_id: str, binding: TargetBinding) -> bool:
     identity = binding.identity
     resource = identity.resource
     return (
@@ -36,19 +36,34 @@ def valid_snapshot_binding(owner_id: str, binding: TargetBinding) -> bool:
         and binding.actor_id == owner_id
         and binding.product == "schemii"
         and identity.owner_id == SCHEMII_CONNECTION_OWNER_ID
-        and identity.role == "read_only"
         and isinstance(identity.profile_id, str)
-        and re.fullmatch(r"sqlite_[0-9a-f]{32}", identity.profile_id) is not None
         and type(identity.revision) is int
         and 1 <= identity.revision <= 2**31 - 1
         and resource.backend == "sqlite"
-        and type(resource.generation) is int
-        and 1 <= resource.generation <= 2**63 - 1
         and isinstance(resource.parts, tuple)
         and len(resource.parts) == 1
         and isinstance(resource.parts[0], str)
-        and re.fullmatch(r"snapshot_[0-9a-f]{32}", resource.parts[0]) is not None
+        and (
+            (
+                identity.role == "read_only"
+                and re.fullmatch(r"sqlite_[0-9a-f]{32}", identity.profile_id) is not None
+                and re.fullmatch(r"snapshot_[0-9a-f]{32}", resource.parts[0]) is not None
+                and type(resource.generation) is int
+                and 1 <= resource.generation <= 2**63 - 1
+            )
+            or (
+                identity.role == "working"
+                and re.fullmatch(r"work_[0-9a-f]{32}", identity.profile_id) is not None
+                and re.fullmatch(r"writable_[0-9a-f]{32}", resource.parts[0]) is not None
+                and resource.generation is None
+            )
+        )
     )
+
+
+def valid_snapshot_binding(owner_id: str, binding: TargetBinding) -> bool:
+    """The snapshot console accepts immutable generations only."""
+    return binding.identity.role == "read_only" and valid_diagram_binding(owner_id, binding)
 
 
 def _schema_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:

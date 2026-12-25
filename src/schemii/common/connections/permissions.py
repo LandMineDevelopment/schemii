@@ -1,0 +1,413 @@
+"""Product-scoped connection discovery, authorization and delivery checks."""
+
+from __future__ import annotations
+
+import builtins
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
+from typing import TYPE_CHECKING, Any
+
+from schemii.common.auth.sessions import WriteSession
+from schemii.common.backends import BackendUnavailableError, TargetOperation
+from schemii.common.backends.budgets import ReadBudget, ReadCancellation
+from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
+
+from .access import Decision, check_admission, open_operation
+from .models import (
+    SCHEMII_CONNECTION_OWNER_ID,
+    ConnectionDescription,
+    ConnectionProfile,
+    ConnectionResponse,
+    PostgresConnectionProfile,
+    is_file_id,
+    is_working_id,
+)
+from .operations import (
+    AuthorizedTarget,
+    TargetBinding,
+    TargetChangedError,
+    TargetPermissions,
+    file_permitted,
+    product_permitted,
+    require_operation,
+    required_grants,
+    supported_operation,
+)
+from .policy import ConnectionTargetForbiddenError
+from .snapshots import timed_lock
+from .store import ConnectionMutationGuardRegistrar, ConnectionNotFoundError, ConnectionRepository
+
+if TYPE_CHECKING:
+    from .service import ConnectionMetadataSnapshot, ConnectionService, LockedConnection
+
+
+def _missing() -> ConnectionNotFoundError:
+    return ConnectionNotFoundError("Connection was not found")
+
+
+class ProductConnectionAccess:
+    """Keep the actor's product rights separate from the target's storage owner."""
+
+    def __init__(self, connections: ConnectionService, product: str) -> None:
+        self._connections = connections
+        self.product = product
+        access = f"{product}:access"
+        self._capabilities = (access, "schemer:author") if product == "schemer" else (access,)
+
+    @property
+    def requires_account(self) -> bool:
+        auth = self._connections._auth
+        return auth is not None and auth.enabled
+
+    def _authorize(
+        self, actor: str, profile: ConnectionProfile, *, required: tuple[str, ...] = (),
+        role_id: str | None = None, locked: LockedConnection | None = None,
+        session: WriteSession | None = None,
+    ) -> TargetPermissions:
+        """Read a fresh grant after profile lookup, on the caller's cursor when locked."""
+        cursor = locked.cursor if locked is not None else None
+        auth = self._connections._auth
+        key = profile.id
+        if self.product == "admin":
+            self._connections._require_admin(actor, cursor=cursor)
+            if profile.owner_id != SCHEMII_CONNECTION_OWNER_ID:
+                raise _missing()
+            return TargetPermissions()
+        if profile.ownership == "user":
+            if profile.owner_id != actor or (auth is not None and auth.enabled and not (
+                auth.has_capabilities(actor, self._capabilities) if cursor is None
+                else auth.lock_capability(cursor, actor, *self._capabilities)
+            )):
+                raise _missing()
+            return TargetPermissions()
+        if (
+            auth is None or not auth.enabled or profile.owner_id != SCHEMII_CONNECTION_OWNER_ID
+            or actor == profile.owner_id
+        ):
+            raise _missing()
+        if session is not None:
+            grant = session.connection_access(
+                auth, actor, key, self.product, required=required, role_id=role_id, cursor=cursor,
+            )
+        elif cursor is not None:
+            grant = auth.lock_authoring_grant(
+                cursor, actor, key, self.product, required=required, role_id=role_id,
+            )
+        else:
+            grant = auth.connection_access(actor, key, self.product, required=required, role_id=role_id)
+        if not grant or grant["owner_id"] != profile.owner_id or grant["connection_id"] != key:
+            raise _missing()
+        return TargetPermissions.from_grant(key, grant) if is_file_id(key) else TargetPermissions()
+
+    def get(self, actor_id: str, connection_id: str) -> ConnectionProfile:
+        if self.product == "admin":
+            self._connections._require_admin(actor_id)
+        elif not is_file_id(connection_id):
+            try:
+                profile = self._connections.get(actor_id, connection_id)
+            except ConnectionNotFoundError:
+                if not self.requires_account:
+                    raise
+            else:
+                if profile.ownership != "user":
+                    raise _missing()
+                profile = profile.model_copy(update={"owner_id": actor_id})
+                self._authorize(actor_id, profile)
+                return profile
+        profile = self._connections.get(SCHEMII_CONNECTION_OWNER_ID, connection_id)
+        self._authorize(actor_id, profile)
+        return profile
+
+    def saved_binding(self, actor_id: str, profile: ConnectionProfile) -> TargetBinding:
+        """Comparison evidence only, including after retirement or disabling a mount."""
+        return TargetBinding(actor_id, self.product, self._connections.backends.saved_identity(profile))
+
+    def guard_file_reference(
+        self, binding: TargetBinding, budget: ReadBudget,
+    ) -> AbstractContextManager[None]:
+        """Serialize publication with deletion, after inspection and before the workspace lock."""
+        owner, key = binding.identity.owner_id, binding.identity.profile_id
+        if binding.product != self.product or owner != SCHEMII_CONNECTION_OWNER_ID or not is_file_id(key):
+            raise TargetChangedError()
+        # Durable writers pin the profile in their own transaction. Immutable
+        # file operations already hold this gate for their entire lifetime.
+        if not is_working_id(key) or isinstance(self._connections._repository, ConnectionMutationGuardRegistrar):
+            return nullcontext()
+        return timed_lock(self._connections._lock_for(owner, key).lock, budget, wait=0)
+
+    def workspace_profile(
+        self, actor_id: str, connection_id: str, *, expected: TargetBinding | None = None,
+    ) -> tuple[TargetBinding, str]:
+        if self.product != "schemii" or not is_file_id(connection_id):
+            raise _missing()
+        profile = self.get(actor_id, connection_id)
+        binding = self.saved_binding(actor_id, profile)
+        if expected is not None:
+            expected.require_current(binding)
+        return binding, profile.name
+
+    def _decide(
+        self, actor: str, key: str, operations: tuple[TargetOperation, ...], *,
+        expected: TargetBinding | None, expected_revision: int | None,
+        expected_permissions: TargetPermissions | None, write_session: WriteSession | None,
+        check_access: Callable[[], None] | None = None, locked: LockedConnection | None = None,
+        require_schema: bool = False, outcome: bool = False,
+    ) -> Decision:
+        if check_access is not None:
+            check_access()
+        if require_schema and (
+            self.product != "schemii" or not is_working_id(key)
+            or operations[0] is not TargetOperation.INSPECT_CATALOG
+        ):
+            raise _missing()
+        files = is_file_id(key)
+        target = None
+        if locked is not None:
+            profile = locked.profile
+            if not isinstance(profile, ConnectionProfile) or profile.id != key:
+                raise _missing()
+        elif files:
+            # Release the metadata checkout before any storage admission or I/O.
+            target = self._connections._repository.resolve_file(key)
+            if target.id != key:
+                raise TargetChangedError()
+            profile = target.public_profile()
+        else:
+            profile = self.get(actor, key)
+
+        registry = self._connections.backends
+        provider = registry.saved_registration(profile)
+        permissions = TargetPermissions()
+        required: tuple[str, ...] = ()
+        if files or locked is not None:
+            session = None
+            if self.product == "schemii" and is_working_id(key):
+                if type(write_session) is not WriteSession:
+                    raise _missing()
+                session = write_session
+            # Unsupported methods have no grant to select. Check basic visibility
+            # first, then report the provider refusal without leaking other targets.
+            if files and all(
+                supported_operation(self.product, item, provider.operations, managed=True)
+                and product_permitted(self.product, item, managed=True) for item in operations
+            ):
+                required = required_grants(self.product, operations, require_schema=require_schema)
+            permissions = self._authorize(
+                actor, profile, required=required, session=session, locked=locked,
+                role_id=expected_permissions.role_id if expected_permissions else None,
+            )
+        if not outcome:
+            if target is not None:
+                registry.for_target(target)
+            else:
+                registry.for_profile(profile)
+        for operation in operations:
+            require_operation(
+                self.product, operation, provider.operations, managed=profile.ownership == "schemii",
+            )
+        if files and not file_permitted(
+            self.product, key, operations, permissions, require_schema=require_schema,
+        ):
+            raise _missing()
+        if isinstance(profile, PostgresConnectionProfile):
+            self._connections._target_policy.validate(profile)
+        if expected_revision is not None and (
+            type(expected_revision) is not int or profile.revision != expected_revision
+        ):
+            raise TargetChangedError()
+        binding = TargetBinding(actor, self.product, provider.identity_for(profile))
+        if expected is not None:
+            expected.require_current(binding)
+        if expected_permissions is not None and expected_permissions != permissions:
+            raise _missing()
+        return Decision(binding, permissions, target, required)
+
+    def check_operation(
+        self, actor_id: str, connection_id: str, operation: TargetOperation,
+        *, expected: TargetBinding | None = None, locked: LockedConnection | None = None,
+        write_session: WriteSession | None = None, expected_revision: int | None = None,
+        expected_permissions: TargetPermissions | None = None,
+        deadline: float | None = None, cancel: ReadCancellation | None = None,
+        check_access: Callable[[], None] | None = None, also: tuple[TargetOperation, ...] = (),
+        require_schema: bool = False,
+    ) -> TargetBinding:
+        """Locked checks use only the already locked profile and the writer's cursor."""
+        def decide(permissions: TargetPermissions | None = expected_permissions) -> Decision:
+            return self._decide(
+                actor_id, connection_id, (operation, *also), expected=expected, locked=locked,
+                expected_revision=expected_revision, expected_permissions=permissions,
+                write_session=write_session, check_access=check_access, require_schema=require_schema,
+            )
+
+        if not is_file_id(connection_id):
+            check_admission(deadline, cancel)
+            selected = decide()
+            check_admission(deadline, cancel)
+            return selected.binding
+        budget = ReadBudget.start(deadline, cancel)
+        selected = decide()
+        budget.check()
+        if selected.file is not None:
+            files = self._connections.backends.for_target(selected.file).files
+            if files is None:
+                raise BackendUnavailableError()
+            files.validate(selected.file, actor_id, budget)
+            selected.require_current(decide(selected.permissions))
+            budget.check()
+        return selected.binding
+
+    def check_outcome(
+        self, actor_id: str, connection_id: str, *,
+        write_session: WriteSession, expected_revision: int,
+        expected: TargetBinding | None = None,
+        deadline: float | None = None, cancel: ReadCancellation | None = None,
+    ) -> TargetBinding:
+        """Authorize a saved UPDATE receipt even if the working mount is offline."""
+        budget = ReadBudget.start(deadline, cancel)
+        if self.product != "schemii" or not is_working_id(connection_id):
+            raise _missing()
+        selected = self._decide(
+            actor_id, connection_id, (TargetOperation.UPDATE_ROW,), expected=expected,
+            expected_revision=expected_revision, expected_permissions=None,
+            write_session=write_session, outcome=True,
+        )
+        budget.check()
+        return selected.binding
+
+    def use_operation(
+        self, actor_id: str, connection_id: str, operation: TargetOperation,
+        *, expected: TargetBinding | None = None,
+        write_session: WriteSession | None = None, expected_revision: int | None = None,
+        expected_permissions: TargetPermissions | None = None,
+        deadline: float | None = None, cancel: ReadCancellation | None = None,
+        check_access: Callable[[], None] | None = None, also: tuple[TargetOperation, ...] = (),
+        require_schema: bool = False,
+    ) -> AbstractContextManager[AuthorizedTarget]:
+        """Bind the initiating actor, operation, approvals, profile and session."""
+        def decide(
+            permissions: TargetPermissions | None, additional: tuple[TargetOperation, ...] = (),
+        ) -> Decision:
+            return self._decide(
+                actor_id, connection_id, (operation, *also, *additional), expected=expected,
+                expected_revision=expected_revision, expected_permissions=permissions or expected_permissions,
+                write_session=write_session, check_access=check_access, require_schema=require_schema,
+            )
+
+        if is_file_id(connection_id):
+            budget = ReadBudget.start(deadline, cancel)
+            deadline, cancel = budget.deadline, budget.cancel
+        else:
+            check_admission(deadline, cancel)
+        return open_operation(
+            self._connections, operation, decide, write_session=write_session,
+            check_operation=lambda required, rights: decide(rights, (required,)).binding,
+            deadline=deadline, cancel=cancel,
+        )
+
+    def _inventory(
+        self, actor: str, auth: Any, metadata: ConnectionRepository | ConnectionMetadataSnapshot,
+        *, include_disabled: bool,
+    ) -> dict[str, tuple[ConnectionProfile, list[TargetPermissions]]]:
+        grants: dict[str, list[TargetPermissions]] = {}
+        if self.product == "admin":
+            self._connections._require_admin(actor)
+            rows = self._connections._repository.list_for_owners((SCHEMII_CONNECTION_OWNER_ID,))
+            self._connections._require_admin(actor)
+        else:
+            active = auth is not None and auth.enabled
+            ids = auth.authorized_connection_ids(actor, self.product) if active else set()
+            rows = metadata.list_for_picker(actor, ids)
+            if active:
+                # A revoked grant must not survive waiting for profile metadata.
+                if not auth.has_capabilities(actor, self._capabilities):
+                    raise _missing()
+                for _, grant in auth.authoring_grants(actor, self.product):
+                    key = grant["connection_id"]
+                    grants.setdefault(key, []).append(TargetPermissions.from_grant(key, grant))
+        profiles: dict[str, tuple[ConnectionProfile, list[TargetPermissions]]] = {}
+        registry = self._connections.backends
+        for profile in rows:
+            if not include_disabled and not registry.enabled(type(profile), backend=profile.backend):
+                continue
+            registry.saved_registration(profile)
+            key = profile.id
+            if profile.ownership == "user" and profile.owner_id in (None, actor) and self.product != "admin":
+                profiles[key] = profile.model_copy(update={"owner_id": actor}), [TargetPermissions()]
+            elif profile.ownership == "schemii" and profile.owner_id == SCHEMII_CONNECTION_OWNER_ID:
+                if self.product == "admin":
+                    profiles[key] = profile, [TargetPermissions()]
+                elif key in grants:
+                    profiles.setdefault(key, (profile, grants[key]))
+        return dict(sorted(profiles.items(), key=lambda item: (item[1][0].name.casefold(), item[0])))
+
+    def list(self, actor_id: str, *, include_disabled: bool = False) -> list[ConnectionProfile]:
+        """Granted metadata only. Discovery separately verifies live availability."""
+        inventory = self._inventory(
+            actor_id, self._connections._auth, self._connections._repository,
+            include_disabled=include_disabled,
+        )
+        return [profile for profile, _ in inventory.values()]
+
+    def list_from_snapshot(
+        self, actor_id: str, authority: Any, metadata: ConnectionMetadataSnapshot,
+    ) -> builtins.list[ConnectionProfile]:
+        inventory = self._inventory(actor_id, authority, metadata, include_disabled=False)
+        return [profile for profile, _ in inventory.values()]
+
+    def _available(self, actor: str, profile: ConnectionProfile, budget: ReadBudget) -> bool:
+        budget.check()
+        try:
+            provider = self._connections.backends.for_profile(profile)
+            if isinstance(profile, PostgresConnectionProfile):
+                self._connections._target_policy.validate(profile)
+            else:
+                target = self._connections._repository.resolve_file(profile.id)
+                if target.public_profile() != profile or provider.files is None:
+                    return False
+                self._connections.backends.for_target(target)
+                provider.files.validate(target, actor, budget)
+            return True
+        except (
+            BackendUnavailableError, ConnectionTargetForbiddenError, ConnectionNotFoundError,
+            SnapshotError, SnapshotReadError, WorkingError,
+        ):
+            budget.check()
+            return False
+
+    def describe(
+        self, actor_id: str, *, deadline: float | None = None, cancel: ReadCancellation | None = None,
+    ) -> builtins.list[ConnectionDescription]:
+        """Probe only visible files, then fence delivery against fresh grants and metadata."""
+        budget = ReadBudget.start(deadline, cancel)
+        profiles = self.list(actor_id, include_disabled=True)
+        available = {profile.id: profile for profile in profiles if self._available(actor_id, profile, budget)}
+        current = self._inventory(
+            actor_id, self._connections._auth, self._connections._repository, include_disabled=True,
+        )
+        descriptions = []
+        for profile, grants in current.values():
+            if not isinstance(profile, ConnectionResponse):
+                raise BackendUnavailableError()
+            provider = self._connections.backends.saved_registration(profile)
+            key = profile.id
+            live = available.get(key) == profile
+            actions = tuple(
+                op for op in TargetOperation if live
+                and supported_operation(self.product, op, provider.operations, managed=profile.ownership == "schemii")
+                and product_permitted(self.product, op, managed=profile.ownership == "schemii")
+                and (not is_file_id(key) or any(
+                    file_permitted(self.product, key, (op,), grant) for grant in grants
+                ))
+            )
+            working = self.product == "schemii" and is_working_id(key)
+            descriptions.append(ConnectionDescription(
+                profile=profile, namespace=provider.namespace,
+                mode=provider.mode, available=live, actions=actions,
+                can_review=working and TargetOperation.INSPECT_CATALOG in actions
+                and any(file_permitted(self.product, key, (TargetOperation.INSPECT_CATALOG,), grant,
+                                       require_schema=True) for grant in grants),
+                can_check_outcome=working and TargetOperation.UPDATE_ROW in provider.operations
+                and any(file_permitted(self.product, key, (TargetOperation.UPDATE_ROW,), grant) for grant in grants),
+            ))
+        budget.check()
+        return descriptions

@@ -21,15 +21,16 @@ from starlette.types import Message, Receive, Scope, Send
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
 from schemii.common.auth.service import COOKIE
-from schemii.common.auth.sessions import SessionEndedError, WriteSession
+from schemii.common.auth.sessions import SessionEndedError
+from schemii.common.backends import BackendUnavailableError
 from schemii.common.backends.budgets import ReadBudget
 from schemii.common.backends.design import (
     DefinitionDesign,
     DefinitionEdit,
     DefinitionError,
 )
-from schemii.common.backends.files import MAX_ROWS, SnapshotReadError
-from schemii.common.connections.file_http import snapshot_problem
+from schemii.common.backends.files import MAX_ROWS, SnapshotReadError, WorkingError
+from schemii.common.connections.file_http import snapshot_problem, working_problem
 from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.store import ConnectionNotFoundError
@@ -40,7 +41,7 @@ from schemii.schemii.workspaces.snapshot_design import SnapshotDesignState
 from schemii.schemii.workspaces.snapshot_models import (
     SnapshotWorkspace,
     SnapshotWorkspaceSummary,
-    valid_snapshot_binding,
+    valid_diagram_binding,
 )
 from schemii.schemii.workspaces.snapshot_service import (
     Revision,
@@ -108,6 +109,7 @@ class DefinitionView(ApiModel):
 class DesignDelivery:
     expected: SnapshotWorkspaceSummary = field(repr=False)
     body: str = field(repr=False)
+    review: bool = False
 
 
 def design_view(
@@ -149,13 +151,19 @@ class RevisionGuard:
     workspace_id: str
     session: Callable[[], None] = field(repr=False)
     budget: ReadBudget
-    writer_session: WriteSession = field(repr=False)
 
     def _authorize(self, binding: TargetBinding) -> None:
         self.budget.check()
         self.workspaces.authorize(binding)
         self.session()
         self.budget.check()
+
+    def confirm_delivery(self, result: DesignDelivery) -> None:
+        if result.review:
+            with self.workspaces.review_source(result.expected, self.budget):
+                self.confirm(result.expected)
+        else:
+            self.confirm(result.expected)
 
     def confirm(self, expected: SnapshotWorkspaceSummary) -> None:
         """Check the owner, original grant and shared revision after each wait."""
@@ -187,7 +195,7 @@ class RevisionGuard:
             check=self.budget.check,
         )
         saved = state.workspace
-        if saved.id != self.workspace_id or not valid_snapshot_binding(
+        if saved.id != self.workspace_id or not valid_diagram_binding(
             self.workspaces.actor, saved.binding
         ):
             raise WorkspaceNotFoundError("Snapshot workspace was not found")
@@ -222,7 +230,7 @@ class RevisionGuard:
             binding=saved.binding,
             source_fingerprint=saved.fingerprint,
             design_json=encoded,
-            session=self.writer_session,
+            session=self.workspaces.session,
             authorize=self._authorize,
             check=self.budget.check,
         )
@@ -332,7 +340,6 @@ def _guard(
         workspace_id,
         session,
         request.state.design_budget,
-        writer_session=WriteSession(auth, token),
     )
 
 
@@ -356,6 +363,10 @@ def _errors() -> Iterator[None]:
         ) from None
     except WorkspaceConflictError as error:
         raise _workspace_conflict(error) from None
+    except WorkingError as error:
+        raise working_problem(error) from None
+    except BackendUnavailableError as error:
+        raise ApiProblem(503, error.code, str(error)) from None
     except SnapshotReadError as error:
         raise snapshot_problem(error) from None
     except DefinitionError as error:
@@ -436,7 +447,7 @@ class DesignResponse(Response):
             nonlocal worker, started
             # Awaiting the worker and sending headers can both outlive a grant.
             worker = asyncio.create_task(
-                anyio.to_thread.run_sync(self.guard.confirm, result.expected)
+                anyio.to_thread.run_sync(self.guard.confirm_delivery, result)
             )
             await asyncio.shield(worker)
             budget.check()

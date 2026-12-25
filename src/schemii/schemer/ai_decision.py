@@ -22,7 +22,6 @@ def report_target(bundle, *, expected=None):
     # The dashboard's role and effective viewer profile are authoritative.
     # Going through product authoring access here would lose that distinction.
     owner, services = bundle.owner, bundle.services
-    root = bundle.request.app.state.services.connections
     with discovery_errors():
         try:
             model = services.models.get(owner, bundle.dashboard.model_id)
@@ -39,11 +38,9 @@ def report_target(bundle, *, expected=None):
             raise TargetChangedError()
         if expected is None:
             bundle.model_revision = model.revision
-        binding = root.check_profile_operation(
-            owner, "schemer", profile, TargetOperation.AI_READ, expected=expected
-        )
-        return root.check_profile_operation(
-            owner, "schemer", profile, TargetOperation.REPORT_READ, expected=binding
+        # Report access checks REPORT_READ and the extra AI right together.
+        return bundle.access.check_operation(
+            owner, profile.id, TargetOperation.AI_READ, expected=expected
         )
 
 
@@ -122,14 +119,11 @@ def _matches_report(connections, owner, dashboard_revision, version, current):
     target = version.target
     try:
         with discovery_errors():
-            for operation in (TargetOperation.AI_READ, TargetOperation.REPORT_READ):
-                connections.check_profile_operation(
-                    owner,
-                    "schemer",
-                    current["profile"],
-                    operation,
-                    expected=target.binding,
-                )
+            connections.check_profile_operation(
+                owner, "schemer", current["profile"], TargetOperation.AI_READ,
+                also=(TargetOperation.REPORT_READ,), expected=target.binding,
+                grant=current["source_grant"], report_only=bool(target.grant),
+            )
             source = connections.target_identity(current["source"])
     except ApiProblem:
         return False
@@ -166,6 +160,8 @@ def _current_reports(request, owner, versions, required, *, cursor=None):
             resources[key]["profile"],
             version.target.binding,
             required.get(key, ()),
+            grant=resources[key]["source_grant"],
+            report_only=bool(version.target.grant),
         )
         for key, (revision, version) in versions.items()
         if _matches_report(

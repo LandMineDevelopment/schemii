@@ -19,7 +19,6 @@ from .models import (
     ConnectionProfile,
     FileProfile,
     ManagedFileMetadata,
-    ManagedFileProfile,
     ManagedMetadata,
     ManagedProfile,
     ManagedSnapshotMetadata,
@@ -33,6 +32,7 @@ from .models import (
     ResolvedManagedSnapshot,
     ResolvedPostgresConnection,
     ResolvedWorkingCopy,
+    is_file_id,
     ownership_for_owner,
 )
 
@@ -221,10 +221,7 @@ class InMemoryConnectionRepository:
             selected.extend(
                 pool[key].profile.model_copy(deep=True) for key in managed_ids if key in pool
             )
-            selected.extend(
-                item.public_profile() for key, item in self._files.items()
-                if key in managed_ids and isinstance(item, ResolvedManagedFile)
-            )
+            selected.extend(item.public_profile() for key, item in self._files.items() if key in managed_ids)
             return selected
 
     def list_for_owners(self, owner_ids: tuple[str, ...]) -> builtins.list[ConnectionProfile]:
@@ -234,16 +231,13 @@ class InMemoryConnectionRepository:
                         for owner_id in dict.fromkeys(owner_ids)
                         for record in self._records.get(owner_id, {}).values()]
             if SCHEMII_CONNECTION_OWNER_ID in owner_ids:
-                profiles.extend(self.list_files(ManagedFileProfile))
+                profiles.extend(item.public_profile() for item in self._files.values())
         return sorted(profiles, key=lambda profile: (profile.owner_id or '', profile.name.casefold(), profile.id))
 
     def get(self, owner_id: str, connection_id: str) -> ConnectionProfile:
         with self._lock:
-            if owner_id == SCHEMII_CONNECTION_OWNER_ID and connection_id.startswith("file_"):
-                target = self.resolve_file(connection_id)
-                if type(target) is not ResolvedManagedFile:
-                    raise ConnectionStorageUnavailableError("Saved file metadata is invalid")
-                return target.public_profile()
+            if owner_id == SCHEMII_CONNECTION_OWNER_ID and is_file_id(connection_id):
+                return self.resolve_file(connection_id).public_profile()
             return self._record(owner_id, connection_id).profile.model_copy(deep=True)
 
     def _check_capacity(self, owner_id: str) -> None:

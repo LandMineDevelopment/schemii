@@ -1,4 +1,4 @@
-"""Managed file registrations and saved snapshot workspace visibility."""
+"""Managed file registration and removal."""
 
 from __future__ import annotations
 
@@ -11,16 +11,14 @@ from typing import TYPE_CHECKING, Any
 
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
-from schemii.common.backends.files import SnapshotError, SnapshotInfo, SnapshotReadError
+from schemii.common.backends.files import SnapshotReadError
 from schemii.common.backends.registry import BackendRegistry
 
 from .models import (
     SCHEMII_CONNECTION_OWNER_ID,
     ManagedMetadata,
     ManagedProfile,
-    ManagedSnapshotProfile,
 )
-from .operations import TargetBinding, TargetChangedError
 from .store import (
     ConnectionConflictError,
     ConnectionNotFoundError,
@@ -30,10 +28,6 @@ from .store import (
 
 if TYPE_CHECKING:
     from schemii.common.auth.service import AuthService
-
-
-def is_snapshot_id(connection_id: str) -> bool:
-    return connection_id.startswith("sqlite_")
 
 
 @contextmanager
@@ -161,71 +155,3 @@ class ManagedFileService:
             return self.repository.create_file(
                 metadata, sha256=result.sha256, check=budget.check, authorize=authorize,
             )
-
-
-class ManagedSnapshotService(ManagedFileService):
-    def list_granted(
-        self, actor_id: str, *,
-        deadline: float | None = None, cancel: ReadCancellation | None = None,
-    ) -> list[ManagedSnapshotProfile]:
-        """Granted metadata only. An inventory item never authorizes execution."""
-        budget = ReadBudget.start(deadline, cancel)
-        auth = self.authority()
-        if auth is None or not auth.enabled or not self.backends.enabled(self.profile_type):
-            return []
-        profiles = self.repository.list_files(ManagedSnapshotProfile)
-        budget.check()
-        visible = auth.authorized_connection_ids(actor_id, "schemii")
-        budget.check()
-        return [profile for profile in profiles if profile.id in visible]
-
-    def workspace_inventory(
-        self, actor_id: str,
-    ) -> tuple[bool, list[ManagedSnapshotProfile], set[TargetBinding]]:
-        """Separate live picker entries from grants that still cover saved work."""
-        auth = self.authority()
-        if auth is None or not auth.enabled:
-            raise ConnectionNotFoundError("Managed snapshot was not found")
-        enabled = self.backends.enabled(self.profile_type)
-        profiles = self.list_granted(actor_id) if enabled else self.repository.list_files(ManagedSnapshotProfile)
-        live = set()
-        if enabled and profiles:
-            try:
-                files = self.backends.files(self.profile_type)
-                for item in files.list_available(ReadBudget.start()):
-                    if not isinstance(item, SnapshotInfo):
-                        raise BackendUnavailableError()
-                    live.add((item.snapshot_id, item.generation))
-            except (SnapshotError, SnapshotReadError):
-                # A stale mount cannot prevent reopening already saved work.
-                pass
-        visible = auth.authorized_connection_ids(actor_id, "schemii")
-        granted = [profile for profile in profiles if profile.id in visible]
-        return (
-            enabled,
-            [p for p in granted if (p.snapshot_id, p.generation) in live],
-            {TargetBinding(actor_id, "schemii", self.backends.saved_identity(p)) for p in granted},
-        )
-
-    def workspace_profile(
-        self, actor_id: str, connection_id: str, *, expected: TargetBinding | None = None,
-    ) -> tuple[TargetBinding, str]:
-        """Saved metadata is available after retirement. New selections require live support."""
-        auth = self.authority()
-        if not is_snapshot_id(connection_id) or auth is None or not auth.enabled:
-            raise ConnectionNotFoundError("Managed snapshot was not found")
-        profile = self.repository.resolve_file(connection_id).public_profile()
-        grant = auth.connection_access(actor_id, connection_id, "schemii")
-        if (
-            not grant or grant["owner_id"] != SCHEMII_CONNECTION_OWNER_ID
-            or grant["connection_id"] != connection_id
-        ):
-            raise ConnectionNotFoundError("Managed snapshot was not found")
-        if expected is None and not self.backends.enabled(self.profile_type):
-            raise BackendUnavailableError()
-        if type(profile) is not ManagedSnapshotProfile or profile.id != connection_id:
-            raise TargetChangedError()
-        binding = TargetBinding(actor_id, "schemii", self.backends.saved_identity(profile))
-        if expected is not None:
-            expected.require_current(binding)
-        return binding, profile.name

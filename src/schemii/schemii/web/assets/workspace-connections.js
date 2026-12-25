@@ -35,10 +35,12 @@ export function createConnectionManager({
     local.connectionsLoading = true;
     local.connectionsError = null;
     renderConnections();
+    renderWorkspaceConnectionOptions({ loading: true });
     try {
       const previousConnections = new Map(state.connections.map(connection => [connection.id, connection]));
-      const connections = await api.listConnections({ signal: request.signal });
+      const discovery = await api.discoverConnections({ signal: request.signal });
       if (!request.isCurrent()) return;
+      const connections = discovery.servers;
       const activeConnectionId = state.activeWorkspace?.connectionId;
       const previousActiveConnection = activeConnectionId ? previousConnections.get(activeConnectionId) : null;
       const activeConnection = activeConnectionId ? connections.find(connection => connection.id === activeConnectionId) : null;
@@ -53,7 +55,7 @@ export function createConnectionManager({
         invalidateActiveCatalog();
         await loadActiveDesign();
       }
-      if (!request.isCurrent()) return;
+      if (request.isCurrent()) return discovery;
     } catch (error) {
       if (!request.isCurrent()) return;
       local.connectionsError = error;
@@ -63,7 +65,7 @@ export function createConnectionManager({
       if (current) {
         local.connectionsLoading = false;
         renderConnections();
-        renderWorkspaceConnectionOptions();
+        renderWorkspaceConnectionOptions({ error: local.connectionsError });
         renderSqlTarget();
       }
     }
@@ -95,7 +97,7 @@ export function createConnectionManager({
       return;
     }
     for (const connection of state.connections) {
-      const managed = Boolean(connection.ownerId && state.session?.userId && connection.ownerId !== state.session.userId);
+      const managed = connection.ownership === "schemii";
       const card = element("article", { className: "manager-card" });
       const copy = element("div");
       copy.append(
@@ -129,7 +131,7 @@ export function createConnectionManager({
         className: "compact danger",
       });
       remove.addEventListener("click", () => confirmDeleteConnection(connection));
-      actions.append(test);
+      if (connection.canTest) actions.append(test);
       if (!managed) actions.append(edit, remove);
       card.append(copy, actions);
       elements.connectionsList.append(card);
@@ -193,12 +195,10 @@ export function createConnectionManager({
     elements.reloadEditorConnection.hidden = true;
     try {
       let saved;
-      let authorityChanged = false;
       if (!editorSnapshot) {
         const body = { ...values };
         if (password) body.password = password;
         saved = await api.createConnection(body);
-        state.connections.push(saved);
       } else {
         const body = { expectedRevision: editorSnapshot.revision };
         for (const [field, value] of Object.entries(values)) {
@@ -210,24 +210,17 @@ export function createConnectionManager({
           replace(elements.connectionFormStatus, element("span", { text: "No connection fields changed." }));
           return;
         }
-        authorityChanged = Object.keys(body).some(field => !["expectedRevision", "name"].includes(field));
+        const authorityChanged = Object.keys(body).some(field => !["expectedRevision", "name"].includes(field));
         if (authorityChanged && state.activeWorkspace?.connectionId === editorSnapshot.id && !await flushLayoutBeforeTransition()) {
           replace(elements.connectionFormStatus, element("span", { text: "The current layout could not be saved. Resolve that error before changing this workspace connection." }));
           return;
         }
         if (editorGeneration !== local.connectionEditorGeneration) return;
         saved = await api.updateConnection(editorSnapshot.id, body);
-        state.connections = state.connections.map(connection => connection.id === saved.id ? saved : connection);
       }
       local.connectionTests.delete(saved.id);
-      renderConnections();
-      renderWorkspaceConnectionOptions();
-      renderSqlTarget();
       if (editorGeneration === local.connectionEditorGeneration && elements.connectionEditorDialog.open) elements.connectionEditorDialog.close();
-      if (authorityChanged && state.activeWorkspace?.connectionId === saved.id) {
-        invalidateActiveCatalog();
-        await loadActiveDesign();
-      }
+      await loadConnections();
       showToast(editing ? "Connection updated by the active server." : "Connection created by the active server.");
     } catch (error) {
       if (editorGeneration === local.connectionEditorGeneration) {
@@ -247,16 +240,10 @@ export function createConnectionManager({
     const editorGeneration = local.connectionEditorGeneration;
     replace(elements.connectionFormStatus, element("span", { text: "Reloading connection metadata…" }));
     try {
-      const previous = connectionById(connectionId);
-      const connection = await api.getConnection(connectionId);
-      state.connections = state.connections.map(item => item.id === connection.id ? connection : item);
-      if (previous?.revision !== connection.revision) local.connectionTests.delete(connection.id);
+      const discovery = await loadConnections();
+      const connection = discovery?.servers.find(item => item.id === connectionId);
+      if (!connection) throw local.connectionsError || new Error("The connection is no longer available. Close this editor to refresh.");
       if (editorGeneration === local.connectionEditorGeneration && local.connectionEditorId === connectionId) fillConnectionForm(connection);
-      renderConnections();
-      if (previous && previous.revision !== connection.revision && state.activeWorkspace?.connectionId === connection.id) {
-        invalidateActiveCatalog();
-        await loadActiveDesign();
-      }
     } catch (error) {
       if (editorGeneration === local.connectionEditorGeneration && local.connectionEditorId === connectionId) {
         replace(elements.connectionFormStatus, errorPanel(error));
@@ -456,7 +443,7 @@ export function createConnectionManager({
       state.connections = state.connections.filter(item => item.id !== connection.id);
       local.connectionTests.delete(connection.id);
       renderConnections();
-      renderWorkspaceConnectionOptions();
+      renderWorkspaceConnectionOptions({});
       if (generation === local.connectionDeletionGeneration) elements.connectionImpactDialog.close();
       showToast("Connection profile deleted. PostgreSQL was not changed.");
     } catch (error) {

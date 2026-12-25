@@ -13,6 +13,7 @@ from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends.design import SchemiiDesignContent
 from schemii.common.backends.schema import SchemaModel
 from schemii.common.connections.dependencies import ConnectionDependentResource
+from schemii.common.connections.models import is_working_id
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import WriteCheck
@@ -36,7 +37,7 @@ from .snapshot_models import (
     SnapshotWorkspace,
     SnapshotWorkspaceSummary,
     catalog_evidence,
-    valid_snapshot_binding,
+    valid_diagram_binding,
 )
 
 MAX_WORKSPACES_PER_OWNER = 1_000
@@ -206,7 +207,7 @@ class WorkspaceTargetExistsError(WorkspaceRepositoryError):
 def prepare_snapshot(
     owner_id: str, name: str, binding: TargetBinding, catalog_json: str,
 ) -> tuple[str, str]:
-    if not valid_snapshot_binding(owner_id, binding):
+    if not valid_diagram_binding(owner_id, binding):
         raise WorkspaceNotFoundError("Snapshot workspace was not found")
     name = SchemiiWorkspaceCreate(name=name).name
     if "\x00" in name:
@@ -226,7 +227,7 @@ def validate_snapshot_layout(
 def prepare_snapshot_design(
     owner_id: str, binding: TargetBinding, expected_revision: int, design_json: str,
 ) -> None:
-    if not valid_snapshot_binding(owner_id, binding):
+    if not valid_diagram_binding(owner_id, binding):
         raise WorkspaceNotFoundError("Snapshot workspace was not found")
     if type(expected_revision) is not int or expected_revision < 1:
         raise ValueError("Invalid snapshot revision")
@@ -263,12 +264,15 @@ def snapshot_source_names(
     return {item.name for item in (*catalog.tables, *catalog.views)}
 
 
-def snapshot_dependency(provider: str, workspace_id: str, revision: int) -> ConnectionDependentResource:
+def snapshot_dependency(
+    provider: str, workspace_id: str, revision: int, connection_id: str,
+) -> ConnectionDependentResource:
     # A profile administrator need not have access to the owner's saved source.
+    label = "working design" if is_working_id(connection_id) else "snapshot diagram"
     return ConnectionDependentResource(
         provider=provider, kind="snapshot_workspace", resource_id=workspace_id,
-        revision=revision, name="Saved snapshot diagram", deletion_blocked=True,
-        blocking_reason="Remove the saved snapshot diagram before deleting this profile.",
+        revision=revision, name=f"Saved {label}", deletion_blocked=True,
+        blocking_reason=f"Remove the saved {label} before deleting this profile.",
     )
 
 
@@ -396,9 +400,7 @@ class InMemoryWorkspaceRepository:
         self._lock = threading.RLock()
         self._max_workspaces_per_owner = max_workspaces_per_owner
         self._max_table_positions_per_owner = max_table_positions_per_owner
-        self._max_column_display_order_entries_per_owner = (
-            max_column_display_order_entries_per_owner
-        )
+        self._max_column_display_order_entries_per_owner = max_column_display_order_entries_per_owner
         self._designs = designs
         self._mutation_guards: list[Callable[[str, str], bool]] = []
 
@@ -816,9 +818,7 @@ class InMemoryWorkspaceRepository:
             del self._snapshots[owner_id][workspace_id]
             self._snapshot_designs.pop((owner_id, workspace_id), None)
 
-    def _profile_snapshots(
-        self, owner_id: str, connection_id: str,
-    ) -> Iterator[SnapshotWorkspace]:
+    def _profile_snapshots(self, owner_id: str, connection_id: str) -> Iterator[SnapshotWorkspace]:
         for workspaces in self._snapshots.values():
             for workspace in workspaces.values():
                 identity = workspace.binding.identity
@@ -870,7 +870,7 @@ class InMemoryWorkspaceRepository:
                         )
                     )
             resources.extend(
-                snapshot_dependency(self.dependency_name, workspace.id, workspace.revision)
+                snapshot_dependency(self.dependency_name, workspace.id, workspace.revision, connection_id)
                 for workspace in self._profile_snapshots(owner_id, connection_id)
             )
             return tuple(resources)

@@ -19,9 +19,10 @@ from .delivery import (
     DefinitionUpdate, DefinitionView, DesignDelivery, DesignResponse, DesignRoute,
     Expected, Guard, design_view, public_reason,
 )
-from .service import export_design
+from .service import export_design, review_definitions
 from .deletion_impact import DesignObjectNotFoundError, design_deletion_impact
 from .models import (
+    DefinitionReview,
     DesignDeletionImpact,
     DesignBaselineResetPreview,
     DesignBaselineResetRequest,
@@ -441,6 +442,19 @@ async def get_snapshot_design(guard: Guard) -> Response:
                 ordinal = None
             return design_view(state, editor.document, public_reason(error.code), ordinal)
         return design_view(state, editor.document, None)
+
+    return DesignResponse(guard, build)
+
+
+@snapshot.get("/review", response_model=DefinitionReview)
+async def review_working_design(expected_revision: Expected, guard: Guard) -> Response:
+    """Return changed objects only while the grant and live baseline still match."""
+    def build() -> DesignDelivery:
+        state, editor = guard.open(expected_revision)
+        if state.design_json is None:
+            raise WorkspaceNotFoundError("Working design was not found")
+        result = review_definitions(state.workspace, editor.document)
+        return DesignDelivery(state.workspace.summary(), result.model_dump_json(by_alias=True), review=True)
 
     return DesignResponse(guard, build)
 

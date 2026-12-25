@@ -9,6 +9,22 @@ import { modelFromCatalog } from "./model-draft.js";
 
 const API = "/api/v1/schemoo";
 
+function modelSource({ profile, database, available, actions, namespace }) {
+  return available === true && database && (!profile.database || database === profile.database) && actions.includes("model_read")
+    && actions.includes(profile.ownership === "schemii" ? "inspect_readable" : "inspect_catalog")
+    && (namespace || actions.includes("list_namespaces"));
+}
+
+function sourceChoices(connections) {
+  const counts = new Map();
+  const choices = connections.map(({ profile, database, namespace }) => {
+    const label = [profile.name, database, namespace || profile.username].join(" · ");
+    counts.set(label, (counts.get(label) || 0) + 1);
+    return [profile.id, label];
+  });
+  return choices.map(([id, label]) => [id, counts.get(label) > 1 ? `${label} · ${id}` : label]);
+}
+
 let libraryRequest;
 const refreshActions = new Set();
 export function refreshModelLibraryActions() {
@@ -39,7 +55,9 @@ export async function openModelLibrary(onOpen, options = {}) {
   content.replaceChildren(alert, loading);
   if (!dialog.open) dialog.showModal();
   try {
-    const [{ models }, { connections }] = await Promise.all([requestJson(`${API}/models`, { signal }), requestJson("/api/v1/connections?product=schemoo", { signal })]);
+    const [{ models }, discovery] = await Promise.all([requestJson(`${API}/models`, { signal }),
+      requestJson("/api/v1/connections/discovery?product=schemoo", { signal })]);
+    const connections = discovery.connections.filter(modelSource);
     if (signal.aborted || !dialog.open) return;
     loading.remove();
     const status = element("p", { className: "hint", attrs: { role: "status" } });
@@ -159,25 +177,34 @@ export async function openModelLibrary(onOpen, options = {}) {
     if (models.length) {
       for (const model of models) list.append(modelRow(model));
       saved.append(heading, list);
-    } else saved.append(element("p", { className: "hint", text: "No saved models yet. Create one from an existing PostgreSQL connection. This does not change the database." }));
-    if (!connections.length) { content.append(element("p", { text: "Add a PostgreSQL connection in Schemii first." }), element("a", { text: "Open Schemii", attrs: { href: "/" } }), status); return; }
+    } else saved.append(heading, element("p", { className: "hint", text: "No saved models yet. Creating a model leaves the source database unchanged." }));
+    if (!connections.length) { content.append(element("p", { text: "No sources available for modeling. Add a connection in Schemii or ask for access." }), element("a", { text: "Open Schemii", attrs: { href: "/" } }), status); return; }
     const form = element("form", { className: "model-create-form" });
     const name = element("input", { attrs: { "aria-label": "Model name", maxlength: "128", required: "", placeholder: "Organization model" } });
-    let connectionId = "", namespace = "", namespaceRequest;
+    let source, namespace = "", namespaceRequest;
     const namespaceHost = element("div");
     const create = element("button", { type: "submit", className: "ui-button primary", text: "Create model" }); create.disabled = true;
-    const connection = modelSelect("Source connection", [["", "Choose connection"], ...connections.map(c => [c.id, `${c.name} · ${c.database} · ${c.username}`])], "", async value => {
-      connectionId = value; namespace = ""; create.disabled = true;
+    const connection = modelSelect("Source connection", [["", "Choose connection"], ...sourceChoices(connections)], "", async value => {
+      source = connections.find(item => item.profile.id === value);
+      namespace = ""; create.disabled = true;
       namespaceRequest?.abort();
       status.textContent = "";
       disposeSelects(namespaceHost); namespaceHost.replaceChildren();
-      if (!value) return;
+      if (!source) return;
+      if (source.namespace) {
+        namespace = source.namespace;
+        namespaceHost.append(element("p", { className: "hint", text: `Schema · ${namespace}` }));
+        create.disabled = false;
+        return;
+      }
       namespaceRequest = new AbortController();
       const lookup = AbortSignal.any([signal, namespaceRequest.signal]);
       status.textContent = "Loading visible schemas…";
       try {
-        const data = await requestJson(`/api/v1/connections/${value}/namespaces?product=schemoo`, { timeoutMs: 30000, signal: lookup });
+        const data = await requestJson(`/api/v1/connections/${encodeURIComponent(value)}/namespaces?product=schemoo`, { timeoutMs: 30000, signal: lookup });
         if (lookup.aborted) return;
+        if (data.connectionId !== value || data.connectionRevision !== source.profile.revision)
+          throw new Error("This connection changed. Refresh models and choose the source again.");
         const available = data.namespaces.filter(n => !n.system);
         namespaceHost.append(modelSelect("Source schema", [["", "Choose schema"], ...available.map(n => [n.name, n.name])], "", value => { namespace = value; create.disabled = !namespace; }));
         status.textContent = available.length ? "" : "No accessible non-system schemas on this connection.";
@@ -185,12 +212,15 @@ export async function openModelLibrary(onOpen, options = {}) {
     });
     form.append(element("h3", { text: "Create a model" }), element("label", { className: "stack" }, ["Model name", name]), element("label", { className: "stack" }, ["Connection", connection]), namespaceHost, create);
     form.onsubmit = async event => {
-      event.preventDefault(); if (form.inert || !connectionId || !namespace || !name.value.trim()) return;
+      event.preventDefault(); if (form.inert || !source || !namespace || !name.value.trim()) return;
+      const connectionId = source.profile.id;
       const ticket = selection;
       form.inert = true; status.textContent = "Inspecting source and creating model…";
       try {
         const catalog = await requestJson(`${API}/catalog?connection_id=${encodeURIComponent(connectionId)}&namespace=${encodeURIComponent(namespace)}`, { timeoutMs: 30000, signal });
         if (signal.aborted || !dialog.open || selection !== ticket) return;
+        if (catalog.database !== source.database || catalog.connectionRevision !== source.profile.revision)
+          throw new Error("This connection changed. Refresh models and choose the source again.");
         if (!catalog.tables.length) throw new Error("This schema has no visible tables to model.");
         const model = await requestJson(`${API}/models`, { method: "POST", body: modelFromCatalog(name.value.trim(), connectionId, namespace, catalog), timeoutMs: 30000 });
         name.value = "";
@@ -204,5 +234,8 @@ export async function openModelLibrary(onOpen, options = {}) {
     if (signal.aborted || !dialog.open) return;
     loading.remove();
     alert.textContent = error.message;
+    const retry = element("button", { type: "button", className: "ui-button compact", text: "Try again" });
+    retry.onclick = () => openModelLibrary(onOpen, options);
+    content.append(retry);
   }
 }
