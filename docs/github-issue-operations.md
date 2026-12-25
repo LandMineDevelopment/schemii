@@ -89,6 +89,11 @@ Inspect `./ci.sh --plan` and the [targeted verification guide](testing-feedback.
 Run a quick check and record the changed workflow, result and any gaps on the
 current head. Reuse relevant evidence across handoffs. GitHub Actions is disabled.
 
+Ask in review, “What test code was deleted or parameterized instead of duplicated,
+and did `./ci.sh` stay under 60s and under the 5k-line cap?” Record the measured
+time and automated test line count. Describe the coverage that remains and which
+examples actually ran.
+
 The independent reviewer inspects actual current-head changes and original
 evidence, reporting inspected evidence separately from executed checks. Reproduce
 only material gaps/findings through the assigned faithful control. Resolve all

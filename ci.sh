@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+umask 077
 
-python=python3
-if [[ -x .venv/bin/python ]]; then
-  python=.venv/bin/python
-fi
-exec timeout --kill-after=3s 175s "${SCHEMII_CI_PYTHON:-$python}" scripts/ci/local_ci.py "$@"
+# Leave room for the runner to stop a stalled check and save its receipt.
+exec timeout --kill-after=1s 58s python3 -B scripts/ci/local_ci.py "$@"
