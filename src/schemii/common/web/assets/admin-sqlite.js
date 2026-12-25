@@ -1,9 +1,9 @@
 import { element as el, formatTimestamp } from './dom.js';
 import { button, dangerButton } from './accounts-controls.js';
 import { paragraph, record, section, searchList } from './admin-components.js';
-import { directAccess, snapshotHelp, workingHelp, wrappingChoice } from './admin-access.js';
+import { directAccess, fileHelp, wrappingChoice } from './admin-access.js';
 import {
-  denied, registerSQLite, removeSQLite, sameDataset, sqliteGrants, sqliteLabel, testSQLite, workingPermission,
+  canAssign, denied, registerSQLite, removeSQLite, sameDataset, managedGrants, sqliteLabel, testSQLite, grantSummary,
 } from './admin-data.js';
 
 function picker({ saveSQLite, signal }, kind, inventory) {
@@ -62,7 +62,8 @@ function picker({ saveSQLite, signal }, kind, inventory) {
   return el('div', { className: 'admin-sqlite-picker' }, [choice.node, register, detail]);
 }
 
-function accessPanel({ users, roles, go }, profile, working) {
+function accessPanel({ users, roles, go, sources }, profile, working) {
+  const assignable = canAssign(sources?.get(profile.id));
   const rows = [];
   const select = el('select', { attrs: { 'aria-label': 'Role or user' } });
   select.append(el('option', { text: 'Choose a role or user', attrs: { value: '' } }));
@@ -72,20 +73,20 @@ function accessPanel({ users, roles, go }, profile, working) {
       const access = role ? subject : directAccess(subject);
       const label = role ? `Role · ${subject.name}` : `User · ${subject.display_name} (${subject.username})`;
       const route = `${kind}/${encodeURIComponent(subject.id)}/${profile.id}`;
-      const grant = sqliteGrants(access).find(grant => grant.connection_id === profile.id);
+      const grant = managedGrants(access).find(grant => grant.connection_id === profile.id);
       if (grant) {
         const scope = role ? `All members (${subject.user_ids.length})` : subject.disabled ? 'Disabled user' : 'Direct user access';
-        rows.push(record(label, scope, working ? workingPermission(grant) : 'Clear this snapshot in the editor and save to revoke.',
+        rows.push(record(label, scope, grantSummary(grant),
           button(role ? 'Edit role' : 'Edit user', () => go(route))));
-      } else if (profile.available && !subject.disabled) {
+      } else if (assignable && !subject.disabled) {
         select.append(el('option', { text: label, attrs: { value: route } }));
       }
     }
   }
-  const panel = section(working ? 'Access through this profile' : 'Access to this generation', working ? workingHelp : snapshotHelp,
+  const panel = section(working ? 'Access through this profile' : 'Access to this generation', fileHelp,
     rows.length ? rows : [paragraph('No role or user has a saved grant for this profile.')]);
   const grants = el('div', { className: 'account-list' });
-  if (profile.available) {
+  if (assignable) {
     const create = button('Create role', () => go(`roles/new/${profile.id}`));
     if (select.length > 1) {
       const choice = wrappingChoice('Grant access through', select);
@@ -96,7 +97,7 @@ function accessPanel({ users, roles, go }, profile, working) {
       grants.append(choice.node, el('div', { className: 'account-actions' }, [review, create]));
     } else grants.append(create);
     panel.append(grants);
-  }
+  } else panel.append(paragraph('New grants are unavailable. Refresh to check status or edit a saved grant to reduce access.'));
   return { panel, grants, inUse: rows.length > 0 };
 }
 
@@ -156,7 +157,7 @@ export function sqlitePage(context, kind, inventory, id) {
   const name = working ? 'SQLite working copies' : 'SQLite snapshots';
   const type = working ? 'SQLite working copy' : 'SQLite · read-only';
   const profile = inventory.profiles.get(id);
-  const description = working ? 'Share a whole copy for browsing. Grant edits separately for eligible rows.'
+  const description = working ? 'Each profile has its own permissions. Edits affect every profile for this copy.'
     : 'Share a specific read-only generation. New generations need separate profiles and grants.';
   const details = working && profile
     ? `SQLite · copy …${profile.writableId.slice(-8)} · profile …${profile.id.slice(-8)}`

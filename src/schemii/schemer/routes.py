@@ -204,6 +204,7 @@ def dashboard_context(dashboard_id: str, request: Request,
         catalog = model_catalog(services, principal.user_id, model, fresh=True)
         if permissions["edit"]:
             source = document(model)
+            permissions["export"] = services.report_access.supports_export
         else:
             source = model.model_dump(include={"id", "name", "database", "namespace", "revision"})
             if include_dashboard:
@@ -211,7 +212,10 @@ def dashboard_context(dashboard_id: str, request: Request,
             else:
                 scopes = viewer_scopes(model, dashboard, catalog)
             source["definition"] = {"scopes": [viewer_control(model, scope) for scope in scopes]}
-        context = {"model": source, "catalog": catalog.document, "permissions": permissions}
+        # Viewers use the projected tile fields and controls above. The live
+        # author catalog can include unrelated readable tables and columns.
+        context = {"model": source, "catalog": catalog.document if permissions["edit"] else {},
+                   "permissions": permissions}
         if include_dashboard:
             context["dashboard"] = dashboard
         return _deliver(services.report_access, context)

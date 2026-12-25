@@ -8,9 +8,9 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.routes import admin
 from schemii.common.auth.service import PROVISIONER_ROLE_ID
 from schemii.common.connections.store import ConnectionNotFoundError
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.models import ConnectionId, SCHEMII_CONNECTION_OWNER_ID, is_file_id
 from schemii.common.metadata.models import Principal, get_current_principal
-from .targets import supports_assistant
+from .targets import ai_file_grants, supports_assistant
 from .models import AiStatusResponse
 from .pi import PiError, role_has_instance_scope
 
@@ -32,6 +32,8 @@ class ApiCredentialCreate(BaseModel):
 
 class _ConnectionScopeGrant(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    connectionOwnerId: str | None = Field(default=None, max_length=128)
+    connectionId: ConnectionId | None = None
 
     @model_validator(mode="after")
     def valid_scope(self):
@@ -39,14 +41,14 @@ class _ConnectionScopeGrant(BaseModel):
             raise ValueError("Both connection identity fields are required")
         if self.connectionId is None and self.product != "schemii":
             raise ValueError("Only Schemii supports detached workspaces")
+        if self.connectionId and is_file_id(self.connectionId) and self.connectionOwnerId != SCHEMII_CONNECTION_OWNER_ID:
+            raise ValueError("Managed files require the managed connection owner")
         return self
 
 
 class ZenGrant(_ConnectionScopeGrant):
     userId: str = Field(min_length=1, max_length=128)
     product: str = Field(pattern="^(schemii|schemoo|schemer)$")
-    connectionOwnerId: str | None = Field(default=None, max_length=128)
-    connectionId: str | None = Field(default=None, pattern=r"^pg_[0-9a-f]{32}$")
 
 
 class SharedCodexGrant(ZenGrant):
@@ -62,8 +64,6 @@ class SharedCodexExactGrant(ZenGrant):
 class RoleGrant(_ConnectionScopeGrant):
     roleId: str = Field(min_length=1, max_length=128)
     product: str = Field(pattern="^(schemii|schemoo|schemer)$")
-    connectionOwnerId: str | None = Field(default=None, max_length=128)
-    connectionId: str | None = Field(default=None, pattern=r"^pg_[0-9a-f]{32}$")
 
 
 class SharedCodexRoleGrant(RoleGrant):
@@ -155,7 +155,8 @@ def _visible_connections(request, user_id, product, *, authority=None, metadata=
         snapshot = auth.read_snapshot() if authority is None else authority
         for grant in snapshot.dashboard_grants(user_id):
             role = snapshot.roles.get(grant["role_id"])
-            if not role or "schemer:access" not in role["capabilities"]:
+            if (not role or is_file_id(grant["connection_id"]) or not role_has_instance_scope(
+                    role, product, grant["connection_owner_id"], grant["connection_id"])):
                 continue
             try:
                 connections = services.connections if metadata is None else metadata
@@ -165,12 +166,13 @@ def _visible_connections(request, user_id, product, *, authority=None, metadata=
             if (profile.ownership == "schemii" and profile.owner_id == SCHEMII_CONNECTION_OWNER_ID
                     and profile.id == grant["connection_id"]):
                 profiles.append(profile)
+    grants = ai_file_grants(auth, user_id, product, profiles)
     return [{"userId": user_id, "product": product,
              "connectionOwnerId": profile.owner_id or user_id,
              "connectionId": profile.id, "ownership": profile.ownership,
-             "name": profile.name, "database": profile.database, "username": profile.username}
+             "name": profile.name, "database": profile.database, "username": getattr(profile, "username", None)}
             for profile in profiles
-            if supports_assistant(services.connections, user_id, product, profile)]
+            if supports_assistant(services.connections, user_id, product, profile, grant=grants.get(profile.id))]
 
 
 def _admin_instance_state(request, provider_id):
@@ -220,9 +222,11 @@ def _validate_role_grant(body, request, *, authority=None, metadata=None):
             profile = connections.get(body.connectionOwnerId, body.connectionId)
         except ConnectionNotFoundError:
             raise ApiProblem(422, "ai_role_scope_invalid", "The managed database is unavailable.") from None
+        grant = next((dict(c, role_id=body.roleId) for c in role["connections"]
+                      if c["connection_id"] == body.connectionId and c["owner_id"] == body.connectionOwnerId), None)
         if (profile.ownership != "schemii" or profile.owner_id != body.connectionOwnerId
                 or profile.id != body.connectionId or not supports_assistant(
-                    request.app.state.services.connections, body.roleId, body.product, profile)):
+                    request.app.state.services.connections, body.roleId, body.product, profile, grant=grant)):
             raise ApiProblem(422, "ai_role_scope_invalid", "The managed database is unavailable.")
 
 

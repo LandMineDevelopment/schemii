@@ -2,8 +2,8 @@ import { element as el } from './dom.js';
 import { currentAccount } from './accounts-session.js';
 import { loginUrl } from './login-return.js';
 import {
-  POOL, createProviderAccess, denied, isSQLite, isWorkingCopy, readSection, readLegacyProfiles, readPolicies,
-  readSQLiteInventory, rolesByUser, sqliteGrants, sqliteLabel, workingPermission,
+  POOL, createProviderAccess, denied, readSection, readLegacyProfiles, readPolicies,
+  canAssign, grantSummary, managedGrants, rolesByUser, sourceLabel,
 } from './admin-data.js';
 import { confirmAction } from './confirmation.js';
 import { button, icon } from './accounts-controls.js';
@@ -224,8 +224,7 @@ export async function loadAdministration(main, account, updateNavigation) {
   }
 
   async function show(tab, id, mode, data, module, signal) {
-    const { users = [], roles = [], managed, resources, profile, snapshots, workingCopies } = data;
-    const sqliteProfile = id => (isWorkingCopy(id) ? workingCopies : snapshots)?.profiles.get(id);
+    const { users = [], roles = [], managed, resources, profile, sources } = data;
     const connections = managed?.connections || [];
     const profiles = new Map();
     const key = (owner, id) => JSON.stringify([owner, id]);
@@ -245,29 +244,26 @@ export async function loadAdministration(main, account, updateNavigation) {
     }
     const dbName = grant => {
       const { connection_id: id, owner_id: owner } = grant;
-      if (owner === POOL && isSQLite(id)) {
-        const profile = sqliteProfile(id);
-        const label = profile ? `${sqliteLabel(profile)} · ${profile.status}` : `Unavailable profile · …${id.slice(-8)}`;
-        return isWorkingCopy(id) ? `SQLite working copy · ${label} · ${workingPermission(grant)}`
-          : `SQLite snapshot · ${label} · read-only`;
+      if (owner === POOL) {
+        const source = sources?.get(id);
+        if (source) return `${sourceLabel(source)}${canAssign(source) ? '' : ' · Unavailable'}`;
+        return `Unavailable profile · …${id.slice(-8)}`;
       }
       const profile = profiles.get(key(owner, id));
-      if (profile) return `${profile.name || profile.database}${owner !== POOL ? ' · inactive personal profile' : ''}`;
-      return `Unavailable ${owner === POOL ? 'managed' : 'private'} profile · …${(id || '').slice(-6)}`;
+      return profile ? `${profile.name || profile.database} · inactive personal profile` : `Unavailable private profile · …${id.slice(-8)}`;
     };
-    const roleSummary = role => `${appNames(role) || 'No apps'} · ${role.connections.map(dbName).join(', ') || 'No database'}`;
-    const context = { users, roles, resources, snapshots, workingCopies, sqliteProfile, body, page, editor, go, dbName, roleSummary, appNames,
+    const dashboardSummary = grant => {
+      const dashboard = resources?.dashboards.find(d => d.id === grant.dashboard_id && d.owner_id === grant.owner_id);
+      return [dashboard?.name || `Dashboard …${grant.dashboard_id.slice(-8)}`, 'View', grant.can_drill && 'Drill-through',
+        grant.can_export && 'Export'].filter(Boolean).join(' · ');
+    };
+    const roleSummary = role => [
+      appNames(role) || 'No apps', ...role.connections.map(g => `${dbName(g)} · ${grantSummary(g)}`),
+      ...role.dashboards.map(dashboardSummary),
+    ].join(' / ');
+    const context = { users, roles, resources, sources, body, page, editor, go, dbName, roleSummary, dashboardSummary, appNames,
       reload: () => discard(() => render(currentRoute)),
       leaveAdministration,
-      async loadSQLite(kind) {
-        try {
-          return await readSQLiteInventory(kind, signal);
-        } catch (error) {
-          if (signal.aborted) return;
-          if (denied(error)) return leaveAdministration(error.status);
-          throw error;
-        }
-      },
       async saveSQLite(confirmation, operation) {
         if (signal.aborted || saving) return;
         let result, attempted = false;
@@ -294,10 +290,9 @@ export async function loadAdministration(main, account, updateNavigation) {
       if (subject === undefined) return unavailable();
       const access = tab === 'users' ? directAccess(subject) : subject;
       // A failed profile lookup must still let a grant holder revoke by ID.
-      const selected = isSQLite(mode)
-        ? sqliteProfile(mode) || (sqliteGrants(access).some(g => g.connection_id === mode) && { id: mode })
-        : resources.connections.find(c => c.ownership === 'schemii' && encodeURIComponent(c.id) === mode);
-      if (mode && mode !== 'members' && !selected) return unavailable();
+      const saved = managedGrants(access).some(g => g.connection_id === mode);
+      const selected = sources?.get(mode) || (saved && { profile: { id: mode } });
+      if (mode && mode !== 'members' && !saved && !canAssign(selected)) return unavailable();
       return module.editSubject(context, tab === 'users' ? 'user' : 'role', subject, selected, mode === 'members' ? mode : null);
     }
     if (tab === 'databases' && id) {

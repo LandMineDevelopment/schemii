@@ -17,7 +17,9 @@ from schemii.common.connections.models import (
 )
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.routes import (
+    ConnectionDiscoveryResponse,
     SnapshotListResponse,
+    connection_discovery,
     connection_test_result,
     discovery_errors,
 )
@@ -37,6 +39,10 @@ router = APIRouter(prefix="/api/v1/admin", tags=["administration"])
 
 class SchemiiConnectionCreate(PostgresConnectionCreate):
     password: Password
+
+
+class SchemiiConnectionList(ApiModel):
+    connections: list[PostgresConnectionProfile]
 
 
 class SnapshotRegistration(ApiModel):
@@ -105,10 +111,18 @@ def _profile(request: Request, connection_id: str) -> PostgresConnectionProfile:
         raise ApiProblem(404, "connection_not_found", str(error)) from error
 
 
-@router.get("/schemii-connections")
+@router.get("/schemii-connections", response_model=SchemiiConnectionList)
 def list_schemii_connections(request: Request, actor: str = Depends(admin)):
     """List only Schemii-owned profiles; never enumerate personal credentials."""
     return {"connections": _connections(request).list_schemii_owned()}
+
+
+@router.get("/schemii-connections/discovery")
+def discover_managed_connections(
+    request: Request, actor: str = Depends(admin), budget: SnapshotRequestBudget = None,
+) -> ConnectionDiscoveryResponse:
+    """Review all managed sources, including unavailable registrations for revocation."""
+    return connection_discovery(_connections(request).for_product("admin"), actor, budget)
 
 
 @router.post("/schemii-connections", response_model=PostgresConnectionProfile, status_code=status.HTTP_201_CREATED)

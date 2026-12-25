@@ -2948,13 +2948,12 @@ const working = bindWorkingData({ openDialog, askConfirmation });
 const snapshots = bindSnapshotWorkspaces({ openDialog, askConfirmation });
 const { openWorkspaces, loadWorkspaces, deleteWorkspaceRecord, renderWorkspaceConnectionOptions } = createWorkspacePicker({
   api, state, openDialog, askConfirmation, showToast, errorToast, openConnections: () => openConnections(),
-  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, updateHeader, refreshSnapshots: snapshots.refresh, refreshWorking: working.refresh,
+  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, updateHeader, snapshots, working, loadConnections: () => loadConnections(),
 });
 const connections = createConnectionManager({
   api, state, elements, connectionById, stateCard, openDialog, askConfirmation,
   showToast, errorToast, flushLayoutBeforeTransition, invalidateActiveCatalog,
-  loadActiveDesign, openWorkspace, deleteWorkspaceRecord, renderWorkspaceConnectionOptions,
-  renderSqlTarget,
+  loadActiveDesign, openWorkspace, deleteWorkspaceRecord, renderWorkspaceConnectionOptions, renderSqlTarget,
 });
 const { loadConnections, renderConnections, openConnections } = connections;
 const impact = createDesignImpactController({

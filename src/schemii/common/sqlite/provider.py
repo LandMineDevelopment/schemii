@@ -61,6 +61,8 @@ def _registration(
         profile_type=policy.profile_type,
         resolved_type=policy.resolved_type,
         profile_version=1,
+        namespace="main",
+        mode=policy.mode,
         operations=policy.operations,
         identity_for=policy.identity_for,
         open=partial(_open, files) if files is not None else None,

@@ -10,7 +10,10 @@ from pydantic import Field
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
 from schemii.common.api.targets import target_api_problem
+from schemii.common.auth.service import COOKIE
+from schemii.common.auth.sessions import SessionEndedError, WriteSession
 from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.budgets import ReadBudget
 from schemii.common.backends.errors import GatewayError
 from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
 from schemii.common.metadata.limit_events import LimitEventNotice
@@ -24,12 +27,15 @@ from .file_http import (
     working_problem,
 )
 from .models import (
+    ConnectionDescription,
+    ConnectionId,
     ConnectionProfile,
-    ManagedFileProfile,
+    ConnectionResponse,
     ManagedSnapshotProfile,
     PostgresConnectionCreate,
     PostgresConnectionProfile,
     PostgresConnectionUpdate,
+    is_working_id,
 )
 from .operations import AuthorizedTarget, TargetChangedError, TargetOperation
 from .policy import ConnectionTargetForbiddenError
@@ -48,7 +54,11 @@ class MutationPrincipal(Principal):
     authorize: WriteCheck = Field(exclude=True, repr=False)
 
 
-ConnectionResponse = PostgresConnectionProfile | ManagedFileProfile
+class ConnectionDiscoveryResponse(ApiModel):
+    """Authorized database choices and recovery actions for the current actor."""
+
+    actor_id: str
+    connections: list[ConnectionDescription]
 
 
 class ConnectionListResponse(ApiModel):
@@ -81,7 +91,7 @@ class NamespaceSummary(ApiModel):
 class ConnectionNamespaceListResponse(ApiModel):
     """Bounded namespaces read from one exact connection revision."""
 
-    connection_id: str = Field(pattern=r"^(pg|sqlite|file)_[0-9a-f]{32}$")
+    connection_id: ConnectionId
     connection_revision: Annotated[int, Field(strict=True, ge=1)]
     namespaces: list[NamespaceSummary] = Field(max_length=10_000)
 
@@ -120,6 +130,13 @@ def _product_service(request: Request, product: Literal["schemii", "schemoo", "s
     return _service(request).for_product(product)
 
 
+def _probe_options(request: Request, principal: Principal, connection_id: str) -> dict:
+    options = budget_options(getattr(request.state, "snapshot_budget", None))
+    if is_working_id(connection_id) and principal.authentication_source == "session":
+        options["write_session"] = WriteSession(request.app.state.auth, request.cookies.get(COOKIE))
+    return options
+
+
 def connection_test_result(target: AuthorizedTarget) -> ConnectionTestResponse:
     """Return only the public probe fields for either authorized test route."""
     result = target.adapter.test_connection()
@@ -153,6 +170,8 @@ def discovery_errors(*, for_grant: bool = False) -> Iterator[None]:
     """Preserve non-disclosing errors on probes, registration and grants."""
     try:
         yield
+    except SessionEndedError:
+        raise ApiProblem(401, "working_denied", "Sign in again.") from None
     except WorkingError as error:
         raise working_problem(error) from error
     except (SnapshotError, SnapshotReadError) as error:
@@ -179,8 +198,28 @@ def list_connections(
 ) -> ConnectionListResponse:
     """List the caller's visible connection profiles without credentials."""
 
-    profiles = _product_service(request, product).list(principal.user_id)
-    return ConnectionListResponse.model_validate({"connections": profiles})
+    with discovery_errors():
+        profiles = _product_service(request, product).list(principal.user_id)
+        return ConnectionListResponse.model_validate({"connections": profiles})
+
+
+def connection_discovery(
+    access: ProductConnectionAccess, actor: str, budget: ReadBudget | None,
+) -> ConnectionDiscoveryResponse:
+    with discovery_errors():
+        descriptions = access.describe(actor, **budget_options(budget))
+        return ConnectionDiscoveryResponse(actor_id=actor, connections=descriptions)
+
+
+@router.get("/discovery")
+def discover_connections(
+    request: Request,
+    product: Literal["schemii", "schemoo", "schemer"] = Query("schemii"),
+    principal: Principal = Depends(get_current_principal),
+    budget: SnapshotRequestBudget = None,
+) -> ConnectionDiscoveryResponse:
+    """List the actor's authorized sources, including unavailable saved references."""
+    return connection_discovery(_product_service(request, product), principal.user_id, budget)
 
 
 @router.post("", response_model=PostgresConnectionProfile, status_code=status.HTTP_201_CREATED)
@@ -221,10 +260,12 @@ def list_granted_snapshots(
 ) -> SnapshotListResponse:
     """List only the snapshots granted for this actor's Schemii access."""
     with discovery_errors():
-        profiles = _product_service(request, product).snapshots.list_granted(
-            principal.user_id, **budget_options(budget),
+        profiles = _product_service(request, product).list(principal.user_id)
+        if budget is not None:
+            budget.check()
+        return SnapshotListResponse(
+            snapshots=[p for p in profiles if isinstance(p, ManagedSnapshotProfile)]
         )
-    return SnapshotListResponse(snapshots=profiles)
 
 
 @router.get("/{connection_id}", response_model=ConnectionResponse)
@@ -236,10 +277,8 @@ def get_connection(
 ) -> ConnectionProfile:
     """Return one owner-scoped connection without exposing its credential."""
 
-    try:
+    with discovery_errors():
         return _product_service(request, product).get(principal.user_id, connection_id)
-    except ConnectionNotFoundError as error:
-        raise _not_found(error) from error
 
 
 @router.patch("/{connection_id}", response_model=PostgresConnectionProfile)
@@ -287,7 +326,7 @@ def test_connection(
 
     with discovery_errors(), _product_service(request, product).use_operation(
         principal.user_id, connection_id, TargetOperation.TEST_CONNECTION,
-        **budget_options(getattr(request.state, "snapshot_budget", None)),
+        **_probe_options(request, principal, connection_id),
     ) as target:
         return connection_test_result(target)
 
@@ -307,7 +346,7 @@ def list_connection_namespaces(
 
     with discovery_errors(), _product_service(request, product).use_operation(
         principal.user_id, connection_id, TargetOperation.LIST_NAMESPACES,
-        **budget_options(getattr(request.state, "snapshot_budget", None)),
+        **_probe_options(request, principal, connection_id),
     ) as target:
         return namespace_result(target)
 

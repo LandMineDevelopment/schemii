@@ -15,14 +15,13 @@ from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_fi
 from schemii.common.backends.budgets import ReadBudget
 from . import sessions
 from .sessions import public_user, SESSION_SECONDS as SESSION_SECONDS
-from .store import AuthStore
+from .store import (AuthStore, FILE_FLAGS, PRODUCT_CAPABILITIES, SCHEMER_AUTHOR,
+                    WORKING_FLAGS, authoring_query, memory_authoring_grants)
 
 COOKIE = 'schemii_session'
 PROVISIONER_ROLE_ID = 'role_application_provisioners'
 BOOTSTRAP_PRODUCTS_ROLE_ID = 'role_bootstrap_products'
 DIRECT_ROLE_PREFIX = 'role_personal_'
-PRODUCT_CAPABILITIES = ('schemii:access', 'schemoo:access', 'schemer:access')
-SCHEMER_AUTHOR = 'schemer:author'
 PROVISION_CAPABILITY = 'accounts:provision'
 _CAPABILITIES_QUERY = """
     SELECT r.capabilities FROM metadata.auth_roles r
@@ -49,11 +48,15 @@ def direct_role_id(user_id):
 
 
 def public_access(access):
-    """Keep the existing grant shape on profiles that cannot grant row updates."""
+    """Keep PostgreSQL's existing shape. Expose only applicable file permissions."""
     connections = [grant.copy() for grant in access['connections']]
     for grant in connections:
-        if not is_working_id(grant['connection_id']):
-            grant.pop('allow_row_updates', None)
+        key = grant['connection_id']
+        for flag in FILE_FLAGS:
+            if not is_file_id(key) or (flag in WORKING_FLAGS and not is_working_id(key)):
+                grant.pop(flag, None)
+            else:
+                grant.setdefault(flag, False)
     return {**access, 'connections': connections}
 
 
@@ -92,10 +95,7 @@ def role_rights(role, *, include_members=True):
     for grant in role['connections']:
         key = grant['owner_id'], grant['connection_id']
         rights.add(('connection', *key))
-        if grant['allow_authoring']:
-            rights.add(('author', *key))
-        if grant.get('allow_row_updates') is True:
-            rights.add(('row_updates', *key))
+        rights.update((flag, *key) for flag in ('allow_authoring', *FILE_FLAGS) if grant.get(flag) is True)
     for grant in role['dashboards']:
         dashboard = (grant['owner_id'], grant['dashboard_id'],
                      grant['connection_owner_id'], grant['connection_id'])
@@ -285,78 +285,40 @@ class AuthService:
                        (user_id, [capability, *additional]))
         return cursor.fetchone() is not None
 
-    @classmethod
-    def lock_authoring_grant(cls, cursor, user_id, connection_id, product, *, row_updates=False):
-        """Keep one qualifying account, membership, role and managed grant locked."""
-        query, parameters = cls._authoring_grant_query(user_id, product)
-        lock = ' LIMIT 1 FOR SHARE'
-        if row_updates:
-            if product != 'schemii' or not is_working_id(connection_id):
-                return False
-            # Skip an in-flight revocation. A different qualifying role may
-            # still grant this edit, even when a read-only role sorts first.
-            query += ' AND g.allow_row_updates'
-            lock += ' SKIP LOCKED'
-        cursor.execute('SELECT 1' + query + ' AND g.connection_id=%s' + lock,
-                       (*parameters, connection_id))
-        return cursor.fetchone() is not None
+    @staticmethod
+    def lock_authoring_grant(cursor, user_id, connection_id, product, *, required=(), role_id=None):
+        """Pin the account, membership, role and grant on the metadata writer."""
+        if not connection_id:
+            return None
+        sql, params = authoring_query(user_id, product, connection_id=connection_id,
+                                      required=required, role_id=role_id)
+        # A working writer must fail closed if revocation is already in flight.
+        lock = ' LIMIT 1 FOR SHARE OF a, ur, r, g'
+        cursor.execute(sql + lock + (' SKIP LOCKED' if required else ''), params)
+        return cursor.fetchone()
 
-    def connection_access(self, user_id, connection_id, product):
-        """Resolve one unambiguous managed profile with all rights on the same role."""
-        if self.store.factory:
-            query, parameters = self._authoring_grant_query(user_id, product)
-            rows = self.store.query(
-                'SELECT g.role_id,g.owner_id,g.connection_id' + query + ' AND g.connection_id=%s',
-                (*parameters, connection_id),
-            )
-        else:
-            rows = [
-                dict(role_id=role_id, owner_id=grant['owner_id'], connection_id=connection_id)
-                for role_id, grant in self.read_snapshot().authoring_grants(user_id, product)
-                if grant['connection_id'] == connection_id
-            ]
-        owners = {row['owner_id'] for row in rows}
-        if len(owners) > 1: raise HTTPException(409, 'Conflicting database identities are assigned by roles')
-        return sorted(rows, key=lambda row: row['role_id'])[0] if rows else None
+    def connection_access(self, user_id, connection_id, product, *, required=(), role_id=None):
+        if not connection_id:
+            return None
+        rows = self.store.authoring_grants(user_id, product, connection_id=connection_id,
+                                           required=required, role_id=role_id)
+        return rows[0] if rows else None
+
+    def authoring_grants(self, user_id, product):
+        return ((row['role_id'], row) for row in self.store.authoring_grants(user_id, product))
 
     def authorized_connection_ids(self, user_id, product):
-        """Managed picker IDs only. Execution always rechecks the individual grant."""
+        return {grant['connection_id'] for _, grant in self.authoring_grants(user_id, product)}
+
+    def dashboard_grants(self, user_id):
         if not self.store.factory:
-            return self.read_snapshot().authorized_connection_ids(user_id, product)
-        query, parameters = self._authoring_grant_query(user_id, product)
-        rows = self.store.query('SELECT DISTINCT g.connection_id' + query, parameters)
-        return {row['connection_id'] for row in rows}
-
-    @staticmethod
-    def _authoring_grant_query(user_id, product):
-        """Require the grant and every product right on the same role."""
-        capability = f'{product}:access'
-        if capability not in PRODUCT_CAPABILITIES:
-            raise ValueError('Unknown product')
-        parameters = [user_id, SCHEMII_CONNECTION_OWNER_ID, capability]
-        query = """
-            FROM metadata.auth_role_connections g
-            JOIN metadata.auth_roles r ON r.id=g.role_id
-            JOIN metadata.auth_user_roles ur ON ur.role_id=r.id
+            return self.read_snapshot().dashboard_grants(user_id)
+        return self.store.query("""
+            SELECT g.* FROM metadata.auth_role_dashboards g
+            JOIN metadata.auth_user_roles ur ON ur.role_id=g.role_id
             JOIN metadata.auth_accounts a ON a.user_id=ur.user_id
-            WHERE ur.user_id=%s AND NOT a.disabled AND g.owner_id=%s
-              AND g.allow_authoring AND r.capabilities ? %s
-        """
-        if product == 'schemer':
-            query += ' AND r.capabilities ? %s'
-            parameters.append(SCHEMER_AUTHOR)
-        return query, tuple(parameters)
-
-    def _grants(self, user_id, key):
-        if self.store.factory:
-            table={'connections':'auth_role_connections','dashboards':'auth_role_dashboards'}[key]
-            owner_field = 'owner_id' if key == 'connections' else 'connection_owner_id'
-            return self.store.query('SELECT g.* FROM metadata.'+table+' g JOIN metadata.auth_user_roles ur ON ur.role_id=g.role_id JOIN metadata.auth_accounts a ON a.user_id=ur.user_id WHERE ur.user_id=%s AND NOT a.disabled AND g.'+owner_field+'=%s',(user_id,SCHEMII_CONNECTION_OWNER_ID))
-        with self.store.transaction() as state:
-            return _AuthReadSnapshot(self.enabled, state)._grants(user_id, key)
-
-    def connection_grants(self, user_id): return self._grants(user_id, 'connections')
-    def dashboard_grants(self, user_id): return self._grants(user_id, 'dashboards')
+            WHERE ur.user_id=%s AND NOT a.disabled AND g.connection_owner_id=%s
+        """, (user_id, SCHEMII_CONNECTION_OWNER_ID))
 
     def resolve(self, token):
         return sessions.resolve_session(self.store, token, with_capabilities=False)
@@ -538,29 +500,12 @@ class _AuthReadSnapshot:
             set(required) <= set(r['capabilities']) for r in self._user_roles.get(user_id, ()))
 
     def authoring_grants(self, user_id, product):
-        capability = f'{product}:access'
-        if capability not in PRODUCT_CAPABILITIES:
-            raise ValueError('Unknown product')
-        if not self.user(user_id):
-            return
-        for role in self._user_roles.get(user_id, ()):
-            if capability not in role['capabilities']:
-                continue
-            if product == 'schemer' and SCHEMER_AUTHOR not in role['capabilities']:
-                continue
-            for grant in role['connections']:
-                if grant['owner_id'] == SCHEMII_CONNECTION_OWNER_ID and grant['allow_authoring']:
-                    yield role['id'], grant
-
-    def _grants(self, user_id, key):
-        if not self.user(user_id):
-            return []
-        owner_field = 'owner_id' if key == 'connections' else 'connection_owner_id'
-        return [{**grant, 'role_id': role['id']} for role in self._user_roles.get(user_id, ())
-                for grant in role[key] if grant[owner_field] == SCHEMII_CONNECTION_OWNER_ID]
-
-    def connection_grants(self, user_id):
-        return self._grants(user_id, 'connections')
+        if self.user(user_id):
+            for row in memory_authoring_grants(self._user_roles.get(user_id, ()), product):
+                yield row['role_id'], row
 
     def dashboard_grants(self, user_id):
-        return self._grants(user_id, 'dashboards')
+        if not self.user(user_id):
+            return []
+        return [{**grant, 'role_id': role['id']} for role in self._user_roles.get(user_id, ())
+                for grant in role['dashboards'] if grant['connection_owner_id'] == SCHEMII_CONNECTION_OWNER_ID]

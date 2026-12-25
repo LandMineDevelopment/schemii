@@ -448,6 +448,7 @@ function guidance(design) {
 
 function message(state) {
   const { design, conflict, layoutConflict, notice, busy } = state;
+  if (busy === "designReview") return "Checking the working copy against this saved design…";
   if (busy === "designLoad") return "Loading design…";
   if (busy === "designSave") return "Validating and saving all changed definitions…";
   if (busy === "designExport") return "Preparing download…";
@@ -455,8 +456,7 @@ function message(state) {
   if (conflict) return "The workspace changed or a save is unconfirmed. Reload to compare with your drafts.";
   if (!design) return notice;
   const locked = !design.canEdit || !design.canExportSql;
-  const ordinal = design.unavailableOrdinal;
-  const affected = ordinal != null && design.document.objects[ordinal];
+  const { unavailableOrdinal: ordinal } = design, affected = ordinal != null && design.document.objects[ordinal];
   return [
     notice,
     locked && affected && `Object ${ordinal + 1}, ${affected.kind} ${quoted(affected.name)}.`,
@@ -477,8 +477,7 @@ function message(state) {
 export function bindSnapshotDesign(session, confirm) {
   const get = id => document.getElementById(`snapshot-design-${id}`);
   const panel = document.getElementById("snapshot-design");
-  const editor = get("editor");
-  const status = get("status");
+  const editor = get("editor"), status = get("status");
   const actions = session.design;
   const browser = createTableBrowser({
     root: get("browser"), panel, prefix: "snapshot-design-", toggle: get("explore"), summary: get("summary"),

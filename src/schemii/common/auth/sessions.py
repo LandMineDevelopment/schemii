@@ -1,7 +1,7 @@
 """Current session authority and narrowly scoped sign-in transactions."""
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 import hashlib
@@ -10,8 +10,10 @@ from time import time
 from typing import TYPE_CHECKING
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.connections.models import is_working_id
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_working_id
 from schemii.common.connections.store import ConnectionNotFoundError
+
+from .store import WORKING_FLAGS, authoring_query
 
 if TYPE_CHECKING:
     from schemii.common.connections.operations import TargetBinding
@@ -95,67 +97,80 @@ class WriteSession:
         if cursor.fetchone() is None:
             raise SessionEndedError()
 
-    def working_grants(self, auth: "AuthService | None", actor: str) -> dict[str, bool]:
-        """Read the active session and qualifying roles together, including direct access."""
-        if auth is not self._auth or auth is None or not auth.enabled:
+    def _grants(self, auth, actor, product, *, connection_id=None, required=(), role_id=None, cursor=None):
+        """Read one initiating session and its qualifying roles atomically."""
+        if auth is not self._auth or auth is None or not auth.enabled or not self._token_hash:
             raise SessionEndedError()
         store = auth.store
+        if cursor is not None:
+            if store.factory is None or connection_id is None:
+                raise SessionEndedError()
+            grant = auth.lock_authoring_grant(
+                cursor, actor, connection_id, product, required=required, role_id=role_id,
+            )
+            if grant is None:
+                return []
+            self.require_on_cursor(cursor, actor, pin=True)
+            return [grant]
+        filters = dict(connection_id=connection_id, required=required, role_id=role_id)
         if store.factory is None:
             with store.lock:
                 self._require_memory(actor)
-                rows = [
-                    grant for _, grant in auth.read_snapshot().authoring_grants(actor, "schemii")
-                    if is_working_id(grant["connection_id"])
-                ]
-        else:
-            query, params = auth._authoring_grant_query(actor, "schemii")
-            # LEFT JOIN distinguishes an ended session from a signed-in
-            # account with no working-copy grants, in a single statement.
-            rows = store.query(
-                """
-                SELECT grants.connection_id, grants.allow_row_updates
-                FROM metadata.auth_sessions s
-                JOIN metadata.auth_accounts active ON active.user_id = s.user_id
-                LEFT JOIN (SELECT g.connection_id, g.allow_row_updates
-                """ + query + """
-                    AND g.connection_id ~ '^work_'
-                ) grants ON true
-                WHERE s.user_id = %s AND s.token_hash = %s AND NOT active.disabled
-                  AND s.expires_at > extract(epoch FROM clock_timestamp())
-                """,
-                (*params, actor, self._token_hash),
-            )
-            if not rows:
-                raise SessionEndedError()
+                return store.authoring_grants(actor, product, **filters)
+        query, params = authoring_query(actor, product, **filters)
+        if connection_id is not None:
+            query += " LIMIT 1"
+        # A valid session with no qualifying role returns one empty grant.
+        rows = store.query(
+            """
+            SELECT grants.* FROM metadata.auth_sessions s
+            JOIN metadata.auth_accounts active ON active.user_id = s.user_id
+            LEFT JOIN (""" + query + """) grants ON true
+            WHERE s.user_id = %s AND s.token_hash = %s AND NOT active.disabled
+              AND s.expires_at > extract(epoch FROM clock_timestamp())
+            """,
+            (*params, actor, self._token_hash),
+        )
+        if not rows:
+            raise SessionEndedError()
+        return rows if rows[0]["connection_id"] is not None else []
+
+    def connection_access(self, auth, actor, connection_id, product, *, required=(), role_id=None, cursor=None):
+        if not connection_id:
+            return None
+        rows = self._grants(auth, actor, product, connection_id=connection_id,
+                            required=required, role_id=role_id, cursor=cursor)
+        return rows[0] if rows else None
+
+    def working_grants(self, auth: "AuthService | None", actor: str) -> dict[str, bool]:
         grants: dict[str, bool] = {}
-        for row in rows:
+        for row in self._grants(auth, actor, "schemii"):
             key = row["connection_id"]
-            if key is not None:
+            if is_working_id(key):
                 grants[key] = grants.get(key, False) or row.get("allow_row_updates") is True
         return grants
 
     @contextmanager
     def pin_working(
         self, auth: "AuthService | None", cursor, binding: "TargetBinding",
+        *, required: tuple[str, ...], role_id: str,
     ) -> Iterator[Callable[[], None]]:
-        """Pin grant and session. Time can still expire, so check again before commit."""
-        if auth is not self._auth or auth is None or not auth.enabled:
-            raise SessionEndedError()
+        """Fence the same role and session. Time can still expire before commit."""
         actor, profile = binding.actor_id, binding.identity.profile_id
-        if cursor is None:
-            if auth.store.factory is not None:
-                raise SessionEndedError()
-            with auth.store.lock:
-                if not self.working_grants(auth, actor).get(profile):
-                    raise ConnectionNotFoundError("Working copy was not found")
-                yield partial(self._require_memory, actor)
-            return
-        if auth.store.factory is None or not auth.lock_authoring_grant(
-            cursor, actor, profile, binding.product, row_updates=True,
-        ):
+        if (not role_id or binding.product != "schemii" or not is_working_id(profile)
+                or binding.identity.owner_id != SCHEMII_CONNECTION_OWNER_ID
+                or not set(required).intersection(WORKING_FLAGS)):
             raise ConnectionNotFoundError("Working copy was not found")
-        self.require_on_cursor(cursor, actor, pin=True)
-        yield partial(self.require_on_cursor, cursor, actor, pin=False)
+        if auth is None or (cursor is None) != (auth.store.factory is None):
+            raise SessionEndedError()
+        with auth.store.lock if cursor is None else nullcontext():
+            grant = self.connection_access(
+                auth, actor, profile, binding.product, required=required, role_id=role_id, cursor=cursor,
+            )
+            if grant is None:
+                raise ConnectionNotFoundError("Working copy was not found")
+            yield (partial(self._require_memory, actor) if cursor is None
+                   else partial(self.require_on_cursor, cursor, actor, pin=False))
 
     @contextmanager
     def memory_write(self, binding: "TargetBinding"):
@@ -167,10 +182,7 @@ class WriteSession:
             # Only the in-memory authority may be reentered here. Do not look
             # up the profile under this lock or check out a metadata connection.
             actor = binding.actor_id
-            grant = self._auth.connection_access(
-                actor, binding.identity.profile_id, binding.product
-            )
-            self._require_memory(actor)
+            grant = self.connection_access(self._auth, actor, binding.identity.profile_id, binding.product)
             if grant is None:
                 raise ConnectionNotFoundError("Managed snapshot was not found")
             yield

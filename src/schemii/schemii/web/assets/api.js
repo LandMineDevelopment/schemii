@@ -12,7 +12,6 @@ function workingRequest(action, { id, revision, actorId }, body, signal) {
 }
 
 export const workingApi = Object.freeze({
-  list: signal => requestJson(WORKING_ROOT, { signal }),
   catalog: (copy, signal) => workingRequest("catalog", copy, {}, signal),
   browse: (copy, body, signal) => workingRequest("browse", copy, body, signal),
   row: (copy, body, signal) => workingRequest("row", copy, body, signal),
@@ -24,12 +23,19 @@ const snapshotDesignRoot = id => `${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/des
 
 // Personal SQLite designs share the saved diagram's revision and access checks.
 export const snapshotApi = Object.freeze({
-  list: options => requestJson(SNAPSHOT_ROOT, options),
+  async list(options, sources = discoverConnections(options).catch(() => null)) {
+    // Saved diagrams have their own grants and remain usable when live discovery fails.
+    const [{ workspaces }, discovery] = await Promise.all([
+      requestJson(`${SNAPSHOT_ROOT}?savedOnly=true`, options), sources,
+    ]);
+    return { workspaces, profiles: discovery?.diagrams ?? [], discoveryFailed: !discovery };
+  },
   inspect: (body, options) => requestJson(SNAPSHOT_ROOT, { ...options, method: "POST", body }),
   open: (id, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}`, options),
   compare: (id, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/comparison`, options),
   saveLayout: (id, body, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/layout`, { ...options, method: "PUT", body }),
   design: (id, options) => requestJson(snapshotDesignRoot(id), options),
+  review: (id, revision, options) => requestJson(`${snapshotDesignRoot(id)}/review?expectedRevision=${revision}`, options),
   saveDesign: (id, body, options) => requestJson(snapshotDesignRoot(id), { ...options, method: "PUT", body }),
   async exportDesign(id, revision, format, { signal }) {
     if (format !== "json" && format !== "sql") throw new TypeError("Unknown design format");
@@ -102,6 +108,7 @@ const consoleRequest = (path, options = {}) => (
 function publicConnection(value) {
   return {
     id: value.id,
+    ownership: value.ownership,
     ownerId: value.ownerId,
     revision: value.revision,
     name: value.name,
@@ -117,6 +124,31 @@ function publicConnection(value) {
   };
 }
 
+export async function discoverConnections(options) {
+  const { actorId, connections } = await requestJson(`${API_ROOT}/connections/discovery?product=schemii`, options);
+  const servers = [], diagrams = [], working = [];
+  for (const { profile, database, namespace, mode, available, actions, generation, canReview, canCheckOutcome } of connections) {
+    if (!database || (profile.database && profile.database !== database) || !Array.isArray(actions)) continue;
+    const permits = action => available === true && actions.includes(action);
+    if (mode === "server" && profile.backend === "postgresql") {
+      servers.push({ ...publicConnection(profile), canTest: permits("test_connection"),
+        canInspect: permits("inspect_catalog") && permits("list_namespaces") });
+      continue;
+    }
+    if (profile.backend !== "sqlite" || namespace !== "main") continue;
+    const { id, name, revision } = profile;
+    const file = { id, name, revision, database, namespace, mode, generation };
+    if (permits("inspect_catalog")) diagrams.push({ ...file, canReview: canReview === true,
+      canQuery: permits("console_read"), canBrowse: permits("browse_rows"), canExport: permits("csv_export") });
+    if (mode === "read_write" && generation === null && actorId) {
+      const canBrowse = permits("inspect_catalog") && permits("browse_rows");
+      if (canBrowse || canCheckOutcome === true) working.push({ ...file, actorId, canBrowse,
+        allowRowUpdates: canBrowse && permits("update_row"), canCheckOutcome: canCheckOutcome === true });
+    }
+  }
+  return { servers, diagrams, working };
+}
+
 export const api = Object.freeze({
   listRawSessions: workspaceId => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions`),
   createRawSession: (workspaceId, body) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions`, { method: "POST", body }),
@@ -129,13 +161,7 @@ export const api = Object.freeze({
   cancelRawSession: (workspaceId, id) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(id)}/cancel`, { method: "POST", body: {} }),
   session: options => requestJson(`${API_ROOT}/session`, options),
   readiness: options => requestJson(`${API_ROOT}/readiness`, options),
-  async listConnections(options) {
-    const response = await requestJson(`${API_ROOT}/connections?product=schemii`, options);
-    return response.connections.map(publicConnection);
-  },
-  async getConnection(id, options) {
-    return publicConnection(await requestJson(`${API_ROOT}/connections/${encodeURIComponent(id)}?product=schemii`, options));
-  },
+  discoverConnections,
   async createConnection(body, options = {}) {
     return publicConnection(await requestJson(`${API_ROOT}/connections`, { ...options, method: "POST", body }));
   },

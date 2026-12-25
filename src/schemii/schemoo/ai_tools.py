@@ -19,7 +19,7 @@ from pydantic import Field, TypeAdapter, create_model
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.ai.inventory import Inventory, covers, granted_operations, requirements
-from schemii.common.ai.targets import check_source, check_target, fingerprint, list_namespaces
+from schemii.common.ai.targets import ai_file_grants, check_source, check_target, fingerprint, list_namespaces
 from schemii.common.connections.operations import TargetChangedError, TargetOperation
 from schemii.common.connections.service import ProductConnectionAccess
 from schemii.schemoo.ai_decision import delivery_inventory
@@ -390,25 +390,21 @@ def _json(value):
 
 
 def _inventory(services, owner, *, models=True, keys=None, cursor=None):
-    if keys is None:
-        library = services.models.list(owner) if models else ()
-        visible = services.connections.for_product("schemoo").list(owner)
-    else:
-        library, visible = delivery_inventory(services, owner, keys, cursor=cursor)
+    library, visible = delivery_inventory(services, owner, keys, models=models, cursor=cursor)
     connections = Inventory()
     sources = {}
-    for item in visible:
+    for item, grant in visible:
         try:
             with connection_routes.discovery_errors():
-                binding = services.connections.check_profile_operation(owner, "schemoo", item, TargetOperation.AI_READ)
+                binding = services.connections.check_profile_operation(owner, "schemoo", item, TargetOperation.AI_READ, grant=grant)
                 identity = fingerprint(binding)
                 if keys is None or item.id in keys:
                     connections.add({"id": item.id, "name": item.name, "database": item.database,
                                      "revision": item.revision}, identity,
-                                    granted_operations(services.connections, item, binding, keys[item.id]) if keys else ())
+                                    granted_operations(services.connections, item, binding, keys[item.id], grant=grant) if keys else ())
                 if library:
                     services.connections.check_profile_operation(
-                        owner, "schemoo", item, TargetOperation.MODEL_READ, expected=binding)
+                        owner, "schemoo", item, TargetOperation.MODEL_READ, expected=binding, grant=grant)
                     sources[item.owner_id or owner, item.id, item.database] = identity
         except ApiProblem:
             continue
@@ -523,8 +519,9 @@ class _ResultAccess(ProductConnectionAccess):
 
     def get(self, actor_id, connection_id):
         profile = super().get(actor_id, connection_id)
-        for operation in (TargetOperation.AI_READ, TargetOperation.MODEL_READ):
-            self._connections.check_profile_operation(actor_id, self.product, profile, operation)
+        grants = ai_file_grants(self._connections._auth, actor_id, self.product, [profile])
+        self._connections.check_profile_operation(actor_id, self.product, profile, TargetOperation.AI_READ,
+                                                  also=(TargetOperation.MODEL_READ,), grant=grants.get(connection_id))
         return profile
 
 
@@ -703,11 +700,11 @@ def zen_scope(services, owner, model_id, request=None):
     from schemii.common.ai.pi import PiError
 
     model = services.models.get(owner, model_id)
-    binding = check_target(services.connections.for_product("schemoo"), owner, model.connection_id)
-    identity = (binding.identity.owner_id, binding.identity.profile_id)
-    if (model.connection_owner_id or owner, model.connection_id) != identity:
-        raise PiError("permission_changed", status=409)
-    return ("schemoo", *identity)
+    try:
+        binding = check_source(services.connections.for_product("schemoo"), owner, model)
+    except ApiProblem as error:
+        raise PiError("permission_changed", status=409) from error
+    return ("schemoo", binding.identity.owner_id, binding.identity.profile_id)
 
 
 def bootstrap_scope(services, owner, connection_id):

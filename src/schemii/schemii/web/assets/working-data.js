@@ -1,11 +1,12 @@
 import { element, replace } from "#common/dom.js";
 import { createIconElement } from "#common/ui.js";
-import { workingApi } from "./api.js";
+import { discoverConnections, workingApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
+import { sourceLabels } from "./workspace-state.js";
 import { cellNode, renderSnapshotPage } from "./snapshot-results.js";
 
 const pageSize = 50;
-const access = copy => copy.allowRowUpdates ? "Edit existing rows" : "Read only";
+const access = copy => !copy.canBrowse ? "Save outcomes only" : copy.allowRowUpdates ? "Edit existing rows" : "Read only";
 const denied = error => [401, 403, 404, 410].includes(error.status);
 const outcomes = {
   committed: "Row saved.",
@@ -165,40 +166,49 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     }
   }
 
-  function refresh() {
+  const refresh = () => loadCopies();
+  function loadCopies(sources) {
     if (ended) return;
     screen();
     message("Loading working copies…");
-    return run(workingApi.list, ({ profiles, actorId }) => {
-      entry.hidden = !profiles.length && !dialog.open;
-      if (!dialog.open) return;
-      message(profiles.length ? "" : "No working copies are shared with you.");
+    entry.hidden = !dialog.open;
+    return run(signal => sources ?? discoverConnections({ signal }), discovery => {
+      if (!discovery) throw new Error("Working copies unavailable");
       list.hidden = false;
-      for (const profile of profiles) {
-        const item = { ...profile, actorId };
-        const open = action("Browse", () => openCopy(item));
-        open.ariaLabel = `Browse ${item.name}`;
+      message("");
+      const label = sourceLabels(discovery.working);
+      for (const item of discovery.working) {
+        let pending = [];
+        try { if (item.canCheckOutcome) pending = receipts(item); }
+        catch { message("Browser storage is unavailable. You can browse but cannot save."); }
+        if (!item.canBrowse && !pending.length) continue;
+        const title = label(item);
         const icon = createIconElement("database");
         icon.classList.add("ui-leading-icon");
         const card = element("article", { className: "workspace-row" }, [
           icon, element("div", { className: "workspace-summary" }, [
-            element("strong", { text: item.name }), element("span", { text: access(item) }),
-          ]), open,
+            element("strong", { text: title }), element("span", { text: access(item) }),
+          ]),
         ]);
-        try {
-          for (const receipt of item.allowRowUpdates ? receipts(item) : []) {
-            const check = action("Check outcome", () => {
-              screen(item, { table: receipt.table, key: receipt.key });
-              resolveSave(receipt.operationId);
-            });
-            card.append(element("div", { className: "working-pending" }, [
-              element("code", { text: `Save · ${receipt.operationId}` }), check,
-            ]));
-          }
-        } catch { message("Browser storage is unavailable. You can browse but cannot save."); }
+        if (item.canBrowse) {
+          const open = action("Browse", () => openCopy(item));
+          open.ariaLabel = `Browse ${title}`;
+          card.append(open);
+        }
+        for (const receipt of pending) {
+          const check = action("Check outcome", () => {
+            screen(item, { table: receipt.table, key: receipt.key });
+            resolveSave(receipt.operationId);
+          });
+          card.append(element("div", { className: "working-pending" }, [
+            element("code", { text: `Save · ${receipt.operationId}` }), check,
+          ]));
+        }
         list.append(card);
       }
-      get("title").focus();
+      entry.hidden = !list.childElementCount && !dialog.open;
+      if (!list.childElementCount) message("No working copies are shared with you.");
+      if (dialog.open) get("title").focus();
     }, () => {
       entry.hidden = false;
       message("Working copies unavailable.", refresh);
@@ -211,7 +221,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     get("toolbar").hidden = true;
     message("Loading tables…");
     run(signal => workingApi.catalog(copy, signal), ({ tables, allowRowUpdates }) => {
-      copy.allowRowUpdates = allowRowUpdates;
+      copy.allowRowUpdates &&= allowRowUpdates;
       if (!tables.length) return message("This working copy has no tables to browse.");
       replace(selector, ...tables.map(name => new Option(name, name)));
       browse(0);
@@ -225,7 +235,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     const table = selector.value;
     message("Loading rows…");
     run(signal => workingApi.browse(copy, { table, offset, limit: pageSize }, signal), page => {
-      copy.allowRowUpdates = page.allowRowUpdates;
+      copy.allowRowUpdates &&= page.allowRowUpdates;
       get("access").textContent = `SQLite · ${access(copy)}`;
       const editable = copy.allowRowUpdates && Number.isInteger(page.keyIndex) && !page.readOnlyReason;
       let target;
@@ -329,9 +339,9 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     const uncertain = outcome === "uncertain";
     const committed = outcome === "committed";
     fields.disabled = save.disabled = uncertain || committed || outcome === "stale";
-    get("reload").disabled = uncertain;
+    get("reload").disabled = uncertain || !copy.allowRowUpdates;
     message(outcomes[outcome], uncertain && (() => resolveSave(operationId)), "Check outcome");
-    if (outcome === "stale") status.append(action("Reload row", () => leave(() => edit(locator))));
+    if (outcome === "stale" && copy.allowRowUpdates) status.append(action("Reload row", () => leave(() => edit(locator))));
     const receipt = element("code", { text: operationId });
     if (committed) status.append(element("details", {}, [element("summary", { text: "Operation ID" }), receipt]));
     else status.append("Operation ID", receipt);
@@ -347,7 +357,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     if (!original) get("cancel").textContent = selector.length ? "Back to rows" : "Back to copies";
     get("record").scrollTop = 0;
     get("heading").focus();
-    refreshValues(committed ? operationId : null);
+    if (copy.allowRowUpdates) refreshValues(committed ? operationId : null);
   }
 
   function refreshValues(committedId) {
@@ -381,7 +391,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
 
   function close() {
     leave(() => {
-      screen();
+      if (copy) screen();
       dialog.close();
     });
   }
@@ -398,10 +408,11 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     replace(check, "Checking access…");
     if (document.hidden) return;
     const request = verification.begin();
-    workingApi.list(request.signal).then(({ profiles, actorId }) => {
+    discoverConnections({ signal: request.signal }).then(({ working }) => {
       if (!request.isCurrent()) return;
-      const active = profiles.find(item => item.id === copy?.id && item.revision === copy.revision);
-      if (!active || actorId !== copy.actorId || active.allowRowUpdates !== copy.allowRowUpdates) revoke();
+      const active = working.find(item => item.id === copy?.id && item.revision === copy.revision && item.database === copy.database);
+      if (!active || active.actorId !== copy.actorId || active.allowRowUpdates !== copy.allowRowUpdates
+          || active.canBrowse !== copy.canBrowse || active.canCheckOutcome !== copy.canCheckOutcome) revoke();
     }).catch(error => {
       if (!request.isCurrent()) return;
       if (denied(error)) revoke();
@@ -433,7 +444,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
   entry.addEventListener("click", () => {
     if (ended) return;
     openDialog(dialog);
-    refresh();
+    get("title").focus();
   });
   selector.addEventListener("change", () => browse(0));
   get("previous").addEventListener("click", () => browse(offset - pageSize));
@@ -462,17 +473,16 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
   });
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
-    clear();
-    if (manager.open && !document.hidden) refresh();
+    if (!manager.open || document.hidden) clear();
+    else if (list.hidden) refresh();
   });
   manager.addEventListener("close", () => { if (!manager.open && !dialog.open) clear(); });
   document.addEventListener("visibilitychange", checkAccess);
   window.addEventListener("schemii:sessionchange", endSession);
   window.addEventListener("schemii:logout", endSession);
   window.addEventListener("pagehide", () => { clear(); dialog.close(); });
-  window.addEventListener("pageshow", event => { if (event.persisted && manager.open) refresh(); });
   return {
-    refresh() { if (!dialog.open) return refresh(); },
+    refresh(sources) { if (!dialog.open) return loadCopies(sources); },
     close,
     get isOpen() { return dialog.open; },
     get hasDraft() { return changes.size > 0; },

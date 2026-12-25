@@ -36,6 +36,7 @@ from schemii.common.connections.models import (
 )
 
 from . import writable
+from .codec import database_key
 from .reader import admit
 from .snapshots import SnapshotRegistry, _configure
 
@@ -56,16 +57,12 @@ _SHARED = frozenset(
 @dataclass(frozen=True, slots=True)
 class SQLiteTarget:
     identity: TargetIdentity
-    name: str
     mode: Literal["read_only", "read_write"]
     sha256: str | None = field(default=None, repr=False)
 
     @property
     def resource(self) -> str:
-        (name,) = self.identity.resource.parts
-        if type(name) is not str:
-            raise BackendUnavailableError()
-        return name
+        return database_key(self.identity)
 
     @property
     def generation(self) -> int:
@@ -78,6 +75,7 @@ class SQLiteTarget:
 class SnapshotFiles:
     profile_type = ManagedSnapshotProfile
     resolved_type = ResolvedManagedSnapshot
+    mode: Literal["read_only"] = "read_only"
     operations = _SHARED | {
         TargetOperation.LIST_NAMESPACES,
         TargetOperation.CONSOLE_READ,
@@ -95,7 +93,7 @@ class SnapshotFiles:
         ):
             raise BackendUnavailableError()
         return TargetIdentity(
-            TargetResource("sqlite", (profile.snapshot_id,), profile.generation),
+            TargetResource("sqlite", (profile.database,), profile.generation),
             profile.owner_id,
             profile.id,
             profile.revision,
@@ -105,9 +103,7 @@ class SnapshotFiles:
     def _target(self, value: BaseModel) -> SQLiteTarget:
         if type(value) is not self.resolved_type:
             raise BackendUnavailableError()
-        return SQLiteTarget(
-            self.identity_for(value), value.name, "read_only", value.sha256
-        )
+        return SQLiteTarget(self.identity_for(value), self.mode, value.sha256)
 
     def list_available(self, budget: ReadBudget) -> tuple[SnapshotInfo, ...]:
         return self._registry.list_snapshots(
@@ -257,6 +253,7 @@ def _diagnostics(budget: ReadBudget) -> Iterator[None]:
 class WorkingFiles:
     profile_type = ManagedWorkingProfile
     resolved_type = ResolvedWorkingCopy
+    mode: Literal["read_write"] = "read_write"
     operations = _SHARED | {TargetOperation.UPDATE_ROW}
 
     def __init__(self) -> None:
@@ -271,7 +268,7 @@ class WorkingFiles:
         ):
             raise BackendUnavailableError()
         return TargetIdentity(
-            TargetResource("sqlite", (profile.writable_id,)),
+            TargetResource("sqlite", (profile.database,)),
             profile.owner_id,
             profile.id,
             profile.revision,
@@ -281,7 +278,7 @@ class WorkingFiles:
     def _target(self, value: BaseModel) -> SQLiteTarget:
         if type(value) is not self.resolved_type:
             raise BackendUnavailableError()
-        return SQLiteTarget(self.identity_for(value), value.name, "read_write")
+        return SQLiteTarget(self.identity_for(value), self.mode)
 
     def list_available(self, budget: ReadBudget) -> tuple[WritableInfo, ...]:
         with _diagnostics(budget):
