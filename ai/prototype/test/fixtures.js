@@ -12,9 +12,17 @@ export function sidecar(services) {
     request.url = url;
     request.headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
     const result = {};
-    output.writeHead ??= status => { result.status = status; };
-    output.end = data => { if (data !== undefined) result.data = JSON.parse(data); };
+    const onHead = output.writeHead?.bind(output);
+    let streaming = false;
+    let response;
+    output.writeHead = (status, headers) => {
+      result.status = status;
+      streaming = url === '/turns' && status === 200 && headers['Content-Type'] === 'application/x-ndjson';
+      onHead?.(status, headers);
+    };
+    output.end = data => { response = data; };
     await handler(request, output);
+    if (!streaming || response !== undefined) result.data = JSON.parse(response);
     return result;
   };
 }

@@ -242,8 +242,9 @@ test('malicious provider error text cannot expose credentials to the caller', as
 
 test('timeout aborts transport and returns a useful safe error', async (t) => {
   const runner = await setup({ timeoutMs: 40 });
-  const { started } = stalledFetch(t);
+  const { fetch, started } = stalledFetch(t);
   await assert.rejects(runner.run(turn('alice')), { code: 'timeout' });
+  assert.ok(fetch.mock.callCount() > 0, 'timeout must abort an active request');
   assert.equal((await started).aborted, true);
 });
 
