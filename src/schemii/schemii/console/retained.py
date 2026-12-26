@@ -50,6 +50,10 @@ class ExecutionScope:
     source_entries: Mapping[str, object] | None = field(default=None, repr=False)
     approved_sources: tuple[ApprovedSource, ...] | None = field(default=None, repr=False)
 
+    def check_grant(self) -> None:
+        if self.permissions is not None and self.permissions.revoked:
+            raise ConsoleServiceError(403, "console_connection_revoked", "Access to the database connection was revoked")
+
 
 @dataclass(slots=True)
 class _Execution:
@@ -240,6 +244,7 @@ class RetainedResults:
         with self._lock:
             if entry.interrupted or entry.invalid or self._closed:
                 raise ConsoleServiceError(410, "console_result_gone", "This result is no longer available.")
+            entry.scope.check_grant()
 
     def release(self, result: Result, *, unused_export=False) -> None:
         with ExitStack() as cleanup, self._lock:

@@ -1,15 +1,16 @@
 """Transactional account storage; PostgreSQL is authoritative on every request."""
+from collections import defaultdict
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
-from threading import Lock, RLock
+from threading import Event, Lock, RLock
 from weakref import WeakValueDictionary
 import hashlib
 import json
 import time
 
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id, is_working_id
-from schemii.common.connections.operations import TargetPermissions
+from schemii.common.connections.operations import GrantLifetime, TargetPermissions
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.database import MetadataConnectionFactory
 
@@ -121,14 +122,16 @@ class _GrantHistory:
     """Only retained evidence and in-flight checks keep this source alive."""
 
     def __init__(self):
-        self.versions: dict[object, object] = {}
+        self.versions: defaultdict[object, Event] = defaultdict(Event)
 
     def advance(self, before, after):
-        # Rotate on gain under the serialized writer, before the grant becomes
-        # visible. A rollback cannot change the identity of any existing grant.
-        versions = {key: value for key, value in self.versions.items() if key in before}
-        versions.update({key: object() for key in after - before})
-        self.versions = versions
+        # A previous removal is committed even if its callback hasn't run yet.
+        # Fence it before a new writer can restore the same grant.
+        for key in self.versions.keys() - before:
+            self.versions[key].set()
+        # Share signals with in-flight lookups only for previously visible grants.
+        self.versions = defaultdict(Event, {key: self.versions[key] for key in before})
+        return [self.versions[key] for key in before - after]
 
 
 def _lock_identity(cursor):
@@ -156,10 +159,12 @@ class AuthStore:
 
         def bind(permissions, report=None):
             grant = _grant_key(permissions, report)
-            version = versions.get(grant)
-            if history.versions.get(grant) is not version:
+            with self._observed_lock:
+                version = versions[grant]
+                current = history.versions[grant]
+            if current is not version or version.is_set():
                 raise ConnectionNotFoundError("Connection access changed")
-            return replace(permissions, lifetime=(history, version, grant))
+            return replace(permissions, lifetime=GrantLifetime(history, version))
 
         return bind
 
@@ -168,10 +173,21 @@ class AuthStore:
             return None
         with self._observed_lock:
             observed = list(self._observed.items())
+        lost = []
         for source, history in observed:
-            history.advance(_grants(before, *source), _grants(after, *source))
-        if self.on_grant_change is not None:
-            return self.on_grant_change(before, after)
+            previous, current = _grants(before, *source), _grants(after, *source)
+            with self._observed_lock:
+                lost.extend(history.advance(previous, current))
+        notify = self.on_grant_change(before, after) if self.on_grant_change is not None else None
+
+        def committed():
+            # An aborted removal must leave every live reader intact.
+            for version in lost:
+                version.set()
+            if notify:
+                notify()
+
+        return committed if lost else notify
 
     @contextmanager
     def transaction(self, write=False):
