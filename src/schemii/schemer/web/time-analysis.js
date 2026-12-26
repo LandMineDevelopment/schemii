@@ -1,12 +1,8 @@
-import { nodeColumns } from '#model/model-columns.js';
+import { isCalendarColumn, isNumericColumn, resolveField } from '#model/model-columns.js';
 import { availableFields } from './report-state.js';
 
-const timeType = /^(date|timestamp(?:\(\d+\))?(?: with(?:out)? time zone)?|timestamptz)$/i;
-
 function isTimeField(field, model, catalog) {
-  const node = model.definition.nodes.find(item => item.id === field.table);
-  const type = nodeColumns(model.definition, catalog, node).find(item => item.name === field.column)?.dataType || '';
-  return timeType.test(type);
+  return isCalendarColumn(resolveField(model.definition, catalog, field).column);
 }
 
 export function availableTimeDimensions(model, catalog) {
@@ -34,15 +30,20 @@ export function selectTimeDimension(tile, field) {
   }
 }
 
-export function timeAnalysisErrors(tile) {
+export function timeAnalysisErrors(tile, model, catalog) {
   const time = tile.timeAnalysis;
   if (!time) return [];
   const errors = [];
   if (['detail', 'kpi'].includes(tile.kind)) errors.push('Time analysis needs a grouped view.');
   if (!tile.dimensions.some(field => field.table === time.table && field.column === time.column)) errors.push('Choose a time dimension that is included in this view.');
+  else if (!isTimeField(time, model, catalog)) errors.push('Choose a date or timestamp for calendar grouping.');
   if (!time.timezone?.trim()) errors.push('Enter a time zone.');
   else { try { new Intl.DateTimeFormat('en', { timeZone: time.timezone }); } catch { errors.push('Enter a valid time zone, such as UTC or America/New_York.'); } }
   if (tile.measures.some(field => field.aggregate === 'none')) errors.push('Time analysis requires aggregated measures.');
+  else if ((time.runningTotal || time.comparison !== 'none') && tile.measures.some(field =>
+    !['count', 'count_distinct'].includes(field.aggregate) && !isNumericColumn(resolveField(model.definition, catalog, field).column))) {
+    errors.push('Comparisons and running totals require numeric measures. Choose a count or a numeric field.');
+  }
   return errors;
 }
 

@@ -1,4 +1,7 @@
-import { edgeRelationship } from "./logical-relationships.js";
+import { columnPairs, mappingLabel } from "./relationships.js";
+import { validateLogicalRelationship } from "./logical-relationships.js";
+import { resolveField, sameEquality } from "./model-columns.js";
+import { summaryRelationship } from "./summary-connection.js";
 /** Explain catalog-backed lookup cardinality, not query validity or permissions.
  * The server remains authoritative when validating and compiling the model.
  */
@@ -24,20 +27,24 @@ export function summaryLookup(draft, catalog, source, target) {
   for(let node=target;node!==source;){const step=parents.get(node);steps.unshift({...step,next:node});node=step.previous;}
   const path=[];let multiplying=false, logical=false;
   for(const {previous,next,edge} of steps){
-    const relation=edgeRelationship(edge,catalog);
-    if(!relation || (edge.kind !== "logical" && (nodes.get(edge.source).table!==relation.sourceTable || nodes.get(edge.target).table!==relation.targetTable)))
+    const from = nodes.get(edge.source), to = nodes.get(edge.target);
+    const relation = summaryRelationship(draft, catalog, edge, from, to);
+    const pairs = columnPairs(relation);
+    if (!pairs.length || (edge.kind === "logical" && validateLogicalRelationship(edge, draft, catalog)))
       return {status:"unknown",path:[],title:"Relationship needs refresh",message:"A relationship no longer matches the loaded schema. Refresh or repair the model before querying."};
     const forward=previous===edge.source;
     if(edge.kind === "logical") {
       logical=true;
       const table=catalog.tables?.find(table=>table.name===nodes.get(next).table);
-      const column=forward?edge.targetColumn:edge.sourceColumn;
-      const keys=[table?.primaryKey || [],...(table?.uniqueKeys || [])];
-      multiplying ||= !keys.some(key=>Array.isArray(key) && key.length===1 && key[0]===column);
-    } else multiplying ||= !forward;
-    path.push(`${nodes.get(previous).label}.${forward?relation.sourceColumn:relation.targetColumn} → ${nodes.get(next).label}.${forward?relation.targetColumn:relation.sourceColumn}`);
+      const column = table.columns.find(item => item.name === (forward ? edge.targetColumn : edge.sourceColumn));
+      const other = resolveField(draft, catalog, { table: previous, column: forward ? edge.sourceColumn : edge.targetColumn }).column;
+      const keys = [table.primaryKey || [], ...(column.nullable === false ? table.uniqueKeys || [] : [])];
+      multiplying ||= !sameEquality(column, other)
+        || !keys.some(key => key.length === 1 && key[0] === column.name);
+    } else multiplying ||= !forward && relation.sourceUnique !== true;
+    path.push(mappingLabel(from.label, to.label, pairs, !forward));
   }
   return multiplying
-    ? {status:"multiplying",path,title:"Lookup can multiply source records",message:"A joined column on this path is not known to be unique. Source-first summaries reject it; summarize those records separately before connecting them."}
+    ? {status:"multiplying",path,title:"Lookup can multiply source records",message:"This path may match several records for the same key. Summarize those records separately before connecting them."}
     : {status:"many_to_one",path,title:logical ? "Many-to-one lookup · unique key backed" : "Many-to-one lookup · foreign-key backed",message:"Each source record matches at most one record at every step. The referenced key is unique, so these lookup joins cannot multiply the records being summarized."};
 }

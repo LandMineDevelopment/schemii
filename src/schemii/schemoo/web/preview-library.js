@@ -14,7 +14,7 @@ function icon(name, label, callback) {
 
 function nameDialog({ title, initial, onSave }) {
   return namedAction({ title, initial, onSave, inputLabel: "Preview name", submitLabel: "Save preview",
-    description: "Saves query choices only. Model rules and PostgreSQL data are unchanged; results are never stored." });
+    description: "Saves query choices only. Model rules and source data stay unchanged. Results are never stored." });
 }
 
 /** Named query setups are independent records; the canvas/model remains shared. */
@@ -81,7 +81,7 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     if (blocked() || !active()) return;
     const selected = active(), origin = modelId;
     const deleted = await confirmAction({ title: "Delete saved preview?", message: `Delete “${selected.name}”?`,
-      details: "Only this saved query setup is removed. The model, other previews, and PostgreSQL data remain unchanged. Your current choices stay available as a working preview.",
+      details: "Only this saved query setup is removed. The model, other previews, and source data remain unchanged. Your current choices stay available as a working preview.",
       confirmLabel: "Delete preview", busyLabel: "Deleting…", onConfirm: async () => {
         if (modelId !== origin || blocked()) throw new Error("The model changed or is busy. Close this dialog and try again.");
         setPending(true); update();

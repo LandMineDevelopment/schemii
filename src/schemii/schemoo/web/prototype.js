@@ -1,4 +1,5 @@
-import { edgeRelationship, validateLogicalRelationship } from "./logical-relationships.js";
+import { validateLogicalRelationship } from "./logical-relationships.js";
+import { columnPairs, mappingLabel } from "./relationships.js";
 import { requestJson } from "#common/http.js";
 import { element } from "#common/dom.js";
 import { fetchModel, validateModel, persistModel, domainOptions } from "./model-api.js";
@@ -24,7 +25,7 @@ import { nodeColumns } from "./model-columns.js";
 import { openDerivedSource } from "./derived-dialog.js";
 import { repetitionDiagnostics, repetitionNotice, summarySeed } from "./repetition.js";
 import { conditionSummary } from "./derived-conditions.js";
-import { reconcileSourceCatalog, acceptSourceIssue } from "./source-reconciliation.js";
+import { reconcileSourceCatalog, acceptSourceIssue, ensureSourceConnections } from "./source-reconciliation.js";
 import { createModelAssistant } from "#common/model-assistant.js";
 
 const $ = id => document.getElementById(id), API = "/api/v1/schemoo";
@@ -409,24 +410,26 @@ function renderSelection() {
     outline.update(draft, new Set(diagnostics.cycleEdges), new Set(plan?.usedRelationships));
   } else if (selected?.edge) {
     const edge = draft.edges.find(e => e.id === selected.edge); if (!edge) return;
-    const r = edgeRelationship(edge, catalog);
     if (edge.kind === "logical") {
       host.append(element("h3",{text:"Logical relationship"}),element("p",{className:"hint",text:`${name(edge.source)}.${edge.sourceColumn} = ${name(edge.target)}.${edge.targetColumn}`}),element("p",{className:"hint",text:"Model equality join; no database constraint is created."}),icon("edit","Edit logical relationship",()=>editLogicalRelationship(edge)),icon("delete","Delete logical relationship",()=>{if(!confirm("Remove this logical relationship from the model?"))return;draft.edges=draft.edges.filter(other=>other.id!==edge.id);selected=null;refreshRelationships();}));
       const enabled=element("input",{attrs:{type:"checkbox","aria-label":"Relationship enabled"}});enabled.checked=edge.enabled;enabled.onchange=()=>{edge.enabled=enabled.checked;changed();};host.append(labeled("Enabled",enabled));
       return;
     }
+    const r = catalog.relationships.find(relation => relation.id === edge.relationshipId);
     if (!r) {
-      const source=draft.nodes.find(n=>n.id===edge.source),target=draft.nodes.find(n=>n.id===edge.target);
+      const source = draft.nodes.find(n => n.id === edge.source), target = draft.nodes.find(n => n.id === edge.target);
       const replacements=catalog.relationships.filter(relation=>relation.sourceTable===source?.table && relation.targetTable===target?.table && !draft.edges.some(other=>other.id!==edge.id && other.relationshipId===relation.id && other.source===edge.source && other.target===edge.target));
-      host.append(element("p", { className:"warning", text:"This foreign key is no longer present. Choose a compatible replacement or remove this relationship. Your model has been preserved." }),
-        modelSelect("Replacement foreign key", [["","Choose replacement foreign key"],...replacements.map(relation=>[relation.id,`${relation.sourceTable}.${relation.sourceColumn} → ${relation.targetTable}.${relation.targetColumn}`])],"",value=>{
-          if(!value)return;edge.relationshipId=value;refreshRelationships(selected);
+      host.append(element("p", { className:"warning", text:"This foreign key no longer connects these objects. Choose a replacement and enable it after review, or remove this relationship." }),
+        modelSelect("Replacement foreign key", [["","Choose replacement foreign key"],...replacements.map(relation=>[relation.id,mappingLabel(name(edge.source),name(edge.target),columnPairs(relation))])],"",value=>{
+          if(!value)return;edge.relationshipId=value;edge.enabled=false;refreshRelationships(selected);
         }),
         icon("delete", "Remove missing relationship", () => { if(!confirm("Remove this missing relationship from the model? No database objects or data will be changed."))return;draft.edges = draft.edges.filter(e => e.id !== edge.id); selected = null; refreshRelationships(); }));
       if(!replacements.length)host.append(element("p",{className:"hint",text:"No unused foreign key connects these physical source tables. Repair missing tables first or remove this connection."}));
       return;
     }
-    host.append(helpHeading("Relationship role", "aliases"),element("p", { className: "hint", text: `${r.sourceColumn} → ${r.targetColumn}. Endpoints must be occurrences of the FK's physical tables.` }));
+    host.append(helpHeading("Relationship role", "aliases"),
+      element("p", { className: "hint", text: mappingLabel(r.sourceTable, r.targetTable, columnPairs(r)) }),
+      element("p", { className: "hint", text: "The database defines these columns. Choose the model object for each role." }));
     for (const side of ["source","target"]) {
       const select = modelSelect(`${side} occurrence`, draft.nodes.filter(n => !n.derivation && n.table === r[`${side}Table`]).map(n => [n.id,n.label]), edge[side], value => {
         const next={...edge,[side]:value};
@@ -465,19 +468,7 @@ function addTable(table) {
   draft.nodes.push(node);
   const canonical = new Map(draft.nodes.filter(candidate => !candidate.derivation && candidate.id === candidate.table)
     .map(candidate => [candidate.table, candidate.id]));
-  const tuples = new Set(draft.edges.map(edge => JSON.stringify([edge.relationshipId, edge.source, edge.target])));
-  const ids = new Set(draft.edges.map(edge => edge.id));
-  for (const relationship of catalog.relationships) {
-    const sourceId = canonical.get(relationship.sourceTable), targetId = canonical.get(relationship.targetTable);
-    if (!sourceId || !targetId) continue;
-    const tuple = JSON.stringify([relationship.id, sourceId, targetId]);
-    if (tuples.has(tuple)) continue;
-    let id = `source_fk_${relationship.id}`, suffix = 2;
-    while (ids.has(id)) id = `source_fk_${relationship.id}_${suffix++}`;
-    draft.edges.push({ id, relationshipId: relationship.id, source: sourceId, target: targetId, enabled: false });
-    ids.add(id); tuples.add(tuple);
-  }
-  ensureAliasConnections(draft, catalog);
+  ensureSourceConnections(draft, catalog, canonical);
   selected = { node: node.id }; diagnostics = {}; refreshForms(); changed();
   $("table-pane").scrollTop = 0;
 }

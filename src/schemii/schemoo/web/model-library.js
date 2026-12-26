@@ -133,7 +133,7 @@ export async function openModelLibrary(onOpen, options = {}) {
             const suffix = ` copy ${n}`; initial = model.name.slice(0, 128 - suffix.length) + suffix;
           }
           await namedAction({ title: "Duplicate model", initial, inputLabel: "New model name", submitLabel: "Create copy", busyLabel: "Copying…", allowRetry: false,
-            description: "Creates an independent copy of the saved model, aliases, filters, calculations, layout, working preview, and saved previews. Save pending edits first. The copy uses the same PostgreSQL connection; database data, credentials, results, and chat history are not copied.",
+            description: "Creates an independent copy of the saved model, aliases, filters, calculations, layout, working preview, and saved previews. Save pending edits first. The copy uses the same connection and excludes source data, credentials, results, and chat history.",
             onSave: async name => {
               if (!canDelete(model)) throw new Error("Wait for the current operation to finish, then reopen this dialog.");
               try {
@@ -160,7 +160,7 @@ export async function openModelLibrary(onOpen, options = {}) {
           if (!await confirmModelDeletion(model)) return;
           refreshActions.delete(refreshRow);
           models.splice(models.indexOf(model), 1);
-          row.remove(); status.textContent = `Deleted “${model.name}”. PostgreSQL data was not changed.`;
+          row.remove(); status.textContent = `Deleted “${model.name}”. Source data is unchanged.`;
           if (!list.children.length) list.append(element("p", { className: "hint", text: "No saved models remain. Create a model below to get started." }));
           await onDeleted(model);
           if (dialog.open) (list.querySelector("button") || refresh).focus();

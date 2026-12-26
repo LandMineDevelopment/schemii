@@ -2,8 +2,7 @@ import { element } from '#common/dom.js';
 import { createIconButton } from '#common/ui.js';
 import { modelSelect, disposeSelects } from '#model/select.js';
 import { renderReportFilters, renderParameterValues } from '#model/filter-controls.js';
-import { fieldLabel } from '#model/model-columns.js';
-import { aggregateChoices } from './report-state.js';
+import { aggregateChoices, fieldLabel } from '#model/model-columns.js';
 import { timeDimensions } from './time-analysis.js';
 import { renderTimeAnalysis } from './time-analysis-editor.js';
 import { TILE_TYPES, tileErrors, fieldChoices, fieldKey } from './dashboard-state.js';
@@ -31,7 +30,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
   const tabbar = element('div', { className: 'editor-tabs ui-segmented', attrs: { role: 'tablist', 'aria-label': 'Tile configuration' } });
   let tab = 'fields', pending = false, invalid = false;
   function validate() {
-    const problem = tileErrors(current).join(' ');
+    const problem = tileErrors(current, model, catalog).join(' ');
     if (error.textContent !== problem) error.textContent = problem;
     invalid = Boolean(problem);
     return !invalid;

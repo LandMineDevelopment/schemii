@@ -3,6 +3,7 @@ import { createIconButton } from "/assets/common/ui.js";
 import { helpButton, helpHeading } from "./help.js";
 import { modelSelect, domainSelect, disposeSelects } from "./select.js";
 import { exposedFields } from "./model-state.js";
+import { isCalendarColumn } from "./model-columns.js";
 import { columnComparisonOperators, comparisonColumns } from "./column-comparisons.js";
 import { describeFilterCondition } from "./model-filter-links.js";
 import { validationKey } from "./editor-validation.js";
@@ -84,13 +85,11 @@ export function conditionsEditor(conditions, { draft, catalog, onChange, refresh
   const available = new Set(options.map(([key]) => key));
   const body = element("div", { className: "mf-conditions" });
   conditions.forEach((condition, index) => {
-    if (condition.domain) condition.domain = sourceDomain(condition, draft);
     const row = element("div", { className: "mf-condition" });
     const fieldValue = JSON.stringify([condition.table, condition.column]);
     const preselected = !condition.column && draft.nodes.find(n=>n.id===condition.table);
     const source = draft.nodes.find(n => n.id === condition.table);
     const sourceColumn = catalog.tables.find(t => t.name === source?.table)?.columns.find(c => c.name === condition.column);
-    const sourceType = sourceColumn?.dataType;
     const unavailable = condition.column && (fixedField ? !sourceColumn : !available.has(fieldValue));
     let fieldChoices = options;
     if (preselected) fieldChoices = [...options.filter((_, i) => choices[i].table === condition.table), ...options.filter((_, i) => choices[i].table !== condition.table)];
@@ -104,7 +103,7 @@ export function conditionsEditor(conditions, { draft, catalog, onChange, refresh
       refresh();
     });
     if (!fixedField) field.querySelector("input").placeholder = preselected ? `Choose a column from ${preselected.label}` : "Search source or column";
-    const operatorChoices = operators.filter(([value]) => value !== "range_contains_date" || (!allowToday && sourceType === "daterange") || condition.operator === value);
+    const operatorChoices = operators.filter(([value]) => value !== "range_contains_date" || (!allowToday && sourceColumn?.family === "date_range") || condition.operator === value);
     const op = select(`${prefix} condition ${index + 1} operator`, operatorChoices, condition.operator, value => {
       if (isList(value) !== isList(condition.operator)) {
         condition.value = isList(value) ? (condition.value != null && condition.value !== "" ? [condition.value] : []) : null;
@@ -126,14 +125,14 @@ export function conditionsEditor(conditions, { draft, catalog, onChange, refresh
     row.append(labeled("Comparison", op));
     if (!singleCondition) row.append(action("close", `Remove ${prefix} condition ${index + 1}`, () => { conditions.splice(index, 1); refresh(); }));
     if (!["is_null", "not_null"].includes(condition.operator)) {
-      const dataType = sourceType || "";
-      const canCompareColumn = columnComparisonOperators.has(condition.operator);
-      const canUseToday = allowToday && /^(date|timestamp)/.test(dataType) && canCompareColumn;
+      const comparison = columnComparisonOperators.has(condition.operator);
+      const canCompareColumn = comparison && sourceColumn?.comparisonGroup;
+      const canUseToday = allowToday && comparison && isCalendarColumn(sourceColumn);
       // Tagged selector values keep user-authored parameter IDs distinct from operand modes.
       const mode = condition.compareColumn != null ? ["column"] : condition.parameterId != null ? ["parameter", condition.parameterId] : [condition.valueSource === "today" ? "today" : "literal"];
       const modes = [[JSON.stringify(["literal"]), allowToday ? "Fixed value" : "Literal value"],
-        ...(canCompareColumn ? [[JSON.stringify(["column"]), "Column"]] : []),
-        ...(canUseToday ? [[JSON.stringify(["today"]), "Today (UTC) · evaluated when run"]] : []),
+        ...(canCompareColumn || condition.compareColumn != null ? [[JSON.stringify(["column"]), "Column"]] : []),
+        ...(canUseToday || condition.valueSource === "today" ? [[JSON.stringify(["today"]), canUseToday ? "Today (UTC) · evaluated when run" : "Today (unavailable)"]] : []),
         ...inputs.map(p => [JSON.stringify(["parameter", p.id]), p.label || "Unnamed parameter"])];
       if (modes.length > 1) {
         const binding = select(`${prefix} condition ${index + 1} value source`, modes, JSON.stringify(mode), value => {
@@ -158,12 +157,13 @@ export function conditionsEditor(conditions, { draft, catalog, onChange, refresh
         row.append(element("p", { className: "mf-help mf-wide", text: `Compares both columns on each row of ${source?.label || condition.table}. Only compatible columns from this source are available.` }));
         if (missing || !columns.length) row.append(element("p", { className: "warning mf-wide", attrs: { role: "alert" }, text: missing ? "The comparison column is no longer available or compatible. Choose a replacement; this condition has not been removed." : "No compatible columns are available here." }));
       }
-      else if (allowToday && condition.valueSource === "today") row.append(element("p", { className: "mf-help mf-wide", text: "The server uses today's UTC date for this query. It is recalculated on the next run; no date is frozen into the saved model." }));
+      else if (allowToday && condition.valueSource === "today") row.append(element("p", { className: "mf-help mf-wide",
+        text: canUseToday ? "The server uses today’s UTC date each time this query runs." : "Choose a date or timestamp to use Today, or select a different comparison value." }));
       else if (!condition.parameterId) {
         const label = `${prefix} condition ${index + 1} value`;
         const multiple = isList(condition.operator);
         const literalInput = condition.domain && onLoadDomain
-          ? domainSelect({ label, multiple, value: condition.value, loadOptions: search => onLoadDomain({ draft, domain: sourceDomain(condition, draft), search }), onChange: value => { condition.value = value; onChange(); } })
+          ? domainSelect({ label, multiple, value: condition.value, loadOptions: search => onLoadDomain({ draft, domain: condition.domain, search }), onChange: value => { condition.value = value; onChange(); } })
           : literalControl(label, condition.value, value => { condition.value = value; onChange(); }, multiple, "Enter a fixed value");
         if (condition.operator === "range_contains_date") literalInput.type = "date";
         const literal = labeled(multiple ? "Fixed values" : "Fixed value", validationKey(literalInput, `${validationPrefix}:${index}:value`)); literal.classList.add("mf-wide"); row.append(literal);

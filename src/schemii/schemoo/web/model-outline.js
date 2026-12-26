@@ -1,6 +1,6 @@
 import { element } from "#common/dom.js";
 import { createIconElement } from "#common/ui.js";
-import { edgeRelationship } from "./logical-relationships.js";
+import { columnPairs, edgeRelationship, mappingLabel, needsRole } from "./relationships.js";
 import { nodeColumns } from "./model-columns.js";
 import { exposedFields } from "./model-state.js";
 import { isAlias } from "./alias-model.js";
@@ -62,18 +62,23 @@ export function createModelOutline({ onLocate, onInspect, onToggle }) {
   function renderRelationships(draft, catalog) {
     connections.clear();
     rows.clear();
-    const names = new Map(draft.nodes.map(node => [node.id, node.label || node.table]));
+    const nodes = new Map(draft.nodes.map(node => [node.id, node]));
     for (const edge of draft.edges) {
-      const relation = edgeRelationship(edge, catalog);
-      const text = `${names.get(edge.source)}.${relation?.sourceColumn || "missing FK"} → ${names.get(edge.target)}.${relation?.targetColumn || "missing FK"}`;
+      const source = nodes.get(edge.source), target = nodes.get(edge.target);
+      const relation = edgeRelationship(edge, catalog, source, target);
+      const mapping = mappingLabel(source?.label || source?.table || edge.source, target?.label || target?.table || edge.target, columnPairs(relation));
+      const text = edge.kind === "logical" ? `${mapping} · Logical` : mapping;
       rows.set(edge.id, makeRow(edge, text, false));
     }
     $("relationships").replaceChildren(...Array.from(rows.values(), r => r.row));
+    if (draft.edges.some(edge => needsRole(edge, draft.edges))) $("relationships").prepend(element("p", {
+      className: "hint", text: "Enable one connection per pair. Choose an alias for a second role or a self-reference.",
+    }));
     if (!rows.size) $("relationships").append(element("p", { className: "hint", text: "Connect compatible columns to query several sources together." }));
   }
 
   function makeRow(edge, text, local) {
-    const checkbox = element("input", { type: "checkbox", attrs: { "aria-label": local ? `Enable connection ${text}` : `Enable ${edge.id}` } });
+    const checkbox = element("input", { type: "checkbox", attrs: { "aria-label": `Enable connection ${text}` } });
     checkbox.onchange = () => { edge.enabled = checkbox.checked; onToggle(); };
     const edit = element("button", { type: "button", className: local ? "node-edge-name" : "edge-name" });
     edit.onclick = () => onInspect({ edge: edge.id });

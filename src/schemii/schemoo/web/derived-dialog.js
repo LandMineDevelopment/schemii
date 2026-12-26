@@ -1,11 +1,12 @@
 import { columnComparisonIssue } from "./column-comparisons.js";
+import { isCalendarColumn, isNumericColumn } from "./model-columns.js";
 import { element } from "#common/dom.js";
 import { createIconButton } from "/assets/common/ui.js";
 import { modelSelect, disposeSelects } from "./select.js";
 import { conditionsEditor } from "./filter-controls.js";
 import { conditionSources } from "./derived-conditions.js";
 import { helpHeading } from "./help.js";
-import { suggestSummaryConnection } from "./summary-connection.js";
+import { suggestSummaryConnection, summaryTargets } from "./summary-connection.js";
 import { summaryLookup } from "./summary-lookup.js";
 import { validationKey, clearEditorValidation, showEditorValidation } from "./editor-validation.js";
 
@@ -24,6 +25,13 @@ export function openDerivedSource({ draft, catalog, owner, existing, initial, on
   let target = definition.connection?.target || owner?.id || source;
   if (definition.kind === "aggregate" && !definition.connection) definition.connection = {target, columns: definition.groupBy.map(column => ({source:column,target:column}))};
   const columns = id => catalog.tables.find(t => t.name === physical.find(n => n.id === id)?.table)?.columns || [];
+  const targetsFor = key => summaryTargets(draft, catalog, source, target, key);
+  const summaryOptions = summaries.filter(([key]) => key !== "list" || catalog.supportsListAggregate);
+  const operations = () => definition.kind === "row" ? arithmetic : summaryOptions;
+  function sourceColumns(output) {
+    const available = columns(output.nodeId || source);
+    return definition.kind === "row" || ["sum", "avg"].includes(output.operation) ? available.filter(isNumericColumn) : available;
+  }
   const dialog = element("dialog", { className: "mf-dialog derived-dialog", attrs: { "aria-label": existing ? "Edit calculated source" : "Add calculated source" } });
   const body = element("div", { className: "derived-body" });
   const error = element("p", { attrs: { role: "alert" }, className: "mf-dialog-error" });
@@ -31,11 +39,20 @@ export function openDerivedSource({ draft, catalog, owner, existing, initial, on
   validationKey(name, "derived:name");
   name.value = existing?.label || initial?.label || `${physical.find(n => n.id === source)?.label} calculations`;
   const button = (text, fn) => { const b = element("button", { type: "button", className: "ui-button", text }); b.onclick = fn; return b; };
-  const newOutput = () => ({ id: uid("field"), label: "", operation: definition.kind === "row" ? "add" : "list", column: "", nodeId: source, distinct: false, delimiter: ", " });
-  const suggestConnection = () => {
-    const mapping = suggestSummaryConnection(draft,catalog,source,target);
-    definition.groupBy = mapping.map(pair=>pair.source);
-    definition.connection = {target,columns:mapping};
+  const newOutput = () => ({ id: uid("field"), label: "", operation: operations()[0][0], column: "", nodeId: source, distinct: false, delimiter: ", " });
+  let suggestion = [];
+  function groupingColumns(previous) {
+    // Keep authored destinations. Drop every automatic pair if the grouping loses part of the key.
+    const complete = suggestion.every(pair => definition.groupBy.includes(pair.source));
+    return definition.groupBy.map(key =>
+      previous.find(pair => pair.source === key && pair.target && !suggestion.includes(pair))
+      || (complete && suggestion.find(pair => pair.source === key))
+      || { source: key, target: source === target && targetsFor(key).some(c => c.name === key) ? key : "" });
+  }
+  const suggestConnection = (keepGrouping = false) => {
+    suggestion = suggestSummaryConnection(draft, catalog, source, target);
+    if (!keepGrouping) definition.groupBy = suggestion.map(pair => pair.source);
+    definition.connection = { target, columns: groupingColumns([]) };
   };
   if (!definition.outputs.length) definition.outputs.push(newOutput());
   function render() {
@@ -57,8 +74,7 @@ export function openDerivedSource({ draft, catalog, owner, existing, initial, on
         const input = element("input", { attrs: { type: "checkbox" } }); input.checked = definition.groupBy.includes(column.name);
         input.onchange = () => {
           definition.groupBy = input.checked ? [...definition.groupBy,column.name] : definition.groupBy.filter(n => n !== column.name);
-          const previous = definition.connection.columns;
-          definition.connection.columns = definition.groupBy.map(key=>previous.find(pair=>pair.source===key) || {source:key,target:source===target ? key : ""});
+          definition.connection.columns = groupingColumns(definition.connection.columns);
           render();
         };
         keys.append(element("label", {}, [input, column.name]));
@@ -73,7 +89,14 @@ export function openDerivedSource({ draft, catalog, owner, existing, initial, on
       const title = element("input", { attrs: { "aria-label": `Field ${index+1} name`, placeholder: "e.g. Certification names", maxlength: 100 } }); title.value = output.label;
       validationKey(title, `derived:output:${index}:name`);
       title.oninput = () => { output.label = title.value; };
-      card.append(element("header", {}, [element("strong", { text: `Field ${index+1}` }), remove]), labeled("Field name", title), labeled("Operation", modelSelect(`Field ${index+1} operation`, definition.kind === "row" ? arithmetic : summaries, output.operation, value => { output.operation = value; render(); })));
+      const operation = modelSelect(`Field ${index+1} operation`, operations(), output.operation, value => {
+        output.operation = value;
+        if (!sourceColumns(output).some(column => column.name === output.column)) output.column = "";
+        render();
+      });
+      card.append(element("header", {}, [element("strong", { text: `Field ${index+1}` }), remove]), labeled("Field name", title),
+        labeled("Operation", validationKey(operation, `derived:output:${index}:operation`)));
+      if (output.operation === "list" && !catalog.supportsListAggregate) card.append(note("Text lists are unavailable for this source. Choose another operation."));
       if (definition.kind === "aggregate") {
         card.append(labeled("Values from object", modelSelect(`Field ${index+1} source`, physical.map(n => [n.id,n.label]), output.nodeId || source, id => { output.nodeId=id; output.column=""; render(); })));
         const lookup=summaryLookup(draft,catalog,source,output.nodeId || source);
@@ -83,11 +106,11 @@ export function openDerivedSource({ draft, catalog, owner, existing, initial, on
           note(lookup.message),
         ]));
       }
-      const numeric = definition.kind === "row" || ["sum","avg"].includes(output.operation);
-      const choices = columns(output.nodeId || source).filter(c => !numeric || /^(smallint|integer|bigint|numeric|decimal|real|double precision)/.test(c.dataType)).map(c => [c.name,`${c.name} · ${c.dataType}`]);
+      const choices = sourceColumns(output).map(c => [c.name, `${c.name} · ${c.dataType}`]);
+      if (!choices.length) card.append(note("No available columns support this operation. Choose another source or operation."));
       card.append(labeled("Source column", validationKey(modelSelect(`Field ${index+1} column`, choices, output.column, value => { output.column=value; }), `derived:output:${index}:column`)));
       if (definition.kind === "row") card.append(labeled("Second column", validationKey(modelSelect(`Field ${index+1} second column`, choices, output.operand || "", value => { output.operand=value; }), `derived:output:${index}:operand`)));
-      if (output.operation === "list") {
+      if (output.operation === "list" && catalog.supportsListAggregate) {
         const delimiter = element("input", { attrs: { "aria-label": `Field ${index+1} separator`, maxlength: 20 } }); delimiter.value = output.delimiter;
         delimiter.oninput = () => { output.delimiter=delimiter.value; };
         const distinct = element("input", { attrs: { type: "checkbox" } }); distinct.checked=output.distinct;
@@ -108,11 +131,17 @@ export function openDerivedSource({ draft, catalog, owner, existing, initial, on
     if (definition.kind === "aggregate") {
       const connection = element("section", {className:"derived-output"}, [helpHeading("3. Model connection", "summarySetup"),
         labeled("Connect summary to",modelSelect("Connect summary to",physical.map(n=>[n.id,n.label]),target,id=>{
-          target=id; definition.connection.target=id;
-          const suggested=suggestSummaryConnection(draft,catalog,source,target);
-          definition.connection.columns=definition.groupBy.map(key=>suggested.find(pair=>pair.source===key) || {source:key,target:""});render();
-        })), note("Map every grouping column to a unique record in the connected table. Existing foreign keys prefill the mapping when unambiguous; you can change it.")]);
-      for (const pair of definition.connection.columns) connection.append(labeled(`${pair.source} →`,validationKey(modelSelect(`Connect ${pair.source} to column`,columns(target).map(c=>[c.name,`${c.name} · ${c.dataType}`]),pair.target,column=>{pair.target=column;updateSummary();}), `derived:mapping:${pair.source}`)));
+          target=id; suggestConnection(true); render();
+        })), note("Map all grouping columns to a unique key in the connected table. Only columns with matching comparison rules are available.")]);
+      for (const [index, pair] of definition.connection.columns.entries()) {
+        const targets = targetsFor(pair.source).map(c => [c.name, `${c.name} · ${c.dataType}`]);
+        if (!targets.length) connection.append(note(`No compatible destination for ${pair.source}. Change the grouping or choose another table.`));
+        const picker = modelSelect(`Connect ${pair.source} to column`, targets, pair.target, column => {
+          definition.connection.columns[index] = { source: pair.source, target: column };
+          updateSummary();
+        });
+        connection.append(labeled(`${pair.source} →`, validationKey(picker, `derived:mapping:${pair.source}`)));
+      }
       const summary=note("");summary.setAttribute("role","status");
       function updateSummary(){
         const label=id=>physical.find(n=>n.id===id)?.label || id;
@@ -130,17 +159,22 @@ export function openDerivedSource({ draft, catalog, owner, existing, initial, on
     if (definition.kind === "aggregate" && !definition.groupBy.length) add("derived:grouping", "Choose at least one grouping column.");
     for (const [index,output] of definition.outputs.entries()) {
       if (!output.label.trim()) add(`derived:output:${index}:name`, `Give field ${index+1} a name.`);
-      const sourceColumns=columns(output.nodeId || source);
-      if (!sourceColumns.some(column=>column.name===output.column)) add(`derived:output:${index}:column`, `Choose a valid source column for field ${index+1}.`);
-      if (definition.kind === "row" && !sourceColumns.some(column=>column.name===output.operand)) add(`derived:output:${index}:operand`, `Choose a valid second column for field ${index+1}.`);
+      if (!operations().some(([key]) => key === output.operation)) add(`derived:output:${index}:operation`, `Choose a supported operation for field ${index+1}.`);
+      const available = sourceColumns(output);
+      if (!available.some(column=>column.name===output.column)) add(`derived:output:${index}:column`, `Choose a valid source column for field ${index+1}.`);
+      if (definition.kind === "row" && !available.some(column=>column.name===output.operand)) add(`derived:output:${index}:operand`, `Choose a valid second column for field ${index+1}.`);
     }
-    if(definition.kind === "aggregate") for(const pair of definition.connection.columns) if(!columns(target).some(column=>column.name===pair.target)) add(`derived:mapping:${pair.source}`,`Choose a destination column for ${pair.source}.`);
+    if (definition.kind === "aggregate") for (const pair of definition.connection.columns) {
+      if (!targetsFor(pair.source).some(column => column.name === pair.target)) add(`derived:mapping:${pair.source}`, `Choose a compatible destination for ${pair.source}.`);
+    }
     for(const [index,output] of definition.outputs.entries()) for(const [conditionIndex,condition] of (output.conditions || []).entries()) {
       const key=`derived:output:${index}:condition:${conditionIndex}`;
       const comparisonIssue = columnComparisonIssue(condition, draft, catalog);
       if (comparisonIssue) add(`${key}:comparison`, comparisonIssue);
       const allowed=conditionSources(draft,definition,output);
-      if(!allowed.has(condition.table) || !columns(condition.table).some(c=>c.name===condition.column)) add(`${key}:field`, `Choose a valid condition column for field ${index+1}.`);
+      const column = columns(condition.table).find(c => c.name === condition.column);
+      if(!allowed.has(condition.table) || !column) add(`${key}:field`, `Choose a valid condition column for field ${index+1}.`);
+      else if (condition.valueSource === "today" && !isCalendarColumn(column)) add(`${key}:value-source`, "Today requires a date or timestamp.");
       if(["in","not_in"].includes(condition.operator) && (!Array.isArray(condition.value) || !condition.value.length)) add(`${key}:value`, `Choose at least one value for field ${index+1}'s list condition.`);
       if(!["is_null","not_null"].includes(condition.operator) && condition.valueSource!=="today" && condition.compareColumn == null && condition.value == null) add(`${key}:value`, `Choose a comparison value for field ${index+1}'s condition.`);
     }

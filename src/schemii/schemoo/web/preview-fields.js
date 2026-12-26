@@ -3,7 +3,7 @@ import { createIconButton } from "/assets/common/ui.js";
 import { installSortableList, reorderedValues } from "/assets/common/sortable.js";
 import { modelSelect, disposeSelects } from "./select.js";
 import { exposedFields } from "./model-state.js";
-import { nodeColumns } from "./model-columns.js";
+import { aggregateChoices, nodeColumns } from "./model-columns.js";
 import { tablePreviewAdditions, PREVIEW_OUTPUT_LIMIT } from "./preview-state.js";
 
 const additions = new WeakMap();
@@ -13,15 +13,6 @@ const sameOutput = (a, b) => a.table === b.table && a.column === b.column && (a.
 function action(icon, label, callback, disabled = false) {
   const button = createIconButton({ icon, label, className: "ui-button" });
   button.disabled = disabled; button.onclick = callback; return button;
-}
-function aggregates(field, draft, catalog) {
-  const node = draft.nodes.find(n => n.id === field?.table);
-  const type = nodeColumns(draft, catalog, node).find(c => c.name === field?.column)?.dataType || "";
-  if (node?.derivation?.kind === "aggregate") return [["none", "Summary value"]];
-  const numeric = /^(smallint|integer|bigint|numeric|decimal|real|double precision)/.test(type);
-  const comparable = numeric || /^(date|timestamp|time|text|character|varchar)/.test(type);
-  return [["none", "Plain field"], ["count", "Count"], ["count_distinct", "Count distinct"],
-    ...(numeric ? [["sum", "Sum"], ["avg", "Average"]] : []), ...(comparable ? [["min", "Minimum"], ["max", "Maximum"]] : [])];
 }
 
 /** Preview-only editing. Never mutates exposedFields or other model rules. */
@@ -81,7 +72,7 @@ export function renderPreviewFields(host, { draft, catalog, onChange }) {
       : duplicate ? "Already included. Choose a different field or aggregation." : "";
     hint.hidden = !hint.textContent;
   }
-  const aggregate = () => modelSelect("Preview aggregation", aggregates(chosen, draft, catalog), add.aggregate, value => {
+  const aggregate = () => modelSelect("Preview aggregation", aggregateChoices(draft, catalog, chosen), add.aggregate, value => {
     add.aggregate = value;
     updateChoice();
   });
@@ -111,7 +102,7 @@ export function renderPreviewFields(host, { draft, catalog, onChange }) {
     disposeSelects(list);
     list.replaceChildren();
     draft.fields.forEach((field, index) => {
-      const options = aggregates(field, draft, catalog).filter(([aggregate]) => !draft.fields.some((other, i) => i !== index && sameOutput(other, { ...field, aggregate })));
+      const options = aggregateChoices(draft, catalog, field).filter(([aggregate]) => !draft.fields.some((other, i) => i !== index && sameOutput(other, { ...field, aggregate })));
       const handle = action("drag", `Reorder preview column ${index + 1}`, () => {});
       handle.dataset.sortHandle = "";
       handle.classList.add("preview-output-handle");

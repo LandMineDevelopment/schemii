@@ -17,14 +17,14 @@ export const helpTopics = Object.freeze({
   },
   summaryLookup: {
     title:"Why this lookup is safe—or needs review",
-    intro:"The lookup path is derived from enabled model relationships and the loaded PostgreSQL foreign keys. It describes how each record reaches a field before grouping. The server still validates the model and query; this is not a complete query approval.",
+    intro:"The lookup path uses enabled model relationships and foreign keys from the source. It shows how each record reaches a field before grouping. The server validates the full model and query.",
     sections:[["Many-to-one", "A source foreign key points to a unique referenced key. Many source records may share a definition, but each record matches at most one definition. A left lookup keeps the source record even when the lookup value is missing."], ["Multiplying paths", "Following a relationship in the other direction can return multiple records per source row and inflate counts or totals. Source-first summaries reject these paths; create a separate summary for that many-side table."], ["Unique values only", "This removes repeated display values in a text list, not duplicate records produced by a join. Two certification IDs with the same name can appear once in the list while the distinct-ID count is two."]],
   },
   summarySetup: {
     title: "Source, grouping and connection",
     intro: "A summary groups source records into one row per chosen key. Its connection says where that finished row joins the model—it does not determine the records being counted.",
     sections: [["Source and grouping", "For employee certifications, summarize personnel_certification_fact and group by personnel_id. Choosing the certification record's id would produce one row per certification instead."], ["Calculated fields", "Counts, totals and lists use source fields or related lookup values. Source-only metrics group without lookup joins; certification names need their definition lookup before the final list can be built. Field conditions affect only that metric."], ["Model connection", "Connect the summary's personnel_id to Personnel.id. Map every grouping column. The server checks that the destination identifies one record, so adding the summary cannot multiply report rows."], ["No matching records", "A left connection keeps Personnel rows even when no certification group exists. Counts display 0; lists, sums and averages remain NULL."]],
-    note: "These are virtual model objects. Saving a summary creates no table or stored result data in PostgreSQL.",
+    note: "Saving a summary stores its definition in the model. The source tables stay unchanged.",
   },
   calculatedConditions: {
     title: "Conditions on a calculated field",
@@ -36,7 +36,7 @@ export const helpTopics = Object.freeze({
     title: "Building and exploring a model",
     intro: "A model describes which data can be combined and which filters should be applied. It does not copy or change your warehouse tables.",
     steps: ["In Model, choose the starting table and connections. Open a table inspector to create aliases and expose fields.", "Open Filters to choose when each rule applies, whether it is required, and which rows match. Table and summary inspectors link to their filters.", "In Explore, pick output fields, supply parameter values, add report filters, and run a read-only query. Resolve any red cycles first."],
-    note: "Save stores model rules, layout, and Explore choices on the server, independently of PostgreSQL. Save changed model rules before running previews or browsing configured parameter values. Existing browser prototypes can be imported explicitly without being erased.",
+    note: "Save stores model rules, layout, and Explore choices on the server, separately from the source database. Save changed model rules before running previews or browsing configured parameter values. Existing browser prototypes can be imported explicitly without being erased.",
   },
   scopes: {
     title: "Model filters",
@@ -52,7 +52,7 @@ export const helpTopics = Object.freeze({
     title:"Upstream schema changes",
     intro:"Schemoo compares the saved model's schema-only source contract with the live database. It never stores source rows. Additions are incorporated safely; removals and changed assumptions stay visible until reviewed.",
     sections:[["Safe additions","New tables appear automatically. New foreign-key connections are disabled so they cannot create a cycle or alter query paths. New columns appear unexposed when the model uses an explicit field allowlist."],["Breaking changes","Removed references and changes to primary keys, foreign keys, data types, or nullability are labeled on affected model objects and block previews when they can change model meaning."],["Accepting a change","Review the database change first. Accepting updates the model's source contract; changed foreign-key paths are disabled and must be explicitly enabled again. Missing tables or referenced columns must be repaired instead of acknowledged away."]],
-    note:"Refreshing or accepting source metadata never changes PostgreSQL. Save the model to keep the reconciled source contract and newly available objects between sessions.",
+    note:"Refreshing or accepting source metadata leaves the source database unchanged. Save the model to keep the reconciled source contract and newly available objects between sessions.",
   },
   required: {
     title: "Always-evaluated model filter",
