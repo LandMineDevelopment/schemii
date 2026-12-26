@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from functools import cached_property
 import math
 import re
@@ -52,14 +53,25 @@ def _parameter_value(value, kind, label, today):
             raise ValueError(f"{label} requires YYYY-MM-DD, today, or today +/- a whole number of days (for example, today - 365), within years 1–9999.") from None
     if kind == "number":
         try:
-            if isinstance(value, bool):
+            if type(value) not in (str, int, float):
                 raise ValueError()
-            value = float(value)
-            if not math.isfinite(value):
+            # Keep the existing syntax and finite range checks before expanding
+            # an exponent. Never use a rounded float to bind an integer.
+            number = float(value)
+            if not math.isfinite(number):
                 raise ValueError()
-            return value
-        except (TypeError, ValueError):
+            if not isinstance(value, str):
+                return value
+            exact = Decimal(value)
+        except (InvalidOperation, ValueError, OverflowError):
             raise ValueError(f"{label} requires a finite number.") from None
+        if exact.is_zero():
+            return 0
+        if exact == exact.to_integral_value():
+            return int(exact)
+        if Decimal(str(number)) != exact:
+            raise ValueError(f"{label} cannot be represented without losing precision.")
+        return number
     if kind == "integer":
         try:
             if isinstance(value, bool) or not str(value).strip().lstrip("+-").isdigit():

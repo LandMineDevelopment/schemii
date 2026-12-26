@@ -171,6 +171,12 @@ def check_model(api, user, namespace, reader, sources, mode):
     assert any(i["kind"] == "changed_relationship" and i["relationshipId"] == source_id
                for i in error["details"]["issues"])
 
+    check_rows(api, user, path, query, DETAIL)
+    check_number_scope(api, user, catalog)
+    return model, catalog
+
+
+def check_rows(api, user, path, query, expected):
     run = api(user, "POST", path + "/executions", dict(**query, consoleId="con_" + token_hex(16)), 201)
     execution = "/common/query-executions/" + run["execution"]["id"]
     receipt = api(user, "GET", execution)
@@ -179,10 +185,39 @@ def check_model(api, user, namespace, reader, sources, mode):
     page = execution + "/results/" + result["id"]
     try:
         data = api(user, "GET", page)
-        assert data["rows"] == DETAIL and not data["truncated"] and data["nextCursor"] is None
+        assert data["rows"] == expected and not data["truncated"] and data["nextCursor"] is None
     finally:
         api(user, "DELETE", page, status=204)
-    return model, catalog
+    return run["plan"]
+
+
+def check_number_scope(api, user, catalog):
+    request = model_request(catalog)
+    request["name"] = "Required book number"
+    alternative = dict(id="by-book", inputs=[dict(id="book", type="number", label="Book")],
+                       conditions=[dict(table="link", column="book", operator="eq", parameterId="book")])
+    request["definition"]["scopes"] = [dict(id="books", kind="required", alternatives=[alternative])]
+    model = api(user, "POST", "/schemoo/models", request, 201)
+    path = "/schemoo/models/" + model["id"]
+
+    def query(value):
+        selection = dict(alternativeId="by-book", values=dict(book=value))
+        explore = dict(model["explore"], selections=dict(books=selection))
+        return dict(expectedRevision=model["revision"], explore=explore)
+
+    large = 9007199254740993
+    check_rows(api, user, path, query("7"), DETAIL)
+    plan = check_rows(api, user, path, query(str(large)), [])
+    assert plan["activeScopes"] == ["books"] and str(large) in plan["sql"]
+    assert plan["parameterValues"]["books"]["book"] == large
+    for value, expected in ((large, large), (f"{large}.0", large), ("9.007199254740993e15", large), ("0.1", 0.1)):
+        plan = api(user, "POST", path + "/plan", query(value))
+        assert plan["parameterValues"]["books"]["book"] == expected
+
+    # The only row has book 7. Rounding the first input would expose that row.
+    for value in ("7.0000000000000001", "1e-999999", "1e999999", "NaN", "1__2", True):
+        error = api(user, "POST", path + "/plan", query(value), 422)["error"]
+        assert error["code"] == "invalid_model_query"
 
 
 def tool_catalog(services, actor, namespace, reader):
