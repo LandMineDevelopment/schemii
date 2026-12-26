@@ -7,7 +7,6 @@ reported explicitly rather than implying a drill row count equals a measure.
 """
 
 from copy import deepcopy
-from datetime import date
 from functools import cached_property
 
 from sqlglot import exp
@@ -17,7 +16,7 @@ from schemii.schemoo.models import ExploreState, SelectedField
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
 from schemii.schemoo.query import bind
 from .models import ReportQuery
-from .time_analysis import bucket_expression, compile_time_analysis, source_type, validate_time_analysis
+from .time_analysis import bucket_expression, bucket_value, compile_time_analysis, source_type, time_source
 
 
 def _problem(message):
@@ -72,8 +71,9 @@ class DashboardPlanning:
         # resource and generation, before we reuse this compiled projection.
         current = load_model(self.services, self.owner, self.dashboard.model_id,
                              self.dashboard.model_revision)
-        identity = lambda model: (model.connection_id, model.connection_owner_id,
-                                  model.database, model.namespace)
+        def identity(model):
+            return model.connection_id, model.connection_owner_id, model.database, model.namespace
+
         if identity(current) != identity(self.model):
             raise ApiProblem(409, "model_source_changed", "The model's source changed. Reload the report.")
 
@@ -150,7 +150,7 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         if request_key in planning.rendered:
             return model, deepcopy(planning.rendered[request_key])
     original = planner.plan(query.explore, bounded=False)
-    time_kind = validate_time_analysis(tile, catalog, model.definition)
+    time_kind = time_source(tile, catalog, model.definition)
     if selection is None:
         if time_kind is not None:
             compile_time_analysis(tile, original, time_kind)
@@ -172,11 +172,12 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     if not isinstance(values, list) or len(values) != len(tile.dimensions):
         _problem("Supply exactly the dimensions displayed by this tile.")
     selected = {}
+    dimensions = {_key(field) for field in tile.dimensions}
     for item in values:
         if not isinstance(item, dict) or set(item) != {"table", "column", "value"}:
             _problem("A dimension selection needs its table, column and value.")
         key = item["table"], item["column"]
-        if key in selected or key not in {_key(field) for field in tile.dimensions}:
+        if not all(isinstance(part, str) for part in key) or key in selected or key not in dimensions:
             _problem("The selected dimensions do not match this tile.")
         value = item["value"]
         if value is not None and not isinstance(value, (str, int, float, bool)):
@@ -202,27 +203,23 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         output.this.as_(aliases[_key(field)], quoted=True)
         for field, output in zip(raw_fields, statement.expressions)
     ])
-    column = lambda key: exp.column(aliases[key], table="contributors", quoted=True)
+
+    def column(key):
+        return exp.column(aliases[key], table="contributors", quoted=True)
+
     conditions: list[exp.Expression] = []
     for key, value in selected.items():
-        if value is None:
+        if time_analysis and time_kind is not None and key == (time_analysis.table, time_analysis.column):
+            expression = bucket_expression(plan.dialect, column(key), time_analysis, time_kind)
+            conditions.append(expression.eq(bucket_value(plan, time_analysis, value)))
+        elif value is None:
             conditions.append(exp.Is(this=column(key), expression=exp.Null()))
         else:
             try:
                 literal: exp.Expression = bind(plan.parameters, value)
             except (ValueError, TypeError):
                 _problem("The selected dimension has an invalid value.")
-            expression: exp.Expression = column(key)
-            if time_analysis and time_kind is not None and key == (time_analysis.table, time_analysis.column):
-                expression = bucket_expression(plan, expression, time_analysis, time_kind)
-                # Only canonical bucket dates from the displayed results are accepted.
-                try:
-                    if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
-                        raise ValueError
-                except ValueError:
-                    _problem("Select a valid calendar bucket date.")
-                literal = exp.Cast(this=literal, to=exp.DataType.build("date"))
-            conditions.append(exp.EQ(this=expression, expression=literal))
+            conditions.append(column(key).eq(literal))
     # SQL aggregates ignore NULL inputs, including count(column) and DISTINCT.
     # MIN/MAX drill shows all inputs used to compute the extremum, not just ties.
     measure = tile.measures[measure_index]

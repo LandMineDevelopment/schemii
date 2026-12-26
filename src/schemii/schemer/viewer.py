@@ -8,7 +8,7 @@ import secrets
 
 from schemii.common.api.errors import ApiProblem
 from schemii.schemoo.catalog import source_issues, source_token
-from schemii.schemoo.routes import api_errors
+from schemii.schemoo.api_errors import api_errors
 from schemii.schemoo.service import document, load_model, model_catalog
 from .tile_queries import DashboardPlanning
 
@@ -341,6 +341,26 @@ def viewer_planning(services, actor, dashboard, submitted):
         )
     planning.dashboard = dashboard.model_copy(update={"selections": selections})
     return planning
+
+
+@contextmanager
+def report_planning(permissions):
+    """Keep author diagnostics, including source drift and bindings, out of viewer errors."""
+    try:
+        yield
+    except ValueError as error:
+        if permissions["edit"]:
+            raise
+        raise ApiProblem(422, "invalid_dashboard", "Ask the report owner to review this tile.") from error
+    except ApiProblem as error:
+        if permissions["edit"] or error.code not in {
+            "model_source_drift", "field_not_exposed", "invalid_model_query", "parameter_unbound",
+        }:
+            raise
+        message = ("Check the report filters and try again. If the problem persists, contact the report owner."
+                   if error.code == "invalid_model_query" else
+                   "This report uses unavailable fields. Ask the report owner to review it.")
+        raise ApiProblem(error.status_code, error.code, message) from error
 
 
 @contextmanager

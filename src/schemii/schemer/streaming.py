@@ -4,6 +4,7 @@ import anyio
 import csv
 from contextlib import aclosing
 from datetime import datetime, timezone
+from functools import partial
 import io
 import json
 import os
@@ -17,7 +18,7 @@ from schemii.schemer import delivery
 from schemii.schemer.delivery import encode
 from schemii.schemer.access import OwnerReportAccess, ReportAccess, ReportConsole
 from schemii.schemer.admission import defer_rejection, join, release_source, run_cleanup, run_native, send_busy
-from schemii.schemer.service import reserve_read
+from schemii.schemer.service import check_delivery, reserve_read
 from schemii.schemoo.service import document
 
 
@@ -134,12 +135,14 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
     failure = None
     try:
         operation = TargetOperation.REPORT_EXPORT if export else TargetOperation.REPORT_READ
-        if isinstance(access, (OwnerReportAccess, ReportAccess)):
-            if access.operation is not operation or owner != access.actor:
-                raise ApiProblem(403, "report_action_forbidden", "Your role does not allow this report action.")
-            # A direct stream must also match its current grant before the
-            # first frame, even when the sender has not supplied a check.
-            await run_native(_delivery_check(access, owner, model))
+        if export and (len(tiles) != 1 or errors):
+            raise ApiProblem(422, "invalid_export_request", "Choose a single result to export.")
+        if (not isinstance(access, (OwnerReportAccess, ReportAccess))
+                or access.operation is not operation or owner != access.actor):
+            raise ApiProblem(403, "report_action_forbidden", "Your role does not allow this report action.")
+        # A direct stream must also match its current grant before the
+        # first frame, even when the sender has not supplied a check.
+        await run_native(check_delivery, access, owner, model)
         yield {"type": "start", "snapshotAt": snapshot_at, "tiles": visible_tiles,
                "tileErrors": list(errors), "limits": LIMITS}
         if not tiles:
@@ -150,7 +153,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
         receipt = await reserve(services, owner, model, tiles, operation=operation)
         yield {"type": "execution", "executionId": receipt.id}
         pending = asyncio.create_task(run_native(console.run, owner, receipt.id))
-        while access is not None and not pending.done():
+        while not pending.done():
             await asyncio.wait({pending}, timeout=0.5)
             await run_native(access.check)
         await asyncio.shield(pending)
@@ -166,7 +169,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
             while True:
                 pending = asyncio.create_task(run_native(console.page, owner, None,
                     receipt.id, result.id, cursor))
-                while access is not None and not pending.done():
+                while not pending.done():
                     done, _ = await asyncio.wait({pending}, timeout=0.5)
                     # ReportConsole.page checks this authority on the worker
                     # immediately after fetching. Poll only while it is busy.
@@ -176,13 +179,15 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
                     await run_native(access.check)
                 page = await asyncio.shield(pending)
                 pending = None
+                if export and page.truncated:
+                    raise ApiProblem(422, "report_result_truncated", "The database stopped this result at a resource limit.")
                 columns = [document(column) for column in page.columns]
                 labels = tile["plan"].document.get("outputLabels", [])
                 columns = [{**column, "name": labels[i] if i < len(labels) else column["name"]}
                            for i, column in enumerate(columns)]
                 accepted = []
                 for row in page.rows:
-                    size = len(encode(row))
+                    size = 0 if export else len(encode(row))
                     if not export:
                         if count >= LIMITS["rows"]:
                             reason = "row_limit"
@@ -201,12 +206,14 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
                     total_bytes += size
                 if accepted or count == 0:
                     yield {"type": "rows", "tileId": tile_id, "columns": columns, "rows": accepted}
-                if page.truncated:
-                    raise ApiProblem(422, "report_result_truncated", "The database stopped this result at a resource limit.")
                 cursor = page.next_cursor
+                if page.truncated and cursor is None and not reason:
+                    reason = "database_limit"
                 del page, accepted
                 if reason or cursor is None:
                     break
+            if export and result.row_count is not None and result.row_count != count:
+                raise ApiProblem(502, "report_result_missing", "The database did not return all rows.")
             # Keep the close and its ownership update together. If cancellation
             # arrives while the worker is closing, cleanup joins this task before
             # inspecting which results still belong to the stream.
@@ -300,39 +307,41 @@ class ReportStreamingResponse(StreamingResponse):
                     await join(asyncio.create_task(self._close()))
 
 
-def _delivery_check(access, owner, model):
-    if not isinstance(access, OwnerReportAccess) or model is None:
-        return access.check if access is not None else None
-
-    def check():
-        access.check_source(owner, model.connection_id, model.database, model.connection_owner_id or owner)
-
-    return check
-
-
 async def _deliver(preview, check):
     async with aclosing(aiter(preview)) as frames:
         async for frame in frames:
-            if check is not None:
-                try:
-                    await run_native(check)
-                except Exception as error:
-                    # Do not send even the buffered plan, execution ID or tile
-                    # name. Stop and join the source before reporting denial.
-                    await join(asyncio.create_task(preview.close()))
-                    yield encode(_failure(error, None))
-                    yield encode({"type": "end"})
-                    return
+            try:
+                await run_native(check)
+            except Exception as error:
+                # Do not send even the buffered plan, execution ID or tile
+                # name. Stop and join the source before reporting denial.
+                await join(asyncio.create_task(preview.close()))
+                yield encode(_failure(error, None))
+                yield encode({"type": "end"})
+                return
             yield frame
 
 
-async def _csv(source, check, page_bytes):
-    header = False
+async def _csv(source, check, page_bytes, finish):
+    header = complete = ended = False
+    count = 0
     async with aclosing(source):
         async for event in source:
             if event["type"] == "error":
                 # A partial CSV must never look like a successful download.
                 raise RuntimeError(event["message"])
+            if ended or (complete and event["type"] != "end"):
+                raise RuntimeError("Unexpected data after export completion.")
+            if event["type"] == "end":
+                if not complete:
+                    raise RuntimeError("The report export did not complete.")
+                ended = True
+                continue
+            if event["type"] == "complete":
+                if not header or event["limitReached"] or event["rowCount"] != count:
+                    raise RuntimeError("The report export did not return all rows.")
+                complete = True
+                continue
             if event["type"] != "rows":
                 continue
             buffer = io.StringIO(newline="")
@@ -342,18 +351,26 @@ async def _csv(source, check, page_bytes):
                 header = True
             for row in event["rows"]:
                 writer.writerow([_csv_value(value) for value in row])
+            count += len(event["rows"])
             chunk = buffer.getvalue().encode("utf-8")
             buffer.close()
             if len(chunk) > 2 * page_bytes + delivery.METADATA_BYTES:
                 raise RuntimeError("Report export exceeded the batch limit.")
-            if check is not None:
-                await run_native(check)
+            await run_native(check)
             yield chunk
             del chunk
+    if not ended:
+        raise RuntimeError("The report export ended unexpectedly.")
+    # The final socket write can block after the source has released its lease.
+    await run_native(finish)
 
 
 def response(services, owner, model, tiles, errors=(), *, export=False):
-    check = _delivery_check(getattr(services, "report_access", None), owner, model)
+    access = getattr(services, "report_access", None)
+    if not isinstance(access, (OwnerReportAccess, ReportAccess)):
+        raise ApiProblem(403, "report_action_forbidden", "A fresh report grant is required.")
+    fingerprint = tiles[0]["plan"].statement.catalog_fingerprint if tiles else None
+    check = partial(check_delivery, access, owner, model, fingerprint)
     source = events(services, owner, model, tiles, errors, export=export)
     policy = getattr(getattr(services, "admin_config", None), "console_results", None)
     page_bytes = (policy or ConsoleResultPolicy()).page_memory_bytes
@@ -362,7 +379,7 @@ def response(services, owner, model, tiles, errors=(), *, export=False):
         headers["Content-Disposition"] = 'attachment; filename="schemer-full-results.csv"'
         headers["X-Schemer-Snapshot"] = "fresh"
         return ReportStreamingResponse(
-            _csv(source, check, page_bytes), lifetime_seconds=EXPORT_SECONDS,
+            _csv(source, access.check, page_bytes, check), lifetime_seconds=EXPORT_SECONDS,
             budget=delivery.EXPORTS, size=6 * page_bytes + 2 * delivery.METADATA_BYTES,
             preview=None, media_type="text/csv", headers=headers)
     preview = delivery.Preview(source, len(tiles), LIMITS, page_bytes)
