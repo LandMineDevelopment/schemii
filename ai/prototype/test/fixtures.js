@@ -1,6 +1,11 @@
+import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { createHandler } from '../server.js';
+
+export function assertFields(actual, expected, label) {
+  for (const [key, value] of Object.entries(expected)) assert.equal(actual[key], value, label ?? key);
+}
 
 export function sidecar(services) {
   const secret = 'test-secret';
@@ -11,19 +16,14 @@ export function sidecar(services) {
     request.method = body === undefined ? 'GET' : 'POST';
     request.url = url;
     request.headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
-    const result = {};
-    const onHead = output.writeHead?.bind(output);
-    let streaming = false;
     let response;
-    output.writeHead = (status, headers) => {
-      result.status = status;
-      streaming = url === '/turns' && status === 200 && headers['Content-Type'] === 'application/x-ndjson';
-      onHead?.(status, headers);
-    };
+    output.writeHead = (status, headers) => Object.assign(output, { status, headers });
     output.end = data => { response = data; };
     await handler(request, output);
-    if (!streaming || response !== undefined) result.data = JSON.parse(response);
-    return result;
+    const { status, headers } = output;
+    if (url === '/turns' && status === 200 && headers['Content-Type'] === 'application/x-ndjson'
+      && response === undefined) return { status };
+    return { status, data: JSON.parse(response) };
   };
 }
 
@@ -31,6 +31,12 @@ export function accessToken(owner, header = 'header') {
   const claims = { 'https://api.openai.com/auth': { chatgpt_account_id: owner } };
   return `${header}.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.signature`;
 }
+
+export const codexCredential = (access, refresh, expires = Date.now() + 3600000) =>
+  ({ type: 'oauth', access, refresh, expires });
+
+export const rotatedToken = (owner, refresh_token = `rotated-${owner}`) =>
+  Response.json({ access_token: accessToken(owner), refresh_token, expires_in: 3600 });
 
 export function ambientKey(t, name, value) {
   const previous = process.env[name];
@@ -41,17 +47,26 @@ export function ambientKey(t, name, value) {
   });
 }
 
-// Leave the real SDK in charge of transport cancellation.
-export function stalledFetch(t, error = new DOMException('Cancelled', 'AbortError')) {
+// Inject run directly or mock only fetch to exercise the SDK's own cancellation.
+export function stalled({ mockFetch, error = new DOMException('Cancelled', 'AbortError') }) {
   const started = Promise.withResolvers();
-  const fetch = t.mock.method(globalThis, 'fetch', (input, init) => new Promise((_, reject) => {
+  const run = (input, init) => new Promise((_, reject) => {
     const signal = init?.signal ?? input.signal;
     const abort = () => reject(error);
     if (signal.aborted) abort();
     else signal.addEventListener('abort', abort, { once: true });
     started.resolve(signal);
-  }));
-  return { fetch, started: started.promise };
+  });
+  return { run, started: started.promise, fetch: mockFetch?.method(globalThis, 'fetch', run) };
+}
+
+export async function assertRevocation(service, pending, signal, generation) {
+  for (const [cutoff, aborted] of [[2, false], [generation, true]]) {
+    service.remove({ owner: 'alice', credentialId: 'personal', generation: cutoff });
+    assert.equal(signal.aborted, aborted);
+  }
+  assert.equal((await pending).code, 'cancelled');
+  assert.equal(await service.vault.read('alice', 'personal', 'openai'), undefined);
 }
 
 export function sse(events) {

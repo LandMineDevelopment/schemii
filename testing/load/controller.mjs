@@ -45,10 +45,7 @@ async function dispatch(command) {
   // The collector starts after startDeployment publishes the ready runtime.
   // Qualify that fresh observation before changing state or offering work.
   if (config.observerFile) {
-    try {
-      const observed = await observation(config.observerFile);
-      if (observed.appRssBytes / observed.appMemoryLimitBytes >= run.plan.stopRssRatio) throw new Error('memory_stop_threshold');
-    }
+    try { await observation(config.observerFile, run.plan.stopRssRatio); }
     catch (error) { if (error.code === 'ENOENT') throw new Error('observer_unavailable'); throw error; }
   } else if (!config.allowUnobserved) throw new Error('observer_required');
   // Another dispatch may have qualified while the observer file was read.
@@ -74,22 +71,19 @@ try {
 } catch (error) { run.status = 'blocked'; run.result = { failures: [safe(error)] }; await save(); }
 server = net.createServer(socket => {
   let input = ''; socket.setTimeout(60000, () => socket.destroy());
-  socket.on('data', chunk => {
+  socket.on('data', async chunk => {
     input += chunk;
     if (input.length > 4096) { socket.destroy(); return; }
     if (!input.includes('\n')) return;
     socket.removeAllListeners('data');
-    void (async () => {
-      let request;
-      try {
-        request = JSON.parse(input.split('\n')[0]); authorize(request.token);
-      const result = await dispatch(request.command);
-        if (request.command === 'cleanup') {
-          // Reply is flushed before the controller exits and closes its lease.
-          socket.end(JSON.stringify({ ok: true, result }) + '\n', async () => { await close(); process.exit(0); });
-        } else socket.end(JSON.stringify({ ok: true, result }) + '\n');
-      } catch (error) { socket.end(JSON.stringify({ ok: false, error: safe(error) }) + '\n'); }
-    })();
+    try {
+      const { token, command } = JSON.parse(input.split('\n')[0]);
+      authorize(token);
+      const result = await dispatch(command);
+      // Flush the cleanup reply before closing the deployment lease.
+      const finish = command === 'cleanup' ? async () => { await close(); process.exit(0); } : undefined;
+      socket.end(JSON.stringify({ ok: true, result }) + '\n', finish);
+    } catch (error) { socket.end(JSON.stringify({ ok: false, error: safe(error) }) + '\n'); }
   });
 });
 await new Promise((resolve, reject) => { server.once('error', reject); server.listen(control.socket, resolve); });

@@ -1,4 +1,4 @@
-import { summaryOf, refreshedSelections, staleModelMessage, viewerRequestSelections } from './dashboard-refresh.js';
+import { sourceChanged, verifyReportContext, summaryOf, refreshedSelections, staleModelMessage, viewerRequestSelections } from './dashboard-refresh.js';
 import { DashboardStreams } from './dashboard-streams.js';
 import { createTileGrid } from './tile-grid.js';
 import { lostAccess, retryDelay } from './result-cache.js';
@@ -51,7 +51,7 @@ const grid = createTileGrid($('tile-grid'), streams, {
 });
 
 function currentView() {
-  return { dashboard, permissions, url: `${API}/${encodeURIComponent(dashboard.id)}`,
+  return { dashboard, model, catalog, permissions, url: `${API}/${encodeURIComponent(dashboard.id)}`,
     body: { expectedRevision: dashboard.revision, ...selectionBody() } };
 }
 
@@ -364,25 +364,11 @@ async function showTileSql(tile) {
 }
 
 const contextUrl = id => `${API}/${encodeURIComponent(id)}/context?includeDashboard=true`;
-function sourceChanged() {
-  return Object.assign(new Error('Report access or its data source changed. Reload to continue.'), { code: 'report_source_mismatch' });
-}
 async function verifyScope(view, signal, revision = view.dashboard.revision) {
   const context = await reportRead(contextUrl(view.dashboard.id), { signal });
   signal.throwIfAborted();
-  const next = context.dashboard;
   if (view !== streams.view || view.dashboard !== dashboard) throw new DOMException('Report replaced', 'AbortError');
-  if (!next || next.id !== dashboard.id || next.ownerId !== dashboard.ownerId || next.revision !== revision
-    || next.modelId !== dashboard.modelId || next.modelRevision !== dashboard.modelRevision
-    || context.model?.id !== model.id || context.model.revision !== model.revision
-    || context.model.connectionId !== model.connectionId || !context.catalog?.connectionId
-    || !Number.isInteger(context.catalog.connectionRevision) || !Array.isArray(context.catalog.tables)
-    || ['connectionId', 'connectionRevision', 'database', 'namespace', 'fingerprint'].some(key => context.catalog[key] !== catalog[key])
-    // Live column privileges can change without changing the schema fingerprint.
-    || JSON.stringify(context.catalog.tables) !== JSON.stringify(catalog.tables)
-    || !Array.isArray(context.model.definition?.scopes)
-    || JSON.stringify(context.model.definition.scopes) !== JSON.stringify(model.definition.scopes)
-    || ['edit', 'export', 'drill'].some(key => context.permissions?.[key] !== permissions[key])) throw sourceChanged();
+  verifyReportContext(view, context, revision);
 }
 async function verifyExport(cache, signal) {
   if (cache.disposed || !permissions.edit || !permissions.export || !streams.view) return false;

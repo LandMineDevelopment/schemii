@@ -8,10 +8,10 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
-from schemii.common.backends import TargetResource
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id, is_sqlite_id, is_working_id
+from schemii.common.backends import TargetIdentity
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id, is_working_id
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.routes import discovery_errors
 from schemii.common.metadata.models import get_current_principal
@@ -20,6 +20,7 @@ from schemii.common.backends.budgets import ReadBudget
 from .service import (COOKIE, SESSION_SECONDS, PROVISIONER_ROLE_ID, PROVISION_CAPABILITY, SCHEMER_AUTHOR,
                       DIRECT_ROLE_PREFIX, account_grants, grant_transaction, has_managed_files, password_matches, public_access, public_user,
                       require_provisioner, role_rights)
+from .store import FILE_FLAGS, WORKING_FLAGS
 
 router = APIRouter(prefix='/api/v1')
 
@@ -49,18 +50,24 @@ class PasswordChange(Input):
     password: str = Field(min_length=12,max_length=256)
 
 
+def _explicit_file_access(value, info):
+    if is_file_id(info.data.get("connection_id", "")) and type(value) is not bool:
+        raise ValueError("Managed file access requires an explicit boolean")
+    return value
+
+
+GrantFlag = Annotated[bool, BeforeValidator(_explicit_file_access)]
+
+
 class ConnectionGrant(Input):
     connection_id: str
     owner_id: str
-    allow_authoring: bool = False
+    allow_authoring: GrantFlag = False
     allow_row_updates: bool = Field(default=False, strict=True)
-
-    @field_validator("allow_authoring", mode="before")
-    @classmethod
-    def explicit_file_access(cls, value, info):
-        if is_file_id(info.data.get("connection_id", "")) and type(value) is not bool:
-            raise ValueError("Managed file access requires an explicit boolean")
-        return value
+    allow_analytics: bool = Field(default=False, strict=True)
+    allow_ai: bool = Field(default=False, strict=True)
+    allow_schema_changes: bool = Field(default=False, strict=True)
+    allow_import: bool = Field(default=False, strict=True)
 
 
 class DashboardGrant(Input):
@@ -68,8 +75,8 @@ class DashboardGrant(Input):
     owner_id: str
     connection_id: str
     connection_owner_id: str
-    can_export: bool = False
-    can_drill: bool = False
+    can_export: GrantFlag = False
+    can_drill: GrantFlag = False
 
 
 Capabilities = Annotated[
@@ -281,12 +288,12 @@ def _validated_account(
     direct = data.direct_access.model_dump() if data.direct_access is not None else None
     review, roles = auth(request).review_account_grants(user_id, data, direct, budget or ReadBudget.start())
     with discovery_errors(for_grant=True), _grant_guard(request, review.budget):
-        targets: dict[str, TargetResource] = {}
+        targets: dict[str, TargetIdentity] = {}
         if direct is not None:
             validate_access(request, direct, actor, reduction=review.direct_reduction, targets=targets,
                             budget=review.budget)
         for role in roles:
-            # Joining a mixed role does not republish its PostgreSQL or report grants.
+            # Joining a mixed role does not republish its PostgreSQL grants.
             access = {key: [g for g in role[key] if is_file_id(g['connection_id'])]
                       for key in ('connections', 'dashboards')}
             access['capabilities'] = role['capabilities']
@@ -302,25 +309,41 @@ def _validate_access_fields(access):
         raise HTTPException(422,'Schemer authoring requires Schemer access in the same role')
     for key,id_key in [('connections','connection_id'),('dashboards','dashboard_id')]:
         if len({g[id_key] for g in access[key]}) != len(access[key]): raise HTTPException(422,'Duplicate grants')
+    capabilities = set(access['capabilities'])
+    sources = {c['connection_id']: c for c in access['connections']}
+    reports = set()
     for grant in access['dashboards']:
-        if is_sqlite_id(grant['connection_id']):
-            raise HTTPException(422, 'SQLite profiles cannot be shared through dashboards')
-        if 'schemer:access' not in access['capabilities']:
+        if 'schemer:access' not in capabilities:
             raise HTTPException(422,'Shared dashboards require Schemer access in the same role')
-        if not any(c['connection_id']==grant['connection_id'] and c['owner_id']==grant['connection_owner_id'] for c in access['connections']):
+        key = grant['connection_id']
+        source = sources.get(key)
+        if not source or source['owner_id'] != grant['connection_owner_id']:
             raise HTTPException(422,'Each dashboard requires its database connection in the same role')
-    if any(g['allow_authoring'] for g in access['connections']) and not any(
-            c in access['capabilities'] for c in ('schemii:access','schemoo:access',SCHEMER_AUTHOR)):
-        raise HTTPException(422,'Using a managed connection in product tools requires Schemii, Schemoo, or Schemer editing access in the same role')
-    for grant in access['connections']:
+        if is_file_id(key) and not source.get('allow_analytics'):
+            raise HTTPException(422, 'Sharing a file dashboard requires analytics in the same role')
+        reports.add(key)
+    for key, grant in sources.items():
         if grant['owner_id'] != SCHEMII_CONNECTION_OWNER_ID:
             raise HTTPException(422,'Only Schemii-owned connections can be shared through roles')
-        if grant.get('allow_row_updates') and not is_working_id(grant['connection_id']):
-            raise HTTPException(422, 'Only SQLite working copies can grant row updates')
-        if is_sqlite_id(grant['connection_id']) and (
-            not grant['allow_authoring'] or 'schemii:access' not in access['capabilities']
-        ):
-            raise HTTPException(422, 'SQLite grants require whole-dataset Schemii access in the same role')
+        managed_file = is_file_id(key)
+        if not managed_file and any(grant.get(flag) for flag in FILE_FLAGS):
+            raise HTTPException(422, 'File permissions require a managed file')
+        author = grant['allow_authoring']
+        analytics = not managed_file or grant.get('allow_analytics')
+        if author and 'schemii:access' not in capabilities and not (
+                analytics and capabilities.intersection(('schemoo:access', SCHEMER_AUTHOR))):
+            raise HTTPException(422, 'Authoring requires a matching product and source permission in the same role')
+        if managed_file and not author and (key not in reports or grant.get('allow_ai')):
+            raise HTTPException(422, 'Report-only file access requires a dashboard and cannot grant AI access')
+        if any(grant.get(flag) for flag in WORKING_FLAGS) and not (
+                is_working_id(key) and author and 'schemii:access' in capabilities):
+            raise HTTPException(422, 'Working copy writes require Schemii authoring in the same role')
+
+
+def matches_file_source(model, source):
+    """A dashboard grant cannot substitute another profile for the same file."""
+    return (source is not None and model.connection_owner_id == source.owner_id == SCHEMII_CONNECTION_OWNER_ID
+            and model.connection_id == source.id and model.database == source.database)
 
 
 def validate_access(request, access, actor, *, reduction=False, targets=None, budget=None):
@@ -342,7 +365,7 @@ def validate_access(request, access, actor, *, reduction=False, targets=None, bu
             )
             if budget:
                 budget.check()
-            targets[grant['connection_id']] = binding.identity.resource
+            targets[grant['connection_id']] = binding.identity
         for grant in access['dashboards']:
             if budget:
                 budget.check()
@@ -359,7 +382,12 @@ def validate_access(request, access, actor, *, reduction=False, targets=None, bu
             source = services.connections.get(model.connection_owner_id or grant['owner_id'], model.connection_id)
             if budget:
                 budget.check()
-            if services.connections.target_identity(source).resource != targets[grant['connection_id']]:
+            identity = services.connections.target_identity(source)
+            target = targets[grant['connection_id']]
+            if (is_file_id(grant['connection_id']) or is_file_id(model.connection_id)) and (
+                    not matches_file_source(model, source) or identity != target):
+                raise HTTPException(422, 'Report access must use the exact managed file in its model')
+            if identity.resource != target.resource:
                 raise HTTPException(422,'Report access must use the same database target as its model')
 
 

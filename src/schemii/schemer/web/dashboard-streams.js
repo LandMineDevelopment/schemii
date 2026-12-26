@@ -1,5 +1,5 @@
 import { CacheBudget, DashboardResultGroup, ResultCache, lostAccess, readResultStream } from './result-cache.js';
-import { sameQuery } from './dashboard-refresh.js';
+import { sameQuery, sourceChanged } from './dashboard-refresh.js';
 
 const MAX_DRILLS = 16;
 const tileUrl = (view, id) => `${view.url}/tiles/${encodeURIComponent(id)}`;
@@ -32,7 +32,7 @@ export class DashboardStreams {
     }
     if (!keep) this.main.clear();
     for (const [key, cache] of this.drills) {
-      if (keep && cache.complete) continue;
+      if (keep && cache.reusable && cache.complete) continue;
       if (keep) void cache.close();
       cache.dispose();
       this.drills.delete(key);
@@ -123,6 +123,7 @@ export class DashboardStreams {
       pageSize: tile.limit, budget: this.budget,
       start: async (emit, signal) => {
         if (group) return group.tile(id, emit);
+        if (selection && view.permissions.drill !== true) throw sourceChanged();
         if (selection || replacing) await this.verify(view, signal);
         signal.throwIfAborted();
         return readResultStream(`${tileUrl(view, id)}/executions/stream`, { ...view.body, selection }, frame => {
@@ -146,7 +147,7 @@ export class DashboardStreams {
     const key = JSON.stringify([tile.id, selection]);
     let cache = this.drills.get(key);
     this.drills.delete(key);
-    if (refresh) { cache?.dispose(); cache = null; }
+    if (refresh || !cache?.reusable) { cache?.dispose(); cache = null; }
     if (!cache) {
       // Bound all entries, including empty responses and failures which never
       // consume the shared row budget.
@@ -155,12 +156,14 @@ export class DashboardStreams {
         this.drills.get(oldest).dispose(); this.drills.delete(oldest);
       }
       cache = this.create(tile, selection);
+      // A viewer's drill grant can change without a dashboard revision.
+      cache.reusable = this.view.permissions.edit;
     }
     this.drills.set(key, cache);
     return cache;
   }
   hideDrill(cache) {
-    if (!cache?.loading) return;
+    if (!cache || (cache.reusable && !cache.loading)) return;
     for (const [key, entry] of this.drills) {
       if (cache === entry) { this.drills.delete(key); cache.dispose(); }
     }

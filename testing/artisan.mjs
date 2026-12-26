@@ -26,15 +26,19 @@ writeFileSync(join(lane, "receipt.json"), JSON.stringify({ origin, spki, credent
 mkdirSync(join(lane, "views"), { mode: 0o700 });
 
 function inspect(focusOnly) {
-  const root = document.querySelector("dialog:modal") || document.body;
   const errors = [];
   const focused = document.activeElement;
+  const root = focused.closest("dialog:modal") || document.querySelector("dialog:modal") || document.body;
   const style = getComputedStyle(focused);
   const { x, y, width, height } = focused.getBoundingClientRect();
   const target = document.elementFromPoint(x + width / 2, y + height / 2);
   const outline = parseFloat(style.outlineWidth) > 0 && style.outlineColor !== "rgba(0, 0, 0, 0)";
   if (!root.contains(focused) || !focused.contains(target) || !focused.matches(":focus-visible") ||
       (!outline && style.boxShadow === "none")) errors.push("no visible keyboard focus indicator");
+  const footer = document.querySelector(".admin-savebar")?.getBoundingClientRect();
+  const ring = Math.max(0, parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset));
+  if (footer && (x < ring || y < ring || x + width + ring > innerWidth || y + height + ring > footer.top || footer.bottom > innerHeight))
+    errors.push("grant control or focus ring clipped");
   if (focusOnly) return errors;
   if (document.documentElement.scrollWidth > innerWidth || document.body.scrollWidth > innerWidth)
     errors.push("horizontal page overflow");
@@ -45,6 +49,7 @@ function inspect(focusOnly) {
     if (!node.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
     const rect = node.getBoundingClientRect().toJSON();
     const key = node.id || node.getAttribute("aria-label") || node.localName;
+    if (footer && node.closest(".admin-detail-content") && rect.bottom > footer.top) errors.push(`${key} behind save bar`);
     function clip(from, to, start, size, overflow, offset, extent) {
       if (overflow === "visible" || rect[to] <= rect[from]) return;
       const scroll = /auto|scroll/.test(overflow);
@@ -81,9 +86,65 @@ function inspect(focusOnly) {
   return errors;
 }
 
-async function sweep(browser, width) {
+const viewport = width => ({ width, height: width === 390 ? 844 : 900 });
+
+async function populated(page, view) {
+  const locate = page.locator.bind(page);
+  const click = name => page.getByRole("button", { name, exact: true }).click();
+  const box = name => page.getByRole("checkbox", { name, exact: true });
+  async function pair(name, previous, target) {
+    const grants = name === "grants";
+    for (const width of [390, 1440]) {
+      await page.setViewportSize(viewport(width));
+      await (grants ? box("AI").press("Tab") : previous.focus());
+      await previous.evaluate(node => node.scrollIntoView({ block: "center" }));
+      if (grants) {
+        const next = box("Import data"), remove = page.getByRole("button", { name: "Delete role", exact: true });
+        for (const [control, key = "Tab"] of [[previous], [target], [next], [remove, "Shift+Tab"], [next, "Shift+Tab"]]) {
+          await expect(control).toBeFocused();
+          assert.deepEqual(await page.evaluate(inspect, true), [], `${width}: ${control}`);
+          await page.keyboard.press(key);
+        }
+      }
+      await view(name, target, grants);
+      await expect(target).toBeFocused();
+    }
+  }
+
+  await page.goto("/admin#databases/working-copies");
+  await page.getByLabel("Approved working copy").selectOption("0");
+  await click("Register working copy");
+  await click("Register");
+  await click("Create role");
+  await page.getByLabel("Role name").fill("Schema designers");
+  const grants = [/^Schemii —/, /^Notes · Working copy/, "App tools", "Change schema"];
+  for (const name of grants) await box(name).check();
+  await locate("#admin-tab-members").click();
+  await box(/\(admin\)$/).check();
+  await click("Save role");
+  await expect(locate(".admin-content .account-message")).toContainText("Role saved.");
+  await click("Edit role");
+  for (const name of grants) await expect(box(name)).toBeChecked();
+  for (const name of ["Analytics", "AI", "Edit existing rows", "Import data"])
+    await expect(box(name)).toBeChecked({ checked: false });
+  await pair("grants", box("Edit existing rows"), box("Change schema"));
+
+  await page.goto("/");
+  await locate(".workspace-welcome [data-open]").click();
+  await locate("#open-snapshots").click();
+  await locate("#snapshot-list").getByRole("button", { name: /^Inspect Notes.*Working copy$/ }).click();
+  await locate("#snapshot-open-design").click();
+  await locate("#snapshot-design-editor").fill("CREATE TABLE notes (\n  id INTEGER PRIMARY KEY,\n  title TEXT NOT NULL,\n  body TEXT\n)");
+  await locate("#snapshot-design-save").click();
+  await locate("#snapshot-design-review").click();
+  const change = locate("#snapshot-design-changes button");
+  await expect(change).toHaveText("table · notes");
+  await pair("working-design", locate("#snapshot-design-explore"), change);
+}
+
+async function sweep(browser, width, mobile) {
   const page = await browser.newPage({
-    baseURL: origin, serviceWorkers: "block", viewport: { width, height: width === 390 ? 844 : 900 },
+    baseURL: origin, serviceWorkers: "block", viewport: viewport(width),
     locale: "en-US", timezoneId: "UTC", deviceScaleFactor: 1, reducedMotion: "reduce",
   });
   page.setDefaultTimeout(4000);
@@ -118,16 +179,16 @@ async function sweep(browser, width) {
   });
 
   const locate = page.locator.bind(page);
-  async function view(name, selector) {
-    await locate(selector).waitFor();
+  async function view(name, selector, focused = false) {
+    await (typeof selector === "string" ? locate(selector) : selector).waitFor();
     await page.waitForLoadState("networkidle");
     await Promise.all(reads.splice(0));
     await page.mouse.move(0, 0);
-    await page.keyboard.press("Tab");
+    if (!focused) await page.keyboard.press("Tab");
     await page.evaluate(() => document.fonts.ready);
     const capture = () => page.screenshot({ animations: "disabled", caret: "hide" });
     const image = await capture();
-    const id = `${width}-${name}`;
+    const id = `${page.viewportSize().width}-${name}`;
     writeFileSync(join(lane, "views", id + ".png"), image, { flag: "wx" });
     if (!image.equals(await capture())) failures.push(`${id} unstable pixels`);
     for (const error of await page.evaluate(inspect)) failures.push(`${id} ${error}`);
@@ -193,11 +254,20 @@ async function sweep(browser, width) {
     assert(verified.has("/assets/" + file), `Missing asset ${file}`);
   const missing = [...assets.keys()].filter(path => !verified.has(path));
   await page.evaluate(paths => Promise.all(paths.map(async path => { await (await fetch(path)).arrayBuffer(); })), missing);
-  await Promise.all(reads);
-  await page.close();
+  await Promise.all(reads.splice(0));
   assert.deepEqual(failures, [], `Artisan ${width}: ${failures.join(", ")}`);
   for (const path of assets.keys()) assert(verified.has(path), `Missing asset ${path}`);
-  assert.deepEqual(activity, [["/", "POST", 204], ["/system-map", "POST", 204]]);
+  const expected = [["/", "POST", 204], ["/system-map", "POST", 204]];
+  assert.deepEqual(activity, expected);
+  if (mobile) {
+    await mobile; // Both empty-state sweeps must finish before registration.
+    await populated(page, view);
+    await Promise.all(reads);
+    expected.push(["/", "POST", 204]);
+  }
+  await page.close();
+  assert.deepEqual(failures, [], failures.join(", "));
+  assert.deepEqual(activity, expected);
 }
 
 // Keep the native network stack. Only the exact leased origin can bypass this dead proxy.
@@ -208,7 +278,8 @@ const browser = await chromium.launch({ args: [
   `--proxy-bypass-list=<-loopback>;${origin}`,
 ] });
 try {
-  await Promise.all([1440, 390].map(width => sweep(browser, width)));
+  const mobile = sweep(browser, 390);
+  await Promise.all([mobile, sweep(browser, 1440, mobile)]);
 } finally {
   await browser.close();
 }

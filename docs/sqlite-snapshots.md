@@ -91,11 +91,19 @@ Permissions split across roles or between role and direct grants do not combine.
 
 ## Open a diagram and read rows
 
-In Schemii, open **Workspaces** → **SQLite snapshots**. If that option or the
+In Schemii, open **Workspaces** → **SQLite diagrams**. If that option or the
 profile is missing, ask the administrator to check the generation's availability
 and both permissions. Under **Available profiles**, check the generation and
 choose **Inspect** to read the `main` schema and create or reuse your diagram.
 Move cards and choose **Save layout**.
+
+Profiles marked **Working copy** also support linked diagrams. Choose
+**Inspect** and then **Design**. After **Save design**, users with schema
+change permission can choose **Review changes** to see which definitions
+differ from the recorded schema. Review checks that the working copy still
+matches that schema and never applies changes. If the schema has changed,
+inspect the working copy again to start a new diagram. For row access,
+open **Workspaces** → **Working copies**.
 
 Under **Saved diagrams**, **Open** loads the saved catalog and layout even
 when the mount is disabled, provided you still have access. No rows are saved.

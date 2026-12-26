@@ -33,6 +33,7 @@ from .models import (
     ResolvedManagedSnapshot,
     ResolvedPostgresConnection,
     ResolvedWorkingCopy,
+    is_file_id,
 )
 from .policy import ConnectionTargetForbiddenError
 from .store import (
@@ -110,18 +111,14 @@ class PostgresConnectionRepository:
                     _PROFILE_SELECT + """
                     WHERE (connection.owner_id = %s
                        OR (connection.owner_id = %s AND connection.id = ANY(%s)))
-                      AND connection.id ~ '^(pg|file)_'
                     """,
                     (actor_id, SCHEMII_CONNECTION_OWNER_ID, list(managed_ids)),
                 )
                 return [self.profile_from_row(row) for row in cursor.fetchall()]
 
     def get(self, owner_id: str, connection_id: str) -> ConnectionProfile:
-        if connection_id.startswith("file_") and owner_id == SCHEMII_CONNECTION_OWNER_ID:
-            target = self.resolve_file(connection_id)
-            if type(target) is not ResolvedManagedFile:
-                raise ConnectionStorageUnavailableError("Saved file metadata is invalid")
-            return target.public_profile()
+        if is_file_id(connection_id) and owner_id == SCHEMII_CONNECTION_OWNER_ID:
+            return self.resolve_file(connection_id).public_profile()
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 return self._select_profile(cursor, owner_id, connection_id)
@@ -135,7 +132,6 @@ class PostgresConnectionRepository:
                 cursor.execute(
                     _PROFILE_SELECT + """
                     WHERE connection.owner_id = ANY(%s)
-                      AND connection.id ~ '^(pg|file)_'
                     ORDER BY connection.owner_id, lower(connection.name), connection.id
                     """,
                     (list(dict.fromkeys(owner_ids)),),
@@ -603,11 +599,8 @@ class PostgresConnectionRepository:
 
     @staticmethod
     def profile_from_row(row: dict[str, Any]) -> ConnectionProfile:
-        if row.get("resource_id") is not None:
-            target = PostgresConnectionRepository._file_from_row(row)
-            if type(target) is not ResolvedManagedFile:
-                raise ConnectionStorageUnavailableError("Saved file metadata is invalid")
-            return target.public_profile()
+        if isinstance(key := row.get("id"), str) and is_file_id(key):
+            return PostgresConnectionRepository._file_from_row(row).public_profile()
         return PostgresConnectionRepository._postgres_from_row(row)
 
     @staticmethod

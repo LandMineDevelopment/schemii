@@ -1,7 +1,7 @@
 """Shared stock Codex clients for the synthetic native-browser verification scripts."""
 
 import base64
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -18,26 +18,14 @@ SERVER = "schemii_browser"
 PACKAGE = "@playwright/mcp@0.0.83"
 TEST_ONLY_TOOLS = {"browser_evaluate", "browser_run_code_unsafe"}
 REQUIRED_TOOLS = {
-    "browser_close",
-    "browser_navigate",
-    "browser_resize",
-    "browser_tabs",
-    "browser_snapshot",
-    "browser_type",
-    "browser_click",
-    "browser_handle_dialog",
-    "browser_file_upload",
-    "browser_take_screenshot",
-    *TEST_ONLY_TOOLS,
+    "browser_close", "browser_navigate", "browser_resize", "browser_tabs",
+    "browser_snapshot", "browser_type", "browser_click", "browser_handle_dialog",
+    "browser_file_upload", "browser_take_screenshot", *TEST_ONLY_TOOLS,
 }
 # No inference turns, login or configuration writes.
 RPC_METHODS = {
-    "initialize",
-    "config/read",
-    "thread/start",
-    "mcpServerStatus/list",
-    "mcpServer/tool/call",
-    "thread/unsubscribe",
+    "initialize", "config/read", "thread/start", "thread/unsubscribe",
+    "mcpServerStatus/list", "mcpServer/tool/call",
 }
 DEAD = {"Z", "X", "x"}
 
@@ -49,6 +37,30 @@ class ProbeError(RuntimeError):
 def require(condition, message):
     if not condition:
         raise ProbeError(message)
+
+
+def single(items, message):
+    require(len(items) == 1, message)
+    return items[0]
+
+
+@contextmanager
+def recording(summary, finalize, kind=""):
+    """Report only controlled diagnostics. Always run the resource checks, even on interruption."""
+    try:
+        yield
+    except ProbeError as error:
+        summary["reason"] = str(error)
+    except KeyboardInterrupt:
+        name = {"": "Mechanical", "cleanup": "Mechanical cleanup", "terminal": "Terminal cleanup"}
+        summary["reason"] = f"{name[kind]} probe interrupted"
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        prefix = f"{kind} " if kind else ""
+        summary["reason"] = f"Unexpected {prefix}probe failure ({type(error).__name__})"
+    else:
+        summary["result"] = "passed"
+    finally:
+        finalize()
 
 
 def wait_for(condition, message, timeout=15, interval=0.1):
@@ -66,24 +78,18 @@ def identity(record, prefix=""):
 def process_snapshot():
     """Read birth identity and RSS, never command lines or environment variables."""
     records = {}
+    page_size = os.sysconf("SC_PAGE_SIZE")
     for directory in Path("/proc").iterdir():
         if not directory.name.isdecimal():
             continue
-        try:
-            raw = (directory / "stat").read_text()
-            pid, opening, rest = raw.partition(" (")
-            _, closing, fields = rest.rpartition(") ")
-            if opening and closing:
-                values = fields.split()
-                records[int(pid)] = dict(
-                    pid=int(pid),
-                    state=values[0],
-                    ppid=int(values[1]),
-                    birth_tick=int(values[19]),
-                    rss=int(values[21]) * os.sysconf("SC_PAGE_SIZE"),
-                )
-        except (OSError, ValueError, IndexError):
-            continue  # Processes can exit during this snapshot.
+        # Processes can exit mid-read and their names may contain parentheses.
+        with suppress(OSError, ValueError, IndexError):
+            pid, rest = (directory / "stat").read_text().split(" (", 1)
+            fields = rest.rsplit(") ", 1)[1].split()
+            records[int(pid)] = dict(
+                pid=int(pid), state=fields[0], ppid=int(fields[1]),
+                birth_tick=int(fields[19]), rss=int(fields[21]) * page_size,
+            )
     return records
 
 
@@ -93,11 +99,7 @@ def descendants(records, owner):
         return {}
     owned = {owner[0]: root}
     while True:
-        added = {
-            pid: record
-            for pid, record in records.items()
-            if pid not in owned and record["ppid"] in owned
-        }
+        added = {pid: r for pid, r in records.items() if pid not in owned and r["ppid"] in owned}
         if not added:
             return owned
         owned.update(added)
@@ -112,24 +114,29 @@ def remaining(identities, sessions):
     }
 
 
+def cleanup_counts(owned, sessions, timeout=15):
+    """Poll the captured identities and paths, including zombies and broken links."""
+    start = time.monotonic()
+    while True:
+        counts = remaining(owned, sessions)
+        elapsed = time.monotonic() - start
+        if not any(counts.values()) or elapsed >= timeout:
+            return counts, round(elapsed, 3)
+        time.sleep(0.1)
+
+
 def ephemeral_overrides(config):
     """Enable setup JS only in disposable threads. Never edit project configuration."""
     servers = config.get("mcp_servers") or {}
     browser = servers.get(SERVER)
-    require(
-        isinstance(browser, dict) and browser.get("command"),
-        "Project stdio browser MCP is not configured",
-    )
+    configured = isinstance(browser, dict) and browser.get("command")
+    require(configured, "Project stdio browser MCP is not configured")
     require(not browser.get("url"), "Browser probe requires the project stdio launcher")
     allowed = browser.get("enabled_tools")
-    require(
-        isinstance(allowed, list) and all(isinstance(t, str) for t in allowed),
-        "Project browser tool allowlist is missing",
-    )
-    require(
-        REQUIRED_TOOLS - TEST_ONLY_TOOLS <= set(allowed),
-        "Project browser allowlist lacks a required primitive",
-    )
+    valid = isinstance(allowed, list) and all(isinstance(t, str) for t in allowed)
+    require(valid, "Project browser tool allowlist is missing")
+    missing = REQUIRED_TOOLS - TEST_ONLY_TOOLS - set(allowed)
+    require(not missing, "Project browser allowlist lacks a required primitive")
     # Override whole tables to preserve dotted names. config/read may emit null
     # timeouts, which aren't valid TOML values on the thread/start round trip.
     scoped = {}
@@ -148,11 +155,8 @@ def ephemeral_overrides(config):
 
 
 def text_content(response):
-    return "\n".join(
-        block["text"]
-        for block in response.get("content", [])
-        if block.get("type") == "text" and isinstance(block.get("text"), str)
-    )
+    texts = (b.get("text") for b in response.get("content", []) if b.get("type") == "text")
+    return "\n".join(text for text in texts if isinstance(text, str))
 
 
 class Transport:
@@ -173,19 +177,12 @@ class Transport:
         self.next_id = 0
         env = dict(os.environ)
         env.pop("T3_MCP_BEARER_TOKEN", None)
-        command = (
-            [sys.executable, "testing/agents/browser.py"]
-            if launcher
-            else ["codex", "app-server", "--strict-config"]
-        )
+        command = ["codex", "app-server", "--strict-config"]
+        if launcher:
+            command = [sys.executable, "testing/agents/browser.py"]
         self.process = subprocess.Popen(
-            command,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
+            command, cwd=cwd, env=env, bufsize=0,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
 
     def initialize(self, name):
@@ -227,10 +224,8 @@ class Transport:
                 offset = len(self.buffer)
                 left = deadline - time.monotonic()
                 pipe = self.process.stdout
-                require(
-                    left > 0 and select.select([pipe], [], [], left)[0],
-                    f"Codex timed out responding to {method}",
-                )
+                ready = left > 0 and select.select([pipe], [], [], left)[0]
+                require(ready, f"Codex timed out responding to {method}")
                 chunk = os.read(pipe.fileno(), 65536)
                 require(chunk, "Temporary Codex app-server closed its transport")
                 self.buffer.extend(chunk)
@@ -240,9 +235,7 @@ class Transport:
                 error = {"code": -32601, "message": "Mechanical probe handles no server requests"}
                 self.send(id=response["id"], error=error)
             elif "method" not in response and response.get("id") == self.next_id:
-                require(
-                    "error" not in response, f"Rejected {method}; inspect the installed protocol"
-                )
+                require("error" not in response, f"Rejected {method}; inspect the installed protocol")
                 require(isinstance(response.get("result"), dict), "Unexpected Codex response")
                 return response["result"]
 
@@ -266,11 +259,8 @@ class Transport:
         fresh = {}
         for path in self.session_paths() - self.baseline - self.sessions:
             metadata = path / "session.json"
-            if (
-                not re.fullmatch(r"session-[0-9a-f]{32}", path.name)
-                or path.is_symlink()
-                or metadata.is_symlink()
-            ):
+            named = re.fullmatch(r"session-[0-9a-f]{32}", path.name)
+            if not named or path.is_symlink() or metadata.is_symlink():
                 continue
             with suppress(OSError, ValueError, KeyError, TypeError):
                 data = json.loads(metadata.read_text())
@@ -311,15 +301,9 @@ class Transport:
         if not self.closed:
             self.close()
         report["app_server_stopped"] = self.process.poll() is not None
-        deadline = time.monotonic() + 15
-        while True:
-            counts = remaining(self.known_processes, self.sessions)
-            if not any(counts.values()) or time.monotonic() >= deadline:
-                report["session_directories_removed"] = (
-                    counts.pop("remaining_owned_directories") == 0
-                )
-                return report | counts
-            time.sleep(0.1)
+        counts, _ = cleanup_counts(self.known_processes, self.sessions)
+        report["session_directories_removed"] = not counts.pop("remaining_owned_directories")
+        return report | counts
 
 
 class Client:
@@ -336,25 +320,18 @@ class Client:
         entries = result.get("data", [])
         if not terminal:
             entries = [e for e in entries if e.get("runtimeStatus") not in {"disabled", None}]
-        require(len(entries) == 1, "Expected one thread-owned endpoint")
-        entry = entries[0]
-        require(
-            entry.get("name") == SERVER
-            and entry.get("runtimeStatus") == "connected"
-            and not entry.get("toolsError"),
-            "Thread browser MCP did not connect",
-        )
+        entry = single(entries, "Expected one thread-owned endpoint")
+        connected = entry.get("name") == SERVER and entry.get("runtimeStatus") == "connected"
+        require(connected and not entry.get("toolsError"), "Thread browser MCP did not connect")
         tools = entry.get("tools", {}).values()
         if terminal:
             releases = [tool for tool in tools if tool.get("name") == "browser_release"]
-            require(len(releases) == 1, "Fresh provider did not advertise browser_release")
+            release = single(releases, "Fresh provider did not advertise browser_release")
             schema = {"type": "object", "properties": {}, "additionalProperties": False}
-            require(releases[0].get("inputSchema") == schema, "Terminal release accepts targets")
+            require(release.get("inputSchema") == schema, "Terminal release accepts targets")
         else:
-            require(
-                REQUIRED_TOOLS <= {t.get("name") for t in tools},
-                "Pinned browser MCP did not expose the required test tools",
-            )
+            missing = REQUIRED_TOOLS - {t.get("name") for t in tools}
+            require(not missing, "Pinned browser MCP did not expose the required test tools")
 
     def track(self):
         """Wait for both the running child and the guardian's birth metadata."""
@@ -363,38 +340,24 @@ class Client:
             fresh = self.server.new_sessions()
             if not fresh or any(m.get("state") != "running" for m in fresh.values()):
                 return False
-            require(len(fresh) == 1, "Expected one new browser transport per thread")
-            path, data = next(iter(fresh.items()))
-            for role in ("child_", "guardian_"):
-                for field in ("pid", "birth_tick"):
-                    value = data.get(role + field)
-                    if type(value) is not int or value <= 0:
-                        return False
-            require(
-                data.get("session_id") == path.name and data.get("package") == PACKAGE,
-                "Browser launcher metadata differs from the pinned contract",
-            )
+            path, data = single(list(fresh.items()), "Expected one new browser transport per thread")
+            roles = ("child_", "guardian_")
+            fields = (data.get(role + field) for role in roles for field in ("pid", "birth_tick"))
+            if not all(type(value) is int and value > 0 for value in fields):
+                return False
+            pinned = data.get("session_id") == path.name and data.get("package") == PACKAGE
+            require(pinned, "Browser launcher metadata differs from the pinned contract")
             output = path / "output"
             require(not output.is_symlink() and output.is_dir(), "Missing private MCP output")
-            for directory in (path, output):
-                require(
-                    stat.S_IMODE(directory.stat().st_mode) == 0o700,
-                    "Browser session or MCP output directory is not private",
-                )
+            private = all(stat.S_IMODE(p.stat().st_mode) == 0o700 for p in (path, output))
+            require(private, "Browser session or MCP output directory is not private")
             if self.metadata is not None:
-                require(
-                    identity(data) == identity(self.metadata),
-                    "Browser follow-up replaced the native endpoint",
-                )
-                require(
-                    not self.session.exists() and not self.session.is_symlink(),
-                    "Browser follow-up retained the previous generation directory",
-                )
-                for role in ("child_", "guardian_"):
-                    require(
-                        identity(data, role) != identity(self.metadata, role),
-                        "Browser follow-up reused a released generation identity",
-                    )
+                endpoint = identity(self.metadata)
+                require(identity(data) == endpoint, "Browser follow-up replaced the native endpoint")
+                removed = not self.session.exists() and not self.session.is_symlink()
+                require(removed, "Browser follow-up retained the previous generation directory")
+                renewed = all(identity(data, r) != identity(self.metadata, r) for r in roles)
+                require(renewed, "Browser follow-up reused a released generation identity")
             self.server.sessions.add(path)
             self.session, self.metadata, self.output = path, data, output
             return True
@@ -424,29 +387,23 @@ class Client:
 
     def png(self, **options):
         result = self.call("browser_take_screenshot", type="png", **options)
-        images = [
-            b
-            for b in result.get("content", [])
-            if b.get("type") == "image" and b.get("mimeType") == "image/png"
-        ]
-        require(len(images) == 1, "Screenshot did not use one MCP PNG image response")
+        images = [b for b in result.get("content", [])
+                  if b.get("type") == "image" and b.get("mimeType") == "image/png"]
+        image = single(images, "Screenshot did not use one MCP PNG image response")
         try:
-            data = base64.b64decode(images[0]["data"], validate=True)
+            data = base64.b64decode(image["data"], validate=True)
         except (ValueError, KeyError):
             raise ProbeError("Screenshot image transport is invalid") from None
         valid = data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) > 24
         require(valid, "Screenshot transport is not PNG")
-        require(
-            data[12:16] == b"IHDR" and all(struct.unpack(">II", data[16:24])),
-            "Screenshot PNG has no dimensions",
-        )
+        sized = data[12:16] == b"IHDR" and all(struct.unpack(">II", data[16:24]))
+        require(sized, "Screenshot PNG has no dimensions")
         return data
 
     def owned_image(self, data, *, recursive=False):
         files = self.output.rglob("*.png") if recursive else self.output.glob("*.png")
         matches = [p for p in files if not p.is_symlink() and p.read_bytes() == data]
-        require(len(matches) == 1, "Missing or ambiguous owned PNG")
-        return matches[0]
+        return single(matches, "Missing or ambiguous owned PNG")
 
 
 def result_json(response):

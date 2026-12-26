@@ -41,22 +41,18 @@ class AssistantModelAccess:
     def requires_account(self):
         return self._access.requires_account
 
-    def _check_profile(self, actor, profile, *operations):
-        # Intersect capabilities on the same freshly authorized profile. Do not
-        # look it up again between checks, especially on a writer's cursor.
-        for operation in dict.fromkeys((*self._required, *operations)):
-            self._connections.check_profile_operation(
-                actor, self.product, profile, operation, expected=self.binding)
-
     def get(self, actor, connection_id):
         profile = self._access.get(actor, connection_id)
-        self._check_profile(actor, profile)
+        self.binding.require_current(self._access.saved_binding(actor, profile))
+        self._access.check_operation(actor, connection_id, TargetOperation.AI_READ,
+                                     also=self._required, expected=self.binding)
         return profile
 
     def check_operation(self, actor, connection_id, operation, *, expected=None):
         if expected is not None:
             self.binding.require_current(expected)
-        self._check_profile(actor, self._access.get(actor, connection_id), operation)
+        self._access.check_operation(actor, connection_id, operation,
+                                     also=self._required, expected=self.binding)
         if self.check_sources is not None:
             self.check_sources()
         return self.binding
@@ -80,9 +76,8 @@ class AssistantModelAccess:
             profile = self.get(actor, model.connection_id)
         else:
             self._access.check_operation(actor, model.connection_id, TargetOperation.AI_READ,
-                                         expected=self.binding, locked=locked)
+                                         also=self._required, expected=self.binding, locked=locked)
             profile = locked.profile
-            self._check_profile(actor, profile)
         if (model.database != profile.database or
                 (getattr(model, "connection_owner_id", profile.owner_id) or actor) != profile.owner_id):
             raise TargetChangedError()

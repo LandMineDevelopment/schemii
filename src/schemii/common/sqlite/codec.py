@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from schemii.common.backends import BackendUnavailableError, TargetIdentity
 from schemii.common.backends.design import DefinitionError
 from schemii.common.backends.files import MAX_BYTES, SnapshotReadError
 from schemii.common.backends.schema import (
@@ -150,6 +151,13 @@ def _identity(item: SQLiteObject) -> ObjectIdentity:
     return ObjectIdentity(namespace="main", name=item.name, kind=item.kind)
 
 
+def database_key(identity: TargetIdentity) -> str:
+    parts = identity.resource.parts
+    if len(parts) != 1 or type(parts[0]) is not str:
+        raise BackendUnavailableError()
+    return parts[0]
+
+
 def normalize(catalog: SQLiteCatalog) -> SchemaModel:
     evidence = catalog.model_dump_json().encode()
     if len(evidence) > MAX_BYTES:
@@ -203,6 +211,7 @@ def normalize(catalog: SQLiteCatalog) -> SchemaModel:
         engine="sqlite",
         version=catalog.version,
         identity=catalog.identity,
+        database=database_key(catalog.identity),
         namespace=catalog.namespace,
         fingerprint=catalog.fingerprint,
         objects=tuple(

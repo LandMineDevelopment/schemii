@@ -6,7 +6,7 @@ import unicodedata
 from abc import ABC, abstractmethod
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Literal, TypeVar
 
 from pydantic import (
     AfterValidator,
@@ -15,12 +15,16 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
+    computed_field,
     field_validator,
     model_validator,
 )
 from pydantic.alias_generators import to_camel
 
-ConnectionId = Annotated[str, Field(strict=True, pattern=r"^(?:pg|file)_[0-9a-f]{32}$")]
+from schemii.common.backends import TargetOperation
+
+ConnectionId = Annotated[str, Field(strict=True, pattern=r"^(?:pg|file|sqlite|work)_[0-9a-f]{32}$")]
+ConnectionMode = Literal["server", "read_only", "read_write"]
 ConnectionName = Annotated[str, Field(min_length=1, max_length=128)]
 Host = Annotated[str, Field(min_length=1, max_length=255)]
 MAX_CONNECT_TIMEOUT_SECONDS = 30
@@ -99,9 +103,13 @@ class ConnectionProfile(_TargetMetadata):
     backend: str
     profile_version: ProfileVersion
     revision: Annotated[int, Field(strict=True, ge=1)]
-    database: DatabaseName
     created_at: AwareDatetime
     updated_at: AwareDatetime
+
+    if TYPE_CHECKING:
+        # Legacy file profiles derive this value without adding a wire field.
+        @property
+        def database(self) -> str: ...
 
 
 class PostgresConnectionMetadata(_TargetMetadata):
@@ -185,13 +193,9 @@ class ManagedWorkingMetadata(ManagedMetadata):
     writable_id: str = Field(strict=True, pattern=r"^writable_[0-9a-f]{32}$")
 
 
-class ManagedProfile(ManagedMetadata):
-    id: str
+class ManagedProfile(ManagedMetadata, ConnectionProfile):
     owner_id: str
     ownership: Literal["schemii"]
-    revision: Annotated[int, Field(strict=True, ge=1)]
-    created_at: AwareDatetime
-    updated_at: AwareDatetime
 
     @model_validator(mode="after")
     def valid_binding(self) -> "ManagedProfile":
@@ -213,6 +217,10 @@ class ResolvedFile(ManagedProfile, ABC):
 class ManagedWorkingProfile(ManagedWorkingMetadata, ManagedProfile):
     id: str = Field(strict=True, pattern=r"^work_[0-9a-f]{32}$")
 
+    @property
+    def database(self) -> str:
+        return self.writable_id
+
 
 class ResolvedWorkingCopy(ManagedWorkingProfile, ResolvedFile):
     """A working copy needs no credential, generation or content digest."""
@@ -226,6 +234,10 @@ class ManagedSnapshotProfile(ManagedSnapshotMetadata, ManagedProfile):
 
     id: str = Field(strict=True, pattern=r"^sqlite_[0-9a-f]{32}$")
     mode: Literal["read_only"] = "read_only"
+
+    @property
+    def database(self) -> str:
+        return self.snapshot_id
 
 
 class ResolvedManagedSnapshot(ManagedSnapshotProfile, ResolvedFile):
@@ -255,10 +267,9 @@ class ManagedFileMetadata(ManagedMetadata):
         return self
 
 
-class ManagedFileProfile(ManagedFileMetadata, ManagedProfile, ConnectionProfile):
-    owner_id: str
-    ownership: Literal["schemii"]
+class ManagedFileProfile(ManagedFileMetadata, ManagedProfile):
     id: str = Field(strict=True, pattern=r"^file_[0-9a-f]{32}$")
+    database: DatabaseName
 
     @model_validator(mode="after")
     def valid_resource(self) -> "ManagedFileProfile":
@@ -327,7 +338,7 @@ class PostgresConnectionProfile(PostgresConnectionMetadata, ConnectionProfile):
     owner_id: str | None = None
     ownership: ConnectionOwnership = "user"
     revision: Annotated[int, Field(strict=True, ge=1)]
-    credential_stored: bool
+    credential_stored: bool = Field(strict=True)
     created_at: datetime
     updated_at: datetime
 
@@ -345,6 +356,36 @@ class PostgresConnectionProfile(PostgresConnectionMetadata, ConnectionProfile):
         if self.ownership != ownership_for_owner(self.owner_id):
             raise ValueError("connection ownership does not match its owner")
         return self
+
+
+ConnectionResponse = (
+    PostgresConnectionProfile | ManagedSnapshotProfile | ManagedWorkingProfile | ManagedFileProfile
+)
+
+
+class ConnectionDescription(_ConnectionModel):
+    """One actor's current choices. Live operations always check authority again."""
+
+    profile: ConnectionResponse
+    namespace: str | None
+    mode: ConnectionMode
+    available: bool
+    actions: tuple[TargetOperation, ...]
+    can_review: bool = False
+    can_check_outcome: bool = False
+
+    @computed_field
+    @property
+    def database(self) -> str:
+        return self.profile.database
+
+    @computed_field
+    @property
+    def generation(self) -> str | None:
+        # Preserve all 63 bits through JavaScript without changing legacy profiles.
+        if isinstance(self.profile, (ManagedSnapshotProfile, ManagedFileProfile)):
+            return str(self.profile.generation)
+        return None
 
 
 class ResolvedPostgresConnection(PostgresConnectionMetadata):

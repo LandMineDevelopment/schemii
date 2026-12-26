@@ -9,7 +9,13 @@ import { privateJSON, writeJSON, root } from '../harness/store.mjs';
 const bad = code => { throw new ProtocolFailure(code); };
 export const fixtureSpec = JSON.parse(readFileSync(new URL('./fixture-spec.json', import.meta.url), 'utf8'));
 export const explore = fixtureSpec.explore;
-const fields = explore.fields;
+const models = '/api/v1/schemoo/models', dashboards = '/api/v1/schemer/dashboards';
+const collection = kind => kind === 'model' ? models : dashboards;
+const list = async (client, kind) => (await client.json('GET', collection(kind)))[`${kind}s`];
+const boundTo = (account, kind, item) => item.ownerId === account.userId && (kind === 'model'
+  ? item.connectionId === account.source.connectionId && item.namespace === account.source.schema
+  : item.modelId === account.model.id);
+const tiles = (count, create) => Array.from({ length: count }, (_, i) => create(`tile-${i + 1}`, i + 1));
 export function rowOracles(columns) {
   return { rows: oracleFor(columns, Array.from({ length: 513 }, (_, i) => [i + 1])),
     csv: oracleFor(columns, Array.from({ length: 513 }, (_, i) => [String(i + 1)])) };
@@ -32,7 +38,7 @@ export function ordinaryRequest(workload, account) {
   if (workload === 'catalog') return { method: 'GET',
     path: `/api/v1/schemoo/catalog?connection_id=${account.source.connectionId}&namespace=${account.source.schema}`,
     status: 200, nonEmpty: ['tables'] };
-  if (workload === 'compile') return { method: 'POST', path: `/api/v1/schemoo/models/${account.model.id}/plan`,
+  if (workload === 'compile') return { method: 'POST', path: `${models}/${account.model.id}/plan`,
     body: { expectedRevision: account.model.revision, explore }, status: 200, requireSQL: true };
   bad('not_ordinary_workload');
 }
@@ -40,9 +46,9 @@ export function streamRequest(workload, account) {
   const body = { modelId: account.model.id, expectedRevision: account.model.revision, explore };
   if (workload.startsWith('report-')) {
     const count = Number(workload.slice(7)), dashboard = account.dashboards[count];
-    return { method: 'POST', path: `/api/v1/schemer/dashboards/${dashboard.id}/executions/stream`,
+    return { method: 'POST', path: `${dashboards}/${dashboard.id}/executions/stream`,
       body: { expectedRevision: dashboard.revision },
-      tiles: Object.fromEntries(Array.from({ length: count }, (_, i) => [`tile-${i + 1}`, account.oracles.rows])) };
+      tiles: Object.fromEntries(tiles(count, id => [id, account.oracles.rows])) };
   }
   return { method: 'POST', path: `/api/v1/schemer/query/${workload === 'csv' ? 'export' : 'stream'}`, body,
     tiles: { report: account.oracles.rows } };
@@ -75,40 +81,31 @@ export async function prepareFixtures({ dir, accounts, credentialMap, stateDir, 
       if (slot.persona !== 'report_author' || !['schemoo:access', 'schemer:access', 'schemer:author'].every(cap => identity.capabilities.includes(cap)) ||
           !slot.connectionId || slot.schema !== username) bad('report_author_prerequisite');
       account.source = { connectionId: slot.connectionId, schema: slot.schema, database: 'schemii_qa', borrowed: true };
-      const modelName = `${receipt.tag}_model`;
-      if (!account.model) {
-        const models = (await client.json('GET', '/api/v1/schemoo/models')).models;
-        const existing = models.find(model => model.name === modelName);
-        if (existing && account.pending?.name !== modelName) bad('unowned_name_collision');
-        if (!existing) { account.pending = { kind: 'model', name: modelName }; await save(); }
-        const model = existing || await client.json('POST', '/api/v1/schemoo/models', {
-          name: modelName, connectionId: slot.connectionId, database: 'schemii_qa', namespace: slot.schema,
-          definition: fixtureSpec.definition }, 201);
-        if (model.ownerId !== account.userId || model.connectionId !== slot.connectionId || model.namespace !== slot.schema) bad('model_ownership_changed');
-        account.model = { id: model.id, revision: model.revision, name: modelName };
-        account.owned.push({ kind: 'model', ...account.model }); account.pending = null; await save();
+      async function ensure(kind, target, key, name, body) {
+        if (target[key]) return;
+        const existing = (await list(client, kind)).find(item => item.name === name);
+        if (existing && account.pending?.name !== name) bad('unowned_name_collision');
+        if (!existing) { account.pending = { kind, name }; await save(); }
+        const item = existing || await client.json('POST', collection(kind), { name, ...body }, 201);
+        if (!boundTo(account, kind, item)) bad(`${kind}_ownership_changed`);
+        target[key] = { id: item.id, revision: item.revision, name };
+        account.owned.push({ kind, ...target[key] });
+        account.pending = null;
+        await save();
       }
+      await ensure('model', account, 'model', `${receipt.tag}_model`, {
+        connectionId: slot.connectionId, database: 'schemii_qa', namespace: slot.schema, definition: fixtureSpec.definition });
       if (!account.oracles) {
-        const compiled = await client.json('POST', `/api/v1/schemoo/models/${account.model.id}/plan`, {
-          expectedRevision: account.model.revision, explore });
-        const columns = await readColumns(compiled.sql);
-        if (columns.length !== fields.length) bad('compiled_column_count');
+        const { path, body } = ordinaryRequest('compile', account);
+        const columns = await readColumns((await client.json('POST', path, body)).sql);
+        if (columns.length !== explore.fields.length) bad('compiled_column_count');
         account.oracles = rowOracles(columns); await save();
       }
       account.dashboards ||= {};
       for (const count of [1, 5, 20]) {
-        if (account.dashboards[count]) continue;
-        const name = `${receipt.tag}_dashboard_${count}`;
-        const dashboards = (await client.json('GET', '/api/v1/schemer/dashboards')).dashboards;
-        const existing = dashboards.find(dashboard => dashboard.name === name);
-        if (existing && account.pending?.name !== name) bad('unowned_name_collision');
-        if (!existing) { account.pending = { kind: 'dashboard', name }; await save(); }
-        const dashboard = existing || await client.json('POST', '/api/v1/schemer/dashboards', {
-          name, modelId: account.model.id, modelRevision: account.model.revision,
-          tiles: Array.from({ length: count }, (_, i) => ({ id: `tile-${i + 1}`, title: `Rows ${i + 1}`, kind: 'detail', detailFields: fields })) }, 201);
-        if (dashboard.ownerId !== account.userId || dashboard.modelId !== account.model.id) bad('dashboard_ownership_changed');
-        account.dashboards[count] = { id: dashboard.id, revision: dashboard.revision, name };
-        account.owned.push({ kind: 'dashboard', ...account.dashboards[count] }); account.pending = null; await save();
+        await ensure('dashboard', account.dashboards, count, `${receipt.tag}_dashboard_${count}`, {
+          modelId: account.model.id, modelRevision: account.model.revision,
+          tiles: tiles(count, (id, number) => ({ id, title: `Rows ${number}`, kind: 'detail', detailFields: explore.fields })) });
       }
     }
     // Cross-owner object probes establish application isolation for these
@@ -116,16 +113,13 @@ export async function prepareFixtures({ dir, accounts, credentialMap, stateDir, 
     if (kind !== 'cheap' && receipt.accounts.length > 1) {
       for (let i = 0; i < receipt.accounts.length; i++) {
         const peer = receipt.accounts[(i + 1) % receipt.accounts.length];
-        const response = await clients.get(receipt.accounts[i].username).request({ path: `/api/v1/schemoo/models/${peer.model.id}` });
+        const response = await clients.get(receipt.accounts[i].username).request({ path: `${models}/${peer.model.id}` });
         if (![403, 404].includes(response.status)) bad('cross_owner_access');
       }
       receipt.crossOwnerVerified = true;
     }
     await save();
     return receipt;
-  } catch (error) {
-    // Preserve cookies and ownership journal for guarded cleanup after failure.
-    throw error;
   } finally { for (const client of clients.values()) client.close(); }
 }
 
@@ -138,64 +132,55 @@ export async function cleanupFixtures({ dir, credentialMap, origin, Client = HTT
   for (const account of receipt.accounts) {
     const client = new Client({ origin });
     let cleanupAuthenticated = false;
+    async function revoke(key) {
+      const session = new Client({ origin, cookie: account[key] });
+      try { await session.logout(); } finally { session.close(); }
+      delete account[key]; await save();
+    }
     try {
-      if (account.cleanupCookie) {
-        const previous = new Client({ origin, cookie: account.cleanupCookie });
-        try { await previous.logout(); } finally { previous.close(); }
-        delete account.cleanupCookie; await save();
-      }
+      if (account.cleanupCookie) await revoke('cleanupCookie');
       await client.login(credentialMap.get(account.username), account.userId);
       cleanupAuthenticated = true;
       account.cleanupCookie = client.cookie; await save();
       for (const execution of receipt.executions || []) {
         if (execution.username !== account.username || execution.closed) continue;
         if (!/^cex_[a-f0-9]{32}$/.test(execution.id)) bad('invalid_owned_execution');
-        const current = await client.request({ path: `/api/v1/common/query-executions/${execution.id}` });
+        const path = `/api/v1/common/query-executions/${execution.id}`;
+        const current = await client.request({ path });
         if (current.status === 404 && current.data?.error?.code === 'console_execution_not_found') {
-          // This exact receipt was captured in this owner's authenticated
-          // response. Recheck owner identity before accepting process-local
-          // receipt disappearance after a launcher rebuild.
+          // A rebuild can remove this process-local receipt. Recheck its owner.
           const identity = await client.json('GET', '/api/v1/auth/me');
           if (identity.user?.id !== account.userId || identity.user?.username !== account.username) bad('cleanup_identity_changed');
-          execution.closed = true; await save(); continue;
+        } else {
+          if (current.status !== 200 || current.data?.id !== execution.id || !Array.isArray(current.data.results)) bad('cleanup_execution_read_failed');
+          await client.json('DELETE', path);
+          for (const result of current.data.results) await client.json('DELETE', `${path}/results/${result.id}`, undefined, 204);
         }
-        if (current.status !== 200 || current.data?.id !== execution.id || !Array.isArray(current.data.results)) bad('cleanup_execution_read_failed');
-        await client.json('DELETE', `/api/v1/common/query-executions/${execution.id}`);
-        for (const result of current.data.results) await client.json('DELETE',
-          `/api/v1/common/query-executions/${execution.id}/results/${result.id}`, undefined, 204);
         execution.closed = true; await save();
       }
       // A pending create may have reached the app before transport failure.
       if (account.pending) {
         const { kind, name } = account.pending;
         if (!['model', 'dashboard'].includes(kind) || !name.startsWith(`${receipt.tag}_`)) bad('invalid_pending_ownership');
-        const collection = kind === 'model' ? '/api/v1/schemoo/models' : '/api/v1/schemer/dashboards';
-        const list = await client.json('GET', collection);
-        const found = list[kind === 'model' ? 'models' : 'dashboards'].filter(item => item.name === name);
+        const found = (await list(client, kind)).filter(item => item.name === name);
         if (found.length > 1) bad('ambiguous_pending_create');
         if (found.length) account.owned.push({ kind, id: found[0].id, name, revision: found[0].revision });
         account.pending = null; await save();
       }
       for (const item of [...account.owned].reverse()) {
         if (!item.name.startsWith(`${receipt.tag}_`) || !['model', 'dashboard'].includes(item.kind)) bad('invalid_owned_resource');
-        const collection = item.kind === 'model' ? '/api/v1/schemoo/models' : '/api/v1/schemer/dashboards';
-        const current = await client.request({ path: `${collection}/${item.id}` });
-        if (current.status === 200) {
-          if (current.data.ownerId !== account.userId || current.data.name !== item.name ||
-              (item.kind === 'model' && (current.data.connectionId !== account.source.connectionId || current.data.namespace !== account.source.schema)) ||
-              (item.kind === 'dashboard' && current.data.modelId !== account.model.id)) bad('cleanup_ownership_changed');
+        const path = `${collection(item.kind)}/${item.id}`;
+        const { status, data } = await client.request({ path });
+        if (status === 200) {
+          if (data.name !== item.name || !boundTo(account, item.kind, data)) bad('cleanup_ownership_changed');
           const parameter = item.kind === 'model' ? 'expected_revision' : 'expectedRevision';
-          await client.json('DELETE', `${collection}/${item.id}?${parameter}=${current.data.revision}`, undefined, 204);
+          await client.json('DELETE', `${path}?${parameter}=${data.revision}`, undefined, 204);
           deleted++;
-        } else if (current.status !== 404) bad('cleanup_read_failed');
-        const listing = await client.json('GET', collection);
-        if (listing[item.kind === 'model' ? 'models' : 'dashboards'].some(value => value.id === item.id)) bad('cleanup_object_remaining');
+        } else if (status !== 404) bad('cleanup_read_failed');
+        if ((await list(client, item.kind)).some(value => value.id === item.id)) bad('cleanup_object_remaining');
         account.owned = account.owned.filter(value => value.id !== item.id); await save();
       }
-      // Revoke the recorded load session as well as this cleanup login.
-      const loadSession = new Client({ origin, cookie: account.cookie });
-      try { await loadSession.logout(); } finally { loadSession.close(); }
-      delete account.cookie; await save();
+      await revoke('cookie');
     } finally {
       // Destroying an HTTP agent does not revoke authentication. Always
       // attempt logout; a failed revocation remains a cleanup failure.

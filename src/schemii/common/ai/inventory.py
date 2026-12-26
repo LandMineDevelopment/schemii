@@ -12,7 +12,7 @@ from schemii.common.connections.routes import discovery_errors
 _OPERATIONS = {op.value for op in TargetOperation}
 
 
-def granted_operations(connections, profile, binding, requested) -> tuple[str, ...]:
+def granted_operations(connections, profile, binding, requested, *, grant=None, report_only=False) -> tuple[str, ...]:
     """Check only requested operations against this single current profile.
 
     A page can contain independent answers about the same profile. Withhold
@@ -28,6 +28,8 @@ def granted_operations(connections, profile, binding, requested) -> tuple[str, .
                     profile,
                     TargetOperation(name),
                     expected=binding,
+                    grant=grant,
+                    report_only=report_only,
                 )
         except ApiProblem:
             continue

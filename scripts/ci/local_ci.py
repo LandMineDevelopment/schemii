@@ -67,7 +67,7 @@ def check_sizes(files, base):
             raise ValueError(f"{path}: {lines} lines, maximum {limit}")
 
 
-def offline(command):
+def offline(command, *, stdout=None):
     # Never load a deployment's database settings or credentials for a smoke check.
     env = {k: v for k, v in os.environ.items() if not k.startswith("SCHEMII_")}
     env.update(
@@ -77,7 +77,7 @@ def offline(command):
         SCHEMII_ALLOWED_TARGET_HOSTS="localhost",
         SCHEMII_STORAGE_MODE="memory",
     )
-    run(command, env=env)
+    run(command, env=env, stdout=stdout)
 
 
 UI_PATHS = {
@@ -95,15 +95,24 @@ DEPENDENCIES = {
     "package-lock.json",
     "Dockerfile",
 }
+DRILL_TEST = "testing/schemer-drill.test.js"
+DRILL_TEMPLATE = ".agent-sandbox/templates/schemer-cache.json"
+SHARED_WEB = ("src/schemii/schemoo/web/", "src/schemii/common/web/")
 
 
 def select_suites(changed, new, base):
     # Selection uses all names, even removed paths and non-source assets.
-    ui, adapters = [], []
+    ui, adapters, drill = [], [], []
     for path in sorted(changed):
         if path.suffix.lower() in {".md", ".rst"}:
             continue
         name = str(path)
+        if (
+            name in {DRILL_TEST, DRILL_TEMPLATE, "package.json"}
+            or name.startswith("src/schemii/schemer/")
+            or (path.suffix == ".js" and name.startswith(SHARED_WEB))
+        ):
+            drill.append(name)
         if name in UI_PATHS or (
             path.is_relative_to("src/schemii")
             and ("web" in path.parts or path.name == "frontend.py")
@@ -133,7 +142,7 @@ def select_suites(changed, new, base):
             adapters.append(name)
     return {
         name: paths
-        for name, paths in (("artisan", ui), ("adapters", adapters))
+        for name, paths in (("artisan", ui), ("adapters", adapters), ("drill", drill))
         if paths
     }
 
@@ -165,6 +174,29 @@ def read_record(line):
 def record_suite(name, lines, report):
     summary: dict = {"cleanup": "unverified"}
     report["suites"][name] = summary
+    if name == "drill":
+        # Node counts an empty file as a passing case named after the file.
+        tap = [os.fsdecode(line).rstrip() for line in lines]
+        results = [s for s in tap if s.startswith(("ok ", "not ok "))]
+        filename = Path(DRILL_TEST).name
+        cases = []
+        for result in results:
+            title = result.partition(" - ")[2]
+            if title and Path(title).name != filename and " # " not in title:
+                cases.append(title)
+        passed = (
+            len(cases) == 1
+            and results == [f"ok 1 - {cases[0]}"]
+            and {"1..1", "# tests 1", "# pass 1", "# skipped 0", "# todo 0"} <= set(tap)
+        )
+        if not passed:
+            print(*tap, sep="\n", file=sys.stderr)
+        summary.update(
+            suite=name, cleanup="not_required", cases=cases, tests_run=len(cases)
+        )
+        summary["status"] = "passed" if passed else "failed"
+        report["tests_run"] += len(cases)
+        return
     records = [read_record(line) for line in lines]
     # Only the launcher's separate, final record confirms retirement.
     cleanup = {"cleanup": "passed"}
@@ -210,26 +242,32 @@ def validate_summary(name, summary):
     if (
         summary.get("suite") != name
         or summary.get("status") != "passed"
-        or summary.get("cleanup") != "passed"
+        or summary.get("cleanup") != ("not_required" if name == "drill" else "passed")
         or summary.get("skipped", 0) != 0
         or "error" in summary
     ):
         raise ValueError(f"{name}: missing or failed suite or cleanup report")
+    if name == "drill":
+        if len(summary["cases"]) != 1 or summary["tests_run"] != 1:
+            raise ValueError("Missing viewer drill execution")
+        return
     if name == "artisan":
         views = summary.get("views")
         expected = {
             f"{width}-{page}"
             for width in (390, 1440)
-            for page in "login account welcome workspaces connections sql schemoo schemer".split()
+            for page in (
+                "login account welcome workspaces connections sql schemoo schemer grants working-design"
+            ).split()
         }
         if (
             not isinstance(views, list)
-            or len(views) != 16
+            or len(views) != len(expected)
             or type(summary.get("tests_run")) is not int
             or summary["tests_run"] != len(views)
             or set(views) != expected
         ):
-            raise ValueError("Artisan did not report all 16 views")
+            raise ValueError(f"Artisan did not report all {len(expected)} views")
         return
     entries = fixed_entries(REGISTRY, ast.parse(REGISTRY.read_bytes()))
     required = {
@@ -263,14 +301,16 @@ def run_suite(name, command, report):
                 raise ValueError(
                     "Missing Artisan lease. Run the prepare commands shown by ./ci.sh --plan"
                 )
-            fds = (7,) if name == "artisan" else ()
-            run(command, stdout=output, pass_fds=fds)
+            if name == "drill":
+                offline(command, stdout=output)
+            else:
+                run(command, stdout=output, pass_fds=(7,) if name == "artisan" else ())
         finally:
             output.seek(0)
             record_suite(name, output.readlines(), report)
     summary = report["suites"][name]
     validate_summary(name, summary)
-    print(f"{name}: {summary['tests_run']} executed, cleanup verified")
+    print(f"{name}: {summary['tests_run']} executed, cleanup {summary['cleanup']}")
 
 
 def discover(base_ref, report):
@@ -319,7 +359,11 @@ def discover(base_ref, report):
             ("app import", [executable, "-B", "-c", "from schemii.main import app"])
         )
     checks.extend((label, partial(offline, cmd)) for label, cmd in commands)
-    suites = {name: ["./start.sh", f"--test-{name}"] for name in selection}
+    suites = {
+        name: ["./start.sh", f"--test-{name}"] for name in selection if name != "drill"
+    }
+    if "drill" in selection:
+        suites["drill"] = ["node", "--test", "--test-reporter=tap", DRILL_TEST]
     prepare = []
     if "adapters" in suites:
         prepare.append(["./start.sh", "--prepare-adapters"])

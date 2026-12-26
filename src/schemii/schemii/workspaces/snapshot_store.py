@@ -20,7 +20,7 @@ from .snapshot_models import (
     SnapshotLayoutUpdate,
     SnapshotWorkspace,
     SnapshotWorkspaceSummary,
-    valid_snapshot_binding,
+    valid_diagram_binding,
 )
 from .store import (
     WorkspaceConflictError,
@@ -37,7 +37,7 @@ from .store import (
 # Never select the document or the layout until the role check succeeds.
 _INDEX = """
     SELECT id, owner_id, name, revision, created_at, updated_at, fingerprint,
-           connection_owner_id, connection_id, connection_revision, snapshot_id, generation
+           connection_owner_id, connection_id, connection_revision, snapshot_id, generation, writable_id
     FROM schemii.snapshot_workspaces
     WHERE owner_id = %s
 """
@@ -49,15 +49,19 @@ def _missing() -> WorkspaceNotFoundError:
 
 def _summary(row: dict[str, Any]) -> SnapshotWorkspaceSummary:
     actor = row["owner_id"]
+    working = row["writable_id"] is not None
+    if working == (row["snapshot_id"] is not None):
+        raise WorkspaceStorageUnavailableError("Invalid saved diagram source")
+    resource_id = row["writable_id"] if working else row["snapshot_id"]
     identity = TargetIdentity(
-        resource=TargetResource("sqlite", (row["snapshot_id"],), row["generation"]),
+        resource=TargetResource("sqlite", (resource_id,), row["generation"]),
         owner_id=row["connection_owner_id"],
         profile_id=row["connection_id"],
         revision=row["connection_revision"],
-        role="read_only",
+        role="working" if working else "read_only",
     )
     binding = TargetBinding(actor, "schemii", identity)
-    if not valid_snapshot_binding(actor, binding):
+    if not valid_diagram_binding(actor, binding):
         raise WorkspaceStorageUnavailableError("Invalid saved snapshot binding")
     return SnapshotWorkspaceSummary(
         id=row["id"],
@@ -94,14 +98,15 @@ def summary(
 
 
 def lock_profile(cursor: Any, binding: TargetBinding) -> None:
-    """Pin the exact generation against profile mutation and deletion."""
+    """Pin the source, including snapshot generation, against mutation and deletion."""
     identity = binding.identity
     cursor.execute(
         """
         SELECT id FROM metadata.postgres_connections
         WHERE owner_id = %s AND id = %s AND revision = %s
           AND ownership = 'schemii' AND backend = 'sqlite' AND profile_version = 1
-          AND snapshot_id = %s AND generation = %s
+          AND coalesce(snapshot_id, writable_id) = %s
+          AND generation IS NOT DISTINCT FROM %s
         FOR SHARE
         """,
         (
@@ -118,17 +123,9 @@ def lock_profile(cursor: Any, binding: TargetBinding) -> None:
 
 def _lock_grant(cursor: Any, binding: TargetBinding) -> None:
     """Recheck the enabled account and same-role grant after all other waits."""
-    query, values = AuthService._authoring_grant_query(binding.actor_id, "schemii")
-    cursor.execute(
-        "SELECT g.role_id "
-        + query
-        + """
-        AND g.connection_id = %s
-        ORDER BY g.role_id LIMIT 1 FOR SHARE OF a, r, ur, g
-        """,
-        (*values, binding.identity.profile_id),
-    )
-    if cursor.fetchone() is None:
+    if not AuthService.lock_authoring_grant(
+        cursor, binding.actor_id, binding.identity.profile_id, "schemii"
+    ):
         raise _missing()
 
 
@@ -335,12 +332,13 @@ def insert(
     catalog_json: str,
 ) -> SnapshotWorkspace:
     identity = binding.identity
+    working = identity.role == "working"
     cursor.execute(
         """
         INSERT INTO schemii.snapshot_workspaces (
             id, owner_id, name, connection_owner_id, connection_id, connection_revision,
-            snapshot_id, generation, fingerprint, catalog
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::json)
+            snapshot_id, generation, writable_id, fingerprint, catalog
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::json)
         RETURNING created_at, updated_at, revision
         """,
         (
@@ -350,8 +348,9 @@ def insert(
             identity.owner_id,
             identity.profile_id,
             identity.revision,
-            identity.resource.parts[0],
+            None if working else identity.resource.parts[0],
             identity.resource.generation,
+            identity.resource.parts[0] if working else None,
             fingerprint,
             catalog_json,
         ),

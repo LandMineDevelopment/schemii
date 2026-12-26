@@ -6,8 +6,68 @@ import hashlib
 import json
 import time
 
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id, is_working_id
 from schemii.common.metadata.database import MetadataConnectionFactory
+
+PRODUCT_CAPABILITIES = ('schemii:access', 'schemoo:access', 'schemer:access')
+SCHEMER_AUTHOR = 'schemer:author'
+WORKING_FLAGS = ('allow_row_updates', 'allow_schema_changes', 'allow_import')
+FILE_FLAGS = ('allow_analytics', 'allow_ai', *WORKING_FLAGS)
+
+
+def _authoring_capabilities(product, connection_id, required):
+    access = f'{product}:access'
+    if access not in PRODUCT_CAPABILITIES or not set(required) <= set(FILE_FLAGS):
+        raise ValueError('Unknown product or grant')
+    if set(required).intersection(WORKING_FLAGS) and (
+            product != 'schemii' or not connection_id or not is_working_id(connection_id)):
+        raise ValueError('Working writes require a Schemii working copy')
+    return [access, SCHEMER_AUTHOR] if product == 'schemer' else [access]
+
+
+def authoring_query(user_id, product, *, connection_id=None, required=(), role_id=None):
+    """One membership must convey the product, source and all operation rights."""
+    capabilities = _authoring_capabilities(product, connection_id, required)
+    params = [user_id, SCHEMII_CONNECTION_OWNER_ID, capabilities]
+    sql = """
+        SELECT g.* FROM metadata.auth_role_connections g
+        JOIN metadata.auth_roles r ON r.id=g.role_id
+        JOIN metadata.auth_user_roles ur ON ur.role_id=r.id
+        JOIN metadata.auth_accounts a ON a.user_id=ur.user_id
+        WHERE ur.user_id=%s AND NOT a.disabled AND g.owner_id=%s
+          AND g.allow_authoring AND r.capabilities ?& %s
+    """
+    if product != 'schemii' and 'allow_analytics' not in required:
+        sql += " AND (g.connection_id ~ '^pg_' OR g.allow_analytics)"
+    if connection_id is not None:
+        sql += ' AND g.connection_id=%s'
+        params.append(connection_id)
+    if role_id is not None:
+        sql += ' AND g.role_id=%s'
+        params.append(role_id)
+    sql += ''.join(' AND g.' + key for key in FILE_FLAGS if key in required)
+    return sql + ' ORDER BY g.allow_row_updates DESC, g.role_id', tuple(params)
+
+
+def memory_authoring_grants(roles, product, *, connection_id=None, required=(), role_id=None):
+    capabilities = set(_authoring_capabilities(product, connection_id, required))
+    rows = []
+    for role in roles:
+        if role_id is not None and role['id'] != role_id:
+            continue
+        if not capabilities.issubset(role['capabilities']):
+            continue
+        for grant in role['connections']:
+            key = grant['connection_id']
+            if connection_id is not None and key != connection_id:
+                continue
+            if grant['owner_id'] != SCHEMII_CONNECTION_OWNER_ID or grant['allow_authoring'] is not True:
+                continue
+            if product != 'schemii' and is_file_id(key) and grant.get('allow_analytics') is not True:
+                continue
+            if all(grant.get(flag) is True for flag in required):
+                rows.append(dict(grant, role_id=role['id']))
+    return sorted(rows, key=lambda row: (row.get('allow_row_updates') is not True, row['role_id']))
 
 
 def _lock_identity(cursor):
@@ -115,7 +175,7 @@ class AuthStore:
                     for user_id in set(role['user_ids']) - set(previous['user_ids'] if previous else []):
                         cursor.execute('INSERT INTO metadata.auth_user_roles(user_id,role_id) VALUES(%s,%s)',(user_id,role['id']))
                     for key, table, columns in [
-                        ('connections','auth_role_connections',('connection_id','owner_id','allow_authoring','allow_row_updates')),
+                        ('connections','auth_role_connections',('connection_id','owner_id','allow_authoring',*FILE_FLAGS)),
                         ('dashboards','auth_role_dashboards',('dashboard_id','owner_id','connection_id','connection_owner_id','can_export','can_drill')),
                     ]:
                         if previous and role[key] == previous[key]:
@@ -196,6 +256,18 @@ class AuthStore:
                 for role_id, role in self._memory_roles_for(actor)
             }
 
+    def authoring_grants(self, actor, product, *, connection_id=None, required=(), role_id=None):
+        filters = dict(connection_id=connection_id, required=required, role_id=role_id)
+        if self.factory:
+            sql, params = authoring_query(actor, product, **filters)
+            return self.query(sql + (' LIMIT 1' if connection_id is not None else ''), params)
+        with self.lock:
+            user = self.state["users"].get(actor)
+            if not user or user["disabled"]:
+                return []
+            roles = (role for _, role in self._memory_roles_for(actor))
+            return memory_authoring_grants(roles, product, **filters)
+
     def memory_report_grants(self, actor, token, dashboard_id):
         # Read under the writer lock without cloning the whole account inventory.
         with self.lock:
@@ -213,11 +285,14 @@ class AuthStore:
                     if (grant["dashboard_id"] != dashboard_id
                             or grant["connection_owner_id"] != SCHEMII_CONNECTION_OWNER_ID):
                         continue
+                    source = next((c for c in role["connections"]
+                                   if c["connection_id"] == grant["connection_id"]
+                                   and c["owner_id"] == grant["connection_owner_id"]
+                                   and (not is_file_id(c["connection_id"]) or c.get("allow_analytics") is True)), None)
                     grants.append({
                         **grant, "role_id": role["id"], "has_access": "schemer:access" in role["capabilities"],
-                        "connected": any(c["connection_id"] == grant["connection_id"]
-                                         and c["owner_id"] == grant["connection_owner_id"]
-                                         for c in role["connections"]),
+                        "connected": source is not None,
+                        "source_grant": dict(source, role_id=role["id"]) if source else None,
                     })
             return grants
 

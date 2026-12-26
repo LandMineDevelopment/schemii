@@ -2,22 +2,24 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { zstdDecompressSync } from 'node:zlib';
 import { CredentialVault, TurnRunner } from '../runtime.js';
-import { accessToken, ambientKey, sse, stalledFetch, textResponse } from './fixtures.js';
+import { accessToken, ambientKey, assertFields, codexCredential, sse, stalled, textResponse } from './fixtures.js';
 
-function turn(owner, extra = {}) {
-  return {
-    owner, credentialId: 'personal', providerId: 'openai', modelId: 'gpt-4o-mini',
-    context: { systemPrompt: `Instructions for ${owner}`, messages: [{ role: 'user', content: `Private message from ${owner}`, timestamp: 0 }], tools: [] },
-    ...extra,
-  };
-}
+const turn = ({ owner = 'alice', ...extra } = {}) => ({
+  owner, credentialId: 'personal', providerId: 'openai', modelId: 'gpt-4o-mini',
+  context: { systemPrompt: `Instructions for ${owner}`,
+    messages: [{ role: 'user', content: `Private message from ${owner}`, timestamp: 0 }], tools: [] },
+  ...extra,
+});
 
-async function setup({ owners = ['alice'], ...limits } = {}) {
-  const vault = new CredentialVault();
-  for (const owner of owners) {
-    await vault.put(owner, 'personal', 'openai', { type: 'api_key', key: `synthetic-key-${owner}` });
-  }
-  return new TurnRunner({ vault, ...limits });
+function wire(name, check, { owners = ['alice'], timeout, ...limits } = {}) {
+  test(name, { timeout }, async t => {
+    const vault = new CredentialVault();
+    for (const owner of owners) {
+      await vault.put(owner, 'personal', 'openai', { type: 'api_key', key: `synthetic-key-${owner}` });
+    }
+    const runner = new TurnRunner({ vault, ...limits });
+    await check(t, extra => runner.run(turn(extra)));
+  });
 }
 
 // Exercise Pi and the SDK, recording requests only at the HTTP boundary.
@@ -34,8 +36,7 @@ function capture(t, reply) {
   return provider;
 }
 
-test('real provider keeps simultaneous owners credentials and context isolated', { timeout: 10000 }, async (t) => {
-  const runner = await setup({ owners: ['alice', 'bob'] });
+wire('real provider keeps simultaneous owners credentials and context isolated', async (t, run) => {
   const bothStarted = Promise.withResolvers();
   const { requests } = capture(t, async request => {
     if (requests.length === 2) bothStarted.resolve();
@@ -43,10 +44,7 @@ test('real provider keeps simultaneous owners credentials and context isolated',
     return textResponse(request.authorization.endsWith('alice') ? 'Hello Alice' : 'Hello Bob');
   });
   const deltas = [];
-  const results = await Promise.all([
-    runner.run(turn('alice', { onText: (text) => deltas.push(text) })),
-    runner.run(turn('bob')),
-  ]);
+  const results = await Promise.all([run({ onText: text => deltas.push(text) }), run({ owner: 'bob' })]);
   assert.deepEqual(results.map((result) => result.text), ['Hello Alice', 'Hello Bob']);
   assert.equal(deltas.join(''), 'Hello Alice');
   assert.equal(requests.length, 2);
@@ -54,14 +52,13 @@ test('real provider keeps simultaneous owners credentials and context isolated',
     const request = requests.find((entry) => entry.authorization === `Bearer synthetic-key-${owner}`);
     assert.ok(request, `missing isolated authorization for ${owner}`);
     assert.equal(request.url, 'https://api.openai.com/v1/responses');
-    assert.equal(request.body.model, 'gpt-4o-mini');
-    assert.equal(request.body.stream, true);
+    assertFields(request.body, { model: 'gpt-4o-mini', stream: true });
     assert.deepEqual(request.body.input, [
       { role: 'system', content: `Instructions for ${owner}` },
       { role: 'user', content: [{ type: 'input_text', text: `Private message from ${owner}` }] },
     ]);
   }
-});
+}, { timeout: 10000, owners: ['alice', 'bob'] });
 
 function toolResponse(id, name, { deltas, done, response = 'resp_tool' }) {
   const item = { type: 'function_call', id: `fc_${id}`, call_id: `call_${id}`, name, arguments: '' };
@@ -77,7 +74,7 @@ function toolResponse(id, name, { deltas, done, response = 'resp_tool' }) {
   return sse(events);
 }
 
-async function continueTool(provider, runner, request, result, output, reply) {
+async function continueTool(provider, run, request, result, output, reply) {
   const [tool] = result.toolCalls;
   request.context.messages.push(result.assistantMessage, {
     role: 'toolResult', toolCallId: tool.id, toolName: tool.name,
@@ -85,29 +82,26 @@ async function continueTool(provider, runner, request, result, output, reply) {
     isError: Boolean(output.error), timestamp: Date.now(),
   });
   provider.reply = () => textResponse(reply);
-  const next = await runner.run(request);
+  const { text } = await run(request);
   const { input, tools } = provider.requests.at(-1).body;
-  return { text: next.text, tools, returned: input.find(item => item.type === 'function_call_output') };
+  return { text, tools, returned: input.find(item => item.type === 'function_call_output') };
 }
 
-test('real provider transforms tool declarations and decodes streamed function arguments', async (t) => {
-  const runner = await setup();
+wire('real provider transforms tool declarations and decodes streamed function arguments', async (t, run) => {
   const provider = capture(t, () => toolResponse('lookup', 'lookup', { deltas: ['{"city":', '"Boston"}'], done: true }));
   const parameters = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'], additionalProperties: false };
-  const request = turn('alice');
+  const request = turn();
   request.context.tools = [{ name: 'lookup', description: 'Look up a city', parameters }];
-  const result = await runner.run(request);
+  const result = await run(request);
   assert.equal(result.text, '');
   assert.deepEqual(result.toolCalls, [{ id: 'call_lookup|fc_lookup', name: 'lookup', arguments: { city: 'Boston' } }]);
   const { tools } = provider.requests.at(-1).body;
   assert.equal(tools.length, 1);
-  assert.equal(tools[0].type, 'function');
-  assert.equal(tools[0].name, 'lookup');
+  assertFields(tools[0], { type: 'function', name: 'lookup' });
   assert.deepEqual(tools[0].parameters, parameters);
   assert.equal(result.assistantMessage.role, 'assistant');
-  assert.equal(result.assistantMessage.content.find(part => part.type === 'toolCall').id,
-    result.toolCalls[0].id);
-  const { text, returned } = await continueTool(provider, runner, request, result,
+  assert.equal(result.assistantMessage.content.find(part => part.type === 'toolCall').id, result.toolCalls[0].id);
+  const { text, returned } = await continueTool(provider, run, request, result,
     { results: [{ city: 'Boston', population: 100 }] }, 'Boston has 100 residents in this result.');
   assert.match(text, /100 residents/);
   assert.equal(returned.call_id, 'call_lookup');
@@ -116,17 +110,14 @@ test('real provider transforms tool declarations and decodes streamed function a
 
 test('saved assistant text without provider usage can continue through the real Codex SDK', async (t) => {
   const vault = new CredentialVault();
-  await vault.put('alice', 'personal', 'openai-codex', {
-    type: 'oauth', access: accessToken('alice'), refresh: 'synthetic-refresh', expires: Date.now() + 3600000,
-  });
+  await vault.put('alice', 'personal', 'openai-codex', codexCredential(accessToken('alice'), 'synthetic-refresh'));
   const runner = new TurnRunner({ vault });
   const provider = capture(t, () => textResponse('Checked the saved model.'));
-  const request = turn('alice', { providerId: 'openai-codex', modelId: 'gpt-5.3-codex-spark' });
+  const request = turn({ providerId: 'openai-codex', modelId: 'gpt-5.3-codex-spark' });
   request.context.messages.push({ role: 'assistant', content: [{ type: 'text', text: 'I can help.' }], timestamp: 1 },
     { role: 'user', content: 'Check the saved model.', timestamp: 2 });
   const before = structuredClone(request.context);
-  const result = await runner.run(request);
-  assert.equal(result.text, 'Checked the saved model.');
+  assert.equal((await runner.run(request)).text, 'Checked the saved model.');
   assert.ok(provider.requests.at(-1).body.input.some(message => message.role === 'assistant'
     && message.content[0].text === 'I can help.'));
   assert.deepEqual(request.context, before);
@@ -150,15 +141,13 @@ for (const [name, limits, recovery] of [
   ['capacity rejects excess work and recovers its slot after cancellation',
     { maxConcurrent: 1, maxPerOwner: 1 }, 'Slot available'],
 ]) {
-  test(name, { timeout: 10000 }, async t => {
-    const runner = await setup(limits);
+  wire(name, async (t, run) => {
     const controller = new AbortController();
-    const { fetch, started } = stalledFetch(t);
-    const pending = runner.run(turn('alice', { signal: controller.signal }));
-    const rejected = assert.rejects(pending, { code: 'cancelled' });
+    const { fetch, started } = stalled({ mockFetch: t.mock });
+    const rejected = assert.rejects(run({ signal: controller.signal }), { code: 'cancelled' });
     const signal = await started;
     if (limits.maxConcurrent) {
-      await assert.rejects(runner.run(turn('alice')), { code: 'busy',
+      await assert.rejects(run(), { code: 'busy',
         limit: { name: 'maximum_concurrent_turns', configured: 1, observed: 1 } });
     }
     assert.equal(fetch.mock.callCount(), 1);
@@ -166,9 +155,9 @@ for (const [name, limits, recovery] of [
     await rejected;
     assert.equal(signal.aborted, true);
     fetch.mock.mockImplementation(async () => textResponse(recovery));
-    assert.equal((await runner.run(turn('alice'))).text, recovery);
+    assert.equal((await run()).text, recovery);
     assert.equal(fetch.mock.callCount(), 2);
-  });
+  }, { ...limits, timeout: 10000 });
 }
 
 for (const [name, key, startEmpty] of [
@@ -183,39 +172,31 @@ for (const [name, key, startEmpty] of [
     const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected outbound request'); });
     const runner = new TurnRunner({ vault });
     if (startEmpty) {
-      await assert.rejects(runner.run(turn('alice')), { code: 'credentials_required' });
+      await assert.rejects(runner.run(turn()), { code: 'credentials_required' });
       await saveKeyless();
     }
-    await assert.rejects(runner.run(turn('alice')), { code: 'provider_failed' });
+    await assert.rejects(runner.run(turn()), { code: 'provider_failed' });
     assert.equal(fetch.mock.callCount(), 0);
   });
 }
 
-test('permission revision changes during a real provider request reject the response', async (t) => {
-  const runner = await setup();
-  let authorized = true;
-  const checks = [];
-  t.mock.method(globalThis, 'fetch', async () => {
-    authorized = false;
-    return textResponse('Response for stale permissions');
-  });
-  await assert.rejects(runner.run(turn('alice', {
-    isAuthorized: async () => { checks.push(authorized); return authorized; },
-  })), { code: 'permission_changed' });
-  assert.deepEqual(checks, [true, false]);
+wire('permission revision changes during a real provider request reject the response', async (t, run) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => textResponse('Response for stale permissions'));
+  const isAuthorized = t.mock.fn(async () => fetch.mock.callCount() === 0);
+  await assert.rejects(run({ isAuthorized }), { code: 'permission_changed' });
+  assert.deepEqual(await Promise.all(isAuthorized.mock.calls.map(call => call.result)), [true, false]);
 });
 
-test('unadvertised provider calls stay inert and receive the server denial on continuation', async (t) => {
-  const runner = await setup();
+wire('unadvertised provider calls stay inert and receive the server denial on continuation', async (t, run) => {
   const provider = capture(t, () => toolResponse('unauthorized', 'delete_everything', { response: 'resp_denied' }));
-  const request = turn('alice');
-  const result = await runner.run(request);
+  const request = turn();
+  const result = await run(request);
   assert.deepEqual(result.toolCalls, [{ id: 'call_unauthorized|fc_unauthorized',
     name: 'delete_everything', arguments: {} }]);
   // Only inference ran: there is no executable tool callback in this runtime.
   assert.equal(provider.fetch.mock.callCount(), 1);
   assert.deepEqual(request.context.tools, []);
-  const { text, tools, returned } = await continueTool(provider, runner, request, result, {
+  const { text, tools, returned } = await continueTool(provider, run, request, result, {
     error: 'tool_not_available', message: 'This tool is unavailable. Use only the advertised Schemii tools.',
   }, 'That tool is unavailable. No change was made.');
   assert.match(text, /No change was made/);
@@ -224,13 +205,12 @@ test('unadvertised provider calls stay inert and receive the server denial on co
   assert.ok(!tools?.length);
 });
 
-test('malicious provider error text cannot expose credentials to the caller', async (t) => {
-  const runner = await setup();
+wire('malicious provider error text cannot expose credentials to the caller', async (t, run) => {
   const secret = 'synthetic-key-alice';
   t.mock.method(globalThis, 'fetch', async () => sse([
     { type: 'response.failed', response: { status: 'failed', error: { code: 'invalid_api_key', message: `Rejected secret ${secret}` } } },
   ]));
-  await assert.rejects(runner.run(turn('alice')), (error) => {
+  await assert.rejects(run(), (error) => {
     assert.equal(error.code, 'provider_failed');
     assert.equal(`${error.stack}\n${JSON.stringify(error)}`.includes(secret), false);
     assert.equal(error.cause, undefined);
@@ -238,25 +218,23 @@ test('malicious provider error text cannot expose credentials to the caller', as
   });
 });
 
-test('timeout aborts transport and returns a useful safe error', async (t) => {
-  const runner = await setup({ timeoutMs: 40 });
-  const { fetch, started } = stalledFetch(t);
-  await assert.rejects(runner.run(turn('alice')), { code: 'timeout' });
+wire('timeout aborts transport and returns a useful safe error', async (t, run) => {
+  const { fetch, started } = stalled({ mockFetch: t.mock });
+  await assert.rejects(run(), { code: 'timeout' });
   assert.ok(fetch.mock.callCount() > 0, 'timeout must abort an active request');
   assert.equal((await started).aborted, true);
-});
+}, { timeoutMs: 40 });
 
 test('context and streamed output limits fail explicitly', async (t) => {
   const vault = new CredentialVault();
   await vault.put('alice', 'personal', 'openai', { type: 'api_key', key: 'synthetic-key' });
   const fetch = t.mock.method(globalThis, 'fetch', async () => textResponse('x'.repeat(2048)));
-  await assert.rejects(new TurnRunner({ vault, contextBytes: 10 }).run(turn('alice')), { code: 'context_too_large' });
+  await assert.rejects(new TurnRunner({ vault, contextBytes: 10 }).run(turn()), { code: 'context_too_large' });
   assert.equal(fetch.mock.callCount(), 0);
-  await assert.rejects(new TurnRunner({ vault, responseBytes: 1024 }).run(turn('alice')), { code: 'response_too_large' });
+  await assert.rejects(new TurnRunner({ vault, responseBytes: 1024 }).run(turn()), { code: 'response_too_large' });
 });
 
-test('private reasoning replay uses the context budget, not the answer budget', async (t) => {
-  const runner = await setup();
+wire('private reasoning replay uses the context budget, not the answer budget', async (t, run) => {
   const signature = 'encrypted-replay-'.repeat(200);
   const reasoning = { id: 'rs_test', type: 'reasoning', summary: [], encrypted_content: signature };
   t.mock.method(globalThis, 'fetch', async () => textResponse('Done', { id: 'msg_answer', output_index: 1, prefix: [
@@ -265,15 +243,12 @@ test('private reasoning replay uses the context budget, not the answer budget', 
     { type: 'response.output_item.done', output_index: 0, item: reasoning },
   ] }));
   const text = [];
-  const reply = await runner.run(turn('alice', {
-    limits: { responseBytes: 1024, contextBytes: 16384 }, onText: delta => text.push(delta),
-  }));
+  const limits = { responseBytes: 1024, contextBytes: 16384 };
+  const reply = await run({ limits, onText: delta => text.push(delta) });
   assert.equal(reply.text, 'Done');
   assert.deepEqual(text, ['Done']);
   assert.equal(JSON.parse(reply.assistantMessage.content[0].thinkingSignature).encrypted_content, signature);
-  await assert.rejects(runner.run(turn('alice', {
-    limits: { responseBytes: 1024, contextBytes: 2048 },
-  })), error => {
+  await assert.rejects(run({ limits: { ...limits, contextBytes: 2048 } }), error => {
     assert.equal(error.code, 'context_too_large');
     assert.equal(error.limit.source, 'native_response');
     assert.equal(error.limit.configured, 2048);
@@ -283,11 +258,10 @@ test('private reasoning replay uses the context budget, not the answer budget', 
   });
 });
 
-test('oversized tool arguments remain bounded and report numeric accounting', async (t) => {
-  const runner = await setup();
+wire('oversized tool arguments remain bounded and report numeric accounting', async (t, run) => {
   const args = JSON.stringify({ value: 'x'.repeat(2048) });
   t.mock.method(globalThis, 'fetch', async () => toolResponse('large', 'inspect', { deltas: [args] }));
-  await assert.rejects(runner.run(turn('alice', { limits: { responseBytes: 1024 } })), error => {
+  await assert.rejects(run({ limits: { responseBytes: 1024 } }), error => {
     assert.equal(error.code, 'response_too_large');
     assert.deepEqual(error.limit, { name: 'response_bytes', source: 'response_stream',
       configured: 1024, observed: Buffer.byteLength(args) });
@@ -295,31 +269,27 @@ test('oversized tool arguments remain bounded and report numeric accounting', as
   });
 });
 
-test('selected reasoning effort reaches actual provider wire without fallback', async t => {
-  const runner = await setup();
+wire('selected reasoning effort reaches actual provider wire without fallback', async (t, run) => {
   const { requests } = capture(t, () => textResponse('done'));
   for (const [reasoningEffort, expected] of [['high', 'high'], ['off', 'none']]) {
-    await runner.run(turn('alice', { modelId: 'gpt-5.5', reasoningEffort }));
+    await run({ modelId: 'gpt-5.5', reasoningEffort });
     assert.equal(requests.at(-1).body.reasoning.effort, expected);
   }
-  await assert.rejects(runner.run(turn('alice', { reasoningEffort: 'high' })), error => error.code === 'reasoning_unsupported');
+  await assert.rejects(run({ reasoningEffort: 'high' }), error => error.code === 'reasoning_unsupported');
   assert.equal(requests.length, 2);
 });
 
 test('explicit off disables Codex and OpenCode through their native provider payloads', async t => {
   const vault = new CredentialVault();
-  const token = accessToken('test-account', 'e30');
-  await vault.put('alice', 'personal', 'openai-codex', { type: 'oauth', access: token, refresh: 'fake-refresh', expires: Date.now() + 3600000 });
+  const credential = codexCredential(accessToken('test-account', 'e30'), 'fake-refresh');
+  await vault.put('alice', 'personal', 'openai-codex', credential);
   await vault.put('alice', 'personal', 'opencode', { type: 'api_key', key: 'synthetic-key' });
   const runner = new TurnRunner({ vault });
-  const { requests } = capture(t, request => {
-    if (request.url.includes('anthropic')) return new Response('failure', { status: 400 });
-    return textResponse('done');
-  });
-  await runner.run(turn('alice', { providerId: 'openai-codex', modelId: 'gpt-5.5', reasoningEffort: 'off' }));
+  const { requests } = capture(t, ({ url }) => url.includes('anthropic')
+    ? new Response('failure', { status: 400 }) : textResponse('done'));
+  await runner.run(turn({ providerId: 'openai-codex', modelId: 'gpt-5.5', reasoningEffort: 'off' }));
   assert.equal(requests[0].body.reasoning.effort, 'none');
-  // A deliberately rejected response still lets us assert the actual request
-  // before SDK parsing; no external provider is contacted.
-  await runner.run(turn('alice', { providerId: 'opencode', modelId: 'claude-sonnet-4-5', reasoningEffort: 'off' })).catch(() => {});
+  // Inspect the native request despite the deliberately rejected fixture response.
+  await runner.run(turn({ providerId: 'opencode', modelId: 'claude-sonnet-4-5', reasoningEffort: 'off' })).catch(() => {});
   assert.equal(requests[1].body.thinking?.type, 'disabled');
 });

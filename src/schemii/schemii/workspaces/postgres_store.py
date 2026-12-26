@@ -14,11 +14,11 @@ from schemii.common.backends.design import authored_content_document, design_fin
 from schemii.common.backends.files import SnapshotReadError
 from schemii.common.backends.registry import design_dialect
 from schemii.common.connections.dependencies import ConnectionDependentResource
+from schemii.common.connections.models import is_sqlite_id
 from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import LockedConnection
-from schemii.common.connections.snapshots import is_snapshot_id
 from schemii.common.connections.store import ConnectionInUseError, ConnectionNotFoundError, WriteCancelledError
 from schemii.common.metadata.users import ensure_local_metadata_user
 from schemii.schemii.designs.store import design_object_ids
@@ -909,7 +909,7 @@ class PostgresWorkspaceRepository:
     def count_for_connection(self, owner_id: str, connection_id: str) -> int:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                if is_snapshot_id(connection_id):
+                if is_sqlite_id(connection_id):
                     return self._snapshot_count(cursor, owner_id, connection_id)
                 cursor.execute(
                     """
@@ -941,7 +941,7 @@ class PostgresWorkspaceRepository:
 
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                if is_snapshot_id(connection_id):
+                if is_sqlite_id(connection_id):
                     cursor.execute(
                         """
                         SELECT id, revision FROM schemii.snapshot_workspaces
@@ -951,7 +951,7 @@ class PostgresWorkspaceRepository:
                         (owner_id, connection_id),
                     )
                     return tuple(
-                        snapshot_dependency(self.dependency_name, row["id"], row["revision"])
+                        snapshot_dependency(self.dependency_name, row["id"], row["revision"], connection_id)
                         for row in cursor.fetchall()
                     )
                 cursor.execute(
@@ -1022,7 +1022,7 @@ class PostgresWorkspaceRepository:
     ) -> None:
         """Join a connection mutation transaction to the execution lifecycle lock."""
 
-        if is_snapshot_id(connection_id):
+        if is_sqlite_id(connection_id):
             # The connection row is already locked against snapshot creation.
             count = PostgresWorkspaceRepository._snapshot_count(cursor, owner_id, connection_id)
             if count:

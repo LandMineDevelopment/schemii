@@ -3,7 +3,7 @@
 from contextlib import nullcontext
 from hashlib import sha256
 
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.schemer.dashboard_store import (
@@ -38,16 +38,18 @@ _AUTHOR = """
 # The outer join distinguishes a revoked session/product from a missing
 # connection. Match ProductConnectionAccess.get's private-first resolution.
 _SOURCE = """
+    , to_jsonb(c) AS source_grant
     FROM authorized
+    LEFT JOIN LATERAL (
+        SELECT g.* FROM roles r
+        JOIN metadata.auth_role_connections g ON g.role_id = r.id
+        WHERE r.access AND r.author AND g.allow_authoring
+          AND g.owner_id = %(pool)s AND g.connection_id = %(connection)s
+          AND (g.connection_id ~ '^pg_' OR g.allow_analytics)
+        ORDER BY g.allow_ai DESC, g.role_id LIMIT 1
+    ) c ON true
     LEFT JOIN metadata.postgres_connections p ON p.id = %(connection)s AND (
-        p.owner_id = %(actor)s OR (
-            p.owner_id = %(pool)s AND EXISTS (
-                SELECT 1 FROM roles r
-                JOIN metadata.auth_role_connections g ON g.role_id = r.id
-                WHERE r.access AND r.author AND g.allow_authoring
-                  AND g.owner_id = %(pool)s AND g.connection_id = %(connection)s
-            )
-        )
+        p.owner_id = %(actor)s OR p.owner_id = c.owner_id
     )
     ORDER BY (p.owner_id = %(actor)s) DESC LIMIT 1
 """
@@ -158,7 +160,7 @@ def _memory_resources(services, requested):
     return rows
 
 
-def inventory_decision(services, auth, actor, token, owned, shared, *, cursor=None):
+def inventory_decision(services, auth, actor, token, owned, shared, *, cursor=None, listing=False):
     """Read current permissions and report versions at the same point in time."""
     pool = SCHEMII_CONNECTION_OWNER_ID
     requested = {key: (actor, *pair) for key, pair in owned.items()}
@@ -216,47 +218,54 @@ def inventory_decision(services, auth, actor, token, owned, shared, *, cursor=No
                 if not user or user["id"] != actor or user.get("disabled"):
                     return set(), {}
                 roles = auth.store.memory_actor_roles(actor)
-    allowed = (
-        _permitted_dashboard_ids(actor, owned, shared, roles) if enabled else set(owned)
-    )
-    return allowed, {r["id"]: r for r in resources if r["id"] in allowed}
+    allowed = (_dashboard_grants(actor, owned, shared, roles, listing)
+               if enabled else dict.fromkeys(owned))
+    return set(allowed), {
+        r["id"]: dict(r, source_grant=allowed[r["id"]])
+        for r in resources if r["id"] in allowed
+    }
 
 
-def _permitted_dashboard_ids(actor, owned, shared, roles):
+def _dashboard_grants(actor, owned, shared, roles, listing):
     pool = SCHEMII_CONNECTION_OWNER_ID
-    capabilities, managed = set(), set()
-    allowed, ambiguous = set(), set()
+    capabilities, managed = set(), {}
+    allowed, ambiguous = {}, set()
     author = {"schemer:access", "schemer:author"}
     for role_id, role in roles.items():
         rights = role["capabilities"]
         capabilities.update(rights)
         sources = {
-            c["connection_id"]: c for c in role["connections"] if c["owner_id"] == pool
+            c["connection_id"]: dict(c, role_id=role_id) for c in role["connections"]
+            if c["owner_id"] == pool and (
+                not is_file_id(c["connection_id"]) or c.get("allow_analytics") is True
+            )
         }
         if author.issubset(rights):
             managed.update(
-                key for key, c in sources.items() if c.get("allow_authoring")
+                (key, c) for key, c in sources.items()
+                if c.get("allow_authoring") and (not is_file_id(key) or c.get("allow_ai") is True)
             )
         for grant in role["dashboards"]:
             key = grant["dashboard_id"]
             if key not in shared or grant["connection_owner_id"] != pool:
                 continue
             bound = shared[key]
-            if grant["connection_id"] != bound["connection_id"]:
+            if (grant["owner_id"] != bound["owner_id"]
+                    or grant["connection_id"] != bound["connection_id"]):
                 ambiguous.add(key)
             elif (
-                dict(grant, role_id=role_id) == bound
+                (listing or dict(grant, role_id=role_id) == bound)
                 and "schemer:access" in rights
                 and grant["connection_id"] in sources
             ):
-                allowed.add(key)
+                allowed[key] = sources[grant["connection_id"]]
     if author.issubset(capabilities):
         allowed.update(
-            key
+            (key, managed.get(profile))
             for key, (owner, profile) in owned.items()
             if owner == actor or (owner == pool and profile in managed)
         )
-    return allowed - ambiguous
+    return {key: grant for key, grant in allowed.items() if key not in ambiguous}
 
 
 # The same metadata database owns accounts, grants, profiles and dashboards.
@@ -266,20 +275,25 @@ _DECISION = """
     WITH matching AS (
         SELECT g.role_id, g.owner_id, g.dashboard_id, g.connection_owner_id,
                g.connection_id, g.can_export, g.can_drill,
-               r.capabilities ? 'schemer:access' AS has_access
+               r.capabilities ? 'schemer:access' AS has_access,
+               to_jsonb(c) AS source_grant, c.role_id IS NOT NULL AS connected
         FROM metadata.auth_user_roles ur
         JOIN metadata.auth_roles r ON r.id = ur.role_id
         JOIN metadata.auth_role_dashboards g ON g.role_id = ur.role_id
+        LEFT JOIN metadata.auth_role_connections c
+          ON c.role_id = g.role_id AND c.owner_id = g.connection_owner_id
+         AND c.connection_id = g.connection_id AND (c.connection_id ~ '^pg_' OR c.allow_analytics)
         WHERE ur.user_id = %(actor)s AND g.dashboard_id = %(dashboard)s
           AND g.connection_owner_id = %(pool)s
     ), selected AS (
         SELECT * FROM matching
         WHERE (%(role)s::text IS NULL OR role_id = %(role)s)
           AND (NOT %(export)s OR can_export) AND (NOT %(drill)s OR can_drill)
-        ORDER BY (can_export::int + can_drill::int) DESC, role_id LIMIT 1
+        ORDER BY (has_access AND connected) DESC,
+                 (can_export::int + can_drill::int) DESC, role_id LIMIT 1
     )
     SELECT flags.*,
-           g.*, c.role_id IS NOT NULL AS connected,
+           g.*,
            d.revision AS dashboard_revision, m.id AS model_id, m.revision AS model_revision,
            m.database AS model_database,
            to_jsonb(p) AS profile, to_jsonb(source) AS source
@@ -288,19 +302,16 @@ _DECISION = """
     JOIN metadata.auth_sessions s ON s.user_id = a.user_id
     CROSS JOIN (
         SELECT count(*) > 0 AS granted,
-               min(connection_id) IS DISTINCT FROM max(connection_id) AS ambiguous
+               count(DISTINCT (owner_id, connection_id)) > 1 AS ambiguous
         FROM matching
     ) flags
     LEFT JOIN selected g ON true
-    LEFT JOIN metadata.auth_role_connections c
-      ON c.role_id = g.role_id AND c.owner_id = g.connection_owner_id
-     AND c.connection_id = g.connection_id
     LEFT JOIN metadata.postgres_connections p
       ON p.owner_id = g.connection_owner_id AND p.id = g.connection_id
     LEFT JOIN schemer.dashboards d ON d.owner_id = g.owner_id AND d.id = g.dashboard_id
     LEFT JOIN schemoo.models m ON m.owner_id = d.owner_id AND m.id = d.model_id
     LEFT JOIN metadata.postgres_connections source
-      ON source.owner_id = m.connection_owner_id AND source.id = m.connection_id
+      ON source.owner_id = COALESCE(m.connection_owner_id, m.owner_id) AND source.id = m.connection_id
     WHERE a.user_id = %(actor)s AND NOT a.disabled
       AND s.token_hash = %(token)s AND s.expires_at > extract(epoch FROM now())
 """
@@ -351,7 +362,7 @@ def read_decision(
     grants = store.memory_report_grants(actor, token, dashboard_id)
     if grants is None:
         return None
-    identities = {(g["connection_owner_id"], g["connection_id"]) for g in grants}
+    identities = {(g["owner_id"], g["connection_id"]) for g in grants}
     eligible = (
         g
         for g in grants
@@ -361,7 +372,8 @@ def read_decision(
     )
     selected = min(
         eligible,
-        key=lambda g: (-(g["can_export"] + g["can_drill"]), g["role_id"]),
+        key=lambda g: (not (g["has_access"] and g["connected"]),
+                       -(g["can_export"] + g["can_drill"]), g["role_id"]),
         default={"role_id": None},
     )
     return dict(selected, granted=bool(grants), ambiguous=len(identities) > 1)

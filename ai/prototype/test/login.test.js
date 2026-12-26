@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { setImmediate as tick } from 'node:timers/promises';
 import { createLoginService } from '../login.js';
-import { sidecar } from './fixtures.js';
+import { codexCredential, sidecar } from './fixtures.js';
 
-const tick = () => new Promise(resolve => setImmediate(resolve));
-const credential = { type: 'oauth', access: 'fake-access', refresh: 'fake-refresh', expires: 9999999999999 };
+const credential = codexCredential('fake-access', 'fake-refresh', 9999999999999);
 const args = owner => ({ owner, credentialId: 'account', generation: 1 });
 function fixture(t, options = {}) {
   const gates = [];
@@ -16,44 +16,45 @@ function fixture(t, options = {}) {
   } };
   const service = createLoginService({ oauth, ...options });
   t.after(() => service.close());
-  return { service, gates };
+  async function start(owner) {
+    const { id } = service.start(args(owner));
+    await tick();
+    return { owner, id };
+  }
+  return { service, gates, start };
 }
 
 test('device logins isolate owners and retain successful credentials for retry until acknowledgement', async t => {
-  const { service, gates } = fixture(t);
-  const a = service.start(args('a'));
-  const b = service.start(args('b'));
-  await tick();
-  assert.equal(service.status({ owner: 'a', id: a.id }).userCode, 'FAKE-CODE');
-  assert.throws(() => service.status({ owner: 'b', id: a.id }), { code: 'not_found' });
-  assert.throws(() => service.cancel({ owner: 'b', id: a.id }), { code: 'not_found' });
+  const { service, gates, start } = fixture(t);
+  const [a, b] = await Promise.all(['a', 'b'].map(start));
+  assert.equal(service.status(a).userCode, 'FAKE-CODE');
+  assert.throws(() => service.status({ ...a, owner: 'b' }), { code: 'not_found' });
+  assert.throws(() => service.cancel({ ...a, owner: 'b' }), { code: 'not_found' });
   gates[0].resolve(credential);
   await tick();
-  const completed = service.status({ owner: 'a', id: a.id });
+  const completed = service.status(a);
   assert.equal(completed.status, 'succeeded');
   assert.deepEqual(completed.credential, credential);
   completed.credential.access = 'mutated';
-  assert.deepEqual(service.status({ owner: 'a', id: a.id }).credential, credential);
-  assert.equal(service.status({ owner: 'b', id: b.id }).status, 'pending');
-  service.cancel({ owner: 'a', id: a.id });
-  assert.throws(() => service.status({ owner: 'a', id: a.id }), { code: 'not_found' });
+  assert.deepEqual(service.status(a).credential, credential);
+  assert.equal(service.status(b).status, 'pending');
+  service.cancel(a);
+  assert.throws(() => service.status(a), { code: 'not_found' });
 });
 
 test('expiry and cancellation abort polling and discard late successes', async t => {
   let time = 0;
-  const { service, gates } = fixture(t, { now: () => time, ttlMs: 100 });
-  const a = service.start(args('a'));
-  await tick();
+  const { service, gates, start } = fixture(t, { now: () => time, ttlMs: 100 });
+  const a = await start('a');
   time = 100;
-  assert.throws(() => service.status({ owner: 'a', id: a.id }), { code: 'not_found' });
+  assert.throws(() => service.status(a), { code: 'not_found' });
   assert.equal(gates[0].signal.aborted, true);
-  const b = service.start(args('b'));
-  await tick();
-  service.cancel({ owner: 'b', id: b.id });
+  const b = await start('b');
+  service.cancel(b);
   assert.equal(gates[1].signal.aborted, true);
   gates.forEach(gate => gate.resolve(credential));
   await tick();
-  assert.throws(() => service.status({ owner: 'b', id: b.id }), { code: 'not_found' });
+  assert.throws(() => service.status(b), { code: 'not_found' });
 });
 
 test('capacity is bounded per owner and globally; expired records free capacity', t => {
@@ -68,13 +69,12 @@ test('capacity is bounded per owner and globally; expired records free capacity'
 });
 
 test('provider failures are sanitized and arbitrary provider configuration is rejected', async t => {
-  const { service, gates } = fixture(t);
+  const { service, gates, start } = fixture(t);
   assert.throws(() => service.start({ ...args('a'), baseUrl: 'https://attacker.invalid' }), { code: 'invalid_request' });
-  const a = service.start(args('a'));
-  await tick();
+  const a = await start('a');
   gates[0].reject(new Error('raw fake-secret diagnostic'));
   await tick();
-  const state = service.status({ owner: 'a', id: a.id });
+  const state = service.status(a);
   assert.equal(state.error, 'provider_failed');
   assert.equal(JSON.stringify(state).includes('fake-secret'), false);
 });
@@ -84,16 +84,13 @@ test('unexpected prompts and verification URLs fail closed', async t => {
     async i => i.prompt({ type: 'manual_code' }),
     async i => i.notify({ type: 'device_code', verificationUri: 'https://attacker.invalid', userCode: 'FAKE' }),
   ]) {
-    const { service } = fixture(t, { oauth: { login } });
-    const state = service.start(args('a'));
-    await tick();
-    assert.equal(service.status({ owner: 'a', id: state.id }).status, 'failed');
+    const { service, start } = fixture(t, { oauth: { login } });
+    assert.equal(service.status(await start('a')).status, 'failed');
   }
 });
 
 test('private HTTP handler authenticates, limits payloads, and sanitizes errors without binding a port', async t => {
-  const { service } = fixture(t);
-  const request = sidecar({ service });
+  const request = sidecar({ service: fixture(t).service });
   assert.equal((await request('/health')).status, 200);
   assert.equal((await request('/health', undefined, { token: 'wrong' })).status, 401);
   for (const [body, status] of [['x'.repeat(16385), 413], ['{', 400]]) {

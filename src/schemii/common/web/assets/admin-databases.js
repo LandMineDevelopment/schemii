@@ -2,18 +2,18 @@ import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button as btn, dangerButton, field, label } from './accounts-controls.js';
 import { paragraph, section } from './admin-components.js';
-import { rolesByUser } from './admin-data.js';
+import { POOL, rolesByUser } from './admin-data.js';
 import { directAccess, roleAiScopes } from './admin-access.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
 import { confirmAction } from './confirmation.js';
 
 const API = '/api/v1/admin';
-const POOL = 'user_schemii_connection_pool';
 
 export function databaseWorkspace({
   users,
   roles,
+  sources,
   body,
   page,
   editor,
@@ -174,8 +174,8 @@ export function databaseWorkspace({
         }
         const allowedScopes =
           kind === 'role'
-            ? roleAiScopes(subject)
-            : [...roleAiScopes(access), ...(memberships.get(subject.id) || []).flatMap(roleAiScopes)];
+            ? roleAiScopes(subject, sources)
+            : [...roleAiScopes(access, sources), ...(memberships.get(subject.id) || []).flatMap(role => roleAiScopes(role, sources))];
         const policyLines = policies.map((p) => {
           const provider = providers.find((item) => item.path === p.path);
           const active =

@@ -12,22 +12,37 @@ export function readAdmin(path, signal) {
 
 export const denied = error => error.status === 401 || error.status === 403;
 
-// The server reserves these prefixes even when a SQLite backend is disabled.
-export const isSnapshot = id => id?.startsWith('sqlite_');
-export const isWorkingCopy = id => id?.startsWith('work_');
-export const isSQLite = id => isSnapshot(id) || isWorkingCopy(id);
-export const sqliteGrants = (access, matches = isSQLite) => (access?.connections || []).filter(
-  grant => grant.owner_id === POOL && matches(grant.connection_id),
-);
-export const workingPermission = grant => grant.allow_row_updates === true ? 'Browse and edit existing rows' : 'Browse only';
+export const managedGrants = access => (access?.connections || []).filter(grant => grant.owner_id === POOL);
+export const permissions = {
+  allow_authoring: 'App tools',
+  allow_analytics: 'Analytics',
+  allow_ai: 'AI',
+  allow_row_updates: 'Edit existing rows',
+  allow_schema_changes: 'Change schema',
+  allow_import: 'Import data',
+};
+export const canAssign = source => source?.available === true && source.actions.includes('assign_role');
+
+export function grantSummary(grant) {
+  const rights = Object.entries(permissions).filter(([key]) => grant[key]).map(([, label]) => label);
+  if (!grant.allow_authoring) rights.unshift('Dashboards only');
+  return rights.join(' · ');
+}
+
+export function sourceLabel({ profile, mode, generation }) {
+  const type = mode === 'server' ? profile.username : mode === 'read_write' ? 'Working copy'
+    : generation ? `Read-only · generation ${generation}` : 'Read-only';
+  return [profile.name, type, `…${profile.id.slice(-8)}`].filter(Boolean).join(' · ');
+}
 
 // Copy only grant fields, never credentials or derived rights.
 function editableAccess(access) {
   return {
     capabilities: [...access.capabilities],
     // Match the API defaults so an omitted off switch is not a new grant edit.
-    connections: access.connections.map(({ connection_id, owner_id, allow_authoring = false, allow_row_updates = false }) => ({
-      connection_id, owner_id, allow_authoring, ...(isWorkingCopy(connection_id) && { allow_row_updates }),
+    connections: access.connections.map(grant => ({
+      connection_id: grant.connection_id, owner_id: grant.owner_id,
+      ...Object.fromEntries(Object.keys(permissions).map(key => [key, grant[key] ?? false])),
     })),
     dashboards: access.dashboards.map(({
       dashboard_id, owner_id, connection_id, connection_owner_id, can_export = false, can_drill = false,
@@ -57,27 +72,23 @@ function sameSet(left, right) {
   return keys(left).every((key, i) => key === sorted[i]);
 }
 
+const sameAccess = (a, b) => ['capabilities', 'connections', 'dashboards'].every(key => sameSet(a[key], b[key]));
+
 export function accountPatch(expected, next) {
   const patch = { expected };
   for (const key of ['display_name', 'is_admin', 'disabled']) {
     if (next[key] !== expected[key]) patch[key] = next[key];
   }
   if (!sameSet(expected.role_ids, next.role_ids)) patch.role_ids = next.role_ids;
-  if (['capabilities', 'connections', 'dashboards'].some(key =>
-    !sameSet(expected.direct_access[key], next.direct_access[key]),
-  )) patch.direct_access = next.direct_access;
+  if (!sameAccess(expected.direct_access, next.direct_access)) patch.direct_access = next.direct_access;
   return patch;
 }
 
-// Role and direct access writes replace the whole set. Check that a stale
-// form won't restore revoked access or discard a newly added grant.
-export function checkSQLiteGrants(records, id, expected, kind) {
+export function checkSavedGrants(records, id, expected, kind) {
   const record = records.find(item => item.id === id);
   const saved = kind === 'role' ? record : record?.direct_access;
-  const grants = access => sqliteGrants(access).map(g => [g.connection_id, g.allow_authoring, g.allow_row_updates ?? false]);
-  if (!saved || !sameSet(grants(saved), grants(expected)) ||
-      saved.capabilities.includes('schemii:access') !== expected.capabilities.includes('schemii:access')) {
-    throw new Error('SQLite access changed. Reopen the record and review the saved grants.');
+  if (!saved || !sameAccess(editableAccess(saved), expected)) {
+    throw new Error('Saved permissions changed. Reopen the record and review access.');
   }
 }
 
@@ -177,17 +188,18 @@ export async function removeSQLite(kind, profile, signal) {
 }
 
 export async function testSQLite(profile, signal) {
-  if (!isProfile(profile, isWorkingCopy(profile?.id)) || !profile.available) {
+  if (!isProfile(profile, !!profile?.writableId) || !profile.available) {
     throw new Error('Refresh to check this profile before testing.');
   }
   signal.throwIfAborted();
   const result = await requestJson(`/api/v1/admin/schemii-connections/${profile.id}/test`, { method: 'POST', signal });
   signal.throwIfAborted();
-  if (result?.ok !== true || result.database !== profile.name) throw new Error('Couldn’t verify this SQLite profile.');
+  if (result?.ok !== true || result.database !== (profile.writableId || profile.snapshotId)) {
+    throw new Error('Couldn’t verify this SQLite profile.');
+  }
 }
 
-// Only descriptive labels are optional. Never mistake failed inventory
-// reads for empty permissions, a zero database count or permission to stay.
+// A failed inventory cannot grant access or stand in for saved permissions.
 async function optionalInventory(path, signal) {
   try {
     return await readAdmin(path, signal);
@@ -266,53 +278,45 @@ export function rolesByUser(roles) {
   return index;
 }
 
-// Only read the inventories needed for saved grants or the selected profile.
-// The other pickers load on demand, independently of backend availability.
-async function readGrantProfiles(sets, selected, signal) {
-  const needed = matches => matches(selected) || sets.some(access => sqliteGrants(access, matches).length);
-  const [snapshots, workingCopies] = await Promise.all([
-    needed(isSnapshot) ? readSQLiteInventory('snapshots', signal) : undefined,
-    needed(isWorkingCopy) ? readSQLiteInventory('working-copies', signal) : undefined,
-  ]);
-  return { snapshots, workingCopies };
+async function readSources(signal) {
+  const data = await optionalInventory('schemii-connections/discovery', signal);
+  if (!Array.isArray(data?.connections)) return;
+  const sources = new Map();
+  for (const source of data.connections) {
+    const profile = source?.profile;
+    if (profile?.ownerId !== POOL || profile.ownership !== 'schemii' || typeof profile.id !== 'string' || !profile.id ||
+        !['server', 'read_only', 'read_write'].includes(source.mode) || !Array.isArray(source.actions) ||
+        sources.has(profile.id)) return;
+    sources.set(profile.id, source);
+  }
+  return sources;
 }
 
 // A new route always gets a fresh view of membership, access and revisions.
 // Only permission editors need the full dashboard inventory.
 export async function readSection(tab, id, mode, signal) {
   const read = path => readAdmin(path, signal);
-  if (tab === 'roles' && !id) {
-    const roles = await read('roles');
-    const postgres = roles.some(role => role.connections.some(g => g.owner_id === POOL && !isSQLite(g.connection_id)));
-    const [managed, sqlite] = await Promise.all([
-      postgres && optionalInventory('schemii-connections', signal), readGrantProfiles(roles, null, signal),
-    ]);
-    return { roles, ...(postgres && { managed }), ...sqlite };
-  }
   if (tab === 'users' || tab === 'roles') {
-    const [users, roles, resources] = await Promise.all([
-      tab === 'users' && id === 'new' ? undefined : read('accounts'),
+    const needUsers = tab === 'users' ? id !== 'new' : !!id;
+    const [users, roles, resources, sources] = await Promise.all([
+      needUsers ? read('accounts') : undefined,
       tab === 'roles' && id === 'new' ? undefined : read('roles'),
-      id ? read('resources') : undefined,
+      id ? optionalInventory('resources', signal) : undefined,
+      id || tab === 'roles' ? readSources(signal) : undefined,
     ]);
-    if (id) {
-      const user = tab === 'users' && users?.find(item => encodeURIComponent(item.id) === id);
-      const visible = tab === 'roles' ? roles?.filter(item => encodeURIComponent(item.id) === id) : roles;
-      const sqlite = await readGrantProfiles([user?.direct_access, ...(visible || [])], mode, signal);
-      return { users, roles, resources, ...sqlite };
-    }
-    return { users, roles, resources };
+    return { users, roles, resources, sources };
   }
   if (tab !== 'databases' || id === 'new') return {};
   if (id === 'snapshots' || id === 'working-copies') {
-    const [inventory, roles, users] = await Promise.all([
+    const [inventory, roles, users, sources] = await Promise.all([
       readSQLiteInventory(id, signal), mode ? read('roles') : undefined, mode ? read('accounts') : undefined,
+      mode ? readSources(signal) : undefined,
     ]);
-    return { inventory, roles, users };
+    return { inventory, roles, users, sources };
   }
   if (id && mode === 'edit') return { profile: await read(`schemii-connections/${encodeURIComponent(decodeURIComponent(id))}`) };
-  const [managed, roles, users] = await Promise.all([
-    read('schemii-connections'), read('roles'), id ? read('accounts') : undefined,
+  const [managed, roles, users, sources] = await Promise.all([
+    read('schemii-connections'), read('roles'), id ? read('accounts') : undefined, id ? readSources(signal) : undefined,
   ]);
-  return { managed, roles, users };
+  return { managed, roles, users, sources };
 }

@@ -1,9 +1,7 @@
 """Encrypted installation AI credentials and exact per-user product/source grants.
 
-Administrator status and grant methods return metadata only. ``resolve``
-decrypts after checking an exact grant; ``credential`` is internal to the
-administrator's provider test. An absent connection pair means a detached
-Schemii workspace, never a wildcard.
+Status and grant methods return metadata only. Resolution requires an exact grant.
+A missing connection pair identifies a detached Schemii workspace.
 """
 
 from __future__ import annotations
@@ -13,9 +11,11 @@ import secrets
 from threading import RLock
 from typing import Any, Callable
 
+from pydantic import TypeAdapter
+from schemii.common.connections.models import ConnectionId, SCHEMII_CONNECTION_OWNER_ID, is_file_id
 from schemii.common.metadata.crypto import CredentialCipher, EncryptedCredential
 
-
+_CONNECTION_ID = TypeAdapter(ConnectionId)
 _PROVIDER = "opencode"
 _CODEX = "openai-codex"
 _PROVIDERS = frozenset((_PROVIDER, _CODEX))
@@ -36,11 +36,11 @@ def _encryption_id(provider_id: str) -> str:
 def _source(connection_owner_id: str | None, connection_id: str | None) -> tuple[str | None, str | None]:
     if connection_owner_id is None and connection_id is None:
         return None, None
+    key = _CONNECTION_ID.validate_python(connection_id)
     if (not isinstance(connection_owner_id, str) or not connection_owner_id or "\0" in connection_owner_id
-            or not isinstance(connection_id, str) or not connection_id.startswith("pg_")
-            or len(connection_id) != 35 or any(c not in "0123456789abcdef" for c in connection_id[3:])):
-        raise ValueError("Connection grants require an exact owner and PostgreSQL connection ID")
-    return connection_owner_id, connection_id
+            or (is_file_id(key) and connection_owner_id != SCHEMII_CONNECTION_OWNER_ID)):
+        raise ValueError("Connection grants require the exact connection owner")
+    return connection_owner_id, key
 
 
 def _grant(user_id: str, product: str, connection_owner_id: str | None,
@@ -70,8 +70,7 @@ def _role_grant(role_id: str, product: str, connection_owner_id: str | None,
                 connection_id: str | None) -> tuple[str, str, str | None, str | None]:
     if not isinstance(role_id, str) or not role_id or "\0" in role_id:
         raise ValueError("A valid role ID is required")
-    _, product, owner, connection = _grant(role_id, product, connection_owner_id, connection_id)
-    return role_id, product, owner, connection
+    return _grant(role_id, product, connection_owner_id, connection_id)
 
 
 def _public_role_grant(key: tuple[str, str, str, str | None, str | None, str | None, str | None],

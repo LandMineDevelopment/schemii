@@ -7,9 +7,11 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from importlib.metadata import EntryPoint
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Protocol, TypeGuard, get_args
 
 from pydantic import BaseModel, ValidationError
+
+from schemii.common.connections.models import ConnectionMode, ManagedProfile
 
 from . import BackendUnavailableError, TargetIdentity, TargetOperation
 from .adapter import AnalysisDialect, ConsoleDialect, DatabaseAdapter, Dialect
@@ -153,6 +155,8 @@ class Registration:
     diagnostics: Callable[..., dict] | None = None
     observation_snapshot: Callable[[], Observation] | None = None
     register_retained_connection_reclaimer: Callable[[Reclaimer], None] | None = None
+    mode: ConnectionMode = "server"
+    namespace: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -163,6 +167,17 @@ class Registration:
             or not all(
                 isinstance(model, type) and issubclass(model, BaseModel)
                 for model in (self.profile_type, self.resolved_type)
+            )
+            or type(self.mode) is not str
+            or self.mode not in get_args(ConnectionMode)
+            or issubclass(self.profile_type, ManagedProfile) != (self.mode != "server")
+            or (
+                self.namespace is not None
+                and (
+                    type(self.namespace) is not str
+                    or not self.namespace
+                    or "\x00" in self.namespace
+                )
             )
             or type(self.operations) is not frozenset
             or not all(type(item) is TargetOperation for item in self.operations)
@@ -284,10 +299,10 @@ class BackendRegistry:
         item, validated = self._validated(profile, self._profiles)
         return item.identity_for(validated)
 
-    def saved_operations(self, profile: BaseModel) -> frozenset[TargetOperation]:
-        """Metadata-only outcome checks still require the original operation."""
+    def saved_registration(self, profile: BaseModel) -> Registration:
+        """Describe saved metadata even when the provider's live mount is absent."""
         item, _ = self._validated(profile, self._profiles)
-        return item.operations
+        return item
 
     def _live(
         self, value: BaseModel, index: Mapping[_Key, Registration]

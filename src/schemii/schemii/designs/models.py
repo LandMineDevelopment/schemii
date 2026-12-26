@@ -132,6 +132,21 @@ class SchemiiDesign(ApiModel):
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class ChangedDefinition(ApiModel):
+    kind: Literal["table", "view", "index", "trigger"]
+    name: str
+
+
+class DefinitionReview(ApiModel):
+    """Changed definitions in a saved working design. Never an executable plan."""
+
+    workspace_id: str
+    revision: int
+    source_fingerprint: str
+    design_fingerprint: str
+    changes: list[ChangedDefinition]
+
+
 class SchemiiDesignReplace(ApiModel):
     """Optimistic complete replacement of user-authored desired state."""
 

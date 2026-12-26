@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import BackendUnavailableError
+from schemii.common.connections.models import is_file_id
 from schemii.common.connections.operations import (
     TargetBinding,
     TargetChangedError,
@@ -22,14 +23,23 @@ from schemii.common.connections.routes import (
     discovery_errors,
     namespace_result,
 )
+from schemii.common.connections.service import ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
 
 
-def supports_assistant(connections, actor, product, profile) -> bool:
+def ai_file_grants(auth, actor, product, profiles):
+    """Only grant-bearing picker results can enter a file assistant inventory."""
+    if not auth or not auth.enabled or not any(is_file_id(p.id) for p in profiles):
+        return {}
+    return {g["connection_id"]: g for _, g in auth.authoring_grants(actor, product)
+            if g.get("allow_ai") is True and is_file_id(g["connection_id"])}
+
+
+def supports_assistant(connections, actor, product, profile, *, grant=None) -> bool:
     """Filter an already grant-scoped inventory, including detached admin snapshots."""
     try:
         connections.check_profile_operation(
-            actor, product, profile, TargetOperation.AI_READ
+            actor, product, profile, TargetOperation.AI_READ, grant=grant
         )
     except (
         ConnectionNotFoundError,
@@ -45,6 +55,10 @@ def check_target(
 ) -> TargetBinding:
     """Keep the caller's specialized access and intersect it with assistant access."""
     with discovery_errors():
+        if isinstance(access, ProductConnectionAccess):
+            return access.check_operation(
+                actor, connection_id, TargetOperation.AI_READ, expected=expected, also=operations
+            )
         binding = access.check_operation(
             actor, connection_id, TargetOperation.AI_READ, expected=expected
         )

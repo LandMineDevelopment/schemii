@@ -9,15 +9,15 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any
 
+from schemii.common.ai.authorization import memory_profiles, profile_query, profile_rows
 from schemii.common.ai.targets import fingerprint
 from schemii.common.api.errors import ApiProblem
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as POOL
 from schemii.common.connections.operations import (
     TargetBinding,
     TargetChangedError,
     TargetOperation,
+    required_grants,
 )
-from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.routes import discovery_errors
 from schemii.common.connections.service import (
     ConnectionService,
@@ -47,79 +47,39 @@ class LiveSource:
     result: TargetOperation | None = None
 
 
-# Use the same private-first resolution and same-role authoring rule as
-# ProductConnectionAccess. Read only the requested profiles, never credentials.
-# A background assistant turn has an actor, not a browser session token.
-_PROFILES = """
-    WITH roles AS (
-        SELECT r.id
-        FROM metadata.auth_accounts a
-        JOIN metadata.auth_user_roles ur ON ur.user_id = a.user_id
-        JOIN metadata.auth_roles r ON r.id = ur.role_id
-        WHERE a.user_id = %(actor)s AND NOT a.disabled
-          AND r.capabilities ? 'schemii:access'
-    )
-    SELECT DISTINCT ON (p.id) p.*, false AS credential_stored
-    FROM metadata.postgres_connections p
-    WHERE p.id = ANY(%(ids)s::text[]) AND (
-        (p.owner_id = %(actor)s AND (NOT %(authenticated)s OR EXISTS (SELECT 1 FROM roles)))
-        OR (p.owner_id = %(pool)s AND %(authenticated)s AND EXISTS (
-            SELECT 1 FROM roles r
-            JOIN metadata.auth_role_connections g ON g.role_id = r.id
-            WHERE g.owner_id = %(pool)s AND g.connection_id = p.id AND g.allow_authoring
-        ))
-    )
-    ORDER BY p.id, (p.owner_id = %(actor)s) DESC
-"""
-
-
 def _profiles(connections, actor, ids, *, cursor=None):
     repository = connections._repository
     auth = connections._auth
     store = auth.store if auth is not None and auth.enabled else None
     if isinstance(repository, InMemoryConnectionRepository):
-        # All products lock profiles before auth. Copy only this actor's
-        # evidence here and apply backend policy after releasing both locks.
         with repository._lock, store.lock if store else nullcontext():
-            managed = set()
-            if store:
-                roles = [
-                    role
-                    for role in store.memory_actor_roles(actor).values()
-                    if "schemii:access" in role["capabilities"]
-                ]
-                if not roles:
-                    return []
-                managed = {
-                    g["connection_id"]
-                    for role in roles
-                    for g in role["connections"]
-                    if g["owner_id"] == POOL and g["allow_authoring"]
-                }
-            personal = repository._records.get(actor, {})
-            pool = repository._records.get(POOL, {})
-            profiles = []
-            for key in ids:
-                record = personal.get(key)
-                if record is None and key in managed:
-                    record = pool.get(key)
-                if record is not None:
-                    profiles.append(record.profile.model_copy())
-            return profiles
+            return memory_profiles(repository, store, actor, "schemii", ids)
 
-    params = dict(
-        actor=actor, ids=list(ids), pool=POOL, authenticated=store is not None
-    )
+    profiles, params = profile_query(actor, "schemii", store is not None)
+    sql = f"WITH requested(id) AS (SELECT unnest(%s::text[])), sources AS ({profiles}) SELECT * FROM sources"
+    params = (list(ids), *params)
     if cursor is not None:
-        cursor.execute(_PROFILES, params)
+        cursor.execute(sql, params)
         rows = cursor.fetchall()
     elif store:
-        rows = store.query(_PROFILES, params)
+        rows = store.query(sql, params)
     else:
         with repository._transaction() as db, db.cursor() as cursor:
-            cursor.execute(_PROFILES, params)
+            cursor.execute(sql, params)
             rows = cursor.fetchall()
-    return [PostgresConnectionRepository.profile_from_row(row) for row in rows]
+    return profile_rows(rows)
+
+
+def _check(connections, actor, profile, grants, operations=(), *, expected=None):
+    # Recheck all operations on one role, even when the assistant retained
+    # multiple observations of the same profile across different actions.
+    also = tuple(operations)
+    flags = required_grants("schemii", (TargetOperation.AI_READ, *also))
+    grant = next((g for g in grants if all(g.get(flag) is True for flag in flags)), None)
+    return connections.check_profile_operation(
+        actor, "schemii", profile, TargetOperation.AI_READ, also=also,
+        grant=grant, expected=expected,
+    )
 
 
 def current_targets(
@@ -147,15 +107,13 @@ def source_snapshot(
         return {}, {}
     current = {}
     matched = {}
-    for profile in _profiles(connections, actor, ids):
+    for profile, rights in _profiles(connections, actor, ids):
         try:
             with discovery_errors():
-                binding = connections.check_profile_operation(
-                    actor, "schemii", profile, TargetOperation.AI_READ
-                )
-                if grants:
-                    for operation in grants.get(binding, ()):
-                        connections.check_profile_operation(actor, "schemii", profile, operation, expected=binding)
+                binding = _check(connections, actor, profile, rights)
+                live = grants.get(binding, set()) if grants else set()
+                if live:
+                    _check(connections, actor, profile, rights, live, expected=binding)
         except ApiProblem:
             continue
         if binding in expected:
@@ -169,10 +127,7 @@ def source_snapshot(
                 ):
                     continue
                 with discovery_errors():
-                    for operation in operations:
-                        connections.check_profile_operation(
-                            actor, "schemii", profile, operation, expected=binding
-                        )
+                    _check(connections, actor, profile, rights, operations | live, expected=binding)
             except (ApiProblem, ValueError):
                 continue
             current[binding] = profile.created_at
@@ -277,20 +232,11 @@ def check_mutation_sources(
     profiles = _profiles(connections, actor, ids, cursor=cursor)
     if len(expected) != len(sources) or len(profiles) != len(ids):
         raise TargetChangedError()
-    for profile in profiles:
-        binding = connections.check_profile_operation(
-            actor, "schemii", profile, TargetOperation.AI_READ
-        )
-        required = set()
+    for profile, rights in profiles:
         source = expected.get(profile.id)
-        if source is not None:
-            required.update(TargetOperation(key) for key in source.operations)
-            if ApprovedSource.capture(binding, profile.created_at, required) != source:
-                raise TargetChangedError()
-        if target is not None and profile.id == target.identity.profile_id:
-            target.require_current(binding)
-            required.update(operations)
-        for operation in required:
-            connections.check_profile_operation(
-                actor, "schemii", profile, operation, expected=binding
-            )
+        required = {TargetOperation(key) for key in source.operations} if source else set()
+        destination = target if target and profile.id == target.identity.profile_id else None
+        binding = _check(connections, actor, profile, rights,
+                         required.union(operations) if destination else required, expected=destination)
+        if source and ApprovedSource.capture(binding, profile.created_at, required) != source:
+            raise TargetChangedError()

@@ -21,9 +21,10 @@ build. Do this before the first UI run and whenever the lockfile changes.
 | Selected suites | How to run |
 | --- | --- |
 | None, including documentation only | Run `./ci.sh` or `npm test` for static checks. |
-| Adapters | Run `./start.sh --prepare-adapters` to warm missing or stale fixture images, then `./ci.sh`. |
-| Artisan | Run `./start.sh --prepare-artisan --base origin/main`. It prepares a fresh isolated HTTPS instance and runs `./ci.sh` under its lease. |
-| Both | Warm the adapter images first, then run the Artisan command. It checks adapter readiness before preparing the instance. |
+| Drill only | Run `./ci.sh` with Node.js 20 or later. No package install or app instance is needed. |
+| Adapters, with or without drill | Run `./start.sh --prepare-adapters` to warm missing or stale fixture images, then `./ci.sh`. |
+| Artisan, with or without drill | Run `./start.sh --prepare-artisan --base origin/main`. It prepares a fresh isolated HTTPS instance and runs `./ci.sh` under its lease. |
+| Artisan and adapters, with or without drill | Warm the adapter images first, then run the Artisan command. It checks adapter readiness before preparing the instance. |
 
 Use the same base for planning and execution. Preparation is outside the timed
 gate and may require network access. In a linked checkout without a local
@@ -39,10 +40,18 @@ cases and per-case timings with no skips. The launcher provides disposable
 PostgreSQL and managed SQLite fixtures.
 
 Web assets, frontend registration, document handling and the Artisan sweep
-select a single UI run. It checks eight views at 1440 and 390 pixels, then
-retires the instance before the next check. Inspect all 16 captures in the
+select a single UI run. It checks ten views at 1440 and 390 pixels, including
+saved role grants and a working design review, then retires the instance
+before the next check. Inspect all 20 captures in the
 private Artisan evidence directory printed by the launcher. If cleanup is
 uncertain, keep the ownership records and investigate before running again.
+
+Schemer changes, shared JavaScript under Schemoo or common web assets,
+`package.json`, the drill test and the `schemer-cache` template select
+`drill`. After any launcher suites, Node runs one offline viewer drill case.
+It checks access and source changes, denial and recovery. Empty files and
+skipped cases fail. With 40 cases per engine, all three suites report
+101 executions across PostgreSQL, SQLite, the UI and the viewer drill.
 
 ## Static checks
 
@@ -93,12 +102,19 @@ For example, open a tiny SQLite snapshot and a PostgreSQL workspace and
 check that each shows its own tables. Let the database execute SQL. Compare
 the result the user sees with the expected result.
 
-## Offline Schemer cache check
+## Offline Schemer checks
 
 In Agent Sandbox, call `sandbox_create` with the absolute worktree as `workspace`
-and `template: "schemer-cache"`. Leave networking off. Pass the returned `run`,
-`check: true` and this command to `sandbox_shell` to check the one-row limit and
-recovery without installing packages or starting the app.
+and `template: "schemer-cache"`. Leave networking off. Pass the returned `run`
+and `check: true` to `sandbox_shell`. To run the viewer regression without
+installing packages or starting the app, use the following command.
+
+```sh
+node --test --test-reporter=tap testing/schemer-drill.test.js 2>&1 | tee /artifacts/drill.log
+```
+
+Verify one named viewer test passed with no skips. To check the one-row limit
+and cache recovery separately, use the same template with this command.
 
 ```sh
 node --input-type=module <<'JS' 2>&1 | tee /artifacts/cache.log
@@ -114,7 +130,7 @@ console.log('Cache refused the extra row and reused the released space.');
 JS
 ```
 
-Require `failed: false` and `exitCode: 0`. Export `/artifacts/cache.log` with
+Require `failed: false` and `exitCode: 0`. Export each check's log with
 `sandbox_export` even on failure, then always call `sandbox_destroy` for that run.
 
 ## Before pushing

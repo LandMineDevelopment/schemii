@@ -186,7 +186,7 @@ function resultSummary(page, expiresAt, browse) {
   return [range, order, `Expires at ${expires}`, partial].filter(Boolean).join(" · ");
 }
 
-export function bindSnapshotReads({ workspace, invalidate }) {
+export function bindSnapshotReads({ workspace, invalidate, canExport }) {
   const get = id => document.getElementById(`snapshot-${id}`);
   const draft = get("sql");
   const grid = get("grid");
@@ -213,6 +213,7 @@ export function bindSnapshotReads({ workspace, invalidate }) {
     paging.hidden = !page;
     get("previous").disabled = Boolean(busy) || !page?.offset;
     get("next").disabled = Boolean(busy) || !page?.hasMore;
+    get("export").hidden = !canExport();
     get("export").disabled = Boolean(busy) || !page;
     grid.setAttribute("aria-busy", String(Boolean(busy)));
     grid.hidden = !page;
@@ -252,7 +253,7 @@ export function bindSnapshotReads({ workspace, invalidate }) {
   cancel.addEventListener("click", () => reader.clear("Cancellation requested."));
   get("previous").addEventListener("click", () => reader.turn(-1));
   get("next").addEventListener("click", () => reader.turn(1));
-  get("export").addEventListener("click", reader.exportCsv);
+  get("export").addEventListener("click", () => { if (canExport()) reader.exportCsv(); });
 
   return {
     open(object) {

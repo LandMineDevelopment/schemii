@@ -386,7 +386,7 @@
         <header class="ui-dialog__head">
           <h2 id="workspaces-title">Workspaces</h2>
           <button class="ui-button compact" id="open-working" type="button" data-ui-icon-leading="rows" aria-haspopup="dialog" hidden>Working copies</button>
-          <button class="ui-button compact" id="open-snapshots" type="button" data-ui-icon-leading="database" aria-haspopup="dialog" hidden>SQLite snapshots</button>
+          <button class="ui-button compact" id="open-snapshots" type="button" data-ui-icon-leading="database" aria-haspopup="dialog" hidden>SQLite diagrams</button>
           <button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close workspaces"></button>
         </header>
         <div class="workspace-picker">
@@ -477,13 +477,13 @@
     <dialog class="ui-dialog" id="snapshot-dialog" aria-labelledby="snapshot-title snapshot-generation">
       <div class="ui-dialog__shell">
         <header class="ui-dialog__head">
-          <button class="ui-icon-button" id="snapshot-back" type="button" data-ui-icon="earlier" aria-label="Back to snapshots" hidden></button>
+          <button class="ui-icon-button" id="snapshot-back" type="button" data-ui-icon="earlier" aria-label="Back to diagrams" hidden></button>
           <div>
-            <small>SQLite · Read only<span id="snapshot-generation"></span></small>
-            <h2 id="snapshot-title">Snapshots</h2>
+            <small>SQLite<span id="snapshot-generation"></span></small>
+            <h2 id="snapshot-title">Database diagrams</h2>
           </div>
-          <button class="ui-icon-button" id="snapshot-reload" type="button" data-ui-icon="refresh" aria-label="Reload snapshots"></button>
-          <button class="ui-icon-button" id="snapshot-close" type="button" data-ui-icon="close" aria-label="Close snapshots"></button>
+          <button class="ui-icon-button" id="snapshot-reload" type="button" data-ui-icon="refresh" aria-label="Reload diagrams"></button>
+          <button class="ui-icon-button" id="snapshot-close" type="button" data-ui-icon="close" aria-label="Close diagrams"></button>
         </header>
         <div class="snapshot-status" id="snapshot-toolbar">
           <span id="snapshot-status" role="status"></span>
@@ -523,7 +523,7 @@
           <footer class="diagram-controls" aria-label="Snapshot diagram controls">
             <button class="ui-button compact" id="snapshot-explore" type="button" data-ui-icon-leading="search" aria-expanded="false" aria-controls="snapshot-browser">Explorer</button>
             <span id="snapshot-summary"></span>
-            <button class="ui-icon-button" id="snapshot-overview" type="button" data-ui-icon="info" aria-label="Snapshot details and warnings"></button>
+            <button class="ui-icon-button" id="snapshot-overview" type="button" data-ui-icon="info" aria-label="Diagram details and warnings"></button>
             <span class="canvas-hint">Arrow keys pan the canvas or move a focused card</span>
             <div class="zoom-controls">
               <button class="ui-icon-button" id="snapshot-out" type="button" data-ui-icon="zoom-out" aria-label="Zoom out"></button>
@@ -559,14 +559,13 @@
           </aside>
           <div id="snapshot-design-body">
             <div class="snapshot-design-head">
-              <div>
-                <h3 id="snapshot-design-title" tabindex="-1">Personal design</h3>
-                <small>The diagram and queries keep using the original snapshot.</small>
-              </div>
+              <div><h3 id="snapshot-design-title" tabindex="-1">Personal design</h3>
+                <small>Design edits never change the source database.</small></div>
               <div class="ui-action-group wrap">
                 <button class="ui-button compact" id="snapshot-design-reload" type="button" data-ui-icon-leading="refresh">Reload</button>
                 <button class="ui-button compact" id="snapshot-design-json" type="button" data-ui-icon-leading="download" aria-label="Download design JSON" disabled>JSON</button>
                 <button class="ui-button compact" id="snapshot-design-sql" type="button" data-ui-icon-leading="download" aria-label="Download creation SQL" disabled>Creation SQL</button>
+                <button class="ui-button compact" id="snapshot-design-review" type="button" aria-controls="snapshot-design-changes" hidden>Review changes</button>
                 <button class="ui-button compact primary" id="snapshot-design-save" type="button" data-ui-icon-leading="save" aria-keyshortcuts="Control+S Meta+S" disabled>Save design</button>
               </div>
             </div>
@@ -576,6 +575,7 @@
               <button class="ui-button compact" id="snapshot-design-next" type="button" hidden>Next draft</button>
             </div>
             <div id="snapshot-design-status" role="status" aria-atomic="true"></div>
+            <div id="snapshot-design-changes" role="group" aria-label="Changed definitions" hidden></div>
             <div id="snapshot-design-definition" hidden>
               <div class="snapshot-design-bar">
                 <label id="snapshot-design-object" for="snapshot-design-editor"></label>

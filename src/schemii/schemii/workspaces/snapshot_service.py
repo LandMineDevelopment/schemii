@@ -4,18 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import Field
 
 from schemii.common.api.models import ApiModel
+from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends import BackendUnavailableError, TargetOperation
 from schemii.common.backends.budgets import ReadBudget
-from schemii.common.backends.files import SnapshotError, SnapshotReadError
+from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
 from schemii.common.backends.registry import dialect
 from schemii.common.backends.schema import SchemaModel
+from schemii.common.connections.models import ManagedSnapshotProfile, ManagedWorkingProfile
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.service import ProductConnectionAccess
 
@@ -25,6 +27,7 @@ from .snapshot_models import (
     SnapshotWorkspace,
     SnapshotWorkspaceSummary,
     catalog_evidence,
+    valid_diagram_binding,
     valid_snapshot_binding,
 )
 from .store import (
@@ -36,13 +39,16 @@ from .store import (
 
 Revision = Annotated[int, Field(strict=True, ge=1, le=2**53 - 1)]
 Generation = Annotated[str, Field(strict=True, pattern=r"^[1-9][0-9]{0,18}$")]
+Mode = Literal["read_only", "read_write"]
 
 
 class SnapshotProfile(ApiModel):
     id: str
     name: str
     revision: Revision
-    generation: Generation
+    generation: Generation | None
+    mode: Mode
+    can_review: bool
 
 
 class RevokedDiagram(ApiModel):
@@ -58,7 +64,8 @@ class GrantedDiagram(ApiModel):
     name: str
     connection_id: str
     connection_revision: Revision
-    generation: Generation
+    generation: Generation | None
+    mode: Mode
     fingerprint: str
     updated_at: datetime
 
@@ -93,13 +100,15 @@ class SnapshotComparison(ApiModel):
 
 def _summary(saved: SnapshotWorkspaceSummary) -> GrantedDiagram:
     identity = saved.binding.identity
+    generation = identity.resource.generation
     return GrantedDiagram(
         id=saved.id,
         revision=saved.revision,
         name=saved.name,
         connection_id=identity.profile_id,
         connection_revision=identity.revision,
-        generation=str(identity.resource.generation),
+        generation=str(generation) if generation is not None else None,
+        mode="read_write" if identity.role == "working" else "read_only",
         fingerprint=saved.fingerprint,
         updated_at=saved.updated_at,
     )
@@ -122,27 +131,44 @@ class SnapshotWorkspaceService:
     actor: str
     store: WorkspaceRepository
     connections: ProductConnectionAccess
+    session: WriteSession = field(repr=False)
 
-    def inventory(self) -> SnapshotInventory:
+    def inventory(self, *, enabled: bool, saved_only: bool) -> SnapshotInventory:
         saved = self.store.list_snapshots(self.actor)
-        enabled, profiles, granted = self.connections.snapshots.workspace_inventory(
-            self.actor
+        # The shared picker already has the live descriptions. In that case
+        # only recheck saved grants, including disabled and retired profiles.
+        choices = [] if saved_only else self.connections.describe(self.actor)
+        profiles = (
+            self.connections.list(self.actor, include_disabled=True)
+            if saved_only
+            else [item.profile for item in choices]
         )
+        granted = {
+            self.connections.saved_binding(self.actor, profile)
+            for profile in profiles
+            if isinstance(profile, (ManagedSnapshotProfile, ManagedWorkingProfile))
+        }
         return SnapshotInventory(
             enabled=enabled,
             profiles=[
                 SnapshotProfile(
-                    id=p.id,
-                    name=p.name,
-                    revision=p.revision,
-                    generation=str(p.generation),
+                    id=item.profile.id,
+                    name=item.profile.name,
+                    revision=item.profile.revision,
+                    generation=item.generation,
+                    mode=item.mode,
+                    can_review=item.can_review,
                 )
-                for p in profiles
+                for item in choices
+                if isinstance(item.profile, (ManagedSnapshotProfile, ManagedWorkingProfile))
+                and item.mode != "server"
+                and item.available
+                and TargetOperation.INSPECT_CATALOG in item.actions
             ],
             workspaces=[
                 _summary(item)
                 if item.binding in granted
-                and valid_snapshot_binding(self.actor, item.binding)
+                and valid_diagram_binding(self.actor, item.binding)
                 else RevokedDiagram(id=item.id, revision=item.revision)
                 for item in saved
             ],
@@ -150,23 +176,27 @@ class SnapshotWorkspaceService:
 
     def authorize(self, binding: TargetBinding) -> None:
         """Store callback. Never acquire a file or a second target lock here."""
-        if not valid_snapshot_binding(self.actor, binding):
+        if not valid_diagram_binding(self.actor, binding):
             raise WorkspaceNotFoundError("Snapshot workspace was not found")
-        self.connections.snapshots.workspace_profile(
+        self.connections.workspace_profile(
             self.actor, binding.identity.profile_id, expected=binding
         )
 
     @contextmanager
     def _inspect(
-        self, binding: TargetBinding, budget: ReadBudget
+        self, binding: TargetBinding, budget: ReadBudget, *, review: bool = False
     ) -> Iterator[SchemaModel]:
-        if not valid_snapshot_binding(self.actor, binding):
+        if not valid_diagram_binding(self.actor, binding):
             raise TargetChangedError()
+        if review and binding.identity.role != "working":
+            raise WorkspaceNotFoundError("Working design was not found")
         with self.connections.use_operation(
             self.actor,
             binding.identity.profile_id,
             TargetOperation.INSPECT_CATALOG,
             expected=binding,
+            write_session=self.session,
+            require_schema=review,
             deadline=budget.deadline,
             cancel=budget.cancel,
         ) as target:
@@ -179,11 +209,21 @@ class SnapshotWorkspaceService:
             # The operation context checks both the approved digest and the
             # grant after persistence and serialization, before returning.
 
+    @contextmanager
+    def review_source(
+        self, saved: SnapshotWorkspaceSummary, budget: ReadBudget
+    ) -> Iterator[None]:
+        """Fence the workspace revision check with live schema authority."""
+        with self._inspect(saved.binding, budget, review=True) as live:
+            if saved.fingerprint != live.fingerprint:
+                raise WorkingError("working_stale")
+            yield
+
     def open(
-        self, connection_id: str, revision: int, generation: int, budget: ReadBudget
+        self, connection_id: str, revision: int, generation: int | None, budget: ReadBudget
     ) -> str:
         budget.check()
-        binding, name = self.connections.snapshots.workspace_profile(
+        binding, name = self.connections.workspace_profile(
             self.actor, connection_id
         )
         budget.check()
@@ -199,14 +239,17 @@ class SnapshotWorkspaceService:
             budget.check()
 
         with self._inspect(binding, budget) as catalog:
-            saved = self.store.create_snapshot(
-                self.actor,
-                name=name,
-                binding=binding,
-                catalog_json=dialect(catalog.engine, catalog.version).dump_schema(catalog),
-                authorize=authorize,
-                check=budget.check,
-            )
+            source = dialect(catalog.engine, catalog.version).dump_schema(catalog)
+            # Serialize publication with the profile deletion dependency check.
+            with self.connections.guard_file_reference(binding, budget):
+                saved = self.store.create_snapshot(
+                    self.actor,
+                    name=name,
+                    binding=binding,
+                    catalog_json=source,
+                    authorize=authorize,
+                    check=budget.check,
+                )
             binding.require_current(saved.binding)
             if saved.fingerprint != catalog.fingerprint:
                 raise TargetChangedError()
@@ -223,12 +266,14 @@ class SnapshotWorkspaceService:
         def authorize(binding: TargetBinding) -> None:
             # Associate a pending read with its saved target before a grant
             # lookup can wait or fail. Observation never replaces authorization.
-            if observe is not None and valid_snapshot_binding(self.actor, binding):
+            if observe is not None:
+                if not valid_snapshot_binding(self.actor, binding):
+                    raise WorkspaceNotFoundError("Snapshot workspace was not found")
                 observe(binding)
             self.authorize(binding)
 
         saved = self.store.get_snapshot(self.actor, workspace_id, authorize=authorize)
-        if saved.id != workspace_id or not valid_snapshot_binding(
+        if saved.id != workspace_id or not valid_diagram_binding(
             self.actor, saved.binding
         ):
             raise WorkspaceNotFoundError("Snapshot workspace was not found")
@@ -288,6 +333,9 @@ class SnapshotWorkspaceService:
                 )
         except BackendUnavailableError:
             pass
+        except WorkingError as error:
+            if error.code in {"working_denied", "working_cancelled", "working_timeout"}:
+                raise
         except (SnapshotError, SnapshotReadError) as error:
             if error.code in {
                 "snapshot_denied",

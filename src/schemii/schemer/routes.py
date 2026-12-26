@@ -41,7 +41,7 @@ from schemii.schemoo.models import Contract, ScopeSelection
 from schemii.common.api.errors import ApiProblem
 from .dashboard_routes import dashboard_errors, report_planning
 from .viewer import (check_viewer_parameter, parameter_lookup_errors, project_viewer_dashboard,
-                     viewer_control, viewer_planning, viewer_scopes)
+                     viewer_binding_key, viewer_control, viewer_planning, viewer_scopes)
 from .streaming import viewer_plan
 from .tile_queries import DashboardPlanning, tile_plan
 from .access import prepare_dashboard, owned_report_services
@@ -204,14 +204,19 @@ def dashboard_context(dashboard_id: str, request: Request,
         catalog = model_catalog(services, principal.user_id, model, fresh=True)
         if permissions["edit"]:
             source = document(model)
+            permissions["export"] = services.report_access.supports_export
         else:
             source = model.model_dump(include={"id", "name", "database", "namespace", "revision"})
+            source["bindingKey"] = viewer_binding_key(services.report_access, model, catalog)
             if include_dashboard:
                 dashboard, scopes = project_viewer_dashboard(model, dashboard, catalog)
             else:
                 scopes = viewer_scopes(model, dashboard, catalog)
             source["definition"] = {"scopes": [viewer_control(model, scope) for scope in scopes]}
-        context = {"model": source, "catalog": catalog.document, "permissions": permissions}
+        # Viewers use the projected tile fields and controls above. The live
+        # author catalog can include unrelated readable tables and columns.
+        context = {"model": source, "catalog": catalog.document if permissions["edit"] else {},
+                   "permissions": permissions}
         if include_dashboard:
             context["dashboard"] = dashboard
         return _deliver(services.report_access, context)

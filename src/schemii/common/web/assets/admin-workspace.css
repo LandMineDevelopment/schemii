@@ -143,7 +143,15 @@
 }
 .admin-sqlite-picker small { grid-column: 1 / -1; }
 .admin-sqlite-picker small:empty, .admin-sqlite-status:empty { display: none; }
-.account-grant .admin-row-updates { margin-left: 27px; }
+.admin-card h3 { font-size: 14px; margin: 4px 0 0; }
+.admin-card h3 + p { margin-top: -8px; }
+.admin-grant-options {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 4px 14px;
+}
+.account-grant, .account-editor, .admin-grant-options, .admin-choice span { min-width: 0; overflow-wrap: anywhere; }
+.account-editor { grid-template-columns: minmax(0, 1fr); }
+.account-grant .account-check:has(input:disabled) { cursor: default; color: var(--muted); }
+.account-grant input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .admin-card .admin-record-list .account-row + .account-row { margin-top: 8px; }
 .admin-table-wrap { overflow: auto; }
 .admin-access-table { width: 100%; border-collapse: collapse; text-align: left; }
@@ -213,6 +221,8 @@
   .admin-detail-tabs .ui-button { flex: 1; padding-inline: 4px; overflow-wrap: anywhere; }
   .admin-field-grid, .admin-capabilities { grid-template-columns: minmax(0,1fr); }
   .account-check { min-height: 44px; }
+  .admin-grant-options { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .account-grant .admin-choice { min-height: 44px; }
   .account-row { flex-wrap: wrap; padding: 12px; }
   .account-row > div:only-child { display: block; }
   .admin-savebar { padding: 10px 12px max(10px, env(safe-area-inset-bottom)); gap: 8px; margin-inline: -14px; border-width: 1px 0 0; border-radius: 0; flex-wrap: wrap; }

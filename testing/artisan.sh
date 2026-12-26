@@ -3,6 +3,7 @@
 set +x
 umask 077
 cd "$ROOT_DIR"
+source testing/supervise.sh
 source_id() {
   node --input-type=module -e 'import {sourceIdentity} from "./testing/harness/deployment.mjs"
     console.log(JSON.stringify(sourceIdentity(".")))'
@@ -16,8 +17,19 @@ finish() {
   mv "$lane/registered" "$lane/removed"
   if [[ ${1-} == --test-artisan ]]; then echo '{"cleanup":"passed"}'; fi
 }
+working_identity() {
+  local root=$isolated_state/.schemii
+  local mounts=("$root/sqlite-writable/isolated/$SCHEMII_ARTISAN_LANE"-*/active)
+  local active=${mounts[0]}
+  local selector=$root/isolated/$SCHEMII_ARTISAN_LANE/writable-store
+  [[ ${#mounts[@]} == 1 && -f $active/manifest.json && $(realpath -e "$active/manifest.json") == "$active/manifest.json" &&
+     -f $selector && $(realpath -e "$selector") == "$selector" ]] || fail "unsafe working copy"
+  sha256sum "$selector" "$active/manifest.json"
+  stat -c '%n:%d:%i:%w:%u:%a' "$active" "$active"/writable_*/{.,database.sqlite3}
+}
 snapshot() {
   source_id | cmp -s - "$lane/source.json" || fail "Artisan source changed"
+  working_identity | cmp -s - "$lane/working" || fail "Artisan working copy changed"
   stat -c '%d:%i:%z' "$isolated_state"/{.artisan,qa-*.lock,last-port,tls/localhost.crt,secrets/instance_admin_credentials}
   sha256sum "$isolated_state"/{last-port,tls/localhost.crt}
 }
@@ -30,7 +42,6 @@ if [[ $1 == --prepare-artisan ]]; then
   selected=$(./ci.sh --plan "$@" | python3 -c 'import json,sys; print(*json.load(sys.stdin)["selection"])')
   [[ " $selected " == *" artisan "* ]] || fail "Artisan is not selected"
   if [[ " $selected " == *" adapters "* ]]; then ./start.sh --check-adapters; fi
-  source testing/supervise.sh
   source dev/instances.sh
   instance_root
   SCHEMII_ARTISAN_LANE=a454-$(openssl rand -hex 8)
@@ -62,11 +73,13 @@ lane=$ROOT_DIR/.schemii/${SCHEMII_ARTISAN_LANE-}
   fail "requires a live ./start.sh --prepare-artisan lease"
 project_images() {
   local tag image
+  probe_image=
   for tag in "$SCHEMII_STACK_PROJECT-application" "$SCHEMII_STACK_PROJECT-ai-prototype"; do
-    image=$(docker image ls -q --filter "reference=$tag:latest")
+    image=$(docker image ls -q --no-trunc --filter "reference=$tag:latest")
     [[ -n $image ]] || continue
-    [[ $1 != absent && $(docker image inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$tag") == "$SCHEMII_STACK_PROJECT" ]] ||
+    [[ $1 != absent && $(docker image inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$image") == "$SCHEMII_STACK_PROJECT" ]] ||
       fail "unverified Artisan image $tag"
+    if [[ $1 == verify && $tag == "$SCHEMII_STACK_PROJECT-application" ]]; then probe_image=$image; fi
     if [[ $1 == remove ]]; then docker image rm "$tag"; fi
   done
 }
@@ -78,8 +91,23 @@ artisan_register() {
   registration "$lane/state" | tee "$lane/state/.artisan" >"$lane/registered"
   [[ /proc/$SCHEMII_ARTISAN_SUPERVISOR/fd/7 -ef "$lane" ]] || fail "Artisan preparation abandoned"
   mv -T --no-copy --update=none-fail "$lane/state" "$isolated_state"
+  # Normal named stores outlive their registration. This one belongs entirely to the lease.
+  SCHEMII_PRIMARY_WORKTREE_ROOT=$isolated_state
+  mkdir -p "$isolated_state/.schemii/isolated/$instance_name"
+  sqlite3 -batch -init /dev/null "$isolated_state/seed.sqlite" \
+    "CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL); INSERT INTO notes VALUES (1,'Welcome');"
+  source "$ROOT_DIR/dev/sqlite-writable.sh"
+  writable_operator --writable-add "$isolated_state/seed.sqlite" Notes >&2
+  working_identity >"$lane/pending"
+  mv "$lane/pending" "$lane/working"
+  sqlite_writable=1
 }
 artisan_verify_cleanup() {
+  if [[ -e $lane/working || -n $probe_image ]]; then
+    [[ ! -L $lane/working ]] && working_identity | cmp -s - "$lane/working" || fail "unverified Artisan working copy"
+    retire_probes "$isolated_state/.schemii/sqlite-writable/isolated/$SCHEMII_ARTISAN_LANE"-*/active \
+      "$probe_image" "com.docker.compose.project=$SCHEMII_STACK_PROJECT"
+  fi
   project_images remove
   project_images absent
   instance_check_new_project

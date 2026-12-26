@@ -24,6 +24,7 @@ from .models import (
     ownership_for_owner,
 )
 from .operations import (
+    FILE_WRITES,
     AuthorizedTarget,
     OperationScope,
     TargetBinding,
@@ -39,13 +40,7 @@ if TYPE_CHECKING:
     from .service import ConnectionService
 
 
-_WRITES = {
-    TargetOperation.UPDATE_ROW,
-    TargetOperation.BULK_IMPORT,
-    TargetOperation.MIGRATION_APPLY,
-    TargetOperation.RAW_SESSION,
-    TargetOperation.AI_WRITE,
-}
+_WRITES = FILE_WRITES | {TargetOperation.RAW_SESSION, TargetOperation.AI_WRITE}
 
 
 def check_admission(deadline: float | None, cancel: ReadCancellation | None) -> None:
@@ -106,29 +101,49 @@ class Decision:
     binding: TargetBinding
     permissions: TargetPermissions = TargetPermissions()
     file: ResolvedFile | None = field(default=None, repr=False)
+    required: tuple[str, ...] = ()
 
     def require_current(self, current: Decision) -> TargetBinding:
         self.binding.require_current(current.binding)
         if self.file != current.file:
             raise TargetChangedError()
         if self.permissions != current.permissions:
-            raise ConnectionNotFoundError("Working copy access changed")
+            raise ConnectionNotFoundError("Connection access changed")
         return current.binding
+
+
+def checked_decision(
+    connections: ConnectionService, binding: TargetBinding, operation: TargetOperation,
+) -> Decision:
+    """A scoped caller rechecks its role. Bind the exact file on every call."""
+    identity = binding.identity
+    if not is_file_id(identity.profile_id):
+        return Decision(binding)
+    if (
+        identity.owner_id != SCHEMII_CONNECTION_OWNER_ID or operation in _WRITES
+        or binding.product not in {"schemer", "schemoo"}
+    ):
+        raise ConnectionNotFoundError("Connection was not found")
+    target = connections._repository.resolve_file(identity.profile_id)
+    provider = connections.backends.for_target(target)
+    if provider.identity_for(target) != identity:
+        raise TargetChangedError()
+    return Decision(binding, file=target)
 
 
 @contextmanager
 def open_operation(
     connections: ConnectionService,
     operation: TargetOperation,
-    check: Callable[[], Decision],
+    check: Callable[[TargetPermissions | None], Decision],
     *,
-    check_operation: Callable[[TargetOperation], TargetBinding] | None = None,
+    check_operation: Callable[[TargetOperation, TargetPermissions], TargetBinding] | None = None,
     write_session: WriteSession | None = None,
     deadline: float | None = None,
     cancel: ReadCancellation | None = None,
 ) -> Iterator[AuthorizedTarget]:
     """Only this scope resolves credentials. No metadata transaction spans admission."""
-    selected = check()
+    selected = check(None)
     identity = selected.binding.identity
     owner, key = identity.owner_id, identity.profile_id
     if not owner:
@@ -157,7 +172,7 @@ def open_operation(
             budget.check()
         else:
             check_admission(deadline, cancel)
-        current = selected.require_current(check())
+        current = selected.require_current(check(selected.permissions))
         if budget is not None:
             budget.check()
         else:
@@ -167,7 +182,9 @@ def open_operation(
     target: ResolvedFile | ResolvedPostgresConnection
     with lock:
         if budget is not None:
-            target = selected.file or store.resolve_file(key)
+            if selected.file is None:
+                raise TargetChangedError()
+            target = selected.file
         else:
             with (
                 nullcontext()
@@ -196,8 +213,10 @@ def open_operation(
                 type(target) is not ResolvedWorkingCopy
                 or write_session is None
                 or budget is None
-                or operation is not TargetOperation.UPDATE_ROW
-                or not selected.permissions.allow_row_updates
+                or operation not in FILE_WRITES
+                or selected.permissions.role_id is None
+                or not selected.required
+                or not selected.permissions.allows(selected.required)
                 or not once.acquire(blocking=False)
             ):
                 raise ConnectionNotFoundError("Working copy was not found")
@@ -207,7 +226,8 @@ def open_operation(
             with (
                 store.pin_working(target) as cursor,
                 write_session.pin_working(
-                    connections._auth, cursor, selected.binding
+                    connections._auth, cursor, selected.binding,
+                    required=selected.required, role_id=selected.permissions.role_id,
                 ) as recheck_session,
             ):
                 budget.check()
@@ -217,7 +237,10 @@ def open_operation(
             selected.binding,
             operation,
             recheck,
-            check_operation=check_operation,
+            check_operation=(
+                (lambda required: check_operation(required, selected.permissions))
+                if check_operation is not None else None
+            ),
             deadline=deadline,
             cancel=cancel,
             permissions=selected.permissions,

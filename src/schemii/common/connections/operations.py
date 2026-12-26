@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from schemii.common.backends import TargetIdentity, TargetOperation
 
+from .models import SCHEMII_CONNECTION_OWNER_ID, is_working_id
 from .policy import ConnectionTargetForbiddenError
 from .store import ConnectionNotFoundError
 
@@ -42,13 +43,81 @@ class TargetChangedError(ConnectionNotFoundError):
 
 @dataclass(frozen=True, slots=True)
 class TargetPermissions:
-    """Additional grant evidence. Never infer a grant from adapter capabilities."""
+    """One operation's role evidence. Keep it out of persisted target hashes."""
 
     allow_row_updates: bool = False
+    allow_analytics: bool = False
+    allow_ai: bool = False
+    allow_schema_changes: bool = False
+    allow_import: bool = False
+    role_id: str | None = None
 
     def __post_init__(self) -> None:
-        if type(self.allow_row_updates) is not bool:
+        if any(type(getattr(self, name)) is not bool for name in _GRANT_FIELDS):
             raise TargetChangedError()
+        if self.role_id is not None and (type(self.role_id) is not str or not self.role_id):
+            raise TargetChangedError()
+
+    @classmethod
+    def from_grant(
+        cls, key: str, grant: dict | None, *, report_only: bool = False,
+    ) -> TargetPermissions:
+        if (
+            not grant or grant.get("owner_id") != SCHEMII_CONNECTION_OWNER_ID
+            or grant.get("connection_id") != key or not grant.get("role_id")
+            or (not report_only and grant.get("allow_authoring") is not True)
+        ):
+            raise ConnectionNotFoundError("Connection was not found")
+        return cls(role_id=grant["role_id"], **{
+            name: grant.get(name, False) for name in _GRANT_FIELDS
+        })
+
+    def allows(self, required: tuple[str, ...]) -> bool:
+        return all(getattr(self, name) is True for name in required)
+
+
+_FILE_RIGHTS = {
+    TargetOperation.UPDATE_ROW: "allow_row_updates",
+    TargetOperation.AI_READ: "allow_ai",
+    TargetOperation.AI_WRITE: "allow_ai",
+    TargetOperation.MIGRATION_REVIEW: "allow_schema_changes",
+    TargetOperation.MIGRATION_APPLY: "allow_schema_changes",
+    TargetOperation.BULK_IMPORT: "allow_import",
+}
+_GRANT_FIELDS = frozenset(_FILE_RIGHTS.values()) | {"allow_analytics"}
+FILE_WRITES = frozenset({
+    TargetOperation.UPDATE_ROW, TargetOperation.MIGRATION_APPLY, TargetOperation.BULK_IMPORT,
+})
+
+
+def required_grants(
+    product: str, operations: tuple[TargetOperation, ...], *, require_schema: bool = False,
+) -> tuple[str, ...]:
+    """All of these fields must be true on a single file grant."""
+    required = {_FILE_RIGHTS[op] for op in operations if op in _FILE_RIGHTS}
+    if product in {"schemoo", "schemer"}:
+        required.add("allow_analytics")
+    if require_schema:
+        required.add("allow_schema_changes")
+    return tuple(sorted(required))
+
+
+def file_permitted(
+    product: str, key: str, operations: tuple[TargetOperation, ...],
+    permissions: TargetPermissions, *, require_schema: bool = False,
+) -> bool:
+    if product == "admin":
+        return not require_schema
+    if TargetOperation.RAW_SESSION in operations:
+        return False
+    if require_schema or FILE_WRITES.intersection(operations) or TargetOperation.AI_WRITE in operations:
+        if product != "schemii" or not is_working_id(key):
+            return False
+        if TargetOperation.AI_WRITE in operations and not FILE_WRITES.intersection(operations):
+            return False
+    return permissions.role_id is not None and permissions.allows(
+        required_grants(product, operations, require_schema=require_schema)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +229,29 @@ _PRODUCT_OPERATIONS = {
 }
 
 
+def product_permitted(product: str, operation: TargetOperation, *, managed: bool) -> bool:
+    return operation in _PRODUCT_OPERATIONS.get(product, ()) and not (
+        managed and product in {"schemoo", "schemer"}
+        and operation is TargetOperation.INSPECT_CATALOG
+    )
+
+
+def supported_operation(
+    product: str, operation: TargetOperation, supported: frozenset[TargetOperation], *, managed: bool,
+) -> bool:
+    """An export or plan needs the product's own read path, even on a shared adapter."""
+    if type(operation) is not TargetOperation or operation not in supported:
+        return False
+    if (
+        product in {"schemoo", "schemer"} and operation not in _DISCOVERY
+        and operation in _PRODUCT_OPERATIONS[product]
+    ):
+        read = TargetOperation.MODEL_READ if product == "schemoo" else TargetOperation.REPORT_READ
+        if read not in supported or (managed and TargetOperation.INSPECT_READABLE not in supported):
+            return False
+    return True
+
+
 def require_operation(
     product: str,
     operation: TargetOperation,
@@ -167,16 +259,12 @@ def require_operation(
     *,
     managed: bool,
 ) -> None:
-    if not isinstance(operation, TargetOperation) or operation not in supported:
+    if not supported_operation(product, operation, supported, managed=managed):
         raise ConnectionTargetForbiddenError(
             "The requested operation is not supported by this database.",
             code="target_operation_unsupported",
         )
-    if operation not in _PRODUCT_OPERATIONS.get(product, ()) or (
-        managed
-        and product in {"schemoo", "schemer"}
-        and operation is TargetOperation.INSPECT_CATALOG
-    ):
+    if not product_permitted(product, operation, managed=managed):
         raise ConnectionTargetForbiddenError(
             "The requested operation is not allowed for this database.",
             code="target_operation_forbidden",

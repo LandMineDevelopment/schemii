@@ -18,9 +18,12 @@ from schemii.common.backends.design import (
 )
 from schemii.common.backends.registry import design_dialect
 from schemii.common.backends.schema import SchemaModel
+from schemii.schemii.workspaces.snapshot_models import SnapshotWorkspace
 
 from .deletion_impact import validate_design_transition
-from .models import SchemiiDesign, SchemiiDesignExport, SchemiiDesignExportRequest
+from .models import (
+    ChangedDefinition, DefinitionReview, SchemiiDesign, SchemiiDesignExport, SchemiiDesignExportRequest,
+)
 
 
 Document = TypeVar("Document", SchemiiDesignContent, DefinitionDesign)
@@ -81,6 +84,26 @@ class DesignService(Generic[Document]):
         if self.budget:
             self.budget.check()
         return body
+
+
+def review_definitions(saved: SnapshotWorkspace, document: DefinitionDesign) -> DefinitionReview:
+    """Compare exact, editable definitions after the dialect has checked the identities."""
+    original = {
+        (item["kind"], item["name"]): item["sql"]
+        for item in json.loads(saved.catalog_json)["objects"]
+    }
+    desired = json.loads(document.content)
+    return DefinitionReview(
+        workspace_id=saved.id,
+        revision=saved.revision,
+        source_fingerprint=saved.fingerprint,
+        design_fingerprint=desired["fingerprint"],
+        changes=[
+            ChangedDefinition(kind=item["kind"], name=item["name"])
+            for item, entry in zip(desired["objects"], document.eligibility, strict=True)
+            if entry.editable and original[item["kind"], item["name"]] != item["sql"]
+        ],
+    )
 
 
 def export_design(

@@ -5,11 +5,11 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, TypeVar
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AfterValidator, Field, field_validator, model_validator
 
 from schemii.common.api.models import ApiModel
 from schemii.common.backends.schema import ObjectIdentity, SchemaModel
-from schemii.common.connections.models import ConnectionId, DatabaseName
+from schemii.common.connections.models import ConnectionId, DatabaseName, is_sqlite_id
 
 
 # The workspace metadata columns cap each stored name at 63 UTF-8 bytes.
@@ -17,6 +17,15 @@ WorkspaceIdentifier = Annotated[DatabaseName, Field(max_length=63)]
 WorkspaceName = Annotated[str, Field(min_length=1, max_length=128)]
 Coordinate = Annotated[float, Field(strict=True, ge=-1_000_000, le=1_000_000)]
 MAX_LAYOUT_TABLES = 10_000
+
+
+def _structured_target(value: str) -> str:
+    if is_sqlite_id(value):
+        raise ValueError("Open SQLite definitions as a saved diagram")
+    return value
+
+
+StructuredConnectionId = Annotated[ConnectionId, AfterValidator(_structured_target)]
 
 
 class TablePosition(ApiModel):
@@ -96,7 +105,7 @@ class WorkspaceMetadataUpdate(SchemiiWorkspaceCreate):
 class WorkspaceCreateRecord(SchemiiWorkspaceCreate):
     """Internal creation record with an optional fixed database identity."""
 
-    connection_id: ConnectionId | None = None
+    connection_id: StructuredConnectionId | None = None
     connection_owner_id: str | None = Field(default=None, exclude=True)
     database: DatabaseName | None = None
     namespace: WorkspaceIdentifier | None = None
@@ -118,7 +127,7 @@ class WorkspaceCreateRecord(SchemiiWorkspaceCreate):
 class SchemiiPostgresWorkspaceOpen(ApiModel):
     """Open one personal design bound to an exact saved account."""
 
-    connection_id: ConnectionId
+    connection_id: StructuredConnectionId
     namespace: WorkspaceIdentifier
 
 
@@ -150,7 +159,7 @@ class SchemiiWorkspace(ApiModel):
     id: str = Field(pattern=r"^ws_[0-9a-f]{32}$")
     revision: Annotated[int, Field(strict=True, ge=1)]
     name: WorkspaceName
-    connection_id: ConnectionId | None = None
+    connection_id: StructuredConnectionId | None = None
     connection_owner_id: str | None = Field(default=None, exclude=True)
     database: DatabaseName | None = None
     namespace: WorkspaceIdentifier | None = None

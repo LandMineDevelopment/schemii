@@ -66,8 +66,6 @@ class SQLiteAdapter:
         self.dialect = SQLiteDialect()
         if not scope.binding.actor_id or scope.binding.identity != target.identity:
             raise TargetChangedError()
-        if scope.binding.product not in ("admin", "schemii"):
-            _unsupported()
         if scope.operation is TargetOperation.UPDATE_ROW and (
             not scope.permissions.allow_row_updates or scope.commit_guard is nullcontext
         ):
@@ -79,7 +77,7 @@ class SQLiteAdapter:
 
     @property
     def database(self) -> str:
-        return self._target.name
+        return self._target.resource
 
     @property
     def operations(self) -> frozenset[TargetOperation]:

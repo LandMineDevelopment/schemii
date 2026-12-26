@@ -273,10 +273,10 @@ export function createSnapshotDiagram(onMove, onBrowse) {
     const { catalog, workspace } = current;
     canvas.clearSelection();
     browser.setSelection(null);
-    get("kind").textContent = "Saved snapshot";
+    get("kind").textContent = workspace.mode === "read_write" ? "Working copy diagram" : "Saved snapshot";
     get("object").textContent = workspace.name;
     replace(details, section("Catalog", item(workspace.name, [
-      ["Namespace", catalog.namespace], ["Generation", workspace.generation],
+      ["Namespace", catalog.namespace], ["Source", workspace.mode === "read_write" ? "Working copy" : `Generation ${workspace.generation}`],
       ["Updated", formatTimestamp(workspace.updatedAt)], ["Fingerprint", catalog.fingerprint],
     ])), warnings(catalog.warnings));
     details.scrollTop = 0;
