@@ -35,6 +35,10 @@ function inspect(focusOnly) {
   const outline = parseFloat(style.outlineWidth) > 0 && style.outlineColor !== "rgba(0, 0, 0, 0)";
   if (!root.contains(focused) || !focused.contains(target) || !focused.matches(":focus-visible") ||
       (!outline && style.boxShadow === "none")) errors.push("no visible keyboard focus indicator");
+  const footer = document.querySelector(".admin-savebar")?.getBoundingClientRect();
+  const ring = Math.max(0, parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset));
+  if (footer && (x < ring || y < ring || x + width + ring > innerWidth || y + height + ring > footer.top || footer.bottom > innerHeight))
+    errors.push("grant control or focus ring clipped");
   if (focusOnly) return errors;
   if (document.documentElement.scrollWidth > innerWidth || document.body.scrollWidth > innerWidth)
     errors.push("horizontal page overflow");
@@ -45,6 +49,7 @@ function inspect(focusOnly) {
     if (!node.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
     const rect = node.getBoundingClientRect().toJSON();
     const key = node.id || node.getAttribute("aria-label") || node.localName;
+    if (footer && node.closest(".admin-detail-content") && rect.bottom > footer.top) errors.push(`${key} behind save bar`);
     function clip(from, to, start, size, overflow, offset, extent) {
       if (overflow === "visible" || rect[to] <= rect[from]) return;
       const scroll = /auto|scroll/.test(overflow);
@@ -88,11 +93,20 @@ async function populated(page, view) {
   const click = name => page.getByRole("button", { name, exact: true }).click();
   const box = name => page.getByRole("checkbox", { name, exact: true });
   async function pair(name, previous, target) {
+    const grants = name === "grants";
     for (const width of [390, 1440]) {
       await page.setViewportSize(viewport(width));
-      await previous.focus();
+      await (grants ? box("AI").press("Tab") : previous.focus());
       await previous.evaluate(node => node.scrollIntoView({ block: "center" }));
-      await view(name, target);
+      if (grants) {
+        const next = box("Import data"), remove = page.getByRole("button", { name: "Delete role", exact: true });
+        for (const [control, key = "Tab"] of [[previous], [target], [next], [remove, "Shift+Tab"], [next, "Shift+Tab"]]) {
+          await expect(control).toBeFocused();
+          assert.deepEqual(await page.evaluate(inspect, true), [], `${width}: ${control}`);
+          await page.keyboard.press(key);
+        }
+      }
+      await view(name, target, grants);
       await expect(target).toBeFocused();
     }
   }
@@ -165,12 +179,12 @@ async function sweep(browser, width, mobile) {
   });
 
   const locate = page.locator.bind(page);
-  async function view(name, selector) {
+  async function view(name, selector, focused = false) {
     await (typeof selector === "string" ? locate(selector) : selector).waitFor();
     await page.waitForLoadState("networkidle");
     await Promise.all(reads.splice(0));
     await page.mouse.move(0, 0);
-    await page.keyboard.press("Tab");
+    if (!focused) await page.keyboard.press("Tab");
     await page.evaluate(() => document.fonts.ready);
     const capture = () => page.screenshot({ animations: "disabled", caret: "hide" });
     const image = await capture();
