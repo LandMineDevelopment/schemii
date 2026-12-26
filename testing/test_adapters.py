@@ -12,12 +12,14 @@ from secrets import token_urlsafe
 from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from sqlglot import exp
 
 import bulk_cancellation as bulk
+import model_relationships as analytics
+from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.service import COOKIE
 from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends import TargetOperation as Op
@@ -39,17 +41,17 @@ CAPS = ["schemii:access", "schemoo:access", "schemer:access", "schemer:author"]
 ROWS = ((1, "one"), (2, "Café"), (3, "three"))
 SELECT = Statement("SELECT id, title FROM notes ORDER BY id")
 SNAPSHOT = {Op.ASSIGN_ROLE, Op.TEST_CONNECTION, Op.INSPECT_CATALOG, Op.BROWSE_ROWS,
-            Op.LIST_NAMESPACES, Op.INSPECT_READABLE, Op.CONSOLE_READ, Op.CSV_EXPORT, Op.EXPLAIN, Op.MODEL_READ}
+            Op.LIST_NAMESPACES, Op.INSPECT_READABLE, Op.CONSOLE_READ, Op.CSV_EXPORT, Op.EXPLAIN, Op.MODEL_READ,
+            Op.REPORT_READ, Op.REPORT_EXPORT, Op.AI_READ}
 WORKING = SNAPSHOT | {Op.UPDATE_ROW}
-SERVER = SNAPSHOT | {Op.RAW_SESSION, Op.BULK_IMPORT, Op.REPORT_READ, Op.REPORT_EXPORT, Op.AI_READ, Op.AI_WRITE,
-                     Op.MIGRATION_REVIEW, Op.MIGRATION_APPLY}
+SERVER = SNAPSHOT | {Op.RAW_SESSION, Op.BULK_IMPORT, Op.AI_WRITE, Op.MIGRATION_REVIEW, Op.MIGRATION_APPLY}
 raises = TestCase().assertRaises
 
 
 def api(client, method, path, body=None, status=200, *, params=None):
     response = client.request(method, "/api/v1" + path, json=body, params=params)
     assert response.status_code == status, (method, path, response.status_code)
-    return response.json()
+    return response.json() if status != 204 else None
 
 
 def check_demo(state, writer):
@@ -132,19 +134,19 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
 
     def access(*profiles):
         grants = [dict(owner_id=p["ownerId"], connection_id=p["id"], allow_authoring=True,
-                       allow_analytics=reader_mode != "server",
+                       allow_analytics=reader_mode != "server", allow_ai=reader_mode != "server",
                        allow_row_updates=p is writer and Op.UPDATE_ROW in writes) for p in profiles]
         return dict(direct_access=dict(capabilities=CAPS, connections=grants))
 
     full = access(reader, writer)
     login = dict(username=engine + "-author", password=token_urlsafe())
     actor = api(admin, "POST", "/admin/accounts", dict(**login, display_name="Author", **full), 201)["id"]
-    account = "/admin/accounts/" + actor
+    set_access = partial(api, admin, "PATCH", "/admin/accounts/" + actor)
     probe = "/connections/" + reader["id"] + "/test"
     diagrams = "/schemii/snapshot-workspaces"
 
-    def discover(*granted):
-        result = api(user, "GET", "/connections/discovery?product=schemii")
+    def discover(*granted, product="schemii"):
+        result = api(user, "GET", "/connections/discovery?product=" + product)
         assert result["actorId"] == actor
         choices = result["connections"]
         assert sorted(c["profile"]["id"] for c in choices) == sorted(p["id"] for p in granted)
@@ -171,19 +173,8 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             yield db
 
     def retained(op, product, statement, profile=reader):
-        publish, signal = Mock(return_value=True), ObservedCancellation()
-        with session(op, profile, product=product, cancel=signal) as db:
-            read = db.open_read((statement,), page_memory_bytes=4096, on_started=publish)
-        with closing(read), session(op, profile, product=product) as db:
-            signal.cancel()  # The dispatch operation no longer owns this lease.
-            publish.assert_called_once_with(read)
-            assert signal.releases == 1 and not signal.interrupts
-            result, = read.results
-            assert not result.rows and result.row_count == (None if reader_mode == "server" else len(ROWS))
-            assert read.page(0, 0, 2, session=db) == ROWS[:2]
-            assert read.export_page(0, 0, 1, session=db) == ROWS[:1]
-            assert read.page(0, 2, 2, session=db) == ROWS[2:]
-            assert read.export_page(0, 1, 2, session=db) == ROWS[1:]
+        open_session = partial(session, op, profile, product=product)
+        analytics.check_retained(open_session, statement, ObservedCancellation(), ROWS, reader_mode, op)
 
     for name, profile, policy in (("reader", reader, reads), ("writer", writer, writes)):
         with case(name + "-capabilities"), use(Op.TEST_CONNECTION, profile) as target:
@@ -238,13 +229,11 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             ("id", "integer", False), ("title", "text", False)]
         assert notes.primary_key.columns == ("id",)
     with case("visibility", Op.INSPECT_READABLE), session(Op.INSPECT_READABLE, product="schemoo") as db:
-        readable = db.inspect_readable()
-        assert readable.allowed_columns == {("notes", "id"), ("notes", "title")}
-        visible = readable.visible()
-        assert [t.name for t in visible.objects] == ["notes"] and not visible.evidence
+        visible = analytics.check_readable(db.inspect_readable(), namespace, reader["id"])
     with case("codec"):
         restored = dialect.load_schema(dialect.dump_schema(schema))
         assert restored.fingerprint == schema.fingerprint and restored.objects == schema.objects
+        assert restored.relationships == schema.relationships
 
     for name, limit in (("first-browse", 2), ("complete-browse", 3)):
         with case(name), session(Op.BROWSE_ROWS) as db:
@@ -317,7 +306,7 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
                 assert db.execute((generated,))[0].rows == (ROWS[1], ROWS[0])
             if op == Op.MODEL_READ:
                 with session(Op.INSPECT_READABLE, writer, product=product) as db:
-                    fingerprint = db.inspect_readable().visible().fingerprint
+                    fingerprint = analytics.check_readable(db.inspect_readable(), namespace, writer["id"]).fingerprint
                 count = exp.select(exp.func("COUNT", exp.Star())).from_("notes")
                 batch = (dialect.compile(ordered, (2,), catalog_fingerprint=fingerprint),
                          dialect.compile(count, catalog_fingerprint=fingerprint))
@@ -330,13 +319,21 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
     for op, profile, policy in ((Op.AI_READ, reader, reads), (Op.AI_WRITE, writer, writes)):
         with case(op.value, op, policy), use(op, profile) as target:
             assert target.binding.actor_id == actor and target.binding.identity.profile_id == profile["id"]
-
+    analytics.check_calendar(case, session, dialect, visible.fingerprint, reader_mode)
     with case("report-export", Op.REPORT_EXPORT):
         rows = exp.select("id", "title").from_("notes").order_by("id")
         retained(Op.REPORT_EXPORT, "schemer", dialect.compile(rows, catalog_fingerprint=visible.fingerprint))
 
-    cancelled = partial(refusal, (ConsoleCancelledError, SnapshotReadError), "postgres_console_cancelled", "snapshot_cancelled")
+    with case("saved-model"):
+        sources = discover(reader, writer, product="schemoo")
+        model, catalog = analytics.check_model(api, user, namespace, reader["id"], sources, reader_mode)
+    with case("assistant-catalog"):
+        tool = partial(analytics.tool_catalog, state.services, actor, namespace, reader["id"])
+        analytics.check_tool(catalog, tool())
+    with closing(TestClient(user.app, base_url=ORIGIN, headers={"Origin": ORIGIN})) as viewer:
+        analytics.check_reports(case, api, admin, user, viewer, model, reader, reader_mode != "server")
 
+    cancelled = partial(refusal, (ConsoleCancelledError, SnapshotReadError), "postgres_console_cancelled", "snapshot_cancelled")
     with case("cancel-started"):
         turns, key = QueryCancellationRegistry(), (actor, "chat", "turn")
         pending = ObservedCancellation()
@@ -429,7 +426,6 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             statement = Statement("SELECT id, memo FROM notes ORDER BY id")
             assert db.execute((statement,))[0].rows == ((1, None), (2, None), (3, None))
             assert len(intended) == 1 and intended[0].fingerprint != live.fingerprint
-
     with case("stale-delivery"):
         console = state.services.console
         reserve = partial(console.reserve_read_target, actor, connection_id=reader["id"], database=schema.database,
@@ -444,22 +440,25 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         with raises(ConnectionNotFoundError), session() as db:
             with closing(db.open_read((SELECT,), page_memory_bytes=4096)) as read:
                 assert read.page(0, 0, 1, session=db) == ROWS[:1]
-                api(admin, "PATCH", account, access(writer))
+                set_access(access(writer))
                 with raises(ConnectionNotFoundError):
                     read.page(0, 1, 1, session=db)
     with case("reduction"):
         api(user, "POST", probe, status=404)
         discover(writer)
+        with refusal(ApiProblem, "connection_not_found"):
+            tool()
         assert api(user, "GET", diagrams + "?savedOnly=true")["workspaces"] == revoked
         if reader_mode != "server":
             api(user, "GET", path, status=404)
     with case("restoration"):
-        api(admin, "PATCH", account, full)
+        set_access(full)
         denied = api(user, "GET", page, status=403, params={"cursor": first["nextCursor"]})
         assert denied["error"]["code"] == "console_connection_revoked"
         console.run(actor, queued)
         failed = console.get_owned(actor, queued)
         assert failed.status == "failed" and failed.error_code == "console_connection_revoked"
+        analytics.check_late_grant(actor, user, reserve, set_access, access(writer), full)
         with session() as db:
             assert db.execute((SELECT,))[0].rows == ROWS
         assert api(user, "POST", probe)["ok"]
@@ -495,6 +494,7 @@ if __name__ == "__main__":
         report["status"] = "passed"
     except Exception as error:
         frames = traceback.extract_tb(error.__traceback__)
-        report.update(error=type(error).__name__, lines=[f.lineno for f in frames if f.filename in (__file__, bulk.__file__)])
+        files = (__file__, bulk.__file__, analytics.__file__)
+        report.update(error=type(error).__name__, lines=[f.lineno for f in frames if f.filename in files])
     print(json.dumps(report))
     raise SystemExit(report["status"] != "passed")
