@@ -230,10 +230,12 @@ async function sweep(browser, width, mobile) {
     if (!focused) await page.keyboard.press("Tab");
     await page.evaluate(async () => {
       await document.fonts.ready;
-      for (const motion of document.getAnimations()) {
-        if (motion.playbackRate && Number.isFinite(motion.effect?.getComputedTiming().endTime)) motion.finish();
-      }
+      // Give focus and layout a paint before testing for pending transitions.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
+    // Inherited colors can start new transitions on labels and SVG paths in later frames.
+    await page.waitForFunction(() => !document.getAnimations().some(motion =>
+      motion.playState === "running" && motion.playbackRate && Number.isFinite(motion.effect?.getComputedTiming().endTime)));
     // Keep both reads passive. Playwright's caret hiding restyles every input on each shot.
     const capture = () => page.screenshot({ animations: "allow", caret: "initial" });
     const image = await capture();
