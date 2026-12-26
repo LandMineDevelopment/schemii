@@ -14,7 +14,7 @@ from schemii.common.backends.design import authored_content_document, design_fin
 from schemii.common.backends.files import SnapshotReadError
 from schemii.common.backends.registry import design_dialect
 from schemii.common.connections.dependencies import ConnectionDependentResource
-from schemii.common.connections.models import is_sqlite_id
+from schemii.common.connections.models import is_file_id
 from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
@@ -810,9 +810,9 @@ class PostgresWorkspaceRepository:
 
     def create_snapshot(
         self, owner_id: str, *, name: str, binding: TargetBinding, catalog_json: str,
-        authorize: SnapshotAuthorizer, check: Callable[[], None],
+        expected_fingerprint: str, authorize: SnapshotAuthorizer, check: Callable[[], None],
     ) -> SnapshotWorkspace:
-        name, fingerprint = prepare_snapshot(owner_id, name, binding, catalog_json)
+        name = prepare_snapshot(owner_id, name, binding, catalog_json, expected_fingerprint)
         # Service checks can acquire their own metadata connections. Keep both
         # admission and delivery outside our transaction, even for a one-slot pool.
         authorize(binding)
@@ -825,12 +825,12 @@ class PostgresWorkspaceRepository:
                 check()
                 ensure_local_metadata_user(cursor, owner_id)
                 check()
-                saved = snapshot_store.find(cursor, binding, fingerprint, check=check)
+                saved = snapshot_store.find(cursor, binding, expected_fingerprint, check=check)
                 if saved is None:
                     self._check_workspace_capacity(cursor, owner_id)
                     check()
                     saved = snapshot_store.insert(
-                        cursor, f"sw_{secrets.token_hex(16)}", name, binding, fingerprint, catalog_json,
+                        cursor, f"sw_{secrets.token_hex(16)}", name, binding, expected_fingerprint, catalog_json,
                     )
             # The INSERT itself can wait. Check after cursor exit, before commit.
             check()
@@ -909,7 +909,7 @@ class PostgresWorkspaceRepository:
     def count_for_connection(self, owner_id: str, connection_id: str) -> int:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                if is_sqlite_id(connection_id):
+                if is_file_id(connection_id):
                     return self._snapshot_count(cursor, owner_id, connection_id)
                 cursor.execute(
                     """
@@ -941,7 +941,7 @@ class PostgresWorkspaceRepository:
 
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                if is_sqlite_id(connection_id):
+                if is_file_id(connection_id):
                     cursor.execute(
                         """
                         SELECT id, revision FROM schemii.snapshot_workspaces
@@ -1022,7 +1022,7 @@ class PostgresWorkspaceRepository:
     ) -> None:
         """Join a connection mutation transaction to the execution lifecycle lock."""
 
-        if is_sqlite_id(connection_id):
+        if is_file_id(connection_id):
             # The connection row is already locked against snapshot creation.
             count = PostgresWorkspaceRepository._snapshot_count(cursor, owner_id, connection_id)
             if count:

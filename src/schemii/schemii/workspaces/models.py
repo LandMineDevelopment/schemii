@@ -9,7 +9,7 @@ from pydantic import AfterValidator, Field, field_validator, model_validator
 
 from schemii.common.api.models import ApiModel
 from schemii.common.backends.schema import ObjectIdentity, SchemaModel
-from schemii.common.connections.models import ConnectionId, DatabaseName, is_sqlite_id
+from schemii.common.connections.models import ConnectionId, DatabaseName, is_file_id
 
 
 # The workspace metadata columns cap each stored name at 63 UTF-8 bytes.
@@ -20,8 +20,8 @@ MAX_LAYOUT_TABLES = 10_000
 
 
 def _structured_target(value: str) -> str:
-    if is_sqlite_id(value):
-        raise ValueError("Open SQLite definitions as a saved diagram")
+    if is_file_id(value):
+        raise ValueError("Open managed files as saved diagrams")
     return value
 
 

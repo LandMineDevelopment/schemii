@@ -11,9 +11,18 @@ from typing import TYPE_CHECKING, Protocol, TypeGuard, get_args
 
 from pydantic import BaseModel, ValidationError
 
-from schemii.common.connections.models import ConnectionMode, ManagedProfile
+from schemii.common.connections.models import (
+    ConnectionMode,
+    ManagedFileProfile,
+    ManagedProfile,
+    ManagedSnapshotProfile,
+    ManagedWorkingProfile,
+    ResolvedManagedFile,
+    ResolvedManagedSnapshot,
+    ResolvedWorkingCopy,
+)
 
-from . import BackendUnavailableError, TargetIdentity, TargetOperation
+from . import BackendUnavailableError, TargetIdentity, TargetOperation, TargetResource
 from .adapter import AnalysisDialect, ConsoleDialect, DatabaseAdapter, Dialect
 
 if TYPE_CHECKING:
@@ -88,6 +97,14 @@ def dialect(engine: str, document_version: int = 1) -> Dialect:
     return result
 
 
+def file_namespace(engine: str, version: int = 1) -> str:
+    """The offline codec owns the fixed file namespace, even after retirement."""
+    namespace = getattr(dialect(engine, version), "namespace", None)
+    if type(namespace) is not str or not namespace.strip() or not namespace.isprintable():
+        raise BackendUnavailableError()
+    return namespace
+
+
 def _document_dialect(document: Mapping[str, object]) -> Dialect:
     if not isinstance(document, Mapping):
         raise BackendUnavailableError()
@@ -134,6 +151,12 @@ def console_dialect(engine: str) -> ConsoleDialect:
 
 Reclaimer = Callable[[str, int, bool], bool]
 Observation = dict[str, dict[str, int]]
+
+_FILE_SHAPES = {
+    ManagedSnapshotProfile: (ResolvedManagedSnapshot, "read_only"),
+    ManagedWorkingProfile: (ResolvedWorkingCopy, "read_write"),
+    ManagedFileProfile: (ResolvedManagedFile, "read_only"),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +214,42 @@ class Registration:
                     self.observation_snapshot,
                     self.register_retained_connection_reclaimer,
                 )
+            )
+        ):
+            raise BackendUnavailableError()
+        if self.mode != "server":
+            if (
+                _FILE_SHAPES.get(self.profile_type) != (self.resolved_type, self.mode)
+                or self.namespace != file_namespace(self.backend, self.profile_version)
+                or (self.open is not None and self.files is None)
+                or (
+                    self.profile_type is ManagedFileProfile
+                    and (self.backend, self.profile_version) not in managed_file_versions()
+                )
+            ):
+                raise BackendUnavailableError()
+            if self.mode == "read_only":
+                from schemii.common.connections.operations import FILE_WRITES
+
+                if self.operations & FILE_WRITES or self.operations & {
+                    TargetOperation.RAW_SESSION,
+                    TargetOperation.AI_WRITE,
+                    TargetOperation.MIGRATION_REVIEW,
+                }:
+                    raise BackendUnavailableError()
+
+    def check_file_identity(self, profile: ManagedProfile, identity: TargetIdentity) -> None:
+        """An adapter cannot substitute another saved reference for the same label."""
+        generation = getattr(profile, "generation", None)
+        role = "working" if self.mode == "read_write" else "read_only"
+        if (
+            type(identity) is not TargetIdentity
+            or type(identity.revision) is not int
+            or type(identity.resource) is not TargetResource
+            or type(identity.resource.generation) is not type(generation)
+            or identity != TargetIdentity(
+                TargetResource(self.backend, (profile.database,), generation),
+                profile.owner_id, profile.id, profile.revision, role,
             )
         ):
             raise BackendUnavailableError()
@@ -259,6 +318,16 @@ class BackendRegistry:
     ) -> bool:
         return len(self._matches(profile_type, backend)) == 1
 
+    def file_inspection_enabled(self) -> bool:
+        """Multiple providers can share the generic managed file profile."""
+        return not self._closed and any(
+            item.mode != "server"
+            and item.open is not None
+            and item.files is not None
+            and TargetOperation.INSPECT_CATALOG in item.operations
+            for item in self._profiles.values()
+        )
+
     def files(
         self, profile_type: type[BaseModel], *, backend: str | None = None
     ) -> ManagedFiles:
@@ -292,6 +361,8 @@ class BackendRegistry:
             raise BackendUnavailableError() from None
         if vars(validated) != data:
             raise BackendUnavailableError()
+        if isinstance(validated, ManagedProfile):
+            item.check_file_identity(validated, item.identity_for(validated))
         return item, validated
 
     def saved_identity(self, profile: BaseModel) -> TargetIdentity:
@@ -347,6 +418,15 @@ class BackendRegistry:
             with item.open(validated, scope) as adapter:
                 if adapter.identity != identity:
                     raise TargetChangedError()
+                if isinstance(validated, ManagedProfile):
+                    item.check_file_identity(validated, adapter.identity)
+                    if (
+                        adapter.database != validated.database
+                        or getattr(adapter.dialect, "namespace", None) != item.namespace
+                        or not _version(adapter.dialect.version)
+                        or adapter.dialect.version != item.profile_version
+                    ):
+                        raise BackendUnavailableError()
                 if (
                     adapter.operations != item.operations
                     or adapter.dialect.engine != item.backend

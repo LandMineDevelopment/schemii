@@ -35,11 +35,16 @@ from .store import (
 
 # The private index is safe to resolve before authorizing the saved binding.
 # Never select the document or the layout until the role check succeeds.
+# The FK pins the immutable profile backend. Lock only the workspace here,
+# especially on owner deletion where no profile or grant lock is needed.
 _INDEX = """
-    SELECT id, owner_id, name, revision, created_at, updated_at, fingerprint,
-           connection_owner_id, connection_id, connection_revision, snapshot_id, generation, writable_id
-    FROM schemii.snapshot_workspaces
-    WHERE owner_id = %s
+    SELECT w.id, w.owner_id, w.name, w.revision, w.created_at, w.updated_at, w.fingerprint,
+           w.connection_owner_id, w.connection_id, w.connection_revision,
+           w.snapshot_id, w.generation, w.writable_id, p.backend, p.profile_version
+    FROM schemii.snapshot_workspaces AS w
+    JOIN metadata.postgres_connections AS p
+      ON (p.owner_id, p.id) = (w.connection_owner_id, w.connection_id)
+    WHERE w.owner_id = %s
 """
 
 
@@ -50,11 +55,11 @@ def _missing() -> WorkspaceNotFoundError:
 def _summary(row: dict[str, Any]) -> SnapshotWorkspaceSummary:
     actor = row["owner_id"]
     working = row["writable_id"] is not None
-    if working == (row["snapshot_id"] is not None):
+    if row["profile_version"] != 1 or working == (row["snapshot_id"] is not None):
         raise WorkspaceStorageUnavailableError("Invalid saved diagram source")
     resource_id = row["writable_id"] if working else row["snapshot_id"]
     identity = TargetIdentity(
-        resource=TargetResource("sqlite", (resource_id,), row["generation"]),
+        resource=TargetResource(row["backend"], (resource_id,), row["generation"]),
         owner_id=row["connection_owner_id"],
         profile_id=row["connection_id"],
         revision=row["connection_revision"],
@@ -75,7 +80,7 @@ def _summary(row: dict[str, Any]) -> SnapshotWorkspaceSummary:
 
 
 def summaries(cursor: Any, owner_id: str) -> list[SnapshotWorkspaceSummary]:
-    cursor.execute(_INDEX + " ORDER BY created_at, id", (owner_id,))
+    cursor.execute(_INDEX + " ORDER BY w.created_at, w.id", (owner_id,))
     return [_summary(row) for row in cursor.fetchall()]
 
 
@@ -86,9 +91,9 @@ def summary(
     *,
     lock: Literal["share", "update"] | None = None,
 ) -> SnapshotWorkspaceSummary:
-    clause = {None: "", "share": " FOR SHARE", "update": " FOR UPDATE"}[lock]
+    clause = {None: "", "share": " FOR SHARE OF w", "update": " FOR UPDATE OF w"}[lock]
     cursor.execute(
-        _INDEX + " AND id = %s" + clause,
+        _INDEX + " AND w.id = %s" + clause,
         (owner_id, workspace_id),
     )
     row = cursor.fetchone()
@@ -104,8 +109,8 @@ def lock_profile(cursor: Any, binding: TargetBinding) -> None:
         """
         SELECT id FROM metadata.postgres_connections
         WHERE owner_id = %s AND id = %s AND revision = %s
-          AND ownership = 'schemii' AND backend = 'sqlite' AND profile_version = 1
-          AND coalesce(snapshot_id, writable_id) = %s
+          AND ownership = 'schemii' AND backend = %s AND profile_version = 1
+          AND coalesce(snapshot_id, writable_id, resource_id) = %s
           AND generation IS NOT DISTINCT FROM %s
         FOR SHARE
         """,
@@ -113,6 +118,7 @@ def lock_profile(cursor: Any, binding: TargetBinding) -> None:
             identity.owner_id,
             identity.profile_id,
             identity.revision,
+            identity.resource.backend,
             identity.resource.parts[0],
             identity.resource.generation,
         ),
@@ -306,8 +312,8 @@ def find(
     cursor.execute(
         _INDEX
         + """
-        AND connection_id = %s AND connection_revision = %s AND fingerprint = %s
-        FOR SHARE
+        AND w.connection_id = %s AND w.connection_revision = %s AND w.fingerprint = %s
+        FOR SHARE OF w
         """,
         (binding.actor_id, identity.profile_id, identity.revision, fingerprint),
     )

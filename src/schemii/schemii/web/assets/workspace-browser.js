@@ -2,7 +2,10 @@ import { element, replace } from "#common/dom.js";
 import { createIconElement } from "./ui.js";
 import { catalogTableId } from "./workspace-state.js";
 
-const objectIcons = { table: "tables", view: "views", index: "index", trigger: "objects" };
+const objectIcons = new Map([
+  ["table", "tables"], ["partitioned_table", "tables"], ["foreign_table", "tables"],
+  ["view", "views"], ["index", "index"],
+]);
 
 export function createTableBrowser({ root, panel, toggle, summary, onLocate, prefix = "" }) {
   const bindings = new AbortController();
@@ -87,7 +90,7 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate, pre
         attrs: { "aria-label": objects ? `Inspect ${table.kind} ${table.name}` : `Locate ${table.name}`, title: table.name },
       });
       const label = element("span", { text: table.name });
-      const icon = objects ? objectIcons[table.kind] : "tables";
+      const icon = objects ? objectIcons.get(table.kind) ?? "objects" : "tables";
       button.append(createIconElement(icon), label, element("small", { text: objects ? table.kind : table.columns.length }));
       buttons.set(id, button);
       list.append(button);

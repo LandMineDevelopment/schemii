@@ -205,14 +205,18 @@ class WorkspaceTargetExistsError(WorkspaceRepositoryError):
 
 
 def prepare_snapshot(
-    owner_id: str, name: str, binding: TargetBinding, catalog_json: str,
-) -> tuple[str, str]:
+    owner_id: str, name: str, binding: TargetBinding, catalog_json: str, expected_fingerprint: str,
+) -> str:
     if not valid_diagram_binding(owner_id, binding):
         raise WorkspaceNotFoundError("Snapshot workspace was not found")
     name = SchemiiWorkspaceCreate(name=name).name
     if "\x00" in name:
         raise ValueError("Invalid workspace name")
-    return name, catalog_evidence(binding, catalog_json).fingerprint
+    try:
+        catalog_evidence(binding, catalog_json, expected_fingerprint)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise TargetChangedError() from None
+    return name
 
 
 def validate_snapshot_layout(
@@ -252,15 +256,11 @@ def saved_snapshot_design(
     return SnapshotDesignState(workspace, design_json)
 
 
-def snapshot_source_names(
-    current: SnapshotWorkspaceSummary, catalog_json: str,
-) -> set[str]:
+def snapshot_source_names(current: SnapshotWorkspaceSummary, catalog_json: str) -> set[str]:
     try:
-        catalog = catalog_evidence(current.binding, catalog_json)
+        catalog = catalog_evidence(current.binding, catalog_json, current.fingerprint)
     except (ValueError, KeyError, TypeError, RecursionError):
         raise WorkspaceStorageUnavailableError("Invalid saved snapshot document") from None
-    if catalog.fingerprint != current.fingerprint:
-        raise WorkspaceStorageUnavailableError("Invalid saved snapshot document")
     return {item.name for item in (*catalog.tables, *catalog.views)}
 
 
@@ -339,7 +339,7 @@ class WorkspaceRepository(Protocol):
 
     def create_snapshot(
         self, owner_id: str, *, name: str, binding: TargetBinding, catalog_json: str,
-        authorize: SnapshotAuthorizer, check: Callable[[], None],
+        expected_fingerprint: str, authorize: SnapshotAuthorizer, check: Callable[[], None],
     ) -> SnapshotWorkspace: ...
 
     def get_snapshot(
@@ -708,21 +708,21 @@ class InMemoryWorkspaceRepository:
 
     def create_snapshot(
         self, owner_id: str, *, name: str, binding: TargetBinding, catalog_json: str,
-        authorize: SnapshotAuthorizer, check: Callable[[], None],
+        expected_fingerprint: str, authorize: SnapshotAuthorizer, check: Callable[[], None],
     ) -> SnapshotWorkspace:
-        name, fingerprint = prepare_snapshot(owner_id, name, binding, catalog_json)
+        name = prepare_snapshot(owner_id, name, binding, catalog_json, expected_fingerprint)
         with self._lock:
             check()
             authorize(binding)
             check()
             for current in self._snapshots.get(owner_id, {}).values():
-                if current.binding == binding and current.fingerprint == fingerprint:
+                if current.binding == binding and current.fingerprint == expected_fingerprint:
                     return current
             self._check_workspace_capacity(owner_id)
             now = datetime.now(timezone.utc)
             saved = SnapshotWorkspace(
                 id=f"sw_{secrets.token_hex(16)}", name=name, revision=1,
-                binding=binding, fingerprint=fingerprint, catalog_json=catalog_json,
+                binding=binding, fingerprint=expected_fingerprint, catalog_json=catalog_json,
                 tables=(), created_at=now, updated_at=now,
             )
             check()

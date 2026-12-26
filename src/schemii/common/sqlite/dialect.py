@@ -19,6 +19,7 @@ from .policy import validate_read
 class SQLiteDialect(Designs):
     engine = "sqlite"
     version = 1
+    namespace = "main"
 
     def load_schema(self, payload: str | bytes) -> SchemaModel:
         catalog = SQLiteCatalog.model_validate_json(payload)

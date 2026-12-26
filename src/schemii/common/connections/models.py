@@ -251,20 +251,25 @@ class ResolvedManagedSnapshot(ManagedSnapshotProfile, ResolvedFile):
         return ManagedSnapshotProfile.model_validate(self.model_dump())
 
 
-class ManagedFileMetadata(ManagedMetadata):
-    """Provider-neutral registration. The resource is never a filesystem path."""
+class ManagedFileReference(_ConnectionModel):
+    """Only an audited profile version and an opaque operator-approved generation."""
 
     backend: str = Field(strict=True, pattern=r"^[a-z][a-z0-9_]{0,31}$")
+    profile_version: ProfileVersion
     resource_id: str = Field(strict=True, pattern=r"^resource_[0-9a-f]{32}$")
     generation: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
 
     @model_validator(mode="after")
-    def registered(self) -> "ManagedFileMetadata":
+    def registered(self) -> "ManagedFileReference":
         from schemii.common.backends.registry import managed_file_versions
 
         if (self.backend, self.profile_version) not in managed_file_versions():
             raise ValueError("Unsupported managed file profile")
         return self
+
+
+class ManagedFileMetadata(ManagedFileReference, ManagedMetadata):
+    """Only the provider supplies the public label for a registered generation."""
 
 
 class ManagedFileProfile(ManagedFileMetadata, ManagedProfile):

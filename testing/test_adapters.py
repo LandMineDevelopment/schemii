@@ -84,13 +84,13 @@ def fixtures(admin, state):
 
     writer, reader = Path("/run/logins").read_text().splitlines()
     check_demo(state, writer)
-    yield ("postgresql", "public", server("reader", reader), server("writer", writer),
+    yield ("postgresql", "public", "server", server("reader", reader), server("writer", writer),
            SERVER, SERVER, add_column, 4)
     snapshot = register("/admin/schemii-snapshots", "snapshots", "snapshotId", "generation")
     copy = register("/admin/schemii-working-copies", "workingCopies", "writableId")
     sql = "CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL, memo TEXT)"
     edit = DefinitionEdit(kind="table", name="notes", sql=sql)
-    yield ("sqlite", "main", snapshot, copy, SNAPSHOT, WORKING, lambda _: (edit,), 2)
+    yield ("sqlite", "main", "read_only", snapshot, copy, SNAPSHOT, WORKING, lambda _: (edit,), 2)
 
 
 @contextmanager
@@ -112,7 +112,7 @@ class BeforeDelivery(ReadCancellation):
         self.releases += 1
 
 
-def exercise(state, admin, user, timings, engine, namespace, reader, writer, reads, writes, edit, slots):
+def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader, writer, reads, writes, edit, slots):
     @contextmanager
     def case(name, op=None, policy=reads, *, product=False):
         assert name not in timings
@@ -135,6 +135,15 @@ def exercise(state, admin, user, timings, engine, namespace, reader, writer, rea
     actor = api(admin, "POST", "/admin/accounts", dict(**login, display_name="Author", **full), 201)["id"]
     account = "/admin/accounts/" + actor
     probe = "/connections/" + reader["id"] + "/test"
+    diagrams = "/schemii/snapshot-workspaces"
+
+    def discover(*granted):
+        result = api(user, "GET", "/connections/discovery?product=schemii")
+        assert result["actorId"] == actor
+        choices = result["connections"]
+        assert sorted(c["profile"]["id"] for c in choices) == sorted(p["id"] for p in granted)
+        return {c["profile"]["id"]: c for c in choices}
+
     with case("wrong-password"):
         api(user, "POST", "/auth/login", dict(login, password=token_urlsafe()), 401)
         assert not user.cookies.get(COOKIE)
@@ -174,9 +183,34 @@ def exercise(state, admin, user, timings, engine, namespace, reader, writer, rea
     with case("closed-session"), raises(TargetChangedError):
         db.execute((SELECT,))
 
-    with case("schema-identity"), session(Op.INSPECT_CATALOG) as db:
-        schema = db.inspect_catalog()
+    with case("schema-identity"):
+        with session(Op.INSPECT_CATALOG) as db:
+            schema = db.inspect_catalog()
         assert schema.identity == binding.identity and schema.namespace == namespace
+        choice = discover(reader, writer)[reader["id"]]
+        assert choice["available"] and "inspect_catalog" in choice["actions"]
+        assert choice["mode"] == reader_mode and choice["database"] == schema.database
+        request = dict(connectionId=reader["id"], expectedConnectionRevision=reader["revision"],
+                       generation=choice["generation"])
+        if reader_mode == "server":
+            assert choice["namespace"] is None and choice["generation"] is None
+            api(user, "POST", diagrams, request, 422)
+            revoked = []
+        else:
+            assert choice["namespace"] == namespace and choice["generation"] == str(reader["generation"])
+            opened = api(user, "POST", diagrams, request)
+            saved = opened["workspace"]
+            assert saved["connectionId"] == reader["id"] and saved["connectionRevision"] == reader["revision"]
+            assert saved["namespace"] == namespace and saved["database"] == choice["database"]
+            assert saved["mode"] == reader_mode and saved["generation"] == choice["generation"]
+            assert saved["fingerprint"] == opened["catalog"]["fingerprint"] == schema.fingerprint
+            path = diagrams + "/" + saved["id"]
+            layout = dict(expectedRevision=1, tables=[dict(name="notes", x=42, y=-8)])
+            moved = api(user, "PUT", path + "/layout", layout)
+            assert moved["catalog"] == opened["catalog"]
+            assert moved["tables"] == layout["tables"] and moved["workspace"]["revision"] == 2
+            assert api(user, "POST", diagrams, request) == moved
+            revoked = [dict(id=saved["id"], revision=2, access="revoked")]
     with case("columns"):
         notes = next(t for t in schema.tables if t.name == "notes")
         assert [(c.name, c.family, c.nullable) for c in notes.columns] == [
@@ -291,9 +325,16 @@ def exercise(state, admin, user, timings, engine, namespace, reader, writer, rea
         api(admin, "PATCH", account, access(writer))
     with case("reduction"):
         api(user, "POST", probe, status=404)
+        discover(writer)
+        assert api(user, "GET", diagrams + "?savedOnly=true")["workspaces"] == revoked
+        if reader_mode != "server":
+            api(user, "GET", path, status=404)
     with case("restoration"):
         api(admin, "PATCH", account, full)
         assert api(user, "POST", probe)["ok"]
+        assert discover(reader, writer)[reader["id"]] == choice
+        if reader_mode != "server":
+            assert api(user, "GET", path) == moved
     with case("logout"):
         api(user, "POST", "/auth/logout")
         assert state.auth.authorize_session(token) is None

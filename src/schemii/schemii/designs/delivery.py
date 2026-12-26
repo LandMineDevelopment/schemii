@@ -41,6 +41,7 @@ from schemii.schemii.workspaces.snapshot_design import SnapshotDesignState
 from schemii.schemii.workspaces.snapshot_models import (
     SnapshotWorkspace,
     SnapshotWorkspaceSummary,
+    supports_snapshot_design,
     valid_diagram_binding,
 )
 from schemii.schemii.workspaces.snapshot_service import (
@@ -200,6 +201,12 @@ class RevisionGuard:
         ):
             raise WorkspaceNotFoundError("Snapshot workspace was not found")
         self.budget.check()
+        if not supports_snapshot_design(saved.binding):
+            raise ApiProblem(
+                422,
+                "unsupported_definition",
+                "This diagram does not support offline designs.",
+            )
         if revision is not None and revision != saved.revision:
             raise WorkspaceConflictError(saved.revision)
         if fingerprint is not None and saved.fingerprint != fingerprint:

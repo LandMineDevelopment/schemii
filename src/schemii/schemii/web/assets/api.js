@@ -1,4 +1,5 @@
 import { ApiError, DEFAULT_REQUEST_TIMEOUT_MS, requestJson } from "#common/http.js";
+import { validDiagramProfile } from "./workspace-state.js";
 
 const API_ROOT = "/api/v1";
 const SNAPSHOT_ROOT = `${API_ROOT}/schemii/snapshot-workspaces`;
@@ -128,19 +129,24 @@ export async function discoverConnections(options) {
   const { actorId, connections } = await requestJson(`${API_ROOT}/connections/discovery?product=schemii`, options);
   const servers = [], diagrams = [], working = [];
   for (const { profile, database, namespace, mode, available, actions, generation, canReview, canCheckOutcome } of connections) {
-    if (!database || (profile.database && profile.database !== database) || !Array.isArray(actions)) continue;
+    if (typeof profile?.id !== "string" || !database || !Array.isArray(actions)) continue;
+    const { id, name, revision, backend } = profile;
     const permits = action => available === true && actions.includes(action);
-    if (mode === "server" && profile.backend === "postgresql") {
+    if (mode === "server" && backend === "postgresql" && id.startsWith("pg_") && profile.database === database) {
       servers.push({ ...publicConnection(profile), canTest: permits("test_connection"),
         canInspect: permits("inspect_catalog") && permits("list_namespaces") });
       continue;
     }
-    if (profile.backend !== "sqlite" || namespace !== "main") continue;
-    const { id, name, revision } = profile;
-    const file = { id, name, revision, database, namespace, mode, generation };
-    if (permits("inspect_catalog")) diagrams.push({ ...file, canReview: canReview === true,
-      canQuery: permits("console_read"), canBrowse: permits("browse_rows"), canExport: permits("csv_export") });
-    if (mode === "read_write" && generation === null && actorId) {
+    const file = { id, name, revision, backend, database, namespace, mode, generation };
+    if (!validDiagramProfile(file)) continue;
+    // Legacy profiles carry the stable database under their original wire names.
+    if ([profile.database, profile.snapshotId, profile.writableId, profile.resourceId]
+      .some(reference => reference !== undefined && reference !== database)) continue;
+    const writable = mode === "read_write";
+    if (permits("inspect_catalog")) diagrams.push({ ...file, canReview: writable && canReview === true,
+      canQuery: !writable && permits("console_read"), canBrowse: !writable && permits("browse_rows"),
+      canExport: !writable && permits("csv_export") });
+    if (writable && typeof actorId === "string" && actorId) {
       const canBrowse = permits("inspect_catalog") && permits("browse_rows");
       if (canBrowse || canCheckOutcome === true) working.push({ ...file, actorId, canBrowse,
         allowRowUpdates: canBrowse && permits("update_row"), canCheckOutcome: canCheckOutcome === true });

@@ -121,33 +121,50 @@ export function sourceLabels(items) {
 const revision = value => Number.isSafeInteger(value) && value > 0;
 const identifier = value => typeof value === "string" && /^[a-zA-Z0-9_-]+$/.test(value);
 
-function validSource({ mode, generation }) {
-  if (mode === "read_write") return generation === null;
-  return mode === "read_only" && typeof generation === "string"
+function validSource(id, { backend, database, namespace, mode, generation }) {
+  if (!identifier(id) || !identifier(database) || !identifier(backend)
+      || typeof namespace !== "string" || !namespace || namespace.includes("\0")) return false;
+  if (mode === "read_write") {
+    return id.startsWith("work_") && generation === null && backend === "sqlite" && namespace === "main";
+  }
+  return mode === "read_only" && (id.startsWith("file_") || id.startsWith("sqlite_") && backend === "sqlite")
+    && typeof generation === "string"
     && /^[1-9]\d{0,18}$/.test(generation) && BigInt(generation) < 2n ** 63n;
+}
+
+export function validDiagramProfile(profile) {
+  return revision(profile?.revision) && validSource(profile.id, profile);
+}
+
+function sameSource(left, right) {
+  return left.backend === right.backend && left.database === right.database && left.namespace === right.namespace
+    && left.mode === right.mode && left.generation === right.generation;
 }
 
 export function grantedDiagram(workspace) {
   return workspace?.access === "granted" && identifier(workspace.id) && revision(workspace.revision)
-    && identifier(workspace.connectionId) && revision(workspace.connectionRevision)
-    && validSource(workspace) && typeof workspace.fingerprint === "string" && workspace.fingerprint.length > 0;
+    && revision(workspace.connectionRevision) && validSource(workspace.connectionId, workspace)
+    && typeof workspace.fingerprint === "string" && workspace.fingerprint.length > 0;
 }
 
 export function matchesDiagram(saved, selected) {
   return grantedDiagram(saved) && saved.id === selected.id && saved.fingerprint === selected.fingerprint
     && saved.connectionId === selected.connectionId && saved.connectionRevision === selected.connectionRevision
-    && saved.mode === selected.mode && saved.generation === selected.generation;
+    && sameSource(saved, selected);
 }
 
 export function validDiagram(view) {
-  return grantedDiagram(view?.workspace) && view.catalog?.version === 1 && view.catalog.namespace === "main"
-    && view.catalog.fingerprint === view.workspace.fingerprint && Array.isArray(view.catalog.objects)
+  if (!grantedDiagram(view?.workspace) || typeof view.canDesign !== "boolean") return false;
+  const { workspace, catalog } = view;
+  return catalog?.version === 1 && catalog.namespace === workspace.namespace && catalog.fingerprint === workspace.fingerprint
+    && Array.isArray(catalog.objects) && catalog.objects.every(object => object?.namespace === workspace.namespace)
+    && Array.isArray(catalog.relationships) && catalog.relationships.every(key =>
+      key?.sourceNamespace === workspace.namespace && key.targetNamespace === workspace.namespace)
     && Array.isArray(view.tables);
 }
 
 export function diagramInventory(index) {
-  const profiles = index.profiles.filter(profile =>
-    identifier(profile.id) && revision(profile.revision) && validSource(profile));
+  const profiles = index.profiles.filter(validDiagramProfile);
   const workspaces = [];
   for (const workspace of index.workspaces) {
     if (grantedDiagram(workspace)) workspaces.push(workspace);
@@ -160,6 +177,6 @@ export function diagramInventory(index) {
 }
 
 export function linkedProfile(index, saved) {
-  return index.profiles.find(profile => profile.id === saved.connectionId && profile.mode === saved.mode
-    && profile.revision === saved.connectionRevision && profile.generation === saved.generation);
+  return index.profiles.find(profile => profile.id === saved.connectionId
+    && profile.revision === saved.connectionRevision && sameSource(profile, saved));
 }

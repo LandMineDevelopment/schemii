@@ -9,15 +9,22 @@ from threading import RLock
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from pydantic import ValidationError
+
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
-from schemii.common.backends.files import SnapshotReadError
+from schemii.common.backends.files import FileRegistration, SnapshotReadError
 from schemii.common.backends.registry import BackendRegistry
 
 from .models import (
     SCHEMII_CONNECTION_OWNER_ID,
+    ManagedFileMetadata,
+    ManagedFileProfile,
+    ManagedFileReference,
     ManagedMetadata,
     ManagedProfile,
+    ManagedSnapshotMetadata,
+    ManagedWorkingMetadata,
 )
 from .store import (
     ConnectionConflictError,
@@ -108,12 +115,15 @@ class ManagedFileService:
             self.require_admin(actor_id)
             budget.check()
             profile = self.repository.resolve_file(connection_id)
-            if not isinstance(profile, self.profile_type) or (
-                self.backend is not None and profile.backend != self.backend
+            if (
+                not isinstance(profile, self.profile_type)
+                or profile.id != connection_id
+                or profile.owner_id != SCHEMII_CONNECTION_OWNER_ID
+                or (self.backend is not None and profile.backend != self.backend)
             ):
                 raise ConnectionNotFoundError("Managed file was not found")
             budget.check()
-            if profile.revision != expected_revision:
+            if type(expected_revision) is not int or profile.revision != expected_revision:
                 raise ConnectionConflictError(profile.revision)
             self.require_unused(SCHEMII_CONNECTION_OWNER_ID, connection_id)
             budget.check()
@@ -140,15 +150,40 @@ class ManagedFileService:
     ) -> ManagedProfile:
         budget = ReadBudget.start(deadline, cancel)
         self.require_admin(actor_id)
+        budget.check()
+        if self.profile_type is ManagedFileProfile:
+            try:
+                ManagedFileReference.model_validate(dict(
+                    backend=self.backend, profile_version=1, resource_id=resource, generation=generation,
+                ))
+            except ValidationError:
+                raise BackendUnavailableError() from None
         files = self.backends.files(self.profile_type, backend=self.backend)
         result = files.register(actor_id, resource, budget, generation=generation)
-        metadata = result.metadata
-        if not isinstance(metadata, ManagedMetadata) or not issubclass(self.profile_type, type(metadata)):
+        budget.check()
+        if type(result) is not FileRegistration or not isinstance(result.metadata, ManagedMetadata):
             raise BackendUnavailableError()
-        if not self.backends.registered(
-            metadata.backend, self.profile_type, metadata.profile_version,
-        ) or (
-            self.backend is not None and metadata.backend != self.backend
+        try:
+            metadata = type(result.metadata).model_validate(vars(result.metadata), strict=True)
+        except ValidationError:
+            raise BackendUnavailableError() from None
+        if type(metadata) is ManagedFileMetadata:
+            returned = metadata.resource_id
+        elif type(metadata) is ManagedSnapshotMetadata:
+            returned = metadata.snapshot_id
+        elif type(metadata) is ManagedWorkingMetadata:
+            returned = metadata.writable_id
+        else:
+            raise BackendUnavailableError()
+        if (
+            not issubclass(self.profile_type, type(metadata))
+            or returned != resource
+            or getattr(metadata, "generation", None) != generation
+            or (generation is not None and type(generation) is not int)
+            or (self.backend is not None and metadata.backend != self.backend)
+            or (result.sha256 is not None) != isinstance(metadata, ManagedSnapshotMetadata)
+            or not self.backends.registered(metadata.backend, self.profile_type, metadata.profile_version)
+            or self.backends.files(self.profile_type, backend=metadata.backend) is not files
         ):
             raise BackendUnavailableError()
         with self._writer(actor_id, budget) as authorize:

@@ -91,7 +91,7 @@ Permissions split across roles or between role and direct grants do not combine.
 
 ## Open a diagram and read rows
 
-In Schemii, open **Workspaces** → **SQLite diagrams**. If that option or the
+In Schemii, open **Workspaces** → **File diagrams**. If that option or the
 profile is missing, ask the administrator to check the generation's availability
 and both permissions. Under **Available profiles**, check the generation and
 choose **Inspect** to read the `main` schema and create or reuse your diagram.
