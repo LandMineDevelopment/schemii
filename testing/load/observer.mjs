@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { processIdentity, cgroupIdentity, readPrivateJSON, writePrivateJSON } from './runtime.mjs';
 import { credentials } from '../harness/store.mjs';
 import { HTTPClient } from './http.mjs';
+import { parseOptions } from './plan.mjs';
 
 const finite = value => Number.isFinite(value) && value >= 0;
 const failure = error => ['ENOENT', 'ESRCH'].includes(error.code) || error.message === 'process_exited' ? 'process_exited' :
@@ -96,14 +97,16 @@ export function combineObservation(receipt, containers, internal, { previous = n
       ingressConnections: 'not_sampled', databaseActivity: 'not_sampled', eventLoopLagMs: 'not_sampled' },
     containers, internal: internal || { status: 'unavailable' } };
   if (app?.status !== 'available') return output;
-  if (finite(app.memoryLimitBytes) && app.memoryLimitBytes > 0 && app.memoryCurrentBytes >= app.memoryLimitBytes * 0.85) {
-    output.status = 'unavailable'; output.reason = 'cgroup_memory_guard';
-    return output; // Existing publicObservation rejects this sample and stops arrivals.
+  const limited = finite(app.memoryLimitBytes) && app.memoryLimitBytes > 0;
+  if (limited && app.memoryCurrentBytes >= app.memoryLimitBytes * 0.85)
+    return { ...output, status: 'unavailable', reason: 'cgroup_memory_guard' };
+  // Keep a gauge absent unless all its contributors were actually observed.
+  function gauge(key, ...values) {
+    if (values.every(finite)) output[key] = values.reduce((sum, value) => sum + value, 0);
   }
   output.appRssBytes = app.rssBytes;
-  for (const metric of ['threads', 'fds'])
-    if (app.processes.every(process => finite(process[metric]))) output[metric] = app.processes.reduce((total, process) => total + process[metric], 0);
-  if (finite(app.memoryLimitBytes) && app.memoryLimitBytes > 0) output.appMemoryLimitBytes = app.memoryLimitBytes;
+  for (const key of ['threads', 'fds']) gauge(key, ...app.processes.map(process => process[key]));
+  if (limited) output.appMemoryLimitBytes = app.memoryLimitBytes;
   const before = previous?.containers?.schemii;
   const elapsed = app.cpuObservedMonotonicMs - before?.cpuObservedMonotonicMs;
   if (before?.status === 'available' && elapsed > 0 && app.cpuUsageUsec >= before.cpuUsageUsec)
@@ -118,27 +121,17 @@ export function combineObservation(receipt, containers, internal, { previous = n
   output.qualification.internalStatus = 'available';
   if (app.processes.length === 1) output.apiProcesses = 1;
   output.qualification.apiProcessScope = app.processes.length === 1 ? 'single_cgroup_process_matches_endpoint' : 'worker_count_unverified';
-  const source = internal.sources?.source;
-  if (source?.status === 'available') {
-    const lanes = ['ordinary', 'monitoring', 'control'].map(key => source.counts?.[key]);
-    if (lanes.every(lane => finite(lane?.connections))) output.sourceConnections = lanes.reduce((total, lane) => total + lane.connections, 0);
-    const ordinary = lanes[0];
-    if (finite(ordinary?.ordinaryPermits)) output.ordinaryPermits = ordinary.ordinaryPermits;
-    if (finite(ordinary?.retainedPermits)) output.retainedPermits = ordinary.retainedPermits;
-  }
-  const managed = internal.sources?.console, raw = internal.sources?.raw;
-  if (managed?.status === 'available' && raw?.status === 'available' &&
-      raw.counts?.registryStatus === 'available' &&
-      finite(managed.counts?.readSessionHandles) && finite(managed.counts?.manualTransactionHandles) && finite(raw.counts?.registeredSessions)) {
-    output.retainedSessions = managed.counts.readSessionHandles + managed.counts.manualTransactionHandles + raw.counts.registeredSessions;
+  const counts = key => internal.sources?.[key]?.status === 'available' ? internal.sources[key].counts : null;
+  const source = counts('source'), managed = counts('console'), raw = counts('raw'), metadata = counts('metadata');
+  gauge('sourceConnections', ...['ordinary', 'monitoring', 'control'].map(key => source?.[key]?.connections));
+  for (const key of ['ordinaryPermits', 'retainedPermits']) gauge(key, source?.ordinary?.[key]);
+  if (raw?.registryStatus === 'available')
+    gauge('retainedSessions', managed?.readSessionHandles, managed?.manualTransactionHandles, raw.registeredSessions);
+  if ('retainedSessions' in output)
     output.qualification.retainedSessionsScope = 'registered_managed_read_manual_transaction_and_raw_handles';
-  }
-  if (managed?.status === 'available' && finite(managed.counts?.nativeCursors)) output.openCursors = managed.counts.nativeCursors;
-  const metadata = internal.sources?.metadata;
-  if (metadata?.status === 'available') {
-    if (finite(metadata.counts?.active)) output.metadataActive = metadata.counts.active;
-    if (finite(metadata.counts?.rejected)) output.metadataRejected = metadata.counts.rejected;
-  }
+  gauge('openCursors', managed?.nativeCursors);
+  gauge('metadataActive', metadata?.active);
+  gauge('metadataRejected', metadata?.rejected);
   return output;
 }
 export async function collect(receipt, { internal = null, previous = null, procRoot = '/proc', cgroupRoot = '/sys/fs/cgroup', now = Date.now() } = {}) {
@@ -149,13 +142,7 @@ export async function collect(receipt, { internal = null, previous = null, procR
 }
 export function parseObserver(args) {
   if (args.length === 2 && args[0] === '--recover') return { recover: resolve(args[1]) };
-  const allowed = new Set(['runtime-receipt', 'output', 'credentials-file', 'account', 'seconds']);
-  const options = {};
-  for (let index = 0; index < args.length; index += 2) {
-    const name = args[index]?.slice(2);
-    if (!args[index]?.startsWith('--') || !allowed.has(name) || options[name] || !args[index + 1] || args[index + 1].startsWith('--')) throw new Error('invalid_observer_option');
-    options[name] = args[index + 1];
-  }
+  const options = parseOptions(args, ['runtime-receipt', 'output', 'credentials-file', 'account', 'seconds'], 'invalid_observer_option');
   if (!options['runtime-receipt'] || !options.output || (!!options.account !== !!options['credentials-file'])) throw new Error('observer_paths_and_optional_admin_pair_required');
   const seconds = Number(options.seconds || 10800);
   if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 10800) throw new Error('observer_duration_limit');
@@ -188,10 +175,8 @@ export async function observe(options, { signal, clientFactory = args => new HTT
     }
     while (!signal?.aborted && performance.now() - started < options.seconds * 1000) {
       let internal;
-      if (client) {
-        try { internal = await client.json('GET', '/api/v1/admin/runtime-observation'); }
-        catch { internal = { status: 'unavailable', reason: 'admin_snapshot_request_failed' }; }
-      }
+      try { internal = await client?.json('GET', '/api/v1/admin/runtime-observation'); }
+      catch { internal = { status: 'unavailable', reason: 'admin_snapshot_request_failed' }; }
       const current = await collector(receipt, { previous, internal });
       // Unknown counters stay absent. This log keeps qualifications stripped by public reports.
       const line = `${JSON.stringify(current)}\n`;
@@ -209,17 +194,14 @@ export async function observe(options, { signal, clientFactory = args => new HTT
       throw error;
     }
   } finally {
-    let cleanupFailure;
+    let status = 'stopped';
     try {
       await client?.logout();
       await unlink(`${options.output}.session-private.json`).catch(error => { if (error.code !== 'ENOENT') throw error; });
-    } catch (error) { cleanupFailure = error; }
-    finally {
-      client?.close();
-      await writePrivateJSON(`${options.output}.owner.json`, { ...owner, stoppedAt: new Date().toISOString(),
-        status: cleanupFailure ? 'authentication_cleanup_pending' : 'stopped' });
-    }
-    if (cleanupFailure) throw new Error('observer_authentication_cleanup_pending');
+    } catch { status = 'authentication_cleanup_pending'; }
+    client?.close();
+    await writePrivateJSON(`${options.output}.owner.json`, { ...owner, stoppedAt: new Date().toISOString(), status });
+    if (status !== 'stopped') throw new Error('observer_authentication_cleanup_pending');
   }
 }
 export async function recoverObserver(output, { processReader = processIdentity, clientFactory = args => new HTTPClient(args) } = {}) {
@@ -231,7 +213,7 @@ export async function recoverObserver(output, { processReader = processIdentity,
   if (owner.bootId === bootId) {
     try {
       if ((await processReader(owner.pid)).birthTick === owner.birthTick) throw new Error('observer_still_live');
-    } catch (error) { if (!['ENOENT', 'ESRCH'].includes(error.code) && error.message !== 'process_exited') throw error; }
+    } catch (error) { if (failure(error) !== 'process_exited') throw error; }
   }
   let session;
   try { session = await readPrivateJSON(`${output}.session-private.json`); }

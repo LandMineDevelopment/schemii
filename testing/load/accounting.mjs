@@ -15,15 +15,12 @@ export class Accounting {
     if (!this.active) throw new Error('http_without_send');
     this.active--;
     this.codes[status] = (this.codes[status] || 0) + 1;
+    const rejected = REJECTIONS.has(status);
+    if (status && !rejected) this.http.admitted++;
     if (!status || !complete) this.http.incomplete++;
-    else if (REJECTIONS.has(status)) this.http.rejected++;
-    else if (status < 200 || status >= 300) this.http.failed++;
-    else {
-      this.http.admitted++;
-      this.http[valid ? 'completed' : 'failed']++;
-    }
-    if (status && (status < 200 || status >= 300) && !REJECTIONS.has(status)) this.http.admitted++;
-    if (status >= 200 && status < 300 && !complete) this.http.admitted++;
+    else if (rejected) this.http.rejected++;
+    else if (status < 200 || status >= 300 || !valid) this.http.failed++;
+    else this.http.completed++;
     if (failure) this.failureCodes[failure] = (this.failureCodes[failure] || 0) + 1;
     for (const key of Object.keys(this.latencies)) if (Number.isFinite(timing[key])) this.latencies[key].push(timing[key]);
   }

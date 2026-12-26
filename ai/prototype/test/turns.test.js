@@ -1,28 +1,30 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { EventEmitter } from 'node:events';
+import { setImmediate as tick } from 'node:timers/promises';
 import { TurnService, supportedModels } from '../turns.js';
 import { TurnError } from '../runtime.js';
-import { accessToken, ambientKey, sidecar, stalledFetch, textResponse } from './fixtures.js';
+import { ambientKey, assertFields, assertRevocation, codexCredential,
+  rotatedToken, sidecar, stalled, textResponse } from './fixtures.js';
 
+const identity = { owner: 'alice', credentialId: 'personal' };
 const context = { messages: [{ role: 'user', content: 'Hello', timestamp: 0 }], tools: [] };
-const input = (extra = {}) => ({ owner: 'alice', turnId: 'turn1', credentialId: 'personal',
+const input = (extra = {}) => ({ ...identity, turnId: 'turn1',
   providerId: 'openai', modelId: 'gpt-4o-mini', generation: 1,
   credential: { type: 'api_key', key: 'fake-private-key' }, context, ...extra });
-const zen = (key = 'owner-zen-key') => ({
-  providerId: 'opencode', modelId: 'big-pickle', credential: { type: 'api_key', key },
-});
+const zen = (key = 'owner-zen-key') => ({ providerId: 'opencode', modelId: 'big-pickle',
+  credential: { type: 'api_key', key } });
+const openai = runner => new TurnService({ runner, providerIds: ['openai'] });
 
-async function runTurn(service, extra, events = []) {
+async function runTurn(service = new TurnService(), extra, events = []) {
   await service.run(input(extra), { emit: event => events.push(event) });
   return events.at(-1);
 }
 
 test('turn service streams real SDK text and forgets credentials after private terminal', async t => {
-  const service = new TurnService({ providerIds: ['openai'] });
+  const service = openai();
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    const request = new Request(url, options);
-    assert.equal(request.headers.get('authorization'), 'Bearer fake-private-key');
+    assert.equal(new Request(url, options).headers.get('authorization'), 'Bearer fake-private-key');
     return textResponse('Hello user');
   });
   const events = [];
@@ -35,8 +37,8 @@ test('turn service streams real SDK text and forgets credentials after private t
 });
 
 test('same identity rejects overlap; owner-scoped cancel aborts actual SDK HTTP', async t => {
-  const service = new TurnService({ providerIds: ['openai'] });
-  const { started } = stalledFetch(t, new Error('fake-private-failure'));
+  const service = openai();
+  const { started } = stalled({ mockFetch: t.mock, error: new Error('fake-private-failure') });
   const running = runTurn(service);
   await started;
   await assert.rejects(runTurn(service, { turnId: 'other' }), { code: 'busy',
@@ -50,31 +52,19 @@ test('same identity rejects overlap; owner-scoped cancel aborts actual SDK HTTP'
 });
 
 test('credential removal aborts only the matching identity and revoked generation', async () => {
-  const entered = Promise.withResolvers();
-  const runner = { async run({ signal }) {
-    entered.resolve(signal);
-    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
-    throw new Error('private');
-  } };
-  const service = new TurnService({ runner, providerIds: ['openai'] });
+  const runner = stalled({ error: new Error('private') });
+  const service = openai(runner);
   const running = runTurn(service, { generation: 5 });
-  const signal = await entered.promise;
+  const signal = await runner.started;
   service.remove({ owner: 'bob', credentialId: 'personal', generation: 5 });
-  service.remove({ owner: 'alice', credentialId: 'personal', generation: 2 });
-  assert.equal(signal.aborted, false);
-  service.remove({ owner: 'alice', credentialId: 'personal', generation: 5 });
-  assert.equal(signal.aborted, true);
-  const terminal = await running;
-  assert.equal(terminal.code, 'cancelled');
-  assert.equal(await service.vault.read('alice', 'personal', 'openai'), undefined);
+  await assertRevocation(service, running, signal, 5);
   assert.throws(() => service.cancel({ owner: 'alice', turnId: 'turn1' }), { code: 'not_found' });
 });
 
 test('credential removal requires an explicit valid generation', () => {
   const service = new TurnService();
   for (const generation of [undefined, null, true, '1', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
-    assert.throws(() => service.remove({ owner: 'alice', credentialId: 'personal', generation }),
-      { code: 'invalid_request' });
+    assert.throws(() => service.remove({ ...identity, generation }), { code: 'invalid_request' });
   }
 });
 
@@ -90,7 +80,7 @@ for (const operation of ['turn', 'refresh']) {
       : runTurn(service, { generation, owner });
     // Both paths register the identity synchronously, then await the vault write.
     const stale = request(2);
-    const revoked = { owner: 'alice', credentialId: 'personal', generation: 2 };
+    const revoked = { ...identity, generation: 2 };
     service.remove(revoked);
     const result = await stale;
     assert.equal(dispatches, 0);
@@ -111,10 +101,7 @@ for (const operation of ['turn', 'refresh']) {
 
 test('runtime capacity descriptor reaches the private terminal without query context', async () => {
   const limit = { name: 'maximum_concurrent_turns_per_user', configured: 2, observed: 2 };
-  const service = new TurnService({ providerIds: ['openai'], runner: {
-    async run() { throw new TurnError('busy', limit); },
-  } });
-  const terminal = await runTurn(service);
+  const terminal = await runTurn(openai({ async run() { throw new TurnError('busy', limit); } }));
   assert.equal(terminal.code, 'busy');
   assert.deepEqual(terminal.limit, limit);
   assert.equal(JSON.stringify(terminal.limit).includes('Hello'), false);
@@ -122,43 +109,33 @@ test('runtime capacity descriptor reaches the private terminal without query con
 
 test('actual Codex OAuth refresh survives inference error in private terminal only', async t => {
   const modelId = supportedModels().models.find(model => model.providerId === 'openai-codex').id;
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    if (String(url) === 'https://auth.openai.com/oauth/token') {
-      return Response.json({ access_token: accessToken('alice'), refresh_token: 'rotated-secret', expires_in: 3600 });
-    }
-    return new Response('private-provider-diagnostic', { status: 400 });
-  });
-  const terminal = await runTurn(new TurnService(), {
-    providerId: 'openai-codex', modelId,
-    credential: { type: 'oauth', access: 'expired', refresh: 'old-secret', expires: 0 },
-  });
+  t.mock.method(globalThis, 'fetch', async url => String(url) === 'https://auth.openai.com/oauth/token'
+    ? rotatedToken('alice', 'rotated-secret') : new Response('private-provider-diagnostic', { status: 400 }));
+  const credential = codexCredential('expired', 'old-secret', 0);
+  const terminal = await runTurn(new TurnService(), { providerId: 'openai-codex', modelId, credential });
   assert.equal(terminal.type, 'error');
   assert.equal(terminal.credential.refresh, 'rotated-secret');
   assert.doesNotMatch(terminal.message, /private|secret/);
 });
 
 test('model discovery exposes only supported model metadata without auth', () => {
-  const result = supportedModels();
-  for (const id of ['openai-codex', 'openai', 'opencode']) {
-    assert.ok(result.models.some(model => model.providerId === id), id);
-  }
-  assert.ok(result.models.every(model => Object.keys(model).sort().join(',') === 'contextWindow,id,maxOutputTokens,name,providerId,reasoningLevels'));
+  const { models } = supportedModels();
+  for (const id of ['openai-codex', 'openai', 'opencode']) assert.ok(models.some(m => m.providerId === id), id);
+  const keys = 'contextWindow,id,maxOutputTokens,name,providerId,reasoningLevels';
+  assert.ok(models.every(model => Object.keys(model).sort().join(',') === keys));
 });
 
 test('default production service supports OpenAI API keys', async t => {
   t.mock.method(globalThis, 'fetch', async () => textResponse('API-key answer'));
-  const terminal = await runTurn(new TurnService());
-  assert.equal(terminal.type, 'result');
-  assert.equal(terminal.text, 'API-key answer');
+  assertFields(await runTurn(), { type: 'result', text: 'API-key answer' });
 });
 
 function zenResponse(delta, finishReason) {
-  const chunks = [
-    { id: 'chat', choices: [{ index: 0, delta, finish_reason: null }] },
-    { id: 'chat', choices: [{ index: 0, delta: {}, finish_reason: finishReason }] },
-  ];
-  const data = chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('');
-  return new Response(data + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+  const chunk = (delta, finish_reason) => ({ id: 'chat', choices: [{ index: 0, delta, finish_reason }] });
+  const data = [chunk(delta, null), chunk({}, finishReason)].map(value => JSON.stringify(value));
+  return new Response(`data: ${data.join('\n\ndata: ')}\n\ndata: [DONE]\n\n`, {
+    headers: { 'content-type': 'text/event-stream' },
+  });
 }
 
 test('Zen actual SDK accepts ordinary JSON Schema defs and oneOf without TypeBox symbols', async t => {
@@ -190,16 +167,13 @@ test('Zen uses the supplied instance key through the actual SDK without ambient 
     assert.equal(request.headers.get('authorization'), 'Bearer instance-zen-key');
     return zenResponse({ role: 'assistant', content: 'Zen answer' }, 'stop');
   });
-  const terminal = await runTurn(new TurnService(), zen('instance-zen-key'));
-  assert.equal(terminal.type, 'result');
-  assert.equal(terminal.text, 'Zen answer');
+  assertFields(await runTurn(new TurnService(), zen('instance-zen-key')), { type: 'result', text: 'Zen answer' });
 });
 
 test('turn request limits validate and context overflow is a safe terminal', async () => {
-  const service = new TurnService({ providerIds: ['openai'] });
+  const service = openai();
   await assert.rejects(runTurn(service, { limits: { responseBytes: 999999999 } }), { code: 'invalid_request' });
-  const terminal = await runTurn(service, { limits: { contextBytes: 1 } });
-  assert.equal(terminal.code, 'context_too_large');
+  assert.equal((await runTurn(service, { limits: { contextBytes: 1 } })).code, 'context_too_large');
 });
 
 test('broken provider stream produces a safe terminal and releases credential identity', async t => {
@@ -209,8 +183,7 @@ test('broken provider stream produces a safe terminal and releases credential id
   }), { headers: { 'content-type': 'text/event-stream' } }));
   for (const turnId of ['first', 'second']) {
     const terminal = await runTurn(service, { turnId });
-    assert.equal(terminal.type, 'error');
-    assert.equal(terminal.code, 'provider_failed');
+    assertFields(terminal, { type: 'error', code: 'provider_failed' });
     assert.doesNotMatch(terminal.message, /private-token/);
   }
 });
@@ -225,8 +198,7 @@ test('provider HTTP limits and account failures have useful fixed messages witho
     for (const extra of [{}, zen()]) {
       const label = `${extra.providerId ?? 'openai'} HTTP ${status}`;
       const terminal = await runTurn(new TurnService(), extra);
-      assert.equal(terminal.type, 'error', label);
-      assert.equal(terminal.code, code, label);
+      assertFields(terminal, { type: 'error', code }, label);
       assert.doesNotMatch(terminal.message, /PRIVATE|secret-diagnostic/, label);
     }
   }
@@ -235,15 +207,13 @@ test('provider HTTP limits and account failures have useful fixed messages witho
 test('private HTTP turns use authenticated NDJSON and return no credential in text events', async () => {
   const chunks = [];
   const output = new EventEmitter();
-  output.writeHead = (status, headers) => {
-    assert.equal(status, 200);
-    assert.equal(headers['Content-Type'], 'application/x-ndjson');
-  };
-  output.write = chunk => { chunks.push(chunk); return chunks.length !== 2; };
+  output.write = chunk => chunks.push(chunk) !== 2;
   const turns = { async run(_input, { emit }) {
+    assert.equal(output.status, 200);
+    assert.equal(output.headers['Content-Type'], 'application/x-ndjson');
     await emit({ type: 'text', text: 'Readable' });
     await emit({ type: 'text', text: ' answer' });
-    await new Promise(resolve => setImmediate(resolve));
+    await tick();
     assert.equal(chunks.length, 2);
     const terminal = emit({ type: 'result', text: 'Readable answer', toolCalls: [], credential: { key: 'private' } });
     await Promise.resolve();
@@ -258,22 +228,18 @@ test('private HTTP turns use authenticated NDJSON and return no credential in te
 });
 
 test('one-character NDJSON bursts preserve first text, byte budget and terminal order', async () => {
+  const chunks = [];
   const turns = { async run(_input, { emit }) {
     await emit({ type: 'text', text: '📊' });
-    assert.deepEqual(texts, ['📊']);
+    assert.deepEqual(texts(), ['📊']);
     for (let i = 0; i < 50000; i++) await emit({ type: 'text', text: 'x' });
     await emit({ type: 'result', text: '📊' + 'x'.repeat(50000), toolCalls: [] });
   } };
   const output = new EventEmitter();
-  let last;
-  const texts = [];
-  output.write = chunk => {
-    last = JSON.parse(chunk);
-    if (last.type === 'text') texts.push(last.text);
-    return true;
-  };
+  output.write = chunk => chunks.push(JSON.parse(chunk)) > 0;
+  const texts = () => chunks.filter(event => event.type === 'text').map(event => event.text);
   await sidecar({ turns })('/turns', input({ limits: { responseBytes: 65536 } }), { output });
-  assert.equal(texts.join(''), '📊' + 'x'.repeat(50000));
-  assert.ok(texts.length < 50000);
-  assert.equal(last.type, 'result');
+  assert.equal(texts().join(''), '📊' + 'x'.repeat(50000));
+  assert.ok(texts().length < 50000);
+  assert.equal(chunks.at(-1).type, 'result');
 });

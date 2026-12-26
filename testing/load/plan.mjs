@@ -4,6 +4,18 @@ export const WORKLOADS = ['cheap-read', 'catalog', 'compile', 'report-1', 'repor
 export const OBSERVATION_FIELDS = ['appRssBytes', 'appMemoryLimitBytes', 'appCpuPercent',
   'retainedSessions', 'openCursors', 'ownedBackends', 'activeJobs', 'ordinaryPermits', 'retainedPermits',
   'metadataActive', 'metadataRejected', 'sourceConnections', 'ingressConnections', 'threads', 'fds', 'eventLoopLagMs', 'apiProcesses'];
+
+export function parseOptions(args, allowed, invalid, missing = invalid) {
+  const options = {};
+  for (let i = 0; i < args.length; i++) {
+    const key = args[i]?.slice(2);
+    if (!args[i]?.startsWith('--') || !allowed.includes(key) || key in options) throw new Error(invalid);
+    if (key === 'allow-unobserved') options[key] = true;
+    else if (!args[i + 1] || args[i + 1].startsWith('--')) throw new Error(missing);
+    else options[key] = args[++i];
+  }
+  return options;
+}
 export function plan({ recipe = 'smoke', workload = 'cheap-read', rate = 100, active = 2 } = {}) {
   if (!WORKLOADS.includes(workload)) throw new Error('invalid_workload');
   if (!Number.isSafeInteger(active) || active < 1 || active > 1000) throw new Error('active_identity_limit');

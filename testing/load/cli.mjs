@@ -9,7 +9,7 @@ import { root, privateJSON, privateDir, writeJSON, credentials } from '../harnes
 import { deploymentLockPath, sourceIdentity } from '../harness/deployment.mjs';
 import { reserveAccounts, releaseAccounts, withFileLock } from '../harness/leases.mjs';
 import { cleanupFixtures } from './fixtures.mjs';
-import { plan, WORKLOADS, validatePlan } from './plan.mjs';
+import { plan, WORKLOADS, validatePlan, parseOptions } from './plan.mjs';
 import { birthTick, requireStopped } from './engine.mjs';
 import { observeChild, stopChild, createRuntime, disposeRuntime, runtimeSocket } from './children.mjs';
 import { LOCAL, PREVIEW } from './http.mjs';
@@ -23,13 +23,7 @@ export function parse(argv) {
   const [command = 'help', ...args] = argv;
   if (command === 'help' || command === '--help') return { command: 'help', options: {} };
   if (!Object.hasOwn(COMMANDS, command)) throw new Error('unknown_load_command');
-  const options = {};
-  for (let i = 0; i < args.length; i++) {
-    const key = args[i].replace(/^--/, '');
-    if (!args[i].startsWith('--') || !COMMANDS[command].includes(key) || key in options) throw new Error('invalid_load_option');
-    if (key === 'allow-unobserved') options[key] = true;
-    else { if (!args[i + 1] || args[i + 1].startsWith('--')) throw new Error('missing_load_option_value'); options[key] = args[++i]; }
-  }
+  const options = parseOptions(args, COMMANDS[command], 'invalid_load_option', 'missing_load_option_value');
   return { command, options };
 }
 export function loadPath(id) {
@@ -151,16 +145,12 @@ cleanup deletes only private receipt-owned report fixtures, revokes load session
       const run = await privateJSON(join(dir, 'manifest-private.json'));
       const launch = await privateJSON(join(dir, 'controller-launch.json'));
       if (launch.version !== 1 || launch.runId !== o.run || !['pending', 'started', 'stopped'].includes(launch.status)) throw new Error('unknown_controller_launch');
-      let controllerOwner, joinedLaunch = false;
-      try { controllerOwner = await privateJSON(join(dir, 'controller-owner.json')); }
-      catch (error) {
+      await privateJSON(join(dir, 'controller-owner.json')).then(requireStopped, error => {
         if (error.code !== 'ENOENT') throw error;
-        // Missing owner alone establishes nothing. A stopped receipt is written
-        // only after the launcher's actual ChildProcess/group has been joined.
+        // Only a joined launch can vouch for a missing owner file.
         if (launch.status !== 'stopped' || !Object.hasOwn(launch, 'owner')) throw new Error('unknown_controller_owner');
-        controllerOwner = launch.owner; joinedLaunch = true;
-      }
-      if (controllerOwner || !joinedLaunch) await requireStopped(controllerOwner);
+        if (launch.owner) return requireStopped(launch.owner);
+      });
       if (run.generatorOwner?.pending) throw new Error('unresolved_generator_launch');
       if (run.generatorOwner?.pid) await requireStopped(run.generatorOwner);
       const config = await privateJSON(join(dir, 'config-private.json'));

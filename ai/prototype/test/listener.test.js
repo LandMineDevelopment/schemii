@@ -16,14 +16,13 @@ test('Pi health requires the bearer token used by the Compose probe', async (t) 
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}/health`;
-  for (const headers of [{}, { Authorization: 'Bearer incorrect' }]) {
-    const denied = await fetch(url, { headers });
-    assert.equal(denied.status, 401);
-    assert.deepEqual(await denied.json(), { error: 'unauthorized' });
+  for (const [headers, status, body] of [
+    [{}, 401, { error: 'unauthorized' }],
+    [{ Authorization: 'Bearer incorrect' }, 401, { error: 'unauthorized' }],
+    [{ Authorization: 'Bearer synthetic-listener-secret' }, 200, { status: 'ok' }],
+  ]) {
+    const response = await fetch(url, { headers });
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), body);
   }
-  const response = await fetch(url, {
-    headers: { Authorization: 'Bearer synthetic-listener-secret' },
-  });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { status: 'ok' });
 });

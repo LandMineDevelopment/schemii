@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { open, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { Accounting, assertHealthy, verifyRecovery } from './accounting.mjs';
 import { HTTPClient } from './http.mjs';
 import { CSVOracle, NDJSONOracle, ProtocolFailure } from './protocol.mjs';
@@ -20,11 +21,12 @@ export async function requireStopped(owner) {
   if (!owner || !Number.isSafeInteger(owner.pid) || typeof owner.birthTick !== 'string') throw new Error('unknown_process_owner');
   if (await birthTick(owner.pid) === owner.birthTick) throw new Error('owned_process_still_live');
 }
-export async function observation(file) {
+export async function observation(file, stopRssRatio) {
   if (!file) return null;
-  return publicObservation(await privateJSON(file));
+  const sample = publicObservation(await privateJSON(file));
+  if (stopRssRatio !== undefined && sample.appRssBytes / sample.appMemoryLimitBytes >= stopRssRatio) throw new Error('memory_stop_threshold');
+  return sample;
 }
-const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Scheduling is based on absolute arrival deadlines, independent of response
 // completion. A late/full generator drops work rather than queueing it silently.
@@ -53,53 +55,46 @@ export async function openLoop({ rate, seconds, maxConcurrent, task, signal,
 }
 
 export async function runStreams({ spec, stage, receipt, origin, signal, onExecution = async () => {}, onFatal = () => {} }) {
+  const { workload, maxBodyBytes: maxBytes } = spec;
   const clients = receipt.accounts.slice(0, spec.activeIdentities).map(account => new HTTPClient({ origin, cookie: account.cookie,
-    timeoutMs: spec.requestDeadlineMs, maxBytes: spec.maxBodyBytes }));
+    timeoutMs: spec.requestDeadlineMs, maxBytes }));
   try {
     return await openLoop({ rate: stage.callsPerMinute, seconds: stage.seconds,
       maxConcurrent: spec.maxConcurrent, signal, task: async (index, accounting) => {
         const slot = index % clients.length, client = clients[slot], account = receipt.accounts[slot];
         client.accounting = accounting;
-        const request = streamRequest(spec.workload, account);
-        const executions = []; let recording = Promise.resolve();
-        const oracle = spec.workload === 'csv' ? new CSVOracle(account.oracles.csv, { maxBytes: spec.maxBodyBytes }) :
-          new NDJSONOracle(request.tiles, { maxBytes: spec.maxBodyBytes, onExecution: id => {
-            executions.push(id); recording = recording.then(() => onExecution(account.username, id));
-            // Observe a failed private ownership write immediately and stop
-            // offered work; still join/rethrow it at the response boundary.
+        const request = streamRequest(workload, account);
+        // Each NDJSON stream admits one execution. Journal it even if a later
+        // event in the same chunk fails, but cancel only after a valid chunk.
+        let recording, cancellation, executionId;
+        const oracle = workload === 'csv' ? new CSVOracle(account.oracles.csv, { maxBytes }) :
+          new NDJSONOracle(request.tiles, { maxBytes, onExecution: id => {
+            executionId = id;
+            recording = Promise.resolve().then(() => onExecution(account.username, id));
             void recording.catch(onFatal);
           } });
-        let stream;
-        const onRecord = async () => recording;
+        if (workload === 'cancel') {
+          const push = oracle.push.bind(oracle);
+          oracle.push = chunk => {
+            push(chunk);
+            if (recording && !cancellation) {
+              cancellation = recording.then(() => client.json('DELETE', `/api/v1/common/query-executions/${executionId}`));
+              void cancellation.catch(() => {}); // Joined below even if the response is still open.
+            }
+          };
+        }
+        let failure;
         try {
-          if (spec.workload === 'cancel') {
-            // The first execution event is captured incrementally while the
-            // response is open; control calls use the same owner's cookie.
-            let cancelSent = false;
-            const push = oracle.push.bind(oracle);
-            oracle.push = chunk => {
-              push(chunk);
-              if (executions.length && !cancelSent) {
-                cancelSent = true;
-                stream = onRecord().then(() => client.json('DELETE', `/api/v1/common/query-executions/${executions[0]}`));
-              }
-            };
-          }
-          const result = await client.request({ ...request, oracle, signal,
-            slowMs: spec.workload === 'slow-reader' ? 100 : 0,
-            disconnectAfterBytes: spec.workload === 'disconnect' ? 1024 : 0 });
+          const result = await client.request({ ...request, oracle, signal, slowMs: workload === 'slow-reader' ? 100 : 0,
+            disconnectAfterBytes: workload === 'disconnect' ? 1024 : 0 });
           if (result.status !== 200) throw new ProtocolFailure(`unexpected_http_${result.status}`);
-        } catch (error) {
-          await onRecord();
-          if (stream) await stream;
-          if (spec.workload === 'disconnect' && error.code === 'intentional_disconnect') return;
-          // An intentional cancellation may emit an error terminal; its result
-          // remains a failed/incomplete HTTP stream in the reconciled totals.
-          if (spec.workload === 'cancel' && error.code === 'stream_error' && stream) return;
-          if (!/^unexpected_http_(409|429|502|503)$/.test(error.code || '')) onFatal(error);
-          throw error;
-        } finally { await onRecord(); }
-        if (stream) await stream;
+        } catch (error) { failure = error; }
+        await (cancellation ?? recording);
+        if (!failure || (workload === 'disconnect' && failure.code === 'intentional_disconnect')) return;
+        // A cancelled journey can succeed even though HTTP counts the stream as failed.
+        if (cancellation && failure.code === 'stream_error') return;
+        if (!/^unexpected_http_(409|429|502|503)$/.test(failure.code || '')) onFatal(failure);
+        throw failure;
       } });
   } finally { for (const client of clients) client.close(); }
 }
@@ -126,7 +121,7 @@ export async function runK6({ spec, stage, receipt, dir, origin, binary, signal,
   const input = join(dir, 'k6-input-private.json'), result = join(dir, 'k6-result.json');
   const log = await open(join(dir, 'k6-private.log'), 'a', 0o600);
   const script = new URL('./exact-rate.k6.js', import.meta.url).pathname;
-  let child, done, abort;
+  let child, done, abort, stopping;
   try {
     await writeJSON(input, { workload: spec.workload, rate: stage.callsPerMinute, seconds: stage.seconds, vus: spec.maxConcurrent, origin,
       accounts: receipt.accounts.slice(0, spec.activeIdentities).map(account => ({ cookie: account.cookie, request: ordinaryRequest(spec.workload, account) })) });
@@ -134,7 +129,6 @@ export async function runK6({ spec, stage, receipt, dir, origin, binary, signal,
     child = spawn(binary, ['run', '--quiet', '--summary-mode=full', script], {
       env: { ...process.env, SCHEMII_LOAD_INPUT: input, SCHEMII_LOAD_RESULT: result }, detached: true, stdio: ['ignore', log.fd, log.fd] });
     done = observeChild(child);
-    let stopping;
     abort = () => { stopping ||= stopChild(child, done); void stopping.catch(() => {}); };
     signal.addEventListener('abort', abort, { once: true });
     if (signal.aborted) abort();
@@ -148,7 +142,7 @@ export async function runK6({ spec, stage, receipt, dir, origin, binary, signal,
     return summary;
   } finally {
     if (abort) signal.removeEventListener('abort', abort);
-    try { if (child) await stopChild(child, done); }
+    try { if (child) await (stopping ?? stopChild(child, done)); }
     finally { await log.close(); await unlink(input).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
   }
 }
@@ -168,10 +162,8 @@ export async function executePlan({ spec, receipt, dir, origin, binary, observer
   if (!before && !allowUnobserved) throw new Error('observer_required');
   let monitorError = null, timer;
   if (observerFile) timer = setInterval(async () => {
-    try {
-      const observed = await observation(observerFile);
-      if (observed.appRssBytes / observed.appMemoryLimitBytes >= spec.stopRssRatio) throw new Error('memory_stop_threshold');
-    } catch (error) { monitorError = error.message; abort(); }
+    try { await observation(observerFile, spec.stopRssRatio); }
+    catch (error) { monitorError = error.message; abort(); }
   }, 2000);
   try {
     for (const stage of spec.stages) {
