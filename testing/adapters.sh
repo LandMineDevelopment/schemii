@@ -123,12 +123,13 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/src,dst=/src,readonly" \
     --mount "type=bind,src=$ROOT_DIR/dev/demo/prepare.py,dst=/prepare.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/dev/postgres/demo-fixture.py,dst=/demo-fixture.py,readonly" \
-    --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/suite.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/bulk_cancellation.py,dst=/testing/bulk_cancellation.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \
     "$runner" timeout -k 1 17 sh -ec '
       python -c "import schemii,sys; sys.exit(not __debug__ or schemii.__file__ != \"/src/schemii/__init__.py\")"
       python -m schemii.common.sqlite.preflight snapshots >&2
       python -m schemii.common.sqlite.preflight writable >&2
-      exec python /suite.py')
+      exec python /testing/test_adapters.py')
   timeout --foreground -k 1 20 docker start -a "$suite" &
   wait "$!"
   snapshot_check_identity

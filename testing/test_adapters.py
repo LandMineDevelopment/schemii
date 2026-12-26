@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 from sqlglot import exp
 
+import bulk_cancellation as bulk
 from schemii.common.auth.service import COOKIE
 from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends import TargetOperation as Op
@@ -356,18 +357,17 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         if reader_mode == "server":
             def slow_read():
                 with turns.scope(*key), cancelled(), session(cancel=signal) as slow:
-                    slow.execute((Statement("SELECT pg_sleep(6)"),))
+                    slow.execute((bulk.SLEEP,))
 
             signal = ObservedCancellation()
-            active = Statement("SELECT 1 FROM pg_stat_activity WHERE wait_event='PgSleep' AND query='SELECT pg_sleep(6)'")
             with ThreadPoolExecutor(max_workers=1) as pool, session() as db:
                 future = pool.submit(slow_read)
                 deadline = monotonic() + 2
-                while not db.execute((active,))[0].rows:
-                    assert not future.done() and monotonic() < deadline
+                bulk.wait_for_sleep(db, deadline, future)
                 turns.cancel(*key)
                 future.result(timeout=2)
             assert signal.interrupts == signal.releases == 1 and monotonic() < deadline
+            bulk.check_bulk_stop(api, user, session, writer)
 
         signal, completed = ObservedCancellation(), []
 
@@ -495,6 +495,6 @@ if __name__ == "__main__":
         report["status"] = "passed"
     except Exception as error:
         frames = traceback.extract_tb(error.__traceback__)
-        report.update(error=type(error).__name__, lines=[f.lineno for f in frames if f.filename == __file__])
+        report.update(error=type(error).__name__, lines=[f.lineno for f in frames if f.filename in (__file__, bulk.__file__)])
     print(json.dumps(report))
     raise SystemExit(report["status"] != "passed")
