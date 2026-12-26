@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from time import monotonic
 from typing import TYPE_CHECKING, NoReturn
 
 from schemii.common.backends import TargetIdentity, TargetOperation
-from schemii.common.backends.adapter import ConnectionTest, Namespace
+from schemii.common.backends.adapter import ConnectionTest, Namespace, RetainedRead
 from schemii.common.backends.budgets import ReadBudget
+from schemii.common.backends.console import MAX_CONSOLE_STATEMENTS
 from schemii.common.backends.files import (
     MAX_BYTES,
     MAX_ROWS,
@@ -27,17 +28,18 @@ from schemii.common.backends.results import (
     TableAccess,
     UpdateOutcome,
 )
-from schemii.common.backends.schema import SchemaModel
+from schemii.common.backends.schema import ReadableSchema, SchemaModel
 from schemii.common.connections.operations import OperationScope, TargetChangedError
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
+from schemii.common.query_executions.activity import statement_progress
 
 from . import working_rows
 from .browse import compile_browse
 from .catalog import SQLiteCatalog, _inspect
-from .codec import native_catalog, normalize
+from .codec import native_catalog, normalize, readable
 from .dialect import SQLiteDialect
 from .policy import Scope, validate_read
-from .reader import _execution, admit, probe
+from .reader import StepCounter, _execution, admit, probe
 from .storage import SQLiteTarget, SnapshotFiles, WorkingFiles, commit
 
 if TYPE_CHECKING:
@@ -187,8 +189,13 @@ class SQLiteSession:
         if not self._closed:
             self._budget.cancel.cancel()
 
-    def _catalog(self, db: sqlite3.Connection, budget: ReadBudget) -> SQLiteCatalog:
-        with _execution(db, Scope.INSPECT, budget) as query:
+    def _catalog(
+        self,
+        db: sqlite3.Connection,
+        budget: ReadBudget,
+        counter: StepCounter | None = None,
+    ) -> SQLiteCatalog:
+        with _execution(db, Scope.INSPECT, budget, counter=counter) as query:
             catalog = _inspect(self._active.identity, query)
             if len(catalog.model_dump_json().encode()) > MAX_BYTES:
                 raise SnapshotReadError("snapshot_limit")
@@ -200,27 +207,142 @@ class SQLiteSession:
         ) as (db, budget):
             return normalize(self._catalog(db, budget))
 
-    def inspect_readable(self) -> NoReturn:
-        _unsupported()
+    def inspect_readable(self) -> ReadableSchema:
+        with self._active._transaction(
+            TargetOperation.INSPECT_READABLE, self._budget
+        ) as (db, budget):
+            result = readable(self._catalog(db, budget))
+            budget.check()
+            return result
 
-    def execute(self, statements: tuple[Statement, ...]) -> tuple[QueryResult, ...]:
-        self._active._require(TargetOperation.CONSOLE_READ)
+    def _confirm_read(self, *, explain: bool, export: bool = False) -> TargetOperation:
+        self._budget.check()
+        adapter = self._active
+        scope = adapter._scope
+        if explain:
+            operation = scope.require_explain()
+        else:
+            scope.require(TargetOperation.CONSOLE_READ, TargetOperation.MODEL_READ)
+            operation = scope.operation
+        if operation not in adapter.operations or (
+            operation is TargetOperation.MODEL_READ
+            and not scope.permissions.allow_analytics
+        ):
+            _unsupported()
+        if export:
+            scope.require_also(TargetOperation.CSV_EXPORT)
+        self._budget.check()
+        return operation
+
+    def _read_fingerprint(self) -> str:
+        """A fresh authorized session fences delivery without replaying the SQL."""
+        adapter = self._active
+        adapter._scope.require(TargetOperation.CONSOLE_READ, TargetOperation.MODEL_READ)
+        with adapter._transaction(adapter._scope.operation, self._budget) as (
+            db,
+            budget,
+        ):
+            return self._catalog(db, budget).fingerprint
+
+    def _read(
+        self,
+        statements: tuple[Statement, ...],
+        *,
+        explain_analyze: bool | None,
+        page_memory_bytes: int = MAX_BYTES,
+    ) -> tuple[tuple[QueryResult, ...], str]:
+        if explain_analyze is not None and explain_analyze is not False:
+            _unsupported()
+        explain = explain_analyze is False
+        origin = self._confirm_read(explain=explain)
+        generated = origin is TargetOperation.MODEL_READ
         if (
             type(statements) is not tuple
-            or len(statements) != 1
-            or type(statements[0]) is not Statement
+            or not 1 <= len(statements) <= MAX_CONSOLE_STATEMENTS
+            or ((explain or not generated) and len(statements) != 1)
+            or type(page_memory_bytes) is not int
+            or page_memory_bytes < 1
         ):
             raise SnapshotReadError("snapshot_denied")
-        (statement,) = statements
-        parameters = validate_read(statement.sql, statement.parameters)
-        with (
-            self._active._transaction(TargetOperation.CONSOLE_READ, self._budget) as (
-                db,
-                budget,
-            ),
-            _execution(db, Scope.READ, budget) as query,
+        adapter = self._active
+        for item in statements:
+            if type(item) is not Statement:
+                raise SnapshotReadError("snapshot_denied")
+            if item.purpose != ("analytics" if generated else "user") or (
+                generated
+                and (
+                    item.engine != SQLiteDialect.engine
+                    or type(item.dialect_version) is not int
+                    or item.dialect_version != SQLiteDialect.version
+                    or not item.catalog_fingerprint
+                )
+            ):
+                raise ConnectionTargetForbiddenError(
+                    "The query does not match the authorized read.",
+                    code="target_operation_forbidden",
+                )
+
+        # Inspect on the same pinned transaction. Never take an authorization
+        # mask or evidence from a saved query, caller, or previous connection.
+        counter = StepCounter()
+        with adapter._transaction(adapter._scope.operation, self._budget) as (
+            db,
+            budget,
         ):
-            return (query(statement.sql, parameters).as_query_result(),)
+            inspected = readable(self._catalog(db, budget, counter))
+            fingerprint = inspected.schema.fingerprint
+            if generated and any(
+                item.catalog_fingerprint != fingerprint for item in statements
+            ):
+                raise TargetChangedError()
+            with _execution(
+                db,
+                Scope.GENERATED if generated else Scope.READ,
+                budget,
+                allowed_columns=inspected.allowed_columns,
+                check_access=lambda: self._confirm_read(explain=explain),
+                explain=explain,
+                byte_limit=page_memory_bytes,
+                counter=counter,
+            ) as query:
+                results = []
+                for index, item in enumerate(statements):
+                    budget.check()
+                    statement_progress(index)
+                    parameters = validate_read(item.sql, item.parameters)
+                    raw = query(item.sql, parameters)
+                    results.append(raw.as_query_result(index=index, explain=explain))
+                    statement_progress(index, True)
+        self._confirm_read(explain=explain)
+        return tuple(results), fingerprint
+
+    def execute(self, statements: tuple[Statement, ...]) -> tuple[QueryResult, ...]:
+        results, _ = self._read(statements, explain_analyze=None)
+        return results
+
+    def explain(self, statement: Statement, *, analyze: bool = False) -> QueryResult:
+        if analyze is not False:
+            _unsupported()
+        results, _ = self._read((statement,), explain_analyze=False)
+        return results[0]
+
+    def open_read(
+        self,
+        statements: tuple[Statement, ...],
+        *,
+        page_memory_bytes: int,
+        on_started: Callable[[RetainedRead], bool] | None = None,
+        explain_analyze: bool | None = None,
+    ) -> RetainedRead:
+        from .retained import open_read
+
+        return open_read(
+            self,
+            statements,
+            page_memory_bytes=page_memory_bytes,
+            on_started=on_started,
+            explain_analyze=explain_analyze,
+        )
 
     def browse(self, request: BrowseRequest) -> RowPage:
         with self._active._transaction(TargetOperation.BROWSE_ROWS, self._budget) as (
@@ -277,6 +399,3 @@ class SQLiteSession:
             budget,
         ):
             return working_rows.update_row(db, budget, self._catalog(db, budget), patch)
-
-    def explain(self, statement: Statement, *, analyze: bool = False) -> NoReturn:
-        _unsupported()

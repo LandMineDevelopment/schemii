@@ -1,13 +1,11 @@
 """Schemii policy routes for bounded SQL Console execution."""
 
-from collections.abc import Callable
-
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.api.errors import ApiProblem
-from schemii.common.auth.service import COOKIE
+from schemii.common.query_executions.cancellation import worker_session_check
 from schemii.common.backends.console import (
     ConsoleStatementValidationError,
     ReportCancellation,
@@ -40,21 +38,6 @@ def _service(request: Request) -> ConsoleService:
     service = request.app.state.services.console
     assert service is not None
     return service
-
-
-def worker_session_check(request: Request, owner_id: str) -> Callable[[], None] | None:
-    """Bind only this request's work to its login, never a retained receipt."""
-    auth = request.app.state.auth
-    if not auth.enabled:
-        return None
-    token = request.cookies.get(COOKIE)
-
-    def check():
-        user = auth.resolve(token)
-        if not user or user.get("disabled") or user.get("id") != owner_id:
-            raise ConsoleServiceError(403, "console_session_revoked", "Your sign-in session ended. Sign in again.")
-
-    return check
 
 
 def _problem(error: ConsoleServiceError) -> ApiProblem:
@@ -225,16 +208,13 @@ def create_console_execution(
     principal: Principal = Depends(get_current_principal),
 ) -> ConsoleExecution:
     """Reserve and run a reviewed script against the workspace's fixed target."""
+    service = _service(request)
+    check_session = worker_session_check(request, principal.user_id)
     try:
-        execution = _service(request).reserve(principal.user_id, workspace_id, body)
+        execution = service.reserve(principal.user_id, workspace_id, body, check_session=check_session)
     except ConsoleServiceError as error:
         raise _problem(error) from error
-    background_tasks.add_task(
-        _service(request).run,
-        principal.user_id,
-        execution.id,
-        check_session=worker_session_check(request, principal.user_id),
-    )
+    background_tasks.add_task(service.run, principal.user_id, execution.id, check_session=check_session)
     return execution
 
 
@@ -255,22 +235,23 @@ def explain_console_query(
     Uses the same owner, target revision, capacity, result retention, cancellation,
     and timeout boundaries as a normal console read. Never joins a write session.
     """
+    service = _service(request)
+    check_session = worker_session_check(request, principal.user_id)
     try:
-        execution = _service(request).reserve(
+        execution = service.reserve(
             principal.user_id, workspace_id,
             ConsoleExecutionCreate(
                 console_id=body.console_id,
                 expected_workspace_revision=body.expected_workspace_revision,
                 expected_settings_revision=body.expected_settings_revision,
                 mode="managed_read", statements=[body.sql],
-            ), explain_analyze=body.analyze,
+            ), explain_analyze=body.analyze, check_session=check_session,
         )
     except ConsoleStatementValidationError as error:
         raise ApiProblem(422, error.code, str(error)) from error
     except ConsoleServiceError as error:
         raise _problem(error) from error
-    background_tasks.add_task(_service(request).run, principal.user_id, execution.id,
-                              check_session=worker_session_check(request, principal.user_id))
+    background_tasks.add_task(service.run, principal.user_id, execution.id, check_session=check_session)
     return execution
 
 
@@ -286,7 +267,10 @@ def get_console_execution(
 ) -> ConsoleExecution:
     """Read exact execution state without rerunning SQL."""
     try:
-        return _service(request).get(principal.user_id, workspace_id, execution_id)
+        return _service(request).get(
+            principal.user_id, workspace_id, execution_id,
+            check_session=worker_session_check(request, principal.user_id),
+        )
     except ConsoleServiceError as error:
         raise _problem(error) from error
 
@@ -303,7 +287,10 @@ def cancel_console_execution(
 ) -> ConsoleExecution | ReportCancellation:
     """Cancel the owner's execution and include its receipt only while readable."""
     try:
-        return _service(request).cancel(principal.user_id, workspace_id, execution_id)
+        return _service(request).cancel(
+            principal.user_id, workspace_id, execution_id,
+            check_session=worker_session_check(request, principal.user_id),
+        )
     except ConsoleServiceError as error:
         raise _problem(error) from error
 
@@ -323,7 +310,8 @@ def get_console_result_page(
     """Advance one owner-bound result cursor within its original snapshot or spool."""
     try:
         return _service(request).page(
-            principal.user_id, workspace_id, execution_id, result_id, cursor
+            principal.user_id, workspace_id, execution_id, result_id, cursor,
+            check_session=worker_session_check(request, principal.user_id),
         )
     except ConsoleServiceError as error:
         raise _problem(error) from error
@@ -344,7 +332,8 @@ def export_console_result_csv(
 
     try:
         rows = _service(request).export_csv(
-            principal.user_id, workspace_id, execution_id, result_id
+            principal.user_id, workspace_id, execution_id, result_id,
+            check_session=worker_session_check(request, principal.user_id),
         )
     except ConsoleServiceError as error:
         raise _problem(error) from error

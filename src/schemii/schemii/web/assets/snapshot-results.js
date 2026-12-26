@@ -30,7 +30,8 @@ export function validSnapshotPage(page, offset, previous) {
     && page.rows.every(row => Array.isArray(row) && row.length === page.columns.length && row.every(validCell))
     && page.hasMore === (offset + page.rows.length < page.totalRows)
     && typeof page.possiblyIncomplete === "boolean" && typeof page.stableKey === "boolean"
-    && (!previous || (page.totalRows === previous.totalRows && page.columns.length === previous.columns.length
+    && (!previous || (page.version === previous.version
+      && page.totalRows === previous.totalRows && page.columns.length === previous.columns.length
       && page.columns.every((name, i) => name === previous.columns[i])
       && page.possiblyIncomplete === previous.possiblyIncomplete && page.stableKey === previous.stableKey));
 }
@@ -63,7 +64,7 @@ function pageType(rows, index) {
 export function renderSnapshotPage(grid, page, { compact = false, rowAction } = {}) {
   replace(grid);
   if (!page) return;
-  const table = element("table", { attrs: { "aria-label": "SQLite results" } });
+  const table = element("table", { attrs: { "aria-label": "Query results" } });
   const head = element("thead");
   const header = element("tr");
   header.append(element("th", { text: "Row", attrs: { scope: "col" } }));

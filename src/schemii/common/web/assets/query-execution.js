@@ -80,12 +80,22 @@ export async function readExecution(response, { maximumRows = 100, timeoutMs = 9
     if (!result) throw new Error("No result was returned.");
     const url = `${base}/results/${result.id}`;
     let page = await requestJson(url, { timeoutMs, signal: controller.signal });
+    const { columns, version } = page;
     const rows = page.rows.slice(0, maximumRows);
-    while (page.nextCursor && rows.length < maximumRows) {
+    let truncated = page.truncated || page.rows.length > maximumRows;
+    while (page.nextCursor && page.rows.length && rows.length < maximumRows) {
       page = await requestJson(`${url}?cursor=${encodeURIComponent(page.nextCursor)}`, { timeoutMs, signal: controller.signal });
+      if (version !== page.version || columns.length !== page.columns.length
+          || columns.some((column, i) => column.name !== page.columns[i].name)) {
+        truncated = true;
+        break;
+      }
+      truncated ||= page.truncated || rows.length + page.rows.length > maximumRows;
       rows.push(...page.rows.slice(0, maximumRows - rows.length));
     }
-    output = { columns: page.columns, rows, plan: response.plan, elapsedMs: Date.now() - started };
+    controller.signal.throwIfAborted();
+    output = { columns, rows, version, plan: response.plan, elapsedMs: Date.now() - started,
+      truncated: Boolean(truncated || page.nextCursor || (result.rowCount != null && result.rowCount > rows.length)) };
     return output;
   } catch (error) {
     cancel();

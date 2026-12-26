@@ -51,7 +51,7 @@ let inspectorTab = "model", selectedFilterId = null;
 // Match the overlay layout in prototype.css, including partially covered canvases.
 const inspectorOverlay = matchMedia("(max-width: 850px)");
 let sourceAdditions = {tables:[],columns:[],relationships:[],initialized:false};
-const context = () => ({ model, draft, name: $("model-name").value.trim(), ready: Boolean(plan && model && !saving) });
+const context = () => ({ model, draft, access: model && catalog?.previewAccess, name: $("model-name").value.trim(), ready: Boolean(plan && model && !saving) });
 const loadDomainOptions = options => domainOptions(context(), options);
 const columnInspector = createColumnInspector({
   refreshColumns: renderTableColumns,
@@ -714,7 +714,7 @@ function confirmModelOpen() {
 async function loadModel(id) {
   return confirmModelOpen() && loadConfirmedModel(id);
 }
-async function loadConfirmedModel(id, { source = model, created, signal } = {}) {
+async function loadConfirmedModel(id, { source = model, created, signal, description } = {}) {
   const ticket = ++catalogTicket;
   opening?.abort();
   opening = new AbortController();
@@ -727,7 +727,7 @@ async function loadConfirmedModel(id, { source = model, created, signal } = {}) 
   query.enable(false);
   let nextModel, nextCatalog;
   try {
-    ({ model: nextModel, catalog: nextCatalog } = await fetchModel(id, { source, created, signal: request }));
+    ({ model: nextModel, catalog: nextCatalog } = await fetchModel(id, { source, created, signal: request, description }));
     request.throwIfAborted();
   } catch (error) {
     if (ticket !== catalogTicket) return false;

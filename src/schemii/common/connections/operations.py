@@ -88,6 +88,10 @@ _GRANT_FIELDS = frozenset(_FILE_RIGHTS.values()) | {"allow_analytics"}
 FILE_WRITES = frozenset({
     TargetOperation.UPDATE_ROW, TargetOperation.MIGRATION_APPLY, TargetOperation.BULK_IMPORT,
 })
+_PLAN_ORIGINS = {
+    "schemii": TargetOperation.CONSOLE_READ,
+    "schemoo": TargetOperation.MODEL_READ,
+}
 
 
 def required_grants(
@@ -183,6 +187,17 @@ class OperationScope:
         self.binding.require_current(self.check_operation(operation))
         return self.recheck()
 
+    def require_explain(self) -> TargetOperation:
+        """A direct plan and a plan inside a script need the same two grants."""
+        origin = _PLAN_ORIGINS.get(self.binding.product)
+        if origin is None or (self.operation is not origin and self.operation is not TargetOperation.EXPLAIN):
+            raise ConnectionTargetForbiddenError(
+                "The requested operation is not authorized.",
+                code="target_operation_forbidden",
+            )
+        self.require_also(origin if self.operation is TargetOperation.EXPLAIN else TargetOperation.EXPLAIN)
+        return origin
+
     def close(self) -> None:
         self._closed.set()
 
@@ -242,6 +257,9 @@ def supported_operation(
     """An export or plan needs the product's own read path, even on a shared adapter."""
     if type(operation) is not TargetOperation or operation not in supported:
         return False
+    if operation is TargetOperation.EXPLAIN and product in _PLAN_ORIGINS:
+        if _PLAN_ORIGINS[product] not in supported:
+            return False
     if (
         product in {"schemoo", "schemer"} and operation not in _DISCOVERY
         and operation in _PRODUCT_OPERATIONS[product]

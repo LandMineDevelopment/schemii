@@ -14,22 +14,20 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import re
 import secrets
-from sys import getsizeof
 from threading import Lock
 from time import monotonic
 from typing import Literal, ParamSpec, TypeVar
 
 from schemii.common.backends import TargetOperation
-from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
-from schemii.common.backends.console import ConsoleResultColumn
-from schemii.common.backends.files import SnapshotError, SnapshotReadError
+from schemii.common.backends.files import SnapshotError, SnapshotReadError, result_bytes
 from schemii.common.backends.results import QueryResult
+from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetPermissions
 from schemii.schemii.workspaces.snapshot_models import valid_snapshot_binding
 
 _RESERVE_SECONDS = 30
 _RESULT_SECONDS = 120
-_OPERATIONS = (TargetOperation.BROWSE_ROWS, TargetOperation.CONSOLE_READ)
+_OPERATIONS = (TargetOperation.BROWSE_ROWS, TargetOperation.CONSOLE_READ, TargetOperation.EXPLAIN)
 # Per actor, then per app. No waiting queue or eviction of another read.
 _RESERVATIONS = (4, 32)
 _WORKERS = (2, 8)
@@ -43,6 +41,7 @@ class ReadScope:
     workspace_id: str
     binding: TargetBinding
     fingerprint: str
+    permissions: TargetPermissions
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -58,44 +57,9 @@ class RetainedRead:
     stable_key: bool = False
 
 
-Grants = Callable[[set[str]], dict[str, set[str]]]
-Check = Callable[[TargetOperation, ReadBudget], ReadScope]
+Grants = Callable[[set[str]], dict[str, Iterator[tuple[str, dict]]]]
+Check = Callable[[TargetOperation, bool, ReadBudget], ReadScope]
 Run = Callable[[ReadScope, ReadBudget], RetainedRead]
-
-
-def _result_bytes(read: RetainedRead) -> int:
-    """Charge native storage, including tuple slots, empty strings and BLOBs.
-
-    The reader already enforces query limits. Count shared scalars once per
-    occurrence conservatively. Never adapt a value or retain a mutable row.
-    """
-    if (
-        type(read) is not RetainedRead
-        or type(read.truncated) is not bool
-        or type(read.stable_key) is not bool
-        or type(read.result) is not QueryResult
-    ):
-        raise SnapshotReadError("snapshot_denied")
-    columns, rows = read.result.columns, read.result.rows
-    if (
-        type(columns) is not tuple
-        or not columns
-        or any(type(col) is not ConsoleResultColumn for col in columns)
-        or type(rows) is not tuple
-    ):
-        raise SnapshotReadError("snapshot_denied")
-    size = getsizeof(columns) + getsizeof(rows)
-    for col in columns:
-        size += getsizeof(col) + getsizeof(vars(col)) + getsizeof(col.name) + getsizeof(col.data_type)
-    for row in rows:
-        if type(row) is not tuple or len(row) != len(columns):
-            raise SnapshotReadError("snapshot_denied")
-        size += getsizeof(row)
-        for value in row:
-            if value is not None and type(value) not in (str, bytes, int, float):
-                raise SnapshotReadError("snapshot_denied")
-            size += getsizeof(value)
-    return size
 
 
 @dataclass(slots=True, repr=False)
@@ -111,6 +75,7 @@ class _Handle:
     size: int = 0
     active: list[ReadCancellation] = field(default_factory=list)
     retired: bool = False
+    revoked: bool = False
 
     @property
     def binding(self) -> TargetBinding | None:
@@ -121,27 +86,21 @@ class _Handle:
     ) -> ReadScope:
         """Each callback must freshly check session, saved catalog, grant and file."""
         budget.check()
-        expected = self.scope
-        operations = (
-            (self.operation, TargetOperation.CSV_EXPORT)
-            if export
-            else (self.operation,)
-        )
-        for operation in operations:
-            current = _invoke(check, operation, budget)
-            budget.check()
-            if (
-                type(current) is not ReadScope
-                or type(current.workspace_id) is not str
-                or current.workspace_id != self.workspace
-                or type(current.binding) is not TargetBinding
-                or not valid_snapshot_binding(self.actor, current.binding)
-                or type(current.fingerprint) is not str
-                or not re.fullmatch("[0-9a-f]{64}", current.fingerprint)
-                or (expected is not None and current != expected)
-            ):
-                raise SnapshotReadError("snapshot_stale")
-            expected = current
+        current = _invoke(check, self.operation, export, budget)
+        budget.check()
+        if (
+            type(current) is not ReadScope
+            or type(current.workspace_id) is not str
+            or current.workspace_id != self.workspace
+            or type(current.binding) is not TargetBinding
+            or not valid_snapshot_binding(self.actor, current.binding)
+            or type(current.permissions) is not TargetPermissions
+            or current.permissions.role_id is None
+            or type(current.fingerprint) is not str
+            or not re.fullmatch("[0-9a-f]{64}", current.fingerprint)
+            or (self.scope is not None and current != self.scope)
+        ):
+            raise SnapshotReadError("snapshot_stale")
         return current
 
 
@@ -282,6 +241,7 @@ class SnapshotReads:
         *,
         workspace: str | None = None,
         binding: TargetBinding | None = None,
+        permissions: TargetPermissions | None = None,
         observer: ReadCancellation | None = None,
     ) -> None:
         """Retire product access, or only a lost workspace and its denied grant.
@@ -294,6 +254,10 @@ class SnapshotReads:
         with self._lock:
             for handle in list(self._handles.values()):
                 if handle.actor != actor_id:
+                    continue
+                if permissions is not None and (
+                    handle.scope is None or handle.scope.permissions != permissions
+                ):
                     continue
                 if (
                     (workspace is None and binding is None)
@@ -308,8 +272,8 @@ class SnapshotReads:
     ) -> Callable[[], None] | None:
         """Fence a regrant under the identity writer, even without a denied read.
 
-        Remove idle reads on commit. Active requests check authority at every
-        publication and retain their original denial. Before any writer can
+        Remove idle reads on commit. Fence active sends that just checked their
+        role, without interrupting the original denial. Before any writer can
         restore access, interrupt even those requests still waiting to check.
         """
         with self._lock:
@@ -321,9 +285,20 @@ class SnapshotReads:
         if not targets:
             return None
 
-        actors = {binding.actor_id for binding in targets.values()}
-        previous = before(actors)
-        current = after(actors)
+        files = {(b.actor_id, b.identity.profile_id) for b in targets.values()}
+
+        def granted(source: Grants) -> set[tuple[str, str, TargetPermissions | None]]:
+            evidence: set[tuple[str, str, TargetPermissions | None]] = set()
+            for actor, grants in source({actor for actor, _ in files}).items():
+                for _, grant in grants:
+                    profile = grant["connection_id"]
+                    if (actor, profile) in files:
+                        # Pending reservations know the file before role selection.
+                        evidence.add((actor, profile, None))
+                        evidence.add((actor, profile, TargetPermissions.from_grant(profile, grant)))
+            return evidence
+
+        previous, current = granted(before), granted(after)
         signals = []
         lost: list[str] = []
         with self._lock:
@@ -331,10 +306,11 @@ class SnapshotReads:
                 handle = self._handles.get(key)
                 if handle is None or handle.retired:
                     continue
-                profile = binding.identity.profile_id
-                if profile not in previous[binding.actor_id]:
+                role = handle.scope.permissions if handle.scope else None
+                grant = binding.actor_id, binding.identity.profile_id, role
+                if grant not in previous:
                     signals.extend(self._retire(handle))
-                elif profile not in current[binding.actor_id]:
+                elif grant not in current:
                     lost.append(key)
         _interrupt(signals)
 
@@ -344,7 +320,11 @@ class SnapshotReads:
             with self._lock:
                 for key in lost:
                     handle = self._handles.get(key)
-                    if handle is not None and not handle.active:
+                    if handle is None:
+                        continue
+                    if handle.active:
+                        handle.revoked = True
+                    else:
                         self._retire(handle)
 
         return committed if lost else None
@@ -410,7 +390,13 @@ class SnapshotReads:
             scope = handle.authorize(check, active)
             retained = _invoke(run, scope, active)
             active.check()
-            size = _result_bytes(retained)
+            if (
+                type(retained) is not RetainedRead
+                or type(retained.truncated) is not bool
+                or type(retained.stable_key) is not bool
+            ):
+                raise SnapshotReadError("snapshot_denied")
+            size = result_bytes(retained.result)
             handle.authorize(check, active)
             receipt = ReadReceipt(read_id, _RESULT_SECONDS)
             self._finish(
@@ -446,14 +432,19 @@ class SnapshotReads:
                 publication.export = export
             self._finish(handle, active, publication=publication)
 
+    def _require_active(self, handle: _Handle) -> None:
+        if self._closed or handle.retired:
+            raise SnapshotReadError("snapshot_cancelled")
+        if handle.revoked:
+            raise SnapshotReadError("snapshot_denied")
+
     def check_publication(self, publication: ReadPublication) -> ReadBudget:
         """Fence the frame even if retirement is still interrupting workers."""
         with self._lock:
             if publication.lease is None:
                 raise SnapshotReadError("snapshot_stale")
             handle, active = publication.lease
-            if self._closed or handle.retired:
-                raise SnapshotReadError("snapshot_cancelled")
+            self._require_active(handle)
             active.check()
             if monotonic() >= handle.expires:
                 raise SnapshotReadError("snapshot_timeout")
@@ -475,6 +466,7 @@ class SnapshotReads:
             if (
                 not sent
                 or handle.retired
+                or handle.revoked
                 or self._closed
                 or monotonic() >= handle.expires
             ):
@@ -511,6 +503,7 @@ class SnapshotReads:
                 existing = self._owned(actor, workspace, read_id)
                 if existing is None or monotonic() >= existing.expires:
                     raise SnapshotReadError("snapshot_stale")
+                self._require_active(existing)
                 handle = existing
             if action == "delivery":
                 if handle.retained is None:
@@ -563,8 +556,7 @@ class SnapshotReads:
     ) -> None:
         # Last fence and publication/release are one atomic transition.
         with self._lock:
-            if self._closed or handle.retired:
-                raise SnapshotReadError("snapshot_cancelled")
+            self._require_active(handle)
             if publication is not None and publication.lease is not None:
                 raise SnapshotReadError("snapshot_denied")
             if retained is not None:

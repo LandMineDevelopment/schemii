@@ -230,10 +230,10 @@ class AuthService:
             raise ValueError('First account requires SCHEMII_SETUP_TOKEN_FILE')
 
     def watch_snapshot_grants(self, on_change):
-        # Reuse the same-role check without another checkout or a file probe.
+        # Preserve each role grant, including when another role keeps the same file visible.
         def grants(state, actors):
             snapshot = _AuthReadSnapshot(self.enabled, state)
-            return {actor: snapshot.authorized_connection_ids(actor, 'schemii') for actor in actors}
+            return {actor: snapshot.authoring_grants(actor, 'schemii') for actor in actors}
 
         def changed(before, after):
             return on_change(lambda actors: grants(before, actors), lambda actors: grants(after, actors))

@@ -77,7 +77,10 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
       return;
     }
     if (tab.plan) {
-      show(createQueryPlanView(tab.plan, { comparison, onCompare }), tab);
+      const comparing = visible === tab && results.contains(document.activeElement) && document.activeElement.dataset.uiIcon === "pin";
+      const plan = createQueryPlanView(tab.plan, { comparison, onCompare });
+      show(plan, tab);
+      if (comparing && comparison === tab.plan) plan.querySelector(".query-plan-toolbar [aria-pressed]")?.focus();
       return;
     }
     const cached = cards.get(tab);

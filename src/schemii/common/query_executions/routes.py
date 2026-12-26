@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.backends.console import ConsoleExecution, ConsoleResultPage, ReportCancellation
+from .cancellation import worker_session_check
 from .errors import ConsoleServiceError
 from .streaming import QueryExportStreamingResponse
 
@@ -27,7 +28,10 @@ def _service(request: Request):
 
 
 def _read(request: Request, owner_id: str, execution_id: str):
-    return _service(request).read_owned(owner_id, execution_id, request.app.state.services.connections)
+    return _service(request).read_owned(
+        owner_id, execution_id, request.app.state.services.connections,
+        check_session=worker_session_check(request, owner_id),
+    )
 
 
 def _problem(error: ConsoleServiceError) -> ApiProblem:
@@ -58,6 +62,7 @@ def cancel_execution(
     try:
         return _service(request).cancel_owned(
             principal.user_id, execution_id, request.app.state.services.connections,
+            check_session=worker_session_check(request, principal.user_id),
         )
     except ConsoleServiceError as error:
         raise _problem(error) from error

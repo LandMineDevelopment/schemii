@@ -27,6 +27,7 @@ from .type_analysis import analyze_type_definition
 class PostgresDialect(Analytics, Designs):
     engine = "postgresql"
     version = 1
+    supports_analyze = True
     load_schema = staticmethod(codec.load_schema)
     dump_schema = staticmethod(codec.dump_schema)
     schema_document = staticmethod(codec.schema_document)

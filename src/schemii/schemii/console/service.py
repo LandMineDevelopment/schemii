@@ -2,35 +2,35 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from collections import OrderedDict
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import csv
 import io
 import logging
 import threading
-import secrets
 from contextlib import contextmanager, nullcontext
 import time
-from typing import Callable, Iterator, Mapping
+from typing import Callable, Iterator
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.auth.sessions import SessionEndedError
 from schemii.common.backends import BackendUnavailableError
-from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
+from schemii.common.connections.models import is_file_id, is_working_id
+from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation, TargetPermissions
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.service import ConnectionService, ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.common.query_executions.activity import report_progress
-from schemii.common.query_executions.cancellation import check_query_authority
+from schemii.common.query_executions.cancellation import WorkerSession, check_query_authority
 from schemii.schemii.ai.source_decision import ApprovedSource, check_retained_sources
 from schemii.common.metadata.limit_events import (
     LimitEventNotice,
     LimitEventRecorder,
     new_limit_event,
 )
-from schemii.common.backends.adapter import ManagedTransaction, RawAccess, RetainedRead, RetainedSession
+from schemii.common.backends.adapter import ConsoleDialect, ManagedTransaction, RawAccess, RetainedRead, RetainedSession
 from schemii.common.backends.budgets import ReadCancellation
 from schemii.common.backends.errors import (
     ConsoleCancelledError,
@@ -40,8 +40,10 @@ from schemii.common.backends.errors import (
     ConnectionCapacityError,
     GatewayError,
 )
-from schemii.common.backends.registry import BackendRegistry, console_dialect
-from schemii.common.backends.results import QueryResult, Statement
+from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError, csv_header
+from schemii.common.backends.registry import BackendRegistry, console_dialect, dialect as read_dialect
+from schemii.common.connections.file_http import snapshot_problem, working_problem
+from schemii.common.backends.results import Statement
 from schemii.common.backends.console import (
     ConsoleStatementValidationError,
     MAX_CONSOLE_STATEMENTS,
@@ -62,6 +64,7 @@ from schemii.schemii.workspaces.store import (
     WorkspaceTarget,
 )
 
+from .retained import ExecutionScope, RetainedResults
 from .repository import (
     ConsoleConflictError,
     ConsoleExecutionRecord,
@@ -98,54 +101,54 @@ def console_access_errors(*, missing_status: int | None = None):
     """Map only resolver errors. Specialized report and session denials pass through."""
     try:
         yield
+    except SessionEndedError as error:
+        raise ConsoleServiceError(403, "console_session_revoked", "Your sign-in session ended. Sign in again.") from error
     except TargetChangedError as error:
         raise ConsoleServiceError(409, "console_target_changed", "The database target changed") from error
     except ConnectionNotFoundError as error:
         if missing_status is not None:
             raise ConsoleServiceError(
-                missing_status, "console_connection_missing", "The PostgreSQL connection was not found"
+                missing_status, "console_connection_missing", "The database connection was not found"
             ) from error
         raise ConsoleServiceError(
-            403, "console_connection_revoked", "Access to the PostgreSQL connection was revoked"
+            403, "console_connection_revoked", "Access to the database connection was revoked"
         ) from error
     except ConnectionTargetForbiddenError as error:
         raise ConsoleServiceError(403, error.code, str(error)) from error
     except BackendUnavailableError as error:
         raise ConsoleServiceError(503, error.code, str(error)) from error
+    except (SnapshotReadError, SnapshotError, WorkingError) as error:
+        problem = working_problem(error) if isinstance(error, WorkingError) else snapshot_problem(error)
+        raise ConsoleServiceError(problem.status_code, problem.code, str(problem), retryable=problem.retryable) from None
+
+
+def _operation_options(access, target: ConsoleTarget, also: tuple[TargetOperation, ...],
+                       check_session, permissions: TargetPermissions | None = None) -> dict:
+    """Request evidence goes directly to the resolver. Never attach it to a lease."""
+    options: dict = {"also": also} if also else {}
+    if permissions is not None:
+        options["expected_permissions"] = permissions
+    if (is_working_id(target.connection_id) and access.product == "schemii"
+            and isinstance(check_session, WorkerSession)):
+        options["write_session"] = check_session.write_session
+    return options
+
+
+def _check_identity(binding: TargetBinding, owner_id: str, target: ConsoleTarget) -> None:
+    identity = binding.identity
+    if (binding.actor_id != owner_id or identity.profile_id != target.connection_id
+            or identity.revision != target.connection_revision
+            or identity.owner_id != (target.connection_owner_id or owner_id)):
+        raise TargetChangedError()
 
 
 def check_target(access, owner_id: str, target: ConsoleTarget, operation: TargetOperation,
-                 *, expected: TargetBinding | None = None) -> TargetBinding:
+                 *, expected: TargetBinding | None = None, **options) -> TargetBinding:
     """Keep the existing workspace/receipt owner and revision checks as well as the operation."""
     with console_access_errors():
-        binding = access.check_operation(owner_id, target.connection_id, operation, expected=expected)
-        identity = binding.identity
-        if (binding.actor_id != owner_id or identity.profile_id != target.connection_id
-                or identity.revision != target.connection_revision
-                or identity.owner_id != (target.connection_owner_id or owner_id)):
-            raise TargetChangedError()
+        binding = access.check_operation(owner_id, target.connection_id, operation, expected=expected, **options)
+        _check_identity(binding, owner_id, target)
         return binding
-
-
-@dataclass(frozen=True, slots=True)
-class _ExecutionScope:
-    """Process-local evidence only. Never keep a credential or a report request."""
-
-    binding: TargetBinding
-    operation: TargetOperation
-    report_id: str | None
-    also_explain: bool
-    check_sources: Callable[[], None] | None = field(default=None, repr=False)
-    source_entries: Mapping[str, object] | None = field(default=None, repr=False)
-    approved_sources: tuple[ApprovedSource, ...] | None = field(default=None, repr=False)
-    parameters: tuple[tuple[object, ...], ...] = field(default=(), repr=False)
-
-    def check(self, record: ConsoleExecutionRecord, access) -> None:
-        if self.report_id != getattr(access, "resource_id", None):
-            raise ConsoleServiceError(403, "report_result_private", "Use the original report to read this result.")
-        check_target(access, record.owner_id, record.target, self.operation, expected=self.binding)
-        if self.also_explain:
-            check_target(access, record.owner_id, record.target, TargetOperation.EXPLAIN, expected=self.binding)
 
 
 class _StatementAccessError(ConsoleQueryError):
@@ -176,32 +179,6 @@ class _ActiveConsoleTransaction:
     expires_at: datetime
     lock: threading.RLock
     rollback_only: bool = False
-
-
-@dataclass(slots=True)
-class _TransientConsoleResult:
-    owner_id: str
-    workspace_id: str | None
-    execution_id: str
-    result_id: str
-    query: QueryResult
-    page_size: int
-    expires_at: datetime
-    read_session: RetainedRead | None = None
-    first_page_requested: bool = False
-    streaming_export_claimed: bool = False
-    active_exports: int = 0
-    pending_close: bool = False
-
-
-@dataclass(slots=True)
-class _ActiveConsoleReadSession:
-    owner_id: str
-    workspace_id: str | None
-    connection_id: str
-    connection_revision: int
-    lease: RetainedRead
-    fetch_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class _ConsoleCsvExport(Iterator[bytes]):
@@ -286,19 +263,20 @@ class _ExecutionRead:
     _record: ConsoleExecutionRecord
     _access: ProductConnectionAccess
     binding: TargetBinding
+    check_session: Callable[[], None] | None = field(default=None, repr=False)
 
     @property
     def execution(self) -> ConsoleExecution:
         return self._record.execution
 
     def activity(self) -> dict:
-        return self._service._activity_for(self._record, self._access)
+        return self._service._activity_for(self._record, self._access, check_session=self.check_session)
 
     def page(self, result_id: str, cursor: str | None, *, page_size: int | None) -> ConsoleResultPage:
-        return self._service._page(self._record, self._access, result_id, cursor, page_size)
+        return self._service._page(self._record, self._access, result_id, cursor, page_size, check_session=self.check_session)
 
     def export_csv(self, result_id: str) -> _ConsoleCsvExport:
-        return self._service._export_csv(self._record, result_id, self._access)
+        return self._service._export_csv(self._record, result_id, self._access, check_session=self.check_session)
 
 
 class ConsoleService:
@@ -348,10 +326,6 @@ class ConsoleService:
         self._result_ttl = result_ttl
         self._row_page_size = row_page_size
         self._page_memory_bytes = page_memory_bytes
-        self._maximum_live_read_sessions = maximum_live_read_sessions
-        self._maximum_live_read_sessions_per_identity = (
-            maximum_live_read_sessions_per_identity
-        )
         self._query_history_limit = query_history_limit
         self._statement_limit = statement_limit
         self._transaction_idle_ttl = transaction_idle_ttl
@@ -364,16 +338,10 @@ class ConsoleService:
         self._activity: dict[str, dict] = {}
         self._active_transactions: dict[str, _ActiveConsoleTransaction] = {}
         self._active_transactions_lock = threading.RLock()
-        self._transient_results: dict[str, _TransientConsoleResult] = {}
-        self._result_cursors: dict[str, tuple[str, int, datetime]] = {}
-        self._transient_results_lock = threading.RLock()
-        self._execution_scopes: dict[str, tuple[_ExecutionScope, datetime | None]] = {}
-        # Execution ID to owner. Protection shares the scope's expiry, including
-        # its dispatch pin and the fresh retention period at publication.
-        self._protected_results: dict[str, str] = {}
-        self._active_read_sessions: OrderedDict[
-            str, _ActiveConsoleReadSession
-        ] = OrderedDict()
+        self._reads = RetainedResults(
+            self._clock, result_ttl, maximum_live_read_sessions, maximum_live_read_sessions_per_identity,
+            self._record_limit_event,
+        )
         self._repository.recover_interrupted(self._clock())
         self._repository.recover_transactions(self._clock())
         self._repository.prune_operational_receipts(
@@ -381,29 +349,11 @@ class ConsoleService:
         )
         self._repository.prune_history(self._query_history_limit)
         backends.register_retained_connection_reclaimer(self._reclaim_expired_transaction)
-        backends.register_retained_connection_reclaimer(self._reclaim_read_session)
+        backends.register_retained_connection_reclaimer(self._reads.reclaim)
 
     def observation_snapshot(self) -> dict:
         """Nonblocking owner snapshots; domains are not a global transaction."""
-        counts: dict[str, object] = {}
-        if self._transient_results_lock.acquire(blocking=False):
-            try:
-                counts.update(readRegistryStatus="available", readSessionHandles=len(self._active_read_sessions),
-                              resultPageTokens=len(self._result_cursors), transientResults=len(self._transient_results))
-                cursors: list[dict] = []
-                for active in self._active_read_sessions.values():
-                    snapshot = getattr(active.lease, "observation_snapshot", None)
-                    cursor = snapshot() if callable(snapshot) else {"status": "unavailable"}
-                    cursors.append(cursor)
-                if all(cursor["status"] == "available" for cursor in cursors):
-                    counts["nativeCursors"] = sum(cursor["nativeCursors"] for cursor in cursors)
-                    counts["nativeCursorStatus"] = "available"
-                else:
-                    counts["nativeCursorStatus"] = "unavailable_or_busy"
-            finally:
-                self._transient_results_lock.release()
-        else:
-            counts["readRegistryStatus"] = "busy"
+        counts = self._reads.observation_snapshot()
         for name, lock, registry in (("activeTargetHandles", self._active_targets_lock, self._active_targets),
                                     ("manualTransactionHandles", self._active_transactions_lock, self._active_transactions)):
             if lock.acquire(blocking=False):
@@ -592,7 +542,9 @@ class ConsoleService:
         database: str,
         namespace: str,
         console_id: str,
-        statements: list[str | Statement],
+        statements: list[Statement],
+        explain_analyze: bool | None = None,
+        check_session=None,
         row_page_size: int | None = None,
         protect_result: bool = False,
         connection_access=None,
@@ -617,7 +569,7 @@ class ConsoleService:
                     "schemer": TargetOperation.REPORT_READ,
                 }.get(getattr(access, "product", ""))
         if operation not in (
-            TargetOperation.CONSOLE_READ, TargetOperation.EXPLAIN, TargetOperation.MODEL_READ,
+            TargetOperation.CONSOLE_READ, TargetOperation.MODEL_READ,
             TargetOperation.REPORT_READ, TargetOperation.REPORT_EXPORT,
         ):
             raise ConsoleServiceError(403, "target_operation_forbidden", "This read operation is not allowed.")
@@ -629,14 +581,14 @@ class ConsoleService:
             )
         if not namespace or "\x00" in namespace:
             raise ConsoleServiceError(422, "invalid_namespace", "A valid schema is required")
-        # A receipt stores only SQL text. Generated values belong to the
-        # original in-process dispatch and its retained native read.
-        parameters = tuple(item.parameters if isinstance(item, Statement) else () for item in statements)
+        originals = tuple(statements)
+        if not originals or any(type(item) is not Statement for item in originals):
+            raise ConsoleServiceError(422, "console_statement_invalid", "Expected a compiled query.")
         request = ManagedReadCreate(
             console_id=console_id,
             expected_settings_revision=self.settings(owner_id).revision,
             mode="managed_read",
-            statements=[item.sql if isinstance(item, Statement) else item for item in statements],
+            statements=[item.sql for item in originals],
         )
         target = ConsoleTarget(profile.id, profile.revision, database, namespace,
                                getattr(profile, "owner_id", None) if getattr(profile, "owner_id", None) != owner_id else None)
@@ -644,7 +596,7 @@ class ConsoleService:
         # Persist the report boundary atomically with the reservation.
         return self._reserve_read(owner_id, None, None, target, request, access, operation,
                                   expected, row_page_size=row_page_size, protect_result=protect_result,
-                                  parameters=parameters if any(parameters) else ())
+                                  originals=originals, explain_analyze=explain_analyze, check_session=check_session)
 
     def _reserve_read(
         self, owner_id: str, workspace_id: str | None, workspace_revision: int | None,
@@ -652,7 +604,7 @@ class ConsoleService:
         expected: TargetBinding | None, *, row_page_size: int | None = None, protect_result: bool = False,
         approved_sources: tuple[ApprovedSource, ...] | None = None,
         explain_analyze: bool | None = None,
-        parameters: tuple[tuple[object, ...], ...] = (),
+        originals: tuple[Statement, ...] | None = None,
         check_session=None,
     ) -> ConsoleExecution:
         if row_page_size is not None and (type(row_page_size) is not int or not 1 <= row_page_size <= self._row_page_size):
@@ -673,12 +625,34 @@ class ConsoleService:
             )
         preferences = self._validate_settings_revision(owner_id, request.expected_settings_revision)
         with console_access_errors():
-            dialect = console_dialect(access.get(owner_id, target.connection_id).backend)
-        try:
+            dialect = read_dialect(access.get(owner_id, target.connection_id).backend)
             submitted = request.statements
             if explain_analyze is not None:
-                submitted = [dialect.build_explain_sql(submitted[0], explain_analyze)]
-            statements = dialect.validate_read_only(submitted, statement_limit=self._statement_limit)
+                if type(explain_analyze) is not bool or len(submitted) != 1:
+                    raise ConsoleServiceError(422, "explain_options_invalid", "Select one query to explain.")
+                if explain_analyze and dialect.supports_analyze is not True:
+                    raise ConsoleServiceError(422, "explain_analyze_unsupported", "This source cannot run Analyze.")
+        try:
+            with console_access_errors():
+                if originals is None:
+                    if explain_analyze is not None and isinstance(dialect, ConsoleDialect):
+                        # Return provider validation errors before allocating an execution.
+                        dialect.build_explain_sql(submitted[0], explain_analyze)
+                    commands = dialect.validate_read_only(submitted, statement_limit=self._statement_limit)
+                    originals = tuple(Statement(sql) for sql in commands)
+                else:
+                    # Never split a compiled statement away from its own typed bindings.
+                    if len(originals) > self._statement_limit:
+                        raise ConsoleStatementValidationError(
+                            "console_statement_limit", "Too many statements for one execution.", 0,
+                            limit=self._statement_limit, observed=len(originals),
+                        )
+                    for item in originals:
+                        if operation is not TargetOperation.CONSOLE_READ and (
+                            item.purpose != "analytics" or item.engine != dialect.engine
+                            or item.dialect_version != dialect.version or not item.catalog_fingerprint
+                        ):
+                            raise ConsoleServiceError(403, "target_operation_forbidden", "Expected a current compiled query.")
         except ConsoleStatementValidationError as error:
             raise ConsoleServiceError(
                 422,
@@ -687,11 +661,9 @@ class ConsoleService:
                 details=self._statement_error_details(error),
                 limit_event=self._statement_limit_event(error),
             ) from error
-        scope = self._bind_execution(dialect, access, owner_id, target, operation, statements, expected, approved_sources)
-        if parameters:
-            if len(parameters) != len(statements):
-                raise ConsoleServiceError(422, "console_single_statement", "Submit one command per statement.")
-            scope = replace(scope, parameters=parameters)
+        statements = tuple(item.sql for item in originals)
+        scope = self._bind_execution(dialect, access, owner_id, target, operation, originals, expected,
+                                     approved_sources, explain_analyze=explain_analyze, check_session=check_session)
         if check_session is not None:
             check_session()
         try:
@@ -708,57 +680,61 @@ class ConsoleService:
             )
         except ConsoleRepositoryError as error:
             raise self._repository_error(error) from error
-        self._remember_scope(record.execution.id, scope, protect_result=protect_result)
+        self._reads.remember(record.execution, scope, protect=protect_result)
         return record.execution
 
     @staticmethod
-    def _bind_execution(dialect, access, owner_id, target, operation, statements, expected, approved_sources=None) -> _ExecutionScope:
-        # Recognize plans submitted as SQL, including mixed scripts and ANALYZE.
-        authorities = {kind for sql in statements for kind in dialect.query_authorities(sql)}
-        if operation is TargetOperation.EXPLAIN and "read" in authorities:
-            raise ConsoleServiceError(422, "console_explain_required", "Expected a query plan request.")
-        if operation is TargetOperation.CONSOLE_READ and "read" not in authorities:
-            operation = TargetOperation.EXPLAIN
-        binding = check_target(access, owner_id, target, operation, expected=expected)
+    def _bind_execution(dialect, access, owner_id, target, operation, statements, expected,
+                        approved_sources=None, *, explain_analyze=None, check_session=None) -> ExecutionScope:
+        # Classify only user input. Syntax can require a stricter check, never authorize it.
+        additional = []
+        if explain_analyze is not None or (isinstance(dialect, ConsoleDialect) and any(
+            item.purpose == "user" and set(dialect.query_authorities(item.sql)) - {"read"}
+            for item in statements
+        )):
+            additional.append(TargetOperation.EXPLAIN)
+        if getattr(access, "assistant", False):
+            additional.append(TargetOperation.AI_READ)
+        also = tuple(additional)
+        report_id = getattr(access, "resource_id", None)
+        if report_id is not None:
+            # A report uses its own grant, model and login rechecker at every step.
+            if also:
+                raise ConsoleServiceError(403, "target_operation_forbidden", "Unsupported report operation.")
+            binding = check_target(access, owner_id, target, operation, expected=expected)
+            permissions = None
+        else:
+            with console_access_errors():
+                binding, permissions = access.check_permissions(
+                    owner_id, target.connection_id, operation, expected=expected,
+                    **_operation_options(access, target, also, check_session),
+                )
+                _check_identity(binding, owner_id, target)
         if binding.identity.resource.backend != dialect.engine:
             raise ConsoleServiceError(409, "console_target_changed", "The database target changed")
-        also_explain = operation is not TargetOperation.EXPLAIN and bool(authorities - {"read"})
-        if also_explain:
-            check_target(access, owner_id, target, TargetOperation.EXPLAIN, expected=binding)
         check_sources = getattr(access, "check_sources", None) if binding.product == "schemoo" else None
         entries = access.source_entries if check_sources is not None else None
         if approved_sources is not None:
             with console_access_errors():
                 check_retained_sources(access, binding, approved_sources)
-        return _ExecutionScope(binding, operation, getattr(access, "resource_id", None), also_explain,
-                               check_sources, entries, approved_sources)
+        return ExecutionScope(binding, target, operation, report_id, permissions, also,
+                              statements, explain_analyze, check_sources, entries, approved_sources)
 
-    def _remember_scope(self, execution_id: str, scope: _ExecutionScope, *, protect_result: bool = False) -> None:
-        with self._transient_results_lock:
-            now = self._clock()
-            self._purge_transient_results(now)
-            self._execution_scopes[execution_id] = (scope, now + self._result_ttl)
-            if protect_result:
-                self._protected_results[execution_id] = scope.binding.actor_id
-
-    def _scope(self, execution_id: str) -> _ExecutionScope:
-        # The worker, transactions and cursors are process-bound. A restart
-        # recovers their receipts, but cannot revive an unbound operation.
-        with self._transient_results_lock:
-            entry = self._execution_scopes.get(execution_id)
-        if entry is None or (entry[1] is not None and entry[1] <= self._clock()):
-            raise ConsoleServiceError(410, "console_result_replay_required", "Run the query again.")
-        return entry[0]
-
-    def _authorize_record(self, record, access, *, export=False) -> _ExecutionScope:
+    def _authorize_record(self, record, access, *, export=False, check_session=None, in_scope=False) -> ExecutionScope:
         try:
-            scope = self._scope(record.execution.id)
+            scope = self._reads.scope(record.execution.id)
             if record.execution.workspace_id is not None:
                 self._check_workspace(record.owner_id, record.execution.workspace_id, record.target)
-            scope.check(record, access)
-            if export:
-                check_target(access, record.owner_id, record.target, TargetOperation.CSV_EXPORT,
-                             expected=scope.binding)
+            if scope.report_id != getattr(access, "resource_id", None):
+                raise ConsoleServiceError(403, "report_result_private", "Use the original report to read this result.")
+            if scope.target != record.target:
+                raise ConsoleServiceError(409, "console_target_changed", "The database target changed")
+            # use_operation already resolves the complete grant on every provider
+            # callback. Opening the same file here would consume nested I/O permits.
+            if not in_scope:
+                also = (*scope.also, TargetOperation.CSV_EXPORT) if export else scope.also
+                check_target(access, record.owner_id, scope.target, scope.operation, expected=scope.binding,
+                             **_operation_options(access, scope.target, also, check_session, scope.permissions))
             # Retained reads may use ordinary product access after the original
             # assistant is gone. The execution still depends on every source.
             if scope.check_sources is not None:
@@ -767,32 +743,32 @@ class ConsoleService:
             if scope.approved_sources is not None:
                 with console_access_errors():
                     check_retained_sources(self._connections, scope.binding, scope.approved_sources)
+            if check_session is not None:
+                check_session()
             # A peer can observe revocation while these metadata reads block.
-            return self._scope(record.execution.id)
+            return self._reads.scope(record.execution.id)
         except (ConsoleServiceError, ApiProblem):
-            self._retire_local_results(record.owner_id, record.execution.workspace_id, record.execution.id,
+            self._reads.retire(record.owner_id, record.execution.workspace_id, record.execution.id,
                                        invalidate=True)
             raise
 
     def schemoo_sources(self, owner_id: str, execution_id: str, binding: TargetBinding):
         """Carry the exact evidence from an authorized Schemoo read into its consuming turn."""
-        scope = self._scope(execution_id)
+        scope = self._reads.scope(execution_id)
         if binding.product != "schemoo" or binding.actor_id != owner_id or scope.binding != binding:
             raise ConsoleServiceError(404, "console_execution_not_found", "Console execution was not found")
         if scope.check_sources is not None and not scope.source_entries:
             raise ConsoleServiceError(410, "console_result_replay_required", "Run the query again.")
-        operations = (scope.operation, TargetOperation.EXPLAIN) if scope.also_explain else (scope.operation,)
+        operations = (scope.operation, *scope.also)
         return (scope.source_entries or {}).items(), operations
 
     def authorize_managed_result(self, owner_id: str, execution_id: str, connection_access) -> None:
         """Recheck a product's database grant before serving retained data."""
         self._authorize_record(self._owned_record(owner_id, execution_id), connection_access)
 
-    def _check_statement(self, record, access, check_session, index: int) -> None:
+    def _check_statement(self, record, access, check_session, index: int, *, in_scope=False) -> None:
         try:
-            if check_session is not None:
-                check_session()
-            self._authorize_record(record, access)
+            self._authorize_record(record, access, check_session=check_session, in_scope=in_scope)
         except (ConsoleServiceError, ApiProblem) as error:
             raise _StatementAccessError(error, index) from error
         # A backend signal sent during a metadata or login wait hits an idle
@@ -805,22 +781,22 @@ class ConsoleService:
     @contextmanager
     def _execution_session(self, record, access, *, export=False, active=None, check_session=None):
         """Resolve this operation afresh. Retained leases never retain the resolver."""
-        scope = self._scope(record.execution.id)
+        scope = self._reads.scope(record.execution.id)
 
         def check():
             if active is None:
-                self._authorize_record(record, access, export=export)
-                if check_session is not None:
-                    check_session()
+                self._authorize_record(record, access, check_session=check_session, in_scope=True)
             else:
-                self._check_statement(record, access, check_session, 0)
+                self._check_statement(record, access, check_session, 0, in_scope=True)
 
+        also = (*scope.also, TargetOperation.CSV_EXPORT) if export else scope.also
         with (
             console_access_errors(),
             access.use_operation(
                 record.owner_id, record.target.connection_id, scope.operation,
                 expected=scope.binding, check_access=check,
                 cancel=active.cancel if active is not None else None,
+                **_operation_options(access, record.target, also, check_session, scope.permissions),
             ) as use,
             use.adapter.session(record.target.namespace) as session,
         ):
@@ -842,7 +818,7 @@ class ConsoleService:
             active = _ActiveConsoleExecution()
 
             def authorize(index: int) -> None:
-                self._check_statement(record, access, check_session, index)
+                self._check_statement(record, access, check_session, index, in_scope=True)
 
             def publish(lease: RetainedRead) -> bool:
                 with self._active_targets_lock:
@@ -855,33 +831,29 @@ class ConsoleService:
                 return accepted
 
             with (
-                self._dispatch(execution_id, active),
+                self._dispatch(record, active) as scope,
                 self._execution_session(record, access, active=active, check_session=check_session) as session,
             ):
                 if not isinstance(session, RetainedSession):
                     raise BackendUnavailableError()
-                self._make_read_session_capacity(record.target)
-                parameters = self._scope(execution_id).parameters or ((),) * len(record.statements)
-                statements = tuple(Statement(sql, args) for sql, args in zip(record.statements, parameters, strict=True))
+                self._reads.make_capacity(record.target)
                 with self._operation(execution_id, "preparing", authorize=authorize):
                     read = session.open_read(
-                        statements,
+                        scope.statements, explain_analyze=scope.explain_analyze,
                         on_started=publish, page_memory_bytes=self._page_memory_bytes,
                     )
-                authorize(0)
+                self._check_statement(record, access, check_session, 0)
                 expires_at = self._clock() + self._result_ttl
                 completed = self._repository.succeed(owner_id, execution_id, read.results, expires_at, self._clock())
                 if completed.execution.status == "cancelled":
                     return
-                authorize(0)
-                with self._transient_results_lock:
-                    if active.cancelled:
-                        raise ConsoleCancelledError()
-                    self._retain_results(record, completed.execution, read.results, expires_at, read_session=read)
-                    read = None
+                self._check_statement(record, access, check_session, 0)
+                self._reads.publish(record, completed.execution, read.results, expires_at,
+                                    read=read, cancel=active.cancel)
+                read = None
         except Exception as error:
             if record is not None:
-                self._retire_local_results(owner_id, record.execution.workspace_id, execution_id)
+                self._reads.retire(owner_id, record.execution.workspace_id, execution_id)
             self._record_run_failure(owner_id, execution_id, error)
         finally:
             if read is not None:
@@ -1064,7 +1036,7 @@ class ConsoleService:
                 )
             scope = self._bind_execution(
                 dialect, self._connections, owner_id, record.target, TargetOperation.RAW_SESSION,
-                script.statements, session.binding, approved_sources,
+                tuple(Statement(sql) for sql in script.statements), session.binding, approved_sources,
             )
             if check_session is not None:
                 check_session()
@@ -1085,7 +1057,7 @@ class ConsoleService:
             except ConsoleRepositoryError as error:
                 raise self._repository_error(error) from error
             session.expires_at = expires_at
-            self._remember_scope(execution.execution.id, scope)
+            self._reads.remember(execution.execution, scope)
             return execution.execution
 
     @contextmanager
@@ -1149,7 +1121,7 @@ class ConsoleService:
 
                 active.lease = session.lease
                 with (
-                    self._dispatch(execution_id, active),
+                    self._dispatch(record, active) as scope,
                     self._execution_session(
                         record, self._connections, active=active, check_session=check_session
                     ) as scoped,
@@ -1160,7 +1132,7 @@ class ConsoleService:
                     with self._operation(execution_id, "executing", authorize=authorize):
                         authorize(0)
                         results = session.lease.execute(
-                            tuple(Statement(sql) for sql in record.statements), session=scoped
+                            scope.statements, session=scoped
                         )
                     authorize(0)
                 expires_at = self._clock() + self._result_ttl
@@ -1176,9 +1148,9 @@ class ConsoleService:
                     # Retire the transaction before another request can commit.
                     self._expire_live_transaction(owner_id, transaction_id, session, self._clock())
                     return
-                if self._scope(execution_id).approved_sources is not None:
+                if self._reads.scope(execution_id).approved_sources is not None:
                     self._authorize_record(record, self._connections)
-                self._retain_results(record, completed.execution, results, expires_at)
+                self._reads.publish(record, completed.execution, results, expires_at)
         except Exception as error:
             self._record_run_failure(owner_id, execution_id, error)
 
@@ -1204,17 +1176,7 @@ class ConsoleService:
         for transaction_id, session in sessions:
             with session.lock:
                 self._expire_live_transaction(session.owner_id, transaction_id, session, now)
-        with self._transient_results_lock:
-            read_sessions = [
-                active.lease for active in self._active_read_sessions.values()
-            ]
-            self._active_read_sessions.clear()
-            self._execution_scopes.clear()
-            self._protected_results.clear()
-            self._transient_results.clear()
-            self._result_cursors.clear()
-        for read_session in read_sessions:
-            read_session.close()
+        self._reads.close()
 
     def is_shared_report_execution(self, execution_id: str) -> bool:
         try:
@@ -1234,11 +1196,13 @@ class ConsoleService:
 
     def read_owned(
         self, owner_id: str, execution_id: str, connections: ConnectionService | ProductConnectionAccess,
+        *, check_session=None,
     ) -> _ExecutionRead:
-        return self._read_record(self._owned_record(owner_id, execution_id), connections)
+        return self._read_record(self._owned_record(owner_id, execution_id), connections, check_session=check_session)
 
     def _read_record(
         self, record: ConsoleExecutionRecord, connections: ConnectionService | ProductConnectionAccess,
+        *, check_session=None,
     ) -> _ExecutionRead:
         # The durable origin outlives both the result lease and this process.
         if record.report_only:
@@ -1246,14 +1210,14 @@ class ConsoleService:
                 403, "report_result_private",
                 "Shared report results are available only through their authorized report stream.",
             )
-        scope = self._scope(record.execution.id)
+        scope = self._reads.scope(record.execution.id)
         if hasattr(connections, "for_product"):
             access = connections.for_product(scope.binding.product)
         else:
             # Direct Schemoo tool calls already pass product-scoped access.
             access = connections
-        self._authorize_record(record, access)
-        return _ExecutionRead(self, record, access, scope.binding)
+        self._authorize_record(record, access, check_session=check_session)
+        return _ExecutionRead(self, record, access, scope.binding, check_session)
 
     def _workspace_record(
         self, owner_id: str, workspace_id: str | None, execution_id: str,
@@ -1265,39 +1229,30 @@ class ConsoleService:
 
     def get(self, owner_id: str, workspace_id: str | None, execution_id: str, *, sources=None, check_session=None) -> ConsoleExecution:
         record = self._workspace_record(owner_id, workspace_id, execution_id)
-        scope = self._authorize_record(record, self._connections)
-        if check_session is not None:
-            check_session()
+        scope = self._authorize_record(record, self._connections, check_session=check_session)
         if sources is not None and scope.approved_sources is not None:
             sources.update(scope.approved_sources)
         return record.execution
 
     def cancel(
-        self, owner_id: str, workspace_id: str | None, execution_id: str,
+        self, owner_id: str, workspace_id: str | None, execution_id: str, *, check_session=None,
     ) -> ConsoleExecution | ReportCancellation:
         try:
             self._workspace_record(owner_id, workspace_id, execution_id)
             # Workspace-less cleanup can belong to a different product.
             access = self._connections if workspace_id is not None else None
-            return self.cancel_owned(owner_id, execution_id, access)
+            return self.cancel_owned(owner_id, execution_id, access, check_session=check_session)
         except Exception:
             # Connection acquisition itself can fail before repository mapping.
             # A late reservation may have only a protection marker. If metadata
             # is down, the original owner can still interrupt its local fetch.
             if workspace_id is None:
-                with self._transient_results_lock:
-                    if self._protected_results.get(execution_id) == owner_id:
-                        self._protected_results.pop(execution_id)
-                        active = self._active_read_sessions.get(execution_id)
-                    else:
-                        active = None
-                if active is not None and active.owner_id == owner_id and active.workspace_id is None:
-                    self._interrupt_read(active)
+                self._reads.interrupt(owner_id, execution_id, protected_only=True)
             raise
 
     def cancel_owned(
         self, owner_id: str, execution_id: str,
-        connections: ConnectionService | ProductConnectionAccess | None = None,
+        connections: ConnectionService | ProductConnectionAccess | None = None, *, check_session=None,
     ) -> ConsoleExecution | ReportCancellation:
         """Interrupt by exact owner, independently of permission to see the receipt."""
         try:
@@ -1312,12 +1267,7 @@ class ConsoleService:
                 active.cancel.cancel()
             except GatewayError:
                 pass
-        with self._transient_results_lock:
-            retained = self._active_read_sessions.get(execution_id)
-            self._protected_results.pop(execution_id, None)
-        if retained is not None:
-            self._interrupt_read(retained)
-            self._retire_local_results(owner_id, record.execution.workspace_id, execution_id)
+        self._reads.interrupt(owner_id, execution_id)
         # A running worker can publish its terminal state while being signalled.
         if record.execution.status == "running":
             record = self._owned_record(owner_id, execution_id)
@@ -1325,38 +1275,30 @@ class ConsoleService:
         # Ownership, interruption and status lookup failures still propagate.
         if connections is not None and not record.report_only:
             try:
-                return self._read_record(record, connections).execution
+                return self._read_record(record, connections, check_session=check_session).execution
             except (ConsoleServiceError, ApiProblem, MetadataStorageUnavailableError):
                 pass
         return ReportCancellation(id=record.execution.id, status=record.execution.status)
 
-    @staticmethod
-    def _interrupt_read(retained: _ActiveConsoleReadSession) -> None:
-        retained.lease.cancel()
-
     @contextmanager
-    def _dispatch(self, execution_id, active):
-        # A result's retention period must not become a query timeout. Keep the
-        # reservation pinned while the gateway owns dispatch and cleanup.
-        with self._transient_results_lock:
-            scope = self._scope(execution_id)
-            self._execution_scopes[execution_id] = (scope, None)
-        with self._active_targets_lock:
-            self._active_targets[execution_id] = active
-        try:
-            yield
-        finally:
+    def _dispatch(self, record, active):
+        execution_id = record.execution.id
+        with self._reads.dispatch(record) as scope:
             with self._active_targets_lock:
-                self._active_targets.pop(execution_id, None)
-            with self._transient_results_lock:
-                if execution_id in self._execution_scopes:
-                    if self._execution_scopes[execution_id][1] is None:
-                        self._execution_scopes[execution_id] = (replace(scope, parameters=()), self._clock() + self._result_ttl)
+                self._active_targets[execution_id] = active
+            try:
+                yield scope
+            finally:
+                with self._active_targets_lock:
+                    self._active_targets.pop(execution_id, None)
 
     @contextmanager
     def _operation(self, execution_id: str, phase: str, statement_index=None, *, authorize=None):
         started = time.monotonic()
         with self._active_targets_lock:
+            for key, value in list(self._activity.items()):
+                if not value.get("active") and started - value.get("started", started) > self._result_ttl.total_seconds():
+                    self._activity.pop(key, None)
             state = self._activity.setdefault(execution_id, {})
             if phase in {"preparing", "executing"}:
                 state["completedStatementIndexes"] = []
@@ -1396,14 +1338,13 @@ class ConsoleService:
 
     def _activity_for(self, record: ConsoleExecutionRecord, access=None, *, check_session=None) -> dict:
         access = self._connections if access is None else access
-        self._authorize_record(record, access)
+        self._authorize_record(record, access, check_session=check_session)
         receipt = record.execution
         execution_id = receipt.id
         with self._active_targets_lock:
             state = dict(self._activity.get(execution_id, {}))
             execution = self._active_targets.get(execution_id)
-        with self._transient_results_lock:
-            retained = self._active_read_sessions.get(execution_id)
+        retained = self._reads.lease(execution_id)
         active = bool(state.get("active")) or receipt.status == "running"
         result = {
             "executionId": execution_id,
@@ -1422,18 +1363,19 @@ class ConsoleService:
             result["phase"] = receipt.status
         if receipt.transaction_id and receipt.workspace_id is not None:
             result["transactionStatus"] = self.get_transaction(record.owner_id, receipt.workspace_id, receipt.transaction_id).status
-        lease = retained.lease if retained is not None else execution.lease if execution is not None else None
+        lease = retained if retained is not None else execution.lease if execution is not None else None
         if active and lease is not None:
             try:
                 with self._execution_session(record, access, check_session=check_session) as session:
                     result.update(lease.activity(
                         session=session, started_before=state.get("backendObservedAt", receipt.created_at),
                     ))
+            except (ConsoleServiceError, ApiProblem):
+                self._reads.retire(record.owner_id, receipt.workspace_id, execution_id)
+                raise
             except GatewayError:
                 result["monitoringMessage"] = "Database activity is temporarily unavailable; execution continues."
-        self._authorize_record(record, access)
-        if check_session is not None:
-            check_session()
+        self._authorize_record(record, access, check_session=check_session)
         return result
 
     def page(self, owner_id, workspace_id, execution_id, result_id, cursor, *,
@@ -1447,82 +1389,43 @@ class ConsoleService:
         *, check_session=None,
     ) -> ConsoleResultPage:
         owner_id, execution_id = record.owner_id, record.execution.id
-        self._authorize_record(record, access)
-        if check_session is not None:
-            check_session()
-        now = self._clock()
-        with self._transient_results_lock:
-            self._purge_transient_results(now)
-            result = self._transient_results.get(result_id)
-            if result is None or result.pending_close or result.owner_id != owner_id or result.execution_id != execution_id:
-                raise ConsoleServiceError(410, "console_result_replay_required", "This result is no longer available; run the query again")
-            batch_size = result.page_size if page_size is None else page_size
-            if type(batch_size) is not int or not 1 <= batch_size <= min(result.page_size, self._row_page_size):
-                raise ConsoleServiceError(422, "console_page_size_limit",
-                    f"Rows per batch must be between 1 and {min(result.page_size, self._row_page_size)}")
-            offset = 0
-            if cursor is None and result.read_session is not None and result.first_page_requested:
-                raise ConsoleServiceError(410, "console_result_gone",
-                    "The first page was already requested. Continue with its next cursor or run the query again.")
-            if cursor is None and result.read_session is not None:
-                # Claim before releasing the lock: a forward-only read cannot
-                # safely be replayed even if the first fetch later fails.
-                result.first_page_requested = True
-            if cursor is not None:
-                value = self._result_cursors.pop(cursor, None)
-                if value is None or value[0] != result_id or value[2] <= now:
-                    raise ConsoleServiceError(410, "console_result_gone", "This result page cursor has expired or was already used")
-                offset = value[1]
-            result.active_exports += 1  # A lease also protects in-flight page fetches.
-            active = self._active_read_sessions.get(execution_id)
-            if execution_id in self._active_read_sessions:
-                self._active_read_sessions.move_to_end(execution_id)
+        self._authorize_record(record, access, check_session=check_session)
+        active, result, offset, batch_size = self._reads.page(record, result_id, cursor, page_size)
         try:
             with self._operation(execution_id, "fetching", result.query.statement_index) as state:
-                with active.fetch_lock if active is not None else nullcontext():
-                    self._authorize_record(record, access)
+                with active.fetch_lock if active.lease is not None else nullcontext():
                     index = result.query.statement_index
-                    if result.read_session is None:
+                    if active.lease is None:
                         rows = result.query.rows[offset:offset + batch_size]
                         buffered = False
                     else:
                         with self._execution_session(record, access, check_session=check_session) as session:
-                            rows = result.read_session.page(index, offset, batch_size, session=session)
-                            buffered = result.read_session.has_buffered_rows(index, session=session)
+                            rows = active.lease.page(index, offset, batch_size, session=session)
+                            buffered = result.query.row_count is None and active.lease.has_buffered_rows(index, session=session)
                 with self._active_targets_lock:
                     state["fetchedRows"] = state.get("fetchedRows", 0) + len(rows)
-            self._authorize_record(record, access)
             next_offset = offset + len(rows)
             count = result.query.row_count
-            has_more = (len(rows) == batch_size or buffered) if result.read_session is not None and count is None else next_offset < (count if count is not None else len(result.query.rows))
+            has_more = (len(rows) == batch_size or buffered) if active.lease is not None and count is None else next_offset < (count if count is not None else len(result.query.rows))
             if not has_more:
                 with self._active_targets_lock:
                     indexes = state.setdefault("completedStatementIndexes", [])
                     if result.query.statement_index not in indexes:
                         indexes.append(result.query.statement_index)
-            next_cursor = None
-            with self._transient_results_lock:
-                if has_more and not result.pending_close:
-                    next_cursor = f"crc_{secrets.token_hex(16)}"
-                    self._result_cursors[next_cursor] = (result_id, next_offset, result.expires_at)
+            next_cursor = self._reads.cursor(result_id, result, next_offset) if has_more else None
             page = ConsoleResultPage(execution_id=execution_id, result_id=result_id,
                 columns=list(result.query.columns), rows=[list(row) for row in rows],
                 next_cursor=next_cursor, truncated=result.query.truncated, expires_at=result.expires_at)
-            self._authorize_record(record, access)
-            if check_session is not None:
-                check_session()
+            self._authorize_record(record, access, check_session=check_session)
             return page
         except GatewayError as error:
-            if isinstance(error, (ConsoleCancelledError, ConsoleQueryError, ConsoleLimitError)):
-                with self._transient_results_lock:
-                    for item in self._transient_results.values():
-                        if item.execution_id == execution_id:
-                            item.pending_close = True
+            self._reads.retire(owner_id, record.execution.workspace_id, execution_id)
             raise self._gateway_error(error) from error
+        except Exception:
+            self._reads.retire(owner_id, record.execution.workspace_id, execution_id)
+            raise
         finally:
-            with self._transient_results_lock:
-                result.active_exports -= 1
-                self._purge_transient_results(self._clock())
+            self._reads.release(result)
 
     def close_result(self, owner_id, workspace_id, execution_id, result_id) -> None:
         try:
@@ -1534,44 +1437,11 @@ class ConsoleService:
         finally:
             # A failed metadata write cannot keep a request-owned cursor alive.
             # The local lease is independently bound to the full caller identity.
-            self._retire_local_results(owner_id, workspace_id, execution_id, (result_id,))
+            self._reads.retire(owner_id, workspace_id, execution_id, (result_id,))
 
     def retire_read_target(self, owner_id: str, execution_id: str) -> None:
         """Discard a joined product read when its durable receipt is unavailable."""
-        self._retire_local_results(owner_id, None, execution_id)
-
-    def _retire_local_results(self, owner_id, workspace_id, execution_id, result_ids=None, *, invalidate=False):
-        with self._transient_results_lock:
-            retired = {
-                key for key, item in self._transient_results.items()
-                if item.owner_id == owner_id and item.workspace_id == workspace_id
-                and item.execution_id == execution_id and (result_ids is None or key in result_ids)
-            }
-            if not retired and result_ids is not None:
-                return
-            if invalidate:
-                # A receipt poll can observe revocation before the first result
-                # exists. Fence dispatch, publication and any leased exports.
-                entry = self._execution_scopes.get(execution_id)
-                if entry is not None and entry[0].binding.actor_id == owner_id:
-                    del self._execution_scopes[execution_id]
-            for key in retired:
-                current = self._transient_results[key]
-                if current.active_exports:
-                    current.pending_close = True
-                else:
-                    del self._transient_results[key]
-            self._result_cursors = {
-                token: value for token, value in self._result_cursors.items()
-                if value[0] not in retired
-            }
-            if any(item.execution_id == execution_id for item in self._transient_results.values()):
-                return
-            if workspace_id is None and self._protected_results.get(execution_id) == owner_id:
-                del self._protected_results[execution_id]
-            active = self._active_read_sessions.get(execution_id)
-            if active is not None and active.owner_id == owner_id and active.workspace_id == workspace_id:
-                self._active_read_sessions.pop(execution_id).lease.close()
+        self._reads.retire(owner_id, None, execution_id)
 
     def export_csv(
         self,
@@ -1580,47 +1450,25 @@ class ConsoleService:
         execution_id: str,
         result_id: str,
         *,
-        connection_access=None,
+        connection_access=None, check_session=None,
     ) -> _ConsoleCsvExport:
         """Stream a transient result without buffering it in metadata or a file."""
 
         record = self._workspace_record(owner_id, workspace_id, execution_id)
         access = self._connections if connection_access is None else connection_access
-        return self._export_csv(record, result_id, access)
+        return self._export_csv(record, result_id, access, check_session=check_session)
 
     def _export_csv(
-        self, record: ConsoleExecutionRecord, result_id: str, access: ProductConnectionAccess,
+        self, record: ConsoleExecutionRecord, result_id: str, access: ProductConnectionAccess, *, check_session=None,
     ) -> _ConsoleCsvExport:
         owner_id = record.owner_id
         execution_id = record.execution.id
         workspace_id = record.execution.workspace_id
-        self._authorize_record(record, access, export=True)
-        now = self._clock()
-        with self._transient_results_lock:
-            self._purge_transient_results(now)
-            result = self._transient_results.get(result_id)
-            if (
-                result is None
-                or result.pending_close
-                or result.owner_id != owner_id
-                or result.workspace_id != workspace_id
-                or result.execution_id != execution_id
-            ):
-                raise ConsoleServiceError(
-                    410,
-                    "console_result_replay_required",
-                    "This result is no longer available; run the query again before exporting",
-                )
-            # Only a forward-only export owns a single cursor. Reserve before
-            # sending CSV headers, independently of the UI pagination cursor.
-            if result.read_session is not None and result.query.row_count is None:
-                if result.streaming_export_claimed:
-                    raise ConsoleServiceError(409, "console_export_already_started",
-                        "This CSV export has already started. Run the query again to start another export.")
-                result.streaming_export_claimed = True
-            result.active_exports += 1
-            active = self._active_read_sessions.get(execution_id)
+        def check():
+            self._authorize_record(record, access, export=True, check_session=check_session)
 
+        check()
+        active, result = self._reads.export(record, result_id)
         fetch_started = False
 
         def stream() -> Iterator[bytes]:
@@ -1630,26 +1478,36 @@ class ConsoleService:
                 try:
                     # Streaming can outlive the receipt or its grant. Keep these
                     # live checks separate from the request's initial admission.
-                    self._authorize_record(record, access, export=True)
+                    check()
                     buffer = io.StringIO(newline="")
                     writer = csv.writer(buffer)
-                    writer.writerow([column.name for column in result.query.columns])
+                    names = [column.name for column in result.query.columns]
+                    if is_file_id(record.target.connection_id) and active.lease is not None:
+                        # Even an empty result exposes source metadata. Validate the
+                        # lease and schema before returning its first CSV bytes.
+                        with export.fetching(active.fetch_lock) as accepted:
+                            if not accepted:
+                                return
+                            with self._execution_session(record, access, export=True, check_session=check_session) as session:
+                                active.lease.has_buffered_rows(result.query.statement_index, session=session)
+                        names = [csv_header(name) for name in names]
+                        check()
+                    writer.writerow(names)
                     yield buffer.getvalue().encode("utf-8")
                     row_count = result.query.row_count
                     while row_count is None or offset < row_count:
-                        if result.read_session is None:
-                            self._authorize_record(record, access, export=True)
+                        if active.lease is None:
+                            check()
                             rows = result.query.rows[
                                 offset : offset + result.page_size
                             ]
                         else:
-                            assert active is not None
                             with export.fetching(active.fetch_lock) as accepted:
                                 if not accepted:
                                     return
-                                with self._execution_session(record, access, export=True) as session:
+                                with self._execution_session(record, access, export=True, check_session=check_session) as session:
                                     fetch_started = True
-                                    rows = result.read_session.export_page(
+                                    rows = active.lease.export_page(
                                         result.query.statement_index, offset, result.page_size, session=session
                                     )
                             with self._active_targets_lock:
@@ -1660,30 +1518,26 @@ class ConsoleService:
                         buffer = io.StringIO(newline="")
                         writer = csv.writer(buffer)
                         writer.writerows(rows)
-                        self._authorize_record(record, access, export=True)
+                        check()
                         yield buffer.getvalue().encode("utf-8")
                         offset += len(rows)
                     with self._active_targets_lock:
                         indexes = state.setdefault("completedStatementIndexes", [])
                         if result.query.statement_index not in indexes:
                             indexes.append(result.query.statement_index)
-                except (ConsoleCancelledError, ConsoleQueryError, ConsoleLimitError):
-                    with self._transient_results_lock:
-                        for item in self._transient_results.values():
-                            if item.execution_id == execution_id:
-                                item.pending_close = True
+                except Exception:
+                    self._reads.retire(owner_id, workspace_id, execution_id)
                     raise
 
         def release():
-            with self._transient_results_lock:
-                if not fetch_started:
-                    result.streaming_export_claimed = False
-                result.active_exports -= 1
-                self._purge_transient_results(self._clock())
+            self._reads.release(result, unused_export=not fetch_started)
 
         def cancel():
-            if active is not None:
-                self._interrupt_read(active)
+            if active.lease is not None:
+                try:
+                    active.lease.cancel()
+                finally:
+                    self._reads.retire(owner_id, workspace_id, execution_id)
 
         export = _ConsoleCsvExport(stream(), release, cancel)
         return export
@@ -1691,7 +1545,7 @@ class ConsoleService:
     def _record_history(self, record: ConsoleExecutionRecord) -> None:
         if self._query_history_limit == 0 or record.execution.workspace_id is None:
             return
-        if self._scope(record.execution.id).approved_sources is not None:
+        if self._reads.scope(record.execution.id).approved_sources is not None:
             # Plain SQL history cannot enforce the assistant's contributing grants.
             return
         try:
@@ -1706,98 +1560,6 @@ class ConsoleService:
             # History is convenience state and must never prevent PostgreSQL
             # execution after the authoritative target accepted the request.
             return
-
-    def _retain_results(
-        self,
-        record: ConsoleExecutionRecord,
-        execution: ConsoleExecution,
-        results: tuple[QueryResult, ...],
-        expires_at: datetime,
-        *,
-        read_session: RetainedRead | None = None,
-    ) -> None:
-        summaries = {item.statement_index: item for item in execution.results}
-        with self._transient_results_lock:
-            self._execution_scopes[execution.id] = (replace(self._scope(execution.id), parameters=()), expires_at)
-            self._purge_transient_results(self._clock())
-            if not summaries:
-                self._protected_results.pop(execution.id, None)
-            for query in results:
-                summary = summaries.get(query.statement_index)
-                if summary is None:
-                    continue
-                self._transient_results[summary.id] = _TransientConsoleResult(
-                    owner_id=record.owner_id,
-                    workspace_id=execution.workspace_id,
-                    execution_id=execution.id,
-                    result_id=summary.id,
-                    query=query,
-                    page_size=record.page_size,
-                    expires_at=expires_at,
-                    read_session=read_session,
-                )
-            if read_session is not None:
-                self._active_read_sessions[execution.id] = _ActiveConsoleReadSession(
-                    owner_id=record.owner_id,
-                    workspace_id=execution.workspace_id,
-                    connection_id=record.target.connection_id,
-                    connection_revision=record.target.connection_revision,
-                    lease=read_session,
-                )
-                self._active_read_sessions.move_to_end(execution.id)
-                while len(self._active_read_sessions) > self._maximum_live_read_sessions:
-                    candidate = next(((key, value) for key, value in self._active_read_sessions.items()
-                        if key != execution.id and self._read_session_evictable(key)), None)
-                    if candidate is None:
-                        # Concurrent admissions may fill capacity after the preflight.
-                        # Release this newly admitted result, never an existing lease.
-                        self._active_read_sessions.pop(execution.id)
-                        self._protected_results.pop(execution.id, None)
-                        for key in [key for key, value in self._transient_results.items() if value.execution_id == execution.id]:
-                            self._transient_results.pop(key)
-                        raise ConnectionCapacityError("console.results.maximum_live_read_sessions",
-                            self._maximum_live_read_sessions, len(self._active_read_sessions) + 1)
-                    evicted_execution, evicted = candidate
-                    self._active_read_sessions.pop(evicted_execution)
-                    self._evict_read_session(evicted_execution, evicted)
-
-    def _purge_transient_results(self, now: datetime) -> None:
-        self._execution_scopes = {
-            key: entry for key, entry in self._execution_scopes.items() if entry[1] is None or entry[1] > now
-        }
-        self._protected_results = {
-            key: owner for key, owner in self._protected_results.items() if key in self._execution_scopes
-        }
-        with self._active_targets_lock:
-            for key, value in list(self._activity.items()):
-                if not value.get("active") and time.monotonic() - value.get("started", 0) > self._result_ttl.total_seconds():
-                    self._activity.pop(key, None)
-        expired = {
-            result_id for result_id, result in self._transient_results.items()
-            if (result.expires_at <= now or result.pending_close) and result.active_exports == 0
-        }
-        released_executions = {self._transient_results[result_id].execution_id for result_id in expired}
-        for result_id in expired:
-            self._transient_results.pop(result_id, None)
-        remaining_executions = {result.execution_id for result in self._transient_results.values()}
-        for execution_id in released_executions - remaining_executions:
-            self._protected_results.pop(execution_id, None)
-        self._result_cursors = {
-            token: value for token, value in self._result_cursors.items()
-            if value[0] not in expired and value[2] > now
-        }
-        self._close_unreferenced_read_sessions()
-
-    def _close_unreferenced_read_sessions(self) -> None:
-        referenced = {
-            result.execution_id for result in self._transient_results.values()
-            if result.read_session is not None
-        }
-        for execution_id in list(self._active_read_sessions):
-            if execution_id in referenced:
-                continue
-            self._active_read_sessions.pop(execution_id).lease.close()
-            self._protected_results.pop(execution_id, None)
 
     def _reclaim_expired_transaction(self, connection_id, connection_revision, global_capacity=False):
         """At capacity, retire an expired transaction before evicting a live read."""
@@ -1825,80 +1587,6 @@ class ConsoleService:
             return True
         finally:
             session.lock.release()
-
-    def _reclaim_read_session(self, connection_id, connection_revision, global_capacity=False):
-        """Release one inactive read cursor for shared retained-session admission."""
-        with self._transient_results_lock:
-            self._purge_transient_results(self._clock())
-            candidate = next(((execution_id, active)
-                for execution_id, active in self._active_read_sessions.items()
-                if (global_capacity or (active.connection_id == connection_id
-                    and active.connection_revision == connection_revision))
-                and self._read_session_evictable(execution_id)), None)
-            if candidate is None:
-                return False
-            execution_id, active = candidate
-            self._active_read_sessions.pop(execution_id)
-            self._evict_read_session(execution_id, active,
-                limit_name="postgres.connections.maximum_total" if global_capacity else "postgres.connections.maximum_per_identity")
-            return True
-
-    def _read_session_evictable(self, execution_id):
-        return execution_id not in self._protected_results and not any(
-            result.execution_id == execution_id and result.active_exports > 0
-            for result in self._transient_results.values())
-
-    def _make_read_session_capacity(self, target: ConsoleTarget) -> None:
-        """Admit new reads without discarding protected dashboard cursors."""
-        with self._transient_results_lock:
-            self._purge_transient_results(self._clock())
-            for global_capacity, limit, limit_name in (
-                (False, self._maximum_live_read_sessions_per_identity, "console.results.maximum_live_read_sessions_per_identity"),
-                (True, self._maximum_live_read_sessions, "console.results.maximum_live_read_sessions"),
-            ):
-                matching = [(key, value) for key, value in self._active_read_sessions.items()
-                    if global_capacity or (value.connection_id == target.connection_id
-                    and value.connection_revision == target.connection_revision)]
-                while len(matching) >= limit:
-                    candidate = next((value for value in matching if self._read_session_evictable(value[0])), None)
-                    if candidate is None:
-                        raise ConnectionCapacityError(limit_name, limit, len(matching) + 1)
-                    execution_id, active = candidate
-                    self._active_read_sessions.pop(execution_id)
-                    self._evict_read_session(execution_id, active, limit_name=limit_name, limit=limit)
-                    matching = [value for value in matching if value[0] != execution_id]
-
-    def _evict_read_session(
-        self,
-        execution_id: str,
-        active: _ActiveConsoleReadSession,
-        *,
-        limit_name: str = "console.results.maximum_live_read_sessions",
-        limit: int | None = None,
-    ) -> None:
-        active.lease.close()
-        result_ids = {
-            result_id for result_id, transient in self._transient_results.items()
-            if transient.execution_id == execution_id
-        }
-        for result_id in result_ids:
-            self._transient_results.pop(result_id, None)
-        self._result_cursors = {
-            token: value for token, value in self._result_cursors.items()
-            if value[0] not in result_ids
-        }
-        self._record_limit_event(
-            LimitEventNotice(
-                resource="console_live_read_sessions",
-                limit_name=limit_name,
-                configured_limit=limit or self._maximum_live_read_sessions,
-                observed_value=(limit or self._maximum_live_read_sessions) + 1,
-                outcome="evicted",
-            ),
-            error_code="console_read_session_evicted",
-            owner_id=active.owner_id,
-            workspace_id=active.workspace_id,
-        )
 
     @staticmethod
     def _statement_error_details(error: ConsoleStatementValidationError) -> dict[str, object]:
@@ -2171,7 +1859,7 @@ class ConsoleService:
             raise ConsoleServiceError(
                 409,
                 "console_target_required",
-                "SQL requires a workspace connected to PostgreSQL",
+                "SQL requires a workspace connected to a database",
             )
         with console_access_errors(missing_status=409):
             profile = self._connections.get(owner_id, workspace.connection_id)
@@ -2182,7 +1870,7 @@ class ConsoleService:
                 "The workspace database no longer matches its connection",
             )
         if (getattr(profile, "owner_id", None) or owner_id) != (getattr(workspace, "connection_owner_id", None) or owner_id):
-            raise ConsoleServiceError(409, "console_target_changed", "The workspace PostgreSQL identity changed")
+            raise ConsoleServiceError(409, "console_target_changed", "The workspace database identity changed")
         return workspace, ConsoleTarget(
             connection_id=profile.id,
             connection_revision=profile.revision,
@@ -2256,14 +1944,12 @@ class ConsoleService:
             raise ConsoleServiceError(404, "workspace_not_found", str(error)) from error
 
     def _record_run_failure(self, owner_id: str, execution_id: str, error: Exception) -> None:
-        with self._transient_results_lock:
-            if self._protected_results.get(execution_id) == owner_id:
-                del self._protected_results[execution_id]
+        self._reads.abandon(owner_id, execution_id)
         try:
             current = self._repository.get(owner_id, execution_id)
             cancelled = current.cancel_requested or isinstance(
                 error, ConsoleCancelledError
-            )
+            ) or getattr(error, "code", None) in {"snapshot_cancelled", "working_cancelled"}
             if isinstance(error, (ConsoleQueryError, ConsoleLimitError)):
                 statement_index = error.statement_index
                 code = error.code
@@ -2283,7 +1969,7 @@ class ConsoleService:
             elif isinstance(error, ConnectionNotFoundError):
                 statement_index = None
                 code = "console_connection_revoked"
-                message = "Access to the PostgreSQL connection was revoked"
+                message = "Access to the database connection was revoked"
             elif isinstance(error, (GatewayError, ConsoleServiceError, ApiProblem)):
                 statement_index = None
                 code = error.code

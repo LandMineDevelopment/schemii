@@ -7,6 +7,8 @@ from pydantic import Field, StrictBool
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.targets import target_api_problem
 from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
+from schemii.common.connections.file_http import snapshot_problem, working_problem
 from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.store import ConnectionNotFoundError
@@ -14,6 +16,7 @@ from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.backends.errors import GatewayError
 from schemii.common.connections.models import ConnectionId, is_file_id
+from schemii.common.query_executions.cancellation import worker_session_check
 from schemii.common.query_executions.errors import ConsoleServiceError
 from .catalog import initial_positions, source_token, source_token_prefix
 from .models import (Contract, ModelCreate, ModelDuplicate, ModelUpdate, ModelPatch, LayoutUpdate, ExploreUpdate,
@@ -112,6 +115,10 @@ def api_errors():
             resource="semantic_model_document", limit_name="resources.maximum_model_document_bytes", configured_limit=error.limit)) from error
     except ModelStorageUnavailableError as error:
         raise ApiProblem(503, "model_storage_unavailable", str(error), retryable=True) from error
+    except (SnapshotError, SnapshotReadError) as error:
+        raise snapshot_problem(error) from error
+    except WorkingError as error:
+        raise working_problem(error) from error
     except GatewayError as error:
         raise target_api_problem(error) from error
     except ConsoleServiceError as error:
@@ -297,11 +304,16 @@ def plan_model(model_id: str, body: PlanRequest, request: Request, principal: Pr
         return plan_query(model_catalog(services, principal.user_id, model), model.definition, body.explore, model.catalog_fingerprint).document
 
 
-def _execution_source(services, owner, model_id, body, operation=TargetOperation.MODEL_READ):
+def _execution_source(services, request, owner, model_id, body):
+    # In-process assistant calls have an approved turn instead of a browser login.
+    check = None if assistant_access(services) else worker_session_check(request, owner)
     model = load_model(services, owner, model_id, body.expected_revision)
-    binding = model_access(services).check_operation(owner, model.connection_id, operation)
+    binding = model_access(services).check_operation(
+        owner, model.connection_id, TargetOperation.MODEL_READ,
+        also=(TargetOperation.EXPLAIN,) if isinstance(body, ExplainRequest) else (),
+    )
     catalog = model_catalog(services, owner, model, fresh=True, expected=binding)
-    return model, catalog, binding
+    return model, catalog, binding, check
 
 
 @router.post("/models/{model_id}/executions", status_code=201)
@@ -309,9 +321,10 @@ def execute_model(model_id: str, body: ExecutionRequest, request: Request, backg
                   principal: Principal = Depends(get_current_principal)) -> dict:
     with api_errors():
         services = _services(request)
-        model, catalog, binding = _execution_source(services, principal.user_id, model_id, body)
+        model, catalog, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
         plan = plan_query(catalog, model.definition, body.explore, model.catalog_fingerprint)
-        return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks, expected=binding)
+        return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks,
+                             expected=binding, check_session=check)
 
 
 @router.post("/models/{model_id}/explain", status_code=201)
@@ -320,10 +333,10 @@ def explain_model(model_id: str, body: ExplainRequest, request: Request, backgro
     """Explain an owned saved model on a fresh read-only snapshot."""
     with api_errors():
         services = _services(request)
-        model, catalog, binding = _execution_source(services, principal.user_id, model_id, body, TargetOperation.EXPLAIN)
+        model, catalog, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
         plan = plan_query(catalog, model.definition, body.explore, model.catalog_fingerprint)
         return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks,
-                             expected=binding, explain=body.analyze, dialect=catalog.dialect)
+                             expected=binding, explain=body.analyze, check_session=check)
 
 
 @router.post("/models/{model_id}/parameter-values", status_code=201)
@@ -331,9 +344,10 @@ def parameter_values(model_id: str, body: ParameterValuesRequest, request: Reque
                      principal: Principal = Depends(get_current_principal)) -> dict:
     with api_errors():
         services = _services(request)
-        model, catalog, binding = _execution_source(services, principal.user_id, model_id, body)
+        model, catalog, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
         return execute_query(services, principal.user_id, model, body.console_id,
-                             domain_query(catalog, model, body), background_tasks, expected=binding)
+                             domain_query(catalog, model, body), background_tasks,
+                             expected=binding, check_session=check)
 
 
 @router.post("/models/{model_id}/domain-values", status_code=201)
@@ -342,11 +356,12 @@ def author_domain_values(model_id: str, body: AuthorDomainRequest, request: Requ
     """Browse draft bindings using the owned model's live source, without saving the draft."""
     with api_errors():
         services = _services(request)
-        model, catalog, binding = _execution_source(services, principal.user_id, model_id, body)
+        model, catalog, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
         domain = document(body.domain)
         try:
             table = domain_table(domain, document(body.definition)["nodes"])
         except ValueError as error:
             raise ApiProblem(422, "parameter_unbound", str(error)) from error
         plan = domain_values_plan(catalog, table, domain["column"], domain.get("labelColumn") or domain["column"], body.search)
-        return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks, expected=binding)
+        return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks,
+                             expected=binding, check_session=check)

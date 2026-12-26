@@ -91,12 +91,13 @@ router = APIRouter(
 ReadId = Annotated[str, Path(pattern=r"^[a-zA-Z0-9_-]{43}$")]
 _OPERATIONS = {
     "query": TargetOperation.CONSOLE_READ,
+    "explain": TargetOperation.EXPLAIN,
     "browse": TargetOperation.BROWSE_ROWS,
 }
 
 
 class ReserveRead(ApiModel):
-    operation: Literal["query", "browse"]
+    operation: Literal["query", "explain", "browse"]
     fingerprint: str = Field(strict=True, pattern="^[0-9a-f]{64}$")
 
 
@@ -106,7 +107,7 @@ class Browse(ApiModel):
 
 
 class QueryRead(ApiModel):
-    operation: Literal["query"]
+    operation: Literal["query", "explain"]
     sql: str = Field(strict=True, repr=False)
 
 

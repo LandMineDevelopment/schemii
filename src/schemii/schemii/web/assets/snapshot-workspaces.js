@@ -297,6 +297,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
     workspace: () => dialog.open && origin && !document.hidden && canReadSnapshot(session.state, origin === query ? "canQuery" : "canBrowse")
       ? session.state.view.workspace : null,
     invalidate: session.invalidateRead, canExport: () => canReadSnapshot(session.state, "canExport"),
+    canExplain: () => canReadSnapshot(session.state, "canExplain"),
   });
 
   function confirmSnapshot(options) {
@@ -380,7 +381,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
     if (!canReadSnapshot(state, table ? "canBrowse" : "canQuery") && (table || !reads.hasDraft)) return;
     origin = opener;
     render(state);
-    reads.open(table);
+    reads.open(table, state.view.workspace);
   }
 
   function returnToDiagram() {

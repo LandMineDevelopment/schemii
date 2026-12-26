@@ -17,7 +17,7 @@ finish() {
   mv "$lane/registered" "$lane/removed"
   if [[ ${1-} == --test-artisan ]]; then echo '{"cleanup":"passed"}'; fi
 }
-working_identity() {
+fixture_identity() {
   local root=$isolated_state/.schemii
   local mounts=("$root/sqlite-writable/isolated/$SCHEMII_ARTISAN_LANE"-*/active)
   local active=${mounts[0]}
@@ -26,10 +26,15 @@ working_identity() {
      -f $selector && $(realpath -e "$selector") == "$selector" ]] || fail "unsafe working copy"
   sha256sum "$selector" "$active/manifest.json"
   stat -c '%n:%d:%i:%w:%u:%a' "$active" "$active"/writable_*/{.,database.sqlite3}
+  local sets=("$root/sqlite-snapshots/isolated/$SCHEMII_ARTISAN_LANE"-*/*/manifest.json)
+  local frozen=${sets[0]%/*}
+  [[ ${#sets[@]} == 1 && $(realpath -e "$frozen") == "$frozen" ]] || fail "unsafe snapshot set"
+  stat -c '%n:%d:%i:%z:%u:%g:%a' "${selector%/*}/snapshot-store" "${frozen%/*}/current" \
+    "$frozen" "$frozen"/{manifest.json,snapshot_*.sqlite3}
 }
 snapshot() {
   source_id | cmp -s - "$lane/source.json" || fail "Artisan source changed"
-  working_identity | cmp -s - "$lane/working" || fail "Artisan working copy changed"
+  fixture_identity | cmp -s - "$lane/working" || fail "Artisan fixtures changed"
   stat -c '%d:%i:%z' "$isolated_state"/{.artisan,qa-*.lock,last-port,tls/localhost.crt,secrets/instance_admin_credentials}
   sha256sum "$isolated_state"/{last-port,tls/localhost.crt}
 }
@@ -98,13 +103,19 @@ artisan_register() {
     "CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL); INSERT INTO notes VALUES (1,'Welcome');"
   source "$ROOT_DIR/dev/sqlite-writable.sh"
   writable_operator --writable-add "$isolated_state/seed.sqlite" Notes >&2
-  working_identity >"$lane/pending"
+  source "$ROOT_DIR/dev/sqlite-snapshots.sh"
+  snapshot_operator --snapshot-add "$isolated_state/seed.sqlite" Archive >&2
+  fixture_identity >"$lane/pending"
   mv "$lane/pending" "$lane/working"
   sqlite_writable=1
+  sqlite_snapshots=1
 }
 artisan_verify_cleanup() {
   if [[ -e $lane/working || -n $probe_image ]]; then
-    [[ ! -L $lane/working ]] && working_identity | cmp -s - "$lane/working" || fail "unverified Artisan working copy"
+    [[ ! -L $lane/working ]] && fixture_identity | cmp -s - "$lane/working" || fail "unverified Artisan fixtures"
+    local SCHEMII_PRIMARY_WORKTREE_ROOT=$isolated_state
+    source "$ROOT_DIR/dev/sqlite-snapshots.sh"
+    snapshot_operator --mount >/dev/null || fail "unverified Artisan snapshot set"
     retire_probes "$isolated_state/.schemii/sqlite-writable/isolated/$SCHEMII_ARTISAN_LANE"-*/active \
       "$probe_image" "com.docker.compose.project=$SCHEMII_STACK_PROJECT"
   fi
@@ -112,6 +123,9 @@ artisan_verify_cleanup() {
   project_images absent
   instance_check_new_project
   registration "$isolated_state" | cmp -s - "$lane/registered"
+  # The operator seals a generation before publishing its selector. Cover interruption in between.
+  (cd "$isolated_state" && find . -xdev -regextype posix-extended -type d -uid "$UID" -perm 0550 \
+    -regex "./\.schemii/sqlite-snapshots/isolated/$instance_name-[a-f0-9]{32}/[a-f0-9]{32}" -exec chmod u+w -- '{}' +)
 }
 if [[ $1 != --test-artisan ]]; then
   [[ $instance_name == "$SCHEMII_ARTISAN_LANE" ]] || fail "wrong Artisan project"

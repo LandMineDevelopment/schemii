@@ -3,11 +3,14 @@
 import json
 import os
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from runpy import run_path
 from secrets import token_urlsafe
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic
 from unittest import TestCase
 
@@ -27,16 +30,17 @@ from schemii.common.backends.results import BrowseRequest, RowPatch, Statement
 from schemii.common.connections.operations import TargetChangedError
 from schemii.common.connections.policy import ConnectionTargetForbiddenError as Forbidden
 from schemii.common.connections.store import ConnectionNotFoundError
+from schemii.common.query_executions.activity import report_progress
+from schemii.common.query_executions.cancellation import QueryCancellationRegistry
 
 ORIGIN = "https://localhost:8001"
 CAPS = ["schemii:access", "schemoo:access", "schemer:access", "schemer:author"]
 ROWS = ((1, "one"), (2, "Café"), (3, "three"))
 SELECT = Statement("SELECT id, title FROM notes ORDER BY id")
-BASE = {Op.ASSIGN_ROLE, Op.TEST_CONNECTION, Op.INSPECT_CATALOG, Op.BROWSE_ROWS}
-SNAPSHOT = BASE | {Op.LIST_NAMESPACES, Op.CONSOLE_READ, Op.CSV_EXPORT}
-WORKING = BASE | {Op.UPDATE_ROW}
-SERVER = SNAPSHOT | {Op.INSPECT_READABLE, Op.EXPLAIN, Op.RAW_SESSION, Op.BULK_IMPORT,
-                     Op.MODEL_READ, Op.REPORT_READ, Op.REPORT_EXPORT, Op.AI_READ, Op.AI_WRITE,
+SNAPSHOT = {Op.ASSIGN_ROLE, Op.TEST_CONNECTION, Op.INSPECT_CATALOG, Op.BROWSE_ROWS,
+            Op.LIST_NAMESPACES, Op.INSPECT_READABLE, Op.CONSOLE_READ, Op.CSV_EXPORT, Op.EXPLAIN, Op.MODEL_READ}
+WORKING = SNAPSHOT | {Op.UPDATE_ROW}
+SERVER = SNAPSHOT | {Op.RAW_SESSION, Op.BULK_IMPORT, Op.REPORT_READ, Op.REPORT_EXPORT, Op.AI_READ, Op.AI_WRITE,
                      Op.MIGRATION_REVIEW, Op.MIGRATION_APPLY}
 raises = TestCase().assertRaises
 
@@ -100,25 +104,29 @@ def refusal(errors, *codes):
     assert result.exception.code in codes
 
 
-class BeforeDelivery(ReadCancellation):
-    """Run a check while the completed statement still owns its permit."""
-    releases = 0
+class ObservedCancellation(ReadCancellation):
+    """Count signals and detachments while forwarding the real native interrupt."""
+    interrupts = releases = 0
 
     @contextmanager
     def attach(self, interrupt):
-        with super().attach(interrupt):
-            yield
-            self.check()
-        self.releases += 1
+        def stop():
+            self.interrupts += 1
+            interrupt()
+        try:
+            with super().attach(stop):
+                yield
+        finally:
+            self.releases += 1
 
 
 def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader, writer, reads, writes, edit, slots):
     @contextmanager
-    def case(name, op=None, policy=reads, *, product=False):
+    def case(name, op=None, policy=reads):
         assert name not in timings
         start, expected = monotonic(), nullcontext()
         if op and op not in policy:
-            expected = raises(ConnectionNotFoundError) if product else refusal(Forbidden, "target_operation_unsupported")
+            expected = refusal(Forbidden, "target_operation_unsupported")
         try:
             with expected:
                 yield
@@ -127,6 +135,7 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
 
     def access(*profiles):
         grants = [dict(owner_id=p["ownerId"], connection_id=p["id"], allow_authoring=True,
+                       allow_analytics=reader_mode != "server",
                        allow_row_updates=p is writer and Op.UPDATE_ROW in writes) for p in profiles]
         return dict(direct_access=dict(capabilities=CAPS, connections=grants))
 
@@ -163,6 +172,25 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
     def session(op=Op.CONSOLE_READ, profile=reader, **checks):
         with use(op, profile, **checks) as target, target.adapter.session(namespace) as db:
             yield db
+
+    def retained(op, product, statement, profile=reader):
+        started, signal = [], ObservedCancellation()
+
+        def publish(lease):
+            started.append(lease)
+            return True
+
+        with session(op, profile, product=product, cancel=signal) as db:
+            read = db.open_read((statement,), page_memory_bytes=4096, on_started=publish)
+        with closing(read), session(op, profile, product=product) as db:
+            signal.cancel()  # The dispatch operation no longer owns this lease.
+            assert signal.releases == 1 and not signal.interrupts and started == [read]
+            result, = read.results
+            assert not result.rows and result.row_count == (None if reader_mode == "server" else len(ROWS))
+            assert read.page(0, 0, 2, session=db) == ROWS[:2]
+            assert read.export_page(0, 0, 1, session=db) == ROWS[:1]
+            assert read.page(0, 2, 2, session=db) == ROWS[2:]
+            assert read.export_page(0, 1, 2, session=db) == ROWS[1:]
 
     for name, profile, policy in (("reader", reader, reads), ("writer", writer, writes)):
         with case(name + "-capabilities"), use(Op.TEST_CONNECTION, profile) as target:
@@ -216,7 +244,7 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         assert [(c.name, c.family, c.nullable) for c in notes.columns] == [
             ("id", "integer", False), ("title", "text", False)]
         assert notes.primary_key.columns == ("id",)
-    with case("visibility", Op.INSPECT_READABLE), session(Op.INSPECT_READABLE) as db:
+    with case("visibility", Op.INSPECT_READABLE), session(Op.INSPECT_READABLE, product="schemoo") as db:
         readable = db.inspect_readable()
         assert readable.allowed_columns == {("notes", "id"), ("notes", "title")}
         visible = readable.visible()
@@ -241,6 +269,7 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             dialect.paginate(SELECT.sql, 1, -1)
         with case("paginate"):
             assert db.execute((Statement(dialect.paginate(SELECT.sql, 1, 1)),))[0].rows == ROWS[1:2]
+            retained(Op.CONSOLE_READ, "schemii", SELECT, writer)
         for name, sql in (("dml", "DELETE FROM notes"), ("stacked", "SELECT 1; DELETE FROM notes")):
             with case(name), refusal((ConsoleStatementValidationError, SnapshotReadError),
                                      "snapshot_denied", "console_statement_not_read_only"):
@@ -250,39 +279,122 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             p = exp.Placeholder(this="1")
             bound = dialect.compile(exp.select(p, p.copy()), (literal,))
             assert literal not in bound.sql and db.execute((bound,))[0].rows == ((literal, literal),)
-    with case("explain", Op.EXPLAIN), session(Op.EXPLAIN) as db:
-        assert db.explain(SELECT).rows
+    with case("explain", Op.EXPLAIN):
+        condition = exp.LTE(this=exp.column("id"), expression=exp.Placeholder(this="1"))
+        query = exp.select("id", "title").from_("notes").where(condition)
+        ordered = query.order_by("title")  # No title index. The generated read requires bounded scratch.
+        generated = dialect.compile(ordered, (2,), catalog_fingerprint=visible.fingerprint)
+        assert generated.purpose == "analytics" and generated.parameters == (2,)
+        assert generated.engine == engine and generated.dialect_version == dialect.version
+        assert generated.catalog_fingerprint == visible.fingerprint
+        # A scoped check for one operation cannot supply the other half of a plan grant.
+        connections = state.services.connections
+        models = connections.for_product("schemoo")
+        for op in (Op.MODEL_READ, Op.EXPLAIN):
+            check = partial(models.check_operation, actor, reader["id"], op)
+            with connections.use_checked_operation(check, op) as target, target.adapter.session(namespace) as db:
+                with refusal(Forbidden, "target_operation_forbidden"):
+                    db.explain(generated)
+        with session(Op.EXPLAIN) as db:
+            ordinary = dialect.compile(query, (2,))
+            plan = db.explain(ordinary)
+            assert dialect.supports_analyze is (reader_mode == "server")
+            if dialect.supports_analyze:
+                assert "Node Type" in plan.rows[0][0][0]["Plan"]
+                assert "Actual Rows" in db.explain(ordinary, analyze=True).rows[0][0][0]["Plan"]
+            else:
+                assert [c.name for c in plan.columns] == ["id", "parent", "notused", "detail"]
+                assert plan.rows and all(row[3] for row in plan.rows)
+                with refusal(Forbidden, "target_operation_unsupported"):
+                    db.explain(ordinary, analyze=True)
+        with session(Op.MODEL_READ, product="schemoo", also=(Op.EXPLAIN,)) as db:
+            read = db.open_read((generated,), page_memory_bytes=16384, explain_analyze=False)
+        with closing(read), session(Op.MODEL_READ, product="schemoo") as db:
+            result, = read.results
+            assert result.command == "EXPLAIN" and not result.rows and result.row_count
+            assert len(read.page(0, 0, result.row_count, session=db)) == result.row_count
+            with raises(TargetChangedError):
+                db.execute((dialect.compile(ordered, (2,), catalog_fingerprint="0" * 64),))
     for product, op in (("schemoo", Op.MODEL_READ), ("schemer", Op.REPORT_READ)):
-        with case(op.value, op, product=True), session(op, product=product) as db:
-            count = dialect.compile(exp.select(exp.func("COUNT", exp.Star())).from_("notes"))
-            assert db.execute((count,))[0].rows == ((3,),)
+        with case(op.value, op):
+            copied = Statement(generated.sql, generated.parameters)
+            with session(op, product=product) as db:
+                with refusal(Forbidden, "target_operation_forbidden"):
+                    db.execute((copied,))
+                assert db.execute((generated,))[0].rows == (ROWS[1], ROWS[0])
+            if op == Op.MODEL_READ:
+                with session(Op.INSPECT_READABLE, writer, product=product) as db:
+                    fingerprint = db.inspect_readable().visible().fingerprint
+                count = exp.select(exp.func("COUNT", exp.Star())).from_("notes")
+                batch = (dialect.compile(ordered, (2,), catalog_fingerprint=fingerprint),
+                         dialect.compile(count, catalog_fingerprint=fingerprint))
+                with session(op, writer, product=product) as db:
+                    page, total = db.execute(batch)
+                    assert page.rows == (ROWS[1], ROWS[0]) and total.rows == ((len(ROWS),),)
+                if reader_mode != "server":
+                    with session() as db, refusal(SnapshotReadError, "snapshot_denied"):
+                        db.execute((copied,))
     for op, profile, policy in ((Op.AI_READ, reader, reads), (Op.AI_WRITE, writer, writes)):
         with case(op.value, op, policy), use(op, profile) as target:
             assert target.binding.actor_id == actor and target.binding.identity.profile_id == profile["id"]
 
-    with case("report-export", Op.REPORT_EXPORT, product=True):
-        with session(Op.REPORT_EXPORT, product="schemer") as db:
-            read = db.open_read((SELECT,), page_memory_bytes=4096)
-        with closing(read), session(Op.REPORT_EXPORT, product="schemer") as db:
-            assert read.page(0, 0, 2, session=db) == ROWS[:2]
-            assert read.page(0, 2, 2, session=db) == ROWS[2:]
-            assert read.export_page(0, 0, 3, session=db) == ROWS
+    with case("report-export", Op.REPORT_EXPORT):
+        rows = exp.select("id", "title").from_("notes").order_by("id")
+        retained(Op.REPORT_EXPORT, "schemer", dialect.compile(rows, catalog_fingerprint=visible.fingerprint))
+
+    def cancelled():
+        return refusal((ConsoleCancelledError, SnapshotReadError), "postgres_console_cancelled", "snapshot_cancelled")
+
     with case("cancel-started"):
-        signal, start = BeforeDelivery(), monotonic()
-        with refusal((ConsoleCancelledError, SnapshotReadError), "postgres_console_cancelled", "snapshot_cancelled"):
-            with session(cancel=signal) as db:
-                signal.check = db.cancel
-                db.execute((SELECT,))
-        assert signal.cancelled and signal.releases == 1 and monotonic() - start < 2
+        turns, key = QueryCancellationRegistry(), (actor, "chat", "turn")
+        waiting, resume, pending = Event(), Event(), ObservedCancellation()
+
+        def approval():
+            waiting.set()
+            assert resume.wait(2)
+
+        def worker():
+            with turns.scope(*key), cancelled(), use(Op.CONSOLE_READ, cancel=pending, check_access=approval):
+                raise AssertionError("Stopped operation admitted")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(worker)
+            try:
+                assert waiting.wait(2)
+                turns.cancel(*key)
+                assert pending.cancelled and pending.releases == 0
+            finally:
+                resume.set()
+            future.result()
+
+        with session() as db, cancelled():
+            db.open_read((SELECT,), page_memory_bytes=4096, on_started=lambda lease: False)
+
+        signal, completed = ObservedCancellation(), []
+
+        def stop_after_first(index, done):
+            if done:
+                completed.append(index)
+                db.cancel()
+
+        with cancelled(), session(Op.MODEL_READ, product="schemoo", cancel=signal) as db:
+            with report_progress(stop_after_first):
+                db.execute((generated, generated))
+                raise AssertionError("Stopped batch returned rows")
+        assert completed == [0] and signal.cancelled and signal.interrupts == signal.releases == 1
+
     def fill(remaining):
-        signal = BeforeDelivery()
-        signal.check = lambda: fill(remaining - 1) if remaining > 1 else None
-        with session(cancel=signal) as db:
+        def hold(index, done):
+            if done and remaining > 1:
+                fill(remaining - 1)
+        with session() as db, report_progress(hold):
             assert db.execute((SELECT,))[0].rows == ROWS
-        assert signal.releases == 1
+            filled.append(remaining)
 
     with case("reuse"):
+        filled = []
         fill(slots)
+        assert filled == list(range(1, slots + 1))
 
     with case("restricted-transaction", Op.RAW_SESSION), session(Op.RAW_SESSION) as db:
         with closing(db.open_transaction()) as tx, raises(ConsoleQueryError) as error:
@@ -321,8 +433,11 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             assert len(intended) == 1 and intended[0].fingerprint != live.fingerprint
 
     with case("stale-delivery"), raises(ConnectionNotFoundError), session() as db:
-        assert db.execute((SELECT,))[0].rows == ROWS
-        api(admin, "PATCH", account, access(writer))
+        with closing(db.open_read((SELECT,), page_memory_bytes=4096)) as read:
+            assert read.page(0, 0, 1, session=db) == ROWS[:1]
+            api(admin, "PATCH", account, access(writer))
+            with raises(ConnectionNotFoundError):
+                read.page(0, 1, 1, session=db)
     with case("reduction"):
         api(user, "POST", probe, status=404)
         discover(writer)

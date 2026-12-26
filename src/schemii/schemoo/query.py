@@ -27,7 +27,10 @@ class GeneratedQuery:
     metadata: dict
 
     def render(self) -> QueryPlan:
-        statement = self.dialect.compile(self.select, tuple(self.parameters))
+        statement = self.dialect.compile(
+            self.select, tuple(self.parameters),
+            catalog_fingerprint=self.metadata["catalogFingerprint"],
+        )
         return QueryPlan(
             statement, {**self.metadata, "sql": self.dialect.display_sql(statement)}
         )

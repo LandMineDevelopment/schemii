@@ -129,6 +129,18 @@ async function populated(page, view) {
     await expect(box(name)).toBeChecked({ checked: false });
   await pair("grants", box("Edit existing rows"), box("Change schema"));
 
+  await page.goto("/admin#databases/snapshots");
+  await page.getByLabel("Approved dataset").selectOption("0");
+  await click("Register snapshot");
+  await click("Register");
+  await page.getByLabel("Role or user").selectOption({ label: "Role · Schema designers" });
+  await click("Review access");
+  const archive = /^Archive · Read-only/;
+  await box(archive).check();
+  await page.getByRole("group", { name: archive }).getByRole("checkbox", { name: "App tools" }).check();
+  await click("Save role");
+  await expect(locate(".admin-content .account-message")).toContainText("Role saved.");
+
   await page.goto("/");
   await locate(".workspace-welcome [data-open]").click();
   await locate("#open-snapshots").click();
@@ -140,6 +152,31 @@ async function populated(page, view) {
   const change = locate("#snapshot-design-changes button");
   await expect(change).toHaveText("table · notes");
   await pair("working-design", locate("#snapshot-design-explore"), change);
+
+  await page.keyboard.press("Escape");
+  await expect(locate("#snapshot-open-design")).toBeFocused();
+  await locate("#snapshot-back").click();
+  await locate("#snapshot-list").getByRole("button", { name: /^Inspect Archive.*Snapshot · Generation 1$/ }).click();
+  await locate("#snapshot-query").click();
+  await page.getByRole("textbox", { name: "Query · main" })
+    .fill("SELECT title FROM notes WHERE id = (SELECT max(id) FROM notes)");
+  await page.keyboard.press("Shift+Tab");
+  await expect(locate("#snapshot-explain")).toBeFocused();
+  await page.keyboard.press("Enter");
+  const grid = locate("#snapshot-grid");
+  await expect(grid).toBeFocused();
+  await expect(locate("#snapshot-read-status")).toContainText("Estimated plan");
+  const plan = grid.getByRole("article", { name: "Execution plan" });
+  await expect(plan).toContainText("SQLite · Estimated");
+  const tree = plan.getByRole("list", { name: "Current plan operations" });
+  const toggle = tree.getByRole("button");
+  await pair("file-plan", plan.getByRole("button", { name: "Export plan + SQL" }), toggle);
+  for (const expanded of [false, true]) {
+    await page.keyboard.press("Space");
+    await expect(toggle).toBeFocused();
+    await expect(toggle).toHaveAttribute("aria-expanded", String(expanded));
+    await expect(tree.locator("ul")).toBeVisible({ visible: expanded });
+  }
 }
 
 async function sweep(browser, width, mobile) {

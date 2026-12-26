@@ -145,6 +145,7 @@ export async function discoverConnections(options) {
     const writable = mode === "read_write";
     if (permits("inspect_catalog")) diagrams.push({ ...file, canReview: writable && canReview === true,
       canQuery: !writable && permits("console_read"), canBrowse: !writable && permits("browse_rows"),
+      canExplain: !writable && permits("console_read") && permits("explain"),
       canExport: !writable && permits("csv_export") });
     if (writable && typeof actorId === "string" && actorId) {
       const canBrowse = permits("inspect_catalog") && permits("browse_rows");

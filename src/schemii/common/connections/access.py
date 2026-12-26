@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from schemii.common.backends import BackendUnavailableError, TargetOperation
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
 from schemii.common.backends.errors import ConsoleCancelledError
+from schemii.common.query_executions.cancellation import cancellable_query
 
 from .models import (
     SCHEMII_CONNECTION_OWNER_ID,
@@ -82,7 +83,8 @@ class ProfileLock:
 
     @contextmanager
     def use(
-        self, key: str, deadline: float | None, cancel: ReadCancellation | None
+        self, key: str, deadline: float | None, cancel: ReadCancellation,
+        check_turn: Callable[[], None],
     ) -> Iterator[None]:
         token = object()
         while True:
@@ -94,7 +96,11 @@ class ProfileLock:
                 finally:
                     self.lock.release()
                 break
+            check_turn()
         try:
+            # Approval may read metadata. Never run it while holding the lock.
+            check_turn()
+            check_admission(deadline, cancel)
             yield
         finally:
             # A response iterator can be closed on a different worker thread.
@@ -151,131 +157,136 @@ def open_operation(
     cancel: ReadCancellation | None = None,
 ) -> Iterator[AuthorizedTarget]:
     """Only this scope resolves credentials. No metadata transaction spans admission."""
-    selected = check(None)
-    identity = selected.binding.identity
-    owner, key = identity.owner_id, identity.profile_id
-    if not owner:
-        raise TargetChangedError()
-    if expected_password is not None and (
-        operation is not TargetOperation.TEST_CONNECTION
-        or owner != selected.binding.actor_id
-        or owner == SCHEMII_CONNECTION_OWNER_ID
-        or identity.resource.backend != "postgresql"
-    ):
-        raise TargetChangedError()
-    store = connections._repository
-    gate = connections._lock_for(owner, key)
-    lock: AbstractContextManager[None] = nullcontext()
-    budget = None
-    if is_file_id(key):
-        if owner != SCHEMII_CONNECTION_OWNER_ID:
+    cancel = cancel if cancel is not None else ReadCancellation()
+    with cancellable_query(cancel.cancel) as check_turn:
+        check_admission(deadline, cancel)
+        selected = check(None)
+        identity = selected.binding.identity
+        owner, key = identity.owner_id, identity.profile_id
+        if not owner:
             raise TargetChangedError()
-        budget = ReadBudget.start(deadline, cancel)
-        deadline, cancel = budget.deadline, budget.cancel
-        # Working copies permit concurrent optimistic readers. Only the final
-        # UPDATE commit takes a short, non-waiting metadata pin.
-        lock = (
-            nullcontext()
-            if is_working_id(key)
-            else timed_lock(gate.lock, budget, wait=0)
-        )
-    elif operation in _WRITES:
-        lock = gate.use(key, deadline, cancel)
-
-    def recheck() -> TargetBinding:
-        if budget is not None:
-            budget.check()
-        else:
-            check_admission(deadline, cancel)
-        current = selected.require_current(check(selected.permissions))
-        if budget is not None:
-            budget.check()
-        else:
-            check_admission(deadline, cancel)
-        return current
-
-    target: ResolvedFile | ResolvedPostgresConnection
-    with lock:
-        if budget is not None:
-            if selected.file is None:
+        if expected_password is not None and (
+            operation is not TargetOperation.TEST_CONNECTION
+            or owner != selected.binding.actor_id
+            or owner == SCHEMII_CONNECTION_OWNER_ID
+            or identity.resource.backend != "postgresql"
+        ):
+            raise TargetChangedError()
+        store = connections._repository
+        gate = connections._lock_for(owner, key)
+        lock: AbstractContextManager[None] = nullcontext()
+        budget = None
+        if is_file_id(key):
+            if owner != SCHEMII_CONNECTION_OWNER_ID:
                 raise TargetChangedError()
-            target = selected.file
-        else:
-            with (
+            budget = ReadBudget.start(deadline, cancel)
+            deadline, cancel = budget.deadline, budget.cancel
+            # Working copies permit concurrent optimistic readers. Only the final
+            # UPDATE commit takes a short, non-waiting metadata pin.
+            lock = (
                 nullcontext()
-                if operation in _WRITES
-                else gate.use(key, deadline, cancel)
-            ):
-                target = store.resolve(owner, key)
-            if type(target) is not ResolvedPostgresConnection:
-                raise BackendUnavailableError()
-            if (
-                target.id != key
-                or target.owner_id not in (None, owner)
-                or target.ownership != ownership_for_owner(owner)
-                or (target.owner_id is None and owner == SCHEMII_CONNECTION_OWNER_ID)
-            ):
-                raise ConnectionNotFoundError("PostgreSQL connection was not found")
-            if target.owner_id is None:
-                target = target.model_copy(update={"owner_id": owner})
-            connections._target_policy.validate(target)
-            if expected_password is not None:
-                # Authority can change while resolving the saved credential.
-                recheck()
-                if target.password is None or not hmac.compare_digest(
-                    target.password.get_secret_value().encode("utf-8"),
-                    expected_password.get_secret_value().encode("utf-8"),
-                ):
-                    raise CredentialMismatchError()
-
-        once = Lock()
-
-        @contextmanager
-        def commit_guard() -> Iterator[Callable[[], None]]:
-            if (
-                type(target) is not ResolvedWorkingCopy
-                or write_session is None
-                or budget is None
-                or operation not in FILE_WRITES
-                or selected.permissions.role_id is None
-                or not selected.required
-                or not selected.permissions.allows(selected.required)
-                or not once.acquire(blocking=False)
-            ):
-                raise ConnectionNotFoundError("Working copy was not found")
-            # Recheck product approvals before pinning. The cursor must not be
-            # nested inside another metadata checkout, including on revocation.
-            scope.recheck()
-            with (
-                store.pin_working(target) as cursor,
-                write_session.pin_working(
-                    connections._auth, cursor, selected.binding,
-                    required=selected.required, role_id=selected.permissions.role_id,
-                ) as recheck_session,
-            ):
-                budget.check()
-                yield recheck_session
-
-        scope = OperationScope(
-            selected.binding,
-            operation,
-            recheck,
-            check_operation=(
-                (lambda required: check_operation(required, selected.permissions))
-                if check_operation is not None else None
-            ),
-            deadline=deadline,
-            cancel=cancel,
-            permissions=selected.permissions,
-            commit_guard=commit_guard
-            if type(target) is ResolvedWorkingCopy
-            else nullcontext,
-        )
-        with connections.backends.open(target, scope) as adapter:
-            yield AuthorizedTarget(
-                selected.binding, operation, adapter, selected.permissions
+                if is_working_id(key)
+                else timed_lock(gate.lock, budget, wait=0)
             )
-            # Never relabel a known write as a rejection after dispatch. The
-            # provider owns commit diagnostics, the product owns durable status.
-            if operation not in _WRITES:
+            check_turn()
+        elif operation in _WRITES:
+            lock = gate.use(key, deadline, cancel, check_turn)
+
+        def check_limits() -> None:
+            if budget is None:
+                check_admission(deadline, cancel)
+            else:
+                budget.check()
+
+        def recheck() -> TargetBinding:
+            check_limits()
+            current = selected.require_current(check(selected.permissions))
+            check_turn()
+            check_limits()
+            return current
+
+        target: ResolvedFile | ResolvedPostgresConnection
+        with lock:
+            if budget is not None:
+                if selected.file is None:
+                    raise TargetChangedError()
+                target = selected.file
+            else:
+                with (
+                    nullcontext()
+                    if operation in _WRITES
+                    else gate.use(key, deadline, cancel, check_turn)
+                ):
+                    target = store.resolve(owner, key)
+                if type(target) is not ResolvedPostgresConnection:
+                    raise BackendUnavailableError()
+                if (
+                    target.id != key
+                    or target.owner_id not in (None, owner)
+                    or target.ownership != ownership_for_owner(owner)
+                    or (target.owner_id is None and owner == SCHEMII_CONNECTION_OWNER_ID)
+                ):
+                    raise ConnectionNotFoundError("PostgreSQL connection was not found")
+                if target.owner_id is None:
+                    target = target.model_copy(update={"owner_id": owner})
+                connections._target_policy.validate(target)
+                if expected_password is not None:
+                    # Authority can change while resolving the saved credential.
+                    recheck()
+                    if target.password is None or not hmac.compare_digest(
+                        target.password.get_secret_value().encode("utf-8"),
+                        expected_password.get_secret_value().encode("utf-8"),
+                    ):
+                        raise CredentialMismatchError()
+
+            once = Lock()
+
+            @contextmanager
+            def commit_guard() -> Iterator[Callable[[], None]]:
+                if (
+                    type(target) is not ResolvedWorkingCopy
+                    or write_session is None
+                    or budget is None
+                    or operation not in FILE_WRITES
+                    or selected.permissions.role_id is None
+                    or not selected.required
+                    or not selected.permissions.allows(selected.required)
+                    or not once.acquire(blocking=False)
+                ):
+                    raise ConnectionNotFoundError("Working copy was not found")
+                # Recheck product approvals before pinning. The cursor must not be
+                # nested inside another metadata checkout, including on revocation.
                 scope.recheck()
+                with (
+                    store.pin_working(target) as cursor,
+                    write_session.pin_working(
+                        connections._auth, cursor, selected.binding,
+                        required=selected.required, role_id=selected.permissions.role_id,
+                    ) as recheck_session,
+                ):
+                    budget.check()
+                    yield recheck_session
+
+            scope = OperationScope(
+                selected.binding,
+                operation,
+                recheck,
+                check_operation=(
+                    (lambda required: check_operation(required, selected.permissions))
+                    if check_operation is not None else None
+                ),
+                deadline=deadline,
+                cancel=cancel,
+                permissions=selected.permissions,
+                commit_guard=commit_guard
+                if type(target) is ResolvedWorkingCopy
+                else nullcontext,
+            )
+            with connections.backends.open(target, scope) as adapter:
+                yield AuthorizedTarget(
+                    selected.binding, operation, adapter, selected.permissions
+                )
+                # Never relabel a known write as a rejection after dispatch. The
+                # provider owns commit diagnostics, the product owns durable status.
+                if operation not in _WRITES:
+                    scope.recheck()

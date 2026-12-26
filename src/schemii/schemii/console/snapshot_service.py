@@ -7,16 +7,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from schemii.common.backends import BackendUnavailableError, TargetOperation
+from schemii.common.backends.budgets import ReadBudget
+from schemii.common.backends.files import MAX_ROWS, SnapshotError, SnapshotReadError
+from schemii.common.backends.results import BrowseRequest, Statement
 from schemii.common.connections.operations import (
     AuthorizedTarget,
     TargetBinding,
     TargetChangedError,
+    TargetPermissions,
 )
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.errors import MetadataStorageUnavailableError
-from schemii.common.backends.budgets import ReadBudget
-from schemii.common.backends.files import MAX_ROWS, SnapshotError, SnapshotReadError
-from schemii.common.backends.results import BrowseRequest, Statement
+from schemii.schemii.workspaces.snapshot_models import SnapshotWorkspaceSummary
 from schemii.schemii.workspaces.snapshot_service import SnapshotWorkspaceService
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
@@ -27,6 +29,16 @@ from .snapshot_reads import (
     RetainedRead,
     SnapshotReads,
 )
+
+
+def _operations(
+    operation: TargetOperation, *, export: bool = False
+) -> tuple[TargetOperation, tuple[TargetOperation, ...]]:
+    """An estimate is a console read with an additional grant on that same role."""
+    also = (TargetOperation.CSV_EXPORT,) if export else ()
+    if operation is TargetOperation.EXPLAIN:
+        return TargetOperation.CONSOLE_READ, (TargetOperation.EXPLAIN, *also)
+    return operation, also
 
 
 @dataclass
@@ -56,7 +68,9 @@ class SnapshotReadService:
         if self.read_id is not None:
             self.reads.cancel(self.actor, self.workspace_id, self.read_id)
 
-    def _retire(self, binding: TargetBinding | None = None) -> None:
+    def _retire(
+        self, binding: TargetBinding | None = None, permissions: TargetPermissions | None = None
+    ) -> None:
         # Nested reader guards and the HTTP error mapper can see the same
         # denial. Never replay it against a fresh read admitted after regrant.
         if self.access_lost:
@@ -67,6 +81,7 @@ class SnapshotReadService:
             self.actor,
             workspace=self.workspace_id,
             binding=binding,
+            permissions=permissions,
             observer=lease[1].cancel if lease else None,
         )
 
@@ -92,8 +107,12 @@ class SnapshotReadService:
         except WorkspaceNotFoundError:
             self._retire()
             raise
-        except ConnectionNotFoundError:
+        except TargetChangedError:
             self._retire(binding)
+            raise
+        except ConnectionNotFoundError:
+            # A second role may still authorize a fresh read of the same file.
+            self._retire(binding, self.scope.permissions if self.scope else None)
             raise
         except (BackendUnavailableError, MetadataStorageUnavailableError):
             raise SnapshotReadError("snapshot_unavailable") from None
@@ -113,6 +132,12 @@ class SnapshotReadService:
                 raise WorkspaceNotFoundError("Snapshot workspace was not found")
             observe(current.binding)
             self.workspaces.authorize(current.binding)
+        self._require_saved(current, expected)
+        self.session()
+
+    def _require_saved(
+        self, current: SnapshotWorkspaceSummary, expected: ReadScope | None
+    ) -> None:
         if expected is not None and (
             current.id != expected.workspace_id
             or current.binding != expected.binding
@@ -120,43 +145,33 @@ class SnapshotReadService:
         ):
             self._retire()
             raise TargetChangedError()
-        self.session()
 
-    def check(self, operation: TargetOperation, budget: ReadBudget) -> ReadScope:
+    def check(self, operation: TargetOperation, export: bool, budget: ReadBudget) -> ReadScope:
         self.operation = operation
         with self._access(budget) as observe:
-            return self._check(operation, budget, observe)
-
-    def _check(
-        self,
-        operation: TargetOperation,
-        budget: ReadBudget,
-        observe: Callable[[TargetBinding], None],
-    ) -> ReadScope:
-        budget.check()
-        self.session()
-        saved, _ = self.workspaces.load_catalog(self.workspace_id, observe=observe)
-        scope = ReadScope(saved.id, saved.binding, saved.fingerprint)
-        if self.scope is not None and self.scope != scope:
-            self._retire()
-            raise TargetChangedError()
-        self.scope = scope
-        budget.check()
-        self.session()
-        # The grant check above completes its metadata transaction before
-        # check_operation acquires a file permit and verifies the live digest.
-        current = self.workspaces.connections.check_operation(
-            self.actor,
-            saved.binding.identity.profile_id,
-            operation,
-            expected=saved.binding,
-            deadline=budget.deadline,
-            cancel=budget.cancel,
-        )
-        saved.binding.require_current(current)
-        self.guard(scope)
-        budget.check()
-        return scope
+            budget.check()
+            self.session()
+            saved, _ = self.workspaces.load_catalog(self.workspace_id, observe=observe)
+            self._require_saved(saved, self.scope)
+            budget.check()
+            primary, also = _operations(operation, export=export)
+            current, permissions = self.workspaces.connections.check_permissions(
+                self.actor,
+                saved.binding.identity.profile_id,
+                primary,
+                also=also,
+                expected=saved.binding,
+                expected_permissions=self.scope.permissions if self.scope else None,
+                deadline=budget.deadline,
+                cancel=budget.cancel,
+                check_access=self.session,
+            )
+            saved.binding.require_current(current)
+            scope = ReadScope(saved.id, saved.binding, saved.fingerprint, permissions)
+            self.guard(scope)
+            budget.check()
+            self.scope = scope
+            return scope
 
     def confirm_publication(self) -> None:
         """Revalidate session, saved scope, file and operations after every wait."""
@@ -165,8 +180,8 @@ class SnapshotReadService:
     def reserve(
         self, operation: TargetOperation, fingerprint: str, budget: ReadBudget
     ) -> ReadReceipt:
-        def checked(operation: TargetOperation, budget: ReadBudget) -> ReadScope:
-            current = self.check(operation, budget)
+        def checked(operation: TargetOperation, export: bool, budget: ReadBudget) -> ReadScope:
+            current = self.check(operation, export, budget)
             if current.fingerprint != fingerprint:
                 raise TargetChangedError()
             return current
@@ -220,25 +235,30 @@ class SnapshotReadService:
         saved, catalog = self.workspaces.load_catalog(
             self.workspace_id, observe=observe
         )
-        if ReadScope(saved.id, saved.binding, saved.fingerprint) != scope:
-            self._retire()
-            raise TargetChangedError()
+        self._require_saved(saved, scope)
 
         def guard() -> None:
             budget.check()
             self.guard(scope)
             budget.check()
 
+        primary, also = _operations(operation)
         with self.workspaces.connections.use_operation(
             self.actor,
             scope.binding.identity.profile_id,
-            operation,
+            primary,
+            also=also,
             expected=scope.binding,
+            expected_permissions=scope.permissions,
             deadline=budget.deadline,
             cancel=budget.cancel,
             check_access=guard,
         ) as target:
-            if not isinstance(target, AuthorizedTarget) or target.operation is not operation:
+            if (
+                not isinstance(target, AuthorizedTarget)
+                or target.operation is not primary
+                or target.permissions != scope.permissions
+            ):
                 raise TargetChangedError()
             scope.binding.require_current(target.binding)
             with target.adapter.session(catalog.namespace) as session:
@@ -247,8 +267,11 @@ class SnapshotReadService:
                     return RetainedRead(page.result, truncated=page.has_more, stable_key=page.table.stable_key)
                 if operation is TargetOperation.CONSOLE_READ:
                     (result,) = session.execute((Statement(statement),))
-                    return RetainedRead(result, truncated=result.truncated)
-                raise SnapshotReadError("snapshot_denied")
+                elif operation is TargetOperation.EXPLAIN:
+                    result = session.explain(Statement(statement), analyze=False)
+                else:
+                    raise SnapshotReadError("snapshot_denied")
+                return RetainedRead(result, truncated=result.truncated)
 
     @contextmanager
     def delivery(self, budget: ReadBudget, *, export: bool) -> Iterator[RetainedRead]:
