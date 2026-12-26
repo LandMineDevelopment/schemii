@@ -91,7 +91,7 @@
   border-color: var(--accent-line); background: var(--accent-bg);
 }
 .account-grant small { display: block; padding: 0 0 6px 27px; }
-.account-editor { display: grid; gap: 6px; padding: 10px 0 10px 27px; }
+.account-editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 10px 0 10px 27px; }
 /* The native picker covers the whole field, including a wrapped selection. */
 .admin-choice { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 12px; line-height: 1.4; }
 .account-field .admin-choice select { position: absolute; inset: 0; height: 100%; min-height: 0; opacity: 0; }
@@ -149,7 +149,6 @@
   display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 4px 14px;
 }
 .account-grant, .account-editor, .admin-grant-options, .admin-choice span { min-width: 0; overflow-wrap: anywhere; }
-.account-editor { grid-template-columns: minmax(0, 1fr); }
 .account-grant .account-check:has(input:disabled) { cursor: default; color: var(--muted); }
 .account-grant input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .admin-card .admin-record-list .account-row + .account-row { margin-top: 8px; }
