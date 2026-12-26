@@ -53,11 +53,12 @@ The launcher may use Docker on the host as an implementation detail. Application
 ## Testing and verification reuse
 
 Read [the quick verification guide](docs/testing-feedback.md). Inspect the branch,
-existing evidence and `./ci.sh --plan --base origin/main`. Run `./ci.sh` and use a
-temporary check for the specific behavior changed. Keep checks under three minutes.
-Use a test-owned account and the existing isolated lanes for UI work. Preserve
-private evidence of what ran, failures and remaining gaps. Reuse applicable results
-across handoffs and reviews. Test tools or instructions alone need no app rebuild.
+existing evidence and `./ci.sh --plan --base origin/main`. Reuse applicable results
+and choose the smallest checks that cover the change. Run full CI only when the
+risk warrants it. All contributors share three minutes of testing per PR,
+including retries. Keep a private record of checks, time used, failures and gaps.
+Use a test-owned account and the existing isolated lanes for UI work. Test tools
+or instructions alone need no app rebuild.
 
 GitHub Actions is disabled. Keep release, load, backup and recovery exercises
 separate from everyday checks. Use only explicitly disposable databases for

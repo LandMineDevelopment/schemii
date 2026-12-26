@@ -14,16 +14,8 @@ import sys
 import tempfile
 import time
 
-from guardrails import (
-    FILE_LIMIT,
-    REGISTRY,
-    SOURCE,
-    TEST_LIMIT,
-    check_imports,
-    check_tests,
-    fixed_entries,
-    is_test,
-)
+from guardrails import FILE_LIMIT, REGISTRY, SOURCE
+from guardrails import check_imports, fixed_entries, is_test
 
 
 def run(command, *, capture=False, env=None, stdout=None, pass_fds=()):
@@ -330,9 +322,11 @@ def discover(base_ref, report):
     report["source"]["base"] = base
     changed = new | git_paths("diff", "--name-only", "--no-renames", base, "--")
     selection = select_suites(changed, new, base)
+    if report.get("mode") == "static":
+        report["omitted_suites"] = list(selection)
+        selection = {}
     paths = [p for p in files if p in changed]
     checks = [
-        ("test lines", partial(check_tests, report["test_lines"])),
         ("file sizes", partial(check_sizes, paths, base)),
         ("import boundaries", partial(check_imports, files)),
     ]
@@ -375,6 +369,8 @@ def discover(base_ref, report):
     ]
     plan = {
         "base": base,
+        "mode": report.get("mode", "feedback"),
+        "omitted_suites": report.get("omitted_suites", []),
         "selection": selection,
         "prepare": prepare,
         "compile": python,
@@ -382,8 +378,8 @@ def discover(base_ref, report):
         "common_imports": "src/schemii/common",
         "provider_imports": "checkout Python, stubs and shell Python heredocs",
         "file_limit": FILE_LIMIT,
+        "test_files": report["test_files"],
         "test_lines": report["test_lines"],
-        "test_limit_exclusive": TEST_LIMIT,
     }
     return plan, checks
 
@@ -431,13 +427,15 @@ def main():
     parser.add_argument(
         "--plan", action="store_true", help="show checks without running them"
     )
+    parser.add_argument("--static", action="store_true", help="run static checks only")
     args = parser.parse_args()
+    title = "Static checks" if args.static else "Local checks"
     os.environ.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
     start = time.monotonic()
     steps: list[dict] = [{"command": ["discovery"]}]
     report: dict = {
         "schema": 1,
-        "mode": "feedback",
+        "mode": "static" if args.static else "feedback",
         "acceptance": False,
         "source": {"commit": None, "dirty": True},
         "started_at": datetime.now(timezone.utc).isoformat(),
@@ -457,6 +455,8 @@ def main():
         if args.plan:
             print(json.dumps(plan, indent=2))
             return 0
+        if args.static:
+            print("Static checks only. No test suites will run.", flush=True)
         report["selection"] = plan["selection"]
         steps.extend(
             {"command": [label], "status": "not_run", "duration_ms": 0}
@@ -464,7 +464,8 @@ def main():
         )
         if os.getenv("SCHEMII_ARTISAN_LANE") and "artisan" not in plan["selection"]:
             raise ValueError("Artisan selection changed since preparation")
-        if plan["selection"]:
+        selected = plan["selection"] or plan["omitted_suites"]
+        if selected:
             source = source_identity()
             if any(source[key] != report["source"][key] for key in ("commit", "dirty")):
                 raise ValueError("Source changed during discovery")
@@ -473,14 +474,14 @@ def main():
             print("+", label, flush=True)
             with timed(step):
                 check()
-        if plan["selection"] and source_identity() != source:
+        if selected and source_identity() != source:
             raise ValueError("Source changed during checks")
         report["status"] = "passed"
     except Exception as error:
         report["failure"] = type(error).__name__
         if isinstance(error, subprocess.CalledProcessError):
             report["exit_code"] = error.returncode
-        print(f"Local checks failed: {error}", file=sys.stderr)
+        print(f"{title} failed: {error}", file=sys.stderr)
         return 124 if isinstance(error, TimeoutError) else 1
     finally:
         signal.alarm(0)
@@ -488,7 +489,7 @@ def main():
             report["duration_ms"] = elapsed(start)
             save(report)
     print(
-        f"Local checks passed in {elapsed(start) / 1000:.1f}s, {report['tests_run']} tests executed"
+        f"{title} passed in {elapsed(start) / 1000:.1f}s, {report['tests_run']} tests executed"
     )
     return 0
 

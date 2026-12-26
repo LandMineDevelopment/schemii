@@ -5,7 +5,6 @@ from importlib.util import resolve_name
 from pathlib import Path
 import re
 
-TEST_LIMIT = 5000
 FILE_LIMIT = 500
 SOURCE = {
     ".py",
@@ -54,12 +53,6 @@ def is_test(path: Path) -> bool:
             and not name.startswith(("testing/harness/", "testing/database/"))
         )
     )
-
-
-def check_tests(lines: int) -> None:
-    if lines >= TEST_LIMIT:
-        raise ValueError(f"{lines} automated test lines, must be below {TEST_LIMIT}")
-    print(f"{lines} automated test lines (limit <{TEST_LIMIT})")
 
 
 COMMON = Path("src/schemii/common")

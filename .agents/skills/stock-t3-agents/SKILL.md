@@ -48,9 +48,9 @@ report the discovery limit.
   with applicable current-head acceptance and an exact-head guard, then updates
   issues/rollups and cleans completed owned resources.
 - Follow the [quick verification guide](../../../docs/testing-feedback.md).
-  Run `./ci.sh` and a focused temporary check. Keep verification under three
-  minutes. Review the existing evidence and state any gaps. Keep evidence
-  private. GitHub Actions is disabled.
+  Reuse existing evidence and assign only the checks needed for the change.
+  All workers and reviewers share three minutes of testing per PR, including
+  retries. Track time, results and gaps privately. GitHub Actions is disabled.
 
 - For coordinated UI acceptance, follow the existing harness runbook to prepare
   `./test.sh --controller t3`. Dispatch ready isolated lanes, claim each to the

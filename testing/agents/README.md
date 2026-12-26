@@ -190,9 +190,10 @@ applicable current-head acceptance precede a coordinator's guarded merge; webhoo
 delivery and worker completion are not acceptance.
 
 Follow the [quick verification guide](../../docs/testing-feedback.md).
-Assign a narrow example and record the source, command, scope and result.
-Review existing evidence and reproduce only a specific gap. Keep verification
-under three minutes. Manual scenario and fixture ownership rules still apply.
+Reuse applicable evidence and assign checks only for specific gaps. All workers
+and reviewers share three minutes of testing per PR, including retries. Report
+the source, command, scope, result and elapsed time at handoff. Manual scenario
+and fixture ownership rules still apply.
 
 Prepare a developer's linked Git worktree and task branch before dispatch. Read
 the existing changes and assign narrow files; never switch another chat's checkout
