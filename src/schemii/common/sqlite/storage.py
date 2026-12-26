@@ -54,6 +54,9 @@ _SHARED = frozenset(
         TargetOperation.BROWSE_ROWS,
         TargetOperation.CONSOLE_READ,
         TargetOperation.MODEL_READ,
+        TargetOperation.REPORT_READ,
+        TargetOperation.REPORT_EXPORT,
+        TargetOperation.AI_READ,
         TargetOperation.EXPLAIN,
         TargetOperation.CSV_EXPORT,
     }

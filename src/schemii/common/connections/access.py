@@ -32,6 +32,7 @@ from .operations import (
     TargetBinding,
     TargetChangedError,
     TargetPermissions,
+    require_operation,
 )
 from .snapshots import timed_lock
 from .store import ConnectionInUseError, ConnectionNotFoundError
@@ -116,6 +117,16 @@ class Decision:
     file: ResolvedFile | None = field(default=None, repr=False)
     required: tuple[str, ...] = ()
 
+    def validate_file(self, connections: ConnectionService, budget: ReadBudget) -> None:
+        """Validate the resolved file outside metadata locks. Recheck the decision after I/O."""
+        if self.file is None:
+            raise TargetChangedError()
+        files = connections.backends.for_target(self.file).files
+        if files is None:
+            raise BackendUnavailableError()
+        files.validate(self.file, self.binding.actor_id, budget)
+        budget.check()
+
     def require_current(self, current: Decision) -> TargetBinding:
         self.binding.require_current(current.binding)
         if self.file != current.file:
@@ -141,8 +152,17 @@ def checked_decision(
         or binding.product not in {"schemer", "schemoo"}
     ):
         raise ConnectionNotFoundError("Connection was not found")
+    if binding.product == "schemer" and (
+        type(evidence) is not TargetPermissions or not evidence.role_id or not evidence.allow_analytics
+        or operation not in (TargetOperation.INSPECT_READABLE, TargetOperation.REPORT_READ, TargetOperation.REPORT_EXPORT)
+    ):
+        raise ConnectionNotFoundError("Connection was not found")
     target = connections._repository.resolve_file(identity.profile_id)
     provider = connections.backends.for_target(target)
+    if binding.product == "schemer":
+        # Even a scoped inspection is private to an authorized report read.
+        require_operation(binding.product, TargetOperation.REPORT_READ, provider.operations, managed=True)
+        require_operation(binding.product, operation, provider.operations, managed=True)
     if provider.identity_for(target) != identity:
         raise TargetChangedError()
     return Decision(binding, permissions, target)

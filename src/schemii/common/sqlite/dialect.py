@@ -5,85 +5,18 @@ from __future__ import annotations
 from math import isfinite
 
 from sqlglot import exp
-from sqlglot.errors import ErrorLevel
 
-from schemii.common.backends.files import MAX_ROWS, SnapshotReadError
+from schemii.common.backends.files import MAX_BYTES, MAX_ROWS, SnapshotReadError
 from schemii.common.backends.results import Statement
 from schemii.common.backends.schema import SchemaModel
 
+from . import analytics, calendar
 from .browse import _quote
-from .catalog import SQLiteCatalog
+from .catalog import SQLiteCatalog, _affinity, _fold
 from .codec import native_catalog, normalize
 from .ddl import Designs
-from .policy import validate_read
-
-
-def _review_generated(query: exp.Select, parameters: tuple[object, ...]) -> None:
-    """The reviewed subset is single-source. No raw fragments or nested plans."""
-    for node in query.walk():
-        # SQLGlot also accepts raw strings in place of expression children.
-        # Only identifiers, integers and numbered placeholders own token text.
-        for key, arg in node.args.items():
-            if key == "this" and type(node) in (
-                exp.Identifier,
-                exp.Literal,
-                exp.Placeholder,
-            ):
-                continue
-            values = arg if isinstance(arg, list) else (arg,)
-            if any(type(value) is str for value in values):
-                raise ValueError("Unexpected SQL fragment in generated SQLite query")
-        if node is query:
-            continue
-        if type(node) not in (
-            exp.From,
-            exp.Table,
-            exp.TableAlias,
-            exp.Column,
-            exp.Identifier,
-            exp.Alias,
-            exp.Count,
-            exp.Min,
-            exp.Max,
-            exp.Star,
-            exp.Distinct,
-            exp.Group,
-            exp.Order,
-            exp.Ordered,
-            exp.Limit,
-            exp.Offset,
-            exp.Where,
-            exp.And,
-            exp.Or,
-            exp.Not,
-            exp.Paren,
-            exp.In,
-            exp.EQ,
-            exp.NEQ,
-            exp.LT,
-            exp.LTE,
-            exp.GT,
-            exp.GTE,
-            exp.Is,
-            exp.Null,
-            exp.Literal,
-            exp.Placeholder,
-        ):
-            raise ValueError("Unsupported generated SQLite expression")
-        if isinstance(node, exp.Identifier):
-            node.set("quoted", True)
-        if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count):
-            raise ValueError("Select individual SQLite columns")
-        if isinstance(node, exp.Literal) and (
-            not node.is_int or not node.this.isascii() or not node.this.isdecimal()
-        ):
-            raise ValueError("Bind generated SQLite values as parameters")
-    if any(
-        (type(value) is float and not isfinite(value))
-        or (type(value) is int and not -(2**63) <= value < 2**63)
-        for value in parameters
-    ):
-        raise ValueError("Invalid generated SQLite number")
+from .policy import _MAX_BINDS, validate_read
+from .tokens import definition_spans
 
 
 class SQLiteDialect(Designs):
@@ -91,6 +24,7 @@ class SQLiteDialect(Designs):
     version = 1
     namespace = "main"
     supports_analyze = False
+    supports_list_aggregate = False
 
     def load_schema(self, payload: str | bytes) -> SchemaModel:
         catalog = SQLiteCatalog.model_validate_json(payload)
@@ -148,32 +82,18 @@ class SQLiteDialect(Designs):
         catalog_fingerprint: str | None = None,
     ) -> Statement:
         """Render generated expressions once. Preserve binding order and reuse."""
-        if not isinstance(request, exp.Select) or type(parameters) is not tuple:
+        if type(request) is not exp.Select or type(parameters) is not tuple:
             raise ValueError("Expected a generated SELECT and positional parameters")
-        query = request.copy()
-        if catalog_fingerprint is not None:
-            _review_generated(query, parameters)
-        required = {str(index) for index in range(1, len(parameters) + 1)}
-        seen = set()
-        for placeholder in query.find_all(exp.Placeholder):
-            index = placeholder.this
-            if index not in required:
-                raise ValueError("Invalid generated parameter")
-            seen.add(index)
-            placeholder.replace(exp.Var(this=f"?{index}"))
-        if required != seen:
-            raise ValueError("Unused generated parameter")
-        if query.find(exp.AtTimeZone, exp.DateTrunc, exp.TimestampTrunc):
-            raise ValueError("SQLite requires a supported calendar expression")
-        # Numeric casts silently become REAL in the generic SQLite renderer.
-        for cast in query.find_all(exp.Cast):
-            if cast.to.this in (
-                exp.DataType.Type.DECIMAL,
-                exp.DataType.Type.BIGDECIMAL,
-            ):
-                raise ValueError("SQLite cannot guarantee exact decimal precision")
-        sql = query.sql("sqlite", unsupported_level=ErrorLevel.RAISE, comments=False)
-        validate_read(sql, parameters)
+        if len(parameters) > _MAX_BINDS or any(
+            (type(value) is float and not isfinite(value))
+            or (type(value) is int and not -(2**63) <= value < 2**63)
+            or (type(value) is str and "\0" in value)
+            for value in parameters
+        ):
+            raise ValueError("Invalid generated SQLite parameters")
+        generated = catalog_fingerprint is not None
+        sql = analytics.render(request, parameters, generated=generated)
+        validate_read(sql, parameters, generated=generated)
         if catalog_fingerprint is not None:
             return Statement._compiled(
                 sql,
@@ -182,10 +102,62 @@ class SQLiteDialect(Designs):
                 dialect_version=self.version,
                 catalog_fingerprint=catalog_fingerprint,
             )
+
         return Statement(sql, parameters)
 
+    @staticmethod
+    def display_sql(statement: Statement) -> str:
+        """Expand positional parameters only at genuine SQLite token boundaries."""
+        tokens = definition_spans(statement.sql, 0)
+        start = 0
+        parts = []
+        remaining = MAX_BYTES
+        for token in tokens:
+            if token[0] != "?":
+                continue
+            index = next(tokens, None)
+            if (
+                index is None
+                or index.start() != token.end()
+                or not index[0].isascii()
+                or not index[0].isdecimal()
+                or not 1 <= int(index[0]) <= len(statement.parameters)
+            ):
+                raise ValueError("Missing analytical query parameter")
+            value = statement.parameters[int(index[0]) - 1]
+            if type(value) is str:
+                literal = "'" + value.replace("'", "''") + "'"
+            elif type(value) is bytes:
+                literal = "X'" + value.hex() + "'"
+            elif type(value) is bool:
+                literal = str(int(value))
+            elif value is None:
+                literal = "NULL"
+            elif type(value) in (int, float):
+                literal = repr(value)
+            else:
+                raise ValueError("Invalid analytical query parameter")
+            remaining -= len(literal.encode("utf-8"))
+            if remaining < 0:
+                raise ValueError("The SQLite display query is too large")
+            parts.extend((statement.sql[start : token.start()], literal))
+            start = index.end()
+        parts.append(statement.sql[start:])
+        return "".join(parts)
+
+    @staticmethod
+    def comparison_group(kind: str) -> str:
+        if not kind.strip() or _fold(kind.strip()) == "ANY":
+            return ""
+        return calendar.encoding(kind) or _affinity(kind, None) or ""
+
+    @classmethod
+    def comparable_types(cls, left: str, right: str) -> bool:
+        group = cls.comparison_group(left)
+        return bool(group and group == cls.comparison_group(right))
+
+    @staticmethod
     def bucket_time(
-        self,
         expr: exp.Expression,
         unit: str,
         zone: str,
@@ -193,25 +165,42 @@ class SQLiteDialect(Designs):
         *,
         week_start: str = "monday",
     ) -> exp.Expression:
-        if zone != "UTC" or kind not in (
-            "iso_date",
-            "iso_datetime",
-            "iso_datetime_utc",
-        ):
-            raise ValueError("SQLite requires known ISO dates or timestamps and UTC")
-        if week_start not in ("monday", "sunday"):
-            raise ValueError("Unsupported start of week")
-        modifiers = []
-        if unit == "week":
-            # Back up six days and advance to this week's first day, inclusive.
-            modifiers = [
-                "-6 days",
-                "weekday 1" if week_start == "monday" else "weekday 0",
-            ]
-        elif unit in ("month", "year"):
-            modifiers = ["start of " + unit]
-        elif unit != "day":
-            raise ValueError("Unsupported calendar unit")
-        return exp.Anonymous(
-            this="DATE", expressions=[expr.copy(), *map(exp.Literal.string, modifiers)]
+        calendar.validate_period(unit, week_start)
+        calendar.validate_zone(zone)
+        encoding = calendar.encoding(kind)
+        if encoding is None:
+            raise ValueError("SQLite requires a known ISO date or timestamp")
+        return analytics.Bucket(
+            this=expr.copy(),
+            unit=unit,
+            encoding=encoding,
+            zone=zone,
+            week_start=week_start,
         )
+
+    @staticmethod
+    def previous_period(
+        expr: exp.Expression, unit: str, *, prior_year: bool, week_start: str
+    ) -> exp.Expression:
+        calendar.validate_period(unit, week_start)
+        return analytics.Previous(
+            this=expr.copy(), unit=unit, prior_year=prior_year, week_start=week_start
+        )
+
+    @staticmethod
+    def exact_numeric(expr: exp.Expression) -> exp.Expression:
+        return analytics.Number(this=expr.copy())
+
+    @staticmethod
+    def ordered_value(expr: exp.Expression, kind: str) -> exp.Expression:
+        return expr.copy()
+
+    @staticmethod
+    def contains_date(expr: exp.Expression, value: exp.Expression) -> exp.Expression:
+        raise ValueError("SQLite does not support date ranges")
+
+    @staticmethod
+    def list_aggregate(
+        expr: exp.Expression, delimiter: exp.Expression, *, distinct: bool
+    ) -> exp.Expression:
+        raise ValueError("SQLite does not support ordered list aggregates")

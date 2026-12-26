@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from sys import getsizeof
 from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -19,6 +20,7 @@ from schemii.common.backends.files import (
     Row,
     SnapshotError,
     SnapshotReadError,
+    result_bytes,
     size,
 )
 from schemii.common.backends.results import QueryResult
@@ -33,6 +35,7 @@ _PROGRESS_INTERVAL = 500
 _GLOBAL_LIMIT = 8
 _ACTOR_LIMIT = 2
 _RESOURCE_LIMIT = 4
+_EXPORT_LIMIT = 2
 
 
 @dataclass(frozen=True, repr=False)
@@ -41,6 +44,7 @@ class ReadResult:
 
     columns: tuple[str, ...]
     rows: tuple[Row, ...]
+    truncated: bool = False
 
     def as_query_result(
         self, *, page_size: int | None = None, index: int = 0, explain: bool = False
@@ -51,7 +55,11 @@ class ReadResult:
         )
         rows = self.rows[:page_size]
         # At the hard row cap a full page has no room for a lookahead.
-        truncated = len(rows) < len(self.rows) or page_size == len(rows) == MAX_ROWS
+        truncated = (
+            self.truncated
+            or len(rows) < len(self.rows)
+            or page_size == len(rows) == MAX_ROWS
+        )
         command = "EXPLAIN" if explain else "SELECT"
         return QueryResult(index, command, columns, rows, truncated, len(rows))
 
@@ -64,10 +72,13 @@ _Query = Callable[[str, Row], ReadResult]
 _lock = Lock()
 _actors: Counter[str] = Counter()
 _resources: Counter[str] = Counter()
+_exports: set[str] = set()
 
 
 @contextmanager
-def admit(budget: ReadBudget, actor: str, resource: str) -> Iterator[None]:
+def admit(
+    budget: ReadBudget, actor: str, resource: str, *, export: bool = False
+) -> Iterator[None]:
     budget.check()
     if type(resource) is not str:
         raise SnapshotError("snapshot_invalid")
@@ -76,8 +87,13 @@ def admit(budget: ReadBudget, actor: str, resource: str) -> Iterator[None]:
             _actors.total() >= _GLOBAL_LIMIT
             or _actors[actor] >= _ACTOR_LIMIT
             or _resources[resource] >= _RESOURCE_LIMIT
+            # Leave room for fresh validation and ordinary reads, even if
+            # a client is slow to request its next page.
+            or (export and (actor in _exports or len(_exports) >= _EXPORT_LIMIT))
         ):
             raise SnapshotReadError("snapshot_busy")
+        if export:
+            _exports.add(actor)
         _actors[actor] += 1
         _resources[resource] += 1
     try:
@@ -89,6 +105,8 @@ def admit(budget: ReadBudget, actor: str, resource: str) -> Iterator[None]:
         raise
     finally:
         with _lock:
+            if export:
+                _exports.remove(actor)
             for counts, key in ((_actors, actor), (_resources, resource)):
                 counts[key] -= 1
                 if not counts[key]:
@@ -114,10 +132,16 @@ def _execution(
     check_access: Callable[[], object] | None = None,
     explain: bool = False,
     byte_limit: int = MAX_BYTES,
+    report_memory: int | None = None,
+    stream: Callable[[sqlite3.Cursor, ReadResult], None] | None = None,
     counter: StepCounter | None = None,
 ) -> Iterator[_Query]:
     import sqlite3
 
+    if stream is not None and (
+        scope is not Scope.GENERATED or explain or report_memory is not None
+    ):
+        raise SnapshotReadError("snapshot_denied")
     steps = counter if counter is not None else StepCounter()
     # SQLite resets its progress interval for each statement. Count even
     # short metadata queries against the same operation-wide budget.
@@ -134,7 +158,7 @@ def _execution(
         )
 
     def query(sql: str, parameters: Row) -> ReadResult:
-        nonlocal rows_left, remaining
+        nonlocal rows_left, remaining, report_memory
         budget.check()
         if scope in (Scope.READ, Scope.GENERATED, Scope.PREVIEW):
             if check_access is not None:
@@ -153,15 +177,33 @@ def _execution(
             remaining -= sum(map(size, columns))
             if remaining < 0:
                 raise SnapshotReadError("snapshot_limit")
+            if stream is not None:
+                metadata = ReadResult(columns, ())
+                stream(cursor, metadata)
+                return metadata
+            if report_memory is not None:
+                report_memory -= (
+                    result_bytes(ReadResult(columns, ()).as_query_result()) + 128
+                )
+                if report_memory < 0:
+                    raise SnapshotReadError("snapshot_limit")
             rows: list[Row] = []
             for row in cursor:
                 budget.check()
                 if preview is not None:
                     row = preview(row)
-                remaining -= sum(map(size, row))
-                rows_left -= 1
-                if rows_left < 0 or remaining < 0:
+                width = sum(map(size, row))
+                if report_memory is not None:
+                    # A partial tile is explicit. Never reset the dashboard
+                    # allowance or retain a row before charging its memory.
+                    charge = getsizeof(row) + sum(map(getsizeof, row)) + 16
+                    if not rows_left or width > remaining or charge > report_memory:
+                        return ReadResult(columns, tuple(rows), truncated=True)
+                    report_memory -= charge
+                elif not rows_left or width > remaining:
                     raise SnapshotReadError("snapshot_limit")
+                remaining -= width
+                rows_left -= 1
                 rows.append(row)
             budget.check()
             return ReadResult(columns, tuple(rows))

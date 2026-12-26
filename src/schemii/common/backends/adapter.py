@@ -97,6 +97,13 @@ class Dialect(Protocol):
 
 @runtime_checkable
 class AnalyticsDialect(Dialect, Protocol):
+    @property
+    def supports_list_aggregate(self) -> bool: ...
+
+    def comparison_group(self, kind: str) -> str:
+        """Types in the same nonempty group support equality without casts."""
+        ...
+
     def display_sql(self, statement: Statement) -> str: ...
 
     def comparable_types(self, left: str, right: str) -> bool: ...
