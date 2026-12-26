@@ -222,12 +222,20 @@ async function sweep(browser, width, mobile) {
     await Promise.all(reads.splice(0));
     await page.mouse.move(0, 0);
     if (!focused) await page.keyboard.press("Tab");
-    await page.evaluate(() => document.fonts.ready);
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      // Let focus and scrolling paint before the first of the two captures.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
     const capture = () => page.screenshot({ animations: "disabled", caret: "hide" });
     const image = await capture();
     const id = `${page.viewportSize().width}-${name}`;
     writeFileSync(join(lane, "views", id + ".png"), image, { flag: "wx" });
-    if (!image.equals(await capture())) failures.push(`${id} unstable pixels`);
+    const second = await capture();
+    if (!image.equals(second)) {
+      writeFileSync(join(lane, id + "-second.png"), second, { flag: "wx" });
+      failures.push(`${id} unstable pixels`);
+    }
     for (const error of await page.evaluate(inspect)) failures.push(`${id} ${error}`);
     console.log(JSON.stringify({ view: id }));
   }
