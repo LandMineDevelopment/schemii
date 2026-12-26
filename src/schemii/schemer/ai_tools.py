@@ -9,19 +9,19 @@ from typing import Annotated, Literal
 
 from pydantic import Field, TypeAdapter, create_model
 
-from schemii.common.ai.tool_schema import provider_schema
+from schemii.common.ai.tool_schema import action_tools, provider_schema
+from schemii.common.ai.reviews import file_target
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.routes import discovery_errors
 from schemii.schemoo.catalog import assistant_inspections
 from schemii.common.api.errors import ApiProblem
 from schemii.schemoo.models import Contract, ScopeSelection
 from schemii.schemoo.service import load_model, model_catalog, domain_query
-from schemii.schemoo.routes import ParameterValuesRequest
+from schemii.schemoo.domain import ParameterValuesRequest
 from .access import available_dashboards
 from .dashboard_models import DashboardUpdate
-from .dashboard_routes import report_planning
 from .ai_decision import action_guard, authorize, dashboard_inventory, report_target
-from .viewer import check_viewer_parameter, parameter_lookup_errors, readable_fields, viewer_dashboard, viewer_planning, viewer_scopes
+from .viewer import report_planning, check_viewer_parameter, parameter_lookup_errors, readable_fields, viewer_dashboard, viewer_planning, viewer_scopes
 from .dashboard_store import DashboardConflictError
 from .streaming import viewer_plan
 from .tile_queries import tile_plan
@@ -145,10 +145,10 @@ def _action_schema():
     return provider_schema(ActionBatch.model_json_schema(by_alias=True))
 
 
-def tool_definitions():
-    return [{"name": TOOL_NAME,
+def tool_definitions(allowed=None):
+    return action_tools({"name": TOOL_NAME,
              "description": "Use saved Schemer dashboard APIs through typed, dashboard-scoped actions. Each action has its own permission; edits require ownership. Report execution uses the viewer's current grants and a bounded temporary sample.",
-             "parameters": deepcopy(_action_schema())}]
+             "parameters": deepcopy(_action_schema())}, allowed)
 
 
 def validate_action(action):
@@ -175,6 +175,8 @@ def action_operations(name, target, *, args=None):
 
 def target_binding(bundle, owner, dashboard_id, source_connection_id, action=None):
     if action:
+        if action["operation"] not in actions_for_permissions(bundle.permissions, bundle.binding):
+            raise ApiProblem(403, "report_action_forbidden", "This dashboard does not allow the action.")
         with discovery_errors():
             for operation in action_operations(action["operation"], bundle.target, args=action["args"]):
                 bundle.access.check_operation(owner, bundle.binding.identity.profile_id, operation,
@@ -197,14 +199,15 @@ def permissions(services, owner, dashboard_id, request):
 
 
 def available_actions(services, owner, dashboard_id, request):
-    return actions_for_permissions(permissions(services, owner, dashboard_id, request))
+    bundle = authorize(services, owner, dashboard_id, request)
+    return actions_for_permissions(bundle.permissions, bundle.binding)
 
 
-def actions_for_permissions(rights):
+def actions_for_permissions(rights, binding):
     allowed = [name for name in ACTIONS if name != "update_dashboard"]
     if not rights["drill"]:
         allowed.remove("drill_tile")
-    if rights["edit"]:
+    if rights["edit"] and not file_target(binding):
         allowed.append("update_dashboard")
     return allowed
 
@@ -218,7 +221,10 @@ def _dashboard_summary(bundle, *, with_fields=False):
     elif dashboard.optional_filters or with_fields:
         model = load_model(bundle.services, bundle.owner, dashboard.model_id, dashboard.model_revision)
         scopes = model.definition.scopes
-    result = {"dashboard": _json(dashboard), "permissions": bundle.permissions}
+    if file_target(bundle.binding):
+        result = context(bundle, bundle.owner, dashboard.id)
+    else:
+        result = {"dashboard": _json(dashboard), "permissions": bundle.permissions}
     exposed = set(dashboard.optional_filters)
     result["filterScopes"] = [{"id": scope.id, "label": scope.label,
         "alternatives": [{"id": alternative.id, "label": alternative.label,
@@ -361,6 +367,7 @@ def execute_action(bundle, owner, dashboard_id, action, *, expected=None, check_
         raise ApiProblem(403, "report_access_revoked", "This chat is bound to another dashboard.")
     # A fresh request scoped through prepare_dashboard catches grant and role changes.
     current = authorize(bundle.services, owner, dashboard_id, bundle.request)
+    target_binding(current, owner, dashboard_id, None, action)
     with discovery_errors():
         bundle.target.require_current(current.target)
         if expected is not None:

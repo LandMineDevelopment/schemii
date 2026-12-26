@@ -15,6 +15,7 @@ from typing import Annotated, Literal, Union, get_type_hints
 from fastapi import Response
 from fastapi.params import Param
 from pydantic import ConfigDict, Field, RootModel, create_model
+from schemii.common.ai.reviews import file_target
 from schemii.common.ai.targets import ai_file_grants, check_source, check_target, fingerprint, list_namespaces, use_probe
 from schemii.common.api.models import ApiModel
 from schemii.common.connections.operations import TargetOperation
@@ -22,8 +23,9 @@ from schemii.common.connections.store import WriteCancelledError
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal
 from schemii.common.connections import routes as connections
-from schemii.common.connections.models import PostgresConnectionCreate, PostgresConnectionUpdate
+from schemii.common.connections.models import PostgresConnectionCreate, PostgresConnectionUpdate, is_file_id
 from schemii.schemii.workspaces import routes as workspaces
+from schemii.schemii.catalog.service import inspect_workspace_catalog, visible_catalog_document
 from schemii.schemii.designs import routes as designs
 from schemii.schemii.console import routes as console
 from schemii.common.query_executions.cancellation import check_query_authority
@@ -203,7 +205,7 @@ def _public_connection_body(model):
 
 _PUBLIC_CONNECTIONS = {model: _public_connection_body(model) for model in (PostgresConnectionCreate, PostgresConnectionUpdate)}
 _INPUTS = {}
-_VARIANTS = []
+_VARIANTS = {}
 for name, operation in OPERATIONS.items():
     hints = get_type_hints(operation.handler, include_extras=True)
     fields = {}
@@ -227,12 +229,27 @@ for name, operation in OPERATIONS.items():
         fields[key] = (annotation, default)
     arguments = create_model('AiApp' + ''.join(part.title() for part in name.split('_')), __base__=ApiModel, **fields)
     _INPUTS[name] = arguments
-    _VARIANTS.append(create_model('AiAppAction' + ''.join(part.title() for part in name.split('_')), __base__=ApiModel,
-        operation=(Literal[name], ...), args=(arguments, ...)))
+    _VARIANTS[name] = create_model('AiAppAction' + ''.join(part.title() for part in name.split('_')), __base__=ApiModel,
+        operation=(Literal[name], ...), args=(arguments, ...))
 
 
-class AppAction(RootModel[Annotated[Union[tuple(_VARIANTS)], Field(discriminator='operation')]]):
+class AppAction(RootModel[Annotated[Union[tuple(_VARIANTS.values())], Field(discriminator='operation')]]):
     model_config = ConfigDict(json_schema_extra={'type': 'object'})
+
+
+def file_tools(modes):
+    if modes["workspace.catalog"] == "disabled":
+        return []
+    return [{"name": "schemii_app_action",
+             "description": "Read the visible catalog for the selected managed workspace.",
+             "parameters": _VARIANTS["get_catalog"].model_json_schema()}]
+
+
+def check_file_action(workspace_id, kind, action):
+    args = action.get("args", {})
+    selected = args.get("workspaceId") or args.get("workspace_id") or workspace_id
+    if kind != "app_action" or action.get("operation") != "get_catalog" or selected != workspace_id:
+        raise ApiProblem(403, "ai_action_forbidden", "Only catalog inspection is available for this source.")
 
 
 def permission_id(action):
@@ -263,6 +280,10 @@ def action_target(services, owner, workspace_id, action, *, expected=None, selec
     name, args = parsed.operation, parsed.args
     if name in INVENTORIES:
         return inventory(services, owner, name, expected=expected)[0]
+    if hasattr(args, "workspace_id"):
+        selected = selected or services.workspaces.get_target(owner, args.workspace_id or workspace_id)
+        if is_file_id(selected.connection_id or ""):
+            check_file_action(workspace_id, "app_action", action)
     if name in WORKSPACE_METADATA:
         workspace = selected or services.workspaces.get(owner, args.workspace_id or workspace_id)
         if not workspace.connection_id and expected is None:
@@ -271,14 +292,26 @@ def action_target(services, owner, workspace_id, action, *, expected=None, selec
     if name in _WORKSPACE_INSPECTIONS:
         access = services.connections.for_product("schemii")
         if name == 'open_postgres_workspace':
+            if is_file_id(args.body.connection_id):
+                raise ApiProblem(403, "ai_action_forbidden", "Open this managed workspace directly.")
             return check_target(access, owner, args.body.connection_id,
                                 *target_operations(name), expected=expected)
-        workspace = services.workspaces.get(owner, args.workspace_id or workspace_id)
-        return check_source(access, owner, workspace, *target_operations(name), expected=expected)
+        return check_source(access, owner, selected, *target_operations(name), expected=expected)
     if hasattr(args, 'connection_id'):
+        if is_file_id(args.connection_id):
+            raise ApiProblem(403, "ai_action_forbidden", "Use the selected managed workspace.")
         return check_target(services.connections.for_product("schemii"), owner,
                             args.connection_id, *target_operations(name), expected=expected)
     return None
+
+
+def read_catalog(access, binding, workspace, check):
+    with use_probe(access, binding, TargetOperation.INSPECT_READABLE, check_sources=check,
+                   also=(TargetOperation.INSPECT_CATALOG,)) as target:
+        catalog = inspect_workspace_catalog(target, workspace.namespace)
+        if catalog.database != workspace.database or catalog.namespace != workspace.namespace:
+            raise ApiProblem(409, "target_changed", "The workspace target changed.")
+        return visible_catalog_document(catalog)
 
 
 def execute_action(services, owner, workspace_id, action, *, expected=None, sources=(), check_turn=None):
@@ -296,13 +329,18 @@ def execute_action(services, owner, workspace_id, action, *, expected=None, sour
     if parsed.operation in {'update_workspace', 'delete_workspace'}:
         selected = services.workspaces.get_target(owner, parsed.args.workspace_id or workspace_id)
     binding = action_target(services, owner, workspace_id, action, expected=expected, selected=selected)
-    if parsed.operation in _CONNECTION_PROBES:
+    if parsed.operation in _CONNECTION_PROBES or file_target(binding):
         access = services.connections.for_product("schemii")
 
         def check_sources():
             check_approved_sources(access, owner, sources)
             check_query_authority()
 
+        if file_target(binding):
+            check_file_action(workspace_id, "app_action", action)
+            workspace = services.workspaces.get_target(owner, workspace_id)
+            check_source(access, owner, workspace, *CATALOG_OPERATIONS, expected=binding)
+            return {"catalog": read_catalog(access, binding, workspace, check_sources)}
         if parsed.operation == 'list_namespaces':
             result = list_namespaces(access, binding, check_sources=check_sources)
         else:
