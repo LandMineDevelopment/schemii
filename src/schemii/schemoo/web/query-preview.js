@@ -105,10 +105,14 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools }
   stop.onclick = () => { controller?.abort(); status.textContent = "Stopping…"; };
   $("run").onclick = () => void run();
   $("explain").onclick = () => void run(false);
-  $("analyze").onclick = () => void confirmAction({
-    title: "Run & Analyze", message: "Execute the full read-only query on a fresh snapshot to measure its plan? This can take as long as the query itself.",
-    confirmLabel: "Run & Analyze", onConfirm: () => { void run(true); },
-  });
+  $("analyze").onclick = async () => {
+    const confirmed = await confirmAction({
+      title: "Run & Analyze", message: "Execute the full read-only query on a fresh snapshot to measure its plan? This can take as long as the query itself.",
+      confirmLabel: "Run & Analyze", busyLabel: "Starting…", onConfirm: () => {},
+    });
+    // Stop can take focus only after the modal has closed.
+    if (confirmed) await run(true);
+  };
   for (const tab of ["sql", "results"]) $(`${tab}-tab`).onclick = () => dock(tab);
   $("show-query").onclick = () => dock("sql");
   $("close-query").onclick = () => {

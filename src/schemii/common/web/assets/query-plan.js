@@ -140,14 +140,13 @@ function operations(plan, label) {
     const action = `${open ? "Collapse" : "Expand"} ${node.label}`;
     toggle.setAttribute("aria-expanded", String(open));
     toggle.setAttribute("aria-label", action);
-    toggle.dataset.uiTooltip = action;
   }
   function branch(entry) {
     if (!entry.children) {
       const id = `query-plan-branch-${++branchId}`;
       entry.children = element("ul", { attrs: { id, role: "list" } });
       entry.item.append(entry.children);
-      entry.toggle = createIconButton({ icon: "expand", label: "Collapse", className: "query-plan-toggle" });
+      entry.toggle = createIconButton({ icon: "expand", label: "Collapse", tooltip: null, className: "query-plan-toggle" });
       entry.toggle.setAttribute("aria-controls", id);
       entry.toggle.onclick = () => expand(entry, entry.children.hidden);
       entry.row.prepend(entry.toggle);

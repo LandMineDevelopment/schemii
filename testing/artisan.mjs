@@ -186,6 +186,12 @@ async function sweep(browser, width, mobile) {
   });
   page.setDefaultTimeout(4000);
   await page.clock.setFixedTime(new Date("2026-01-01T12:00:00Z"));
+  // Hide blinking carets once per document, including fields inserted after navigation.
+  await page.addInitScript(() => {
+    const caret = new CSSStyleSheet();
+    caret.replaceSync("input, textarea, [contenteditable] { caret-color: transparent !important }");
+    document.adoptedStyleSheets.push(caret);
+  });
   const failures = [];
   const verified = new Set();
   const reads = [];
@@ -224,10 +230,12 @@ async function sweep(browser, width, mobile) {
     if (!focused) await page.keyboard.press("Tab");
     await page.evaluate(async () => {
       await document.fonts.ready;
-      // Let focus and scrolling paint before the first of the two captures.
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      for (const motion of document.getAnimations()) {
+        if (motion.playbackRate && Number.isFinite(motion.effect?.getComputedTiming().endTime)) motion.finish();
+      }
     });
-    const capture = () => page.screenshot({ animations: "disabled", caret: "hide" });
+    // Keep both reads passive. Playwright's caret hiding restyles every input on each shot.
+    const capture = () => page.screenshot({ animations: "allow", caret: "initial" });
     const image = await capture();
     const id = `${page.viewportSize().width}-${name}`;
     writeFileSync(join(lane, "views", id + ".png"), image, { flag: "wx" });
@@ -317,6 +325,7 @@ async function sweep(browser, width, mobile) {
 
 // Keep the native network stack. Only the exact leased origin can bypass this dead proxy.
 const browser = await chromium.launch({ args: [
+  "--disable-partial-raster", // Rasterize whole tiles consistently at rounded edges.
   `--ignore-certificate-errors-spki-list=${spki}`,
   "--proxy-server=http://blocked.invalid:9",
   "--host-resolver-rules=MAP blocked.invalid ~NOTFOUND",
