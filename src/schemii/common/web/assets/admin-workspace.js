@@ -127,6 +127,24 @@ export async function loadAdministration(main, account, updateNavigation) {
     const footer = el('footer', { className: 'admin-savebar' }, [
       el('div', {}, [status, error]), el('div', { className: 'account-actions' }, [cancel, save]),
     ]);
+    // Native focus scrolling considers controls behind the sticky bar in view.
+    function revealEditorFocus() {
+      const control = document.activeElement;
+      if (!content.contains(control) || !control.matches(':focus-visible')) return;
+      const bar = footer.getBoundingClientRect();
+      const bounds = control.getBoundingClientRect();
+      const style = getComputedStyle(control);
+      const ring = Math.max(4, parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset));
+      const overlap = bounds.bottom + ring - bar.top;
+      if (overlap > 0 && bounds.top < bar.bottom) {
+        window.scrollBy({ top: Math.ceil(overlap) + 4, behavior: 'instant' });
+      }
+    }
+    content.addEventListener('focusin', revealEditorFocus);
+    const barResize = new ResizeObserver(revealEditorFocus);
+    barResize.observe(footer, { box: 'border-box' });
+    controller.signal.addEventListener('abort', () => barResize.disconnect(), { once: true });
+
     function markDirty(event) {
       if (event?.target.matches('[type=search], .admin-ai-composer *')) return;
       dirty = true;
