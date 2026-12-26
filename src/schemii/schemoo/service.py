@@ -9,8 +9,6 @@ from schemii.common.connections.operations import TargetBinding, TargetChangedEr
 from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
 from pydantic import ValidationError
 from sqlglot import exp
-from schemii.common.backends.adapter import ConsoleDialect
-from schemii.common.backends.results import Statement
 from .query import GeneratedQuery, QueryPlan, bind, contains
 from .catalog import catalog_contract, source_issues
 from .models import ModelDefinition, ModelNode, ModelUpdate, ExploreState, SelectedField, SourceContract
@@ -48,26 +46,36 @@ class AssistantModelAccess:
                                      also=self._required, expected=self.binding)
         return profile
 
-    def check_operation(self, actor, connection_id, operation, *, expected=None):
+    def check_operation(self, actor, connection_id, operation, **options):
+        return self.check_permissions(actor, connection_id, operation, **options)[0]
+
+    def check_permissions(self, actor, connection_id, operation, *, expected=None, also=(),
+                          expected_permissions=None):
         if expected is not None:
             self.binding.require_current(expected)
-        self._access.check_operation(actor, connection_id, operation,
-                                     also=self._required, expected=self.binding)
+        evidence = self._access.check_permissions(
+            actor, connection_id, operation, also=(*self._required, *also),
+            expected=self.binding, expected_permissions=expected_permissions,
+        )
         if self.check_sources is not None:
             self.check_sources()
-        return self.binding
+        return evidence
 
     @contextmanager
     def use_operation(self, actor, connection_id, operation, *, expected=None, check_access=None,
-                      deadline=None, cancel=None):
+                      deadline=None, cancel=None, also=(), expected_permissions=None):
+        if expected is not None:
+            self.binding.require_current(expected)
+
         def check():
-            binding = self.check_operation(actor, connection_id, operation, expected=expected)
+            if self.check_sources is not None:
+                self.check_sources()
             if check_access is not None:
                 check_access()
-            return binding
 
-        with self._connections.use_checked_operation(
-            check, operation, deadline=deadline, cancel=cancel,
+        with self._access.use_operation(
+            actor, connection_id, operation, expected=self.binding, also=(*self._required, *also),
+            check_access=check, deadline=deadline, cancel=cancel, expected_permissions=expected_permissions,
         ) as target:
             yield target
 
@@ -325,23 +333,17 @@ def plan_query(catalog, definition, explore, fingerprint="", *, _bounded=True) -
 
 
 def execute_query(services, owner, model, console_id, plan: QueryPlan, tasks, *, expected,
-                  explain=None, dialect=None):
+                  explain=None, check_session=None):
     if services.console is None:
         raise ApiProblem(503, "console_unavailable", "Read preview execution is unavailable.")
-    statement = plan.statement
-    operation = TargetOperation.MODEL_READ
-    if explain is not None:
-        if not isinstance(dialect, ConsoleDialect):
-            raise ApiProblem(403, "model_source_forbidden", "This model source cannot explain queries.")
-        operation = TargetOperation.EXPLAIN
-        statement = Statement(dialect.build_explain_sql(statement.sql, explain), statement.parameters)
     receipt = services.console.reserve_read_target(
         owner, connection_id=model.connection_id, database=model.database,
-        namespace=model.namespace, console_id=console_id, statements=[statement],
-        connection_access=services.connections, operation=operation, expected=expected)
+        namespace=model.namespace, console_id=console_id, statements=[plan.statement],
+        connection_access=services.connections, operation=TargetOperation.MODEL_READ,
+        expected=expected, explain_analyze=explain, check_session=check_session)
     tasks.add_task(services.console.run, owner, receipt.id,
-                   connection_access=services.connections)
-    return {"plan": plan.document, "execution": document(receipt),
+                   connection_access=services.connections, check_session=check_session)
+    return {"plan": {**plan.document, "engine": plan.statement.engine}, "execution": document(receipt),
             "executionUrl": f"/api/v1/common/query-executions/{receipt.id}"}
 
 

@@ -8,15 +8,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 import csv
-import math
-import re
 from typing import Literal
 
 from pydantic import Field
 
 from schemii.common.api.models import ApiModel
 from schemii.common.backends.files import (
-    MAX_COLUMNS, MAX_ROWS, MAX_VALUE, Scalar as SQLiteValue, SnapshotReadError, size,
+    MAX_COLUMNS, MAX_ROWS, MAX_VALUE, Scalar as SQLiteValue, SnapshotReadError,
+    csv_field, csv_header, real_text, size,
 )
 from schemii.common.backends.results import QueryResult, Row
 
@@ -24,11 +23,6 @@ PAGE_LIMIT = 100
 CSV_LIMIT = 4 * 1024 * 1024
 _PREVIEW_BYTES = 32
 _Check = Callable[[], None]
-# Negative signs already receive formula protection. Match unsigned decimal
-# and exponent forms without parsing, rounding or normalizing the original text.
-_NUMERIC_TEXT = re.compile(
-    r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|Infinity|NaN"
-)
 
 
 class Scalar(ApiModel):
@@ -96,14 +90,6 @@ def _values(row: Row, width: int, check: _Check) -> Iterator[SQLiteValue]:
         yield value
 
 
-def _real(value: float) -> str:
-    if math.isnan(value):
-        return "NaN"
-    if math.isinf(value):
-        return "Infinity" if value > 0 else "-Infinity"
-    return repr(value)
-
-
 def _cell(value: SQLiteValue) -> _Payload:
     if value is None:
         return _Payload(storage_class="null", value=None)
@@ -117,7 +103,7 @@ def _cell(value: SQLiteValue) -> _Payload:
     if type(value) is int:
         return _Payload(storage_class="integer", value=str(value))
     if type(value) is float:
-        return _Payload(storage_class="real", value=_real(value))
+        return _Payload(storage_class="real", value=real_text(value))
     return _Payload(storage_class="text", value=value)
 
 
@@ -158,30 +144,6 @@ def format_page(
     )
 
 
-def _text(value: str) -> str:
-    # Protect formulas even behind leading whitespace, BOMs and controls.
-    start = value.lstrip()
-    protect = value.startswith(("'", "\t", "\r", "\n")) or (
-        start and (not start[0].isprintable() or start[0] in "=+-@＝＋－＠")
-    )
-    escaped = value.replace("\\", "\\\\").replace("\0", "\\0")
-    return "'" + escaped if protect else escaped
-
-
-def _field(value: SQLiteValue) -> str:
-    if value is None:
-        return "\\N"
-    if type(value) is bytes:
-        return "\\x" + value.hex()
-    if type(value) is str:
-        if _NUMERIC_TEXT.fullmatch(value):
-            return "'" + value
-        return _text(value)
-    if type(value) is float:
-        return _real(value)
-    return str(value)
-
-
 class _Buffer:
     """csv.writer sends one complete record to write at a time."""
 
@@ -213,8 +175,8 @@ def format_csv(
     columns = _columns(result, check)
     output = _Buffer(max_bytes)
     writer = csv.writer(output, quoting=csv.QUOTE_ALL, lineterminator="\r\n")
-    writer.writerow(_text(name) for name in columns)
+    writer.writerow(csv_header(name) for name in columns)
     for row in result.rows:
-        writer.writerow(_field(value) for value in _values(row, len(columns), check))
+        writer.writerow(csv_field(value) for value in _values(row, len(columns), check))
     check()
     return _CSV(output.data)

@@ -376,6 +376,7 @@ class ConnectionDescription(_ConnectionModel):
     mode: ConnectionMode
     available: bool
     actions: tuple[TargetOperation, ...]
+    can_analyze: bool = False
     can_review: bool = False
     can_check_outcome: bool = False
 

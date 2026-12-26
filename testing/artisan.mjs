@@ -129,6 +129,18 @@ async function populated(page, view) {
     await expect(box(name)).toBeChecked({ checked: false });
   await pair("grants", box("Edit existing rows"), box("Change schema"));
 
+  await page.goto("/admin#databases/snapshots");
+  await page.getByLabel("Approved dataset").selectOption("0");
+  await click("Register snapshot");
+  await click("Register");
+  await page.getByLabel("Role or user").selectOption({ label: "Role · Schema designers" });
+  await click("Review access");
+  const archive = /^Archive · Read-only/;
+  await box(archive).check();
+  await page.getByRole("group", { name: archive }).getByRole("checkbox", { name: "App tools" }).check();
+  await click("Save role");
+  await expect(locate(".admin-content .account-message")).toContainText("Role saved.");
+
   await page.goto("/");
   await locate(".workspace-welcome [data-open]").click();
   await locate("#open-snapshots").click();
@@ -140,6 +152,31 @@ async function populated(page, view) {
   const change = locate("#snapshot-design-changes button");
   await expect(change).toHaveText("table · notes");
   await pair("working-design", locate("#snapshot-design-explore"), change);
+
+  await page.keyboard.press("Escape");
+  await expect(locate("#snapshot-open-design")).toBeFocused();
+  await locate("#snapshot-back").click();
+  await locate("#snapshot-list").getByRole("button", { name: /^Inspect Archive.*Snapshot · Generation 1$/ }).click();
+  await locate("#snapshot-query").click();
+  await page.getByRole("textbox", { name: "Query · main" })
+    .fill("SELECT title FROM notes WHERE id = (SELECT max(id) FROM notes)");
+  await page.keyboard.press("Shift+Tab");
+  await expect(locate("#snapshot-explain")).toBeFocused();
+  await page.keyboard.press("Enter");
+  const grid = locate("#snapshot-grid");
+  await expect(grid).toBeFocused();
+  await expect(locate("#snapshot-read-status")).toContainText("Estimated plan");
+  const plan = grid.getByRole("article", { name: "Execution plan" });
+  await expect(plan).toContainText("SQLite · Estimated");
+  const tree = plan.getByRole("list", { name: "Current plan operations" });
+  const toggle = tree.getByRole("button");
+  await pair("file-plan", plan.getByRole("button", { name: "Export plan + SQL" }), toggle);
+  for (const expanded of [false, true]) {
+    await page.keyboard.press("Space");
+    await expect(toggle).toBeFocused();
+    await expect(toggle).toHaveAttribute("aria-expanded", String(expanded));
+    await expect(tree.locator("ul")).toBeVisible({ visible: expanded });
+  }
 }
 
 async function sweep(browser, width, mobile) {
@@ -149,6 +186,12 @@ async function sweep(browser, width, mobile) {
   });
   page.setDefaultTimeout(4000);
   await page.clock.setFixedTime(new Date("2026-01-01T12:00:00Z"));
+  // Hide blinking carets once per document, including fields inserted after navigation.
+  await page.addInitScript(() => {
+    const caret = new CSSStyleSheet();
+    caret.replaceSync("input, textarea, [contenteditable] { caret-color: transparent !important }");
+    document.adoptedStyleSheets.push(caret);
+  });
   const failures = [];
   const verified = new Set();
   const reads = [];
@@ -185,12 +228,24 @@ async function sweep(browser, width, mobile) {
     await Promise.all(reads.splice(0));
     await page.mouse.move(0, 0);
     if (!focused) await page.keyboard.press("Tab");
-    await page.evaluate(() => document.fonts.ready);
-    const capture = () => page.screenshot({ animations: "disabled", caret: "hide" });
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      // Give focus and layout a paint before testing for pending transitions.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    // Inherited colors can start new transitions on labels and SVG paths in later frames.
+    await page.waitForFunction(() => !document.getAnimations().some(motion =>
+      motion.playState === "running" && motion.playbackRate && Number.isFinite(motion.effect?.getComputedTiming().endTime)));
+    // Keep both reads passive. Playwright's caret hiding restyles every input on each shot.
+    const capture = () => page.screenshot({ animations: "allow", caret: "initial" });
     const image = await capture();
     const id = `${page.viewportSize().width}-${name}`;
     writeFileSync(join(lane, "views", id + ".png"), image, { flag: "wx" });
-    if (!image.equals(await capture())) failures.push(`${id} unstable pixels`);
+    const second = await capture();
+    if (!image.equals(second)) {
+      writeFileSync(join(lane, id + "-second.png"), second, { flag: "wx" });
+      failures.push(`${id} unstable pixels`);
+    }
     for (const error of await page.evaluate(inspect)) failures.push(`${id} ${error}`);
     console.log(JSON.stringify({ view: id }));
   }
@@ -272,6 +327,7 @@ async function sweep(browser, width, mobile) {
 
 // Keep the native network stack. Only the exact leased origin can bypass this dead proxy.
 const browser = await chromium.launch({ args: [
+  "--disable-partial-raster", // Rasterize whole tiles consistently at rounded edges.
   `--ignore-certificate-errors-spki-list=${spki}`,
   "--proxy-server=http://blocked.invalid:9",
   "--host-resolver-rules=MAP blocked.invalid ~NOTFOUND",

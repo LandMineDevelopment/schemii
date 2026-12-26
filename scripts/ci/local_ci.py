@@ -249,7 +249,8 @@ def validate_summary(name, summary):
             f"{width}-{page}"
             for width in (390, 1440)
             for page in (
-                "login account welcome workspaces connections sql schemoo schemer grants working-design"
+                "login account welcome workspaces connections sql schemoo schemer "
+                "grants working-design file-plan"
             ).split()
         }
         if (

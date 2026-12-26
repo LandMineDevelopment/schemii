@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from enum import Enum, auto
+import os
 import re
 from typing import TYPE_CHECKING, cast
 
@@ -23,14 +24,16 @@ class Scope(Enum):
     PROBE = auto()
     INSPECT = auto()
     READ = auto()
+    GENERATED = auto()
     PREVIEW = auto()
     UPDATE = auto()
 
 
 _MAX_SQL = 8192
 _MAX_BINDS = 64
+PLAN_PREFIX = "EXPLAIN QUERY PLAN "
 _LIMITS = {
-    "SQL_LENGTH": _MAX_SQL + len("EXPLAIN "),
+    "SQL_LENGTH": _MAX_SQL + len(PLAN_PREFIX),
     "LENGTH": MAX_VALUE,
     "COLUMN": MAX_COLUMNS,
     "EXPR_DEPTH": 32,
@@ -48,6 +51,7 @@ _FUNCTIONS = {
     Scope.INSPECT: set(),
     Scope.PREVIEW: set(),
     Scope.UPDATE: set(),
+    Scope.GENERATED: {"count", "min", "max"},
     Scope.READ: {
         "abs",
         "avg",
@@ -99,16 +103,47 @@ def validate_read(sql: str, parameters: tuple[object, ...]) -> Row:
     return cast(Row, parameters)
 
 
+def _bounded_scratch(connection: sqlite3.Connection) -> bool:
+    """Match the launcher preflight. A memory-only SQLite build ignores FILE."""
+    if os.environ.get("SQLITE_TMPDIR") != "/tmp":
+        return False
+    try:
+        scratch = os.statvfs("/tmp")
+        if (
+            (os.geteuid(), os.getegid()) != (10001, 10001)
+            or not os.access("/tmp", os.W_OK | os.X_OK)
+            or not 0 < scratch.f_blocks * scratch.f_frsize <= 16 * 1024**2
+        ):
+            return False
+    except OSError:
+        return False
+    with closing(connection.execute("PRAGMA compile_options")) as options:
+        return any(
+            option in {"TEMP_STORE=0", "TEMP_STORE=1", "TEMP_STORE=2"}
+            for (option,) in options
+        )
+
+
 def install(
     connection: sqlite3.Connection,
     scope: Scope,
     update: tuple[str, frozenset[str]] | None = None,
-) -> None:
+    *,
+    allowed_columns: frozenset[tuple[str, str]] | None = None,
+) -> bool:
     """The opener has already disabled extensions and untrusted schema."""
     import sqlite3
 
     if not connection.in_transaction or connection.isolation_level is not None:
         raise SnapshotReadError("sqlite_unavailable")
+    if scope is Scope.GENERATED:
+        if allowed_columns is None:
+            raise SnapshotReadError("snapshot_denied")
+        # Missing quoted identifiers must never silently become string literals.
+        dqs = getattr(sqlite3, "SQLITE_DBCONFIG_DQS_DML")
+        getattr(connection, "setconfig")(dqs, False)
+        if getattr(connection, "getconfig")(dqs):
+            raise SnapshotReadError("sqlite_unavailable")
     # Python 3.10 hosts can run PostgreSQL without these SQLite controls.
     set_limit = getattr(connection, "setlimit")
     get_limit = getattr(connection, "getlimit")
@@ -131,6 +166,11 @@ def install(
     connection.execute("PRAGMA main.cache_size=-512")
     connection.execute("PRAGMA temp_store=FILE")
     connection.execute("PRAGMA automatic_index=OFF")
+    scratch = scope is Scope.GENERATED and _bounded_scratch(connection)
+    if scratch:
+        connection.execute("PRAGMA temp.cache_size=-512")
+        if connection.execute("PRAGMA temp.cache_size").fetchone() != (-512,):
+            raise SnapshotReadError("sqlite_unavailable")
     for pragma, expected in (
         ("query_only", int(scope is not Scope.UPDATE)),
         ("trusted_schema", 0),
@@ -141,6 +181,8 @@ def install(
     ):
         if connection.execute(f"PRAGMA {pragma}").fetchone() != (expected,):
             raise SnapshotReadError("sqlite_unavailable")
+
+    tables = {name for name, _ in allowed_columns or ()}
 
     def authorize(
         action: int,
@@ -182,6 +224,12 @@ def install(
                 return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_READ and name:
             # COUNT(*) may report no database and an empty column name.
+            if allowed_columns is not None:
+                if (database == "main" and (name, detail) in allowed_columns) or (
+                    database in ("main", None) and detail == "" and name in tables
+                ):
+                    return sqlite3.SQLITE_OK
+                return sqlite3.SQLITE_DENY
             if (
                 scope in (Scope.READ, Scope.PREVIEW, Scope.UPDATE)
                 and (database == "main" or (database is None and detail == ""))
@@ -191,21 +239,20 @@ def install(
         return sqlite3.SQLITE_DENY
 
     connection.set_authorizer(authorize)
+    return scratch
 
 
-def check_plan(connection: sqlite3.Connection, sql: str, parameters: Row) -> None:
-    # Restrict this primitive to streaming scans. SQLite can otherwise build an
-    # entire sorter, transient index or materialized subquery before the first
-    # bounded fetch. Virtual tables can access resources beyond ordinary pages.
+def check_plan(
+    connection: sqlite3.Connection, sql: str, parameters: Row, *, scratch: bool = False
+) -> None:
+    # A sorter or transient index may be built before the first bounded fetch.
+    # Only compiler-issued operations on the bounded mount may use them.
+    # Virtual tables can access resources beyond ordinary pages.
     # Inspect under the same authorizer, bindings and pinned schema as execution.
     with closing(connection.execute("EXPLAIN " + sql, parameters)) as plan:
         for instruction in plan:
-            if instruction[1] in (
-                "VOpen",
-                "OpenEphemeral",
-                "OpenAutoindex",
-                "SorterOpen",
-                "RowSetAdd",
-                "RowSetTest",
+            opcode = instruction[1]
+            if opcode in ("VOpen", "OpenAutoindex", "RowSetAdd", "RowSetTest") or (
+                not scratch and opcode in ("OpenEphemeral", "SorterOpen")
             ):
                 raise SnapshotReadError("snapshot_denied")

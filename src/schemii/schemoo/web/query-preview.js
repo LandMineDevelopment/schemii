@@ -12,7 +12,10 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools }
   let controller, comparisonPlan;
 
   function enable(ready) {
-    for (const id of ["run", "explain", "analyze"]) $(id).disabled = !ready || !!controller;
+    const { access } = getContext();
+    $("explain").hidden = !access?.canExplain;
+    $("analyze").hidden = !access?.canAnalyze;
+    for (const id of ["run", "explain", "analyze"]) $(id).disabled = !ready || !!controller || $(id).hidden;
   }
 
   function dock(tab) {
@@ -48,16 +51,20 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools }
   async function run(analyze = null) {
     const context = getContext();
     if (!context.ready || controller) return;
+    if (analyze !== null && (!context.access?.canExplain || (analyze && !context.access.canAnalyze))) return;
     controller = new AbortController();
     enable(false);
     setBusy(true);
     stop.hidden = false;
     stop.disabled = false;
+    stop.focus({ preventScroll: true });
     showError();
     dock("results");
+    results.replaceChildren();
     results.setAttribute("aria-busy", "true");
     const started = Date.now();
     const progress = activity => {
+      if (controller.signal.aborted) return;
       const waits = activity.waitEvent ? ` · waiting: ${activity.waitEvent}` : "";
       const blockers = activity.blockerPids?.length ? ` · blocked by ${activity.blockerPids.join(", ")}` : "";
       status.textContent = `${activity.phase || "Preparing query"} · ${formatElapsed(Date.now() - started)}${waits}${blockers}${activity.monitorUnavailable || activity.monitoringAvailable === false ? " · live details unavailable" : ""}`;
@@ -68,15 +75,17 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools }
       const result = await executePreview(context, analyze, {
         signal: controller.signal, onActivity: progress, onReceipt: () => clearInterval(timer),
       });
+      if (controller.signal.aborted) throw new Error("Query cancelled.");
       if (analyze === null) showRows(result);
       else {
-        const record = { plan: parseQueryPlan(result.rows[0]?.[0]), sql: result.plan.sql, analyze, capturedAt: new Date().toISOString() };
+        const record = { plan: parseQueryPlan(result, result.plan.engine), sql: result.plan.sql, analyze, capturedAt: new Date().toISOString() };
         results.replaceChildren(createQueryPlanView(record, { comparison: comparisonPlan, onCompare: value => { comparisonPlan = value; } }));
       }
       status.textContent = `${analyze === null ? `${result.rows.length} row${result.rows.length === 1 ? "" : "s"} · preview` : analyze ? "Analyzed plan" : "Estimated plan"} · ${formatElapsed(Date.now() - started)}`;
       $("sql").textContent = result.plan.sql;
       if (result.cleanupWarning) showError(result.cleanupWarning);
     } catch (error) {
+      comparisonPlan = null;
       showError(error.message);
       status.textContent = `${controller.signal.aborted && error.message === "Query cancelled." ? "Cancelled" : "Query failed"} · ${formatElapsed(Date.now() - started)}`;
       results.replaceChildren(element("p", { className: "empty", text: error.message }));
@@ -84,19 +93,26 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools }
       clearInterval(timer);
       results.removeAttribute("aria-busy");
       controller = null;
+      const restoreFocus = document.activeElement === stop;
       stop.hidden = true;
       setBusy(false);
       enable(getContext().ready);
+      if (restoreFocus) ($("query-dock").hidden ? $("show-query") : $("results-tab")).focus();
     }
   }
 
-  stop.onclick = () => { controller?.abort(); stop.disabled = true; };
+  enable(false);
+  stop.onclick = () => { controller?.abort(); status.textContent = "Stopping…"; };
   $("run").onclick = () => void run();
   $("explain").onclick = () => void run(false);
-  $("analyze").onclick = () => void confirmAction({
-    title: "Run & Analyze", message: "Execute the full read-only query on a fresh snapshot to measure its plan? This can take as long as the query itself.",
-    confirmLabel: "Run & Analyze", onConfirm: () => { void run(true); },
-  });
+  $("analyze").onclick = async () => {
+    const confirmed = await confirmAction({
+      title: "Run & Analyze", message: "Execute the full read-only query on a fresh snapshot to measure its plan? This can take as long as the query itself.",
+      confirmLabel: "Run & Analyze", busyLabel: "Starting…", onConfirm: () => {},
+    });
+    // Stop can take focus only after the modal has closed.
+    if (confirmed) await run(true);
+  };
   for (const tab of ["sql", "results"]) $(`${tab}-tab`).onclick = () => dock(tab);
   $("show-query").onclick = () => dock("sql");
   $("close-query").onclick = () => {

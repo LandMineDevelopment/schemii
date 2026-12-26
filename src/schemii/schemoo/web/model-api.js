@@ -1,4 +1,5 @@
 import { requestJson } from "#common/http.js";
+import { MAX_PLAN_NODES } from "#common/query-plan.js";
 import { readExecution } from "#common/query-execution.js";
 import { changedParts, draftDefinition, draftLayout, draftExplore, sameDocument } from "./model-state.js";
 
@@ -13,19 +14,34 @@ function fetchCatalog({ connectionId, namespace }, signal) {
   return requestJson(`${API}/catalog?${search}`, { timeoutMs: TIMEOUT, signal });
 }
 
-// A library summary or the open model identifies the source, never the
-// current revision. Only a just-completed create returns a full saved model.
-export async function fetchModel(id, { source, created, signal } = {}) {
-  if (created?.id === id && created.definition) {
-    return { model: created, catalog: await fetchCatalog(created, signal) };
-  }
-  const hint = source?.id === id && source.connectionId && source.namespace ? source : null;
-  const [model, catalog] = await Promise.all([
-    requestJson(modelPath(id), { signal }),
+function previewAccess(description, catalog) {
+  const { profile, available, database, namespace, actions, canAnalyze } = description ?? {};
+  const matched = available === true && typeof profile?.id === "string" && profile.id === catalog.connectionId
+    && profile.revision === catalog.connectionRevision && database === catalog.database
+    && (namespace === catalog.namespace || (namespace === null && description.mode === "server"));
+  const canExplain = matched && Array.isArray(actions) && actions.includes("model_read") && actions.includes("explain");
+  return { canExplain, canAnalyze: canExplain && canAnalyze === true };
+}
+
+// Library opens already have the product description. Deep links and reloads
+// need a fresh one. The saved model never stores permissions.
+export async function fetchModel(id, { source, created, signal, description } = {}) {
+  const fresh = created?.id === id && created.definition ? created : null;
+  const hint = fresh || (source?.id === id && source.connectionId && source.namespace ? source : null);
+  const [model, pending, discovery] = await Promise.all([
+    fresh || requestJson(modelPath(id), { signal }),
     hint && fetchCatalog(hint, signal),
+    description === undefined && requestJson("/api/v1/connections/discovery?product=schemoo", { signal })
+      .catch(error => {
+        if (signal?.aborted || error.status === 401) throw error;
+        return null;
+      }),
   ]);
   const matches = hint && hint.connectionId === model.connectionId && hint.namespace === model.namespace;
-  return { model, catalog: matches ? catalog : await fetchCatalog(model, signal) };
+  const catalog = matches ? pending : await fetchCatalog(model, signal);
+  const choice = description ?? discovery?.connections?.find(item => item.profile.id === model.connectionId);
+  if (discovery === null) catalog.notice += " Plan access unavailable. Reload to check again.";
+  return { model, catalog: { ...catalog, previewAccess: previewAccess(choice, catalog) } };
 }
 
 export function validateModel(model, draft, signal) {
@@ -74,7 +90,7 @@ export async function executePreview({ model, draft, name }, analyze, options) {
     body: { expectedRevision: model.revision, explore: draftExplore(draft), consoleId, ...(analyze === null ? {} : { analyze }) },
   });
   options.onReceipt();
-  return readExecution(response, options);
+  return readExecution(response, analyze === null ? options : { ...options, maximumRows: MAX_PLAN_NODES });
 }
 
 // The shared selector aborts this task on input, close, hide and destruction.

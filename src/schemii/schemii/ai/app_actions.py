@@ -21,13 +21,13 @@ from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.store import WriteCancelledError
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal
-from schemii.common.backends.console import ReportCancellation
 from schemii.common.connections import routes as connections
 from schemii.common.connections.models import PostgresConnectionCreate, PostgresConnectionUpdate
 from schemii.schemii.workspaces import routes as workspaces
 from schemii.schemii.designs import routes as designs
 from schemii.schemii.console import routes as console
 from schemii.common.query_executions.cancellation import check_query_authority
+from schemii.common.query_executions.errors import ConsoleServiceError
 from .source_decision import CATALOG_OPERATIONS, check_approved_sources, check_mutation_sources, current_targets
 
 
@@ -313,6 +313,14 @@ def execute_action(services, owner, workspace_id, action, *, expected=None, sour
     kwargs = {key: getattr(parsed.args, key) for key in type(parsed.args).model_fields}
     if 'workspace_id' in kwargs:
         kwargs['workspace_id'] = kwargs['workspace_id'] or workspace_id
+    if parsed.operation == 'cancel_query':
+        try:
+            result = services.console.cancel(
+                owner, kwargs['workspace_id'], parsed.args.execution_id, check_session=check_query_authority,
+            )
+        except ConsoleServiceError as error:
+            raise error.as_problem() from error
+        return {'id': result.id, 'status': result.status}
     if 'body' in kwargs:
         body_type = get_type_hints(operation.handler)['body']
         # Preserve omitted update fields; explicit null is never synthesized.
@@ -349,8 +357,6 @@ def execute_action(services, owner, workspace_id, action, *, expected=None, sour
         value = operation.handler(request=request, principal=principal, **kwargs)
     except WriteCancelledError as error:
         raise ApiProblem(409, "ai_request_cancelled", "The request was stopped or its permissions changed.") from error
-    if parsed.operation == 'cancel_query':
-        value = ReportCancellation(id=value.id, status=value.status)
     # A committed change must keep its real outcome. The assistant checks
     # delivery separately and can withhold details after access changes.
     if binding is not None and parsed.operation not in METADATA_WRITES:

@@ -27,7 +27,6 @@ from schemii.common.ai.tool_schema import provider_schema
 from schemii.common.ai.results import bounded_page as _bounded_page
 from schemii.common.connections import routes as connection_routes
 from schemii.common.metadata.models import Principal
-from schemii.common.backends.console import ReportCancellation
 from schemii.common.connections.models import ConnectionId
 from schemii.common.query_executions import routes as query_routes
 from . import routes
@@ -590,6 +589,11 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
         return _source_metadata(services, owner, current_model_id, args, binding, sources)
     if name == "create_model":
         return _model_receipt(routes.create_model_from_source(_approved_services(services, binding, name, sources), owner, args))
+    if name == "cancel_execution":
+        if services.console is None:
+            raise ApiProblem(503, "query_execution_unavailable", "Query execution is unavailable")
+        result = services.console.cancel_owned(owner, args.execution_id, None)
+        return {"id": result.id, "status": result.status}
     if name == "get_execution":
         return _json(read.execution)
     if name == "get_activity":
@@ -620,7 +624,7 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
         kwargs["body"] = _BODIES[name].model_validate(body)
     elif name in {"delete_model", "delete_preview"}:
         kwargs["expected_revision"] = args.expected_revision
-    elif name in {"cancel_execution", "close_result"}:
+    elif name == "close_result":
         kwargs.update(args.model_dump())
     if name in {"update_preview", "delete_preview"}:
         kwargs["preview_id"] = args.preview_id
@@ -629,15 +633,11 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
     handler = {"analyze_model": routes.explain_model, "domain_values": routes.author_domain_values}.get(name)
     if handler is None:
         handler = getattr(query_routes if ACTIONS[name]["group"] == "Results" else routes, name)
-    tasks = None
     if name in COMPILED_READS:
         tasks = BackgroundTasks()
-        kwargs["background_tasks"] = tasks
-    result = handler(**kwargs)
-    if name == "cancel_execution":
-        result = ReportCancellation(id=result.id, status=result.status)
-    if tasks is not None:
+        result = handler(background_tasks=tasks, **kwargs)
         return _run_query(services, owner, binding, tasks, result)
+    result = handler(**kwargs)
     if name in {"duplicate_model", "update_model", "patch_model", "update_layout", "update_explore"}:
         return _model_receipt(result)
     if name in {"create_preview", "update_preview"}:

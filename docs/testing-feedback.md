@@ -1,10 +1,11 @@
 # Checking a change
 
-Review the diff and existing evidence first. Choose the smallest checks that
-cover the changed behavior and its risks. Reuse results when the relevant
-source and scope still match. Add a regression case only for a gap. Keep
-cases that catch distinct failures. Consolidate duplicates when it improves
-clarity. The test line count is informational.
+Review the diff and existing evidence first. Commit reusable regression
+tests with the changes they protect. Add cases for distinct gaps and combine
+duplicates. Run only the subset relevant to this PR. Reuse results when the
+source and scope still match. Keep disposable data, logs and generated output
+private under the ignored `.schemii/` directory. The test line count is
+informational.
 
 **Each PR has three minutes of testing in total.** Add the elapsed time of
 all checks across contributors, including parallel runs, failed attempts and
@@ -23,9 +24,24 @@ outside any active Artisan lease. No launcher is needed. The static plan and
 receipt show an empty `selection` and list any `omitted_suites`. These suites
 did not run.
 
-Run the full selection with `./ci.sh` only when the change warrants it. The
-plan lists triggering paths in `selection`, including untracked files, deleted
-files and both sides of a rename. Follow `prepare` in order for those suites.
+The plan lists triggering paths in `selection`, including untracked files,
+deleted files and both sides of a rename. For focused feedback, choose the
+relevant check and record its result and elapsed time.
+
+- For the shared adapter cases, confirm image readiness with
+  `./start.sh --check-adapters`, then run `./start.sh --test-adapters`.
+  Use `./start.sh --prepare-adapters` to warm missing or stale images.
+- For the offline viewer drill, run
+  `node --test --test-reporter=tap testing/schemer-drill.test.js`.
+- For query plan normalization, run `node --test testing/query-plan.test.js`.
+  Record this standalone result separately from the Artisan captures.
+- Artisan requires the launcher's isolated instance and lease. When the
+  plan selects it, `./start.sh --prepare-artisan --base origin/main` runs
+  the whole selection, including any selected adapter or drill checks.
+  Count those checks once and avoid running them separately.
+
+Direct checks cover only their own scope. Run the full selection when the
+change warrants it. Follow `prepare` in order for those suites.
 
 For an Artisan run, use `npm ci` in the current worktree to install
 dependencies from its `package-lock.json`. Then run
@@ -54,18 +70,19 @@ cases and per-case timings with no skips. The launcher provides disposable
 PostgreSQL and managed SQLite fixtures.
 
 Web assets, frontend registration, document handling and the Artisan sweep
-select a single UI run. It checks ten views at 1440 and 390 pixels, including
-saved role grants and a working design review, then retires the instance
-before the next check. Inspect all 20 captures in the
-private Artisan evidence directory printed by the launcher. If cleanup is
-uncertain, keep the ownership records and investigate before running again.
+select a single UI run. It checks eleven views at 1440 and 390 pixels, including
+saved role grants, a working design review and an estimated query plan for
+a read-only snapshot. It retires the instance before the next check. Inspect
+all 22 captures in the private Artisan evidence directory printed by the
+launcher. If cleanup is uncertain, keep the ownership records and investigate
+before running again.
 
 Schemer changes, shared JavaScript under Schemoo or common web assets,
 `package.json`, the drill test and the `schemer-cache` template select
 `drill`. After any launcher suites, Node runs one offline viewer drill case.
 It checks access and source changes, denial and recovery. Empty files and
 skipped cases fail. With 40 cases per engine, all three suites report
-101 executions across PostgreSQL, SQLite, the UI and the viewer drill.
+103 executions across PostgreSQL, SQLite, the UI and the viewer drill.
 
 ## Static checks
 

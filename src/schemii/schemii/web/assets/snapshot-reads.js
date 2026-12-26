@@ -1,3 +1,4 @@
+import { createQueryPlanView, MAX_PLAN_NODES, parseQueryPlan } from "#common/query-plan.js";
 import { downloadContent } from "#common/ui.js";
 import { snapshotReadApi, SNAPSHOT_PAGE_SIZE } from "./api.js";
 import { renderSnapshotPage, validSnapshotPage } from "./snapshot-results.js";
@@ -7,6 +8,7 @@ const expired = "Result expired. Run the query or reload the table to continue."
 function failure(error, busy) {
   if (error.code === "snapshot_cancelled") return "Read cancelled.";
   if (error.status === 410) return expired;
+  if ([401, 403, 404].includes(error.status)) return "Access unavailable. Reload the diagram to check permissions.";
   if (error.status === 422) {
     if (busy === "export") return "CSV exceeds the export limit. Select fewer rows or columns.";
     if (error.code === "snapshot_limit") return "Read limit reached. Select fewer rows or columns.";
@@ -33,7 +35,7 @@ const remaining = read => Math.min(read.expiresAt - Date.now(), read.deadline - 
 
 // A reservation, its run, and every delivery share one cancellation boundary.
 // Retire on replacement even if a response wins the race with abort().
-export function createSnapshotReader(api, { workspace, render, invalidate, download = downloadContent }) {
+export function createSnapshotReader(api, { workspace, render, invalidate, canExplain, download = downloadContent }) {
   let active = null;
   let busy = null;
   let page = null;
@@ -72,7 +74,7 @@ export function createSnapshotReader(api, { workspace, render, invalidate, downl
 
   function current(read) {
     if (active !== read) return false;
-    if (workspace() !== read.workspace) clear();
+    if (workspace() !== read.workspace || (read.planSql && !canExplain())) clear();
     else if (read.expiresAt !== undefined && remaining(read) <= 0) clear(expired);
     return active === read;
   }
@@ -103,6 +105,27 @@ export function createSnapshotReader(api, { workspace, render, invalidate, downl
     update(null);
   }
 
+  async function deliverPlan(read) {
+    // Read the original lease to completion, without publishing partial pages.
+    const rows = [];
+    let result;
+    do {
+      const next = await api.page(read.workspace.id, read.readId, rows.length, read.controller.signal);
+      if (!current(read)) return;
+      if (!validSnapshotPage(next, rows.length, result)) throw new Error("Invalid plan page");
+      for (const row of next.rows) rows.push(row.map(cell => {
+        if (cell.storageClass === "blob") return cell;
+        if (cell.storageClass === "integer" && Number.isSafeInteger(Number(cell.value))) return Number(cell.value);
+        return cell.value;
+      }));
+      result = next;
+    } while (result.hasMore && rows.length < MAX_PLAN_NODES);
+    const plan = parseQueryPlan({ columns: result.columns, rows, version: result.version,
+      truncated: result.hasMore || result.possiblyIncomplete }, read.workspace.backend);
+    page = { plan, sql: read.planSql, analyze: false, capturedAt: new Date().toISOString() };
+    update(null);
+  }
+
   async function request(read, phase, operation) {
     update(phase);
     if (active !== read) return;
@@ -120,8 +143,10 @@ export function createSnapshotReader(api, { workspace, render, invalidate, downl
   function run(body) {
     const saved = workspace();
     if (!saved || busy) return;
+    const planSql = body.operation === "explain" ? body.sql : null;
+    if (body.operation === "explain" && (!planSql || !canExplain())) return;
     if (active) clear();
-    const read = { workspace: saved, controller: new AbortController() };
+    const read = { workspace: saved, controller: new AbortController(), planSql };
     const { signal } = read.controller;
     active = read;
     return request(read, body.operation, async () => {
@@ -134,7 +159,8 @@ export function createSnapshotReader(api, { workspace, render, invalidate, downl
       const runStart = requestStart();
       const result = await api.run(saved.id, read.readId, body, signal);
       if (!acceptLease(read, result, runStart)) return;
-      await deliver(read, 0);
+      if (planSql) await deliverPlan(read);
+      else await deliver(read, 0);
     });
   }
 
@@ -148,7 +174,7 @@ export function createSnapshotReader(api, { workspace, render, invalidate, downl
 
   function exportCsv() {
     const read = active;
-    if (busy || !page || !current(read)) return;
+    if (busy || !page || page.plan || !current(read)) return;
     return request(read, "export", async () => {
       const csv = await api.csv(read.workspace.id, read.readId, read.controller.signal);
       if (!current(read)) return;
@@ -157,17 +183,18 @@ export function createSnapshotReader(api, { workspace, render, invalidate, downl
     });
   }
 
-  return { run, turn, exportCsv, clear, refresh };
+  return { run, turn, exportCsv, clear, refresh,
+    canDownload: record => record === page && active && current(active) };
 }
 
 const progress = {
-  browse: "Loading rows…", query: "Running SELECT…", page: "Loading page…", export: "Preparing CSV…",
+  browse: "Loading rows…", query: "Running SELECT…", explain: "Estimating plan…", page: "Loading page…", export: "Preparing CSV…",
 };
 
 export function queryProblem(sql) {
   if (sql.length > 8192 || new Blob([sql]).size > 8192) return "SQL exceeds the 8 KiB limit.";
   if (!sql.trim()) return "";
-  // A typing aid only. SQLite owns parsing and read authorization. Ignore
+  // A typing aid only. The provider owns parsing and read authorization. Ignore
   // separators inside comments, quoted identifiers and string literals.
   const tokens = sql.replace(/(--[^\n]*|\/\*[\s\S]*?\*\/)|'[^']*'|"[^"]*"|`[^`]*`|\[[^\]]*\]/g,
     (_, comment) => comment ? " " : "x");
@@ -178,22 +205,23 @@ export function queryProblem(sql) {
 }
 
 function resultSummary(page, expiresAt, browse) {
+  const expires = new Date(expiresAt).toLocaleTimeString();
+  if (page.plan) return `Estimated plan · Expires at ${expires}`;
   const range = page.totalRows > 1 ? `${page.offset + 1}–${page.offset + page.rows.length} of ${page.totalRows} rows`
     : page.totalRows ? "1 row" : "No rows";
   const order = browse ? (page.stableKey ? "Key order" : "No stable key · order may change on reload") : "";
-  const expires = new Date(expiresAt).toLocaleTimeString();
   const partial = page.possiblyIncomplete ? "Results may be incomplete. CSV includes retained rows only." : "";
   return [range, order, `Expires at ${expires}`, partial].filter(Boolean).join(" · ");
 }
 
-export function bindSnapshotReads({ workspace, invalidate, canExport }) {
+export function bindSnapshotReads({ workspace, invalidate, canExport, canExplain }) {
   const get = id => document.getElementById(`snapshot-${id}`);
   const draft = get("sql");
   const grid = get("grid");
   const status = get("read-status");
   const cancel = get("cancel");
   const paging = get("paging");
-  const reader = createSnapshotReader(snapshotReadApi, { workspace, invalidate, render });
+  const reader = createSnapshotReader(snapshotReadApi, { workspace, invalidate, render, canExplain });
   let table = null;
   let changed = false;
   let state = {};
@@ -202,22 +230,31 @@ export function bindSnapshotReads({ workspace, invalidate, canExport }) {
   function render(next) {
     const { busy, notice, page, expiresAt } = next;
     const focus = document.activeElement;
+    const focusedResult = grid.contains(focus) || paging.contains(focus);
     const query = table === null;
     const problem = query ? queryProblem(draft.value) : "";
     get("run").hidden = !query || Boolean(busy);
     const live = Boolean(workspace());
     get("run").disabled = !live || !draft.value.trim() || Boolean(problem || busy);
+    get("explain").hidden = !query || !canExplain() || Boolean(busy);
+    get("explain").disabled = get("run").disabled || get("explain").hidden;
     get("retry").hidden = query || Boolean(busy);
     get("retry").disabled = !live;
     cancel.hidden = !busy;
-    paging.hidden = !page;
+    paging.hidden = !page || Boolean(page.plan);
     get("previous").disabled = Boolean(busy) || !page?.offset;
     get("next").disabled = Boolean(busy) || !page?.hasMore;
     get("export").hidden = !canExport();
     get("export").disabled = Boolean(busy) || !page;
     grid.setAttribute("aria-busy", String(Boolean(busy)));
     grid.hidden = !page;
-    if (page !== state.page) renderSnapshotPage(grid, page);
+    if (page !== state.page) {
+      grid.className = page?.plan ? "query-plan-region" : "sqlite-grid";
+      if (page?.plan) {
+        grid.replaceChildren(createQueryPlanView(page, { canDownload: reader.canDownload }));
+        grid.scrollTop = grid.scrollLeft = 0;
+      } else renderSnapshotPage(grid, page);
+    }
     const message = [
       !live ? unavailable : progress[busy] || notice, problem,
       page && changed && "Draft changed since the last run.",
@@ -226,17 +263,17 @@ export function bindSnapshotReads({ workspace, invalidate, canExport }) {
     if (status.textContent !== message) status.textContent = message;
     status.dataset.warning = String(Boolean(problem || page?.possiblyIncomplete || !live || (!page && notice)));
     if (busy && !state.busy && focus !== draft) cancel.focus();
-    if (!busy && live && (focus === cancel || (!page && (focus === grid || paging.contains(focus))))) {
+    if (!busy && live && (focus === cancel || (!page && focusedResult))) {
       (page ? grid : query ? draft : get("retry")).focus();
     }
     state = next;
   }
 
-  function run() {
-    if (state.busy || !workspace()) return;
+  function run(explain = false) {
+    if (state.busy || !workspace() || (explain && (table !== null || !canExplain()))) return;
     if (table === null && (!draft.value.trim() || queryProblem(draft.value))) return;
     changed = false;
-    reader.run(table === null ? { operation: "query", sql: draft.value } : { operation: "browse", table });
+    reader.run(table === null ? { operation: explain ? "explain" : "query", sql: draft.value } : { operation: "browse", table });
   }
 
   draft.addEventListener("input", () => {
@@ -248,19 +285,21 @@ export function bindSnapshotReads({ workspace, invalidate, canExport }) {
     event.preventDefault();
     if (!event.repeat) run();
   });
-  get("run").addEventListener("click", run);
-  get("retry").addEventListener("click", run);
+  get("run").addEventListener("click", () => run());
+  get("explain").addEventListener("click", () => run(true));
+  get("retry").addEventListener("click", () => run());
   cancel.addEventListener("click", () => reader.clear("Cancellation requested."));
   get("previous").addEventListener("click", () => reader.turn(-1));
   get("next").addEventListener("click", () => reader.turn(1));
   get("export").addEventListener("click", () => { if (canExport()) reader.exportCsv(); });
 
   return {
-    open(object) {
+    open(object, saved) {
       get("data").scrollTop = 0;
       table = object?.name ?? null;
       get("editor").hidden = Boolean(object);
-      get("data-title").textContent = object ? `main."${table.replaceAll('"', '""')}"` : "SQLite query";
+      const quoted = name => `"${name.replaceAll('"', '""')}"`;
+      get("data-title").textContent = object ? `${quoted(saved.namespace)}.${quoted(table)}` : `Query · ${saved.namespace}`;
       render({});
       if (object) {
         get("data-title").focus();

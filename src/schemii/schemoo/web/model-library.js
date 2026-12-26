@@ -71,7 +71,8 @@ export async function openModelLibrary(onOpen, options = {}) {
         ticket = ++selection;
         alert.textContent = "";
         status.textContent = `Opening ${model.name}…`;
-        const opened = await onOpen(model.id, { source: model, created: created ? model : null, signal });
+        const description = connections.find(item => item.profile.id === model.connectionId) ?? null;
+        const opened = await onOpen(model.id, { source: model, created: created ? model : null, signal, description });
         if (signal.aborted || !dialog.open || ticket !== selection) return;
         if (opened !== false) dialog.close();
         else status.textContent = "";

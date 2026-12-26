@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id
-from schemii.common.connections.operations import TargetChangedError, TargetOperation
+from schemii.common.connections.operations import TargetChangedError, TargetOperation, TargetPermissions
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.store import ConnectionNotFoundError
@@ -103,6 +103,22 @@ class _ReportTarget:
     # Only the assistant sets this on the fresh access for one action.
     # Console reuses that access after claim and before each statement.
     check_contributors = None
+    permissions = None
+
+    def _check_grant(self, observe, profile, grant):
+        permissions = (TargetPermissions.from_grant(profile.id, grant, report_only=self.report_only)
+                       if profile.ownership == "schemii" else TargetPermissions())
+        if observe is not None:
+            try:
+                permissions = observe(permissions, self.grant if self.report_only else None)
+            except ConnectionNotFoundError as error:
+                raise ApiProblem(403, "report_access_revoked", "Your report access changed. Reload the report.") from error
+        self._require_permissions(permissions)
+        self.permissions = permissions
+
+    def _require_permissions(self, expected):
+        if expected is not None and self.permissions is not None and expected != self.permissions:
+            raise ApiProblem(403, "report_access_revoked", "Your report access changed. Reload the report.")
 
     def _bind(self, profile, grant, operation, expected=None):
         if operation not in (self.operation, TargetOperation.INSPECT_CATALOG,
@@ -130,12 +146,13 @@ class _ReportTarget:
 
     @contextmanager
     def use_operation(self, actor, connection_id, operation, *, expected=None, check_access=None,
-                      deadline=None, cancel=None):
+                      deadline=None, cancel=None, expected_permissions=None):
         def check():
-            binding = self.check_operation(actor, connection_id, operation, expected=expected)
+            binding = self.check_operation(actor, connection_id, operation, expected=expected,
+                                           expected_permissions=expected_permissions)
             if check_access is not None:
                 check_access()
-            return binding
+            return binding, self.permissions
 
         try:
             with self.services.connections.use_checked_operation(
@@ -156,6 +173,7 @@ class ReportAccess(_ReportTarget):
         self.dashboard, self.model_id, self.profile = dashboard, dashboard.model_id, profile
         self.session_token = session_token
         self.resource_id = dashboard.id
+        self._observe = auth.store.observe_grants(actor, self.product, profile.id, self.resource_id)
         self.operation = TargetOperation.REPORT_EXPORT if export else TargetOperation.REPORT_READ
         if export and not self.grant["can_export"]:
             raise _forbidden()
@@ -171,13 +189,14 @@ class ReportAccess(_ReportTarget):
         grant = dict(row["source_grant"], can_export=row["can_export"])
         if grant["role_id"] != self.grant["role_id"]:
             raise _forbidden()
+        self._check_grant(self._observe, profile, grant)
         binding = self._bind(profile, grant, operation, expected)
         return _match_source(self.services.connections, source, binding)
 
     def check(self):
         self.check_operation(self.actor, self.profile.id, self.operation)
 
-    def check_operation(self, actor, connection_id, operation, *, expected=None):
+    def check_operation(self, actor, connection_id, operation, *, expected=None, expected_permissions=None):
         if actor != self.actor or connection_id != self.profile.id:
             raise _forbidden()
         row = report_grant(self.auth, actor, self.session_token, self.resource_id, bound=self.grant)
@@ -196,6 +215,7 @@ class ReportAccess(_ReportTarget):
             raise ApiProblem(409, "dashboard_revision_conflict", "The dashboard changed. Reload the report.")
         if self._compare_source(profile, source, row, operation, expected) != self.source:
             raise _changed()
+        self._require_permissions(expected_permissions)
         # A shared viewer can lose fields or rows when the author edits the
         # rules, even while the role, dashboard and source stay unchanged.
         if not self.auth.store.factory or (self._model is not None and row["model_revision"] != self._model.revision):
@@ -418,15 +438,18 @@ class OwnerReportAccess(_ReportTarget):
             self.check_source(self.actor, self.binding.identity.profile_id)
 
     def _profile(self, actor, connection_id, *, identity_only=False, ai=False):
+        observe = self.auth.store.observe_grants(actor, self.product, connection_id) if self.auth else None
         row = self._authorize(actor, connection_id, identity_only=identity_only)
         if row is not None:
             grant = row.pop("source_grant")
-            return PostgresConnectionRepository.profile_from_row(row), grant
-        profile = self.connections.get(actor, connection_id)
-        grant = None
-        if is_file_id(connection_id) and self.auth:
-            required = ("allow_ai",) if ai or self.check_contributors is not None else ()
-            grant = self.auth.connection_access(actor, connection_id, self.product, required=required)
+            profile = PostgresConnectionRepository.profile_from_row(row)
+        else:
+            profile = self.connections.get(actor, connection_id)
+            grant = None
+            if profile.ownership == "schemii" and self.auth:
+                required = ("allow_ai",) if is_file_id(connection_id) and (ai or self.check_contributors) else ()
+                grant = self.auth.connection_access(actor, connection_id, self.product, required=required)
+        self._check_grant(observe, profile, grant)
         return profile, grant
 
     def get(self, actor, connection_id):
@@ -434,8 +457,9 @@ class OwnerReportAccess(_ReportTarget):
         self._bind(profile, grant, self.operation)
         return profile
 
-    def check_operation(self, actor, connection_id, operation, *, expected=None):
+    def check_operation(self, actor, connection_id, operation, *, expected=None, expected_permissions=None):
         profile, grant = self._current_profile(actor, connection_id, ai=operation is TargetOperation.AI_READ)
+        self._require_permissions(expected_permissions)
         return self._bind(profile, grant, operation, expected)
 
     def _current_profile(self, actor, connection_id, *, ai=False):

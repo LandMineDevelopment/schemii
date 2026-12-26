@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.backends.console import ConsoleExecution, ConsoleResultPage, ReportCancellation
+from .cancellation import worker_session_check
 from .errors import ConsoleServiceError
 from .streaming import QueryExportStreamingResponse
 
@@ -27,13 +28,9 @@ def _service(request: Request):
 
 
 def _read(request: Request, owner_id: str, execution_id: str):
-    return _service(request).read_owned(owner_id, execution_id, request.app.state.services.connections)
-
-
-def _problem(error: ConsoleServiceError) -> ApiProblem:
-    return ApiProblem(
-        error.status, error.code, str(error), details=error.details,
-        retryable=error.retryable, limit_event=error.limit_event,
+    return _service(request).read_owned(
+        owner_id, execution_id, request.app.state.services.connections,
+        check_session=worker_session_check(request, owner_id),
     )
 
 
@@ -46,7 +43,7 @@ def get_execution(
     try:
         return _read(request, principal.user_id, execution_id).execution
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error
 
 
 @router.delete("/query-executions/{execution_id}")
@@ -58,9 +55,10 @@ def cancel_execution(
     try:
         return _service(request).cancel_owned(
             principal.user_id, execution_id, request.app.state.services.connections,
+            check_session=worker_session_check(request, principal.user_id),
         )
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error
 
 
 @router.get(
@@ -77,7 +75,7 @@ def get_result_page(
     try:
         return _read(request, principal.user_id, execution_id).page(result_id, cursor, page_size=page_size)
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error
 
 
 @router.delete("/query-executions/{execution_id}/results/{result_id}", status_code=204)
@@ -91,7 +89,7 @@ def close_result(
         receipt = service.get_owned(principal.user_id, execution_id)
         service.close_result(principal.user_id, receipt.workspace_id, execution_id, result_id)
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error
     return Response(status_code=204)
 
 
@@ -104,7 +102,7 @@ def export_result(
     try:
         rows = _read(request, principal.user_id, execution_id).export_csv(result_id)
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error
     return QueryExportStreamingResponse(
         rows, media_type="text/csv; charset=utf-8",
         headers={
@@ -123,4 +121,4 @@ def get_execution_activity(
     try:
         return _read(request, principal.user_id, execution_id).activity()
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error

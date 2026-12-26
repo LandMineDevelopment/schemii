@@ -597,12 +597,13 @@
             <h3 id="snapshot-data-title" tabindex="-1"></h3>
             <div class="ui-action-group">
               <button class="ui-button compact primary" id="snapshot-run" type="button" data-ui-icon-leading="run" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>Run</button>
+              <button class="ui-button compact" id="snapshot-explain" type="button" data-ui-icon-leading="explain" aria-controls="snapshot-grid" title="Estimate the plan without running the query" hidden disabled>Explain</button>
               <button class="ui-button compact" id="snapshot-retry" type="button" data-ui-icon-leading="refresh" hidden>Reload rows</button>
               <button class="ui-button compact" id="snapshot-cancel" type="button" data-ui-icon-leading="stop" hidden>Cancel</button>
             </div>
           </div>
           <div id="snapshot-editor">
-            <textarea id="snapshot-sql" rows="4" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="SQLite query" aria-describedby="snapshot-query-help" placeholder="SELECT * FROM &quot;table name&quot; LIMIT 50"></textarea>
+            <textarea id="snapshot-sql" rows="4" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-labelledby="snapshot-data-title" aria-describedby="snapshot-query-help" placeholder="SELECT * FROM &quot;table name&quot; LIMIT 50"></textarea>
             <small id="snapshot-query-help">One SELECT · Up to 8 KiB of SQL and 1,000 rows or 1 MiB of data. This draft lasts until you leave the diagram.</small>
           </div>
           <div class="snapshot-result-bar">
@@ -617,7 +618,6 @@
         </section>
       </div>
     </dialog>
-
     <dialog class="ui-dialog editor-dialog design-table-dialog" id="design-table-dialog" aria-labelledby="design-table-title">
       <form class="ui-dialog__shell" id="design-table-form">
         <header class="ui-dialog__head"><div><small>Desired schema</small><h2 id="design-table-title">Create table</h2><p id="design-table-copy">Add a table and its initial columns. Saving replaces one exact design revision and never contacts PostgreSQL.</p></div><button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close table editor"></button></header>

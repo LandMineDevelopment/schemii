@@ -9,7 +9,7 @@ export function isPageCancelled(error) {
 export function createConsolePaging({ api, results, view, activeTab, available, isCurrent, request, onError, display, displayTabInfo }) {
   function hasNext() {
     const tab = activeTab();
-    return Boolean(tab?.page?.nextCursor && !tab.resultSet.cancellation && !tab.pagingError && !tab.loadingMore && available() && results.clientHeight > 0);
+    return Boolean(!tab?.plan && tab?.page?.nextCursor && !tab.resultSet.cancellation && !tab.pagingError && !tab.loadingMore && available() && results.clientHeight > 0);
   }
 
   function pageFailed(tab, error) {
@@ -34,7 +34,10 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
       if (!isCurrent(tab)) return;
       tab.page = page;
       if (tab.explainRequest) {
-        tab.plan = { ...tab.explainRequest, sessionContext: Boolean(tab.rawSessionId), plan: parseQueryPlan(page.rows[0]?.[0]), executionId: tab.executionId, capturedAt: new Date().toISOString() };
+        tab.plan = {
+          ...tab.explainRequest, sessionContext: Boolean(tab.rawSessionId), plan: parseQueryPlan(page, "postgresql"),
+          executionId: tab.executionId, capturedAt: new Date().toISOString(),
+        };
         tab.label = tab.explainRequest.analyze ? "Analyzed plan" : "Estimated plan";
         tab.meta = tab.explainRequest.analyze ? "Measured execution plan" : "Estimated execution plan";
       }

@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
-from math import isfinite
 from threading import Condition, Lock, Timer, TIMEOUT_MAX
 import time
 from typing import TYPE_CHECKING, Any
@@ -15,22 +14,14 @@ from schemii.common.backends.budgets import ReadCancellation
 from schemii.common.backends.errors import (
     ConnectionCapacityError,
     ConnectionError,
-    ConsoleCancelledError,
     DriverUnavailableError,
 )
+from schemii.common.connections.access import check_admission
 from schemii.common.connections.models import (
     MAX_CONNECT_TIMEOUT_SECONDS,
     ResolvedPostgresConnection,
 )
-from schemii.common.connections.operations import (
-    OperationScope,
-    TargetBinding,
-    TargetChangedError,
-)
-from schemii.common.query_executions.cancellation import (
-    cancellable_query,
-    check_query_authority,
-)
+from schemii.common.connections.operations import OperationScope, TargetChangedError
 
 if TYPE_CHECKING:
     from schemii.common.backends.registry import Reclaimer
@@ -45,37 +36,13 @@ def cancellation(scope: OperationScope) -> ReadCancellation:
     return scope.cancel
 
 
-def check_cancelled(
-    scope: OperationScope, *, cancel: ReadCancellation | None = None
-) -> None:
-    signal = cancel or scope.cancel
-    if signal is not None and signal.cancelled:
-        raise ConsoleCancelledError()
-    if scope.deadline is not None and (
-        type(scope.deadline) not in (int, float)
-        or not isfinite(scope.deadline)
-        or time.monotonic() >= scope.deadline
-    ):
-        raise ConsoleCancelledError()
-
-
 @contextmanager
 def operation(parent: OperationScope) -> Iterator[OperationScope]:
-    """Intersect every recheck with sticky cancellation, including before commit."""
-    cancel = parent.cancel or ReadCancellation()
-
-    def verify() -> TargetBinding:
-        check_cancelled(parent, cancel=cancel)
-        current = parent.recheck()
-        check_query_authority()
-        check_cancelled(parent, cancel=cancel)
-        return current
-
-    scope = replace(parent, check=verify, cancel=cancel)
+    """Expire each session separately, sharing the caller's registered stop."""
+    scope = replace(parent, check=parent.recheck)
     try:
-        with cancellable_query(cancel.cancel):
-            scope.recheck()
-            yield scope
+        scope.recheck()
+        yield scope
     finally:
         scope.close()
 
@@ -104,7 +71,7 @@ class _ConnectionCapacity:
         deadline = time.monotonic() + timeout
         with self._condition:
             while True:
-                check_cancelled(scope)
+                check_admission(scope.deadline, scope.cancel)
                 identity_count = self._by_identity.get(identity, 0)
                 retained_identity = self._retained_by_identity.get(identity, 0)
                 # All long-lived session types share this quota. Keep one of
@@ -253,6 +220,9 @@ class Lease:
                     )
                     timer.daemon = True
                     timer.start()
+                    # ExitStack cancels, joins an in-flight callback, then
+                    # detaches the interrupt before this lease can be reused.
+                    hooks.callback(timer.join)
                     hooks.callback(timer.cancel)
                 gateway.active = self
                 hooks.callback(setattr, gateway, "active", None)
@@ -280,9 +250,11 @@ class Lease:
                 return
             self._closed = True
         try:
-            self.detach()
-            # psycopg close discards any uncommitted transaction.
-            self._connection.close()
+            try:
+                self.detach()
+            finally:
+                # psycopg close discards any uncommitted transaction.
+                self._connection.close()
         finally:
             self._capacity.release(
                 self._identity, retained=self._retained, connected=True

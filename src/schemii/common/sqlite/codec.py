@@ -7,6 +7,7 @@ from schemii.common.backends.design import DefinitionError
 from schemii.common.backends.files import MAX_BYTES, SnapshotReadError
 from schemii.common.backends.schema import (
     ObjectIdentity,
+    ReadableSchema,
     SchemaCheck,
     SchemaColumn,
     SchemaDependency,
@@ -222,6 +223,21 @@ def normalize(catalog: SQLiteCatalog) -> SchemaModel:
         warnings=catalog.warnings,
         evidence=evidence,
     )
+
+
+def readable(catalog: SQLiteCatalog) -> ReadableSchema:
+    """Use browse's ordinary-table proof and keep native evidence private."""
+    schema = normalize(catalog)
+    allowed = frozenset(
+        (table.name, column.name)
+        for table in schema.tables
+        # SQLite reports the empty column name for table-only reads (COUNT).
+        if table.browsable and all(field.name for field in table.columns)
+        for column in table.columns
+    )
+    # Callers can inspect .schema too. Do not publish unproved relationships,
+    # keys, SQL, defaults, or names of objects outside this visibility mask.
+    return ReadableSchema(ReadableSchema(schema, allowed).visible(), allowed)
 
 
 def native_catalog(schema: SchemaModel) -> SQLiteCatalog:

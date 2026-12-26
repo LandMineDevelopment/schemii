@@ -55,6 +55,9 @@ class Dialect(Protocol):
     @property
     def version(self) -> int: ...
 
+    @property
+    def supports_analyze(self) -> bool: ...
+
     def load_schema(self, payload: str | bytes) -> SchemaModel: ...
 
     def dump_schema(self, schema: SchemaModel) -> str: ...
@@ -70,7 +73,11 @@ class Dialect(Protocol):
     def paginate(self, query: str, limit: int, offset: int) -> str: ...
 
     def compile(
-        self, request: exp.Select, parameters: tuple[object, ...] = ()
+        self,
+        request: exp.Select,
+        parameters: tuple[object, ...] = (),
+        *,
+        catalog_fingerprint: str | None = None,
     ) -> Statement: ...
 
     def bucket_time(
@@ -263,6 +270,7 @@ class RetainedSession(Protocol):
         *,
         page_memory_bytes: int,
         on_started: Callable[[RetainedRead], bool] | None = None,
+        explain_analyze: bool | None = None,
     ) -> RetainedRead: ...
 
 

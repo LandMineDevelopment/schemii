@@ -175,25 +175,20 @@ class RawSessionService:
         finally:
             self.lock.release()
 
-    def _check_opening(self, connection=None):
-        """Called under the registry lock before admitting or publishing a session."""
+    def _check_opening(self):
         if self.closed:
-            if connection is not None:
-                connection.close()
             raise ApiProblem(503, "console_service_closed", "Database sessions are shutting down")
 
     def create(self, owner, workspace, body, *, check_session=None, expected: TargetBinding | None = None):
         _, target = self.console._workspace_target(owner, workspace, body.expected_workspace_revision)
         with _raw_access_errors():
-            binding = check_target(self.connections, owner, target, TargetOperation.RAW_SESSION,
-                                   expected=expected)
+            binding = check_target(self.connections, owner, target, TargetOperation.RAW_SESSION, expected=expected)
         self.console._validate_settings_revision(owner, body.expected_settings_revision)
         self.reap()
         key = (owner, body.console_id)
         with self.lock:
             self._check_opening()
-            maximum = self.console._maximum_live_read_sessions
-            per_owner = self.console._maximum_live_read_sessions_per_identity
+            maximum, per_owner = self.console.session_limits
             owner_count = sum(s["owner"] == owner for s in self.sessions.values()) + sum(k[0] == owner for k in self.opening)
             if len(self.sessions) + len(self.opening) >= maximum or owner_count >= per_owner:
                 raise ApiProblem(429, "console_session_capacity", "Close an unused console database session before opening another")
@@ -207,6 +202,7 @@ class RawSessionService:
                 check_session()
             self._validate_target(owner, workspace, target, binding)
 
+        raw = None
         try:
             with (
                 _raw_access_errors(),
@@ -220,11 +216,7 @@ class RawSessionService:
                     raise BackendUnavailableError()
                 raw = scoped.raw(True, row_limit=self.console.settings(owner).row_page_size,
                                  byte_limit=self.console._page_memory_bytes)
-                try:
-                    check()
-                except BaseException:
-                    raw.close()
-                    raise
+                check()
                 session = dict(id="raw_" + secrets.token_hex(16), owner=owner, workspaceId=workspace,
                                consoleId=body.console_id, target=target, binding=binding, raw=raw, status="open",
                                dialect=use.adapter.dialect,
@@ -232,14 +224,22 @@ class RawSessionService:
                                executions=OrderedDict(), tickets=OrderedDict(), currentExecutionId=None,
                                revision=1, pendingStatements=[], pendingStatementsTruncated=False, transactionStartedAt=None,
                                operation=threading.Lock(), signalLock=threading.RLock(), cancelled=threading.Event())
-                with self.lock:
-                    self._check_opening(raw)
-                    self.sessions[session["id"]] = session
-            return self.view(session)
-        finally:
+                view = self.view(session)
             with self.opening_finished:
-                self.opening.discard(key)
+                self._check_opening()
+                self.sessions[session["id"]] = session
+                self.opening.remove(key)
                 self.opening_finished.notify_all()
+            return view
+        except BaseException:
+            try:
+                if raw is not None:
+                    raw.close()
+            finally:
+                with self.opening_finished:
+                    self.opening.discard(key)
+                    self.opening_finished.notify_all()
+            raise
 
     @contextmanager
     def scoped(self, session, authorize):

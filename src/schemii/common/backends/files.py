@@ -7,7 +7,12 @@ evidence is private to the provider and the connection metadata store.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
+import re
+from sys import getsizeof
 from typing import TYPE_CHECKING, Literal, Protocol
+
+from .results import QueryResult
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -120,4 +125,78 @@ def size(value: object) -> int:
     if value is None or type(value) in (int, float):
         return 8
     # Never invoke adaptation hooks supplied by a caller.
+    raise SnapshotReadError("snapshot_denied")
+
+
+def result_bytes(result: QueryResult) -> int:
+    """Charge native storage, including tuple slots, empty strings and BLOBs.
+
+    The reader already enforces query limits. Count shared scalars once per
+    occurrence conservatively. Never adapt a value or retain a mutable row.
+    """
+    from .console import ConsoleResultColumn
+
+    if type(result) is not QueryResult:
+        raise SnapshotReadError("snapshot_denied")
+    columns, rows = result.columns, result.rows
+    if (
+        type(columns) is not tuple
+        or not columns
+        or any(type(col) is not ConsoleResultColumn for col in columns)
+        or type(rows) is not tuple
+    ):
+        raise SnapshotReadError("snapshot_denied")
+    total = getsizeof(columns) + getsizeof(rows)
+    for col in columns:
+        total += getsizeof(col) + getsizeof(vars(col)) + getsizeof(col.name) + getsizeof(col.data_type)
+    for row in rows:
+        if type(row) is not tuple or len(row) != len(columns):
+            raise SnapshotReadError("snapshot_denied")
+        total += getsizeof(row)
+        for value in row:
+            if value is not None and type(value) not in (str, bytes, int, float):
+                raise SnapshotReadError("snapshot_denied")
+            total += getsizeof(value)
+    return total
+
+
+# Negative signs already receive formula protection. Match unsigned decimal
+# and exponent forms without parsing, rounding or normalizing the original text.
+_NUMERIC_TEXT = re.compile(
+    r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|Infinity|NaN"
+)
+
+
+def real_text(value: float) -> str:
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "Infinity" if value > 0 else "-Infinity"
+    return repr(value)
+
+
+def csv_header(value: str) -> str:
+    # Protect formulas even behind leading whitespace, BOMs and controls.
+    start = value.lstrip()
+    protect = value.startswith(("'", "\t", "\r", "\n")) or (
+        start and (not start[0].isprintable() or start[0] in "=+-@＝＋－＠")
+    )
+    escaped = value.replace("\\", "\\\\").replace("\0", "\\0")
+    return "'" + escaped if protect else escaped
+
+
+def csv_field(value: Scalar) -> str:
+    """Preserve the distinction between numeric cells and numeric-looking text."""
+    if value is None:
+        return "\\N"
+    if type(value) is bytes:
+        return "\\x" + value.hex()
+    if type(value) is str:
+        if _NUMERIC_TEXT.fullmatch(value):
+            return "'" + value
+        return csv_header(value)
+    if type(value) is float:
+        return real_text(value)
+    if type(value) is int:
+        return str(value)
     raise SnapshotReadError("snapshot_denied")

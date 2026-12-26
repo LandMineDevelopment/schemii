@@ -42,7 +42,9 @@ class ReadResult:
     columns: tuple[str, ...]
     rows: tuple[Row, ...]
 
-    def as_query_result(self, *, page_size: int | None = None) -> QueryResult:
+    def as_query_result(
+        self, *, page_size: int | None = None, index: int = 0, explain: bool = False
+    ) -> QueryResult:
         # sqlite3.description omits types. Cells retain their actual storage class.
         columns = tuple(
             ConsoleResultColumn(name=name, data_type="dynamic") for name in self.columns
@@ -50,7 +52,8 @@ class ReadResult:
         rows = self.rows[:page_size]
         # At the hard row cap a full page has no room for a lookahead.
         truncated = len(rows) < len(self.rows) or page_size == len(rows) == MAX_ROWS
-        return QueryResult(0, "SELECT", columns, rows, truncated, len(rows))
+        command = "EXPLAIN" if explain else "SELECT"
+        return QueryResult(index, command, columns, rows, truncated, len(rows))
 
 
 _Query = Callable[[str, Row], ReadResult]
@@ -92,6 +95,13 @@ def admit(budget: ReadBudget, actor: str, resource: str) -> Iterator[None]:
                     del counts[key]
 
 
+@dataclass(slots=True)
+class StepCounter:
+    """Share the native step ceiling across inspection and a complete batch."""
+
+    used: int = 0
+
+
 @contextmanager
 def _execution(
     connection: sqlite3.Connection,
@@ -100,21 +110,25 @@ def _execution(
     *,
     preview: Callable[[Row], Row] | None = None,
     update: tuple[str, frozenset[str]] | None = None,
+    allowed_columns: frozenset[tuple[str, str]] | None = None,
+    check_access: Callable[[], object] | None = None,
+    explain: bool = False,
+    byte_limit: int = MAX_BYTES,
+    counter: StepCounter | None = None,
 ) -> Iterator[_Query]:
     import sqlite3
 
-    steps = 0
+    steps = counter if counter is not None else StepCounter()
     # SQLite resets its progress interval for each statement. Count even
     # short metadata queries against the same operation-wide budget.
-    interval = 1 if scope is Scope.INSPECT else _PROGRESS_INTERVAL
+    interval = 1 if scope in (Scope.INSPECT, Scope.GENERATED) else _PROGRESS_INTERVAL
     rows_left = MAX_ROWS
-    remaining = MAX_BYTES
+    remaining = min(MAX_BYTES, byte_limit)
 
     def progress() -> int:
-        nonlocal steps
-        steps += interval
+        steps.used += interval
         return int(
-            steps >= MAX_STEPS
+            steps.used >= MAX_STEPS
             or budget.cancel.cancelled
             or monotonic() >= budget.deadline
         )
@@ -122,8 +136,15 @@ def _execution(
     def query(sql: str, parameters: Row) -> ReadResult:
         nonlocal rows_left, remaining
         budget.check()
-        if scope in (Scope.READ, Scope.PREVIEW):
-            policy.check_plan(connection, sql, parameters)
+        if scope in (Scope.READ, Scope.GENERATED, Scope.PREVIEW):
+            if check_access is not None:
+                check_access()
+                budget.check()
+            policy.check_plan(connection, sql, parameters, scratch=scratch)
+            if check_access is not None:
+                check_access()
+            if explain:
+                sql = policy.PLAN_PREFIX + sql
         budget.check()
         with closing(connection.execute(sql, parameters)) as cursor:
             if cursor.description is None:
@@ -149,20 +170,25 @@ def _execution(
         budget.check()
         try:
             connection.set_progress_handler(progress, interval)
-            policy.install(connection, scope, update)
+            scratch = policy.install(
+                connection, scope, update, allowed_columns=allowed_columns
+            )
         except sqlite3.Error:
             budget.check()
-            if steps >= MAX_STEPS:
+            if steps.used >= MAX_STEPS:
                 raise SnapshotReadError("snapshot_limit") from None
             raise SnapshotReadError("sqlite_unavailable") from None
         yield query
         budget.check()
-        if steps >= MAX_STEPS:
+        if steps.used >= MAX_STEPS:
             raise SnapshotReadError("snapshot_limit")
     except sqlite3.Error as error:
         budget.check()
         code = getattr(error, "sqlite_errorcode", 0) & 0xFF
-        if steps >= MAX_STEPS or code == getattr(sqlite3, "SQLITE_TOOBIG"):
+        if steps.used >= MAX_STEPS or code in (
+            getattr(sqlite3, "SQLITE_TOOBIG"),
+            getattr(sqlite3, "SQLITE_FULL"),
+        ):
             raise SnapshotReadError("snapshot_limit") from None
         if code in (getattr(sqlite3, "SQLITE_BUSY"), getattr(sqlite3, "SQLITE_LOCKED")):
             raise SnapshotReadError("snapshot_busy") from None

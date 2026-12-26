@@ -48,8 +48,14 @@ _SHARED = frozenset(
     {
         TargetOperation.ASSIGN_ROLE,
         TargetOperation.TEST_CONNECTION,
+        TargetOperation.LIST_NAMESPACES,
         TargetOperation.INSPECT_CATALOG,
+        TargetOperation.INSPECT_READABLE,
         TargetOperation.BROWSE_ROWS,
+        TargetOperation.CONSOLE_READ,
+        TargetOperation.MODEL_READ,
+        TargetOperation.EXPLAIN,
+        TargetOperation.CSV_EXPORT,
     }
 )
 
@@ -76,11 +82,7 @@ class SnapshotFiles:
     profile_type = ManagedSnapshotProfile
     resolved_type = ResolvedManagedSnapshot
     mode: Literal["read_only"] = "read_only"
-    operations = _SHARED | {
-        TargetOperation.LIST_NAMESPACES,
-        TargetOperation.CONSOLE_READ,
-        TargetOperation.CSV_EXPORT,
-    }
+    operations = _SHARED
 
     def __init__(self, registry: SnapshotRegistry) -> None:
         self._registry = registry

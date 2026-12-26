@@ -14,9 +14,10 @@ from schemii.common.backends.errors import (
     ConsoleQueryError,
     QueryError,
 )
+from schemii.common.connections.access import check_admission
 from schemii.common.connections.operations import TargetChangedError
 
-from ..admission import Lease, check_cancelled
+from ..admission import Lease
 
 if TYPE_CHECKING:
     from .session import ConsoleSession
@@ -30,6 +31,7 @@ class RetainedLease:
     ):
         self._lease = lease
         self._binding = session._scope.binding
+        self._permissions = session._scope.permissions
         self._operation = session._scope.operation
         self._namespace = session._namespace
         self._closed = False
@@ -44,7 +46,7 @@ class RetainedLease:
         # only the exact original operation on the same namespace and identity.
         if self._closed:
             raise QueryError()
-        if self._namespace != session._namespace:
+        if self._namespace != session._namespace or self._permissions != session._scope.permissions:
             raise TargetChangedError()
         self._binding.require_current(session._scope.require(self._operation))
         self._check_cancelled(session)
@@ -52,7 +54,7 @@ class RetainedLease:
     def _check_cancelled(self, session: ConsoleSession) -> None:
         if self._cancelled.is_set():
             raise ConsoleCancelledError()
-        check_cancelled(session._scope)
+        check_admission(session._scope.deadline, session._scope.cancel)
 
     @contextmanager
     def _using(self, session: ConsoleSession):

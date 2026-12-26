@@ -9,8 +9,11 @@ from typing import TYPE_CHECKING, Any
 
 from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends import BackendUnavailableError, TargetOperation
+from schemii.common.backends.adapter import AnalyticsDialect
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
 from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
+from schemii.common.backends.registry import dialect
+from schemii.common.query_executions.cancellation import cancellable_query, check_query_stop
 
 from .access import Decision, check_admission, open_operation
 from .models import (
@@ -99,7 +102,7 @@ class ProductConnectionAccess:
             grant = auth.connection_access(actor, key, self.product, required=required, role_id=role_id)
         if not grant or grant["owner_id"] != profile.owner_id or grant["connection_id"] != key:
             raise _missing()
-        return TargetPermissions.from_grant(key, grant) if is_file_id(key) else TargetPermissions()
+        return TargetPermissions.from_grant(key, grant)
 
     def get(self, actor_id: str, connection_id: str) -> ConnectionProfile:
         if self.product == "admin":
@@ -158,6 +161,9 @@ class ProductConnectionAccess:
         check_access: Callable[[], None] | None = None, locked: LockedConnection | None = None,
         require_schema: bool = False, outcome: bool = False,
     ) -> Decision:
+        auth = self._connections._auth
+        observe = (auth.store.observe_grants(actor, self.product, key)
+                   if auth is not None and auth.enabled and self.product != "admin" else None)
         if check_access is not None:
             check_access()
         if require_schema and (
@@ -184,7 +190,7 @@ class ProductConnectionAccess:
         provider = registry.saved_registration(profile)
         permissions = TargetPermissions()
         required: tuple[str, ...] = ()
-        if files or locked is not None:
+        if files or locked is not None or profile.ownership == "schemii":
             session = None
             if self.product == "schemii" and is_working_id(key):
                 if type(write_session) is not WriteSession:
@@ -223,11 +229,18 @@ class ProductConnectionAccess:
         binding = TargetBinding(actor, self.product, provider.identity_for(profile))
         if expected is not None:
             expected.require_current(binding)
+        if observe is not None:
+            permissions = observe(permissions)
         if expected_permissions is not None and expected_permissions != permissions:
             raise _missing()
         return Decision(binding, permissions, target, required)
 
     def check_operation(
+        self, actor_id: str, connection_id: str, operation: TargetOperation, **options: Any,
+    ) -> TargetBinding:
+        return self.check_permissions(actor_id, connection_id, operation, **options)[0]
+
+    def check_permissions(
         self, actor_id: str, connection_id: str, operation: TargetOperation,
         *, expected: TargetBinding | None = None, locked: LockedConnection | None = None,
         write_session: WriteSession | None = None, expected_revision: int | None = None,
@@ -235,8 +248,8 @@ class ProductConnectionAccess:
         deadline: float | None = None, cancel: ReadCancellation | None = None,
         check_access: Callable[[], None] | None = None, also: tuple[TargetOperation, ...] = (),
         require_schema: bool = False,
-    ) -> TargetBinding:
-        """Locked checks use only the already locked profile and the writer's cursor."""
+    ) -> tuple[TargetBinding, TargetPermissions]:
+        """Keep the exact role selected for the live check as delivery evidence."""
         def decide(permissions: TargetPermissions | None = expected_permissions) -> Decision:
             return self._decide(
                 actor_id, connection_id, (operation, *also), expected=expected, locked=locked,
@@ -244,22 +257,34 @@ class ProductConnectionAccess:
                 write_session=write_session, check_access=check_access, require_schema=require_schema,
             )
 
-        if not is_file_id(connection_id):
-            check_admission(deadline, cancel)
-            selected = decide()
-            check_admission(deadline, cancel)
-            return selected.binding
-        budget = ReadBudget.start(deadline, cancel)
-        selected = decide()
-        budget.check()
-        if selected.file is not None:
-            files = self._connections.backends.for_target(selected.file).files
-            if files is None:
-                raise BackendUnavailableError()
-            files.validate(selected.file, actor_id, budget)
-            selected.require_current(decide(selected.permissions))
-            budget.check()
-        return selected.binding
+        cancel = cancel if cancel is not None else ReadCancellation()
+        # Locked checks use only the writer's cursor and its approval checks.
+        if locked is not None:
+            check_query_stop()
+            authority = nullcontext(check_query_stop)
+        else:
+            authority = cancellable_query(cancel.cancel, validation=True)
+        with authority as check_turn:
+            if not is_file_id(connection_id):
+                check_admission(deadline, cancel)
+                selected = decide()
+                check_turn()
+                check_admission(deadline, cancel)
+            else:
+                budget = ReadBudget.start(deadline, cancel)
+                selected = decide()
+                if selected.file is not None:
+                    files = self._connections.backends.for_target(selected.file).files
+                    if files is None:
+                        raise BackendUnavailableError()
+                    check_turn()
+                    budget.check()
+                    files.validate(selected.file, actor_id, budget)
+                    budget.check()
+                    selected.require_current(decide(selected.permissions))
+                check_turn()
+                budget.check()
+            return selected.binding, selected.permissions
 
     def check_outcome(
         self, actor_id: str, connection_id: str, *,
@@ -401,9 +426,17 @@ class ProductConnectionAccess:
             provider = self._connections.backends.saved_registration(profile)
             key = profile.id
             live = available.get(key) == profile
+            supported = provider.operations
+            codec = None
+            if live and (TargetOperation.EXPLAIN in supported
+                         or self.product == "schemoo" and TargetOperation.MODEL_READ in supported):
+                codec = dialect(provider.backend, provider.profile_version)
+            if self.product == "schemoo" and not isinstance(codec, AnalyticsDialect):
+                # Direct bounded reads do not imply a complete model compiler.
+                supported = supported - {TargetOperation.MODEL_READ}
             actions = tuple(
                 op for op in TargetOperation if live
-                and supported_operation(self.product, op, provider.operations, managed=profile.ownership == "schemii")
+                and supported_operation(self.product, op, supported, managed=profile.ownership == "schemii")
                 and product_permitted(self.product, op, managed=profile.ownership == "schemii")
                 and (not is_file_id(key) or any(
                     file_permitted(self.product, key, (op,), grant) for grant in grants
@@ -413,6 +446,7 @@ class ProductConnectionAccess:
             descriptions.append(ConnectionDescription(
                 profile=profile, namespace=provider.namespace,
                 mode=provider.mode, available=live, actions=actions,
+                can_analyze=TargetOperation.EXPLAIN in actions and codec is not None and codec.supports_analyze,
                 can_review=working and TargetOperation.INSPECT_CATALOG in actions
                 and any(file_permitted(self.product, key, (TargetOperation.INSPECT_CATALOG,), grant,
                                        require_schema=True) for grant in grants),

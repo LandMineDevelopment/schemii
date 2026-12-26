@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pglast import scan
+from pglast import ast, parse_sql, scan
 from psycopg import sql
 from sqlglot import ErrorLevel, exp
 from sqlglot.dialects.postgres import Postgres
@@ -37,16 +37,31 @@ def _interval(unit: str) -> exp.Interval:
 
 
 class Analytics:
+    engine: str
+    version: int
     comparable_types = staticmethod(comparable_types)
 
-    @staticmethod
-    def compile(request: exp.Select, parameters: tuple = ()) -> Statement:
+    def compile(
+        self,
+        request: exp.Select,
+        parameters: tuple = (),
+        *,
+        catalog_fingerprint: str | None = None,
+    ) -> Statement:
         if not isinstance(request, exp.Select):
             raise ValueError("Analytical queries require a SELECT expression")
         generator = _Generator(parameters)
-        rendered = generator.generate(request)
+        rendered = generator.generate(request) + ";"
         bound = tuple(parameters[index - 1] for index in generator.positions)
-        return Statement(rendered + ";", bound)
+        if catalog_fingerprint is None:
+            return Statement(rendered, bound)
+        parsed = parse_sql(rendered)
+        if len(parsed) != 1 or not isinstance(parsed[0].stmt, ast.SelectStmt):
+            raise ValueError("Analytical queries require a single SELECT")
+        return Statement._compiled(
+            rendered, bound, engine=self.engine, dialect_version=self.version,
+            catalog_fingerprint=catalog_fingerprint,
+        )
 
     @staticmethod
     def display_sql(statement: Statement) -> str:

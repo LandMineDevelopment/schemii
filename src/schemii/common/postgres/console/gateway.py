@@ -217,16 +217,24 @@ class RetainedRead(RetainedLease):
 
     def _prepare(self, session, statements, on_started):
         with self._lock:
+            self._authorize(session)
             if on_started is not None and not on_started(self):
                 raise ConsoleCancelledError()
             self._results = self._portals.prepare(statements, lambda: self._authorize(session))
             self._lease.detach()
+            self._authorize(session)
 
     def _authorize(self, session):
-        super()._authorize(session)
-        if self._also_explain:
-            session._scope.require_also(TargetOperation.EXPLAIN)
-            self._check_cancelled(session)
+        try:
+            super()._authorize(session)
+            if self._also_explain:
+                session._scope.require_explain()
+                self._check_cancelled(session)
+        except BaseException:
+            # Activity and lookahead can discover revocation between pages.
+            # A busy creator or fetcher owns its own failure cleanup.
+            self._close_if_idle()
+            raise
 
     def page(self, statement_index, offset, page_size, *, session):
         return self._page(session, statement_index, offset, page_size, export=False)
@@ -247,8 +255,9 @@ class RetainedRead(RetainedLease):
                 rows = self._portals.page(
                     index, offset, size, export=export, check=lambda: self._check_cancelled(session),
                 )
-                check()
-                return rows
+            # An interrupt or grant change can race detach after the last row.
+            check()
+            return rows
         except _UnexpectedOffset:
             # A second export cannot rewind this portal. Its refusal leaves
             # the independent UI cursor intact unless a stop raced the request.
@@ -262,9 +271,10 @@ class RetainedRead(RetainedLease):
 
     def has_buffered_rows(self, statement_index: int, *, session) -> bool:
         with self._lock:
-            self._authorize(session)
             reader = self._portals.readers.get(statement_index)
-            return bool(reader is not None and reader.pending)
+            buffered = bool(reader is not None and reader.pending)
+        self._authorize(session)
+        return buffered
 
     def observation_snapshot(self) -> dict:
         if not self._lock.acquire(blocking=False):
@@ -279,6 +289,9 @@ class RetainedRead(RetainedLease):
 
     def cancel(self) -> None:
         super().cancel()
+        self._close_if_idle()
+
+    def _close_if_idle(self) -> None:
         # Idle handles have no blocked worker to perform terminal cleanup.
         # An active page closes on the sticky stop once PostgreSQL unblocks.
         if self._lock.acquire(blocking=False):
