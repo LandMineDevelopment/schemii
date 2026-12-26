@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -35,12 +36,18 @@ from .snapshots import timed_lock
 from .store import ConnectionInUseError, ConnectionNotFoundError
 
 if TYPE_CHECKING:
+    from pydantic import SecretStr
+
     from schemii.common.auth.sessions import WriteSession
 
     from .service import ConnectionService
 
 
 _WRITES = FILE_WRITES | {TargetOperation.RAW_SESSION, TargetOperation.AI_WRITE}
+
+
+class CredentialMismatchError(TargetChangedError):
+    """An owner's saved password differs from the one supplied for a test."""
 
 
 def check_admission(deadline: float | None, cancel: ReadCancellation | None) -> None:
@@ -137,6 +144,7 @@ def open_operation(
     operation: TargetOperation,
     check: Callable[[TargetPermissions | None], Decision],
     *,
+    expected_password: SecretStr | None = None,
     check_operation: Callable[[TargetOperation, TargetPermissions], TargetBinding] | None = None,
     write_session: WriteSession | None = None,
     deadline: float | None = None,
@@ -147,6 +155,13 @@ def open_operation(
     identity = selected.binding.identity
     owner, key = identity.owner_id, identity.profile_id
     if not owner:
+        raise TargetChangedError()
+    if expected_password is not None and (
+        operation is not TargetOperation.TEST_CONNECTION
+        or owner != selected.binding.actor_id
+        or owner == SCHEMII_CONNECTION_OWNER_ID
+        or identity.resource.backend != "postgresql"
+    ):
         raise TargetChangedError()
     store = connections._repository
     gate = connections._lock_for(owner, key)
@@ -204,6 +219,14 @@ def open_operation(
             if target.owner_id is None:
                 target = target.model_copy(update={"owner_id": owner})
             connections._target_policy.validate(target)
+            if expected_password is not None:
+                # Authority can change while resolving the saved credential.
+                recheck()
+                if target.password is None or not hmac.compare_digest(
+                    target.password.get_secret_value().encode("utf-8"),
+                    expected_password.get_secret_value().encode("utf-8"),
+                ):
+                    raise CredentialMismatchError()
 
         once = Lock()
 

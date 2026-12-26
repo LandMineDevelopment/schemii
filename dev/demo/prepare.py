@@ -7,7 +7,6 @@ inside the application image, using its existing services and authorization stor
 from __future__ import annotations
 
 import argparse
-import hmac
 import http.cookiejar
 import json
 import os
@@ -169,8 +168,10 @@ def request_payload(
 def provision(payload: dict, *, services=None, auth=None) -> dict:
     from schemii.common.auth.routes import AccountProvision, RoleAccess
     from schemii.common.auth.service import AuthService, password_matches
+    from schemii.common.connections.access import CredentialMismatchError
     from schemii.common.connections.models import PostgresConnectionCreate
     from schemii.common.connections.operations import TargetChangedError, TargetOperation
+    from schemii.schemii.catalog.service import inspect_workspace_catalog
     from schemii.schemii.workspaces.models import WorkspaceCreateRecord
 
     owned_services = services is None
@@ -190,6 +191,7 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
             or target.get("host") != "demo-postgres"
             or target.get("port") != 5432
             or target.get("namespace") != "bookstore"
+            or not target.get("password")
         ):
             raise DemoError("The demo provisioning request has an invalid identity.")
         retained = (
@@ -236,6 +238,15 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
             raise DemoError(
                 "The retained demo account identity changed; existing data was preserved."
             )
+        request = PostgresConnectionCreate(
+            name=CONNECTION_NAME,
+            host=target["host"],
+            port=target["port"],
+            database=target["database"],
+            username=target["username"],
+            password=target["password"],
+            ssl_mode="disable",
+        )
         if retained:
             connection = services.connections.get(owner, retained["connection_id"])
         else:
@@ -248,46 +259,25 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
                 raise DemoError(
                     "Multiple demo connections exist; choose one explicitly before continuing."
                 )
-            connection = (
-                matches[0]
-                if matches
-                else services.connections.create(
-                    owner,
-                    PostgresConnectionCreate(
-                        name=CONNECTION_NAME,
-                        host=target["host"],
-                        port=target["port"],
-                        database=target["database"],
-                        username=target["username"],
-                        password=target["password"],
-                        ssl_mode="disable",
-                    ),
-                )
+            connection = matches[0] if matches else services.connections.create(owner, request)
+        if (
+            connection.owner_id != owner
+            or connection.ssl_mode != request.ssl_mode
+            or any(
+                getattr(connection, key) != target[key]
+                for key in ("host", "port", "database", "username")
+            )
+        ):
+            raise DemoError(
+                "The saved demo connection targets a different database; it was not changed."
             )
         access = services.connections.for_product("schemii")
+        binding = access.saved_binding(owner, connection)
         with access.use_operation(
-            owner, connection.id, TargetOperation.TEST_CONNECTION
+            owner, connection.id, TargetOperation.TEST_CONNECTION,
+            expected=binding, expected_password=request.password,
         ) as probe:
-            resolved = probe.connection
-            if (
-                any(
-                    getattr(resolved, key) != target[key]
-                    for key in ("host", "port", "database", "username")
-                )
-                or resolved.ssl_mode != "disable"
-                or (resolved.owner_id or owner) != owner
-            ):
-                raise DemoError(
-                    "The saved demo connection targets a different database; it was not changed."
-                )
-            if resolved.password is None or not hmac.compare_digest(
-                resolved.password.get_secret_value(), target["password"]
-            ):
-                raise DemoError(
-                    "The saved demo database credential changed; it was not replaced."
-                )
-            binding = probe.binding
-            tested = probe.backend.test_connection()
+            tested = probe.adapter.test_connection()
             if not tested.ok or tested.database != target["database"]:
                 raise DemoError(
                     "The demo database connection did not pass its readiness check."
@@ -295,7 +285,7 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
         with access.use_operation(
             owner, connection.id, TargetOperation.INSPECT_CATALOG, expected=binding,
         ) as inspection:
-            catalog = inspection.backend.inspect_catalog("bookstore")
+            catalog = inspect_workspace_catalog(inspection, "bookstore")
             access.check_operation(
                 owner, connection.id, TargetOperation.INSPECT_CATALOG, expected=binding,
             )
@@ -303,7 +293,10 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
                 catalog.database != target["database"]
                 or catalog.namespace != "bookstore"
                 or not {"orders", "books", "customers"}
-                <= {table.name for table in catalog.tables}
+                <= {
+                    item.name for item in catalog.objects
+                    if item.namespace == "bookstore" and item.kind == "table"
+                }
             ):
                 raise DemoError(
                     "The bookstore demo schema is missing its seeded tables."
@@ -347,6 +340,8 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
                 "namespace": "bookstore",
             }
         )
+    except CredentialMismatchError as error:
+        raise DemoError("The saved demo database credential changed; it was not replaced.") from error
     except TargetChangedError as error:
         raise DemoError("The saved demo connection changed during setup; it was not replaced.") from error
     finally:
