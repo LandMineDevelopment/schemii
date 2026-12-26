@@ -261,7 +261,8 @@ class ConnectionService:
         return binding
 
     def use_checked_operation(
-        self, check: Callable[[], TargetBinding], operation: TargetOperation, *,
+        self, check: Callable[[], TargetBinding | tuple[TargetBinding, TargetPermissions]],
+        operation: TargetOperation, *,
         deadline: float | None = None, cancel: ReadCancellation | None = None,
     ) -> AbstractContextManager[AuthorizedTarget]:
         """A report or approved action supplies its own complete fresh grant check."""

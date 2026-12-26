@@ -126,12 +126,16 @@ class Decision:
 
 
 def checked_decision(
-    connections: ConnectionService, binding: TargetBinding, operation: TargetOperation,
+    connections: ConnectionService, checked: TargetBinding | tuple[TargetBinding, TargetPermissions],
+    operation: TargetOperation,
 ) -> Decision:
     """A scoped caller rechecks its role. Bind the exact file on every call."""
+    # A scoped report's evidence can restrict a lease, never enable an adapter operation.
+    binding, evidence = checked if isinstance(checked, tuple) else (checked, None)
+    permissions = TargetPermissions(lifetime=evidence)
     identity = binding.identity
     if not is_file_id(identity.profile_id):
-        return Decision(binding)
+        return Decision(binding, permissions)
     if (
         identity.owner_id != SCHEMII_CONNECTION_OWNER_ID or operation in _WRITES
         or binding.product not in {"schemer", "schemoo"}
@@ -141,7 +145,7 @@ def checked_decision(
     provider = connections.backends.for_target(target)
     if provider.identity_for(target) != identity:
         raise TargetChangedError()
-    return Decision(binding, file=target)
+    return Decision(binding, permissions, target)
 
 
 @contextmanager

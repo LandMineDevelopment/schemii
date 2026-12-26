@@ -10,9 +10,9 @@ from pathlib import Path
 from runpy import run_path
 from secrets import token_urlsafe
 from tempfile import TemporaryDirectory
-from threading import Event
 from time import monotonic
 from unittest import TestCase
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 from sqlglot import exp
@@ -45,8 +45,8 @@ SERVER = SNAPSHOT | {Op.RAW_SESSION, Op.BULK_IMPORT, Op.REPORT_READ, Op.REPORT_E
 raises = TestCase().assertRaises
 
 
-def api(client, method, path, body=None, status=200):
-    response = client.request(method, "/api/v1" + path, json=body)
+def api(client, method, path, body=None, status=200, *, params=None):
+    response = client.request(method, "/api/v1" + path, json=body, params=params)
     assert response.status_code == status, (method, path, response.status_code)
     return response.json()
 
@@ -59,15 +59,12 @@ def check_demo(state, writer):
         demo["write_private"](root / "writer", writer, create=True)
         payload = demo["request_payload"](root, "conformance", "writer", root / "writer")
     assert "PGHOSTADDR" not in os.environ
-    os.environ["PGHOSTADDR"] = "127.0.0.1"  # Resolve demo-postgres inside this fixture only.
-    try:
+    with patch.dict(os.environ, PGHOSTADDR="127.0.0.1"):  # Resolve demo-postgres only here.
         saved = demo["provision"](payload, services=state.services, auth=state.auth)
         workspace = state.services.workspaces.get(saved["user_id"], saved["workspace_id"])
         assert workspace.connection_id == saved["connection_id"]
         payload["resources"] = saved
         assert demo["provision"](payload, services=state.services, auth=state.auth) == saved
-    finally:
-        del os.environ["PGHOSTADDR"]
 
 
 def fixtures(admin, state):
@@ -124,9 +121,8 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
     @contextmanager
     def case(name, op=None, policy=reads):
         assert name not in timings
-        start, expected = monotonic(), nullcontext()
-        if op and op not in policy:
-            expected = refusal(Forbidden, "target_operation_unsupported")
+        start = monotonic()
+        expected = nullcontext() if op is None or op in policy else refusal(Forbidden, "target_operation_unsupported")
         try:
             with expected:
                 yield
@@ -174,17 +170,13 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             yield db
 
     def retained(op, product, statement, profile=reader):
-        started, signal = [], ObservedCancellation()
-
-        def publish(lease):
-            started.append(lease)
-            return True
-
+        publish, signal = Mock(return_value=True), ObservedCancellation()
         with session(op, profile, product=product, cancel=signal) as db:
             read = db.open_read((statement,), page_memory_bytes=4096, on_started=publish)
         with closing(read), session(op, profile, product=product) as db:
             signal.cancel()  # The dispatch operation no longer owns this lease.
-            assert signal.releases == 1 and not signal.interrupts and started == [read]
+            publish.assert_called_once_with(read)
+            assert signal.releases == 1 and not signal.interrupts
             result, = read.results
             assert not result.rows and result.row_count == (None if reader_mode == "server" else len(ROWS))
             assert read.page(0, 0, 2, session=db) == ROWS[:2]
@@ -342,33 +334,40 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         rows = exp.select("id", "title").from_("notes").order_by("id")
         retained(Op.REPORT_EXPORT, "schemer", dialect.compile(rows, catalog_fingerprint=visible.fingerprint))
 
-    def cancelled():
-        return refusal((ConsoleCancelledError, SnapshotReadError), "postgres_console_cancelled", "snapshot_cancelled")
+    cancelled = partial(refusal, (ConsoleCancelledError, SnapshotReadError), "postgres_console_cancelled", "snapshot_cancelled")
 
     with case("cancel-started"):
         turns, key = QueryCancellationRegistry(), (actor, "chat", "turn")
-        waiting, resume, pending = Event(), Event(), ObservedCancellation()
+        pending = ObservedCancellation()
 
         def approval():
-            waiting.set()
-            assert resume.wait(2)
+            # Stop from a different thread while admission is waiting on this approval.
+            pool.submit(turns.cancel, *key).result(timeout=2)
+            assert pending.cancelled and pending.releases == 0
 
-        def worker():
-            with turns.scope(*key), cancelled(), use(Op.CONSOLE_READ, cancel=pending, check_access=approval):
+        with ThreadPoolExecutor(max_workers=1) as pool, turns.scope(*key):
+            with cancelled(), use(Op.CONSOLE_READ, cancel=pending, check_access=approval):
                 raise AssertionError("Stopped operation admitted")
-
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(worker)
-            try:
-                assert waiting.wait(2)
-                turns.cancel(*key)
-                assert pending.cancelled and pending.releases == 0
-            finally:
-                resume.set()
-            future.result()
+            assert pending.cancelled
 
         with session() as db, cancelled():
             db.open_read((SELECT,), page_memory_bytes=4096, on_started=lambda lease: False)
+
+        if reader_mode == "server":
+            def slow_read():
+                with turns.scope(*key), cancelled(), session(cancel=signal) as slow:
+                    slow.execute((Statement("SELECT pg_sleep(6)"),))
+
+            signal = ObservedCancellation()
+            active = Statement("SELECT 1 FROM pg_stat_activity WHERE wait_event='PgSleep' AND query='SELECT pg_sleep(6)'")
+            with ThreadPoolExecutor(max_workers=1) as pool, session() as db:
+                future = pool.submit(slow_read)
+                deadline = monotonic() + 2
+                while not db.execute((active,))[0].rows:
+                    assert not future.done() and monotonic() < deadline
+                turns.cancel(*key)
+                future.result(timeout=2)
+            assert signal.interrupts == signal.releases == 1 and monotonic() < deadline
 
         signal, completed = ObservedCancellation(), []
 
@@ -377,10 +376,9 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
                 completed.append(index)
                 db.cancel()
 
-        with cancelled(), session(Op.MODEL_READ, product="schemoo", cancel=signal) as db:
-            with report_progress(stop_after_first):
-                db.execute((generated, generated))
-                raise AssertionError("Stopped batch returned rows")
+        with cancelled(), session(Op.MODEL_READ, product="schemoo", cancel=signal) as db, report_progress(stop_after_first):
+            db.execute((generated, generated))
+            raise AssertionError("Stopped batch returned rows")
         assert completed == [0] and signal.cancelled and signal.interrupts == signal.releases == 1
 
     def fill(remaining):
@@ -432,12 +430,23 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             assert db.execute((statement,))[0].rows == ((1, None), (2, None), (3, None))
             assert len(intended) == 1 and intended[0].fingerprint != live.fingerprint
 
-    with case("stale-delivery"), raises(ConnectionNotFoundError), session() as db:
-        with closing(db.open_read((SELECT,), page_memory_bytes=4096)) as read:
-            assert read.page(0, 0, 1, session=db) == ROWS[:1]
-            api(admin, "PATCH", account, access(writer))
-            with raises(ConnectionNotFoundError):
-                read.page(0, 1, 1, session=db)
+    with case("stale-delivery"):
+        console = state.services.console
+        reserve = partial(console.reserve_read_target, actor, connection_id=reader["id"], database=schema.database,
+                          namespace=namespace, console_id="con_" + "1" * 32, statements=[SELECT], row_page_size=1)
+        execution = reserve().id
+        console.run(actor, execution)
+        result, = console.get(actor, None, execution).results
+        page = f"/common/query-executions/{execution}/results/{result.id}"
+        first = api(user, "GET", page)
+        assert first["rows"] == [list(ROWS[0])] and first["nextCursor"]
+        queued = reserve(explain_analyze=False).id
+        with raises(ConnectionNotFoundError), session() as db:
+            with closing(db.open_read((SELECT,), page_memory_bytes=4096)) as read:
+                assert read.page(0, 0, 1, session=db) == ROWS[:1]
+                api(admin, "PATCH", account, access(writer))
+                with raises(ConnectionNotFoundError):
+                    read.page(0, 1, 1, session=db)
     with case("reduction"):
         api(user, "POST", probe, status=404)
         discover(writer)
@@ -446,6 +455,13 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             api(user, "GET", path, status=404)
     with case("restoration"):
         api(admin, "PATCH", account, full)
+        denied = api(user, "GET", page, status=403, params={"cursor": first["nextCursor"]})
+        assert denied["error"]["code"] == "console_connection_revoked"
+        console.run(actor, queued)
+        failed = console.get_owned(actor, queued)
+        assert failed.status == "failed" and failed.error_code == "console_connection_revoked"
+        with session() as db:
+            assert db.execute((SELECT,))[0].rows == ROWS
         assert api(user, "POST", probe)["ok"]
         assert discover(reader, writer)[reader["id"]] == choice
         if reader_mode != "server":

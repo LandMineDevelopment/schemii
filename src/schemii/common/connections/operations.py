@@ -51,6 +51,7 @@ class TargetPermissions:
     allow_schema_changes: bool = False
     allow_import: bool = False
     role_id: str | None = None
+    lifetime: object = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if any(type(getattr(self, name)) is not bool for name in _GRANT_FIELDS):

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 import secrets
 from threading import Lock
@@ -306,7 +306,7 @@ class SnapshotReads:
                 handle = self._handles.get(key)
                 if handle is None or handle.retired:
                     continue
-                role = handle.scope.permissions if handle.scope else None
+                role = replace(handle.scope.permissions, lifetime=None) if handle.scope else None
                 grant = binding.actor_id, binding.identity.profile_id, role
                 if grant not in previous:
                     signals.extend(self._retire(handle))

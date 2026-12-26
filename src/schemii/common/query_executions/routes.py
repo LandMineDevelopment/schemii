@@ -34,13 +34,6 @@ def _read(request: Request, owner_id: str, execution_id: str):
     )
 
 
-def _problem(error: ConsoleServiceError) -> ApiProblem:
-    return ApiProblem(
-        error.status, error.code, str(error), details=error.details,
-        retryable=error.retryable, limit_event=error.limit_event,
-    )
-
-
 @router.get("/query-executions/{execution_id}", response_model=ConsoleExecution)
 def get_execution(
     execution_id: str, request: Request,
@@ -50,7 +43,7 @@ def get_execution(
     try:
         return _read(request, principal.user_id, execution_id).execution
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error
 
 
 @router.delete("/query-executions/{execution_id}")
@@ -65,7 +58,7 @@ def cancel_execution(
             check_session=worker_session_check(request, principal.user_id),
         )
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error
 
 
 @router.get(
@@ -82,7 +75,7 @@ def get_result_page(
     try:
         return _read(request, principal.user_id, execution_id).page(result_id, cursor, page_size=page_size)
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error
 
 
 @router.delete("/query-executions/{execution_id}/results/{result_id}", status_code=204)
@@ -96,7 +89,7 @@ def close_result(
         receipt = service.get_owned(principal.user_id, execution_id)
         service.close_result(principal.user_id, receipt.workspace_id, execution_id, result_id)
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error
     return Response(status_code=204)
 
 
@@ -109,7 +102,7 @@ def export_result(
     try:
         rows = _read(request, principal.user_id, execution_id).export_csv(result_id)
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error
     return QueryExportStreamingResponse(
         rows, media_type="text/csv; charset=utf-8",
         headers={
@@ -128,4 +121,4 @@ def get_execution_activity(
     try:
         return _read(request, principal.user_id, execution_id).activity()
     except ConsoleServiceError as error:
-        raise _problem(error) from error
+        raise error.as_problem() from error

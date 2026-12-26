@@ -1,12 +1,16 @@
 """Transactional account storage; PostgreSQL is authoritative on every request."""
 from contextlib import contextmanager
 from copy import deepcopy
-from threading import RLock
+from dataclasses import replace
+from threading import Lock, RLock
+from weakref import WeakValueDictionary
 import hashlib
 import json
 import time
 
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id, is_working_id
+from schemii.common.connections.operations import TargetPermissions
+from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.database import MetadataConnectionFactory
 
 PRODUCT_CAPABILITIES = ('schemii:access', 'schemoo:access', 'schemer:access')
@@ -70,6 +74,63 @@ def memory_authoring_grants(roles, product, *, connection_id=None, required=(), 
     return sorted(rows, key=lambda row: (row.get('allow_row_updates') is not True, row['role_id']))
 
 
+def _report_grants(roles, dashboard_id):
+    grants = []
+    for role in roles:
+        for grant in role["dashboards"]:
+            if (grant["dashboard_id"] != dashboard_id
+                    or grant["connection_owner_id"] != SCHEMII_CONNECTION_OWNER_ID):
+                continue
+            source = next((c for c in role["connections"]
+                           if c["connection_id"] == grant["connection_id"]
+                           and c["owner_id"] == grant["connection_owner_id"]
+                           and (not is_file_id(c["connection_id"]) or c.get("allow_analytics") is True)), None)
+            grants.append({
+                **grant, "role_id": role["id"], "has_access": "schemer:access" in role["capabilities"],
+                "connected": source is not None,
+                "source_grant": dict(source, role_id=role["id"]) if source else None,
+            })
+    return grants
+
+
+def _grant_key(permissions, report=None):
+    return permissions if report is None else (
+        permissions, report['owner_id'], report['can_export'], report['can_drill'])
+
+
+def _grants(state, actor, product, key, dashboard_id):
+    user = state['users'].get(actor)
+    if not user or user['disabled']:
+        return set()
+    roles = [role for role in state['roles'].values() if actor in role['user_ids']]
+    if dashboard_id is not None:
+        return {
+            _grant_key(TargetPermissions.from_grant(key, row['source_grant'], report_only=True), row)
+            for row in _report_grants(roles, dashboard_id)
+            if row['connection_id'] == key and row['has_access'] and row['connected']
+        }
+    grants = {TargetPermissions.from_grant(key, row)
+              for row in memory_authoring_grants(roles, product, connection_id=key)}
+    required = set(_authoring_capabilities(product, key, ()))
+    if any(required.issubset(role['capabilities']) for role in roles):
+        grants.add(TargetPermissions())
+    return grants
+
+
+class _GrantHistory:
+    """Only retained evidence and in-flight checks keep this source alive."""
+
+    def __init__(self):
+        self.versions: dict[object, object] = {}
+
+    def advance(self, before, after):
+        # Rotate on gain under the serialized writer, before the grant becomes
+        # visible. A rollback cannot change the identity of any existing grant.
+        versions = {key: value for key, value in self.versions.items() if key in before}
+        versions.update({key: object() for key in after - before})
+        self.versions = versions
+
+
 def _lock_identity(cursor):
     # Account edits, setup, session issuance and revocation must serialize together.
     cursor.execute("SELECT pg_advisory_xact_lock(%s)", (0x53434841555448,))
@@ -79,18 +140,38 @@ class AuthStore:
     def __init__(self, connection_factory=None):
         self.factory = connection_factory
         self.on_grant_change = None
+        self._observed: WeakValueDictionary[tuple[str, str, str, str | None], _GrantHistory] = WeakValueDictionary()
+        self._observed_lock = Lock()
         self.lock = RLock()
         self.state = {"users": {}, "sessions": {}, "roles": {}, "attempts": {}, "audit": []}
         self.user_ids_by_name = {}
         self._role_ids_by_user = None
         self._expiry_after = {"auth_sessions": "", "auth_login_attempts": ""}
 
+    def observe_grants(self, actor, product, key, dashboard_id=None):
+        """Start before resolving authority. Never cache a decision or session."""
+        with self._observed_lock:
+            history = self._observed.setdefault((actor, product, key, dashboard_id), _GrantHistory())
+            versions = history.versions
+
+        def bind(permissions, report=None):
+            grant = _grant_key(permissions, report)
+            version = versions.get(grant)
+            if history.versions.get(grant) is not version:
+                raise ConnectionNotFoundError("Connection access changed")
+            return replace(permissions, lifetime=(history, version, grant))
+
+        return bind
+
     def _grant_change(self, before, after):
-        if self.on_grant_change is None:
-            return None
         if before["roles"] == after["roles"] and before["users"] == after["users"]:
             return None
-        return self.on_grant_change(before, after)
+        with self._observed_lock:
+            observed = list(self._observed.items())
+        for source, history in observed:
+            history.advance(_grants(before, *source), _grants(after, *source))
+        if self.on_grant_change is not None:
+            return self.on_grant_change(before, after)
 
     @contextmanager
     def transaction(self, write=False):
@@ -279,22 +360,7 @@ class AuthStore:
                 session = self.state["sessions"].get(token_hash)
                 if not session or session["user_id"] != actor or session["expires_at"] <= time.time():
                     return None
-            grants = []
-            for _, role in self._memory_roles_for(actor):
-                for grant in role["dashboards"]:
-                    if (grant["dashboard_id"] != dashboard_id
-                            or grant["connection_owner_id"] != SCHEMII_CONNECTION_OWNER_ID):
-                        continue
-                    source = next((c for c in role["connections"]
-                                   if c["connection_id"] == grant["connection_id"]
-                                   and c["owner_id"] == grant["connection_owner_id"]
-                                   and (not is_file_id(c["connection_id"]) or c.get("allow_analytics") is True)), None)
-                    grants.append({
-                        **grant, "role_id": role["id"], "has_access": "schemer:access" in role["capabilities"],
-                        "connected": source is not None,
-                        "source_grant": dict(source, role_id=role["id"]) if source else None,
-                    })
-            return grants
+            return _report_grants((role for _, role in self._memory_roles_for(actor)), dashboard_id)
 
     def query(self, sql, parameters=()):
         if isinstance(self.factory, MetadataConnectionFactory):

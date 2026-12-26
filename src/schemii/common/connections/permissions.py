@@ -161,6 +161,9 @@ class ProductConnectionAccess:
         check_access: Callable[[], None] | None = None, locked: LockedConnection | None = None,
         require_schema: bool = False, outcome: bool = False,
     ) -> Decision:
+        auth = self._connections._auth
+        observe = (auth.store.observe_grants(actor, self.product, key)
+                   if auth is not None and auth.enabled and self.product != "admin" else None)
         if check_access is not None:
             check_access()
         if require_schema and (
@@ -226,6 +229,8 @@ class ProductConnectionAccess:
         binding = TargetBinding(actor, self.product, provider.identity_for(profile))
         if expected is not None:
             expected.require_current(binding)
+        if observe is not None:
+            permissions = observe(permissions)
         if expected_permissions is not None and expected_permissions != permissions:
             raise _missing()
         return Decision(binding, permissions, target, required)

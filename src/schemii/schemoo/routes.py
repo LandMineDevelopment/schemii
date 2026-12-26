@@ -122,8 +122,7 @@ def api_errors():
     except GatewayError as error:
         raise target_api_problem(error) from error
     except ConsoleServiceError as error:
-        raise ApiProblem(error.status, error.code, str(error), details=error.details,
-                         retryable=error.retryable, limit_event=error.limit_event) from error
+        raise error.as_problem() from error
 
 
 @router.get("/catalog")
