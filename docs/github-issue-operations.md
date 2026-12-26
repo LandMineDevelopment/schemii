@@ -57,7 +57,8 @@ The coordinator records the following for each selected issue:
 - Owning task/thread, actual developer and independent reviewer IDs, workspace,
   branch, owned paths/resources and deployment/fixture leases when applicable.
 - Canonical PR URL, base and current head, tested source/tree fingerprints,
-  original receipt locations, commands/scopes and review disposition.
+  original receipt locations, commands, scope, cumulative testing time and
+  review disposition.
 - Passed, failed, blocked and pending layers, unresolved findings, last reported
   state, next action and completed-resource cleanup status.
 
@@ -85,14 +86,12 @@ partial or related delivery. Keep titles and descriptions aligned with the final
 scope. Draft PRs clearly identify missing work. Subagent completion and process
 exit zero are not acceptance.
 
-Inspect `./ci.sh --plan` and the [targeted verification guide](testing-feedback.md).
-Run a quick check and record the changed workflow, result and any gaps on the
-current head. Reuse relevant evidence across handoffs. GitHub Actions is disabled.
+Inspect `./ci.sh --plan` and follow the [targeted verification guide](testing-feedback.md).
+Share the remaining testing time before assigning checks. GitHub Actions is disabled.
 
-Ask in review, “What test code was deleted or parameterized instead of duplicated,
-and did `./ci.sh` stay under 60s and under the 5k-line cap?” Record the measured
-time and automated test line count. Describe the coverage that remains and which
-examples actually ran.
+Ask in review, “How did we keep coverage focused and avoid duplication? Which
+checks or reused results support this change on the current head? How much of
+the PR’s three-minute testing budget did we use, and what remains unverified?”
 
 The independent reviewer inspects actual current-head changes and original
 evidence, reporting inspected evidence separately from executed checks. Reproduce

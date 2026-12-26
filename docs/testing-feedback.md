@@ -1,35 +1,49 @@
 # Checking a change
 
-Use one short check for the behavior you changed. Stop within three minutes.
-If the check needs more time, narrow the example and record what remains unverified.
+Review the diff and existing evidence first. Choose the smallest checks that
+cover the changed behavior and its risks. Reuse results when the relevant
+source and scope still match. Add a regression case only for a gap. Keep
+cases that catch distinct failures. Consolidate duplicates when it improves
+clarity. The test line count is informational.
+
+**Each PR has three minutes of testing in total.** Add the elapsed time of
+all checks across contributors, including parallel runs, failed attempts and
+retries. Share the running total at handoff and check what remains before
+starting another check. Narrow the example to fit or stop and report the gap.
 
 ## During development
 
-Preview the checks with `./ci.sh --plan --base origin/main`. This reads the
-checkout without running checks or writing a receipt. Use `--base REF` to
+Use `./ci.sh --plan --base origin/main` to preview the suites selected by the
+diff. Planning runs no checks and writes no receipt. Use `--base REF` to
 compare with a different branch. The default is `origin/main`.
 
-The plan lists paths that selected each suite in `selection`, including
-untracked files, deleted files and both sides of a rename. Follow `prepare`
-in order for the selected suites.
+For a documentation edit, a focused diff review may suffice. Preview offline
+checks with `./ci.sh --static --plan` and run them with `./ci.sh --static`
+outside any active Artisan lease. No launcher is needed. The static plan and
+receipt show an empty `selection` and list any `omitted_suites`. These suites
+did not run.
 
-When Artisan is selected, run `npm ci` in the current worktree to install
+Run the full selection with `./ci.sh` only when the change warrants it. The
+plan lists triggering paths in `selection`, including untracked files, deleted
+files and both sides of a rename. Follow `prepare` in order for those suites.
+
+For an Artisan run, use `npm ci` in the current worktree to install
 dependencies from its `package-lock.json`. Then run
 `./node_modules/.bin/playwright install chromium` for the matching Chromium
 build. Do this before the first UI run and whenever the lockfile changes.
 
 | Selected suites | How to run |
 | --- | --- |
-| None, including documentation only | Run `./ci.sh` or `npm test` for static checks. |
+| None | `./ci.sh` and `npm test` run only static checks. |
 | Drill only | Run `./ci.sh` with Node.js 20 or later. No package install or app instance is needed. |
 | Adapters, with or without drill | Run `./start.sh --prepare-adapters` to warm missing or stale fixture images, then `./ci.sh`. |
 | Artisan, with or without drill | Run `./start.sh --prepare-artisan --base origin/main`. It prepares a fresh isolated HTTPS instance and runs `./ci.sh` under its lease. |
 | Artisan and adapters, with or without drill | Warm the adapter images first, then run the Artisan command. It checks adapter readiness before preparing the instance. |
 
-Use the same base for planning and execution. Preparation is outside the timed
-gate and may require network access. In a linked checkout without a local
+Use the same base for planning and execution. Preparation precedes the CI
+timer and may require network access. In a linked checkout without a local
 `.venv`, set `SCHEMII_CI_PYTHON` to the project environment's Python executable.
-The gate has a budget of **under 60 seconds**, including teardown. The runner
+Each CI run must finish in **under 60 seconds**, including teardown. The runner
 fails at 55 seconds and the shell guard stops it at 58 seconds. Missing images
 or a missing or stale UI lease fail the selected check. Use the preparation
 commands in the plan to recover.
@@ -74,21 +88,6 @@ syntax. Python application changes also load the app with in-memory metadata.
 - New and changed Python, JS/TS, shell, SQL, HTML and CSS files may have up to
   500 physical lines. A larger file may only stay at or below its length at
   the same path in the Git merge base. Local edits and untracked files count.
-- Keep automated tests **under 5,000 physical lines** across the checkout,
-  including blanks, comments and helpers. 4,999 passes and 5,000 fails.
-  Count test, spec, unit and e2e directories, conventional test/spec filenames,
-  Python's default `unittest` pattern `test*.py`, `dev/*_contract.py` and
-  `scripts/smoke-*.py`. This includes the launcher's `--test-ai-metadata`
-  contract and the tests in `ai/prototype/test/`. Count source under
-  `testing/`, including load, browser verification, fixtures, ownership
-  checks and cleanup helpers.
-
-  Exclude manual QA, database setup, agent and CI infrastructure (including
-  `scripts/ci/test_selection.py`), ignored files and generated data. Named tests
-  still count inside the harness and database directories. The inventory also
-  excludes the benchmark `scripts/console_memory_probe.py`, static analysis
-  in `scripts/check_python_quality.py` and `scripts/check_runtime_parity.py`,
-  and backup and restore commands in `dev/recovery/`.
 
 On success or failure, `.schemii/local-ci/run-*/receipt.json` records the
 revision, dirty flag, comparison base, timings, step outcomes and test inventory
@@ -96,8 +95,8 @@ privately for Insights. For selected suites, check the source fingerprint,
 actual case and view counts, and verified cleanup. Steps after a failure are
 `not_run`. The receipt provides no deployment or release acceptance.
 
-For behavior, keep a disposable example under ignored `.schemii/`. Exercise
-the affected operation and its most important failure or recovery case.
+Keep disposable examples under ignored `.schemii/`. Exercise the affected
+operation and its most important failure or recovery case.
 For example, open a tiny SQLite snapshot and a PostgreSQL workspace and
 check that each shows its own tables. Let the database execute SQL. Compare
 the result the user sees with the expected result.
@@ -135,11 +134,12 @@ Require `failed: false` and `exitCode: 0`. Export each check's log with
 
 ## Before pushing
 
-For a user-facing change, start the app through [the launcher](../README.md)
-and click through the affected workflow in an [isolated QA lane](../testing/harness/README.md).
+For a user-facing change, reuse current workflow evidence where applicable.
+Otherwise, start the app through [the launcher](../README.md) and exercise
+the affected workflow in an [isolated QA lane](../testing/harness/README.md).
 Use an owned fixture. Keep a short record of the revision, action, outcome and
 elapsed time. Report anything you could not exercise. Keep credentials, logs,
-screenshots and data private. Reuse evidence while the relevant code is unchanged.
+screenshots and data private.
 
 The previous automated suite and its CI recipes are available at
 [4a43e4c1](https://github.com/LandMineDevelopment/schemii/tree/4a43e4c17cfeda07a16042fa8450111214e4a821).

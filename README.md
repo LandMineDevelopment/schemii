@@ -305,19 +305,20 @@ select and authenticate an approved provider before sending schema or row contex
 
 ## Development checks
 
-Run `./ci.sh` for a quick check of the current change. Use `./ci.sh --plan` to
-preview the scope or `--base REF` to choose a comparison branch. For Python
-application changes, install the checkout once in a virtual environment.
+Choose checks for the changed behavior within the PR’s shared three-minute
+testing budget. Preview the full selection with `./ci.sh --plan` or use
+`--base REF` to choose a comparison branch. For Python application changes,
+install the checkout once in a virtual environment.
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -c constraints.docker.txt -e '.[dev]'
-./ci.sh
 ```
 
-Use a small temporary example to check the behavior you changed. For UI work,
-use the [manual QA lanes](testing/README.md) and an owned account. See the
-[short verification guide](docs/testing-feedback.md) for scope and timing.
+Use `./ci.sh --static` for offline checks or `./ci.sh` when the full selection
+is warranted. For UI work, use the [manual QA lanes](testing/README.md) and
+an owned account. See the [short verification guide](docs/testing-feedback.md)
+for scope and timing.
 GitHub Actions is disabled.
 
 ## Seeded Docker test deployment

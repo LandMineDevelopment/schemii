@@ -2,7 +2,7 @@
 
 ## Quick developer checks
 
-`./ci.sh` checks changed source offline. See [installation](../README.md#development-checks)
+`./ci.sh --static` checks changed source offline. See [installation](../README.md#development-checks)
 and [targeted verification](../docs/testing-feedback.md). This directory contains
 the manual browser lanes, fixture setup, cleanup and separate load tools.
 
