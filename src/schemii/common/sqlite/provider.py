@@ -61,7 +61,7 @@ def _registration(
         profile_type=policy.profile_type,
         resolved_type=policy.resolved_type,
         profile_version=1,
-        namespace="main",
+        namespace=SQLiteDialect.namespace,
         mode=policy.mode,
         operations=policy.operations,
         identity_for=policy.identity_for,

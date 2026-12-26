@@ -1,4 +1,4 @@
-"""Granted SQLite diagrams. Only the newly inspected source can be saved."""
+"""Granted managed-file diagrams. Only newly inspected sources can be saved."""
 
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends import BackendUnavailableError, TargetOperation
 from schemii.common.backends.budgets import ReadBudget
 from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
-from schemii.common.backends.registry import dialect
+from schemii.common.backends.registry import dialect, file_namespace
 from schemii.common.backends.schema import SchemaModel
-from schemii.common.connections.models import ManagedSnapshotProfile, ManagedWorkingProfile
+from schemii.common.connections.models import ManagedProfile, is_sqlite_id
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.service import ProductConnectionAccess
 
@@ -27,7 +27,9 @@ from .snapshot_models import (
     SnapshotWorkspace,
     SnapshotWorkspaceSummary,
     catalog_evidence,
+    supports_snapshot_design,
     valid_diagram_binding,
+    valid_diagram_catalog,
     valid_snapshot_binding,
 )
 from .store import (
@@ -46,6 +48,9 @@ class SnapshotProfile(ApiModel):
     id: str
     name: str
     revision: Revision
+    backend: str
+    database: str
+    namespace: str
     generation: Generation | None
     mode: Mode
     can_review: bool
@@ -64,6 +69,9 @@ class GrantedDiagram(ApiModel):
     name: str
     connection_id: str
     connection_revision: Revision
+    backend: str
+    database: str
+    namespace: str
     generation: Generation | None
     mode: Mode
     fingerprint: str
@@ -77,11 +85,12 @@ class SnapshotInventory(ApiModel):
 
 
 class DiagramCatalog(ApiModel):
-    """Preserve native object fields, without the private target identity."""
+    """Canvas facts and optional legacy inspector fields, without private evidence."""
 
     version: Literal[1]
-    namespace: Literal["main"]
+    namespace: str
     objects: tuple[dict[str, object], ...]
+    relationships: tuple[dict[str, object], ...]
     warnings: tuple[str, ...]
     fingerprint: str
 
@@ -90,6 +99,7 @@ class SnapshotDiagram(ApiModel):
     workspace: GrantedDiagram
     tables: tuple[SnapshotTablePosition, ...]
     catalog: DiagramCatalog
+    can_design: bool
 
 
 class SnapshotComparison(ApiModel):
@@ -107,6 +117,9 @@ def _summary(saved: SnapshotWorkspaceSummary) -> GrantedDiagram:
         name=saved.name,
         connection_id=identity.profile_id,
         connection_revision=identity.revision,
+        backend=identity.resource.backend,
+        database=str(identity.resource.parts[0]),
+        namespace=file_namespace(identity.resource.backend),
         generation=str(generation) if generation is not None else None,
         mode="read_write" if identity.role == "working" else "read_only",
         fingerprint=saved.fingerprint,
@@ -118,12 +131,66 @@ def _validated_catalog(
     binding: TargetBinding, document: str, fingerprint: str
 ) -> SchemaModel:
     try:
-        catalog = catalog_evidence(binding, document)
+        return catalog_evidence(binding, document, fingerprint)
     except (ValueError, KeyError, TypeError, RecursionError):
         raise WorkspaceStorageUnavailableError("Invalid snapshot catalog") from None
-    if catalog.fingerprint != fingerprint:
-        raise WorkspaceStorageUnavailableError("Invalid snapshot catalog")
-    return catalog
+
+
+def _public_catalog(catalog: SchemaModel) -> DiagramCatalog:
+    """Project only diagram facts. Never forward a generic provider's document."""
+    public = catalog.model_dump(
+        mode="json",
+        by_alias=True,
+        include={
+            "version": True,
+            "namespace": True,
+            "fingerprint": True,
+            "warnings": True,
+            "objects": {
+                "__all__": {
+                    "namespace": True,
+                    "kind": True,
+                    "name": True,
+                    "columns": {
+                        "__all__": {"name", "ordinal", "data_type", "nullable"}
+                    },
+                    "primary_key": {"name", "columns"},
+                    "unique_constraints": {"__all__": {"name", "columns"}},
+                    "warnings": True,
+                }
+            },
+            "relationships": {
+                "__all__": {
+                    "name",
+                    "source_namespace",
+                    "source_table",
+                    "source_columns",
+                    "target_namespace",
+                    "target_table",
+                    "target_columns",
+                }
+            },
+        },
+    )
+    for item, facts in zip(public["objects"], catalog.objects, strict=True):
+        item["browsable"] = facts.browsable is True
+
+    if catalog.identity is not None and is_sqlite_id(catalog.identity.profile_id):
+        # Only the legacy codec has an identity-free native inspector contract.
+        # Add canvas facts in place, preserving unavailable columns as null.
+        codec = dialect(catalog.engine, catalog.version)
+        native = codec.schema_document(catalog)["objects"]
+        if not isinstance(native, list):
+            raise WorkspaceStorageUnavailableError("Invalid snapshot catalog")
+        for item, projected in zip(native, public["objects"], strict=True):
+            if item["columns"] is not None:
+                for column, fields in zip(
+                    item["columns"], projected["columns"], strict=True
+                ):
+                    column.update(fields)
+            item.update(projected, columns=item["columns"])
+        public["objects"] = native
+    return DiagramCatalog.model_validate(public)
 
 
 @dataclass(frozen=True)
@@ -146,7 +213,7 @@ class SnapshotWorkspaceService:
         granted = {
             self.connections.saved_binding(self.actor, profile)
             for profile in profiles
-            if isinstance(profile, (ManagedSnapshotProfile, ManagedWorkingProfile))
+            if isinstance(profile, ManagedProfile)
         }
         return SnapshotInventory(
             enabled=enabled,
@@ -155,13 +222,17 @@ class SnapshotWorkspaceService:
                     id=item.profile.id,
                     name=item.profile.name,
                     revision=item.profile.revision,
+                    backend=item.profile.backend,
+                    database=item.database,
+                    namespace=item.namespace,
                     generation=item.generation,
                     mode=item.mode,
                     can_review=item.can_review,
                 )
                 for item in choices
-                if isinstance(item.profile, (ManagedSnapshotProfile, ManagedWorkingProfile))
+                if isinstance(item.profile, ManagedProfile)
                 and item.mode != "server"
+                and item.namespace
                 and item.available
                 and TargetOperation.INSPECT_CATALOG in item.actions
             ],
@@ -184,12 +255,20 @@ class SnapshotWorkspaceService:
 
     @contextmanager
     def _inspect(
-        self, binding: TargetBinding, budget: ReadBudget, *, review: bool = False
+        self,
+        binding: TargetBinding,
+        namespace: str,
+        budget: ReadBudget,
+        *,
+        review: bool = False,
     ) -> Iterator[SchemaModel]:
         if not valid_diagram_binding(self.actor, binding):
             raise TargetChangedError()
         if review and binding.identity.role != "working":
             raise WorkspaceNotFoundError("Working design was not found")
+        resource = binding.identity.resource
+        if namespace != file_namespace(resource.backend):
+            raise TargetChangedError()
         with self.connections.use_operation(
             self.actor,
             binding.identity.profile_id,
@@ -200,9 +279,16 @@ class SnapshotWorkspaceService:
             deadline=budget.deadline,
             cancel=budget.cancel,
         ) as target:
-            with target.adapter.session("main") as session:
+            binding.require_current(target.binding)
+            if target.operation is not TargetOperation.INSPECT_CATALOG:
+                raise TargetChangedError()
+            with target.adapter.session(namespace) as session:
                 catalog = session.inspect_catalog()
-            if catalog.identity != binding.identity or catalog.namespace != "main":
+            if (
+                not valid_diagram_catalog(binding, catalog, namespace)
+                or catalog.identity != target.adapter.identity
+                or catalog.database != target.adapter.database
+            ):
                 raise TargetChangedError()
             budget.check()
             yield catalog
@@ -214,22 +300,33 @@ class SnapshotWorkspaceService:
         self, saved: SnapshotWorkspaceSummary, budget: ReadBudget
     ) -> Iterator[None]:
         """Fence the workspace revision check with live schema authority."""
-        with self._inspect(saved.binding, budget, review=True) as live:
+        namespace = file_namespace(saved.binding.identity.resource.backend)
+        with self._inspect(saved.binding, namespace, budget, review=True) as live:
             if saved.fingerprint != live.fingerprint:
                 raise WorkingError("working_stale")
             yield
 
     def open(
-        self, connection_id: str, revision: int, generation: int | None, budget: ReadBudget
+        self,
+        connection_id: str,
+        revision: int,
+        generation: int | None,
+        budget: ReadBudget,
     ) -> str:
         budget.check()
-        binding, name = self.connections.workspace_profile(
+        binding, name, namespace = self.connections.workspace_profile(
             self.actor, connection_id
         )
         budget.check()
-        if binding.identity.revision != revision:
+        if (
+            binding.identity.profile_id != connection_id
+            or type(revision) is not int
+            or binding.identity.revision != revision
+        ):
             raise TargetChangedError()
-        if binding.identity.resource.generation != generation:
+        if (
+            generation is not None and type(generation) is not int
+        ) or binding.identity.resource.generation != generation:
             raise SnapshotError("snapshot_stale")
 
         def authorize(current: TargetBinding) -> None:
@@ -238,14 +335,18 @@ class SnapshotWorkspaceService:
             self.authorize(current)
             budget.check()
 
-        with self._inspect(binding, budget) as catalog:
-            source = dialect(catalog.engine, catalog.version).dump_schema(catalog)
+        with self._inspect(binding, namespace, budget) as catalog:
+            try:
+                source = dialect(catalog.engine, catalog.version).dump_schema(catalog)
+            except (ValueError, KeyError, TypeError, RecursionError):
+                raise TargetChangedError() from None
             # Serialize publication with the profile deletion dependency check.
             with self.connections.guard_file_reference(binding, budget):
                 saved = self.store.create_snapshot(
                     self.actor,
                     name=name,
                     binding=binding,
+                    expected_fingerprint=catalog.fingerprint,
                     catalog_json=source,
                     authorize=authorize,
                     check=budget.check,
@@ -293,9 +394,8 @@ class SnapshotWorkspaceService:
         document = SnapshotDiagram(
             workspace=_summary(saved),
             tables=saved.tables,
-            catalog=DiagramCatalog.model_validate(
-                dialect(catalog.engine, catalog.version).schema_document(catalog)
-            ),
+            catalog=_public_catalog(catalog),
+            can_design=supports_snapshot_design(saved.binding),
         ).model_dump_json(by_alias=True)
         self.authorize(saved.binding)
         return document
@@ -319,11 +419,11 @@ class SnapshotWorkspaceService:
 
     def compare(self, workspace_id: str, budget: ReadBudget) -> SnapshotComparison:
         budget.check()
-        saved, _ = self.load_catalog(workspace_id)
+        saved, catalog = self.load_catalog(workspace_id)
         budget.check()
         state: Literal["retired", "unavailable"] = "unavailable"
         try:
-            with self._inspect(saved.binding, budget) as live:
+            with self._inspect(saved.binding, catalog.namespace, budget) as live:
                 return SnapshotComparison(
                     state="current"
                     if saved.fingerprint == live.fingerprint

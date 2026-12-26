@@ -4,25 +4,17 @@ import { DockPane } from "./ui.js";
 import { createTableBrowser } from "./workspace-browser.js";
 import { catalogTableId } from "./workspace-state.js";
 
-// SQLite resolves references case-insensitively for ASCII letters only. Keep
-// the reported spelling and ordering for the inspector and all layout writes.
-function sqliteName(name) {
-  return name.replace(/[A-Z]/g, letter => letter.toLowerCase());
-}
+// Only SchemaModel.tables and SchemaModel.views have persisted positions.
+const tableKinds = new Set(["table", "partitioned_table", "foreign_table"]);
 
-function primaryColumns(object) {
-  return (object.columns || []).filter(column => column.primary_key_position > 0)
-    .sort((a, b) => a.primary_key_position - b.primary_key_position).map(column => column.name);
-}
-
+// The native SQLite inspector also reports CREATE UNIQUE INDEX entries.
+// A partial index or an expression does not prove the listed columns unique.
 function uniqueKeys(object, indexes) {
-  const keys = [];
+  const keys = [...object.uniqueConstraints];
   for (const name of object.indexes || []) {
     const index = indexes.get(name);
-    if (!index?.unique || index.partial || index.origin === "pk") continue;
+    if (index?.origin !== "c" || !index.unique || index.partial) continue;
     const terms = index.terms.filter(term => term.key);
-    // Expression indexes and partial uniqueness do not make the remaining
-    // columns unique. The inspector still shows all terms and the definition.
     if (terms.length && terms.every(term => term.cid >= 0 && term.name !== null)) {
       keys.push({ name, columns: terms.map(term => term.name) });
     }
@@ -31,71 +23,55 @@ function uniqueKeys(object, indexes) {
 }
 
 export function snapshotDiagram(catalog) {
-  const indexes = new Map(catalog.objects.filter(object => object.kind === "index").map(object => [object.name, object.index]));
+  const { namespace } = catalog;
+  const indexes = new Map(catalog.objects.filter(object => object.index).map(object => [object.name, object.index]));
   const tables = [];
   const relations = new Map();
   const objects = catalog.objects.map(object => {
-    const card = object.kind === "table" || object.kind === "view";
+    const { name, kind } = object;
+    const card = tableKinds.has(kind) || kind === "view";
     const columns = object.columns || [];
-    const id = card ? catalogTableId({ namespace: catalog.namespace, name: object.name })
-      : JSON.stringify([object.kind, object.name]);
-    const entry = { id, name: object.name, kind: object.kind, columns, object, card };
+    const id = card ? catalogTableId({ namespace, name }) : JSON.stringify([kind, name]);
+    const entry = { id, name, kind, columns, object, card, relationships: [] };
     if (card) {
-      const primary = primaryColumns(object);
-      const kind = object.virtual ? "Virtual" : object.kind === "view" ? "View" : "Table";
+      const label = object.virtual ? "Virtual" : kind[0].toUpperCase() + kind.slice(1).replaceAll("_", " ");
       const summary = object.columns == null ? "Columns unavailable"
         : `${columns.length} ${columns.length === 1 ? "column" : "columns"}`;
       tables.push({
-        namespace: catalog.namespace, name: object.name, columnSummary: `${kind} · ${summary}`,
+        namespace, name, columnSummary: `${label} · ${summary}`,
         columns: columns.map(column => {
-          const type = column.declared_type || "No declared type";
+          const type = column.dataType || "No declared type";
           return { name: column.name, dataType: type, displayType: type };
         }),
-        primaryKey: primary.length ? { columns: primary } : null,
-        uniqueConstraints: uniqueKeys(object, indexes),
+        primaryKey: object.primaryKey, uniqueConstraints: uniqueKeys(object, indexes),
       });
-      relations.set(sqliteName(object.name), {
-        entry, primary,
-        names: new Map(columns.map(column => [sqliteName(column.name), column.name])),
-      });
+      relations.set(name, { entry, names: new Set(columns.map(column => column.name)), omitted: [] });
     }
     return entry;
   });
   const relationships = [];
-  for (const { entry, names } of relations.values()) {
-    const { object } = entry;
-    const omitted = [];
-    for (const key of object.foreign_keys || []) {
-      const target = relations.get(sqliteName(key.target_table));
-      const sourceColumns = key.source_columns.map(name => names.get(sqliteName(name)));
-      const targetColumns = key.target_columns === null
-        ? target?.primary
-        : key.target_columns.map(name => target?.names.get(sqliteName(name)));
-      // The canvas anchors an unknown endpoint at row zero. Resolve every
-      // component first, including empty quoted names, or leave the key in the inspector.
-      let reason;
-      if (target?.entry.kind !== "table") reason = "The referenced table is unavailable.";
-      else if (sourceColumns.includes(undefined)) reason = "A source column is unavailable.";
-      else if (!targetColumns.length) reason = "The referenced primary key is unavailable.";
-      else if (targetColumns.includes(undefined)) reason = "A referenced column is unavailable.";
-      else if (sourceColumns.length !== targetColumns.length) reason = "The column counts differ.";
-      if (reason) {
-        omitted.push(`Foreign key ${key.id} is not drawn. ${reason}`);
-        continue;
-      }
-      relationships.push({
-        name: `FK ${key.id}`,
-        sourceNamespace: catalog.namespace,
-        sourceTable: object.name,
-        sourceColumns,
-        targetNamespace: catalog.namespace,
-        targetTable: target.entry.name,
-        targetColumns,
-      });
-    }
-    if (omitted.length) entry.object = { ...object, warnings: [...(object.warnings || []), ...omitted] };
+  for (const key of catalog.relationships) {
+    const source = relations.get(key.sourceTable);
+    if (!source || key.sourceNamespace !== namespace || key.targetNamespace !== namespace) continue;
+    const target = relations.get(key.targetTable);
+    const { sourceColumns, targetColumns } = key;
+    const name = key.name || `FK ${source.entry.relationships.length}`;
+    const relation = { ...key, name };
+    source.entry.relationships.push(relation);
+    // An unresolved endpoint would attach to row zero. Keep its details in
+    // the inspector, and draw only complete, ordered pairs of exact names.
+    let reason;
+    if (!tableKinds.has(target?.entry.kind)) reason = "The referenced table is unavailable.";
+    else if (!sourceColumns.length || !sourceColumns.every(column => source.names.has(column))) reason = "A source column is unavailable.";
+    else if (!targetColumns?.length || !targetColumns.every(column => target.names.has(column))) reason = "A referenced column is unavailable.";
+    else if (sourceColumns.length !== targetColumns.length) reason = "The column counts differ.";
+    if (reason) source.omitted.push(`${name} is not drawn. ${reason}`);
+    else relationships.push(relation);
   }
-  return { namespace: catalog.namespace, tables, relationships, objects };
+  for (const { entry, omitted } of relations.values()) {
+    if (omitted.length) entry.object = { ...entry.object, warnings: [...entry.object.warnings, ...omitted] };
+  }
+  return { namespace, tables, relationships, objects };
 }
 
 function section(title, ...children) {
@@ -168,23 +144,18 @@ function indexTermDetail(term) {
 }
 
 export function canBrowseSnapshotTable(object) {
-  return object.kind === "table" && typeof object.name === "string" && object.name.length > 0
-    && !object.name.includes("\0") && !/^(sqlite|pragma)_/i.test(object.name) && object.virtual === false
-    && typeof object.strict === "boolean" && typeof object.without_rowid === "boolean"
-    && Array.isArray(object.indexes) && object.indexes.every(name => typeof name === "string")
-    && Array.isArray(object.columns) && object.columns.length > 0
-    && object.columns.every(column => column?.hidden === 0 && typeof column.name === "string")
-    && Array.isArray(object.warnings) && object.warnings.every(warning => warning === "unresolved_foreign_key");
+  return object.kind === "table" && object.browsable === true;
 }
 
-export function renderSnapshotObject(root, object, browse = null) {
+export function renderSnapshotObject(root, object, browse = null, relationships = []) {
   const { kind, index } = object;
+  const native = object.protected === true;
   const fields = [["Kind", kind]];
-  if (kind === "table") {
+  if (native && kind === "table") {
     fields.push(["Virtual", flag(object.virtual)], ["STRICT", flag(object.strict)], ["WITHOUT ROWID", flag(object.without_rowid)]);
   }
-  if (kind === "index" || kind === "trigger") fields.push(["On", object.table_name]);
-  if (index) {
+  if (native && (kind === "index" || kind === "trigger")) fields.push(["On", object.table_name]);
+  if (native && index) {
     fields.push(["Sequence", index.seq], ["Unique", flag(index.unique)], ["Partial", flag(index.partial)],
       ["Origin", { pk: "Primary key", u: "Unique constraint", c: "CREATE INDEX" }[index.origin]]);
   }
@@ -192,6 +163,21 @@ export function renderSnapshotObject(root, object, browse = null) {
   if (browse) summary.querySelector("header").append(browse);
   replace(root, summary);
   if (object.warnings?.length) root.append(warnings(object.warnings));
+  if (!native) {
+    if (tableKinds.has(kind) || kind === "view") {
+      root.append(collection("Columns", object.columns, column => item(column.name, [
+        ["Position", column.ordinal], ["Type", column.dataType || "No declared type"], ["Nullable", flag(column.nullable)],
+      ])));
+      const keys = object.primaryKey ? [object.primaryKey, ...object.uniqueConstraints] : object.uniqueConstraints;
+      root.append(collection("Keys", keys, key => item(key === object.primaryKey ? "Primary key" : "Unique key", [
+        ["Name", key.name ?? "Unnamed"], ["Columns", identifiers(key.columns)],
+      ])), collection("Foreign keys", relationships, key => item(key.name, [
+        ["From", identifiers(key.sourceColumns)], ["To table", key.targetTable],
+        ["To columns", key.targetColumns && identifiers(key.targetColumns)],
+      ])));
+    }
+    return;
+  }
   const source = element("details", { className: "definition-panel" });
   source.append(element("summary", { text: "Native SQL · read only" }),
     element("pre", { text: object.sql ?? "No SQL definition was recorded." }));
@@ -233,7 +219,7 @@ export function createSnapshotDiagram(onMove, onBrowse) {
       });
       browse = button;
     }
-    renderSnapshotObject(details, entry.object, browse);
+    renderSnapshotObject(details, entry.object, browse, entry.relationships);
     details.scrollTop = 0;
     pane.expand();
   }

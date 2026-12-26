@@ -139,14 +139,17 @@ class ProductConnectionAccess:
 
     def workspace_profile(
         self, actor_id: str, connection_id: str, *, expected: TargetBinding | None = None,
-    ) -> tuple[TargetBinding, str]:
+    ) -> tuple[TargetBinding, str, str]:
         if self.product != "schemii" or not is_file_id(connection_id):
             raise _missing()
         profile = self.get(actor_id, connection_id)
-        binding = self.saved_binding(actor_id, profile)
+        provider = self._connections.backends.saved_registration(profile)
+        if provider.namespace is None:
+            raise _missing()
+        binding = TargetBinding(actor_id, self.product, provider.identity_for(profile))
         if expected is not None:
             expected.require_current(binding)
-        return binding, profile.name
+        return binding, profile.name, provider.namespace
 
     def _decide(
         self, actor: str, key: str, operations: tuple[TargetOperation, ...], *,

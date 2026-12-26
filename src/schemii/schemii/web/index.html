@@ -386,7 +386,7 @@
         <header class="ui-dialog__head">
           <h2 id="workspaces-title">Workspaces</h2>
           <button class="ui-button compact" id="open-working" type="button" data-ui-icon-leading="rows" aria-haspopup="dialog" hidden>Working copies</button>
-          <button class="ui-button compact" id="open-snapshots" type="button" data-ui-icon-leading="database" aria-haspopup="dialog" hidden>SQLite diagrams</button>
+          <button class="ui-button compact" id="open-snapshots" type="button" data-ui-icon-leading="database" aria-haspopup="dialog" hidden>File diagrams</button>
           <button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close workspaces"></button>
         </header>
         <div class="workspace-picker">
@@ -479,7 +479,7 @@
         <header class="ui-dialog__head">
           <button class="ui-icon-button" id="snapshot-back" type="button" data-ui-icon="earlier" aria-label="Back to diagrams" hidden></button>
           <div>
-            <small>SQLite<span id="snapshot-generation"></span></small>
+            <small id="snapshot-generation">Managed files</small>
             <h2 id="snapshot-title">Database diagrams</h2>
           </div>
           <button class="ui-icon-button" id="snapshot-reload" type="button" data-ui-icon="refresh" aria-label="Reload diagrams"></button>
@@ -493,7 +493,7 @@
           <button class="ui-button compact primary" id="snapshot-save" type="button" data-ui-icon-leading="save" hidden>Save layout</button>
         </div>
         <div class="manager-list" id="snapshot-list"></div>
-        <section class="tables-workspace" id="snapshot-diagram" aria-label="Saved SQLite diagram" hidden>
+        <section class="tables-workspace" id="snapshot-diagram" aria-label="Saved database diagram" hidden>
           <aside class="table-browser" id="snapshot-browser" aria-label="Object explorer" hidden>
             <header>
               <h2>Explorer</h2>
@@ -511,7 +511,7 @@
               <span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m10 3 7 7-7 7-7-7Z"/></svg>Unique key</span>
             </footer>
           </aside>
-          <div class="canvas" id="snapshot-canvas" tabindex="0" aria-label="Read-only SQLite schema. Arrow keys pan the diagram or move a focused card.">
+          <div class="canvas" id="snapshot-canvas" tabindex="0" aria-label="Read-only schema. Arrow keys pan the diagram or move a focused card.">
             <div class="canvas-grid" aria-hidden="true"></div>
             <div class="catalog-state" id="snapshot-empty"></div>
             <div class="canvas-stage" id="snapshot-stage">

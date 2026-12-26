@@ -1,4 +1,4 @@
-"""Owner-scoped diagrams for granted SQLite snapshots and working copies."""
+"""Owner-scoped diagrams for granted managed files."""
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -6,7 +6,7 @@ from typing import Annotated, TypeVar
 
 import anyio
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
-from pydantic import Field, model_validator
+from pydantic import model_validator
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
@@ -14,7 +14,9 @@ from schemii.common.auth.service import COOKIE
 from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends.budgets import ReadBudget
 from schemii.common.connections.models import (
-    ManagedSnapshotProfile, ManagedWorkingProfile, is_working_id,
+    ConnectionId,
+    is_file_id,
+    is_working_id,
 )
 from schemii.common.connections.routes import discovery_errors
 from schemii.common.metadata.models import Principal, get_current_principal
@@ -42,12 +44,14 @@ WorkspaceId = Annotated[str, Path(pattern=r"^sw_[0-9a-f]{32}$")]
 
 
 class OpenSnapshot(ApiModel):
-    connection_id: str = Field(strict=True, pattern=r"^(?:sqlite|work)_[0-9a-f]{32}$")
+    connection_id: ConnectionId
     expected_connection_revision: Revision
     generation: Generation | None = None
 
     @model_validator(mode="after")
     def valid_generation(self) -> "OpenSnapshot":
+        if not is_file_id(self.connection_id):
+            raise ValueError("Expected a managed file")
         if (self.generation is None) != is_working_id(self.connection_id) or (
             self.generation is not None and int(self.generation) > 2**63 - 1
         ):
@@ -161,7 +165,7 @@ def list_snapshot_workspaces(
     with _errors():
         backends = request.app.state.services.connections.backends
         return service.inventory(
-            enabled=backends.enabled(ManagedSnapshotProfile) or backends.enabled(ManagedWorkingProfile),
+            enabled=backends.file_inspection_enabled(),
             saved_only=saved_only,
         )
 

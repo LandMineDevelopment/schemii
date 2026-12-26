@@ -87,11 +87,11 @@ export function createSnapshotSession(api, render, download) {
 
   const design = createSnapshotDesign({
     api, state: () => state, update, run, denied, download,
-    validReload: (view, saved) => validDiagram(view) && matchesDiagram(view.workspace, saved),
+    validReload: (view, saved) => validDiagram(view) && view.canDesign && matchesDiagram(view.workspace, saved),
   });
 
   function openDesign() {
-    if (!state.view || state.designOpen || state.busy || state.blocked) return;
+    if (state.view?.canDesign !== true || state.designOpen || state.busy || state.blocked) return;
     update({ designOpen: true, notice: "" });
     if (!state.design) return design.load();
   }
@@ -176,7 +176,7 @@ export function createSnapshotSession(api, render, download) {
     return run("save", options => api.saveLayout(view.workspace.id, body, options), result => {
       if (!validDiagram(result) || !matchesDiagram(result.workspace, view.workspace)) return denied();
       if (result.workspace.revision !== view.workspace.revision + 1) return update({ conflict: true });
-      update({ view: { ...view, workspace: result.workspace, tables: result.tables }, dirty: false, notice: "Layout saved." });
+      update({ view: { ...result, catalog: view.catalog }, dirty: false, notice: "Layout saved." });
     });
   }
 
@@ -217,16 +217,22 @@ export function snapshotStatus(state) {
   if (state.blocked || (!state.view && state.notice)) return state.notice;
   if (!state.view && !state.profiles.length && !state.workspaces.length) return "No diagrams available.";
   if (!state.view) return state.profiles.length
-    ? "Open a saved diagram or inspect a profile to start a personal design."
+    ? "Open a saved diagram or inspect a profile to save its schema."
     : "No live profiles available. You can still open saved diagrams.";
   const warnings = state.view.catalog.warnings?.length;
   const status = comparisonLabels.get(state.comparison) || (!state.live
     ? comparisonLabels.get("unavailable") : "Saved diagram · Current schema not checked.");
   return [
     state.notice, status, warnings ? `${warnings} coverage ${warnings === 1 ? "warning" : "warnings"} in details.` : "",
-    state.conflict ? "Workspace changed or save unconfirmed. Reopen the diagram or reload in Design." : "",
+    state.conflict && (state.view.canDesign ? "Workspace changed or save unconfirmed. Reopen the diagram or reload in Design."
+      : "Workspace changed or save unconfirmed. Reopen the diagram to check your layout."),
     state.dirty ? "Unsaved layout." : "",
   ].filter(Boolean).join(" ");
+}
+
+function sourceCaption({ backend, mode, generation }) {
+  const engine = backend === "sqlite" ? "SQLite" : backend;
+  return mode === "read_write" ? `${engine} · Working copy` : `${engine} · Snapshot · Generation ${generation}`;
 }
 
 function renderList(list, state, session, askConfirmation) {
@@ -242,7 +248,7 @@ function renderList(list, state, session, askConfirmation) {
       const copy = element("div");
       const actions = element("div", { className: "manager-actions ui-action-group end wrap" });
       const title = revoked ? "Access revoked" : display(entry);
-      const mode = entry.mode === "read_write" ? "Working copy" : `Snapshot · Generation ${entry.generation}`;
+      const mode = revoked ? "" : sourceCaption(entry);
       copy.append(element("strong", { text: title }), element("small", {
         text: revoked ? `Saved diagram · ${entry.id}`
           : [mode, saved ? formatTimestamp(entry.updatedAt) : entry.namespace,
@@ -332,8 +338,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
     entry.hidden = session.ended || (!dialog.open && !available && !state.notice);
     dialog.classList.toggle("has-diagram", Boolean(view));
     get("title").textContent = visible ? view.workspace.name : "Database diagrams";
-    get("generation").textContent = !visible ? "" : view.workspace.mode === "read_write"
-      ? " · Working copy" : ` · Snapshot · Generation ${view.workspace.generation}`;
+    get("generation").textContent = visible ? sourceCaption(view.workspace) : "Managed files";
     get("status").textContent = snapshotStatus(state);
     get("reload").hidden = Boolean(view && state.live) && !blocked;
     get("reload").disabled = Boolean(busy);
@@ -342,7 +347,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
     get("back").setAttribute("aria-label", get("back").title);
     get("back").disabled = get("close").disabled = busy === "save" || busy === "designSave" || busy === "remove";
     get("toolbar").hidden = data || designing;
-    get("open-design").hidden = !visible || data || state.designOpen;
+    get("open-design").hidden = !visible || !view.canDesign || data || state.designOpen;
     get("open-design").disabled = Boolean(busy);
     get("design-label").textContent = drafts ? "Design draft" : "Design";
     query.hidden = !visible || (!live && !reads.hasDraft);
@@ -401,7 +406,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
     const draft = new Intl.ListFormat("en").format(parts);
     confirmSnapshot({
       title: `Discard unsaved ${draft}?`,
-      message: [layout && "Your unsaved card positions will be lost.", reads.hasDraft && "Your SQLite query will be cleared.",
+      message: [layout && "Your unsaved card positions will be lost.", reads.hasDraft && "Your query will be cleared.",
         definitions && "Your unsaved definitions will be lost.", "Saved work stays intact."].filter(Boolean).join(" "),
       label: `Discard ${draft}`, cancelLabel: "Keep editing", callback: action,
     });

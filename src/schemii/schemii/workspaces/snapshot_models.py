@@ -1,4 +1,4 @@
-"""Private saved SQLite documents and the only client-editable presentation state."""
+"""Private saved file catalogs and the only client-editable presentation state."""
 
 from __future__ import annotations
 
@@ -13,10 +13,11 @@ from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_vali
 
 from schemii.common.api.models import ApiModel
 from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.design import DesignDialect
 from schemii.common.backends.files import SnapshotReadError
-from schemii.common.backends.registry import dialect
+from schemii.common.backends.registry import dialect, file_namespace, managed_file_versions
 from schemii.common.backends.schema import SchemaModel
-from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_sqlite_id
 from schemii.common.connections.operations import TargetBinding
 
 from .models import Coordinate
@@ -26,44 +27,67 @@ from .models import Coordinate
 # This check must raise on denial and never substitute a newer live binding.
 SnapshotAuthorizer = Callable[[TargetBinding], None]
 _MAX_LAYOUT_BYTES = 4 * 1024 * 1024
+_MAX_CATALOG_BYTES = 16 * 1024 * 1024
 
 
 def valid_diagram_binding(owner_id: str, binding: TargetBinding) -> bool:
     identity = binding.identity
     resource = identity.resource
-    return (
-        bool(owner_id)
-        and binding.actor_id == owner_id
-        and binding.product == "schemii"
-        and identity.owner_id == SCHEMII_CONNECTION_OWNER_ID
-        and isinstance(identity.profile_id, str)
-        and type(identity.revision) is int
-        and 1 <= identity.revision <= 2**31 - 1
-        and resource.backend == "sqlite"
-        and isinstance(resource.parts, tuple)
-        and len(resource.parts) == 1
-        and isinstance(resource.parts[0], str)
-        and (
-            (
-                identity.role == "read_only"
-                and re.fullmatch(r"sqlite_[0-9a-f]{32}", identity.profile_id) is not None
-                and re.fullmatch(r"snapshot_[0-9a-f]{32}", resource.parts[0]) is not None
-                and type(resource.generation) is int
-                and 1 <= resource.generation <= 2**63 - 1
-            )
-            or (
-                identity.role == "working"
-                and re.fullmatch(r"work_[0-9a-f]{32}", identity.profile_id) is not None
-                and re.fullmatch(r"writable_[0-9a-f]{32}", resource.parts[0]) is not None
-                and resource.generation is None
-            )
+    if (
+        not owner_id
+        or binding.actor_id != owner_id
+        or binding.product != "schemii"
+        or identity.owner_id != SCHEMII_CONNECTION_OWNER_ID
+        or type(identity.profile_id) is not str
+        or type(identity.revision) is not int
+        or not 1 <= identity.revision <= 2**31 - 1
+        or type(resource.backend) is not str
+        or type(resource.parts) is not tuple
+        or len(resource.parts) != 1
+        or type(resource.parts[0]) is not str
+    ):
+        return False
+    if identity.role == "working":
+        return (
+            resource.backend == "sqlite"
+            and re.fullmatch(r"work_[0-9a-f]{32}", identity.profile_id) is not None
+            and re.fullmatch(r"writable_[0-9a-f]{32}", resource.parts[0]) is not None
+            and resource.generation is None
         )
+    if (
+        identity.role != "read_only"
+        or type(resource.generation) is not int
+        or not 1 <= resource.generation <= 2**63 - 1
+    ):
+        return False
+    if resource.backend == "sqlite":
+        return (
+            re.fullmatch(r"sqlite_[0-9a-f]{32}", identity.profile_id) is not None
+            and re.fullmatch(r"snapshot_[0-9a-f]{32}", resource.parts[0]) is not None
+        )
+    return (
+        resource.backend != "postgresql"
+        and re.fullmatch(r"file_[0-9a-f]{32}", identity.profile_id) is not None
+        and re.fullmatch(r"resource_[0-9a-f]{32}", resource.parts[0]) is not None
+        and (resource.backend, 1) in managed_file_versions()
     )
 
 
 def valid_snapshot_binding(owner_id: str, binding: TargetBinding) -> bool:
     """The snapshot console accepts immutable generations only."""
     return binding.identity.role == "read_only" and valid_diagram_binding(owner_id, binding)
+
+
+def supports_snapshot_design(binding: TargetBinding) -> bool:
+    """Only the two legacy shapes have a persisted definition format (0051)."""
+    if not is_sqlite_id(binding.identity.profile_id) or not valid_diagram_binding(
+        binding.actor_id, binding
+    ):
+        return False
+    try:
+        return isinstance(dialect(binding.identity.resource.backend, 1), DesignDialect)
+    except BackendUnavailableError:
+        return False
 
 
 def _schema_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -78,32 +102,83 @@ def _schema_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def catalog_evidence(binding: TargetBinding, catalog_json: str) -> SchemaModel:
-    """Bind the saved envelope before the offline codec verifies its contents."""
-    if not isinstance(catalog_json, str) or len(catalog_json.encode()) > 16 * 1024 * 1024:
+def _invalid_constant(value: str) -> None:
+    raise ValueError("Invalid JSON number")
+
+
+def valid_diagram_catalog(
+    binding: TargetBinding, catalog: SchemaModel, namespace: str,
+) -> bool:
+    """Check live and decoded schema facts before indexing them by exact names."""
+    resource = binding.identity.resource
+    if (
+        not isinstance(catalog, SchemaModel)
+        or catalog.identity != binding.identity
+        or catalog.engine != resource.backend
+        or type(catalog.version) is not int
+        or catalog.version != 1
+        or catalog.database != resource.parts[0]
+        or catalog.namespace != namespace
+        or type(catalog.fingerprint) is not str
+        or not re.fullmatch(r"[0-9a-f]{64}", catalog.fingerprint)
+        or any(item.namespace != namespace for item in catalog.objects)
+        or any(
+            link.source_namespace != namespace or link.target_namespace != namespace
+            for link in catalog.relationships
+        )
+    ):
+        return False
+    relations = (*catalog.tables, *catalog.views)
+    return len({item.name for item in relations}) == len(relations)
+
+
+def catalog_evidence(
+    binding: TargetBinding, catalog_json: str, expected_fingerprint: str,
+) -> SchemaModel:
+    """Bind the envelope to the inspection or saved index, then verify with its codec."""
+    if (
+        type(catalog_json) is not str
+        or len(catalog_json) > _MAX_CATALOG_BYTES
+        or len(catalog_json.encode()) > _MAX_CATALOG_BYTES
+    ):
         raise ValueError("Invalid snapshot document size")
-    document = json.loads(catalog_json, object_pairs_hook=_schema_fields)
+    document = json.loads(
+        catalog_json, object_pairs_hook=_schema_fields, parse_constant=_invalid_constant
+    )
     if (
         not isinstance(document, dict)
         or document.keys()
         != {"version", "identity", "namespace", "objects", "warnings", "fingerprint"}
-        or document["namespace"] != "main"
+        or type(document["version"]) is not int
+        or document["version"] != 1
+        or document["fingerprint"] != expected_fingerprint
+        or not isinstance(document["objects"], list)
+        or not all(isinstance(item, dict) for item in document["objects"])
+        or not isinstance(document["warnings"], list)
+        or not all(isinstance(item, str) for item in document["warnings"])
         or json.dumps(document["identity"], sort_keys=True)
         != json.dumps(asdict(binding.identity), sort_keys=True)
     ):
         raise ValueError("Invalid snapshot document binding")
     try:
-        codec = dialect(binding.identity.resource.backend, document["version"])
+        engine = binding.identity.resource.backend
+        namespace = file_namespace(engine, 1)
+        if document["namespace"] != namespace:
+            raise ValueError("Invalid snapshot namespace")
+        codec = dialect(engine, document["version"])
         catalog = codec.load_schema(catalog_json)
     except (BackendUnavailableError, SnapshotReadError):
         raise ValueError("Invalid snapshot document") from None
-    if catalog.identity != binding.identity or catalog.fingerprint != document["fingerprint"]:
+    if (
+        not valid_diagram_catalog(binding, catalog, namespace)
+        or catalog.fingerprint != document["fingerprint"]
+    ):
         raise ValueError("Invalid snapshot catalog evidence")
     return catalog
 
 
 class SnapshotTablePosition(ApiModel):
-    """SQLite names are exact, single identifiers, including dots and whitespace."""
+    """Names are exact, single identifiers, including dots and whitespace."""
 
     model_config = ConfigDict(frozen=True, revalidate_instances="always")
 
@@ -115,7 +190,7 @@ class SnapshotTablePosition(ApiModel):
     @classmethod
     def exact_name(cls, name: str) -> str:
         if "\x00" in name:
-            raise ValueError("Invalid SQLite object name")
+            raise ValueError("Invalid diagram object name")
         return name
 
 

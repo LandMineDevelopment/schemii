@@ -1,4 +1,4 @@
-"""Provisioner-only lifecycle for managed PostgreSQL logins and SQLite profiles."""
+"""Provisioner-only lifecycle for managed PostgreSQL logins and file profiles."""
 
 from typing import Literal
 
@@ -8,6 +8,8 @@ from pydantic import Field, model_validator
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
 from schemii.common.connections.models import (
+    ManagedFileProfile,
+    ManagedFileReference,
     ManagedSnapshotProfile,
     ManagedWorkingProfile,
     Password,
@@ -56,6 +58,16 @@ class SnapshotRegistration(ApiModel):
         # return a client-supplied location, even when it was used as a key.
         if isinstance(data, dict) and data.keys() - {"snapshotId", "snapshot_id", "generation"}:
             raise ValueError("Only a snapshot ID and generation are accepted")
+        return data
+
+
+class ManagedFileRegistration(ManagedFileReference):
+    @model_validator(mode="before")
+    @classmethod
+    def only_reference_fields(cls, data):
+        fields = {"backend", "profileVersion", "profile_version", "resourceId", "resource_id", "generation"}
+        if isinstance(data, dict) and data.keys() - fields:
+            raise ValueError("Only a registered file reference is accepted")
         return data
 
 
@@ -215,18 +227,22 @@ def managed_snapshots(
 
 
 @router.post(
-    "/schemii-snapshots", response_model=ManagedSnapshotProfile, status_code=status.HTTP_201_CREATED,
+    "/schemii-snapshots", response_model=ManagedSnapshotProfile | ManagedFileProfile,
+    status_code=status.HTTP_201_CREATED,
 )
 def register_snapshot(
-    body: SnapshotRegistration, request: Request, actor: str = Depends(admin),
+    body: SnapshotRegistration | ManagedFileRegistration, request: Request, actor: str = Depends(admin),
     budget: SnapshotRequestBudget = None,
 ):
     """Register a whole, read-only dataset using the operator's label."""
     with discovery_errors():
+        connections = _connections(request)
+        if isinstance(body, ManagedFileRegistration):
+            service, resource = connections.managed_files(body.backend), body.resource_id
+        else:
+            service, resource = connections.snapshots, body.snapshot_id
         try:
-            profile = _connections(request).snapshots.register(
-                actor, body.snapshot_id, body.generation, **budget_options(budget),
-            )
+            profile = service.register(actor, resource, body.generation, **budget_options(budget))
         except ConnectionLimitError as error:
             raise ApiProblem(409, "connection_limit_reached", "The managed connection limit has been reached") from error
     _audit(request, actor, "schemii_snapshot.create", profile.id)
@@ -242,10 +258,13 @@ def delete_snapshot(
 ):
     """Remove only the saved reference after its grants have been revoked."""
     with discovery_errors():
+        connections = _connections(request)
+        service = connections.snapshots
+        if connection_id.startswith("file_"):
+            profile = connections.for_product("admin").get(actor, connection_id)
+            service = connections.managed_files(profile.backend)
         try:
-            _connections(request).snapshots.delete(
-                actor, connection_id, expected_revision, **budget_options(budget),
-            )
+            service.delete(actor, connection_id, expected_revision, **budget_options(budget))
         except ConnectionConflictError as error:
             raise ApiProblem(
                 409, "connection_conflict", "The snapshot profile changed in another request",
