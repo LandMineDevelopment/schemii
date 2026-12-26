@@ -372,6 +372,7 @@ services:
       - ./dev/postgres:/fixture:ro
       - "${SCHEMII_METADATA_APP_PASSWORD_SECRET_FILE:-./.schemii/secrets/metadata_app_password}:/run/secrets/metadata_app_password:ro"
       - "${SCHEMII_METADATA_ENCRYPTION_KEY_SECRET_FILE:-./.schemii/secrets/metadata_encryption_key}:/run/secrets/metadata_encryption_key:ro"
+      - "${SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE:-./.schemii/secrets/account_setup_token}:/run/secrets/account_setup_token:ro"
       - "${SCHEMII_DEMO_TARGET_PASSWORD_SECRET_FILE:-./.schemii/secrets/demo_target_password}:/run/secrets/demo_target_password:ro"
     group_add:
       - "${SCHEMII_SECRET_READER_GID:-10001}"
