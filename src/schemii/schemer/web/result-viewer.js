@@ -78,15 +78,18 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     detailStatus.textContent = '';
     detailPane.hidden = true;
   }
+  function mustCloseDetails() {
+    return detailCache && (!detailCache.reusable || detailCache.loading || detailCache.disposed);
+  }
   function returnToChart(close = false) {
-    if (close || detailCache?.loading || detailCache?.disposed) closeDetails();
+    if (close || mustCloseDetails()) closeDetails();
     pane('chart');
     (chartBody.querySelector('[aria-pressed=true]') || chartTitle).focus();
   }
   function onVisibilityChange() {
     if (document.hidden) {
       exportRequest?.abort();
-      if (detailCache?.loading || detailCache?.disposed) returnToChart(true);
+      if (mustCloseDetails()) returnToChart(true);
     }
   }
   document.addEventListener('visibilitychange', onVisibilityChange);
@@ -94,7 +97,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   detailTitle.onclick = () => pane('details');
   function showDetails(selected, refresh = false) {
     if (Date.now() < retryAt()) return;
-    if (!refresh && detailCache?.complete && !detailCache.disposed
+    if (!refresh && detailCache?.complete && !mustCloseDetails()
       && JSON.stringify(currentSelection) === JSON.stringify(selected)) {
       pane('details'); detailTitle.focus();
       return;

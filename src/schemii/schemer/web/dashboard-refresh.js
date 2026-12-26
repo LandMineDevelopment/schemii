@@ -44,3 +44,30 @@ export function sameQuery(previous, next) {
   const query = ({ title, kind, ...fields }) => [kind === 'detail', fields];
   return JSON.stringify(query(previous)) === JSON.stringify(query(next));
 }
+
+export function sourceChanged() {
+  return Object.assign(new Error('Report access or its data source changed. Reload to continue.'), { code: 'report_source_mismatch' });
+}
+
+// Only authors receive a catalog. Viewers compare the opaque binding of
+// their report, including the live column projection and selected role.
+export function verifyReportContext({ dashboard, model, catalog, permissions }, context, revision = dashboard.revision) {
+  const next = context?.dashboard, source = context?.model;
+  if (!next || next.id !== dashboard.id || next.ownerId !== dashboard.ownerId || next.revision !== revision
+    || next.modelId !== dashboard.modelId || next.modelRevision !== dashboard.modelRevision
+    || !source || source.id !== model.id || source.revision !== model.revision
+    || !Array.isArray(source.definition?.scopes)
+    || JSON.stringify(source.definition.scopes) !== JSON.stringify(model.definition.scopes)
+    || ['edit', 'export', 'drill'].some(key => typeof permissions[key] !== 'boolean'
+      || context.permissions?.[key] !== permissions[key])) throw sourceChanged();
+  if (!permissions.edit) {
+    if (typeof model.bindingKey !== 'string' || !/^[0-9a-f]{64}$/.test(model.bindingKey)
+      || source.bindingKey !== model.bindingKey) throw sourceChanged();
+    return;
+  }
+  const live = context.catalog;
+  if (source.connectionId !== model.connectionId || !live?.connectionId
+    || !Number.isInteger(live.connectionRevision) || !Array.isArray(live.tables)
+    || ['connectionId', 'connectionRevision', 'database', 'namespace', 'fingerprint'].some(key => live[key] !== catalog[key])
+    || JSON.stringify(live.tables) !== JSON.stringify(catalog.tables)) throw sourceChanged();
+}

@@ -1,12 +1,13 @@
 """Read-only projections for shared dashboards. Execution uses the original saved documents."""
 
 from contextlib import contextmanager
+from dataclasses import asdict
 import hmac
 import json
 import secrets
 
 from schemii.common.api.errors import ApiProblem
-from schemii.schemoo.catalog import source_issues
+from schemii.schemoo.catalog import source_issues, source_token
 from schemii.schemoo.routes import api_errors
 from schemii.schemoo.service import document, load_model, model_catalog
 from .tile_queries import DashboardPlanning
@@ -72,6 +73,24 @@ def viewer_scopes(model, dashboard, catalog):
     ]
 
 
+def _opaque_key(binding):
+    return hmac.digest(
+        _BINDING_KEY, json.dumps(binding, sort_keys=True).encode(), "sha256"
+    ).hex()
+
+
+def viewer_binding_key(access, model, catalog):
+    """Compare authorized report snapshots without exposing either connection."""
+    return _opaque_key([
+        access.grant,
+        asdict(access.source),
+        access.dashboard.revision,
+        model.id,
+        model.revision,
+        source_token(access.binding, model.namespace, catalog.document),
+    ])
+
+
 def _binding_key(model, scope):
     # Include alias targets as well as the saved conditions and domain definitions.
     # A keyed digest prevents testing guesses about hidden literal values offline.
@@ -93,9 +112,7 @@ def _binding_key(model, scope):
         sources,
         document(scope),
     ]
-    return hmac.digest(
-        _BINDING_KEY, json.dumps(binding, sort_keys=True).encode(), "sha256"
-    ).hex()
+    return _opaque_key(binding)
 
 
 def _option(scope, selection):

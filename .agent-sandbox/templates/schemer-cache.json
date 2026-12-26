@@ -1,3 +1,15 @@
 {
-  "paths": ["package.json", "src/schemii/schemer/web/result-cache.js"]
+  "paths": [
+    "package.json",
+    "testing/schemer-drill.test.js",
+    "src/schemii/common/web/assets/csv.js",
+    "src/schemii/schemer/web/dashboard-refresh.js",
+    "src/schemii/schemer/web/dashboard-state.js",
+    "src/schemii/schemer/web/dashboard-streams.js",
+    "src/schemii/schemer/web/report-state.js",
+    "src/schemii/schemer/web/result-cache.js",
+    "src/schemii/schemer/web/time-analysis.js",
+    "src/schemii/schemoo/web/model-columns.js",
+    "src/schemii/schemoo/web/model-state.js"
+  ]
 }

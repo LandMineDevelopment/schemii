@@ -34,12 +34,10 @@ mkdir -pm 700 "$state"
 [[ $(stat -c %u:%a "$state") == "$UID:700" ]] || fail "unsafe fixture state"
 exec 7<"$state"
 flock -n 7 || fail "adapter fixtures already in use"
-fixture=(--rm --pull never --restart=no --read-only --init --log-driver none --tmpfs /tmp:size=16m,mode=1777
-         --cap-drop ALL --security-opt no-new-privileges --no-healthcheck)
 
 # A stale receipt survives supervisor or host loss. Never retire by name alone.
 retire() {
-  local receipt=$1 root=${1%.owner} id role label probe
+  local receipt=$1 root=${1%.owner} id role label
   local token=${root##*/}
   [[ $token =~ ^[a-f0-9]{32}$ && -f $receipt && ! -L $receipt && -O $receipt &&
      -d $root && ! -L $root && -O $root && $(stat -c %d:%i:%W "$root") == "$(<"$receipt")" ]] ||
@@ -54,14 +52,7 @@ retire() {
       [[ -z $id ]] || fail "cannot stop fixture $role, retained $receipt"
     fi
   done
-  # A killed writable probe can leave an unreadable UID 10001 temporary directory.
-  for probe in "$root"/.schemii/sqlite-writable/canonical/active/writable_*/tmp*; do
-    [[ -d $probe ]] || continue
-    [[ $(realpath -e "$probe") == "$probe" && $(stat -c %u "$probe") == 10001 ]] || fail "unknown probe"
-    timeout -k 1 3 docker run "${fixture[@]}" --network none --user 10001:10001 --label "$label=runner" \
-      --group-add "$(stat -c %g "$probe")" --mount "type=bind,src=${probe%/*},dst=/probe" \
-      "$runner" rm -rf -- "/probe/${probe##*/}"
-  done
+  retire_probes "$root/.schemii/sqlite-writable/canonical/active" "$runner" "$label=runner"
   id=$(timeout -k 1 2 docker ps -aq --filter "label=$label")
   [[ -z $id ]] || fail "fixture still attached, retained $receipt"
   find "$root" -xdev -type d -uid "$UID" -exec chmod u+w '{}' +

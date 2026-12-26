@@ -41,7 +41,7 @@ from schemii.schemoo.models import Contract, ScopeSelection
 from schemii.common.api.errors import ApiProblem
 from .dashboard_routes import dashboard_errors, report_planning
 from .viewer import (check_viewer_parameter, parameter_lookup_errors, project_viewer_dashboard,
-                     viewer_control, viewer_planning, viewer_scopes)
+                     viewer_binding_key, viewer_control, viewer_planning, viewer_scopes)
 from .streaming import viewer_plan
 from .tile_queries import DashboardPlanning, tile_plan
 from .access import prepare_dashboard, owned_report_services
@@ -207,6 +207,7 @@ def dashboard_context(dashboard_id: str, request: Request,
             permissions["export"] = services.report_access.supports_export
         else:
             source = model.model_dump(include={"id", "name", "database", "namespace", "revision"})
+            source["bindingKey"] = viewer_binding_key(services.report_access, model, catalog)
             if include_dashboard:
                 dashboard, scopes = project_viewer_dashboard(model, dashboard, catalog)
             else:
