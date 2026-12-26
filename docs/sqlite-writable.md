@@ -4,8 +4,15 @@ Use this opt-in storage when you need a private working copy that can retain
 changes across restarts. The application image checks the mount and its ability
 to roll back a transaction. Provisioning creates no profile or grant.
 [Register a profile and share it](#browse-and-edit-records) to let someone
-browse the copy or correct a record. For diagrams and read-only queries, use
+browse the copy or correct a record. Schemii also supports linked diagrams
+and review of proposed schema changes. Applying schema changes and importing
+data are unavailable. For read-only SQL queries in Schemii, use
 [managed snapshots](sqlite-snapshots.md).
+
+With **Analytics** and the corresponding app permissions, authors can build
+Schemoo models and Schemer dashboards on a working copy. AI tools in those
+apps require separate authorization and are limited to permitted discovery
+and analysis. The Schemii assistant cannot access working copies.
 
 ## Prepare a copy
 

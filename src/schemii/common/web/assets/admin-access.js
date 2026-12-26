@@ -25,8 +25,8 @@ export function wrappingChoice(caption, select) {
   select.addEventListener('change', sync);
   return { node: label(caption, el('span', { className: 'admin-choice' }, [select, value])), sync };
 }
-export const fileHelp = 'App tools allow direct access to the whole file. For dashboard viewing only, check Analytics and select the dashboard. Leave App tools off.';
-const fileAvailability = 'File analytics, AI, schema changes and imports can be granted but are not available yet.';
+export const fileHelp = 'App tools allow direct access to the whole file. To share only a dashboard, enable Schemer viewing and Analytics, select the dashboard and leave App tools and AI off.';
+const fileAvailability = 'Change schema allows review only. Applying schema changes and importing data are unavailable.';
 const dashboardKey = (owner, id) => JSON.stringify([owner, id]);
 
 function profileGrant(id, source, saved, preselected, onChange) {
