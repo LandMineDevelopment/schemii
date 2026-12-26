@@ -42,6 +42,14 @@ class TargetChangedError(ConnectionNotFoundError):
 
 
 @dataclass(frozen=True, slots=True)
+class GrantLifetime:
+    """Retain the observed source and the end signal for one exact grant."""
+
+    source: object
+    ended: Event
+
+
+@dataclass(frozen=True, slots=True)
 class TargetPermissions:
     """One operation's role evidence. Keep it out of persisted target hashes."""
 
@@ -51,7 +59,13 @@ class TargetPermissions:
     allow_schema_changes: bool = False
     allow_import: bool = False
     role_id: str | None = None
-    lifetime: object = field(default=None, repr=False)
+    lifetime: GrantLifetime | TargetPermissions | None = field(default=None, repr=False)
+
+    @property
+    def revoked(self) -> bool:
+        if isinstance(self.lifetime, TargetPermissions):
+            return self.lifetime.revoked
+        return self.lifetime is not None and self.lifetime.ended.is_set()
 
     def __post_init__(self) -> None:
         if any(type(getattr(self, name)) is not bool for name in _GRANT_FIELDS):

@@ -743,8 +743,10 @@ class ConsoleService:
                     check_retained_sources(self._connections, scope.binding, scope.approved_sources)
             if check_session is not None:
                 check_session()
-            # A peer can observe revocation while these metadata reads block.
-            return self._reads.scope(record.execution.id)
+            # A grant can end while contributor or session checks block.
+            scope = self._reads.scope(record.execution.id)
+            scope.check_grant()
+            return scope
         except (ConsoleServiceError, ApiProblem):
             self._reads.retire(record.owner_id, record.execution.workspace_id, record.execution.id,
                                        invalidate=True)
