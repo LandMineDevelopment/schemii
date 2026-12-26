@@ -101,8 +101,12 @@ CREATE ROLE writer LOGIN PASSWORD '$writer';
 CREATE ROLE reader LOGIN PASSWORD '$reader';
 ALTER SCHEMA public OWNER TO writer;
 CREATE TABLE secrets(id INTEGER);
+CREATE SCHEMA bookstore AUTHORIZATION writer;
 SET ROLE writer;
 $seed
+CREATE TABLE bookstore.orders(id INTEGER PRIMARY KEY);
+CREATE TABLE bookstore.books(id INTEGER PRIMARY KEY);
+CREATE TABLE bookstore.customers(id INTEGER PRIMARY KEY);
 GRANT SELECT ON notes TO reader;
 SQL
   then fail "PostgreSQL fixture failed to initialize or authenticate"; fi
@@ -117,6 +121,8 @@ SQL
     --mount "type=bind,src=$SCHEMII_WRITABLE_DIRECTORY,dst=/run/schemii/writable" \
     --mount "type=bind,src=$root/logins,dst=/run/logins,readonly" \
     --mount "type=bind,src=$ROOT_DIR/src,dst=/src,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/dev/demo/prepare.py,dst=/prepare.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/dev/postgres/demo-fixture.py,dst=/demo-fixture.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/suite.py,readonly" \
     "$runner" timeout -k 1 17 sh -ec '
       python -c "import schemii,sys; sys.exit(not __debug__ or schemii.__file__ != \"/src/schemii/__init__.py\")"

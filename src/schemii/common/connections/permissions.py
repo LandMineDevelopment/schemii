@@ -38,6 +38,8 @@ from .snapshots import timed_lock
 from .store import ConnectionMutationGuardRegistrar, ConnectionNotFoundError, ConnectionRepository
 
 if TYPE_CHECKING:
+    from pydantic import SecretStr
+
     from .service import ConnectionMetadataSnapshot, ConnectionService, LockedConnection
 
 
@@ -277,6 +279,7 @@ class ProductConnectionAccess:
     def use_operation(
         self, actor_id: str, connection_id: str, operation: TargetOperation,
         *, expected: TargetBinding | None = None,
+        expected_password: SecretStr | None = None,
         write_session: WriteSession | None = None, expected_revision: int | None = None,
         expected_permissions: TargetPermissions | None = None,
         deadline: float | None = None, cancel: ReadCancellation | None = None,
@@ -284,6 +287,9 @@ class ProductConnectionAccess:
         require_schema: bool = False,
     ) -> AbstractContextManager[AuthorizedTarget]:
         """Bind the initiating actor, operation, approvals, profile and session."""
+        if expected_password is not None and (expected is None or also or is_file_id(connection_id)):
+            raise TargetChangedError()
+
         def decide(
             permissions: TargetPermissions | None, additional: tuple[TargetOperation, ...] = (),
         ) -> Decision:
@@ -300,6 +306,7 @@ class ProductConnectionAccess:
             check_admission(deadline, cancel)
         return open_operation(
             self._connections, operation, decide, write_session=write_session,
+            expected_password=expected_password,
             check_operation=lambda required, rights: decide(rights, (required,)).binding,
             deadline=deadline, cancel=cancel,
         )

@@ -19,6 +19,7 @@ from schemii.common.metadata.models import LOCAL_PROTOTYPE_USER_ID
 from schemii.common.metadata.secrets import read_encryption_key, read_secret_file
 from schemii.common.metadata.users import ensure_local_metadata_user
 from schemii.main import create_services
+from schemii.schemii.catalog.service import inspect_workspace_catalog
 from schemii.schemii.console.models import ConsoleSavedQueryCreate
 from schemii.schemii.designs.models import SchemiiDesignContent, SchemiiDesignReplace
 from schemii.schemii.workspaces.models import WorkspaceCreateRecord
@@ -477,7 +478,7 @@ def main() -> None:
     with services.connections.for_product("schemii").use_operation(
         LOCAL_PROTOTYPE_USER_ID, FIXTURE_CONNECTION_ID, TargetOperation.INSPECT_CATALOG,
     ) as target:
-        catalog = target.backend.inspect_catalog("public")
+        catalog = inspect_workspace_catalog(target, "public")
         workspace_request = WorkspaceCreateRecord(
             name=f"{database}.public",
             connection_id=FIXTURE_CONNECTION_ID,
@@ -486,10 +487,7 @@ def main() -> None:
         )
         assert services.migrations is not None
         workspace = services.migrations.create_import_workspace(
-            LOCAL_PROTOTYPE_USER_ID,
-            workspace_request,
-            target.binding,
-            catalog,
+            LOCAL_PROTOTYPE_USER_ID, workspace_request, target.binding, catalog,
         )
     for alteration in manifest["designAlterations"]:
         _apply_design_alteration(services, workspace.id, directory / alteration)

@@ -5,7 +5,9 @@ import os
 import traceback
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
+from runpy import run_path
 from secrets import token_urlsafe
+from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest import TestCase
 
@@ -45,7 +47,26 @@ def api(client, method, path, body=None, status=200):
     return response.json()
 
 
-def fixtures(admin):
+def check_demo(state, writer):
+    run_path("/demo-fixture.py")  # Import only. Reset owns a separate database.
+    demo = run_path("/prepare.py")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        demo["write_private"](root / "writer", writer, create=True)
+        payload = demo["request_payload"](root, "conformance", "writer", root / "writer")
+    assert "PGHOSTADDR" not in os.environ
+    os.environ["PGHOSTADDR"] = "127.0.0.1"  # Resolve demo-postgres inside this fixture only.
+    try:
+        saved = demo["provision"](payload, services=state.services, auth=state.auth)
+        workspace = state.services.workspaces.get(saved["user_id"], saved["workspace_id"])
+        assert workspace.connection_id == saved["connection_id"]
+        payload["resources"] = saved
+        assert demo["provision"](payload, services=state.services, auth=state.auth) == saved
+    finally:
+        del os.environ["PGHOSTADDR"]
+
+
+def fixtures(admin, state):
     def add_column(document):
         edited = document.model_copy(deep=True)
         notes = next(t for t in edited.tables if t.name == "notes")
@@ -62,6 +83,7 @@ def fixtures(admin):
         return api(admin, "POST", path, {k: item[k] for k in fields}, 201)
 
     writer, reader = Path("/run/logins").read_text().splitlines()
+    check_demo(state, writer)
     yield ("postgresql", "public", server("reader", reader), server("writer", writer),
            SERVER, SERVER, add_column, 4)
     snapshot = register("/admin/schemii-snapshots", "snapshots", "snapshotId", "generation")
@@ -286,7 +308,7 @@ if __name__ == "__main__":
         os.environ.update(SCHEMII_STORAGE_MODE="memory", SCHEMII_DEPLOYMENT_MODE="authenticated",
                           SCHEMII_AUTH_ENABLED="1", SCHEMII_TRUSTED_ORIGINS=ORIGIN,
                           SCHEMII_SETUP_TOKEN=token_urlsafe(), SCHEMII_TARGET_EGRESS_MODE="internal-only",
-                          SCHEMII_ALLOWED_TARGET_HOSTS="127.0.0.1")
+                          SCHEMII_ALLOWED_TARGET_HOSTS="127.0.0.1,demo-postgres")
         from schemii.main import app
 
         options = dict(base_url=ORIGIN, headers={"Origin": ORIGIN}, follow_redirects=False)
@@ -294,7 +316,7 @@ if __name__ == "__main__":
             body = dict(username="admin", display_name="Admin", password=token_urlsafe(),
                         setup_token=os.environ["SCHEMII_SETUP_TOKEN"])
             assert api(admin, "POST", "/auth/setup", body)["is_admin"]
-            for engine, *fixture in fixtures(admin):
+            for engine, *fixture in fixtures(admin, app.state):
                 assert engine not in report["timings_ms"]
                 timings = report["timings_ms"][engine] = {}
                 exercise(app.state, admin, user, timings, engine, *fixture)
