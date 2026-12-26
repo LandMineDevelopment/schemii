@@ -8,6 +8,7 @@ from sqlglot import exp
 
 from .catalog import ModelCatalog
 from .join_types import validate_join_types
+from .joins import multiplying_relationships, resolve_edges
 from .query import GeneratedQuery, aggregate as aggregate_field, calculated, filter_values, predicate, validate_scalar
 from .models import Condition
 
@@ -123,51 +124,12 @@ class _Model:
                 raise ValueError("Model object labels must be nonempty text of at most 100 characters.")
             self.nodes[key] = {**node, "label": label.strip()}
         derived.configure(self)
-        catalog_edges = {edge["id"]: edge for edge in catalog.document["relationships"]}
-        if "edges" in request:
-            raw_edges = request["edges"]
-        else:
-            enabled = request.get("relationships", [])
-            if not isinstance(enabled, list) or any(not isinstance(key, str) or key not in catalog_edges for key in enabled):
-                raise ValueError("Enabled relationships must identify known relationships.")
-            raw_edges = [{"id": key, "relationshipId": key, "source": catalog_edges[key]["sourceTable"], "target": catalog_edges[key]["targetTable"], "enabled": True} for key in dict.fromkeys(enabled)]
-        self.edges = {}
+        self.edges = resolve_edges(self, catalog, request)
         self.graph = {key: [] for key in self.nodes}
-        for item in _list(raw_edges, "Edges", 200):
-            key = _id(item.get("id"), "Edge ID")
-            relationship = item.get("relationshipId")
-            if item.get("source") in self.derived or item.get("target") in self.derived:
-                raise ValueError("Derived sources connect through their owner; do not attach ordinary relationships to them.")
-            logical = item.get("kind", "foreign_key") == "logical"
-            if key in self.edges:
-                raise ValueError("Edges need unique IDs.")
-            if logical:
-                if relationship:
-                    raise ValueError("Logical relationships cannot reference a foreign key.")
-                edge = dict(item)
-                for side in ("source", "target"):
-                    node = item.get(side)
-                    self.validate({"table": node, "column": item.get(f"{side}Column")})
-                    edge[f"{side}Table"] = self.nodes[node]["table"]
-                validate_join_types(self.dialect, *(self.column_details[edge[f"{side}Table"]][edge[f"{side}Column"]].data_type
-                                      for side in ("source", "target")))
-            else:
-                if item.get("kind", "foreign_key") != "foreign_key" or not isinstance(relationship, str) or relationship not in catalog_edges:
-                    raise ValueError("Edges need a known foreign key or a logical column relationship.")
-                edge = {**catalog_edges[relationship], **item}
-                for side in ("source", "target"):
-                    node = item.get(side)
-                    if not isinstance(node, str) or node not in self.nodes or self.nodes[node]["table"] != catalog_edges[relationship][f"{side}Table"]:
-                        raise ValueError("Relationship aliases must match the foreign key's source and target tables.")
-                    self.validate({"table": node, "column": catalog_edges[relationship][f"{side}Column"]})
-                    # Physical FK columns are always owned by the live catalog.
-                    edge[f"{side}Column"] = catalog_edges[relationship][f"{side}Column"]
-            if type(item.get("enabled", True)) is not bool:
-                raise ValueError("Relationship enabled must be a boolean.")
-            self.edges[key] = edge
-            if item.get("enabled", True):
-                self.graph[item["source"]].append((item["target"], key))
-                self.graph[item["target"]].append((item["source"], key))
+        for key, edge in self.edges.items():
+            if edge.enabled:
+                self.graph[edge.source].append((edge.target, key))
+                self.graph[edge.target].append((edge.source, key))
         derived.attach(self)
 
     def validate(self, item):
@@ -205,15 +167,15 @@ class _Model:
         # still connected after removing that edge. Handles aliases/self/parallel.
         cycles = []
         for key, edge in self.edges.items():
-            if not edge.get("enabled", True):
+            if not edge.enabled:
                 continue
-            visited, queue = {edge["source"]}, deque([edge["source"]])
+            visited, queue = {edge.source}, deque([edge.source])
             while queue:
                 for neighbor, candidate in self.graph[queue.popleft()]:
                     if candidate != key and neighbor not in visited:
                         visited.add(neighbor)
                         queue.append(neighbor)
-            if edge["target"] in visited:
+            if edge.target in visited:
                 cycles.append(key)
         return cycles
 
@@ -753,7 +715,7 @@ class _PreviewCompiler:
             while contributor != owner:
                 route.add(contributor)
                 previous, edge_id = routes[contributor]
-                if definition.get("connection") and contributor != physical.model.edges[edge_id]["target"]:
+                if definition.get("connection") and contributor not in physical.model.edges[edge_id].unique:
                     raise ValueError("Summary lookups must not multiply source records. Summarize the many-side source separately before connecting its result.")
                 contributor = previous
             contributor_paths.append(route)
@@ -764,7 +726,7 @@ class _PreviewCompiler:
             for extra in longest - contributor_path:
                 previous, edge_id = routes[extra]
                 edge = physical.model.edges[edge_id]
-                if extra == edge["source"] and output["operation"] not in {"min", "max", "count_distinct"} and not output.get("distinct"):
+                if extra not in edge.unique and output["operation"] not in {"min", "max", "count_distinct"} and not output.get("distinct"):
                     raise ValueError("These outputs summarize different record grains. Use separate aggregate sources so related rows cannot multiply a count, total, or list.")
         inner = physical.compile(
             inner_request, outputs=operations, output_labels=labels,
@@ -787,30 +749,6 @@ class _PreviewCompiler:
         return exp.select(*columns).from_(physical).where(*(
             self.compile_predicate(item, None) for item in clauses
         )).subquery(alias)
-
-    def multiplying_relationships(self, contributor: str) -> list[dict]:
-        visited, queue = {contributor}, deque([(contributor, [contributor])])
-        relationships = []
-        while queue:
-            previous, path_nodes = queue.popleft()
-            for node, key in self.outer_graph[previous]:
-                if node in visited:
-                    continue
-                visited.add(node)
-                edge = self.model.edges[key]
-                if not edge.get("derived") and (node == edge["source"] or edge.get("kind") == "logical"):
-                    column = edge["sourceColumn"] if node == edge["source"] else edge["targetColumn"]
-                    if not any(set(unique) <= {column} for unique in derived.unique_keys(self.model, node)):
-                        relationships.append({
-                            "id": key,
-                            "fromNode": previous,
-                            "toNode": node,
-                            "source": {"node": edge["source"], "label": self.model.nodes[edge["source"]]["label"], "column": edge["sourceColumn"]},
-                            "target": {"node": edge["target"], "label": self.model.nodes[edge["target"]]["label"], "column": edge["targetColumn"]},
-                            "path": [{"node": item, "label": self.model.nodes[item]["label"]} for item in [*path_nodes, node]],
-                        })
-                queue.append((node, [*path_nodes, node]))
-        return relationships
 
     def compile_outputs(self) -> _OutputCompilation:
         expressions: list[exp.Expression] = []
@@ -858,7 +796,10 @@ class _PreviewCompiler:
                 if expression not in grouping:
                     grouping.append(expression)
             elif isinstance(aggregate, str) and aggregate in {"count", "count_distinct", "sum", "avg", "min", "max"}:
-                relationships = self.multiplying_relationships(node) if aggregate in {"count", "sum", "avg"} else []
+                relationships = (
+                    multiplying_relationships(self.model, self.outer_graph, node)
+                    if aggregate in {"count", "sum", "avg"} else []
+                )
                 if relationships:
                     message = (
                         f"{aggregate.upper()} of {label} may be affected by repeated rows from joins. "
@@ -884,13 +825,6 @@ class _PreviewCompiler:
             expressions.append(expression.as_(label, quoted=True))
         return _OutputCompilation(expressions, grouping, labels, aggregated, warnings, repetition_diagnostics)
 
-    @staticmethod
-    def equality(edge: dict, names: dict):
-        return exp.EQ(
-            this=exp.column(edge["sourceColumn"], table=names[edge["source"]], quoted=True),
-            expression=exp.column(edge["targetColumn"], table=names[edge["target"]], quoted=True),
-        )
-
     def compile_joins(self, query: exp.Select) -> list[str]:
         warnings, names = [], self.plan.aliases
         for node in self.plan.parents:
@@ -898,17 +832,13 @@ class _PreviewCompiler:
                 continue
             previous, key = self.plan.parents[node]
             edge = self.model.edges[key]
-            if edge.get("derived"):
+            if edge.kind == "derived":
                 definition = self.model.derived[node]
                 if definition["kind"] == "row":
                     continue
                 equalities = []
                 connection = definition.get("connection")
-                mappings = connection["columns"] if connection else [
-                    {"source": column, "target": column} for column in definition["groupBy"]
-                ]
-                for mapping in mappings:
-                    column, target_column = mapping["source"], mapping["target"]
+                for column, target_column in edge.pairs:
                     details = self.model.column_details[self.model.nodes[previous]["table"]][target_column]
                     operator = exp.EQ if connection or details.nullable is False else exp.NullSafeEQ
                     equalities.append(operator(
@@ -917,8 +847,8 @@ class _PreviewCompiler:
                     ))
                 condition = exp.and_(*equalities)
             else:
-                condition = self.equality(edge, names)
-                if previous == edge["target"] or edge.get("kind") == "logical":
+                condition = edge.equality(names)
+                if node not in edge.unique:
                     warnings.append(f"Joining {previous} to {node} can repeat {previous} rows and multiply totals.")
             query.join(self.relation(node, names[node]), on=condition, join_type="LEFT", copy=False)
         return warnings
@@ -961,7 +891,7 @@ class _PreviewCompiler:
                 if node not in local_nodes:
                     continue
                 previous, edge_id = self.plan.parents[node]
-                equality = self.equality(self.model.edges[edge_id], names)
+                equality = self.model.edges[edge_id].equality(names)
                 source = self.relation(node, names[node])
                 if previous in local_nodes:
                     body.join(source, on=equality, join_type="INNER", copy=False)

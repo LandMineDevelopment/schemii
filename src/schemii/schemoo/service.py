@@ -2,10 +2,12 @@
 
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import cached_property
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
+from schemii.common.connections.models import is_file_id
+from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation, TargetPermissions
 from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
 from pydantic import ValidationError
 from sqlglot import exp
@@ -15,6 +17,7 @@ from .models import ModelDefinition, ModelNode, ModelUpdate, ExploreState, Selec
 from .store import ModelConflictError
 from .prototype import PreparedPreview, validate_connections, validate_definition
 from .domain import domain_table
+from .relationships import lookup_parent, signature
 
 
 def document(value):
@@ -106,10 +109,40 @@ def model_access(services) -> ProductConnectionAccess | AssistantModelAccess:
     return access
 
 
+@dataclass(frozen=True)
+class _FileModelWrite:
+    """Pin the file grant before returning a model with its saved schema."""
+
+    access: ProductConnectionAccess
+    binding: TargetBinding
+    permissions: TargetPermissions
+
+    def check_write(self, actor, model, locked: LockedConnection | None = None):
+        identity = self.binding.identity
+        if ((model.connection_owner_id or actor) != identity.owner_id
+                or identity.resource.parts != (model.database,)):
+            raise TargetChangedError()
+        self.access.check_operation(
+            actor, model.connection_id, TargetOperation.MODEL_READ,
+            expected=self.binding, expected_permissions=self.permissions, locked=locked,
+        )
+
+
+def model_write_access(services, owner, model):
+    approval = assistant_access(services)
+    if approval or not is_file_id(model.connection_id):
+        return approval
+    access = model_access(services)
+    binding, permissions = access.check_permissions(owner, model.connection_id, TargetOperation.MODEL_READ)
+    return _FileModelWrite(access, binding, permissions)
+
+
 def _source_profile(services, owner, model):
     profile = services.connections.get(owner, model.connection_id)
     if (getattr(profile, "owner_id", None) or owner) != (model.connection_owner_id or owner):
         raise ApiProblem(409, "model_source_changed", "The model's database identity changed. Reload its source.")
+    if is_file_id(model.connection_id):
+        _check_database(model, profile.database)
     return profile
 
 
@@ -172,6 +205,7 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
     """Bind one full replacement to its source and the caller's original revision."""
     assistant = assistant_access(services)
     current, profile = _load_with_profile(services, owner, model_id, body.expected_revision)
+    approval = model_write_access(services, owner, current)
     _check_database(current, profile.database)
     definition = body.definition
     # Offline assistant reads cannot disclose the original catalog projection.
@@ -183,12 +217,28 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
             raise ApiProblem(422, "invalid_model_definition",
                              "Use a targeted model patch to change field restrictions.")
         definition = definition.model_copy(update={"exposedFields": restricted})
+    # The editor may keep an old FK for repair or explicitly accept its live
+    # replacement. It cannot invent a third version or drop a used baseline.
+    changed = {}
+    if contract is not None and not assistant and contract != current.definition.sourceContract:
+        previous = current.definition.sourceContract
+        original = {r.id: signature(document(r), current.namespace)
+                    for r in previous.relationships} if previous else {}
+        submitted = {r.id: signature(document(r), current.namespace) for r in contract.relationships}
+        if any(edge.relationshipId in original and edge.relationshipId not in submitted
+               for edge in definition.edges):
+            raise ApiProblem(422, "invalid_model_definition", "Keep the source keys for model connections.")
+        changed = {key: value for key, value in submitted.items() if original.get(key) != value}
     logical = any(edge.kind == "logical" for edge in definition.edges)
-    if assistant or logical or contract is None:
+    if assistant or logical or contract is None or changed:
         catalog = services.model_catalogs.get(
             services, owner, current.connection_id, current.namespace, fresh=True, expected_profile=profile,
-            expected=assistant.binding if assistant else None)
+            expected=approval.binding if approval else None)
         _check_database(current, catalog.document["database"])
+        if changed:
+            live = {r["id"]: signature(r, current.namespace) for r in catalog.document["relationships"]}
+            if any(live.get(key) != value for key, value in changed.items()):
+                raise ApiProblem(422, "invalid_model_definition", "Reload the live source before accepting a changed foreign key.")
         if assistant:
             validate_model_definition(catalog, definition)
         elif logical:
@@ -207,7 +257,7 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
     return services.models.update(owner, model_id, ModelUpdate(
         expected_revision=body.expected_revision, name=body.name, definition=definition,
         catalog_fingerprint=current.catalog_fingerprint if assistant else body.catalog_fingerprint),
-        approval=assistant)
+        approval=approval)
 
 
 def patch_model_definition(services, owner, model_id, body):
@@ -230,8 +280,9 @@ def patch_model_definition(services, owner, model_id, body):
         definition[label] = list(items.values())
     if body.root is not None:
         definition["root"] = body.root
-    assistant = assistant_access(services)
-    catalog = model_catalog(services, owner, current, fresh=assistant is not None)
+    approval = model_write_access(services, owner, current)
+    catalog = model_catalog(services, owner, current, fresh=approval is not None,
+                            expected=approval.binding if approval else None)
     exposed = definition.get("exposedFields")
     if exposed is None and body.hide:
         # Unrestricted exposure becomes an explicit list only when something is
@@ -256,7 +307,7 @@ def patch_model_definition(services, owner, model_id, body):
     validate_model_definition(catalog, validation)
     return services.models.update(owner, model_id, ModelUpdate(
         expected_revision=body.expected_revision, name=body.name if body.name is not None else current.name,
-        definition=definition, catalog_fingerprint=current.catalog_fingerprint), approval=assistant)
+        definition=definition, catalog_fingerprint=current.catalog_fingerprint), approval=approval)
 
 
 class QueryPlanner:
@@ -372,9 +423,8 @@ def domain_query(catalog, model, body):
         if not node or not condition.get("column"):
             raise ApiProblem(422, "parameter_unbound", "Bind this parameter to a source column before browsing values.")
         table, column = node["table"], condition["column"]
-        fk = next((r for r in catalog.document["relationships"] if (r["sourceTable"], r["sourceColumn"]) == (table, column)), None)
-        if parameter["type"] != "source" and fk:
-            table, column = fk["targetTable"], fk["targetColumn"]
+        if parameter["type"] != "source":
+            table, column = lookup_parent(catalog.document["relationships"], table, column) or (table, column)
         columns: list[dict] = next((t["columns"] for t in catalog.document["tables"] if t["name"] == table), [])
         label = "name" if parameter["type"] != "source" and any(c["name"] == "name" for c in columns) else column
     return domain_values_plan(catalog, table, column, label, body.search)

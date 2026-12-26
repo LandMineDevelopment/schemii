@@ -1,32 +1,28 @@
 """Owner-scoped semantic modeling API, composed into the unified server."""
 
-from contextlib import contextmanager
 from types import SimpleNamespace
+
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response
 from pydantic import Field, StrictBool
+
 from schemii.common.api.errors import ApiProblem
-from schemii.common.api.targets import target_api_problem
-from schemii.common.backends import BackendUnavailableError
-from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
-from schemii.common.connections.file_http import snapshot_problem, working_problem
-from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
-from schemii.common.connections.policy import ConnectionTargetForbiddenError
-from schemii.common.connections.store import ConnectionNotFoundError
-from schemii.common.metadata.models import Principal, get_current_principal
-from schemii.common.metadata.limit_events import LimitEventNotice
-from schemii.common.backends.errors import GatewayError
 from schemii.common.connections.models import ConnectionId, is_file_id
+from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation
+from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.query_executions.cancellation import worker_session_check
-from schemii.common.query_executions.errors import ConsoleServiceError
+from .api_errors import api_errors
 from .catalog import initial_positions, source_token, source_token_prefix
-from .models import (Contract, ModelCreate, ModelDuplicate, ModelUpdate, ModelPatch, LayoutUpdate, ExploreUpdate,
-                     ModelDefinition, ExploreState, SchemooModel, ModelSummary, DomainValues,
-                     PreviewCreate, PreviewUpdate, SavedPreview)
-from .store import (ModelInUseError, ModelNotFoundError, ModelConflictError, ModelStorageUnavailableError, ModelLimitError, ModelDocumentLimitError, PreviewNameConflictError)
-from .service import (AssistantModelAccess, assistant_access, load_model, model_access, model_catalog, plan_query, execute_query, domain_query, domain_values_plan,
-                      document, patch_model_definition, replace_model_definition, validate_draft_connections,
-                      with_source_contract)
-from .domain import domain_table
+from .domain import ParameterValuesRequest, domain_table
+from .models import (
+    Contract, DomainValues, ExploreState, ExploreUpdate, LayoutUpdate, ModelCreate, ModelDefinition,
+    ModelDuplicate, ModelPatch, ModelSummary, ModelUpdate, PreviewCreate, PreviewUpdate,
+    SavedPreview, SchemooModel,
+)
+from .service import (
+    AssistantModelAccess, assistant_access, document, domain_query, domain_values_plan, execute_query,
+    load_model, model_access, model_catalog, model_write_access, patch_model_definition, plan_query,
+    replace_model_definition, validate_draft_connections, with_source_contract,
+)
 
 router = APIRouter(prefix="/api/v1/schemoo", tags=["schemoo"])
 
@@ -39,6 +35,7 @@ def authoring_services(services):
     scoped = SimpleNamespace(**vars(services))
     if hasattr(services.connections, "for_product"):
         scoped.connections = services.connections.for_product("schemoo")
+        scoped.workspace_connections = services.connections.for_product("schemii")
     return scoped
 
 
@@ -72,57 +69,12 @@ class ExplainRequest(ExecutionRequest):
     analyze: StrictBool = False
 
 
-class ParameterValuesRequest(Contract):
-    expected_revision: int = Field(ge=1)
-    scope_id: str = Field(min_length=1, max_length=200)
-    alternative_id: str = Field(min_length=1, max_length=200)
-    parameter_id: str = Field(min_length=1, max_length=200)
-    search: str = Field(default="", max_length=500)
-    console_id: str = Field(pattern=r"^con_[0-9a-f]{32}$")
-
-
 class AuthorDomainRequest(Contract):
     expected_revision: int = Field(ge=1)
     definition: ModelDefinition
     domain: DomainValues
     search: str = Field(default="", max_length=500)
     console_id: str = Field(pattern=r"^con_[0-9a-f]{32}$")
-
-
-@contextmanager
-def api_errors():
-    try:
-        yield
-    except TargetChangedError as error:
-        raise ApiProblem(409, "model_source_changed", "The database connection changed. Reload its source.") from error
-    except ConnectionTargetForbiddenError as error:
-        raise ApiProblem(403, error.code, str(error)) from error
-    except BackendUnavailableError as error:
-        raise ApiProblem(503, error.code, str(error)) from error
-    except (ModelNotFoundError, ConnectionNotFoundError) as error:
-        raise ApiProblem(404, "model_source_not_found", str(error)) from error
-    except ModelInUseError as error:
-        raise ApiProblem(409, "model_in_use", str(error), details={"dashboards": error.dashboards}) from error
-    except ModelConflictError as error:
-        raise ApiProblem(409, "model_revision_conflict", str(error), details={"currentRevision": error.current_revision}) from error
-    except PreviewNameConflictError as error:
-        raise ApiProblem(409, "preview_name_conflict", str(error)) from error
-    except ModelLimitError as error:
-        raise ApiProblem(409, "model_limit_reached", str(error), limit_event=LimitEventNotice(
-            resource="semantic_models", limit_name="resources.maximum_models_per_user", configured_limit=error.limit)) from error
-    except ModelDocumentLimitError as error:
-        raise ApiProblem(413, "model_document_limit_reached", str(error), limit_event=LimitEventNotice(
-            resource="semantic_model_document", limit_name="resources.maximum_model_document_bytes", configured_limit=error.limit)) from error
-    except ModelStorageUnavailableError as error:
-        raise ApiProblem(503, "model_storage_unavailable", str(error), retryable=True) from error
-    except (SnapshotError, SnapshotReadError) as error:
-        raise snapshot_problem(error) from error
-    except WorkingError as error:
-        raise working_problem(error) from error
-    except GatewayError as error:
-        raise target_api_problem(error) from error
-    except ConsoleServiceError as error:
-        raise error.as_problem() from error
 
 
 @router.get("/catalog")
@@ -139,7 +91,7 @@ def inspect_model_source(services, owner, connection_id, namespace, *, expected:
     catalog = services.model_catalogs.get(
         services, owner, connection_id, namespace, fresh=True, expected=binding).document
     if not assistant_access(services):
-        initial_positions(services, owner, catalog)
+        initial_positions(services, owner, catalog, binding)
     access.check_operation(owner, connection_id, TargetOperation.MODEL_READ, expected=binding)
     return {**catalog, "sourceToken": source_token(binding, namespace, catalog)}
 
@@ -210,7 +162,7 @@ def duplicate_model(model_id: str, body: ModelDuplicate, request: Request,
             raise ApiProblem(409, "model_source_changed", "The model's connection now targets a different database.")
         return services.models.duplicate(principal.user_id, model_id, body,
                                          require_account=services.connections.requires_account,
-                                         approval=assistant_access(services))
+                                         approval=model_write_access(services, principal.user_id, source))
 
 
 @router.put("/models/{model_id}", response_model=SchemooModel)
@@ -222,8 +174,10 @@ def update_model(model_id: str, body: ModelUpdate, request: Request, principal: 
 @router.put("/models/{model_id}/layout", response_model=SchemooModel)
 def update_layout(model_id: str, body: LayoutUpdate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        services = request.app.state.services
-        return services.models.update_layout(principal.user_id, model_id, body, approval=assistant_access(services))
+        services = _services(request)
+        model = load_model(services, principal.user_id, model_id)
+        approval = model_write_access(services, principal.user_id, model)
+        return services.models.update_layout(principal.user_id, model_id, body, approval=approval)
 
 
 @router.patch("/models/{model_id}", response_model=SchemooModel)
@@ -235,8 +189,10 @@ def patch_model(model_id: str, body: ModelPatch, request: Request, principal: Pr
 @router.put("/models/{model_id}/explore", response_model=SchemooModel)
 def update_explore(model_id: str, body: ExploreUpdate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        services = request.app.state.services
-        return services.models.update_explore(principal.user_id, model_id, body, approval=assistant_access(services))
+        services = _services(request)
+        model = load_model(services, principal.user_id, model_id)
+        approval = model_write_access(services, principal.user_id, model)
+        return services.models.update_explore(principal.user_id, model_id, body, approval=approval)
 
 
 @router.get("/models/{model_id}/dependencies")
