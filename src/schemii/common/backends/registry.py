@@ -42,6 +42,9 @@ _PROVIDERS = (
     EntryPoint(
         name="sqlite", value="schemii.common.sqlite.provider", group="schemii.backends"
     ),
+    EntryPoint(
+        name="duckdb", value="schemii.common.duckdb.provider", group="schemii.backends"
+    ),
 )
 
 
