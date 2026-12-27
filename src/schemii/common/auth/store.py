@@ -16,7 +16,7 @@ from schemii.common.metadata.database import MetadataConnectionFactory
 
 PRODUCT_CAPABILITIES = ('schemii:access', 'schemoo:access', 'schemer:access')
 SCHEMER_AUTHOR = 'schemer:author'
-WORKING_FLAGS = ('allow_row_updates', 'allow_schema_changes', 'allow_import')
+WORKING_FLAGS = ('allow_row_updates', 'allow_schema_changes', 'allow_schema_apply', 'allow_import')
 FILE_FLAGS = ('allow_analytics', 'allow_ai', *WORKING_FLAGS)
 
 
@@ -28,6 +28,13 @@ def _authoring_capabilities(product, connection_id, required):
             product != 'schemii' or not connection_id or not is_working_id(connection_id)):
         raise ValueError('Working writes require a Schemii working copy')
     return [access, SCHEMER_AUTHOR] if product == 'schemer' else [access]
+
+
+def _grant_priority(required):
+    # A saved schema review pins its role. Prefer one that can also apply it.
+    if 'allow_schema_changes' in required:
+        return ('allow_schema_apply', 'allow_row_updates')
+    return ('allow_row_updates',)
 
 
 def authoring_query(user_id, product, *, connection_id=None, required=(), role_id=None):
@@ -51,7 +58,8 @@ def authoring_query(user_id, product, *, connection_id=None, required=(), role_i
         sql += ' AND g.role_id=%s'
         params.append(role_id)
     sql += ''.join(' AND g.' + key for key in FILE_FLAGS if key in required)
-    return sql + ' ORDER BY g.allow_row_updates DESC, g.role_id', tuple(params)
+    priority = ', '.join(f'g.{flag} DESC' for flag in _grant_priority(required))
+    return sql + f' ORDER BY {priority}, g.role_id', tuple(params)
 
 
 def memory_authoring_grants(roles, product, *, connection_id=None, required=(), role_id=None):
@@ -72,7 +80,8 @@ def memory_authoring_grants(roles, product, *, connection_id=None, required=(), 
                 continue
             if all(grant.get(flag) is True for flag in required):
                 rows.append(dict(grant, role_id=role['id']))
-    return sorted(rows, key=lambda row: (row.get('allow_row_updates') is not True, row['role_id']))
+    priority = _grant_priority(required)
+    return sorted(rows, key=lambda row: (tuple(row.get(flag) is not True for flag in priority), row['role_id']))
 
 
 def _report_grants(roles, dashboard_id):

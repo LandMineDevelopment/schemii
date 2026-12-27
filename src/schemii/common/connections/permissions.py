@@ -26,6 +26,7 @@ from .models import (
     is_working_id,
 )
 from .operations import (
+    FILE_WRITES,
     AuthorizedTarget,
     TargetBinding,
     TargetChangedError,
@@ -416,10 +417,12 @@ class ProductConnectionAccess:
     ) -> builtins.list[ConnectionDescription]:
         """Probe only visible files, then fence delivery against fresh grants and metadata."""
         budget = ReadBudget.start(deadline, cancel)
+        auth = self._connections._auth
+        durable = auth is not None and auth.store.factory is not None
         profiles = self.list(actor_id, include_disabled=True)
         available = {profile.id: profile for profile in profiles if self._available(actor_id, profile, budget)}
         current = self._inventory(
-            actor_id, self._connections._auth, self._connections._repository, include_disabled=True,
+            actor_id, auth, self._connections._repository, include_disabled=True,
         )
         descriptions = []
         for profile, grants in current.values():
@@ -428,7 +431,11 @@ class ProductConnectionAccess:
             provider = self._connections.backends.saved_registration(profile)
             key = profile.id
             live = available.get(key) == profile
+            working = self.product == "schemii" and is_working_id(key)
             supported = provider.operations
+            if working and not durable:
+                # A saved review and every file write need a durable receipt.
+                supported = supported - FILE_WRITES - {TargetOperation.MIGRATION_REVIEW}
             codec = None
             if live and (TargetOperation.EXPLAIN in supported
                          or self.product == "schemoo" and TargetOperation.MODEL_READ in supported):
@@ -444,7 +451,6 @@ class ProductConnectionAccess:
                     file_permitted(self.product, key, (op,), grant) for grant in grants
                 ))
             )
-            working = self.product == "schemii" and is_working_id(key)
             descriptions.append(ConnectionDescription(
                 profile=profile, namespace=provider.namespace,
                 mode=provider.mode, available=live, actions=actions,
@@ -452,7 +458,7 @@ class ProductConnectionAccess:
                 can_review=working and TargetOperation.INSPECT_CATALOG in actions
                 and any(file_permitted(self.product, key, (TargetOperation.INSPECT_CATALOG,), grant,
                                        require_schema=True) for grant in grants),
-                can_check_outcome=working and TargetOperation.UPDATE_ROW in provider.operations
+                can_check_outcome=working and durable and TargetOperation.UPDATE_ROW in provider.operations
                 and any(file_permitted(self.product, key, (TargetOperation.UPDATE_ROW,), grant) for grant in grants),
             ))
         budget.check()

@@ -63,7 +63,7 @@ def _registration(
         profile_version=1,
         namespace=SQLiteDialect.namespace,
         mode=policy.mode,
-        operations=policy.operations,
+        operations=files.operations if files is not None else policy.operations,
         identity_for=policy.identity_for,
         open=partial(_open, files) if files is not None else None,
         files=files,
@@ -74,10 +74,11 @@ def register(config: AdminConfig) -> tuple[Registration, ...]:
     # The launcher alone selects these fixed mounts. Saved identity and offline
     # design support survive when either live mode is disabled.
     root = os.getenv("SCHEMII_SQLITE_SNAPSHOT_ROOT")
-    snapshots = None
+    registry = None
     if root:
         if root != str(SNAPSHOT_MOUNT):
             raise SnapshotError("snapshot_unavailable")
-        snapshots = SnapshotFiles(SnapshotRegistry(SNAPSHOT_MOUNT))
-    working = WorkingFiles() if writable.enabled() else None
+        registry = SnapshotRegistry(SNAPSHOT_MOUNT)
+    snapshots = SnapshotFiles(registry) if registry is not None else None
+    working = WorkingFiles(registry) if writable.enabled() else None
     return _registration(SnapshotFiles, snapshots), _registration(WorkingFiles, working)

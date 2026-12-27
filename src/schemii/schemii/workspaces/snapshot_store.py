@@ -13,6 +13,7 @@ from typing import Any, Literal
 from schemii.common.auth.service import AuthService
 from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends import TargetIdentity, TargetResource
+from schemii.common.backends.files import WorkingError
 from schemii.common.connections.operations import TargetBinding
 
 from .snapshot_design import SnapshotDesignState
@@ -25,6 +26,7 @@ from .snapshot_models import (
 from .store import (
     WorkspaceConflictError,
     WorkspaceNotFoundError,
+    WorkspaceRepositoryError,
     WorkspaceStorageUnavailableError,
     require_snapshot_source,
     saved_snapshot_design,
@@ -36,7 +38,7 @@ from .store import (
 # The private index is safe to resolve before authorizing the saved binding.
 # Never select the document or the layout until the role check succeeds.
 # The FK pins the immutable profile backend. Lock only the workspace here,
-# especially on owner deletion where no profile or grant lock is needed.
+# especially on owner deletion where no profile lock is needed.
 _INDEX = """
     SELECT w.id, w.owner_id, w.name, w.revision, w.created_at, w.updated_at, w.fingerprint,
            w.connection_owner_id, w.connection_id, w.connection_revision,
@@ -50,6 +52,23 @@ _INDEX = """
 
 def _missing() -> WorkspaceNotFoundError:
     return WorkspaceNotFoundError("Snapshot workspace was not found")
+
+
+class _QuarantinedWorkspace(WorkingError, WorkspaceRepositoryError):
+    """Preserve the working-copy refusal through workspace transaction rollback."""
+
+    def __init__(self) -> None:
+        super().__init__("working_quarantined")
+
+
+def _quarantined(cursor: Any, binding: TargetBinding) -> bool:
+    if binding.identity.role != "working":
+        return False
+    cursor.execute(
+        "SELECT schemii.working_resource_quarantined(%s) AS blocked",
+        (binding.identity.resource.parts[0],),
+    )
+    return cursor.fetchone()["blocked"]
 
 
 def _summary(row: dict[str, Any]) -> SnapshotWorkspaceSummary:
@@ -279,10 +298,13 @@ def save_design(
         _document(cursor, current) if current.revision == expected_revision else None
     )
     check()
+    blocked = workspace is not None and _quarantined(cursor, current.binding)
     session.require_on_cursor(cursor, binding.actor_id, pin=False)
     check()
     if workspace is None:
         raise WorkspaceConflictError(current.revision)
+    if blocked:
+        raise _QuarantinedWorkspace()
     cursor.execute(
         """
         UPDATE schemii.snapshot_workspaces
@@ -378,6 +400,8 @@ def insert(
 def update_layout(
     cursor: Any, current: SnapshotWorkspace, request: SnapshotLayoutUpdate
 ) -> SnapshotWorkspace:
+    if _quarantined(cursor, current.binding):
+        raise _QuarantinedWorkspace()
     cursor.execute(
         """
         UPDATE schemii.snapshot_workspaces
@@ -407,6 +431,11 @@ def delete(
     current = summary(cursor, owner_id, workspace_id, lock="update")
     if current.revision != expected_revision:
         raise WorkspaceConflictError(current.revision)
+    if _quarantined(cursor, current.binding):
+        # Owners may remove unprotected diagrams after revocation. Only a
+        # current author may learn why a protected working copy is locked.
+        _lock_grant(cursor, current.binding)
+        raise _QuarantinedWorkspace()
     cursor.execute(
         "DELETE FROM schemii.snapshot_workspaces WHERE owner_id = %s AND id = %s",
         (owner_id, workspace_id),

@@ -2,7 +2,7 @@
 
 Schemii is a local, self-hosted workbench for PostgreSQL design and analytics. It also supports [read-only SQLite snapshots](docs/sqlite-snapshots.md) and [SQLite working copies](docs/sqlite-writable.md). With the right permissions, both can supply models and dashboards. Three products share the same installation.
 
-- **Schemii** manages saved PostgreSQL connection profiles, editable schema designs, live catalog inspection, Console queries, and migration review. Its SQLite workspaces let readers inspect a schema, save a diagram layout and browse rows. On snapshots they can run a bounded `SELECT`, export results as CSV and [edit a personal SQLite design](docs/sqlite-snapshots.md#edit-and-export-a-personal-design) for download as JSON or creation SQL. On working copies, authorized users can edit eligible rows and review proposed schema changes.
+- **Schemii** manages saved PostgreSQL connection profiles, editable schema designs, live catalog inspection, Console queries, and migration review. Its SQLite workspaces let readers inspect a schema, save a diagram layout and browse rows. On snapshots they can run a bounded `SELECT`, export results as CSV and [edit a personal SQLite design](docs/sqlite-snapshots.md#edit-and-export-a-personal-design) for download as JSON or creation SQL. On working copies, authorized users can edit eligible rows and [review and apply limited table rebuilds and typed imports](docs/sqlite-writable.md#review-and-apply-a-change).
 - **Schemoo** defines durable semantic models over an explicit saved connection and schema, including relationships, derived fields, and required or optional model scopes.
 - **Schemer** turns a Schemoo model into saved dashboards. Dashboard authors select the model scopes they expose; report users can activate those optional filters, explore streamed results, and drill into contributing rows cached in their browser.
 
@@ -425,7 +425,7 @@ Set `SCHEMII_TEST_APP_PORT`, `SCHEMII_TEST_POSTGRES_DB`, `SCHEMII_TEST_POSTGRES_
 Use [managed snapshots](docs/sqlite-snapshots.md) for read-only diagrams and
 queries. To browse records and correct individual values, [prepare a working
 copy](docs/sqlite-writable.md) and [grant access](docs/sqlite-writable.md#browse-and-edit-records).
-Each mount is opt-in on every start. Editing requires separate permission. [Stop older writers before upgrading](docs/sqlite-writable.md#before-upgrading).
+Each mount is opt-in on every start. [Check the upgrade steps for writers and grants](docs/sqlite-writable.md#before-upgrading).
 
 ### Isolated local instances
 

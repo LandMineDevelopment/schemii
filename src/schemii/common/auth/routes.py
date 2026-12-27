@@ -67,6 +67,7 @@ class ConnectionGrant(Input):
     allow_analytics: bool = Field(default=False, strict=True)
     allow_ai: bool = Field(default=False, strict=True)
     allow_schema_changes: bool = Field(default=False, strict=True)
+    allow_schema_apply: bool = Field(default=False, strict=True)
     allow_import: bool = Field(default=False, strict=True)
 
 
@@ -337,7 +338,9 @@ def _validate_access_fields(access):
             raise HTTPException(422, 'Report-only file access requires a dashboard and cannot grant AI access')
         if any(grant.get(flag) for flag in WORKING_FLAGS) and not (
                 is_working_id(key) and author and 'schemii:access' in capabilities):
-            raise HTTPException(422, 'Working copy writes require Schemii authoring in the same role')
+            raise HTTPException(422, 'Working copy permissions require Schemii authoring in the same role')
+        if grant.get('allow_schema_apply') and not grant.get('allow_schema_changes'):
+            raise HTTPException(422, 'Applying schema changes requires schema review in the same role')
 
 
 def matches_file_source(model, source):

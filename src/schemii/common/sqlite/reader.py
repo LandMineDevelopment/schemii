@@ -118,6 +118,7 @@ class StepCounter:
     """Share the native step ceiling across inspection and a complete batch."""
 
     used: int = 0
+    precise: bool = False
 
 
 @contextmanager
@@ -128,6 +129,7 @@ def _execution(
     *,
     preview: Callable[[Row], Row] | None = None,
     update: tuple[str, frozenset[str]] | None = None,
+    insert: str | None = None,
     allowed_columns: frozenset[tuple[str, str]] | None = None,
     check_access: Callable[[], object] | None = None,
     explain: bool = False,
@@ -145,7 +147,11 @@ def _execution(
     steps = counter if counter is not None else StepCounter()
     # SQLite resets its progress interval for each statement. Count even
     # short metadata queries against the same operation-wide budget.
-    interval = 1 if scope in (Scope.INSPECT, Scope.GENERATED) else _PROGRESS_INTERVAL
+    interval = (
+        1
+        if steps.precise or scope in (Scope.INSPECT, Scope.GENERATED, Scope.INSERT)
+        else _PROGRESS_INTERVAL
+    )
     rows_left = MAX_ROWS
     remaining = min(MAX_BYTES, byte_limit)
 
@@ -213,7 +219,11 @@ def _execution(
         try:
             connection.set_progress_handler(progress, interval)
             scratch = policy.install(
-                connection, scope, update, allowed_columns=allowed_columns
+                connection,
+                scope,
+                update,
+                allowed_columns=allowed_columns,
+                insert=insert,
             )
         except sqlite3.Error:
             budget.check()

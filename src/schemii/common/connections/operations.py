@@ -58,6 +58,7 @@ class TargetPermissions:
     allow_analytics: bool = False
     allow_ai: bool = False
     allow_schema_changes: bool = False
+    allow_schema_apply: bool = False
     allow_import: bool = False
     role_id: str | None = None
     lifetime: GrantLifetime | TargetPermissions | None = field(default=None, repr=False)
@@ -97,7 +98,7 @@ _FILE_RIGHTS = {
     TargetOperation.AI_READ: "allow_ai",
     TargetOperation.AI_WRITE: "allow_ai",
     TargetOperation.MIGRATION_REVIEW: "allow_schema_changes",
-    TargetOperation.MIGRATION_APPLY: "allow_schema_changes",
+    TargetOperation.MIGRATION_APPLY: "allow_schema_apply",
     TargetOperation.BULK_IMPORT: "allow_import",
 }
 _GRANT_FIELDS = frozenset(_FILE_RIGHTS.values()) | {"allow_analytics"}
@@ -117,7 +118,7 @@ def required_grants(
     required = {_FILE_RIGHTS[op] for op in operations if op in _FILE_RIGHTS}
     if product in {"schemoo", "schemer"}:
         required.add("allow_analytics")
-    if require_schema:
+    if require_schema or TargetOperation.MIGRATION_APPLY in operations:
         required.add("allow_schema_changes")
     return tuple(sorted(required))
 

@@ -44,7 +44,7 @@ SELECT = Statement("SELECT id, title FROM notes ORDER BY id")
 SNAPSHOT = {Op.ASSIGN_ROLE, Op.TEST_CONNECTION, Op.INSPECT_CATALOG, Op.BROWSE_ROWS,
             Op.LIST_NAMESPACES, Op.INSPECT_READABLE, Op.CONSOLE_READ, Op.CSV_EXPORT, Op.EXPLAIN, Op.MODEL_READ,
             Op.REPORT_READ, Op.REPORT_EXPORT, Op.AI_READ}
-WORKING = SNAPSHOT | {Op.UPDATE_ROW}
+WORKING = SNAPSHOT | {Op.UPDATE_ROW, Op.MIGRATION_REVIEW, Op.MIGRATION_APPLY, Op.BULK_IMPORT}
 SERVER = SNAPSHOT | {Op.RAW_SESSION, Op.BULK_IMPORT, Op.AI_WRITE, Op.MIGRATION_REVIEW, Op.MIGRATION_APPLY}
 raises = TestCase().assertRaises
 
@@ -84,18 +84,18 @@ def fixtures(admin, state):
         return api(admin, "POST", "/admin/schemii-connections", body, 201)
 
     def register(path, collection, *fields):
-        item, = api(admin, "GET", path + "/available")[collection]
+        item, = (p for p in api(admin, "GET", path + "/available")[collection] if p["label"] == "Notes")
         return api(admin, "POST", path, {k: item[k] for k in fields}, 201)
 
     writer, reader = Path("/run/logins").read_text().splitlines()
     check_demo(state, writer)
     yield ("postgresql", "public", "server", server("reader", reader), server("writer", writer),
-           SERVER, SERVER, add_column, 4)
+           SERVER, SERVER, add_column, 4, None)
     snapshot = register("/admin/schemii-snapshots", "snapshots", "snapshotId", "generation")
     copy = register("/admin/schemii-working-copies", "workingCopies", "writableId")
     sql = "CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL, memo TEXT)"
     edit = DefinitionEdit(kind="table", name="notes", sql=sql)
-    yield ("sqlite", "main", "read_only", snapshot, copy, SNAPSHOT, WORKING, lambda _: (edit,), 2)
+    yield ("sqlite", "main", "read_only", snapshot, copy, SNAPSHOT, WORKING, lambda _: (edit,), 2, working_claims.check_edit)
 
 
 @contextmanager
@@ -121,7 +121,7 @@ class ObservedCancellation(ReadCancellation):
             self.releases += 1
 
 
-def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader, writer, reads, writes, edit, slots):
+def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader, writer, reads, writes, edit, slots, reviewed):
     @contextmanager
     def case(name, op=None, policy=reads):
         assert name not in timings
@@ -136,7 +136,8 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
     def access(*profiles):
         grants = [dict(owner_id=p["ownerId"], connection_id=p["id"], allow_authoring=True,
                        allow_analytics=reader_mode != "server", allow_ai=reader_mode != "server",
-                       allow_row_updates=p is writer and Op.UPDATE_ROW in writes) for p in profiles]
+                       allow_row_updates=p is writer and Op.UPDATE_ROW in writes,
+                       **(working_claims.FILE_GRANTS if reviewed and p is writer else {})) for p in profiles]
         return dict(direct_access=dict(capabilities=CAPS, connections=grants))
 
     full = access(reader, writer)
@@ -144,14 +145,13 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
     actor = api(admin, "POST", "/admin/accounts", dict(**login, display_name="Author", **full), 201)["id"]
     set_access = partial(api, admin, "PATCH", "/admin/accounts/" + actor)
     probe = "/connections/" + reader["id"] + "/test"
-    diagrams = "/schemii/snapshot-workspaces"
+    diagrams = working_claims.DIAGRAMS
 
     def discover(*granted, product="schemii"):
         result = api(user, "GET", "/connections/discovery?product=" + product)
         assert result["actorId"] == actor
-        choices = result["connections"]
-        assert sorted(c["profile"]["id"] for c in choices) == sorted(p["id"] for p in granted)
-        return {c["profile"]["id"]: c for c in choices}
+        assert sorted(c["profile"]["id"] for c in result["connections"]) == sorted(p["id"] for p in granted)
+        return {c["profile"]["id"]: c for c in result["connections"]}
 
     with case("wrong-password"):
         api(user, "POST", "/auth/login", dict(login, password=token_urlsafe()), 401)
@@ -200,7 +200,10 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         with session(Op.INSPECT_CATALOG) as db:
             schema = db.inspect_catalog()
         assert schema.identity == binding.identity and schema.namespace == namespace
-        choice = discover(reader, writer)[reader["id"]]
+        sources = discover(reader, writer)
+        choice = sources[reader["id"]]
+        if reviewed:
+            working_claims.check_memory(sources[writer["id"]])
         assert choice["available"] and "inspect_catalog" in choice["actions"]
         assert choice["mode"] == reader_mode and choice["database"] == schema.database
         request = dict(connectionId=reader["id"], expectedConnectionRevision=reader["revision"],
@@ -396,11 +399,6 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         with closing(db.open_transaction()) as tx, raises(ConsoleQueryError) as error:
             tx.execute((Statement("DELETE FROM notes"),), session=db)
         assert error.exception.sqlstate == "42501"
-    with case("edit", Op.UPDATE_ROW, writes):
-        with session(Op.UPDATE_ROW, writer) as db:
-            working_claims.check_unclaimed(db, refusal)
-        working_claims.check_edit(api, ORIGIN, writer["writableId"])
-
     with case("design-import"), session(Op.INSPECT_CATALOG, writer) as db:
         live = db.inspect_catalog()
         source = dialect.import_design(live).document
@@ -409,18 +407,23 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         desired = dialect.edit_design(source, edit(source))
         assert "memo" in dialect.export_design(desired, "sql")
         assert "memo" not in dialect.export_design(source, "json")
-    with case("review", Op.MIGRATION_REVIEW, writes), session(Op.MIGRATION_REVIEW, writer) as db:
-        plan = db.plan_ddl(DDLRequest(live, source, desired))
-        assert plan.steps and not plan.blockers and plan.catalog_fingerprint == live.fingerprint
-    with case("reviewed-apply", Op.MIGRATION_APPLY, writes):
-        with session(Op.MIGRATION_APPLY, writer) as db:
-            started, intended = [], []
-            result = db.apply_ddl(plan, lambda xid, identity: started.append(xid), intended.append)
-            assert started == [result.transaction_id] and result.completed_step_count == len(plan.steps)
-        with session(Op.CONSOLE_READ, writer) as db:
-            statement = Statement("SELECT id, memo FROM notes ORDER BY id")
-            assert db.execute((statement,))[0].rows == ((1, None), (2, None), (3, None))
-            assert len(intended) == 1 and intended[0].fingerprint != live.fingerprint
+    if reviewed:
+        reviewed(api, ORIGIN, writer["writableId"], case, partial(session, Op.UPDATE_ROW, writer), refusal)
+    else:
+        with case("edit", Op.UPDATE_ROW, writes), session(Op.UPDATE_ROW, writer):
+            raise AssertionError("Unexpected row edit support")
+        with case("review", Op.MIGRATION_REVIEW, writes), session(Op.MIGRATION_REVIEW, writer) as db:
+            plan = db.plan_ddl(DDLRequest(live, source, desired))
+            assert plan.steps and not plan.blockers and plan.catalog_fingerprint == live.fingerprint
+        with case("reviewed-apply", Op.MIGRATION_APPLY, writes):
+            with session(Op.MIGRATION_APPLY, writer) as db:
+                started, intended = [], []
+                result = db.apply_ddl(plan, lambda xid, identity: started.append(xid), intended.append)
+                assert started == [result.transaction_id] and result.completed_step_count == len(plan.steps)
+            with session(Op.CONSOLE_READ, writer) as db:
+                statement = Statement("SELECT id, memo FROM notes ORDER BY id")
+                assert db.execute((statement,))[0].rows == ((1, None), (2, None), (3, None))
+                assert len(intended) == 1 and intended[0].fingerprint != live.fingerprint
     with case("stale-delivery"):
         console = state.services.console
         reserve = partial(console.reserve_read_target, actor, connection_id=reader["id"], database=schema.database,

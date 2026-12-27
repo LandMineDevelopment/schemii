@@ -272,6 +272,14 @@ class WorkingClaim:
             raise WorkingError("working_denied")
         try:
             self._lock(cursor)
+            # Disposition takes this same row lock. A separate statement sees
+            # a decision committed after the locking statement's snapshot.
+            cursor.execute(
+                "SELECT 1 FROM schemii.working_dispositions WHERE operation_id = %s",
+                (self._receipt.operation_id,),
+            )
+            if cursor.fetchone() is not None:
+                raise WorkingError("working_uncertain")
             if self._pin_review is not None:
                 self._pin_review(cursor)
         except METADATA_FAILURES:

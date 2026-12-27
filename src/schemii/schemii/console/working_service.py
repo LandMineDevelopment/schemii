@@ -18,6 +18,7 @@ _FAILURES: dict[str, Outcome] = {
     "working_invalid": "validation",
     "working_limit": "validation",
     "working_stale": "stale",
+    "working_backup_required": "stale",
     "working_denied": "revoked",
     "working_cancelled": "rolled_back",
     "working_rolled_back": "rolled_back",

@@ -26,14 +26,14 @@ export function wrappingChoice(caption, select) {
   return { node: label(caption, el('span', { className: 'admin-choice' }, [select, value])), sync };
 }
 export const fileHelp = 'App tools allow direct access to the whole file. To share only a dashboard, enable Schemer viewing and Analytics, select the dashboard and leave App tools and AI off.';
-const fileAvailability = 'Change schema allows review only. Applying schema changes and importing data are unavailable.';
+const fileAvailability = 'On working copies, enable Schemii and App tools first. Review schema allows comparison without writing. Apply schema also requires Review schema and lets users confirm table rebuilds with a verified backup. Import data allows reviewed batches of up to 100 new rows. Each batch commits separately.';
 const dashboardKey = (owner, id) => JSON.stringify([owner, id]);
 
-function profileGrant(id, source, saved, preselected, onChange) {
+function profileGrant(id, source, saved, preselected, onChange, schemii) {
   const name = source ? sourceLabel(source) : `Unavailable profile · …${id.slice(-8)}`;
   const server = source?.mode === 'server';
   const enabled = check(name, !!saved || preselected);
-  const hint = el('small');
+  const hint = el('small', { attrs: { role: 'status' } });
   const fields = new Map();
   const options = el('div', { className: 'account-editor admin-grant-options' });
   for (const [key, label] of Object.entries(permissions)) {
@@ -51,17 +51,24 @@ function profileGrant(id, source, saved, preselected, onChange) {
     enabled.input.disabled = !available && !saved && !enabled.input.checked;
     for (const [key, input] of fields) {
       const needsTools = key !== 'allow_analytics' && key !== 'allow_authoring';
-      input.disabled = !input.checked && ((!available && !saved?.[key]) ||
-        (needsTools && !fields.get('allow_authoring')?.checked));
+      const needsReview = key === 'allow_schema_apply' && !fields.get('allow_schema_changes')?.checked;
+      const needsSchemii = ['allow_schema_changes', 'allow_schema_apply', 'allow_import'].includes(key);
+      input.disabled = !input.checked && ((!available && !saved?.[key]) || needsReview ||
+        (needsSchemii && !schemii.checked) || (needsTools && !fields.get('allow_authoring')?.checked));
     }
     hint.textContent = [
       saved && `Saved · ${grantSummary(saved)}`,
+      enabled.input.checked && !saved?.allow_schema_apply && fields.get('allow_schema_apply')?.checked &&
+        'New write access · Can rebuild tables',
+      enabled.input.checked && !saved?.allow_import && fields.get('allow_import')?.checked &&
+        'New write access · Can insert rows',
       !available && 'Unavailable · Keep, reduce or remove saved access.',
       saved && !enabled.input.checked && 'Removed on save',
     ].filter(Boolean).join(' · ');
     hint.hidden = !hint.textContent;
   }
   node.onchange = () => { sync(); onChange(); };
+  if (source?.mode === 'read_write') schemii.addEventListener('change', sync);
   sync();
   function value() {
     const grant = { owner_id: POOL, connection_id: id };
@@ -146,6 +153,7 @@ function grantRows(name, items) {
 export function accessEditor(access, { resources, sources, reload, direct }, selected) {
   const current = access || { capabilities: [], connections: [], dashboards: [] };
   const capabilities = ACCESS_CAPABILITIES.map(([id, label]) => ({ id, ...check(label, current.capabilities.includes(id)) }));
+  const schemiiAccess = capabilities.find(item => item.id === 'schemii:access').input;
   const apps = section(direct ? 'Direct app access' : 'App access',
     direct ? 'Choose direct permissions here. Access through roles stays separate.' :
       'These permissions apply alongside the databases and dashboards selected here.', [
@@ -164,7 +172,7 @@ export function accessEditor(access, { resources, sources, reload, direct }, sel
   for (const id of ordered) {
     const source = sources?.get(id);
     if (!byProfile.has(id) && !canAssign(source)) continue;
-    const item = profileGrant(id, source, byProfile.get(id), preselect && selectedId === id, refresh);
+    const item = profileGrant(id, source, byProfile.get(id), preselect && selectedId === id, refresh, schemiiAccess);
     if (id === selectedId) item.node.prepend(el('strong', { text: 'Review this profile' }));
     profiles.set(id, item);
   }
@@ -213,17 +221,21 @@ export function accessEditor(access, { resources, sources, reload, direct }, sel
     }
     for (const grant of connections) {
       const { source, name } = profiles.get(grant.connection_id);
+      const schemii = apps.includes('schemii:access');
+      if (grant.allow_schema_apply && !grant.allow_schema_changes) {
+        throw new Error(`Check Review schema for “${name}” or clear Apply schema.`);
+      }
+      if ((grant.allow_schema_changes || grant.allow_schema_apply || grant.allow_import || grant.allow_row_updates)
+          && !(schemii && grant.allow_authoring)) {
+        throw new Error(`Row edits, schema access and imports for “${name}” require both Schemii and App tools.`);
+      }
       if (!source) continue;
       const file = source.mode !== 'server';
-      const schemii = apps.includes('schemii:access');
       if (grant.allow_authoring && !schemii && !((!file || grant.allow_analytics) &&
           (apps.includes('schemoo:access') || apps.includes('schemer:author')))) {
         throw new Error(`Enable Schemii for “${name}” or choose a matching authoring app${file ? ' with Analytics' : ''}.`);
       }
       if (!file) continue;
-      if ((grant.allow_row_updates || grant.allow_schema_changes || grant.allow_import) && !(schemii && grant.allow_authoring)) {
-        throw new Error(`Editing rows, changing schema and importing into “${name}” require both Schemii and App tools.`);
-      }
       if (!grant.allow_authoring && (grant.allow_ai || !grant.allow_analytics ||
           !reports.some(report => report.connection_id === grant.connection_id))) {
         throw new Error(`For dashboard-only access to “${name}”, check Analytics and a matching dashboard, and leave AI off. Clear the profile to revoke access.`);
