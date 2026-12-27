@@ -10,6 +10,7 @@
 .ai-result-set { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 10px; }
 .ai-result-set > time, .ai-result-note { color: var(--muted); font-size: var(--ui-type-helper); }
 .ai-context-attachment { display: flex; grid-area: attachment; align-items: center; justify-content: space-between; gap: 8px; color: var(--accent); font-size: var(--ui-type-helper); }
+.ai-context-attachment > span { min-width: 0; overflow-wrap: anywhere; }
 
 .ui-dialog.ai-settings-dialog { width: min(650px, calc(100vw - 28px)); height: min(780px, calc(var(--ui-visual-viewport-height) - 28px)); }
 .ui-dialog.ai-history-dialog { width: min(620px, calc(100vw - 28px)); max-height: min(680px, calc(var(--ui-visual-viewport-height) - 28px)); }

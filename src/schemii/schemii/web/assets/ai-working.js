@@ -14,21 +14,26 @@ export function askWorking({ connectionId, name }, plan) {
     source.review = { workspaceId, revision, reviewId, digest };
   }
   const label = plan ? `Reviewed rebuild of ${plan.table} on ${name}` : `Readable schema of ${name}`;
-  void handoff(source, label);
+  return handoff(source, label);
 }
 
 export function bindWorkingAssistant(elements, open, available, notice) {
+  const scope = "Use a personal OpenAI or Codex model. Only the attached copy is in scope. A rebuild requires your approval.";
   let source;
   const clear = () => {
+    if (source && elements.notice.textContent === scope) notice("");
     source = undefined;
     elements.attachment.hidden = true;
     elements.attachment.replaceChildren();
   };
   handoff = async (next, label) => {
-    if (!available()) return notice("Finish the current request, then attach the working copy again.");
+    if (!available()) {
+      if (elements.notice.hidden) notice("Finish the current request, then attach the working copy again.");
+      return;
+    }
     clear();
-    await open();
-    if (!available() || !elements.panel.classList.contains("open")) return;
+    const opened = await open();
+    if (!opened || !available() || !elements.panel.classList.contains("open")) return;
     source = next;
     const copy = document.createElement("span");
     copy.textContent = `${label} · Next message only`;
@@ -36,7 +41,7 @@ export function bindWorkingAssistant(elements, open, available, notice) {
     remove.addEventListener("click", () => { clear(); elements.input.focus(); });
     elements.attachment.replaceChildren(copy, remove);
     elements.attachment.hidden = false;
-    notice("Use a personal OpenAI or Codex model. Only the attached copy is in scope. A rebuild requires your approval.");
+    notice(scope);
   };
   window.addEventListener("schemii:sessionchange", clear);
   window.addEventListener("schemii:logout", clear);

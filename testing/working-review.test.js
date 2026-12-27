@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { askWorking, bindWorkingAssistant } from "../src/schemii/schemii/web/assets/ai-working.js";
 import { createSnapshotSession, snapshotStatus } from "../src/schemii/schemii/web/assets/snapshot-workspaces.js";
 import { receiveWorkingOutcome, rememberReview } from "../src/schemii/schemii/web/assets/working-changes.js";
 import { typedBatch } from "../src/schemii/schemii/web/assets/working-import.js";
@@ -11,11 +12,38 @@ const actor = "account";
 const first = "11111111-1111-4111-8111-111111111111";
 const second = "22222222-2222-4222-8222-222222222222";
 
-function storage(t, value) {
-  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value });
-  t.after(() => original ? Object.defineProperty(globalThis, "localStorage", original) : delete globalThis.localStorage);
+function replaceGlobal(t, name, value) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, name);
+  Object.defineProperty(globalThis, name, { configurable: true, value });
+  t.after(() => original ? Object.defineProperty(globalThis, name, original) : delete globalThis[name]);
 }
+
+test("removing a working copy clears only its own notice and a failed open preserves Retry", async t => {
+  replaceGlobal(t, "window", new EventTarget());
+  replaceGlobal(t, "document", { createElement: () => Object.assign(new EventTarget(), {
+    classList: { add() {} }, dataset: {}, content: {}, setAttribute() {}, replaceChildren() {},
+  }) });
+  const notice = {};
+  const show = text => { notice.textContent = text; notice.hidden = !text; };
+  const attachment = { replaceChildren(label, remove) { this.remove = remove; } };
+  const panel = { classList: { contains: () => true } };
+  let loaded = true;
+  const open = async () => { show(loaded ? "" : "Could not load. Retry"); return loaded; };
+  const bound = bindWorkingAssistant({ attachment, notice, panel, input: { focus() {} } }, open, () => true, show);
+  await askWorking(copy);
+  assert.match(notice.textContent, /attached copy/);
+  attachment.remove.dispatchEvent(new Event("click"));
+  assert.ok(notice.hidden);
+  assert.equal(bound.source, undefined);
+  await askWorking(copy);
+  show("New error");
+  bound.clear();
+  assert.equal(notice.textContent, "New error");
+  loaded = false;
+  await askWorking(copy);
+  assert.equal(notice.textContent, "Could not load. Retry");
+  assert.equal(bound.source, undefined);
+});
 
 test("a missing actor or unreadable receipts block deletion while immutable snapshots stay usable", async t => {
   const snapshots = { ...copy, id: "archive", mode: "read_only", connectionId: "sqlite_archive", generation: "1" };
@@ -27,7 +55,7 @@ test("a missing actor or unreadable receipts block deletion while immutable snap
     remove: id => deleted.push(id),
   }, () => {});
   let disabled = true;
-  storage(t, new Proxy({}, { ownKeys() {
+  replaceGlobal(t, "localStorage", new Proxy({}, { ownKeys() {
     if (actorId && disabled) throw new Error("storage disabled");
     return [];
   } }));
@@ -44,7 +72,7 @@ test("resolving the last pending import clears only the recovery warning, includ
   const entries = {
     setItem(key, value) { this[key] = value; }, getItem(key) { return this[key]; }, removeItem(key) { delete this[key]; },
   };
-  storage(t, entries);
+  replaceGlobal(t, "localStorage", entries);
   const session = createSnapshotSession({
     list: () => ({ actorId: actor, profiles: [], workspaces: [copy] }),
     open: () => ({ workspace: copy, canDesign: true, tables: [],

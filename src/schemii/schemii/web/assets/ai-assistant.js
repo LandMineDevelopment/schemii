@@ -233,7 +233,6 @@ function updateContextControls() {
   if (privacyNotice) elements.disclosure.textContent += ` ${privacyNotice}`;
 }
 
-
 function emptyTranscript() {
   return assistantEmpty({
     title: "Ask about the current workspace",
@@ -1102,6 +1101,7 @@ async function openAssistant() {
     await loadAssistant();
     await refresh();
     setNotice("");
+    return true;
   } catch (error) {
     loadFailed = true;
     setNotice("");
