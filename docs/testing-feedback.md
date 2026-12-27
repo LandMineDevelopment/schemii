@@ -88,19 +88,22 @@ while recovery proceeds on an isolated copy. It also checks upgrades from
 teardown separately. It contributes no cases to the shared CI count.
 
 Web assets, frontend registration, document handling and the Artisan sweep
-select a single UI run. It checks eleven views at 1440 and 390 pixels, including
-saved role grants, a working design review and an estimated query plan for
-a read-only snapshot. It retires the instance before the next check. Inspect
-all 22 captures in the private Artisan evidence directory printed by the
-launcher. If cleanup is uncertain, keep the ownership records and investigate
-before running again.
+select a single UI run. It checks 13 views at both 1440 and 390 pixels,
+including saved role grants, a working design review and an estimated query
+plan for a read-only snapshot. The rebuild check expands both definitions,
+tests the acknowledgement and cancels before execution. The import check
+corrects a column mapping, previews typed values and commits one row.
+
+The launcher retires the instance before the next check. Inspect all 26
+captures in the private Artisan evidence directory it prints. If cleanup is
+uncertain, keep the ownership records and investigate before running again.
 
 Schemer changes, shared JavaScript under Schemoo or common web assets,
 `package.json`, the drill test and the `schemer-cache` template select
 `drill`. After any launcher suites, Node runs one offline viewer drill case.
 It checks access and source changes, denial and recovery. Empty files and
 skipped cases fail. With 40 cases per engine, all three suites report
-103 executions across PostgreSQL, SQLite, the UI and the viewer drill.
+107 executions across PostgreSQL, SQLite, the UI and the viewer drill.
 
 ## Static checks
 

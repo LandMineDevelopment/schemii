@@ -4,8 +4,9 @@ Use this opt-in storage when you need a private working copy that can retain
 changes across restarts. The application image checks the mount and its ability
 to roll back a transaction. Provisioning creates no profile or grant.
 [Register a profile and share it](#browse-and-edit-records) to let someone
-browse the copy or correct a record. The [review API](#review-and-apply-a-change)
-also supports limited table rebuilds and typed imports.
+browse the copy or correct a record. From a file diagram, you can also
+[review and apply](#review-and-apply-a-change) limited table rebuilds and
+typed imports.
 [Managed snapshots](sqlite-snapshots.md) remain read-only.
 
 With **Analytics** and the corresponding app permissions, authors can build
@@ -128,8 +129,10 @@ direct grant. Row editing grants none of these additional permissions.
 - **Import data** (`allow_import`) covers import review, execution and
   status independently of schema permissions.
 
-Each rebuild or batch needs its own review and durable PostgreSQL receipt.
-Comparing a saved design alone cannot authorize a write.
+In **Workspaces → File diagrams**, choose **Inspect** beside the working
+copy or **Open** its saved diagram. Each rebuild or batch needs its own
+review and durable PostgreSQL receipt. Enable browser storage so Schemii
+can retain the operation ID if the request is interrupted.
 
 Both operations check the whole database. Limits include a 4 MiB input
 file, 1,000 rows across all tables, 63 declared columns per table, 64 KiB
@@ -139,8 +142,8 @@ generated columns and tables without accessible rowids prevent verification.
 
 ### Prepare a table rebuild
 
-[Save a design](sqlite-snapshots.md#edit-and-export-a-personal-design)
-for one independent table with an `INTEGER PRIMARY KEY` and plain `INTEGER`,
+The [saved design](sqlite-snapshots.md#edit-and-export-a-personal-design)
+may change one independent table with an `INTEGER PRIMARY KEY` and plain `INTEGER`,
 `REAL`, `TEXT` or `BLOB` columns. Append nullable columns or add `NOT NULL`
 to non-key columns containing no nulls. Keep the key, column order, types
 and `STRICT` setting. Indexes, defaults, `AUTOINCREMENT`, checks and foreign
@@ -163,24 +166,58 @@ free for replacement and journaling, plus 8 MiB in the app's scratch
 space. Checks reserve no space. A rebuild can grow the database beyond
 the 4 MiB limit for the next review.
 
-### Prepare an insert batch
+### Review a rebuild in the diagram
 
-Imports work with the snapshot mount disabled. Supply `batch` with a
-`table`, ordered distinct `columns` and 1–100 `rows` of cells in that order.
-Include every primary key. Omit only nullable columns without defaults.
-Allow up to 256 KiB of decoded cell values. The database limits also apply
-after insertion.
+1. Open **Design**, edit the table and choose **Save design**. Choose
+   **Review changes** to compare the definitions, then **Review rebuild**.
+2. Expand **Current and proposed definitions**. Check the table, row count,
+   column mapping, additions, required space and backup verification.
+   With review permission alone you can inspect the plan and close it.
+3. To proceed, acknowledge that the original table will be dropped and
+   replaced, then choose **Rebuild table**. **Cancel** leaves the copy intact.
+4. After **Change committed**, choose **Inspect new baseline** to save a
+   separate diagram. The original still shows the earlier schema.
 
-Each cell has a `storageClass` and matching `value`. Send `integer` as a
-signed 64-bit decimal string, `real` as a finite numeric string, `text` as
-a string, `blob` as paired lowercase hex digits and `null` as JSON null.
-Match the column type. For `NUMERIC`, use integers or nonintegral reals.
+### Import rows from a spreadsheet
+
+Imports work with the snapshot mount disabled. Each batch allows 1–100 rows
+and 256 KiB of decoded cell values. The database limits also apply after
+insertion.
+
+1. If Design is open, choose **Back to diagram**. Choose **Import rows**
+   and select the **Destination table**.
+2. Paste tab-separated cells, one row per line, without headers or quoting.
+   Use `\N` for NULL, `\\N` for the literal text `\N` and lowercase hex pairs
+   for BLOBs. The pasted text can be up to 1 MiB.
+3. Check the destination for each input column. The initial order follows
+   the table. Map every primary key, required column and column with a
+   default. Omit only nullable columns without defaults. They receive NULL.
+4. Choose **Preview rows**. Check the types, values and column order.
+   Use **Edit rows** to correct a mapping or cell. To commit, choose the
+   **Insert** button showing the row count. Wait for **Change committed**
+   before starting another batch.
+
 The server checks inserted values and verifies that existing rows remain
 unchanged. `INSERT OR ABORT` rolls back the batch on conflict, even with
-a replacement policy. Earlier committed batches remain. Confirm each
-commit before reviewing the next batch.
+a replacement policy. Earlier committed batches remain.
+
+### Check an interrupted rebuild or import
+
+In the same browser and account, open **Workspaces → File diagrams**.
+Under **Saved diagrams**, open the original diagram marked **Pending change**
+and choose **Check outcome**. This checks the receipt without resubmitting.
+If access was revoked, ask an administrator to restore it. Schemii remembers
+the operation ID and type without saving pasted rows. Keep the ID if the
+result stays [uncertain](#if-the-outcome-stays-uncertain).
 
 ### Submit and check the result
+
+For API imports, supply `batch` with a `table`, ordered distinct `columns`
+and `rows` of cells in that order. Each cell has a `storageClass` and matching
+`value`. Send `integer` as a signed 64-bit decimal string, `real` as a finite
+numeric string, `text` as a string, `blob` as paired lowercase hex digits
+and `null` as JSON null. Match the column type. For `NUMERIC`, use integers
+or nonintegral reals.
 
 Use POST under `/api/v1/schemii`. Include your `actorId` in review, apply,
 status and disposition requests.

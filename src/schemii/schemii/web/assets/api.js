@@ -20,6 +20,18 @@ export const workingApi = Object.freeze({
   status: (copy, operationId, signal) => workingRequest("status", copy, { operationId }, signal),
 });
 
+function reviewRequest(id, action, body, signal) {
+  return requestJson(`${API_ROOT}/schemii/working-reviews/${encodeURIComponent(id)}/${action}`, { method: "POST", body, signal });
+}
+
+export const workingReviewApi = Object.freeze({
+  preview: (id, body, signal) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/working/review`, {
+    method: "POST", body, signal,
+  }),
+  apply: (id, body, signal) => reviewRequest(id, "apply", body, signal),
+  status: (id, actorId, signal) => reviewRequest(id, "status", { actorId }, signal),
+});
+
 const snapshotDesignRoot = id => `${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/design`;
 
 // Personal SQLite designs share the saved diagram's revision and access checks.
@@ -29,7 +41,7 @@ export const snapshotApi = Object.freeze({
     const [{ workspaces }, discovery] = await Promise.all([
       requestJson(`${SNAPSHOT_ROOT}?savedOnly=true`, options), sources,
     ]);
-    return { workspaces, profiles: discovery?.diagrams ?? [], discoveryFailed: !discovery };
+    return { workspaces, actorId: discovery?.actorId, profiles: discovery?.diagrams ?? [], discoveryFailed: !discovery };
   },
   inspect: (body, options) => requestJson(SNAPSHOT_ROOT, { ...options, method: "POST", body }),
   open: (id, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}`, options),
@@ -144,6 +156,10 @@ export async function discoverConnections(options) {
       .some(reference => reference !== undefined && reference !== database)) continue;
     const writable = mode === "read_write";
     if (permits("inspect_catalog")) diagrams.push({ ...file, canReview: writable && canReview === true,
+      canPlan: writable && canReview === true && permits("migration_review"),
+      canRebuild: writable && canReview === true && permits("migration_review") && permits("migration_apply"),
+      canAskAboutSchema: writable && permits("ai_read"),
+      canImport: writable && permits("bulk_import"),
       canQuery: !writable && permits("console_read"), canBrowse: !writable && permits("browse_rows"),
       canExplain: !writable && permits("console_read") && permits("explain"),
       canExport: !writable && permits("csv_export") });
@@ -153,7 +169,7 @@ export async function discoverConnections(options) {
         allowRowUpdates: canBrowse && permits("update_row"), canCheckOutcome: canCheckOutcome === true });
     }
   }
-  return { servers, diagrams, working };
+  return { actorId, servers, diagrams, working };
 }
 
 export const api = Object.freeze({
