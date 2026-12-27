@@ -1,5 +1,6 @@
 """Working-copy requests, overlapping saves and approval evidence."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
@@ -112,16 +113,23 @@ class Reviews:
         chats = path + "/ai/chats"
         revision = self.api(self.user, "GET", path + "/design")["revision"]
         modes = {"workspace.catalog": "automatic", "migration.apply": "automatic"}
-        provider = AssistantFixture()
+        provider = AssistantFixture(target)
         with patch.object(self.user.app.state.ai_service, "runtime", provider):
             body = dict(providerId="openai", modelId="fixture", capabilities=dict(actionModes=modes))
             chat = self.api(self.user, "POST", chats, body, 201)
             path = "/schemii/ai/chats/" + chat["id"]
             source = dict(connectionId=target["id"])
             message = dict(expectedChatRevision=chat["revision"], expectedDesignRevision=revision, workingSource=source)
+            review = {key: plan[key] for key in ("reviewId", "workspaceId", "revision", "digest")}
+            stale = dict(source, review=dict(review, revision=review["revision"] - 1))
+            request = dict(message, text="Request stale rebuild", workingSource=stale)
+            self.api(self.user, "POST", path + "/messages", request, 202)
+            page = self.api(self.user, "GET", path + "/activity?view=snapshot")
+            assert page["status"] == "failed" and not page["proposals"] and not page["operations"]
+            assert any(e["kind"] == "error" and e["payload"]["code"] == "permission_changed" for e in page["events"])
             self.api(self.user, "POST", path + "/messages", dict(text="Inspect", **message), 202)
             assert provider.round == 2 and self.api(self.user, "GET", path)["status"] == "idle"
-            source["review"] = {key: plan[key] for key in ("reviewId", "workspaceId", "revision", "digest")}
+            source["review"] = review
             status = REVIEWS + plan["reviewId"] + "/status"
             unresolved = dict(operationId=plan["reviewId"], outcome="uncertain", refreshBaseline=False)
             other = self.api(self.user, "POST", chats, body, 201)
@@ -191,8 +199,19 @@ class Reviews:
         assert plan["reviewId"] not in str(page) and "rebuild committed" not in str(page)
 
 
+def check_dialect(profile, context):
+    from schemii.common.backends.registry import dialect, file_namespace
+
+    engine, version = profile["backend"], profile["profileVersion"]
+    codec = dialect(engine, version)
+    assert context == dict(engine=engine, version=version, namespace=file_namespace(engine, version),
+                           identifierExample=codec.quote_identifier("Order Detail"),
+                           escapedIdentifierExample=codec.quote_identifier('Size "XL"'))
+
+
 class AssistantFixture:
-    round = 0
+    def __init__(self, target):
+        self.target, self.round = target, 0
 
     def status(self, owner):
         return {"providers": [{"id": "openai", "available": True, "models": [{"id": "fixture", "status": "active"}]}]}
@@ -201,16 +220,27 @@ class AssistantFixture:
         from schemii.common.ai.pi import PiReply
 
         catalog, apply = "schemii_working_catalog", "schemii_apply_working_review"
-        self.round += 1
         offered = {item["name"] for item in tools}
         assert options["is_authorized"]() and "Assistant host" not in system
+        context = json.loads(system.split("\nCONTEXT ")[1])
+        assert "One attached working copy" in context.pop("scope")
+        check_dialect(self.target, context)
+        if prompt == "Request stale rebuild":
+            assert offered == {catalog}
+            return self.request(provider, model, apply)
+        self.round += 1
         assert offered == ({catalog, apply} if self.round in (3, 4) else {catalog})
         if self.round == 2:
             content = options["messages"][-1]["content"][0]["text"]
             assert "parts" in content
             assert "élan" not in content and "reviewId" not in content
             return PiReply("Done", ())
-        name = catalog if self.round == 1 else apply
+        return self.request(provider, model, catalog if self.round == 1 else apply)
+
+    @staticmethod
+    def request(provider, model, name):
+        from schemii.common.ai.pi import PiReply
+
         message = dict(role="assistant", provider=provider, model=model,
                        content=[dict(type="toolCall", id="request", name=name, arguments={})])
         return PiReply("", ((name, {}),), message, ("request",))

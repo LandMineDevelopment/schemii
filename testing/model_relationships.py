@@ -2,11 +2,11 @@
 
 import csv
 import json
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from copy import deepcopy
 from secrets import token_hex, token_urlsafe
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 from sqlglot import exp
@@ -17,7 +17,7 @@ from schemii.common.auth.service import COOKIE
 from schemii.common.backends import TargetOperation as Op
 from schemii.common.query_executions.cancellation import WorkerSession
 from schemii.common.query_executions.errors import ConsoleServiceError
-from working_reviews import DIAGRAMS
+from working_reviews import DIAGRAMS, check_dialect
 
 KEYS = {"links": ("book", "src", "dst"), "notes": ("id",), "pages": ("book", "page")}
 COLUMNS = {(name, col) for name, key in KEYS.items() for col in key} | {("notes", "title")}
@@ -363,7 +363,54 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
         assert not api(viewer, "GET", root)["dashboards"]
         api(admin, "PATCH", account, access(can_export=True))
         download()
+        if alias and Op.AI_READ in fixture.reads:
+            check_assistant_chats(api, admin, author, viewer, model, dashboard, reader)
         api(viewer, "POST", "/auth/logout")
+
+
+def check_assistant_chats(api, admin, author, viewer, model, dashboard, reader):
+    """Exercise the saved subjects after restart without contacting a provider."""
+    from schemii.common.ai.pi import PiReply
+
+    selection = dict(providerId="openai", aiModelId="fixture")
+    denied = api(viewer, "POST", "/schemer/ai/chats", dict(selection, dashboardId=dashboard["id"]), 404)
+    assert denied["error"]["code"] == "connection_not_found"
+    chats = []
+    with ExitStack() as stack:
+        for product, subject, key, modes, read, write in (
+            ("schemoo", model, "modelId", dict(get_model="ask", list_connections="disabled", list_models="disabled"),
+             "get_model", "update_model"),
+            ("schemer", dashboard, "dashboardId", dict(get_dashboard="ask", list_dashboards="disabled"),
+             "get_dashboard", "update_dashboard"),
+        ):
+            service = getattr(author.app.state, product + "_ai")
+            runtime = stack.enter_context(patch.object(service, "runtime"))
+            runtime.run.return_value = PiReply("Ready", ())
+            path = f"/{product}/ai/chats"
+            body = {**selection, key: subject["id"], "modes": modes}
+            chat = api(author, "POST", path, body, 201)
+            path += "/" + chat["id"]
+            api(author, "POST", path + "/messages", dict(expectedRevision=chat["revision"], text="Help"), 202)
+            current = api(author, "GET", path)
+            assert current["status"] == "idle" and current["messages"][-1]["text"] == "Ready"
+            args, options = runtime.run.call_args
+            system, tools = args[4], args[6]
+            check_dialect(reader, json.loads(system.split("\nDIALECT ")[1].splitlines()[0]))
+            messages = json.dumps(options["messages"], ensure_ascii=False)
+            assert subject["id"] in messages and reader["id"] not in messages
+            assert not any(field in messages for field in ("sourceContract", "tileSummaries", "Café"))
+            assert read in str(tools) and write not in str(tools)
+            chats.append((path, current["revision"], runtime))
+
+        # Retain product, authoring and analytics access. Only AI access changes.
+        reduced = inputs.access(reader, managed=True)
+        reduced["direct_access"]["connections"][0]["allow_ai"] = False
+        api(admin, "PATCH", "/admin/accounts/" + dashboard["ownerId"], reduced)
+        assert api(author, "GET", "/connections/" + reader["id"]) == reader
+        for path, revision, runtime in chats:
+            blocked = api(author, "POST", path + "/messages", dict(expectedRevision=revision, text="Retry"), 404)
+            assert blocked["error"]["code"] == "connection_not_found"
+            runtime.run.assert_called_once()
 
 
 def reopen_files(api, admin, origin, registrations):

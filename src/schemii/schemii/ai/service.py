@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
-from schemii.common.ai.reviews import file_schema, file_target
+from schemii.common.ai.reviews import file_dialect_context, file_schema, file_target
 from schemii.common.connections.models import is_file_id
 from schemii.common.ai.targets import check_source, check_target, fingerprint
 from schemii.common.connections.operations import TargetBinding, TargetOperation
@@ -790,8 +790,7 @@ class AiService:
                     "id": chat.workspace_id,
                     "revision": workspace.revision,
                     "namespace": getattr(workspace, "namespace", None),
-                    "connectionAttached": getattr(workspace, "connection_id", None)
-                    is not None,
+                    "connectionAttached": getattr(workspace, "connection_id", None) is not None,
                 },
                 "readLimits": {
                     "maximumQueriesPerBatch": self.policy.maximum_read_queries_per_batch,
@@ -811,8 +810,9 @@ class AiService:
                 stream.sources.add(LiveSource(fingerprint(binding)))
 
             if attached:
-                context = working.context(binding)
+                context = working.context(self, binding)
             elif file_target(binding):
+                context.update(file_dialect_context(self.services.connections, binding, access=self.connection_access))
                 context["authority"] = {"workspace.catalog": action_modes(chat.capabilities)["workspace.catalog"]}
             else:
                 context["design"] = design.model_dump(by_alias=True)

@@ -4,7 +4,7 @@ import json
 from uuid import UUID
 
 from schemii.common.ai.pi import PiError
-from schemii.common.ai.reviews import inspect_file
+from schemii.common.ai.reviews import file_dialect_context, inspect_file
 from schemii.common.ai.targets import assistant_session, check_target
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import TargetOperation as Op
@@ -457,16 +457,9 @@ def dispatch(service, owner, chat, proposal, operation, action, binding, body, b
     return result.model_dump(mode="json", by_alias=True)
 
 
-def context(binding):
-    from schemii.common.backends.registry import dialect, file_namespace
-
-    engine = binding.identity.resource.backend
-    codec = dialect(engine)
+def context(service, binding):
     return {
-        "engine": engine,
-        "version": codec.version,
-        "namespace": file_namespace(engine),
-        "identifierExample": codec.quote_identifier("Order Detail"),
+        **file_dialect_context(service.services.connections, binding, access=service.connection_access),
         "scope": "One attached working copy. Use only the offered actions. Do not request SQL, credentials, or row data.",
     }
 
