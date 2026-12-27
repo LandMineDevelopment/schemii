@@ -6,7 +6,8 @@ import { importEditor, importPreview } from "./working-import.js";
 const rebuild = "migration_apply";
 const insert = "bulk_import";
 const uuid = id => typeof id === "string" && /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/.test(id);
-const prefix = (actor, workspace) => `schemii.review.${JSON.stringify([actor, workspace])}.`;
+const reviewPrefix = "schemii.review.";
+const prefix = (actor, workspace) => `${reviewPrefix}${JSON.stringify([actor, workspace])}.`;
 const backup = "Ask an administrator for a fresh immutable backup of this exact working copy. Refresh and review again.";
 const unknown = "Outcome unknown. Do not submit again. Check the outcome using this ID. If it stays uncertain, ask an administrator to preserve the original workspace and record recovery separately on a new copy.";
 const outcomes = new Map([
@@ -23,17 +24,32 @@ export function rememberReview(actorId, workspaceId, reviewId, operation) {
   localStorage.setItem(prefix(actorId, workspaceId) + reviewId, operation);
 }
 
+// Only a completed lookup can establish that no operation needs recovery.
+const storageUnavailable = { warning: "Could not check pending changes. Enable browser storage and reload diagrams." };
 export function pendingReview(actorId, workspaceId) {
-  if (!actorId || !workspaceId) return;
+  if (!actorId || !workspaceId) return { warning: "Could not check pending changes. Reload diagrams to verify access." };
   const start = prefix(actorId, workspaceId);
+  let unreadable;
   try {
     for (const key of Object.keys(localStorage)) {
       if (!key.startsWith(start)) continue;
       const reviewId = key.slice(start.length);
       const operation = localStorage.getItem(key);
       if (uuid(reviewId) && [rebuild, insert].includes(operation)) return { operation, reviewId };
+      unreadable = storageUnavailable;
     }
-  } catch { /* Applying requires a successful storage write of its own. */ }
+  } catch { return storageUnavailable; }
+  return unreadable;
+}
+
+export function workspaceReview(actorId, workspace) {
+  // A revoked diagram has no mode. Only a known immutable snapshot is exempt.
+  if (!workspace || workspace.mode === "read_only") return;
+  const pending = pendingReview(actorId, workspace.id);
+  if (!pending?.reviewId) return pending;
+  const warning = workspace.access === "revoked" ? "Pending change · Ask an administrator to restore access."
+    : "A change is unconfirmed. Check the outcome before making another change.";
+  return { ...pending, warning };
 }
 
 function button(text, onClick, style = "") {
@@ -98,6 +114,31 @@ function refusal(error) {
   if (error?.status === 503 && error.code === "working_busy") return outcomes.get("busy");
 }
 
+// Reconcile only the requested ID. A separate tab can still have its own
+// outstanding change on this diagram, even after a definitive response.
+export function receiveWorkingOutcome(session, { operation, reviewId }, result, applyError) {
+  const schema = operation === rebuild;
+  const verified = result?.operationId === reviewId
+    && result.refreshBaseline === (schema && result.outcome === "committed");
+  const committed = verified && result.outcome === "committed";
+  const success = schema ? "Table rebuilt. Inspect the updated copy to save a separate diagram. Your original diagram is preserved."
+    : "Rows inserted. This batch committed.";
+  const message = committed ? success : (verified && outcomes.get(result.outcome)) || refusal(applyError);
+  let warning = "";
+  if (message) {
+    const { actorId, view } = session.state;
+    try { localStorage.removeItem(prefix(actorId, view.workspace.id) + reviewId); }
+    catch { warning = "Could not dismiss the saved operation ID."; }
+  }
+  if (committed && schema) {
+    session.invalidateRead("changed", "The working table was rebuilt. This saved diagram still shows the previous schema.");
+  } else if (!message && schema && session.state.review) {
+    // The prior design comparison can no longer promise an unchanged table.
+    session.invalidateRead(null);
+  } else session.refreshReviews();
+  return { committed, message, warning };
+}
+
 function reviewFailure(error) {
   if (error.code === "working_backup_required") return backup;
   if (error.code === "working_limit") return "Review exceeds the size or storage limit. Reduce the batch or check available space.";
@@ -122,18 +163,18 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
 
   function recover() {
     const receipt = pending();
-    if (receipt) open(receipt.operation, receipt.reviewId);
-    else render();
+    if (receipt?.reviewId) open(receipt.operation, receipt.reviewId);
+    else session.refreshReviews();
   }
 
   function render() {
     const state = session.state;
     const working = state.view?.workspace.mode === "read_write" && !state.blocked && state.busy !== "verify";
-    const receipt = working && pending();
+    const receipt = working && state.pendingReview;
     add.hidden = !working || !!receipt || !allowed(state, insert);
     plan.hidden = !working || !!receipt || !allowed(state, rebuild);
-    check.hidden = !receipt || state.designOpen;
-    designCheck.hidden = !receipt || !state.designOpen;
+    check.hidden = !receipt?.reviewId || state.designOpen;
+    designCheck.hidden = !receipt?.reviewId || !state.designOpen;
     add.disabled = plan.disabled = check.disabled = designCheck.disabled = Boolean(state.busy);
     active?.sync(state);
   }
@@ -141,7 +182,8 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
   function open(operation, recoveryId) {
     const original = session.state;
     if (active || !get("dialog").open || original.busy || original.blocked || !original.view
-        || !original.actorId || (!recoveryId && (!allowed(original, operation) || pending()))) return;
+        || !original.actorId || (!recoveryId && !allowed(original, operation))) return;
+    if (!recoveryId && pending()) return session.refreshReviews();
     const { actorId, view: { workspace } } = original;
     const schema = operation === rebuild;
     const requests = createLatestRequestController();
@@ -295,30 +337,20 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
       function outcome(result, error) {
         applying = cancel.disabled = false;
         finished = true;
-        const committed = result?.outcome === "committed";
-        const verified = result?.operationId === reviewId && result.refreshBaseline === (schema && committed);
-        const message = verified && (committed ? (schema ? "Table rebuilt. Inspect the updated copy to save a separate diagram. Your original diagram is preserved."
-          : "Rows inserted. This batch committed.") : outcomes.get(result.outcome));
-        const known = message || (payload && refusal(error));
+        const { committed, message, warning } = receiveWorkingOutcome(
+          session, { operation, reviewId }, result, payload && error,
+        );
         const denied = [401, 403, 404, 410].includes(error?.status);
         cancel.textContent = "Close";
-        show(known ? (committed ? "Change committed" : "Change not applied") : "Check the outcome",
-          [element("p", { text: known || (denied ? "Access denied. " : "") + unknown }),
+        show(message ? (committed ? "Change committed" : "Change not applied") : "Check the outcome",
+          [element("p", { text: message || (denied ? "Access denied. " : "") + unknown }),
             "Operation ID", receipt],
-          !known && button("Check outcome", () => resolve(reviewId), "primary"),
-          verified && committed && schema && session.state.live && button("Inspect new baseline", () => {
+          !message && button("Check outcome", () => resolve(reviewId), "primary"),
+          committed && schema && session.state.live && button("Inspect new baseline", () => {
             close();
             leave(() => session.open(session.state.live));
           }, "primary"));
-        if (known) {
-          try { localStorage.removeItem(prefix(actorId, workspace.id) + reviewId); }
-          catch { status.textContent = "Could not dismiss the saved operation ID."; }
-        }
-        if (verified && committed && schema) {
-          session.invalidateRead("changed", "The working table was rebuilt. This saved diagram still shows the previous schema.");
-        } else if (!known) {
-          session.invalidateRead(null, "A change is unconfirmed. Check the outcome before making another change.");
-        } else render();
+        status.textContent = warning;
       }
       run(signal => payload ? workingReviewApi.apply(reviewId, payload, signal)
         : workingReviewApi.status(reviewId, actorId, signal), outcome, error => outcome(null, error));
@@ -337,7 +369,9 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
     }
   }
 
-  window.addEventListener("storage", render);
+  window.addEventListener("storage", event => {
+    if (event.key === null || event.key.startsWith(reviewPrefix)) session.refreshReviews();
+  });
   return {
     render,
     get dirty() { return active?.dirty; },

@@ -3,7 +3,7 @@ import { snapshotApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { diagramInventory, grantedDiagram, linkedProfile, matchesDiagram, sourceLabels, validDiagram } from "./workspace-state.js";
 import { bindWorkingReview, reviewWorkingDesign } from "./snapshot-review.js";
-import { bindWorkingChanges, pendingReview } from "./working-changes.js";
+import { bindWorkingChanges, workspaceReview } from "./working-changes.js";
 import { createSnapshotDiagram } from "./snapshot-diagram.js";
 import { bindSnapshotDesign, createSnapshotDesign } from "./snapshot-design.js";
 import { bindSnapshotReads } from "./snapshot-reads.js";
@@ -35,6 +35,7 @@ export function createSnapshotSession(api, render, download) {
 
   function update(patch) {
     state = { ...state, ...patch };
+    state.pendingReview = workspaceReview(state.actorId, state.view?.workspace);
     if (patch.busy || state.comparison !== "current" || !state.designOpen || state.design?.drafts.size) state.review = null;
     render(state);
   }
@@ -182,16 +183,15 @@ export function createSnapshotSession(api, render, download) {
   }
 
   function remove(item) {
-    if (state.busy || state.blocked || !state.workspaces.includes(item) || pendingReview(state.actorId, item.id)) return;
+    if (state.busy || state.blocked || !state.workspaces.includes(item)) return;
+    if (workspaceReview(state.actorId, item)) return update({});
     return run("remove", options => api.remove(item.id, item.revision, options), () => refresh());
   }
 
   return {
     refresh, open, verify, compare, save, remove, design, openDesign, closeDesign, close: () => reset(),
-    end() {
-      ended = true;
-      reset();
-    },
+    end() { ended = true; reset(); },
+    refreshReviews() { if (!ended) update({}); },
     review: () => reviewWorkingDesign({ state, run, update, api, denied }),
     get ended() { return ended; },
     invalidateRead(reason, notice = "") {
@@ -224,7 +224,7 @@ export function snapshotStatus(state) {
   const status = comparisonLabels.get(state.comparison) || (!state.live
     ? comparisonLabels.get("unavailable") : "Saved diagram · Current schema not checked.");
   return [
-    state.notice, status, warnings ? `${warnings} coverage ${warnings === 1 ? "warning" : "warnings"} in details.` : "",
+    state.pendingReview?.warning, state.notice, status, warnings ? `${warnings} coverage ${warnings === 1 ? "warning" : "warnings"} in details.` : "",
     state.conflict && (state.view.canDesign ? "Workspace changed or save unconfirmed. Reopen the diagram or reload in Design."
       : "Workspace changed or save unconfirmed. Reopen the diagram to check your layout."),
     state.dirty ? "Unsaved layout." : "",
@@ -265,11 +265,10 @@ function renderList(list, state, session, askConfirmation) {
       if (saved) {
         const remove = createIconButton({ icon: "delete", className: "compact danger",
           label: revoked ? `Delete revoked diagram ${entry.id}` : `Delete saved diagram ${title}`, tooltip: null });
-        if (pendingReview(state.actorId, entry.id)) {
-          remove.disabled = true;
-          copy.append(element("small", { text: revoked ? "Pending change · Ask an administrator to restore access."
-            : "Pending change · Open the diagram to check the outcome." }));
-        }
+        const pending = workspaceReview(state.actorId, entry);
+        remove.disabled = Boolean(pending);
+        if (pending) copy.append(element("small", { text: pending.reviewId && !revoked
+          ? "Pending change · Open the diagram and choose Check outcome." : pending.warning }));
         remove.addEventListener("click", () => askConfirmation({
           title: "Delete saved diagram?",
           message: `This removes your saved catalog, layout and personal design for ${entry.id}. The source database stays intact.`,
@@ -367,7 +366,8 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
     get("save").disabled = Boolean(busy) || !state.dirty || state.conflict;
     get("diagram").hidden = !visible || data || state.designOpen;
     get("data").hidden = !data;
-    design.render(state, designing);
+    const notice = [state.pendingReview?.warning, state.notice].filter(Boolean).join(" ");
+    design.render({ ...state, notice }, designing);
     review(state, designing);
     changes.render();
     list.hidden = Boolean(view);

@@ -24,6 +24,8 @@ function cell(column, value, row) {
           || !Number.isFinite(real) || (!real && /[1-9]/.test(value.split(/[eE]/)[0]))
           || (column.affinity === "NUMERIC" && Number.isInteger(real)))
         throw new Error(`${at} needs a finite decimal. Use plain digits for whole numbers.`);
+      // Preview and bind the same binary64 value. REAL storage normalizes -0 to 0.
+      value = String(real);
       break;
     }
     case "blob":
