@@ -1,0 +1,384 @@
+import { element, replace } from "#common/dom.js";
+import { workingReviewApi } from "./api.js";
+import { createLatestRequestController } from "./request-coordinator.js";
+import { importEditor, importPreview } from "./working-import.js";
+
+const rebuild = "migration_apply";
+const insert = "bulk_import";
+const uuid = id => typeof id === "string" && /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/.test(id);
+const reviewPrefix = "schemii.review.";
+const prefix = (actor, workspace) => `${reviewPrefix}${JSON.stringify([actor, workspace])}.`;
+const backup = "Ask an administrator for a fresh immutable backup of this exact working copy. Refresh and review again.";
+const unknown = "Outcome unknown. Do not submit again. Check the outcome using this ID. If it stays uncertain, ask an administrator to preserve the original workspace and record recovery separately on a new copy.";
+const outcomes = new Map([
+  ["busy", "The copy was busy. Wait before starting a new review."],
+  ["rolled_back", "The change rolled back. Earlier commits are intact."],
+  ["stale", "The reviewed data or schema changed. Inspect the working copy and start a new review."],
+  ["validation", "The change was rejected. Check types, keys, limits and table constraints before reviewing again."],
+  ["revoked", "Access changed. Ask an administrator to check your permissions."],
+]);
+
+// Store only the IDs needed to recover an interrupted request and its kind.
+// Keep simultaneous tabs independent. Status always checks today's authority.
+export function rememberReview(actorId, workspaceId, reviewId, operation) {
+  localStorage.setItem(prefix(actorId, workspaceId) + reviewId, operation);
+}
+
+// Only a completed lookup can establish that no operation needs recovery.
+const storageUnavailable = { warning: "Could not check pending changes. Enable browser storage and reload diagrams." };
+export function pendingReview(actorId, workspaceId) {
+  if (!actorId || !workspaceId) return { warning: "Could not check pending changes. Reload diagrams to verify access." };
+  const start = prefix(actorId, workspaceId);
+  let unreadable;
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(start)) continue;
+      const reviewId = key.slice(start.length);
+      const operation = localStorage.getItem(key);
+      if (uuid(reviewId) && [rebuild, insert].includes(operation)) return { operation, reviewId };
+      unreadable = storageUnavailable;
+    }
+  } catch { return storageUnavailable; }
+  return unreadable;
+}
+
+export function workspaceReview(actorId, workspace) {
+  // A revoked diagram has no mode. Only a known immutable snapshot is exempt.
+  if (!workspace || workspace.mode === "read_only") return;
+  const pending = pendingReview(actorId, workspace.id);
+  if (!pending?.reviewId) return pending;
+  const warning = workspace.access === "revoked" ? "Pending change · Ask an administrator to restore access."
+    : "A change is unconfirmed. Check the outcome before making another change.";
+  return { ...pending, warning };
+}
+
+function button(text, onClick, style = "") {
+  const control = element("button", { text, type: "button", className: `ui-button compact ${style}` });
+  control.addEventListener("click", () => {
+    if (control.isConnected && !control.disabled && !control.hidden && !document.hidden) onClick();
+  });
+  return control;
+}
+
+function allowed(state, operation) {
+  const { live, view, design, designOpen, review, comparison } = state;
+  if (!state.actorId || state.conflict || live?.mode !== "read_write" || !view?.canDesign
+      || (comparison !== null && comparison !== "current")) return false;
+  if (operation === insert) return !designOpen && live.canImport;
+  return designOpen && live.canPlan && design?.saved && !design.drafts.size
+    && comparison === "current" && review?.length > 0;
+}
+
+function sameNames(names, expected) {
+  return Array.isArray(names) && names.length === expected.length && names.every((name, i) => name === expected[i]);
+}
+
+export function validWorkingPreview(plan, state, operation, batch) {
+  const { id, revision } = state.view.workspace;
+  if (!uuid(plan?.reviewId) || typeof plan.digest !== "string" || !/^[a-f\d]{64}$/.test(plan.digest)
+      || plan.workspaceId !== id || plan.revision !== revision || plan.operation !== operation
+      || plan.destructive !== (operation === rebuild)) return false;
+  if (operation === insert) return plan.table === batch.table && plan.rows === batch.rows.length
+    && sameNames(plan.columns, batch.columns) && sameNames(plan.additions, []) && plan.requiredBytes === null;
+  const desired = state.design.document.objects[state.review[0]];
+  const prior = state.view.catalog.objects.find(item => item.kind === "table" && item.name === plan.table);
+  return state.review.length === 1 && desired?.kind === "table" && desired.name === plan.table
+    && Number.isSafeInteger(plan.rows) && plan.rows >= 0 && Number.isSafeInteger(plan.requiredBytes) && plan.requiredBytes > 0
+    && prior?.columns?.length > 0 && Array.isArray(plan.additions)
+    && sameNames(plan.columns, prior.columns.map(c => c.name))
+    && sameNames([...plan.columns, ...plan.additions], desired.columns.map(c => c.name));
+}
+
+function rebuildDetails(state, plan) {
+  const proposed = state.design.document.objects[state.review[0]];
+  const before = state.view.catalog.objects.find(item => item.kind === "table" && item.name === plan.table);
+  const names = columns => columns.map(name => JSON.stringify(name)).join(", ");
+  const tightened = before.columns.filter((column, i) => !column.not_null && proposed.columns[i].not_null);
+  return [
+    element("p", { text: `${plan.rows} existing ${plan.rows === 1 ? "row" : "rows"} · ${plan.requiredBytes.toLocaleString()} bytes required · Backup verified` }),
+    element("p", { text: `Copy by name · ${names(plan.columns)}` }),
+    plan.additions.length && element("p", { text: `Add with NULL · ${names(plan.additions)}` }),
+    tightened.length && element("p", { text: `Require a value · ${names(tightened.map(c => c.name))}` }),
+    element("details", {}, [element("summary", { text: "Current and proposed definitions" }),
+      element("h3", { text: "Current" }), element("pre", { text: before.sql }),
+      element("h3", { text: "Proposed" }), element("pre", { text: proposed.sql })]),
+  ].filter(Boolean);
+}
+
+// These structured refusals on the first apply precede writer reservation.
+// A transport or permission failure can also occur after commit, so keep its ID.
+function refusal(error) {
+  if (error?.status === 409 && error.code === "working_backup_required") return backup;
+  if (error?.status === 409 && ["working_stale", "workspace_conflict"].includes(error.code)) return outcomes.get("stale");
+  if (error?.status === 422 && ["working_invalid", "working_limit"].includes(error.code)) return outcomes.get("validation");
+  if (error?.status === 503 && error.code === "working_busy") return outcomes.get("busy");
+}
+
+// Reconcile only the requested ID. A separate tab can still have its own
+// outstanding change on this diagram, even after a definitive response.
+export function receiveWorkingOutcome(session, { operation, reviewId }, result, applyError) {
+  const schema = operation === rebuild;
+  const verified = result?.operationId === reviewId
+    && result.refreshBaseline === (schema && result.outcome === "committed");
+  const committed = verified && result.outcome === "committed";
+  const success = schema ? "Table rebuilt. Inspect the updated copy to save a separate diagram. Your original diagram is preserved."
+    : "Rows inserted. This batch committed.";
+  const message = committed ? success : (verified && outcomes.get(result.outcome)) || refusal(applyError);
+  let warning = "";
+  if (message) {
+    const { actorId, view } = session.state;
+    try { localStorage.removeItem(prefix(actorId, view.workspace.id) + reviewId); }
+    catch { warning = "Could not dismiss the saved operation ID."; }
+  }
+  if (committed && schema) {
+    session.invalidateRead("changed", "The working table was rebuilt. This saved diagram still shows the previous schema.");
+  } else if (!message && schema && session.state.review) {
+    // The prior design comparison can no longer promise an unchanged table.
+    session.invalidateRead(null);
+  } else session.refreshReviews();
+  return { committed, message, warning };
+}
+
+function reviewFailure(error) {
+  if (error.code === "working_backup_required") return backup;
+  if (error.code === "working_limit") return "Review exceeds the size or storage limit. Reduce the batch or check available space.";
+  if (error.status === 409) return "The copy or design has changed. Reopen the diagram and check the source before reviewing again.";
+  if (error.status === 422) return "Could not verify this change. Check the column mappings, types and constraints.";
+  return "Review unavailable. Check the working copy and try again.";
+}
+
+export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
+  const get = id => document.getElementById(`snapshot-${id}`);
+  const add = button("Import rows", () => open(insert));
+  const plan = button("Review rebuild", () => open(rebuild), "primary");
+  const check = button("Check outcome", recover);
+  const designCheck = button("Check outcome", recover);
+  get("open-design").after(add, check);
+  get("design-review").after(plan, designCheck);
+  let active;
+
+  function pending() {
+    return pendingReview(session.state.actorId, session.state.view?.workspace.id);
+  }
+
+  function recover() {
+    const receipt = pending();
+    if (receipt?.reviewId) open(receipt.operation, receipt.reviewId);
+    else session.refreshReviews();
+  }
+
+  function render() {
+    const state = session.state;
+    const working = state.view?.workspace.mode === "read_write" && !state.blocked && state.busy !== "verify";
+    const receipt = working && state.pendingReview;
+    add.hidden = !working || !!receipt || !allowed(state, insert);
+    plan.hidden = !working || !!receipt || !allowed(state, rebuild);
+    check.hidden = !receipt?.reviewId || state.designOpen;
+    designCheck.hidden = !receipt?.reviewId || !state.designOpen;
+    add.disabled = plan.disabled = check.disabled = designCheck.disabled = Boolean(state.busy);
+    active?.sync(state);
+  }
+
+  function open(operation, recoveryId) {
+    const original = session.state;
+    if (active || !get("dialog").open || original.busy || original.blocked || !original.view
+        || !original.actorId || (!recoveryId && !allowed(original, operation))) return;
+    if (!recoveryId && pending()) return session.refreshReviews();
+    const { actorId, view: { workspace } } = original;
+    const schema = operation === rebuild;
+    const requests = createLatestRequestController();
+    const heading = element("h2", { attrs: { id: "working-change-title", tabindex: -1 } });
+    const target = element("small", { text: `${workspace.name} · ${workspace.connectionId} · Revision ${workspace.revision}` });
+    const status = element("p", { attrs: { role: "status", tabindex: -1 } });
+    const content = element("div", { className: "working-change-content" });
+    const cancel = button("Cancel", dismiss);
+    const actions = element("footer", { className: "ui-dialog__actions" });
+    const dialog = element("dialog", { className: "ui-dialog working-change", attrs: { "aria-labelledby": heading.id } }, [
+      element("header", { className: "ui-dialog__head" }, [element("div", {}, [heading, target])]),
+      content, status, actions,
+    ]);
+    let editor = null;
+    let applying = false;
+    let suspended = false;
+    let finished = false;
+
+    function show(title, nodes, ...controls) {
+      heading.textContent = title;
+      status.textContent = "";
+      replace(content, ...nodes);
+      replace(actions, cancel, ...controls);
+      dialog.scrollTop = 0;
+      heading.focus();
+    }
+
+    function close() {
+      requests.cancel();
+      active = null;
+      editor = null;
+      dialog.close();
+      dialog.remove();
+      render();
+      if (!document.hidden && get("dialog").open && document.activeElement === document.body && session.state.view)
+        get(session.state.designOpen ? "design-title" : "canvas").focus();
+    }
+
+    function dismiss() {
+      if (applying) return;
+      if (!editor?.dirty) return close();
+      confirm({
+        title: "Discard import?", message: "The pasted rows and column mapping will be cleared.",
+        label: "Discard rows", cancelLabel: "Keep editing", callback: () => { if (dialog.open) close(); },
+      });
+    }
+
+    function sync(state) {
+      if (state.actorId !== actorId || state.view?.workspace !== workspace) return close();
+      if (document.hidden || state.busy === "verify" || state.blocked) {
+        // An unacknowledged write is recoverable by ID. Never recreate approval
+        // after a visibility change, even if the same grants are still present.
+        if (!editor?.dirty || state.blocked) return close();
+        requests.cancel();
+        suspended = true;
+        show("Checking access…", []);
+        target.hidden = true;
+        return;
+      }
+      if (!finished && !recoveryId && !allowed(state, operation)) return close();
+      if (suspended) {
+        suspended = false;
+        target.hidden = false;
+        edit();
+      }
+    }
+
+    async function run(request, accept, fail) {
+      const current = requests.begin();
+      try {
+        const response = await request(current.signal);
+        if (current.isCurrent()) accept(response);
+      } catch (error) {
+        if (current.isCurrent()) fail(error);
+      } finally {
+        current.finish();
+      }
+    }
+
+    function edit() {
+      cancel.textContent = "Cancel";
+      show("Import rows", [editor.node], button("Preview rows", preview, "primary"));
+    }
+
+    function preview() {
+      if (pending()) return refused({});
+      let batch;
+      try { batch = editor?.read(); }
+      catch (error) {
+        status.textContent = error.message;
+        status.focus();
+        return;
+      }
+      const body = { actorId, operation, expectedRevision: workspace.revision, sourceFingerprint: workspace.fingerprint, batch };
+      show(schema ? "Verifying rebuild and backup…" : "Checking rows…", []);
+      run(signal => workingReviewApi.preview(workspace.id, body, signal), result => {
+        if (!validWorkingPreview(result, original, operation, batch)) return refused({});
+        approve(result, batch);
+      }, refused);
+    }
+
+    function refused(error) {
+      const denied = [401, 403, 404, 410].includes(error.status);
+      if (denied) editor = null;
+      cancel.textContent = "Close";
+      show("Review stopped", [denied ? "Access changed or this operation is unavailable for this schema. Reopen the diagram to check access."
+        : reviewFailure(error), " No changes were applied."], editor && button("Edit rows", edit));
+    }
+
+    function approve(result, batch) {
+      if (schema && !original.live.canRebuild) {
+        cancel.textContent = "Close";
+        show("Review table rebuild", [element("h3", { text: JSON.stringify(result.table) }),
+          ...rebuildDetails(original, result), "Review only. Apply schema permission is required to rebuild this table."]);
+        return;
+      }
+      const count = `${result.rows} ${result.rows === 1 ? "row" : "rows"}`;
+      const acknowledge = element("input", { type: "checkbox" });
+      const submit = button(schema ? "Rebuild table" : `Insert ${count}`, () => {
+        if (schema && !acknowledge.checked) return;
+        if (pending()) return refused({});
+        try { rememberReview(actorId, workspace.id, result.reviewId, operation); }
+        catch {
+          status.textContent = "Enable browser storage to remember the operation ID. Nothing was sent.";
+          status.focus();
+          return;
+        }
+        editor = null;
+        resolve(result.reviewId, { actorId, digest: result.digest, confirmed: schema, batch });
+      }, schema ? "danger" : "primary");
+      submit.disabled = schema;
+      acknowledge.addEventListener("change", () => { submit.disabled = !acknowledge.checked; });
+      const details = schema ? [
+        ...rebuildDetails(original, result),
+        element("label", { className: "working-consent" }, [acknowledge,
+          "I understand this drops and replaces the original table in the working copy."]),
+      ] : [
+        element("p", { text: `${count} · Insert only. A conflict cancels the entire batch. Earlier batches remain committed.` }),
+        importPreview(batch),
+        element("small", { text: "Text appears in quotes. Unmapped columns receive NULL." }),
+      ];
+      show(schema ? "Review table rebuild" : "Review import",
+        [element("h3", { text: JSON.stringify(result.table) }), ...details], editor && button("Edit rows", edit), submit);
+    }
+
+    function resolve(reviewId, payload) {
+      applying = !!payload;
+      cancel.disabled = applying;
+      const receipt = element("code", { text: reviewId });
+      show(payload ? "Applying reviewed change…" : "Checking outcome…", ["Operation ID", receipt]);
+      function outcome(result, error) {
+        applying = cancel.disabled = false;
+        finished = true;
+        const { committed, message, warning } = receiveWorkingOutcome(
+          session, { operation, reviewId }, result, payload && error,
+        );
+        const denied = [401, 403, 404, 410].includes(error?.status);
+        cancel.textContent = "Close";
+        show(message ? (committed ? "Change committed" : "Change not applied") : "Check the outcome",
+          [element("p", { text: message || (denied ? "Access denied. " : "") + unknown }),
+            "Operation ID", receipt],
+          !message && button("Check outcome", () => resolve(reviewId), "primary"),
+          committed && schema && session.state.live && button("Inspect new baseline", () => {
+            close();
+            leave(() => session.open(session.state.live));
+          }, "primary"));
+        status.textContent = warning;
+      }
+      run(signal => payload ? workingReviewApi.apply(reviewId, payload, signal)
+        : workingReviewApi.status(reviewId, actorId, signal), outcome, error => outcome(null, error));
+    }
+
+    active = { dismiss, sync, get dirty() { return Boolean(editor?.dirty); } };
+    dialog.addEventListener("cancel", event => { event.preventDefault(); dismiss(); });
+    document.body.append(dialog);
+    openDialog(dialog);
+    if (recoveryId) resolve(recoveryId);
+    else if (schema) preview();
+    else {
+      editor = importEditor(original.view.catalog);
+      if (editor) edit();
+      else show("Import rows", ["No supported writable tables in this diagram."]);
+    }
+  }
+
+  window.addEventListener("storage", event => {
+    if (event.key === null || event.key.startsWith(reviewPrefix)) session.refreshReviews();
+  });
+  return {
+    render,
+    get dirty() { return active?.dirty; },
+    dismiss() {
+      if (!active) return false;
+      active.dismiss();
+      return true;
+    },
+  };
+}

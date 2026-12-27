@@ -42,6 +42,12 @@ function inspect(focusOnly) {
   if (focusOnly) return errors;
   if (document.documentElement.scrollWidth > innerWidth || document.body.scrollWidth > innerWidth)
     errors.push("horizontal page overflow");
+  for (const heading of root.querySelectorAll(".sqlite-grid thead th:first-child")) {
+    if (!heading.checkVisibility()) continue;
+    const text = document.createRange();
+    text.selectNodeContents(heading);
+    if (text.getClientRects().length !== 1) errors.push("Row heading must fit on one line");
+  }
 
   const boxes = [];
   const controls = 'a[href],button,summary,input,select,textarea,[role="button"],[role="combobox"]';
@@ -90,7 +96,8 @@ const viewport = width => ({ width, height: width === 390 ? 844 : 900 });
 
 async function populated(page, view) {
   const locate = page.locator.bind(page);
-  const click = name => page.getByRole("button", { name, exact: true }).click();
+  const button = name => page.getByRole("button", { name, exact: true });
+  const click = name => button(name).click();
   const box = name => page.getByRole("checkbox", { name, exact: true });
   async function pair(name, previous, target) {
     const grants = name === "grants";
@@ -100,7 +107,7 @@ async function populated(page, view) {
       await previous.evaluate(node => node.scrollIntoView({ block: "center" }));
       if (grants) {
         const apply = box("Apply schema"), insert = box("Import data");
-        const remove = page.getByRole("button", { name: "Delete role", exact: true });
+        const remove = button("Delete role");
         for (const [control, key = "Tab"] of [
           [previous], [target], [apply], [insert],
           [remove, "Shift+Tab"], [insert, "Shift+Tab"], [apply, "Shift+Tab"],
@@ -113,6 +120,54 @@ async function populated(page, view) {
       await view(name, target, grants);
       await expect(target).toBeFocused();
     }
+  }
+
+  async function reviewRebuild() {
+    const open = button("Review rebuild");
+    await open.press("Enter");
+    const review = page.getByRole("dialog", { name: "Review table rebuild" });
+    await expect(review).toContainText(/1 existing row .*Backup verified/);
+    await expect(review).toContainText('Add with NULL · "body"');
+    const disclosure = review.locator("summary");
+    await page.keyboard.press("Tab");
+    await expect(disclosure).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(review.locator("pre")).toContainText(["title TEXT NOT NULL", "body TEXT"]);
+    await expect(review.locator("pre").last()).toBeVisible();
+    const rebuild = button("Rebuild table");
+    await expect(rebuild).toBeDisabled();
+    await pair("working-rebuild", disclosure, review.getByRole("checkbox", { name: /drops and replaces/ }));
+    await page.keyboard.press("Space");
+    await expect(rebuild).toBeEnabled();
+    await page.keyboard.press("Escape");
+    await expect(open).toBeFocused();
+  }
+
+  async function importRows() {
+    await page.setViewportSize(viewport(390));
+    const open = button("Import rows");
+    await page.keyboard.press("Tab");
+    await expect(open).toBeFocused();
+    await page.keyboard.press("Enter");
+    const editor = page.getByRole("dialog", { name: "Import rows" });
+    await editor.getByLabel("Tab-separated rows").fill("Meeting notes\t2");
+    await click("Preview rows");
+    const status = editor.getByRole("status");
+    await expect(status).toBeFocused();
+    await expect(status).toContainText(/Row 1, "id".*integer/);
+    await editor.getByLabel("Input column 1").selectOption({ label: '"title" · text · required' });
+    await editor.getByLabel("Input column 2").selectOption({ label: '"id" · integer · required' });
+    await click("Preview rows");
+    const table = page.getByRole("table", { name: "Reviewed rows" });
+    await expect(table.getByRole("columnheader")).toHaveText(["Row", /title\s*text/, /id\s*integer/]);
+    await expect(table.getByRole("cell")).toHaveText(['"Meeting notes"', "2"]);
+    await pair("working-import", button("Edit rows"), button("Insert 1 row"));
+    await page.keyboard.press("Enter");
+    const receipt = page.getByRole("dialog", { name: "Change committed" });
+    await expect(receipt).toContainText("Rows inserted. This batch committed.");
+    await expect(receipt.getByRole("heading")).toBeFocused();
+    await receipt.getByRole("button", { name: "Close" }).click();
+    await expect(open).toBeFocused();
   }
 
   await page.goto("/admin#databases/working-copies");
@@ -160,9 +215,11 @@ async function populated(page, view) {
   const change = locate("#snapshot-design-changes button");
   await expect(change).toHaveText("table · notes");
   await pair("working-design", locate("#snapshot-design-explore"), change);
+  await reviewRebuild();
 
   await page.keyboard.press("Escape");
   await expect(locate("#snapshot-open-design")).toBeFocused();
+  await importRows();
   await locate("#snapshot-back").click();
   await locate("#snapshot-list").getByRole("button", { name: /^Inspect Archive.*Snapshot · Generation 1$/ }).click();
   await locate("#snapshot-query").click();

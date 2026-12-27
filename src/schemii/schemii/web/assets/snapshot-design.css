@@ -109,3 +109,53 @@
   border-bottom: 1px solid var(--line);
 }
 #snapshot-design-changes button { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Reviewed changes sit over the current diagram. Keep the whole dialog
+   scrollable when a touch keyboard reduces the viewport. */
+.ui-dialog.working-change {
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: var(--ui-type-body);
+  line-height: 1.5;
+}
+.working-change .ui-dialog__head > div { flex: 1 1 0; }
+.working-change .ui-dialog__actions { flex-wrap: wrap; }
+.working-change .ui-dialog__actions button:first-child { margin-right: auto; }
+.working-change :is(h3, p, pre) { margin: 0; font-size: inherit; }
+.working-change :is(h3, code, pre) { font-family: var(--font-mono); white-space: pre-wrap; unicode-bidi: isolate; }
+.working-change :is(summary, .working-consent) { cursor: pointer; padding-block: 8px; }
+.working-change :is(summary, .working-change-content small) { color: var(--muted); font-size: var(--ui-type-helper); }
+.working-change pre { padding: 8px; background: var(--bg); border-radius: var(--radius-sm); }
+.working-change-content, .working-import, .working-mapping, .working-import label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.working-change-content { padding: 16px 18px; }
+.working-change .sqlite-grid { max-height: min(42dvh, 360px); border: 1px solid var(--line); }
+.working-change > [role="status"]:not(:empty) { padding: 0 18px 14px; color: var(--warning); }
+.working-consent {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--warning);
+}
+.working-consent input { flex: none; width: 18px; height: 18px; margin: 0; }
+.working-mapping { grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); }
+.working-mapping:empty { display: none; }
+.working-import label { gap: 4px; }
+.working-import :is(select, textarea) {
+  min-width: 0;
+  width: 100%;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+}
+.working-import textarea { font-family: var(--font-mono); tab-size: 4; resize: vertical; }
+@media (max-width: 680px) {
+  .working-change-content { padding: 12px; }
+  .working-import :is(select, textarea) { font-size: 16px; min-height: 44px; }
+  .working-change .ui-dialog__actions { gap: 5px; padding-inline: 10px; }
+}

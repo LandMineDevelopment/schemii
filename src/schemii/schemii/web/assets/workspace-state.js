@@ -173,7 +173,7 @@ export function diagramInventory(index) {
     }
   }
   const notice = index.discoveryFailed ? "Live sources unavailable. Reload to try again. Saved diagrams are still available." : "";
-  return { profiles, workspaces, notice };
+  return { profiles, workspaces, notice, actorId: typeof index.actorId === "string" ? index.actorId : null };
 }
 
 export function linkedProfile(index, saved) {

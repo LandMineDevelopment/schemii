@@ -3,7 +3,7 @@ import { createIconElement } from "#common/ui.js";
 import { discoverConnections, workingApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { sourceLabels } from "./workspace-state.js";
-import { cellNode, renderSnapshotPage } from "./snapshot-results.js";
+import { cellNode, renderSnapshotPage, validInteger } from "./snapshot-results.js";
 
 const pageSize = 50;
 const access = copy => !copy.canBrowse ? "Save outcomes only" : copy.allowRowUpdates ? "Edit existing rows" : "Read only";
@@ -37,12 +37,6 @@ function receipts(copy) {
     } catch { /* Ignore damaged entries; never send their contents to the server. */ }
   }
   return pending;
-}
-
-function validInteger(text) {
-  if (typeof text !== "string" || !/^(0|-?[1-9]\d{0,18})$/.test(text)) return false;
-  const value = BigInt(text);
-  return value >= -(2n ** 63n) && value < 2n ** 63n;
 }
 
 function readOnlyField(column, cell, editing = false) {

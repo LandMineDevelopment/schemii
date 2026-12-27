@@ -58,7 +58,7 @@
 }
 .sqlite-grid th { position: sticky; z-index: 1; background: var(--panel); }
 .sqlite-grid thead th { top: 0; background: var(--panel-2); }
-.sqlite-grid th:first-child { left: 0; width: 1%; color: var(--muted); font-weight: 400; text-align: right; }
+.sqlite-grid th:first-child { left: 0; width: 1%; color: var(--muted); font-weight: 400; text-align: right; white-space: nowrap; }
 .sqlite-grid thead th:first-child { z-index: 2; }
 .sqlite-grid span {
   display: block;

@@ -1,6 +1,12 @@
 import { element, replace } from "#common/dom.js";
 import { SNAPSHOT_PAGE_SIZE } from "./api.js";
 
+export function validInteger(text) {
+  if (typeof text !== "string" || !/^(0|-?[1-9]\d{0,18})$/.test(text)) return false;
+  const value = BigInt(text);
+  return value >= -(2n ** 63n) && value < 2n ** 63n;
+}
+
 function validCell(cell) {
   switch (cell?.storageClass) {
     case "integer":
@@ -61,10 +67,10 @@ function pageType(rows, index) {
   return types.size === 1 ? [...types][0] : null;
 }
 
-export function renderSnapshotPage(grid, page, { compact = false, rowAction } = {}) {
+export function renderSnapshotPage(grid, page, { compact = false, rowAction, label = "Query results" } = {}) {
   replace(grid);
   if (!page) return;
-  const table = element("table", { attrs: { "aria-label": "Query results" } });
+  const table = element("table", { attrs: { "aria-label": label } });
   const head = element("thead");
   const header = element("tr");
   header.append(element("th", { text: "Row", attrs: { scope: "col" } }));
