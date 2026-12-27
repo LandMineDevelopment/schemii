@@ -26,6 +26,7 @@ SNAPSHOT = frozenset({Op.ASSIGN_ROLE, Op.TEST_CONNECTION, Op.INSPECT_CATALOG, Op
                       Op.MODEL_READ, Op.REPORT_READ, Op.REPORT_EXPORT, Op.AI_READ})
 WORKING = SNAPSHOT | {Op.AI_WRITE, Op.UPDATE_ROW, Op.MIGRATION_REVIEW, Op.MIGRATION_APPLY, Op.BULK_IMPORT}
 SERVER = SNAPSHOT | {Op.RAW_SESSION, Op.BULK_IMPORT, Op.AI_WRITE, Op.MIGRATION_REVIEW, Op.MIGRATION_APPLY}
+DUCKDB = SNAPSHOT - {Op.EXPLAIN}
 
 # Both references omit the parent columns. Neither component alone identifies a page.
 SEED = (
@@ -82,6 +83,20 @@ def snapshot_reference(api, admin, path):
     return dict(snapshotId=item["snapshotId"], generation=item["generation"])
 
 
+def seed_duckdb(path):
+    assert path == ROOT / "duckdb"
+    subprocess.run([sys.executable, "-m", "schemii.common.duckdb.operator"],
+                   input=";\n".join(SEED), text=True, check=True)
+
+
+def duckdb_reference(api, admin, path):
+    actor = api(admin, "GET", "/auth/me")["user"]["id"]
+    files = admin.app.state.services.connections.managed_files("duckdb")
+    item, = files.list_available(actor)
+    assert item.mode == "read_only" and item.snapshot_id.startswith("resource_")
+    return dict(backend="duckdb", profileVersion=1, resourceId=item.snapshot_id, generation=item.generation)
+
+
 @dataclass(frozen=True)
 class Fixture:
     engine: str
@@ -105,6 +120,9 @@ FIXTURES = (
     Fixture("sqlite", "main", SNAPSHOT, WORKING, 2, replace_table, detail_plan,
             analyze=False, list_aggregate=False, cast_instants=False, counted_pages=True,
             seed=seed_snapshot, reference=snapshot_reference),
+    Fixture("duckdb", "main", DUCKDB, DUCKDB, 2, None, None,
+            analyze=False, list_aggregate=False, cast_instants=True, counted_pages=True,
+            seed=seed_duckdb, reference=duckdb_reference),
 )
 
 

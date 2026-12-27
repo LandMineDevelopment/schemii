@@ -66,6 +66,7 @@
       "cffi": "2.1.1",
       "click": "8.5.0",
       "cryptography": "50.0.1",
+      "duckdb": "1.5.6",
       "fastapi": "0.141.1",
       "h11": "0.16.0",
       "idna": "3.19",
@@ -150,8 +151,8 @@
     ]
   },
   "dependency_inputs": {
-    "pyproject.toml": "9f6d4f0da6efb1b12b58a83594ce287e4c9185a5e528592c9f1cadd1f2fa3f70",
-    "constraints.docker.txt": "710bfbb8390d15df4be136145e343d7cfdc2d7e7d4719a96b61f2eaf0e6605d2",
+    "pyproject.toml": "677901368f3c6ee53fc9182a9c2553def8a7438bfa59b6c0fcac132833cdd1a0",
+    "constraints.docker.txt": "fa59a434e8a0d4228c39913eb789839ed84cadde742bf9e755d49380844609b4",
     "ai/prototype/package.json": "28af9f47a08a279cd0fb374d61d80087e38f0fced9e2689f23fcb7da7dc8649c",
     "ai/prototype/package-lock.json": "fffb5de9f1469868dc611117161ad8dbdff10dad4713cb733ed16abbdc0a6ad9"
   },
