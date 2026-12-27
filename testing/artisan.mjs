@@ -42,6 +42,12 @@ function inspect(focusOnly) {
   if (focusOnly) return errors;
   if (document.documentElement.scrollWidth > innerWidth || document.body.scrollWidth > innerWidth)
     errors.push("horizontal page overflow");
+  for (const heading of root.querySelectorAll(".sqlite-grid thead th:first-child")) {
+    if (!heading.checkVisibility()) continue;
+    const text = document.createRange();
+    text.selectNodeContents(heading);
+    if (text.getClientRects().length !== 1) errors.push("Row heading must fit on one line");
+  }
 
   const boxes = [];
   const controls = 'a[href],button,summary,input,select,textarea,[role="button"],[role="combobox"]';
