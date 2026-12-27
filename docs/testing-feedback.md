@@ -31,6 +31,10 @@ relevant check and record its result and elapsed time.
 - For the shared adapter cases, confirm image readiness with
   `./start.sh --check-adapters`, then run `./start.sh --test-adapters`.
   Use `./start.sh --prepare-adapters` to warm missing or stale images.
+- For persistent managed-file registration and analytics, use the prepared
+  images and run `./start.sh --test-adapters --managed`. Check that the
+  `managed-files` report passed with timings for `registration` and `restart`,
+  followed by a successful cleanup record.
 - For working-copy recovery, use the same prepared images and run
   `./start.sh --test-adapters --recovery` separately. Check that the
   `working-recovery` report passed with timings for `interruption`,
@@ -73,12 +77,19 @@ adapter suite. Each registered engine must report the same 40–60 distinct
 cases and per-case timings with no skips. The launcher provides disposable
 PostgreSQL and managed SQLite fixtures.
 
-The shared suite and the separate recovery run each have a 27-second runner
-limit. The shared edit case covers a denied unclaimed write, a durable save,
-replay and a stale edit.
+The shared suite, managed-file checks and recovery checks each have a
+27-second runner limit. The shared edit case covers a denied unclaimed
+write, a durable save, replay and a stale edit.
 The paired review and apply cases check SQLite grants, reject unsafe
 cascades, replay approved rebuilds and imports, and verify that a conflict
 rolls back the entire batch.
+
+The managed-file command registers each mounted file twice and grants a
+reader access to one profile in disposable PostgreSQL metadata. A fresh
+process checks the picker, saved diagram, model, shared dashboard, drill
+and export. It changes grants in the active session and checks that the
+second profile cannot unlock the first profile's saved work. Record this
+run separately. It adds no cases to the shared CI count.
 
 The separate recovery command uses a fresh disposable fixture. It checks
 overlapping saves, lost receipts after commit and interrupted approvals.
