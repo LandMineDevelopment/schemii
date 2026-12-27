@@ -24,6 +24,10 @@ Outcome = Literal[
 Factory = Callable[[], Any] | None
 
 
+class ReservationBusy(Exception):
+    """A different claim blocked this write and its rejection is durable."""
+
+
 def _digest(value: object) -> bool:
     return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
@@ -161,35 +165,44 @@ class WorkingClaim:
                     cursor, binding.actor_id, request.workspace_id, lock="share"
                 )
                 binding.require_current(workspace.binding)
-            # PostgreSQL serializes competing inserts on either partial unique
-            # index. Legacy unknowns cannot be localized even by a live profile.
-            cursor.execute(
-                """
-                INSERT INTO schemii.working_outcomes
-                    (operation_id, actor_id, profile_id, revision, operation, workspace_id,
-                     review_digest, request_fingerprint, nonce, store_id, writable_id,
-                     device, inode, birth)
-                SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                WHERE NOT EXISTS (
-                    SELECT FROM schemii.working_outcomes
-                    WHERE nonce IS NULL AND outcome = 'uncertain'
+            # Only the uncertain insert participates in the two file indexes.
+            # A busy receipt must still clear the same ID, nonce and legacy
+            # checks. It cannot replace another invocation or open a writer.
+            for outcome in ("uncertain", "busy"):
+                cursor.execute(
+                    """
+                    INSERT INTO schemii.working_outcomes
+                        (operation_id, actor_id, profile_id, revision, operation, workspace_id,
+                         review_digest, request_fingerprint, nonce, store_id, writable_id,
+                         device, inode, birth, outcome)
+                    SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    WHERE NOT EXISTS (
+                        SELECT FROM schemii.working_outcomes
+                        WHERE nonce IS NULL AND outcome = 'uncertain'
+                    )
+                    ON CONFLICT DO NOTHING
+                    """,
+                    (
+                        *request.values(),
+                        self._fingerprint,
+                        self._nonce,
+                        file.store,
+                        file.resource,
+                        file.device,
+                        file.inode,
+                        file.birth,
+                        outcome,
+                    ),
                 )
-                ON CONFLICT DO NOTHING
-                """,
-                (
-                    *request.values(),
-                    self._fingerprint,
-                    self._nonce,
-                    file.store,
-                    file.resource,
-                    file.device,
-                    file.inode,
-                    file.birth,
-                ),
-            )
-            if cursor.rowcount != 1:
+                if cursor.rowcount == 1:
+                    break
+                if cursor.rowcount != 0:
+                    raise WorkingError("working_uncertain")
+            else:
                 raise WorkingError("working_uncertain")
-        # Do not issue the nonce until PostgreSQL acknowledged the claim.
+        # Neither result is definitive until PostgreSQL acknowledges commit.
+        if outcome == "busy":
+            raise ReservationBusy()
         self._file = file
         self._phase = "reserved"
         return self._nonce

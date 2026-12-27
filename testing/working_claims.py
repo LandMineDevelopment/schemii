@@ -3,11 +3,12 @@
 import os
 import traceback
 from base64 import urlsafe_b64encode
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from multiprocessing import get_context
 from secrets import token_bytes, token_urlsafe
 from tempfile import NamedTemporaryFile
+from threading import Event
 from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
@@ -125,11 +126,14 @@ class Editor:
         assert status == dict(operationId=body["operationId"], outcome=outcome)
         self.save(body, outcome)
 
-    def blocked(self):
+    def blocked(self, *, legacy=False):
         current = self.read("pending")
         request = self.change(current, "blocked")
-        error = self.api(self.user, "POST", self.path + "/save", request, 503)["error"]
-        assert error["code"] == "working_uncertain"
+        if legacy:
+            error = self.api(self.user, "POST", self.path + "/save", request, 503)["error"]
+            assert error["code"] == "working_uncertain"
+        else:
+            self.save(request, "busy")
         assert self.read("pending") == current
 
 
@@ -184,7 +188,7 @@ def check_upgrade(api, origin, writable, key, root, author):
     with application(origin, env) as (admin, user, factory):
         actor, profile = setup(api, admin, user, writable, root, author)
         assert profile["id"] != deleted
-        Editor(api, user, actor, profile).blocked()
+        Editor(api, user, actor, profile).blocked(legacy=True)
         with factory() as connection, connection.cursor() as cursor:
             cursor.execute("""
                 SELECT operation_id FROM schemii.working_outcomes
@@ -211,10 +215,43 @@ def claim_settings():
         yield settings("claims", key.name), root, author
 
 
-def commit_row(editor, factory, writable):
+def overlapping_save(editor, before, saved):
+    from schemii.schemii.working_claims import WorkingClaim
+
+    admitted, release = Event(), Event()
+    reserve = WorkingClaim.reserve
+
+    def pause(*args):
+        nonce = reserve(*args)  # The real transaction committed and returned its connection.
+        admitted.set()
+        assert release.wait(5)
+        return nonce
+
+    other = editor.change(before, "competing")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with patch.object(WorkingClaim, "reserve", pause):
+                writer = pool.submit(editor.save, saved, "committed")
+                assert admitted.wait(5)
+            editor.save(saved, "uncertain")
+            editor.save(other, "busy")
+            assert not writer.done()
+        finally:
+            release.set()
+        writer.result()
+    editor.replay(other, "busy")
+    changed = dict(saved, operationId=other["operationId"])
+    error = editor.api(editor.user, "POST", editor.path + "/save", changed, 409)["error"]
+    assert error["code"] == "working_stale"
+
+
+def commit_row(editor, factory, writable, *, overlap=False):
     before = editor.read("Café")
     saved = editor.change(before, "new")
-    editor.save(saved, "committed")
+    if overlap:
+        overlapping_save(editor, before, saved)
+    else:
+        editor.save(saved, "committed")
     current = editor.read("new")
     original = evidence(factory, saved, "committed", writable, current)
     return before, saved, current, original
@@ -265,7 +302,7 @@ def check_recovery(api, origin, timings):
             writable = first["writableId"]
             editor = Editor(api, user, actor, first)
             # Preserve a known prior commit alongside the unresolved receipt.
-            _, saved, current, original = commit_row(editor, factory, writable)
+            _, saved, current, original = commit_row(editor, factory, writable, overlap=True)
             pending = editor.change(current, "pending")
             with lose_publication(factory):
                 editor.save(pending, "uncertain")

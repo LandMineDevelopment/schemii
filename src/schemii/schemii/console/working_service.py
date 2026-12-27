@@ -11,7 +11,7 @@ from schemii.common.backends.files import SnapshotReadError, WorkingError
 from schemii.common.backends.working import WorkingFile, WorkingWrite
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.store import ConnectionNotFoundError
-from schemii.schemii.working_claims import Factory, Outcome, Receipt, WorkingClaim
+from schemii.schemii.working_claims import Factory, Outcome, Receipt, ReservationBusy, WorkingClaim
 
 _FAILURES: dict[str, Outcome] = {
     "working_busy": "busy",
@@ -68,6 +68,8 @@ class WorkingOutcomes:
             if not claim.reserved:
                 raise WorkingError("working_denied")
             return claim.finish(outcome)
+        except ReservationBusy:
+            return "busy"
         except WorkingError as error:
             if error.code != "working_uncertain":
                 raise
