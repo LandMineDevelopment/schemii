@@ -6,7 +6,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass
 from hashlib import sha256
@@ -256,6 +256,12 @@ def _reopen_file(api, origin, env, root, registration, progress):
     progress.emit("worker-stop")
 
 
+def _abort_startup(ready):
+    # A broken barrier must not replace the original submission or worker error.
+    with suppress(Exception):
+        ready.abort()
+
+
 def _restart_files(api, origin, env, root, files, progress):
     from working_claims import restart_worker
 
@@ -268,24 +274,38 @@ def _restart_files(api, origin, env, root, files, progress):
         ready = context.Barrier(len(workers), timeout=8)
         with ProcessPoolExecutor(max_workers=len(workers), mp_context=context,
                                  initializer=_init_worker, initargs=(ready,)) as pool:
-            jobs = {}
+            jobs, failure = {}, None
             try:
                 for engine, worker in workers.items():
                     worker.begin_provider(engine)
                     worker.emit("worker-spawn")
-                    job = pool.submit(restart_worker, _reopen_file, api, origin, env, root, files[engine], worker)
+                    try:
+                        job = pool.submit(restart_worker, _reopen_file, api, origin, env, root, files[engine], worker)
+                    except Exception as error:
+                        failure = error
+                        _abort_startup(ready)
+                        break
                     jobs[job] = worker
+                # A peer past startup may still finish successfully. Record its own finish time.
                 for job in as_completed(jobs):
-                    job.result()
+                    try:
+                        job.result()
+                    except Exception as error:
+                        if failure is None:
+                            failure = error
+                            _abort_startup(ready)
+                        continue
                     worker = jobs[job]
                     worker.emit("worker-stop", complete=True)
                     worker.emit("provider", complete=True)
                     progress.last_completed = worker.last_completed
             except BaseException:
-                ready.abort()
+                _abort_startup(ready)
                 raise
             progress.emit("pool-join")
         progress.emit("pool-join", complete=True)
+        if failure is not None:
+            raise failure
 
 
 def check_managed(api, origin, timings):
