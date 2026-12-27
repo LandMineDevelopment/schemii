@@ -1,9 +1,8 @@
 # Sourced only by start.sh. No application stack, inherited DSN or published port.
 [[ ${BASH_SOURCE[1]-} -ef "$ROOT_DIR/start.sh" ]] || exit 2
-adapter_seconds=17
+adapter_seconds=27
 legacy_setup=
 if [[ $# == 2 && $1 == --test-adapters && ${2-} == --recovery ]]; then
-  adapter_seconds=27
   legacy_setup='CREATE DATABASE legacy OWNER metadata_login;'
 elif [[ $# != 1 ]]; then
   fail "only --test-adapters accepts the optional --recovery flag"
@@ -102,6 +101,24 @@ exercise() {
   SCHEMII_PRIMARY_WORKTREE_ROOT=$root
   snapshot_operator --snapshot-add "$root/seed.sqlite" Notes >&2
   writable_operator --writable-add "$root/seed.sqlite" Notes >&2
+  # The reviewed rebuild needs an exact backup, independent of the paired Notes catalog.
+  sqlite3 -batch -init /dev/null "$root/actions.sqlite" "
+    CREATE TABLE parts(id INTEGER PRIMARY KEY, title TEXT);
+    INSERT INTO parts VALUES (3,'élan'),(9,'old');
+    CREATE TABLE parents(id INTEGER PRIMARY KEY, label TEXT);
+    CREATE TABLE orders(id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE ON CONFLICT REPLACE);
+    CREATE TABLE children(id INTEGER PRIMARY KEY,
+      parent_id INTEGER REFERENCES parents(id) ON DELETE CASCADE,
+      order_id INTEGER REFERENCES orders(id) ON DELETE CASCADE);
+    INSERT INTO parents VALUES (1,'parent');
+    INSERT INTO orders VALUES (1,'original');
+    INSERT INTO children VALUES (7,1,1);"
+  snapshot_operator --snapshot-add "$root/actions.sqlite" Actions >&2
+  writable_operator --writable-add "$root/actions.sqlite" Actions >&2
+  if [[ ${1-} == --recovery ]]; then
+    writable_operator --writable-add "$root/actions.sqlite" Interrupted >&2
+    writable_operator --writable-add "$root/actions.sqlite" Recovery >&2
+  fi
   snapshot_prepare
   writable_prepare
   writer=$(openssl rand -hex 24)
@@ -157,6 +174,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/bulk_cancellation.py,dst=/testing/bulk_cancellation.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/model_relationships.py,dst=/testing/model_relationships.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/working_claims.py,dst=/testing/working_claims.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/working_reviews.py,dst=/testing/working_reviews.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \
     "$runner" timeout -k 1 "$adapter_seconds" sh -ec '
       python -c "import schemii,sys; sys.exit(not __debug__ or schemii.__file__ != \"/src/schemii/__init__.py\")"

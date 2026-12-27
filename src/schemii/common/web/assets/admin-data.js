@@ -18,7 +18,8 @@ export const permissions = {
   allow_analytics: 'Analytics',
   allow_ai: 'AI',
   allow_row_updates: 'Edit existing rows',
-  allow_schema_changes: 'Change schema',
+  allow_schema_changes: 'Review schema',
+  allow_schema_apply: 'Apply schema',
   allow_import: 'Import data',
 };
 export const canAssign = source => source?.available === true && source.actions.includes('assign_role');

@@ -29,6 +29,7 @@ class Scope(Enum):
     GENERATED = auto()
     PREVIEW = auto()
     UPDATE = auto()
+    INSERT = auto()
 
 
 _MAX_SQL = 8192
@@ -53,6 +54,7 @@ _FUNCTIONS = {
     Scope.INSPECT: set(),
     Scope.PREVIEW: set(),
     Scope.UPDATE: set(),
+    Scope.INSERT: set(),
     Scope.GENERATED: FUNCTIONS,
     Scope.READ: {
         "abs",
@@ -143,6 +145,7 @@ def install(
     update: tuple[str, frozenset[str]] | None = None,
     *,
     allowed_columns: frozenset[tuple[str, str]] | None = None,
+    insert: str | None = None,
 ) -> bool:
     """The opener has already disabled extensions and untrusted schema."""
     import sqlite3
@@ -171,7 +174,7 @@ def install(
             # SQLite must decode a cell before we can truncate it for display.
             # Permit up to the working seed ceiling, never for edit or hashing.
             ceiling = 64 * 1024 * 1024
-        if name == "LENGTH" and scope is Scope.UPDATE:
+        if name == "LENGTH" and scope in (Scope.UPDATE, Scope.INSERT):
             # A record also stores a header and one serial type per field.
             ceiling += 1024
         category = getattr(sqlite3, "SQLITE_LIMIT_" + name)
@@ -191,7 +194,7 @@ def install(
         if connection.execute("PRAGMA temp.cache_size").fetchone() != (-512,):
             raise SnapshotReadError("sqlite_unavailable")
     for pragma, expected in (
-        ("query_only", int(scope is not Scope.UPDATE)),
+        ("query_only", int(scope not in (Scope.UPDATE, Scope.INSERT))),
         ("trusted_schema", 0),
         ("busy_timeout", 0),
         ("main.cache_size", -512),
@@ -212,6 +215,15 @@ def install(
     ) -> int:
         if source is not None and scope is not Scope.GENERATED:
             return sqlite3.SQLITE_DENY
+        if scope is Scope.INSERT and database == "main":
+            if action == sqlite3.SQLITE_INSERT and insert and name == insert:
+                return sqlite3.SQLITE_OK
+            if (
+                action == sqlite3.SQLITE_PRAGMA
+                and name == "foreign_key_check"
+                and detail is None
+            ):
+                return sqlite3.SQLITE_OK
         if scope is Scope.UPDATE and action == sqlite3.SQLITE_UPDATE:
             if (
                 database == "main"
@@ -250,7 +262,7 @@ def install(
                     return sqlite3.SQLITE_OK
                 return sqlite3.SQLITE_DENY
             if (
-                scope in (Scope.READ, Scope.PREVIEW, Scope.UPDATE)
+                scope in (Scope.READ, Scope.PREVIEW, Scope.UPDATE, Scope.INSERT)
                 and (database == "main" or (database is None and detail == ""))
                 and not name.lower().startswith(("sqlite_", "pragma_"))
             ):

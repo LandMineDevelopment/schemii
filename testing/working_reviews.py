@@ -1,0 +1,126 @@
+"""Working-copy requests, overlapping saves and approval evidence."""
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import patch
+
+COPIES = "/schemii/working-copies/"
+DIAGRAMS = "/schemii/snapshot-workspaces"
+REVIEWS = "/schemii/working-reviews/"
+
+
+def batch(*rows):
+    return dict(table="orders", columns=["id", "code"], rows=[
+        [dict(storageClass="integer", value=str(key)), dict(storageClass="text", value=value)]
+        for key, value in rows
+    ])
+
+
+class Reviews:
+    def __init__(self, api, user, actor):
+        self.api, self.user, self.actor = api, user, actor
+        self.who = dict(actorId=actor)
+
+    def opened(self, profile):
+        body = dict(connectionId=profile["id"], expectedConnectionRevision=profile["revision"])
+        return self.api(self.user, "POST", DIAGRAMS, body)["workspace"]
+
+    @staticmethod
+    def source(workspace):
+        return dict(expectedRevision=workspace["revision"], sourceFingerprint=workspace["fingerprint"])
+
+    def design(self, profile, table="parts", columns="title TEXT NOT NULL, memo TEXT"):
+        workspace = self.opened(profile)
+        sql = f"CREATE TABLE {table}(id INTEGER PRIMARY KEY, {columns})"
+        body = dict(**self.source(workspace), edits=[dict(kind="table", name=table, sql=sql)])
+        saved = self.api(self.user, "PUT", DIAGRAMS + "/" + workspace["id"] + "/design", body)
+        assert saved["saved"] and saved["sourceFingerprint"] == workspace["fingerprint"]
+        return dict(workspace, revision=saved["revision"])
+
+    def review(self, workspace, data=None, error=None):
+        path = DIAGRAMS + "/" + workspace["id"] + "/working/review"
+        request = dict(**self.who, **self.source(workspace), operation="migration_apply")
+        if data is not None:
+            request.update(operation="bulk_import", batch=data)
+        result = self.api(self.user, "POST", path, request, error[0] if error else 200)
+        if error:
+            assert result["error"]["code"] == error[1]
+            return
+        assert result["workspaceId"] == workspace["id"] and result["revision"] == workspace["revision"]
+        assert result["operation"] == request["operation"] and result["destructive"] is (data is None)
+        if data is not None:
+            assert result["table"] == data["table"] and result["columns"] == data["columns"]
+            assert result["rows"] == len(data["rows"])
+        return result
+
+    def apply(self, plan, outcome=None, data=None, *, error=None, confirmed=None, replay=False):
+        path = REVIEWS + plan["reviewId"]
+        approval = dict(**self.who, digest=plan["digest"], confirmed=plan["destructive"])
+        if data is not None:
+            approval["batch"] = data
+        if confirmed is not None:
+            approval["confirmed"] = confirmed
+        result = self.api(self.user, "POST", path + "/apply", approval, error[0] if error else 200)
+        if error:
+            assert result["error"]["code"] == error[1]
+            return
+        expected = dict(operationId=plan["reviewId"], outcome=outcome,
+                        refreshBaseline=outcome == "committed" and plan["destructive"])
+        assert result == expected
+        if replay:
+            assert self.api(self.user, "POST", path + "/status", self.who) == expected
+            assert self.api(self.user, "POST", path + "/apply", approval) == expected
+
+    def rows(self, profile, table, columns, expected):
+        body = dict(**self.who, revision=profile["revision"], table=table, offset=0, limit=10)
+        result = self.api(self.user, "POST", COPIES + profile["id"] + "/browse", body)
+        assert result["columns"] == columns and not result["hasMore"]
+        assert [[cell["value"] for cell in row] for row in result["rows"]] == expected
+
+
+def checkpoint(factory, plan, outcome, approval):
+    with factory() as connection, connection.cursor() as cursor:
+        cursor.execute("""
+            SELECT o.*, a.confirmed, a.approved_at, w.revision AS saved_revision, w.fingerprint
+            FROM schemii.working_outcomes o
+            JOIN schemii.snapshot_workspaces w ON w.id = o.workspace_id AND w.owner_id = o.actor_id
+            LEFT JOIN schemii.working_approvals a USING (operation_id)
+            WHERE o.operation_id = %s
+        """, (plan["reviewId"],))
+        row, = cursor.fetchall()
+    assert row["outcome"] == outcome and row["operation"] == plan["operation"] and row["nonce"]
+    assert row["review_digest"] == plan["digest"] and row["workspace_id"] == plan["workspaceId"]
+    assert row["claimed_at"] and row["saved_revision"] == plan["revision"]
+    assert row["started_digest"] and row["intended_digest"] and row["started_digest"] != row["intended_digest"]
+    assert row["confirmed"] is approval and bool(row["approved_at"]) == (approval is not None)
+    return row
+
+
+def overlapping_save(editor, before, saved):
+    from schemii.schemii.working_claims import WorkingClaim
+
+    admitted, release = Event(), Event()
+    reserve = WorkingClaim.reserve
+
+    def pause(*args):
+        nonce = reserve(*args)  # The real transaction committed and returned its connection.
+        admitted.set()
+        assert release.wait(5)
+        return nonce
+
+    other = editor.change(before, "competing")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with patch.object(WorkingClaim, "reserve", pause):
+                writer = pool.submit(editor.save, saved, "committed")
+                assert admitted.wait(5)
+            editor.save(saved, "uncertain")
+            editor.save(other, "busy")
+            assert not writer.done()
+        finally:
+            release.set()
+        writer.result()
+    editor.replay(other, "busy")
+    changed = dict(saved, operationId=other["operationId"])
+    error = editor.api(editor.user, "POST", editor.path + "/save", changed, 409)["error"]
+    assert error["code"] == "working_stale"

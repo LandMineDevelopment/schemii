@@ -1,14 +1,13 @@
-"""Durable row-edit scenarios inside the disposable adapter fixture."""
+"""Durable edits, reviewed changes and recovery inside the disposable adapter fixture."""
 
 import os
 import traceback
 from base64 import urlsafe_b64encode
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing, contextmanager
 from multiprocessing import get_context
 from secrets import token_bytes, token_urlsafe
 from tempfile import NamedTemporaryFile
-from threading import Event
 from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
@@ -20,14 +19,15 @@ from schemii.common.backends.results import RowPatch
 from schemii.common.metadata.config import MetadataConfig
 from schemii.common.metadata.database import MetadataConnectionFactory, MetadataMigrator, packaged_migrations
 
+import working_reviews
+from working_reviews import COPIES, DIAGRAMS, REVIEWS, Reviews, batch, checkpoint
 
 REGISTRY = "/admin/schemii-working-copies"
-COPIES = "/schemii/working-copies/"
-KEY = dict(storageClass="integer", value="2")
+FILE_GRANTS = dict(allow_schema_changes=True, allow_schema_apply=True, allow_import=True)
 
 
 def seed_legacy(config, writable):
-    """Stop at 0053, before any durable file identity was recorded."""
+    """Seed unknown file identities at 0053 and pre-activation grants at 0061."""
     from schemii import main
 
     history = packaged_migrations((
@@ -52,6 +52,22 @@ def seed_legacy(config, writable):
                 """, (operation, profile, token_bytes(32)))
             cursor.execute("DELETE FROM metadata.postgres_connections WHERE id = %s", (profile,))
             assert cursor.rowcount == 1
+        # The previous UI offered review only. Preserve that access, but do not
+        # activate dormant import grants or grant approval during upgrade.
+        assert MetadataMigrator(factory, history[:61]).migrate() == 61
+        with factory() as connection, connection.cursor() as cursor:
+            cursor.execute("""
+                INSERT INTO metadata.postgres_connections (id, owner_id, name, ownership, backend, writable_id)
+                VALUES (%s, 'user_schemii_connection_pool', 'Legacy', 'schemii', 'sqlite', %s)
+            """, ("work_" + uuid4().hex, writable))
+            cursor.execute("""INSERT INTO metadata.auth_roles VALUES ('prior', 'Prior', '["schemii:access"]')""")
+            cursor.execute("""
+                INSERT INTO metadata.auth_role_connections
+                    (role_id, connection_id, owner_id, allow_authoring, allow_schema_changes, allow_import)
+                SELECT 'prior', id, owner_id, true, true, true FROM metadata.postgres_connections
+                WHERE writable_id = %s
+            """, (writable,))
+            assert cursor.rowcount == 1
     return profile, operations
 
 
@@ -74,9 +90,10 @@ def application(origin, env):
             yield admin, user, admin.app.state.services.metadata.connection_factory
 
 
-def grant(profiles):
+def grant(profiles, *, updates=True, changes=False, apply=False, imports=False):
     connections = [dict(owner_id=p["ownerId"], connection_id=p["id"],
-                        allow_authoring=True, allow_row_updates=True) for p in profiles]
+                        allow_authoring=True, allow_row_updates=updates,
+                        allow_schema_changes=changes, allow_schema_apply=apply, allow_import=imports) for p in profiles]
     return dict(direct_access=dict(capabilities=["schemii:access"], connections=connections))
 
 
@@ -87,10 +104,7 @@ def register(api, admin, writable):
 def setup(api, admin, user, writable, root, author):
     body = dict(**root, display_name="Admin", setup_token=os.environ["SCHEMII_SETUP_TOKEN"])
     assert api(admin, "POST", "/auth/setup", body)["is_admin"]
-    if writable is None:
-        copies = api(admin, "GET", REGISTRY + "/available")["workingCopies"]
-        writable, = (item["writableId"] for item in copies if item["label"] == "Notes")
-    profile = register(api, admin, writable)
+    profile = register(api, admin, writable or resources(api, admin)["Notes"])
     account = dict(**author, display_name="Editor", **grant([profile]))
     actor = api(admin, "POST", "/admin/accounts", account, 201)["id"]
     api(user, "POST", "/auth/login", author)
@@ -98,22 +112,23 @@ def setup(api, admin, user, writable, root, author):
 
 
 class Editor:
-    def __init__(self, api, user, actor, profile):
+    def __init__(self, api, user, actor, profile, table="notes", key="2"):
         self.api = api
         self.user = user
         self.path = COPIES + profile["id"]
+        self.table, self.key = table, dict(storageClass="integer", value=key)
         self.binding = dict(actorId=actor, revision=profile["revision"])
 
     def read(self, title):
-        body = dict(**self.binding, table="notes", key=KEY)
+        body = dict(**self.binding, table=self.table, key=self.key)
         result = self.api(self.user, "POST", self.path + "/row", body)
         assert result["columns"] == ["id", "title"]
-        assert result["row"] == [KEY, dict(storageClass="text", value=title)]
+        assert result["row"] == [self.key, dict(storageClass="text", value=title)]
         return result
 
     def change(self, row, title):
         change = dict(column="title", value=dict(storageClass="text", value=title))
-        return dict(**self.binding, table="notes", key=KEY, operationId=str(uuid4()), changes=[change],
+        return dict(**self.binding, table=self.table, key=self.key, operationId=str(uuid4()), changes=[change],
                     rowDigest=row["rowDigest"], schemaFingerprint=row["schemaFingerprint"])
 
     def save(self, body, outcome):
@@ -126,15 +141,16 @@ class Editor:
         assert status == dict(operationId=body["operationId"], outcome=outcome)
         self.save(body, outcome)
 
-    def blocked(self, *, legacy=False):
-        current = self.read("pending")
+    def blocked(self, title="pending", *, legacy=False):
+        current = self.read(title)
         request = self.change(current, "blocked")
         if legacy:
             error = self.api(self.user, "POST", self.path + "/save", request, 503)["error"]
             assert error["code"] == "working_uncertain"
         else:
             self.save(request, "busy")
-        assert self.read("pending") == current
+            self.replay(request, "busy")
+        assert self.read(title) == current
 
 
 def evidence(factory, request, outcome, writable, row):
@@ -154,8 +170,12 @@ def evidence(factory, request, outcome, writable, row):
 
 
 @contextmanager
-def lose_publication(factory):
-    # Fail only the final publication. A sequence proves the trigger ran even on rollback.
+def lose_publication(factory, *, approval=False):
+    # Fail the last approval before SQLite commit or publication afterwards.
+    # A nontransactional sequence proves the trigger fired exactly once.
+    table = "working_approvals" if approval else "working_outcomes"
+    event = "INSERT" if approval else "UPDATE OF outcome"
+    condition = "" if approval else "WHEN (NEW.outcome = 'committed')"
     with factory() as connection, connection.cursor() as cursor:
         cursor.execute("CREATE SEQUENCE schemii.lost_publication")
         cursor.execute("""
@@ -166,15 +186,15 @@ def lose_publication(factory):
             END;
             $$
         """)
-        cursor.execute("""
-            CREATE TRIGGER lose_publication BEFORE UPDATE OF outcome ON schemii.working_outcomes
-            FOR EACH ROW WHEN (NEW.outcome = 'committed') EXECUTE FUNCTION schemii.fail_publication()
+        cursor.execute(f"""
+            CREATE TRIGGER lose_publication BEFORE {event} ON schemii.{table}
+            FOR EACH ROW {condition} EXECUTE FUNCTION schemii.fail_publication()
         """)
     try:
         yield
     finally:
         with factory() as connection, connection.cursor() as cursor:
-            cursor.execute("DROP TRIGGER lose_publication ON schemii.working_outcomes")
+            cursor.execute(f"DROP TRIGGER lose_publication ON schemii.{table}")
             cursor.execute("SELECT is_called, last_value FROM schemii.lost_publication")
             assert cursor.fetchone() == {"is_called": True, "last_value": 1}
             cursor.execute("DROP FUNCTION schemii.fail_publication()")
@@ -196,6 +216,17 @@ def check_upgrade(api, origin, writable, key, root, author):
                     AND claimed_at IS NULL AND writable_id IS NULL AND store_id IS NULL AND inode IS NULL
             """, (deleted,))
             assert {row["operation_id"] for row in cursor.fetchall()} == operations
+            cursor.execute("""
+                SELECT allow_schema_changes, allow_schema_apply, allow_import
+                FROM metadata.auth_role_connections WHERE role_id = 'prior'
+            """)
+            assert cursor.fetchall() == [dict(allow_schema_changes=True, allow_schema_apply=False, allow_import=False)]
+
+
+def check_memory(choice):
+    writes = {"update_row", "migration_review", "migration_apply", "bulk_import"}
+    assert choice["available"] and choice["canReview"]
+    assert not choice["canCheckOutcome"] and writes.isdisjoint(choice["actions"])
 
 
 def check_unclaimed(db, refusal):
@@ -215,41 +246,11 @@ def claim_settings():
         yield settings("claims", key.name), root, author
 
 
-def overlapping_save(editor, before, saved):
-    from schemii.schemii.working_claims import WorkingClaim
-
-    admitted, release = Event(), Event()
-    reserve = WorkingClaim.reserve
-
-    def pause(*args):
-        nonce = reserve(*args)  # The real transaction committed and returned its connection.
-        admitted.set()
-        assert release.wait(5)
-        return nonce
-
-    other = editor.change(before, "competing")
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        try:
-            with patch.object(WorkingClaim, "reserve", pause):
-                writer = pool.submit(editor.save, saved, "committed")
-                assert admitted.wait(5)
-            editor.save(saved, "uncertain")
-            editor.save(other, "busy")
-            assert not writer.done()
-        finally:
-            release.set()
-        writer.result()
-    editor.replay(other, "busy")
-    changed = dict(saved, operationId=other["operationId"])
-    error = editor.api(editor.user, "POST", editor.path + "/save", changed, 409)["error"]
-    assert error["code"] == "working_stale"
-
-
 def commit_row(editor, factory, writable, *, overlap=False):
     before = editor.read("Café")
     saved = editor.change(before, "new")
     if overlap:
-        overlapping_save(editor, before, saved)
+        working_reviews.overlapping_save(editor, before, saved)
     else:
         editor.save(saved, "committed")
     current = editor.read("new")
@@ -257,14 +258,18 @@ def commit_row(editor, factory, writable, *, overlap=False):
     return before, saved, current, original
 
 
-def check_edit(api, origin, writable):
+def check_edit(api, origin, writable, case, unclaimed, refusal):
     with claim_settings() as (env, root, author), application(origin, env) as (admin, user, factory):
-        actor, first = setup(api, admin, user, writable, root, author)
-        editor = Editor(api, user, actor, first)
-        before, saved, current, _ = commit_row(editor, factory, writable)
-        editor.replay(saved, "committed")
-        editor.save(editor.change(before, "stale"), "stale")
-        assert editor.read("new") == current
+        with case("edit"):
+            with unclaimed() as db:
+                check_unclaimed(db, refusal)
+            actor, first = setup(api, admin, user, writable, root, author)
+            editor = Editor(api, user, actor, first)
+            before, saved, current, _ = commit_row(editor, factory, writable)
+            editor.replay(saved, "committed")
+            editor.save(editor.change(before, "stale"), "stale")
+            assert editor.read("new") == current
+        approved_changes(api, admin, user, actor, case, factory)
 
 
 class RestartFailure(Exception):
@@ -274,6 +279,7 @@ class RestartFailure(Exception):
 def failure(error, *files):
     if isinstance(error, RestartFailure):
         return dict(stage="restart", **error.args[0])
+    files = (*files, working_reviews.__file__)
     frames = traceback.extract_tb(error.__traceback__)
     lines = [f.lineno for f in frames if f.filename == __file__ or f.filename in files]
     return dict(error=type(error).__name__, lines=lines)
@@ -311,25 +317,27 @@ def check_recovery(api, origin, timings):
             assert claim["nonce"] != original["nonce"]
             assert all(claim[k] == original[k] for k in ("store_id", "device", "inode", "birth"))
             editor.blocked()
+            interrupted = interrupt(api, admin, user, actor, first, factory)
 
         # The new interpreter shares only durable storage and the fixture inputs.
         with stage(timings, "restart"), ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as process:
             process.submit(restart_worker, api, origin, env, root, author, actor, first,
-                           (saved, current, original), (pending, latest, claim)).result()
+                           (saved, current, original), (pending, latest, claim), interrupted).result()
         with stage(timings, "upgrade"):
             check_upgrade(api, origin, writable, env["SCHEMII_METADATA_ENCRYPTION_KEY_FILE"], root, author)
 
 
-def check_restart(api, origin, env, root, author, actor, first, committed, uncertain):
+def check_restart(api, origin, env, root, author, actor, first, committed, uncertain, interrupted):
     saved, current, original = committed
     pending, latest, claim = uncertain
     writable = first["writableId"]
     with application(origin, env) as (admin, user, factory):
-        api(admin, "POST", "/auth/login", root)
+        owner = api(admin, "POST", "/auth/login", root)["user"]["id"]
+        api(user, "POST", "/auth/login", author)
+        recover(api, factory, Reviews(api, user, actor), Reviews(api, admin, owner), *interrupted)
         alias = register(api, admin, writable)
         assert alias["id"] != first["id"]
         api(admin, "PATCH", "/admin/accounts/" + actor, grant([first, alias]))
-        api(user, "POST", "/auth/login", author)
         editor = Editor(api, user, actor, first)
         editor.replay(saved, "committed")
         editor.replay(pending, "uncertain")
@@ -339,3 +347,147 @@ def check_restart(api, origin, env, root, author, actor, first, committed, uncer
         other.blocked()
         assert evidence(factory, pending, "uncertain", writable, latest) == claim
         assert evidence(factory, saved, "committed", writable, current) == original
+
+
+def resources(api, admin):
+    choices = api(admin, "GET", REGISTRY + "/available")["workingCopies"]
+    return {p["label"]: p["writableId"] for p in choices}
+
+
+def approved_changes(api, admin, user, actor, case, factory):
+    work = Reviews(api, user, actor)
+    resource = resources(api, admin)["Actions"]
+    target, cascade = (register(api, admin, resource) for _ in range(2))
+    assert target["id"] != cascade["id"]
+    accounts = "/admin/accounts/" + actor
+    denied = (404, "workspace_not_found")
+    initial = batch((2, "kept"))
+    child = ["id", "parent_id", "order_id"]
+
+    def permissions(expected):
+        choices = api(user, "GET", "/connections/discovery?product=schemii")["connections"]
+        selected, = (p for p in choices if p["profile"]["id"] == target["id"])
+        writes = {"update_row", "migration_review", "migration_apply", "bulk_import", "ai_write"}
+        assert selected["available"] and writes.intersection(selected["actions"]) == expected
+        assert selected["canReview"] == ("migration_review" in expected)
+
+    with case("review"):
+        api(admin, "PATCH", accounts, grant([target], apply=True), 422)
+        api(admin, "PATCH", accounts, grant([target, cascade], updates=False, changes=True))
+        permissions({"migration_review"})
+        work.review(work.opened(target), initial, denied)
+        unsafe = work.design(cascade, "parents", "label TEXT, memo TEXT")
+        work.review(unsafe, error=(403, "working_denied"))
+        work.rows(target, "parents", ["id", "label"], [["1", "parent"]])
+        work.rows(target, "children", child, [["7", "1", "1"]])
+        safe = work.design(target)
+        plan = work.review(safe)
+        assert plan["table"] == "parts" and plan["rows"] == 2
+        assert plan["additions"] == ["memo"] and plan["requiredBytes"] > 0
+        work.apply(plan, error=denied)
+
+    with case("reviewed-apply"):
+        # A second role cannot approve the original role's review.
+        rights = grant([target], updates=False, changes=True, apply=True)["direct_access"]
+        role = api(admin, "POST", "/admin/roles", dict(name="Apply", user_ids=[actor], **rights), 201)
+        permissions({"migration_review", "migration_apply"})
+        work.apply(plan, error=denied)
+        plan = work.review(safe)
+        work.apply(plan, confirmed=False, error=(403, "working_denied"))
+        work.apply(plan, "committed", replay=True)
+        checkpoint(factory, plan, "committed", True)
+        work.rows(target, "parts", ["id", "title", "memo"], [["3", "élan", None], ["9", "old", None]])
+        fresh = work.opened(target)
+        assert fresh["id"] != safe["id"] and fresh["fingerprint"] != safe["fingerprint"]
+        api(admin, "DELETE", "/admin/roles/" + role["id"], status=204)
+        api(admin, "PATCH", accounts, grant([target], updates=False, imports=True))
+        permissions({"bulk_import"})
+        insert = work.review(fresh, initial)
+        changed = batch((88, "different"))
+        work.apply(insert, data=changed, error=(409, "working_stale"))
+        work.apply(insert, "committed", initial, replay=True)
+        work.apply(insert, data=changed, error=(409, "working_stale"))
+        checkpoint(factory, insert, "committed", False)
+        # The second insert must abort both rows despite REPLACE and a cascading child.
+        conflict = batch((3, "uncommitted"), (4, "original"))
+        work.apply(work.review(fresh, conflict), "validation", conflict)
+        work.rows(target, "orders", initial["columns"], [["1", "original"], ["2", "kept"]])
+        work.rows(target, "children", child, [["7", "1", "1"]])
+
+
+def interrupt(api, admin, user, actor, first, factory):
+    work = Reviews(api, user, actor)
+    files = resources(api, admin)
+    target = register(api, admin, files["Actions"])
+    old, alias = (register(api, admin, files["Interrupted"]) for _ in range(2))
+    assert old["id"] != alias["id"]
+    rights = grant([first, target, old, alias], changes=True, apply=True, imports=True)
+    api(admin, "PATCH", "/admin/accounts/" + actor, rights)
+    initial, later = batch((2, "kept")), batch((3, "later"))
+    saved = work.design(target)
+    stale = work.review(saved, later)
+    work.apply(work.review(saved, initial), "committed", initial)
+    work.apply(stale, data=later, error=(409, "working_stale"))
+    work.review(saved, error=(409, "working_backup_required"))
+    pending = work.review(saved, later)
+    with lose_publication(factory):
+        work.apply(pending, "uncertain", later, replay=True)
+    checkpoint(factory, pending, "uncertain", False)
+    work.rows(target, "orders", initial["columns"], [["1", "original"], ["2", "kept"], ["3", "later"]])
+
+    # Interrupt approval after both checkpoints. The native rollback keeps the
+    # exact backup valid, so the alias can reach the real DDL reservation.
+    change = work.review(work.design(old))
+    other = work.design(alias)
+    assert other["id"] != change["workspaceId"]
+    retry, upload = work.review(other), work.review(other, initial)
+    with lose_publication(factory, approval=True):
+        work.apply(change, "uncertain")
+    proof = checkpoint(factory, change, "uncertain", None)
+    assert proof["profile_id"] == old["id"] and proof["fingerprint"] == other["fingerprint"]
+    return files["Recovery"], alias, other, change, proof, retry, upload, initial
+
+
+def recover(api, factory, work, admin, resource, alias, other, change, proof, retry, upload, data):
+    work.apply(change, "uncertain", replay=True)
+    work.apply(retry, "busy", replay=True)
+    work.apply(upload, "busy", data, replay=True)
+    Editor(api, work.user, work.actor, alias, "parts", "3").blocked("élan")
+
+    replacement = register(api, admin.user, resource)
+    rights = grant([replacement, alias], updates=False, imports=True)
+    api(admin.user, "PATCH", "/admin/accounts/" + admin.actor, rights)
+    fresh = admin.opened(replacement)
+    assert fresh["id"] != proof["workspace_id"] and fresh["fingerprint"] == proof["fingerprint"]
+    plan = admin.review(fresh, data)
+    operation = change["reviewId"]
+    path = REVIEWS + operation + "/disposition"
+    decision = dict(**admin.who, replacementReviewId=plan["reviewId"], evidenceDigest=proof["started_digest"], batch=data)
+    denied = api(work.user, "POST", path, dict(decision, **work.who), 403)
+    assert denied["error"]["code"] == "working_denied"
+    same_file = admin.review(admin.opened(alias), data)
+    claim = dict(decision, replacementReviewId=same_file["reviewId"])
+    assert api(admin.user, "POST", path, claim, 409)["error"]["code"] == "working_stale"
+    assert api(admin.user, "POST", path, decision) == dict(operationId=operation, recorded=True)
+    admin.apply(plan, "committed", data)
+    new = checkpoint(factory, plan, "committed", False)
+    assert new["writable_id"] == resource != proof["writable_id"]
+    assert any(new[k] != proof[k] for k in ("device", "inode", "birth"))
+    admin.rows(replacement, "orders", data["columns"], [["1", "original"], ["2", "kept"]])
+    # A replay alone would return the old busy receipt without testing the fence.
+    another = work.review(other, data)
+    assert another["reviewId"] != upload["reviewId"]
+    work.apply(another, "busy", data, replay=True)
+    work.rows(alias, "orders", data["columns"], [["1", "original"]])
+    denied = api(work.user, "DELETE", DIAGRAMS + "/" + proof["workspace_id"],
+                 params=dict(expectedRevision=proof["saved_revision"]), status=409)
+    assert denied["error"]["code"] == "working_quarantined"
+    assert denied["error"]["retryable"] is False
+    assert checkpoint(factory, change, "uncertain", None) == proof
+    with factory() as connection, connection.cursor() as cursor:
+        cursor.execute("""
+            SELECT d.actor_id, d.evidence_digest FROM schemii.working_dispositions d
+            JOIN metadata.auth_audit a ON a.actor_id = d.actor_id AND a.target_id = d.operation_id::text
+            WHERE d.operation_id = %s AND d.replacement_review_id = %s AND a.action = 'working_isolated_recovery'
+        """, (operation, plan["reviewId"]))
+        assert cursor.fetchall() == [dict(actor_id=admin.actor, evidence_digest=decision["evidenceDigest"])]

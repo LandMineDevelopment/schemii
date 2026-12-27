@@ -73,13 +73,19 @@ adapter suite. Each registered engine must report the same 40–60 distinct
 cases and per-case timings with no skips. The launcher provides disposable
 PostgreSQL and managed SQLite fixtures.
 
-The shared edit case covers a denied unclaimed write, a durable save,
-replay and a stale edit. Its suite keeps the 17-second runner limit.
-The separate recovery command uses a fresh disposable fixture and a
-27-second runner limit. It interrupts receipt publication after commit,
-checks that a new process and a second profile stay blocked, and upgrades
-0053 receipts whose originating profile was deleted. Record that run and
-its teardown separately. It contributes no cases to the shared CI count.
+The shared suite and the separate recovery run each have a 27-second runner
+limit. The shared edit case covers a denied unclaimed write, a durable save,
+replay and a stale edit.
+The paired review and apply cases check SQLite grants, reject unsafe
+cascades, replay approved rebuilds and imports, and verify that a conflict
+rolls back the entire batch.
+
+The separate recovery command uses a fresh disposable fixture. It checks
+overlapping saves, lost receipts after commit and interrupted approvals.
+After restart, a second profile must stay blocked on the original file
+while recovery proceeds on an isolated copy. It also checks upgrades from
+0053 receipts with deleted profiles and 0061 grants. Record the run and
+teardown separately. It contributes no cases to the shared CI count.
 
 Web assets, frontend registration, document handling and the Artisan sweep
 select a single UI run. It checks eleven views at 1440 and 390 pixels, including

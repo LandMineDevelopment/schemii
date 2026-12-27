@@ -1,10 +1,7 @@
-"""A trusted, instance-local registry on a dedicated read-only mount.
-
-The operator supplies manifest.json and one <snapshot_id>.<generation>.sqlite3
-per entry. Publish offline, then explicitly refresh. Never reuse a generation.
-Persist the fingerprint with a binding to detect reuse across process restarts.
-Only the read worker may use open_readonly, after authorization and admission.
-It must install execution policy before reads and revalidate before delivery.
+"""Trusted, instance-local registry on a dedicated read-only mount.
+Publish manifest.json and <snapshot_id>.<generation>.sqlite3 offline and refresh.
+Never reuse generations. Persist fingerprints across restarts. Only admitted,
+authorized workers may open a read lease. Install policy before querying.
 """
 
 from __future__ import annotations
@@ -28,6 +25,8 @@ from schemii.common.backends.files import SnapshotError, SnapshotInfo
 
 if TYPE_CHECKING:
     import sqlite3
+
+    from schemii.common.backends.budgets import ReadBudget
 
 _MANIFEST = "manifest.json"
 _MAX_MANIFEST = 64 * 1024
@@ -358,19 +357,14 @@ def probe_sqlite() -> str:
         import sqlite3
     except ImportError:
         raise SnapshotError("sqlite_unavailable") from None
-    required = (
-        "serialize",
-        "set_authorizer",
-        "set_progress_handler",
-        "interrupt",
-        "setlimit",
-        "getlimit",
-    )
+    required = ("serialize", "set_authorizer", "set_progress_handler")
+    controls = ("interrupt", "setlimit", "getlimit")
     if (
         sqlite3.sqlite_version_info < (3, 31, 0)
         or not sqlite3.threadsafety
         or not all(
-            callable(getattr(sqlite3.Connection, name, None)) for name in required
+            callable(getattr(sqlite3.Connection, name, None))
+            for name in required + controls
         )
     ):
         raise SnapshotError("sqlite_unavailable")
@@ -443,12 +437,7 @@ def _connect(
 
 
 class SnapshotRegistry:
-    """One registry per trusted installation, with explicit atomic publication.
-
-    Reads take an absolute monotonic deadline capped at five seconds from
-    entry. The optional check must be a fast, non-reentrant cancellation
-    check that raises the worker's cancellation or timeout exception.
-    """
+    """Atomic publication. Read checks must be fast and non-reentrant."""
 
     def __init__(self, root: Path) -> None:
         if (
@@ -544,6 +533,17 @@ class SnapshotRegistry:
                 self._directory_stamp, self._manifest, self._entries, budget
             )
             return tuple(entry.info for entry in self._entries.values())
+
+    def match(
+        self, digest: str, exclude: tuple[int, int], budget: ReadBudget
+    ) -> tuple[str, int]:
+        """Private candidate only. Always reverify with open_readonly."""
+        with _Budget.read(budget.deadline, budget.check).acquire(self._lock):
+            for key, entry in sorted(self._entries.items()):
+                identity = entry.stamp.device, entry.stamp.inode
+                if entry.digest == digest and identity != exclude:
+                    return key, entry.info.generation
+        raise SnapshotError("snapshot_stale")
 
     def _checked(
         self,

@@ -18,9 +18,11 @@ from .models import (
     MigrationReconciliationRequest,
 )
 from .service import MigrationService, MigrationServiceError
+from .working_routes import router as working_router
 
 
 router = APIRouter(tags=["schemii-migrations"])
+router.include_router(working_router)
 
 
 def _service(request: Request) -> MigrationService:

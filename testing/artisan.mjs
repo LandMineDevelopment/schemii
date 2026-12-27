@@ -99,8 +99,12 @@ async function populated(page, view) {
       await (grants ? box("AI").press("Tab") : previous.focus());
       await previous.evaluate(node => node.scrollIntoView({ block: "center" }));
       if (grants) {
-        const next = box("Import data"), remove = page.getByRole("button", { name: "Delete role", exact: true });
-        for (const [control, key = "Tab"] of [[previous], [target], [next], [remove, "Shift+Tab"], [next, "Shift+Tab"]]) {
+        const apply = box("Apply schema"), insert = box("Import data");
+        const remove = page.getByRole("button", { name: "Delete role", exact: true });
+        for (const [control, key = "Tab"] of [
+          [previous], [target], [apply], [insert],
+          [remove, "Shift+Tab"], [insert, "Shift+Tab"], [apply, "Shift+Tab"],
+        ]) {
           await expect(control).toBeFocused();
           assert.deepEqual(await page.evaluate(inspect, true), [], `${width}: ${control}`);
           await page.keyboard.press(key);
@@ -117,17 +121,19 @@ async function populated(page, view) {
   await click("Register");
   await click("Create role");
   await page.getByLabel("Role name").fill("Schema designers");
-  const grants = [/^Schemii —/, /^Notes · Working copy/, "App tools", "Change schema"];
+  const grants = [/^Schemii —/, /^Notes · Working copy/, "App tools"];
   for (const name of grants) await box(name).check();
+  await expect(box("Apply schema")).toBeDisabled();
+  await box("Review schema").check();
   await locate("#admin-tab-members").click();
   await box(/\(admin\)$/).check();
   await click("Save role");
   await expect(locate(".admin-content .account-message")).toContainText("Role saved.");
   await click("Edit role");
-  for (const name of grants) await expect(box(name)).toBeChecked();
-  for (const name of ["Analytics", "AI", "Edit existing rows", "Import data"])
+  for (const name of [...grants, "Review schema"]) await expect(box(name)).toBeChecked();
+  for (const name of ["Analytics", "AI", "Edit existing rows", "Apply schema", "Import data"])
     await expect(box(name)).toBeChecked({ checked: false });
-  await pair("grants", box("Edit existing rows"), box("Change schema"));
+  await pair("grants", box("Edit existing rows"), box("Review schema"));
 
   await page.goto("/admin#databases/snapshots");
   await page.getByLabel("Approved dataset").selectOption("0");
@@ -138,6 +144,8 @@ async function populated(page, view) {
   const archive = /^Archive · Read-only/;
   await box(archive).check();
   await page.getByRole("group", { name: archive }).getByRole("checkbox", { name: "App tools" }).check();
+  await box("Apply schema").check();
+  await box("Import data").check();
   await click("Save role");
   await expect(locate(".admin-content .account-message")).toContainText("Role saved.");
 

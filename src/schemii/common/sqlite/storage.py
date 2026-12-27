@@ -252,7 +252,16 @@ class WorkingFiles:
     mode: Literal["read_write"] = "read_write"
     operations = _SHARED | {TargetOperation.UPDATE_ROW}
 
-    def __init__(self) -> None:
+    def __init__(self, backups: SnapshotRegistry | None = None) -> None:
+        self._backups = backups
+        self.operations = self.operations | {TargetOperation.BULK_IMPORT}
+        # The registry and adapter share the live mode's capabilities. Exact
+        # image matching and restore rehearsal belong to review and apply.
+        if backups is not None:
+            self.operations |= {
+                TargetOperation.MIGRATION_REVIEW,
+                TargetOperation.MIGRATION_APPLY,
+            }
         # A change of launcher selection requires a new runtime.
         self._pin = os.environ["SCHEMII_SQLITE_WRITABLE_PIN"]
 

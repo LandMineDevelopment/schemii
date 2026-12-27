@@ -37,7 +37,16 @@ def snapshot_problem(error: SnapshotError | SnapshotReadError) -> ApiProblem:
 
 _WORKING_ERRORS = {
     "working_unavailable": (503, "This SQLite working copy is unavailable."),
+    "working_backup_required": (
+        409,
+        "Ask an administrator to provide a verified backup of the current working copy, then review again.",
+    ),
     "working_stale": (409, "The working copy or row changed. Reload before editing."),
+    "working_quarantined": (
+        409,
+        "This diagram is locked to protect an unresolved change. "
+        "Ask an administrator to check the working copy and arrange recovery.",
+    ),
     "working_invalid": (
         422,
         "The working copy or requested change did not pass validation.",

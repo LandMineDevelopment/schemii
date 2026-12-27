@@ -52,6 +52,10 @@ from .transaction import WriteTransaction
 if TYPE_CHECKING:
     import sqlite3
 
+    from schemii.common.backends.design import DefinitionDesign
+    from schemii.common.backends.working_import import ImportBatch, ImportPlan
+    from schemii.common.backends.working_plans import RebuildPlan
+
 
 def _unsupported() -> NoReturn:
     raise ConnectionTargetForbiddenError(
@@ -248,6 +252,28 @@ class SQLiteSession:
     def cancel(self) -> None:
         if not self._closed:
             self._budget.cancel.cancel()
+
+    def plan_rebuild(
+        self, design: DefinitionDesign, *, source_fingerprint: str
+    ) -> RebuildPlan:
+        from .ddl.working import plan_rebuild
+
+        return plan_rebuild(self, design, source_fingerprint=source_fingerprint)
+
+    def apply_rebuild(self, design: DefinitionDesign, *, plan: RebuildPlan) -> str:
+        from .ddl.working import apply_rebuild
+
+        return apply_rebuild(self, design, plan=plan)
+
+    def plan_import(self, batch: ImportBatch) -> ImportPlan:
+        from .working_import import plan_import
+
+        return plan_import(self, batch)
+
+    def import_batch(self, plan: ImportPlan) -> int:
+        from .working_import import import_batch
+
+        return import_batch(self, plan)
 
     def inspect_catalog(self) -> SchemaModel:
         with self._active._transaction(

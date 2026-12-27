@@ -4,15 +4,14 @@ Use this opt-in storage when you need a private working copy that can retain
 changes across restarts. The application image checks the mount and its ability
 to roll back a transaction. Provisioning creates no profile or grant.
 [Register a profile and share it](#browse-and-edit-records) to let someone
-browse the copy or correct a record. Schemii also supports linked diagrams
-and review of proposed schema changes. Applying schema changes and importing
-data are unavailable. For read-only SQL queries in Schemii, use
-[managed snapshots](sqlite-snapshots.md).
+browse the copy or correct a record. The [review API](#review-and-apply-a-change)
+also supports limited table rebuilds and typed imports.
+[Managed snapshots](sqlite-snapshots.md) remain read-only.
 
 With **Analytics** and the corresponding app permissions, authors can build
 Schemoo models and Schemer dashboards on a working copy. AI tools in those
 apps require separate authorization and are limited to permitted discovery
-and analysis. The Schemii assistant cannot access working copies.
+and analysis.
 
 ## Prepare a copy
 
@@ -42,11 +41,15 @@ older writer offline. Verify independent backups of the [working files](#back-up
 and metadata. The [metadata backup guide](recovery.md) covers the canonical
 installation.
 
-Migration 0060 preserves the save receipts introduced in 0053. Those
-receipts lack physical file identity. **Any uncertain legacy receipt blocks
-writes to every working copy sharing that metadata database**, including
-receipts from deleted profiles. A new profile or resource in the same
-installation cannot clear this quarantine.
+Migration 0060 timestamps new claims. Older receipts from 0053 still lack
+a start time and physical file identity. **Any uncertain legacy receipt
+blocks writes to every working copy sharing that metadata database**, even
+after deletion of its original profile. A new profile or resource in the
+same installation cannot clear this quarantine.
+
+Migration 0062 preserves schema review access and clears previously
+inactive import grants. Rebuilds require a new permission that starts off.
+After upgrading, check each role and direct grant before enabling writes.
 
 ## Add and start
 
@@ -104,14 +107,103 @@ flags for a PostgreSQL-only start.
 Editing requires an ordinary table with an INTEGER PRIMARY KEY that aliases
 SQLite’s rowid. A record larger than 65,536 bytes, including complete BLOBs,
 is read-only. Tables with triggers or possible secondary writes are also
-read-only. There are no inserts, deletes, schema changes or SQL console for
-working copies.
+read-only in the row editor. There is no raw SQL write session or PostgreSQL
+`COPY` path for working copies.
 
 If a save is interrupted, reopen **Working copies** in the same browser
 with the same account and select **Check outcome**. The browser remembers
 the operation ID and row location, without saving your draft. Schemii checks
 your current access before showing the result and reading the row again.
 A failed refresh does not undo a committed save.
+
+## Review and apply a change
+
+Use a signed-in session with Schemii access and **App tools** on the
+working profile. Keep the required permissions together in one role or
+direct grant. Row editing grants none of these additional permissions.
+
+- **Review schema** (`allow_schema_changes`) permits planning a rebuild.
+  Applying it and checking its outcome also require **Apply schema**
+  (`allow_schema_apply`) on the same role.
+- **Import data** (`allow_import`) covers import review, execution and
+  status independently of schema permissions.
+
+Each rebuild or batch needs its own review and durable PostgreSQL receipt.
+Comparing a saved design alone cannot authorize a write.
+
+Both operations check the whole database. Limits include a 4 MiB input
+file, 1,000 rows across all tables, 63 declared columns per table, 64 KiB
+per row including rowid and 1 MiB for row values and memory overhead.
+Time and work limits can stop smaller operations. Views, triggers, virtual tables,
+generated columns and tables without accessible rowids prevent verification.
+
+### Prepare a table rebuild
+
+[Save a design](sqlite-snapshots.md#edit-and-export-a-personal-design)
+for one independent table with an `INTEGER PRIMARY KEY` and plain `INTEGER`,
+`REAL`, `TEXT` or `BLOB` columns. Append nullable columns or add `NOT NULL`
+to non-key columns containing no nulls. Keep the key, column order, types
+and `STRICT` setting. Indexes, defaults, `AUTOINCREMENT`, checks and foreign
+keys on the table block the rebuild. Any incoming reference also blocks it,
+including a cascading foreign key.
+
+1. Stop writes, disable both mounts and keep an independent recovery backup.
+   For a new copy, use the same clean export for both inventories. For an
+   existing database, copy the closed `active/ID/database.sqlite3` byte for
+   byte to a private location outside `.schemii`. Stop if sidecars remain.
+2. [Add that file as a snapshot](sqlite-snapshots.md#provision-and-enable)
+   and start with `./start.sh --sqlite-snapshots --sqlite-writable`.
+   The server selects a matching snapshot without requiring a snapshot
+   profile or reader grant. After any write or an HTTP 409
+   `working_backup_required` error, prepare a fresh match before review.
+
+Schemii restores the snapshot in memory and rehearses the rebuild at
+review and again before applying it. Leave the reported `requiredBytes`
+free for replacement and journaling, plus 8 MiB in the app's scratch
+space. Checks reserve no space. A rebuild can grow the database beyond
+the 4 MiB limit for the next review.
+
+### Prepare an insert batch
+
+Imports work with the snapshot mount disabled. Supply `batch` with a
+`table`, ordered distinct `columns` and 1–100 `rows` of cells in that order.
+Include every primary key. Omit only nullable columns without defaults.
+Allow up to 256 KiB of decoded cell values. The database limits also apply
+after insertion.
+
+Each cell has a `storageClass` and matching `value`. Send `integer` as a
+signed 64-bit decimal string, `real` as a finite numeric string, `text` as
+a string, `blob` as paired lowercase hex digits and `null` as JSON null.
+Match the column type. For `NUMERIC`, use integers or nonintegral reals.
+The server checks inserted values and verifies that existing rows remain
+unchanged. `INSERT OR ABORT` rolls back the batch on conflict, even with
+a replacement policy. Earlier committed batches remain. Confirm each
+commit before reviewing the next batch.
+
+### Submit and check the result
+
+Use POST under `/api/v1/schemii`. Include your `actorId` in review, apply,
+status and disposition requests.
+
+1. Open `/snapshot-workspaces` with `connectionId` and
+   `expectedConnectionRevision`. Use the saved workspace ID, latest
+   `revision` and original `fingerprint` after any design edits.
+2. Send `expectedRevision`, `sourceFingerprint` and `operation` to
+   `/snapshot-workspaces/{workspace_id}/working/review`. Use
+   `migration_apply` for a rebuild or `bulk_import` with the batch. Check
+   the table, columns, row count and additions against the saved design or
+   batch. Save `reviewId` and `digest` privately.
+3. To approve your own review, send its `digest` to
+   `/working-reviews/{review_id}/apply`.
+   Set `confirmed` to `true` for a destructive rebuild or `false` for an
+   import. Include the identical typed batch for an import. Even a replay
+   must match. The server rechecks authority and data under the writer
+   lock. A stale plan needs a new review.
+4. After an interruption, send only `actorId` to
+   `/working-reviews/{review_id}/status` with the original account and
+   grant. Confirm that `operationId` matches the review ID and `outcome` is
+   `committed` before continuing. If `refreshBaseline` is true, reopen the
+   profile as in step 1. Keep the reviewed workspace intact.
 
 ## If the outcome stays uncertain
 
@@ -127,9 +219,34 @@ that claim releases it. There is no manual unlock.
 Preserve the original installation, metadata, receipts, profiles, workspaces,
 inventory, file and journal together. Never retire or replace an affected
 file, retarget or delete its workspace, edit receipts or destroy the instance.
-The launcher does not check receipts before retirement. If work must resume,
-start from an independently verified backup in a separate installation with
-fresh storage and grants. Keep the original quarantined.
+The launcher does not check receipts before retirement. Stop all writers
+before recovery and keep the original quarantined.
+
+### Record an isolated recovery
+
+For a timestamped uncertain claim, an administrator with account
+provisioning permission can record one disposition in the same metadata
+database. Uncertain 0053 receipts block all such dispositions.
+
+1. Restore a trusted backup in isolation. Check integrity and expected data.
+   Disable the working mount and [add the verified export](#add-and-start)
+   under a fresh ID. Register a new profile, assign fresh grants and open
+   a new workspace after the original claim. No previous write receipt may
+   exist for the new file or ID.
+2. As the administrator, prepare a review for the intended change on that
+   new baseline. **Do not apply it yet.** The disposition requires your own
+   current review and permission to execute it. A diagram alone cannot
+   serve as the review.
+3. POST to `/api/v1/schemii/working-reviews/{operation_id}/disposition` using
+   the original operation ID, your `actorId`, the new `replacementReviewId`
+   and `evidenceDigest` as 64 lowercase hex digits. Retain the underlying
+   recovery evidence privately. Include the same batch for an import review.
+
+`recorded` confirms only the audit entry. The operator verifies backup
+provenance. The original stays locked and the replacement review stays
+unapplied. If the original store cannot support this recovery, use a
+separate installation with independent metadata, storage, grants and a
+new reviewed baseline. A disposition cannot link separate installations.
 
 ## What the launcher checks
 
@@ -164,7 +281,8 @@ Use these steps for routine maintenance only. If a write is unresolved,
    `.schemii/isolated/NAME/writable-store` selector. Record the store location
    privately. Reusing a name gets a new storage identity.
 3. Back up the entire `active/ID/` directory with its sidecars, permissions
-   and ownership. Keep an independent copy and verify it before retirement.
+   and ownership. If a sidecar is unreadable, stop and preserve the store.
+   Keep an independent copy and verify it before retirement.
    Use SQLite on an isolated copy to recover any hot journal, run
    `PRAGMA integrity_check` and confirm expected data. Export a clean,
    self-contained rollback-journal database outside the managed store.
