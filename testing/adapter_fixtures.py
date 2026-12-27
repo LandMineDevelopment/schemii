@@ -5,10 +5,15 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import contextmanager, suppress
+from copy import copy
 from dataclasses import dataclass
 from hashlib import sha256
+from multiprocessing import get_context
 from pathlib import Path
 from secrets import token_urlsafe
+from time import monotonic
 
 from schemii.common.backends import TargetOperation as Op
 
@@ -150,15 +155,171 @@ def setup_admin(api, admin, root):
     assert api(admin, "POST", "/auth/setup", body)["is_admin"]
 
 
-def persistent_files(api, admin):
+class ManagedProgress:
+    """Pass only the progress cursor and monotonic origin to the restarted worker."""
+
+    STEPS = frozenset("""
+        settings-open settings-close application-open application-close admin-setup admin-login
+        workers worker-spawn startup-ready worker-stop pool-join provider
+        register-profiles grant-reader clients-open clients-close
+        reader-login discovery diagram model-discovery model-catalog model-save model-drift model-rows
+        model-number-scope shared-dashboard alias-reject dashboard-read shared-drill shared-export
+        shared-revoke viewer-logout
+        assistant-denied assistant-schemoo assistant-schemer assistant-revoke alias-grant reader-logout
+    """.split())
+
+    def __init__(self):
+        self.started = monotonic()
+        self.stage = "registration"
+        self.engine = self.provider_started = self.last_completed = None
+
+    def emit(self, step, *, complete=False):
+        if self.stage not in ("registration", "restart") or step not in self.STEPS:
+            raise ValueError("Unknown managed step")
+        now = monotonic()
+        if complete:
+            self.last_completed = f"{self.stage}/{self.engine or '-'}/{step}"
+        provider_ms = None if self.engine is None else round((now - self.provider_started) * 1000, 3)
+        event = dict(suite="managed-files", event="complete" if complete else "start",
+                     stage=self.stage, engine=self.engine, step=step, last_completed=self.last_completed,
+                     elapsed_ms=round((now - self.started) * 1000, 3), provider_elapsed_ms=provider_ms)
+        # Write each short line in one operation even when two workers share the pipe.
+        sys.stderr.write(json.dumps(event) + "\n")
+        sys.stderr.flush()
+
+    @contextmanager
+    def step(self, name):
+        self.emit(name)
+        yield
+        self.emit(name, complete=True)
+
+    def begin_provider(self, engine):
+        if engine not in {f.engine for f in FIXTURES if f.seed}:
+            raise ValueError("Unknown managed engine")
+        self.engine, self.provider_started = engine, monotonic()
+        self.emit("provider")
+
+    @contextmanager
+    def provider(self, engine):
+        self.begin_provider(engine)
+        try:
+            yield self.step
+            self.emit("provider", complete=True)
+        finally:
+            self.engine = self.provider_started = None
+
+    @contextmanager
+    def resource(self, name, manager):
+        self.emit(name + "-open")
+        with manager as resource:
+            self.emit(name + "-open", complete=True)
+            yield resource
+            self.emit(name + "-close")
+        self.emit(name + "-close", complete=True)
+
+
+def persistent_files(api, admin, root, progress):
+    with progress.step("admin-setup"):
+        setup_admin(api, admin, root)
     files = {}
     for fixture in mounted_files():
-        reader, alias = register(api, admin, fixture)
-        login = dict(username=fixture.engine + "-reader", password=token_urlsafe())
-        body = dict(**login, display_name="Reader", **access(reader, managed=True))
-        account = api(admin, "POST", "/admin/accounts", body, 201)
-        files[fixture.engine] = reader, alias, login, account["id"]
+        with progress.provider(fixture.engine) as step:
+            with step("register-profiles"):
+                reader, alias = register(api, admin, fixture)
+            with step("grant-reader"):
+                login = dict(username=fixture.engine + "-reader", password=token_urlsafe())
+                body = dict(**login, display_name="Reader", **access(reader, managed=True))
+                account = api(admin, "POST", "/admin/accounts", body, 201)
+                files[fixture.engine] = reader, alias, login, account["id"]
     return files
+
+
+def _init_worker(ready):
+    # Multiprocessing synchronization primitives must travel at spawn, not via the job queue.
+    global _startup
+    _startup = ready
+
+
+def _reopen_file(api, origin, env, root, registration, progress):
+    from model_relationships import reopen_file
+    from working_claims import application
+
+    progress.emit("worker-spawn", complete=True)
+    fixture, = (f for f in mounted_files() if f.engine == progress.engine)
+    with progress.resource("application", application(origin, env)) as (admin, _, _):
+        # App startup recovers interrupted work across the shared metadata database.
+        with progress.step("startup-ready"):
+            _startup.wait()
+        with progress.step("admin-login"):
+            api(admin, "POST", "/auth/login", root)
+        reopen_file(api, admin, origin, fixture, registration, progress)
+    progress.emit("worker-stop")
+
+
+def _abort_startup(ready):
+    # A broken barrier must not replace the original submission or worker error.
+    with suppress(Exception):
+        ready.abort()
+
+
+def _restart_files(api, origin, env, root, files, progress):
+    from working_claims import restart_worker
+
+    engines = tuple(f.engine for f in mounted_files())
+    assert len(engines) == len(files) and set(engines) == files.keys()
+    context = get_context("spawn")
+    # A fresh pool per pair and the startup barrier give each provider its own interpreter.
+    for index in range(0, len(engines), 2):
+        workers = {engine: copy(progress) for engine in engines[index:index + 2]}
+        ready = context.Barrier(len(workers), timeout=8)
+        with ProcessPoolExecutor(max_workers=len(workers), mp_context=context,
+                                 initializer=_init_worker, initargs=(ready,)) as pool:
+            jobs, failure = {}, None
+            try:
+                for engine, worker in workers.items():
+                    worker.begin_provider(engine)
+                    worker.emit("worker-spawn")
+                    try:
+                        job = pool.submit(restart_worker, _reopen_file, api, origin, env, root, files[engine], worker)
+                    except Exception as error:
+                        failure = error
+                        _abort_startup(ready)
+                        break
+                    jobs[job] = worker
+                # A peer past startup may still finish successfully. Record its own finish time.
+                for job in as_completed(jobs):
+                    try:
+                        job.result()
+                    except Exception as error:
+                        if failure is None:
+                            failure = error
+                            _abort_startup(ready)
+                        continue
+                    worker = jobs[job]
+                    worker.emit("worker-stop", complete=True)
+                    worker.emit("provider", complete=True)
+                    progress.last_completed = worker.last_completed
+            except BaseException:
+                _abort_startup(ready)
+                raise
+            progress.emit("pool-join")
+        progress.emit("pool-join", complete=True)
+        if failure is not None:
+            raise failure
+
+
+def check_managed(api, origin, timings):
+    # The seed container mounts this file alone and never imports the test harness.
+    from working_claims import application, claim_settings, stage
+
+    progress = ManagedProgress()
+    with progress.resource("settings", claim_settings()) as (env, root, _):
+        with stage(timings, "registration"), progress.resource("application", application(origin, env)) as (admin, _, _):
+            files = persistent_files(api, admin, root, progress)
+            assert files
+        progress.stage = "restart"
+        with stage(timings, "restart"), progress.step("workers"):
+            _restart_files(api, origin, env, root, files, progress)
 
 
 if __name__ == "__main__":

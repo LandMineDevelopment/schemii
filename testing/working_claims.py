@@ -295,12 +295,6 @@ def restart(timings, check, api, *args):
         process.submit(restart_worker, check, api, *args).result()
 
 
-def reopen_managed(api, origin, env, root, files):
-    with application(origin, env) as (admin, _, _):
-        api(admin, "POST", "/auth/login", root)
-        model_relationships.reopen_files(api, admin, origin, files)
-
-
 def check_assistant(api, origin, timings):
     with claim_settings() as (env, root, author), application(origin, env) as (admin, user, factory):
         with stage(timings, "review"):

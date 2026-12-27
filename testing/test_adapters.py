@@ -451,19 +451,10 @@ def exercise(state, admin, user, timings, fixture, reader, writer):
         api(user, "POST", probe, status=401)
 
 
-def check_managed(api, origin, timings):
-    with working_claims.claim_settings() as (env, root, _):
-        with working_claims.stage(timings, "registration"), working_claims.application(origin, env) as (admin, _, _):
-            inputs.setup_admin(api, admin, root)
-            files = inputs.persistent_files(api, admin)
-            assert files
-        working_claims.restart(timings, working_claims.reopen_managed, api, origin, env, root, files)
-
-
 if __name__ == "__main__":
     suites = {
         (): ("adapters", None),
-        ("--managed",): ("managed-files", check_managed),
+        ("--managed",): ("managed-files", inputs.check_managed),
         ("--recovery",): ("working-recovery", working_claims.check_recovery),
         ("--assistant",): ("working-assistant", working_claims.check_assistant),
     }
