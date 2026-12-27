@@ -2,6 +2,7 @@
 -- release are one UPDATE. No profile, workspace or lease owns this evidence.
 ALTER TABLE schemii.working_outcomes
     ADD COLUMN nonce uuid UNIQUE,
+    ADD COLUMN claimed_at timestamptz,
     ADD COLUMN operation text NOT NULL DEFAULT 'update_row',
     ADD COLUMN workspace_id text,
     ADD COLUMN review_digest text,
@@ -26,8 +27,10 @@ WHERE p.owner_id = 'user_schemii_connection_pool'
 -- older binaries. A legacy uncertain row fences this entire metadata store.
 ALTER TABLE schemii.working_outcomes
     ALTER COLUMN operation DROP DEFAULT,
+    ALTER COLUMN claimed_at SET DEFAULT clock_timestamp(),
     ADD CONSTRAINT working_write_evidence CHECK ((
         nonce IS NOT NULL
+        AND claimed_at IS NOT NULL
         AND store_id COLLATE "C" ~ '^[0-9a-f]{64}$'
         AND writable_id COLLATE "C" ~ '^writable_[0-9a-f]{32}$'
         AND device BETWEEN 1 AND 18446744073709551615

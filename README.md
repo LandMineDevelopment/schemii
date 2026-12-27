@@ -425,7 +425,7 @@ Set `SCHEMII_TEST_APP_PORT`, `SCHEMII_TEST_POSTGRES_DB`, `SCHEMII_TEST_POSTGRES_
 Use [managed snapshots](docs/sqlite-snapshots.md) for read-only diagrams and
 queries. To browse records and correct individual values, [prepare a working
 copy](docs/sqlite-writable.md) and [grant access](docs/sqlite-writable.md#browse-and-edit-records).
-Each mount is opt-in on every start. Editing requires separate permission.
+Each mount is opt-in on every start. Editing requires separate permission. [Stop older writers before upgrading](docs/sqlite-writable.md#before-upgrading).
 
 ### Isolated local instances
 
