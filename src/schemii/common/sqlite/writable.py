@@ -22,6 +22,7 @@ import unicodedata
 
 if TYPE_CHECKING:
     from schemii.common.backends.files import WritableInfo
+    from schemii.common.backends.working import WorkingFile
 
 MOUNT = Path("/run/schemii/writable")
 APP_UID = 10001
@@ -261,8 +262,11 @@ def enabled() -> bool:
     )
 
 
-def _live(expected_pin: str, selected: str | None = None) -> tuple[WritableInfo, ...]:
+def _live(
+    expected_pin: str, selected: str | None = None
+) -> tuple[tuple[WritableInfo, WorkingFile], ...]:
     from schemii.common.backends.files import WritableInfo
+    from schemii.common.backends.working import WorkingFile
 
     try:
         _require(enabled())
@@ -270,12 +274,22 @@ def _live(expected_pin: str, selected: str | None = None) -> tuple[WritableInfo,
         _require(
             entries and pin == expected_pin == os.getenv("SCHEMII_SQLITE_WRITABLE_PIN")
         )
+        # Unlike the launch pin this identity survives inventory edits.
+        # Check the same physical directory that supplied the manifest.
+        root = identity(MOUNT)
+        _require((root["device"], root["inode"]) == (info.st_dev, info.st_ino))
+        store = hashlib.sha256(
+            json.dumps(root, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
         verified = []
         for entry in entries:
             key = entry["writable_id"]
             if selected is None or selected == key:
                 _verify_entry(MOUNT / key, info, entry, image=True, live=True)
-                verified.append(WritableInfo(key, entry["label"]))
+                file = WorkingFile(
+                    store, key, entry["device"], entry["inode"], entry["birth"]
+                )
+                verified.append((WritableInfo(key, entry["label"]), file))
         _require(
             verified
             and os.path.samestat(info, MOUNT.lstat())
@@ -287,14 +301,14 @@ def _live(expected_pin: str, selected: str | None = None) -> tuple[WritableInfo,
 
 
 def list_databases(expected_pin: str) -> tuple[WritableInfo, ...]:
-    return _live(expected_pin)
+    return tuple(info for info, _ in _live(expected_pin))
 
 
-def database_path(writable_id: str, expected_pin: str) -> Path:
-    """Only an approved manifest entry can select a live file."""
+def working_file(writable_id: str, expected_pin: str) -> WorkingFile:
+    """Keep physical claim evidence private to the exact verified entry."""
     _require(type(writable_id) is str)
-    (entry,) = _live(expected_pin, writable_id)
-    return MOUNT / entry.writable_id / DATABASE
+    ((_, file),) = _live(expected_pin, writable_id)
+    return file
 
 
 def _probe_folder(folder: Path) -> None:

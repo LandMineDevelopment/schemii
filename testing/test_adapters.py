@@ -2,7 +2,7 @@
 
 import json
 import os
-import traceback
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from functools import partial
@@ -19,6 +19,7 @@ from sqlglot import exp
 
 import bulk_cancellation as bulk
 import model_relationships as analytics
+import working_claims
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.service import COOKIE
 from schemii.common.auth.sessions import WriteSession
@@ -28,8 +29,8 @@ from schemii.common.backends.console import ConsoleStatementValidationError
 from schemii.common.backends.ddl import DDLRequest
 from schemii.common.backends.design import DefinitionEdit, DesignColumn
 from schemii.common.backends.errors import ConsoleCancelledError, ConsoleQueryError
-from schemii.common.backends.files import SnapshotReadError, WorkingError
-from schemii.common.backends.results import BrowseRequest, RowPatch, Statement
+from schemii.common.backends.files import SnapshotReadError
+from schemii.common.backends.results import BrowseRequest, Statement
 from schemii.common.connections.operations import TargetChangedError
 from schemii.common.connections.policy import ConnectionTargetForbiddenError as Forbidden
 from schemii.common.connections.store import ConnectionNotFoundError
@@ -397,14 +398,8 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         assert error.exception.sqlstate == "42501"
     with case("edit", Op.UPDATE_ROW, writes):
         with session(Op.UPDATE_ROW, writer) as db:
-            before = db.row("notes", "2")
-            patch = RowPatch("notes", "2", before.schema_fingerprint, before.row_digest,
-                             {"title": ("text", "new")})
-            assert db.update_row(patch).row.result.rows == ((2, "new"),)
-        with session(Op.UPDATE_ROW, writer) as db:
-            assert db.row("notes", "2").result.rows == ((2, "new"),)
-            with refusal(WorkingError, "working_stale"):
-                db.update_row(patch)
+            working_claims.check_unclaimed(db, refusal)
+        working_claims.check_edit(api, ORIGIN, writer["writableId"])
 
     with case("design-import"), session(Op.INSPECT_CATALOG, writer) as db:
         live = db.inspect_catalog()
@@ -472,29 +467,31 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
 
 
 if __name__ == "__main__":
-    report = dict(suite="adapters", status="failed", timings_ms={})
+    recovery = sys.argv[1:] == ["--recovery"]
+    report = dict(suite="working-recovery" if recovery else "adapters", status="failed", timings_ms={})
     try:
-        if not __debug__:
-            raise RuntimeError("Assertions required")
+        if not __debug__ or (sys.argv[1:] and not recovery):
+            raise RuntimeError("Assertions and a supported suite are required")
         os.environ.update(SCHEMII_STORAGE_MODE="memory", SCHEMII_DEPLOYMENT_MODE="authenticated",
                           SCHEMII_AUTH_ENABLED="1", SCHEMII_TRUSTED_ORIGINS=ORIGIN,
                           SCHEMII_SETUP_TOKEN=token_urlsafe(), SCHEMII_TARGET_EGRESS_MODE="internal-only",
                           SCHEMII_ALLOWED_TARGET_HOSTS="127.0.0.1,demo-postgres")
-        from schemii.main import app
+        if recovery:
+            working_claims.check_recovery(api, ORIGIN, report["timings_ms"])
+        else:
+            from schemii.main import app
 
-        options = dict(base_url=ORIGIN, headers={"Origin": ORIGIN}, follow_redirects=False)
-        with TestClient(app, **options) as admin, closing(TestClient(app, **options)) as user:
-            body = dict(username="admin", display_name="Admin", password=token_urlsafe(),
-                        setup_token=os.environ["SCHEMII_SETUP_TOKEN"])
-            assert api(admin, "POST", "/auth/setup", body)["is_admin"]
-            for engine, *fixture in fixtures(admin, app.state):
-                assert engine not in report["timings_ms"]
-                timings = report["timings_ms"][engine] = {}
-                exercise(app.state, admin, user, timings, engine, *fixture)
+            options = dict(base_url=ORIGIN, headers={"Origin": ORIGIN}, follow_redirects=False)
+            with TestClient(app, **options) as admin, closing(TestClient(app, **options)) as user:
+                body = dict(username="admin", display_name="Admin", password=token_urlsafe(),
+                            setup_token=os.environ["SCHEMII_SETUP_TOKEN"])
+                assert api(admin, "POST", "/auth/setup", body)["is_admin"]
+                for engine, *fixture in fixtures(admin, app.state):
+                    assert engine not in report["timings_ms"]
+                    timings = report["timings_ms"][engine] = {}
+                    exercise(app.state, admin, user, timings, engine, *fixture)
         report["status"] = "passed"
     except Exception as error:
-        frames = traceback.extract_tb(error.__traceback__)
-        files = (__file__, bulk.__file__, analytics.__file__)
-        report.update(error=type(error).__name__, lines=[f.lineno for f in frames if f.filename in files])
+        report.update(working_claims.failure(error, __file__, bulk.__file__, analytics.__file__))
     print(json.dumps(report))
     raise SystemExit(report["status"] != "passed")

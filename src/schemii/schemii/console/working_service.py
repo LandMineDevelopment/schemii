@@ -1,18 +1,17 @@
-"""Durable one-shot SQLite edits. Only the initial claimant may run the update."""
+"""Replay durable outcomes before opening a working file, including after retirement."""
 
 from collections.abc import Callable
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID
 
 from schemii.common.auth.sessions import SessionEndedError
+from schemii.common.backends import TargetOperation
+from schemii.common.backends.files import SnapshotReadError, WorkingError
+from schemii.common.backends.working import WorkingFile, WorkingWrite
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.store import ConnectionNotFoundError
-from schemii.common.backends.files import SnapshotReadError, WorkingError
-
-Outcome = Literal[
-    "committed", "uncertain", "busy", "validation", "stale", "revoked", "rolled_back"
-]
+from schemii.schemii.working_claims import Factory, Outcome, Receipt, ReservationBusy, WorkingClaim
 
 _FAILURES: dict[str, Outcome] = {
     "working_busy": "busy",
@@ -27,91 +26,80 @@ _FAILURES: dict[str, Outcome] = {
 
 
 class WorkingOutcomes:
-    """Never hold a metadata transaction open while waiting for a SQLite writer."""
+    """The callback owns one complete authorized operation, including provider exit."""
 
-    def __init__(self, factory: Callable[[], Any] | None):
+    def __init__(self, factory: Factory):
         self.factory = factory
-
-    def _connection(self) -> Any:
-        # An in-process fallback would forget the claim on restart.
-        if self.factory is None:
-            raise WorkingError("working_unavailable")
-        return self.factory()
 
     def status(
         self,
         binding: TargetBinding,
         operation_id: UUID,
         *,
-        fingerprint: bytes | None = None,
+        operation: TargetOperation = TargetOperation.UPDATE_ROW,
+        workspace_id: str | None = None,
+        review_digest: str | None = None,
     ) -> Outcome:
-        with self._connection() as connection, connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT request_fingerprint, outcome FROM schemii.working_outcomes
-                WHERE operation_id = %s AND actor_id = %s AND profile_id = %s AND revision = %s
-                """,
-                (
-                    operation_id,
-                    binding.actor_id,
-                    binding.identity.profile_id,
-                    binding.identity.revision,
-                ),
-            )
-            record = cursor.fetchone()
-        if fingerprint is not None and (
-            record is None or record["request_fingerprint"] != fingerprint
-        ):
-            raise WorkingError("working_stale")
-        return record["outcome"] if record else "uncertain"
+        receipt = Receipt(binding, operation_id, operation, workspace_id, review_digest)
+        return receipt.lookup(self.factory) or "uncertain"
 
     def save(
         self,
         binding: TargetBinding,
         operation_id: UUID,
         request: bytes,
-        update: Callable[[], object],
+        update: Callable[[WorkingWrite], object],
+        *,
+        operation: TargetOperation = TargetOperation.UPDATE_ROW,
+        workspace_id: str | None = None,
+        review_digest: str | None = None,
+        expected_file: WorkingFile | None = None,
+        pin_review: Callable[[Any], None] | None = None,
     ) -> Outcome:
+        receipt = Receipt(binding, operation_id, operation, workspace_id, review_digest)
         fingerprint = sha256(request).digest()
-        with self._connection() as connection, connection.cursor() as cursor:
-            cursor.execute(
-                """
-                INSERT INTO schemii.working_outcomes
-                    (operation_id, actor_id, profile_id, revision, request_fingerprint)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (operation_id) DO NOTHING
-                """,
-                (
-                    operation_id,
-                    binding.actor_id,
-                    binding.identity.profile_id,
-                    binding.identity.revision,
-                    fingerprint,
-                ),
-            )
-            claimed = cursor.rowcount == 1
-        if not claimed:
-            return self.status(binding, operation_id, fingerprint=fingerprint)
+        previous = receipt.lookup(self.factory, fingerprint)
+        if previous is not None:
+            return previous
 
-        # A crash or an unclassified failure at any point leaves the durable
-        # outcome uncertain. Matching row values can never prove a commit.
-        outcome: Outcome
+        claim = WorkingClaim(self.factory, receipt, fingerprint, expected_file, pin_review)
         try:
-            update()
-        except TargetChangedError:
-            outcome = "stale"
-        except (ConnectionNotFoundError, SessionEndedError):
-            outcome = "revoked"
-        except (WorkingError, SnapshotReadError) as error:
-            code = error.code.replace("snapshot_", "working_")
-            outcome = _FAILURES.get(code, "uncertain")
-        else:
-            outcome = "committed"
+            outcome = self._run(claim, update)
+            if not claim.reserved:
+                raise WorkingError("working_denied")
+            return claim.finish(outcome)
+        except ReservationBusy:
+            return "busy"
+        except WorkingError as error:
+            if error.code != "working_uncertain":
+                raise
+            if claim.reserved:
+                return "uncertain"
+            # Another invocation may have won between lookup and INSERT.
+            previous = receipt.lookup(self.factory, fingerprint)
+            if previous is not None:
+                return previous
+            raise
+        finally:
+            claim.close()
 
-        if outcome != "uncertain":
-            with self._connection() as connection, connection.cursor() as cursor:
-                cursor.execute(
-                    "UPDATE schemii.working_outcomes SET outcome = %s WHERE operation_id = %s",
-                    (outcome, operation_id),
-                )
-        return outcome
+    @staticmethod
+    def _run(
+        claim: WorkingClaim, update: Callable[[WorkingWrite], object]
+    ) -> Outcome:
+        try:
+            update(claim)
+        except TargetChangedError:
+            if not claim.reserved:
+                raise
+            return "stale"
+        except (ConnectionNotFoundError, SessionEndedError):
+            if not claim.reserved:
+                raise
+            return "revoked"
+        except (WorkingError, SnapshotReadError) as error:
+            if not claim.reserved:
+                raise
+            code = error.code.replace("snapshot_", "working_")
+            return _FAILURES.get(code, "uncertain")
+        return "committed"

@@ -33,6 +33,21 @@ than 64 MiB outside the primary checkout's `.schemii` directory. Avoid
 symlinks and hard links. Provisioning verifies a staged copy and leaves
 the original untouched.
 
+## Before upgrading
+
+Stop new writes and let active saves finish. Use the **old** release to
+disable the writable mount before upgrading. Run `./start.sh` without
+`--sqlite-writable`, adding `--name NAME` for a named instance. Keep every
+older writer offline. Verify independent backups of the [working files](#back-up-retire-and-restore)
+and metadata. The [metadata backup guide](recovery.md) covers the canonical
+installation.
+
+Migration 0060 preserves the save receipts introduced in 0053. Those
+receipts lack physical file identity. **Any uncertain legacy receipt blocks
+writes to every working copy sharing that metadata database**, including
+receipts from deleted profiles. A new profile or resource in the same
+installation cannot clear this quarantine.
+
 ## Add and start
 
 Keep the writable mount disabled during inventory changes. For an existing
@@ -96,10 +111,25 @@ If a save is interrupted, reopen **Working copies** in the same browser
 with the same account and select **Check outcome**. The browser remembers
 the operation ID and row location, without saving your draft. Schemii checks
 your current access before showing the result and reading the row again.
-A failed refresh does not undo a committed save. If the outcome is uncertain,
-keep the operation ID and verify with the database owner before making
-another change. Matching values alone cannot confirm which operation saved
-them. Schemii never resubmits the change automatically.
+A failed refresh does not undo a committed save.
+
+## If the outcome stays uncertain
+
+Keep the operation ID and contact the database owner. **Do not retry the
+write**, even with a new ID. A missing receipt also appears as uncertain.
+Matching values, an unchanged schema or elapsed time cannot prove a commit.
+
+Before writing, Schemii records an exclusive claim in PostgreSQL. An
+unresolved claim blocks other Schemii writers by resource ID and by physical
+file across profiles, workspaces and restarts. Only a definitive outcome for
+that claim releases it. There is no manual unlock.
+
+Preserve the original installation, metadata, receipts, profiles, workspaces,
+inventory, file and journal together. Never retire or replace an affected
+file, retarget or delete its workspace, edit receipts or destroy the instance.
+The launcher does not check receipts before retirement. If work must resume,
+start from an independently verified backup in a separate installation with
+fresh storage and grants. Keep the original quarantined.
 
 ## What the launcher checks
 
@@ -121,6 +151,9 @@ new ID for each replacement.
 
 ## Back up, retire and restore
 
+Use these steps for routine maintenance only. If a write is unresolved,
+[preserve the evidence](#if-the-outcome-stays-uncertain) instead.
+
 1. Disable the writable mount or stop the named instance using
    `./start.sh --name research --stop`. Keep other writers and operator
    changes stopped. Check the intended installation and resource ID before
@@ -129,8 +162,7 @@ new ID for each replacement.
    `.schemii/sqlite-writable/`. The canonical store is `canonical/`.
    A named store is `isolated/NAME-TOKEN/` using that registration's private
    `.schemii/isolated/NAME/writable-store` selector. Record the store location
-   privately before destroying a registration. Reusing a name gets a new
-   storage identity.
+   privately. Reusing a name gets a new storage identity.
 3. Back up the entire `active/ID/` directory with its sidecars, permissions
    and ownership. Keep an independent copy and verify it before retirement.
    Use SQLite on an isolated copy to recover any hot journal, run

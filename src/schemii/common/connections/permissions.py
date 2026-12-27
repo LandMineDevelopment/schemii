@@ -43,6 +43,8 @@ from .store import ConnectionMutationGuardRegistrar, ConnectionNotFoundError, Co
 if TYPE_CHECKING:
     from pydantic import SecretStr
 
+    from schemii.common.backends.working import WorkingWrite
+
     from .service import ConnectionMetadataSnapshot, ConnectionService, LockedConnection
 
 
@@ -307,6 +309,7 @@ class ProductConnectionAccess:
         self, actor_id: str, connection_id: str, operation: TargetOperation,
         *, expected: TargetBinding | None = None,
         expected_password: SecretStr | None = None,
+        write: WorkingWrite | None = None,
         write_session: WriteSession | None = None, expected_revision: int | None = None,
         expected_permissions: TargetPermissions | None = None,
         deadline: float | None = None, cancel: ReadCancellation | None = None,
@@ -332,7 +335,7 @@ class ProductConnectionAccess:
         else:
             check_admission(deadline, cancel)
         return open_operation(
-            self._connections, operation, decide, write_session=write_session,
+            self._connections, operation, decide, write_session=write_session, write=write,
             expected_password=expected_password,
             check_operation=lambda required, rights: decide(rights, (required,)).binding,
             deadline=deadline, cancel=cancel,

@@ -19,7 +19,7 @@ from schemii.common.errors import MetadataCapacityError, MetadataStorageUnavaila
 from .config import MetadataConfig
 from .secrets import read_secret_file
 
-
+METADATA_FAILURES = (psycopg.Error, MetadataStorageUnavailableError)
 _MIGRATION_FILE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
 _MIGRATION_LOCK = 0x534348454D4949
 _REPORT_ORIGIN_SHA256 = "195a4c2a5af4b5eb1fc0a5c45070964a787368b72e8a9098e4c5439afda5c5c5"

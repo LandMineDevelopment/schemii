@@ -26,6 +26,7 @@ from schemii.common.backends.files import (
     WorkingError,
     WritableInfo,
 )
+from schemii.common.backends.working import WorkingFile
 from schemii.common.connections.models import (
     ManagedSnapshotMetadata,
     ManagedSnapshotProfile,
@@ -39,6 +40,7 @@ from . import writable
 from .codec import database_key
 from .reader import admit
 from .snapshots import SnapshotRegistry, _configure
+from .transaction import WriteTransaction
 
 if TYPE_CHECKING:
     import sqlite3
@@ -206,26 +208,15 @@ def _begin(db: sqlite3.Connection, write: bool) -> None:
     db.execute("PRAGMA busy_timeout=0")
 
 
-def commit(db: sqlite3.Connection, budget: ReadBudget) -> None:
-    budget.check()
-    try:
-        db.commit()
-    except Exception:
-        # A failed COMMIT with the transaction still open (e.g. SQLITE_BUSY
-        # or a deferred constraint) can be rolled back with certainty.
-        if not db.in_transaction:
-            raise WorkingError("working_uncertain") from None
-        raise
-
-
 def _rollback(db: sqlite3.Connection) -> None:
     import sqlite3
 
+    try:
+        db.rollback()
+    except sqlite3.Error:
+        raise WorkingError("working_uncertain") from None
     if db.in_transaction:
-        try:
-            db.rollback()
-        except sqlite3.Error:
-            raise WorkingError("working_uncertain") from None
+        raise WorkingError("working_uncertain")
 
 
 @contextmanager
@@ -325,25 +316,38 @@ class WorkingFiles:
         with admit(budget, actor_id, selected.resource):
             self._verify(selected, budget)
 
-    def _verify(self, target: SQLiteTarget, budget: ReadBudget) -> None:
+    def _verify(self, target: SQLiteTarget, budget: ReadBudget) -> WorkingFile:
         with _diagnostics(budget):
             budget.check()
-            writable.database_path(target.resource, self._pin)
+            file = writable.working_file(target.resource, self._pin)
             budget.check()
+            return file
 
     @contextmanager
     def _database(
-        self, target: SQLiteTarget, budget: ReadBudget, write: bool
+        self,
+        target: SQLiteTarget,
+        budget: ReadBudget,
+        write: Literal[False] | WriteTransaction,
     ) -> Iterator[sqlite3.Connection]:
         import sqlite3
 
-        if target.mode != "read_write":
+        if target.mode != "read_write" or (
+            write is not False and type(write) is not WriteTransaction
+        ):
             raise WorkingError("working_denied")
         with _diagnostics(budget):
-            path = writable.database_path(target.resource, self._pin)
+            file = self._verify(target, budget)
+            # query_only is too late to prevent SQLite's hot-journal
+            # recovery. Only a durable claimant may even open mode=rw.
+            mode = "ro"
+            if write is not False:
+                write._admit(file)
+                mode = "rw"
+            path = writable.MOUNT / file.resource / writable.DATABASE
             budget.check()
             connection = sqlite3.connect(
-                path.as_uri() + "?mode=rw&cache=private",
+                path.as_uri() + f"?mode={mode}&cache=private",
                 uri=True,
                 timeout=min(0.5, budget.deadline - monotonic()),
                 isolation_level=None,
@@ -351,9 +355,13 @@ class WorkingFiles:
             )
             with closing(connection), budget.cancel.attach(connection.interrupt):
                 budget.check()
-                _begin(connection, write)
                 try:
-                    self._verify(target, budget)
+                    _begin(connection, write is not False)
+                    if self._verify(target, budget) != file:
+                        raise WorkingError("working_stale")
                     yield connection
                 finally:
-                    _rollback(connection)
+                    if connection.in_transaction:
+                        _rollback(connection)
+                        if write is not False:
+                            write._reverted()
