@@ -452,12 +452,16 @@ def exercise(state, admin, user, timings, fixture, reader, writer):
 
 
 def check_managed(api, origin, timings):
-    with working_claims.claim_settings() as (env, root, _):
-        with working_claims.stage(timings, "registration"), working_claims.application(origin, env) as (admin, _, _):
-            inputs.setup_admin(api, admin, root)
-            files = inputs.persistent_files(api, admin)
+    progress = inputs.ManagedProgress()
+    with progress.resource("settings", working_claims.claim_settings()) as (env, root, _):
+        app = working_claims.application(origin, env)
+        with working_claims.stage(timings, "registration"), progress.resource("application", app) as (admin, _, _):
+            files = inputs.persistent_files(api, admin, root, progress)
             assert files
-        working_claims.restart(timings, working_claims.reopen_managed, api, origin, env, root, files)
+        progress.stage = "restart"
+        progress.emit("worker-spawn")
+        working_claims.restart(timings, working_claims.reopen_managed, api, origin, env, root, files, progress)
+        progress.emit("worker-stop", complete=True)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 import csv
 import json
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from copy import deepcopy
 from secrets import token_hex, token_urlsafe
 from unittest import TestCase
@@ -161,45 +161,50 @@ def diagram(api, user, reader, fixture, choice):
     return path, moved
 
 
-def check_model(api, user, fixture, reader, sources):
-    namespace = fixture.namespace
-    catalogs = {}
-    for key, source in sources.items():
-        assert source["available"] and "model_read" in source["actions"]
-        item = api(user, "GET", "/schemoo/catalog", params=dict(connection_id=key, namespace=namespace))
-        assert item["connectionId"] == key and item["namespace"] == namespace
-        catalogs[key] = item
+def check_model(api, user, fixture, reader, sources, step=nullcontext):
+    with step("model-catalog"):
+        namespace = fixture.namespace
+        catalogs = {}
+        for key, source in sources.items():
+            assert source["available"] and "model_read" in source["actions"]
+            item = api(user, "GET", "/schemoo/catalog", params=dict(connection_id=key, namespace=namespace))
+            assert item["connectionId"] == key and item["namespace"] == namespace
+            catalogs[key] = item
 
-    catalog = catalogs[reader]
-    assert catalog["supportsListAggregate"] is fixture.list_aggregate
-    if fixture.seed:
-        # This layout was saved through the snapshot API before the model was opened.
-        assert catalog["positions"] == [dict(name="notes", x=42, y=-8)]
-    columns = {(t["name"], c["name"]): c for t in catalog["tables"] for c in t["columns"]}
-    assert columns.keys() == COLUMNS
-    for (_, name), column in columns.items():
-        assert column["family"] == ("text" if name == "title" else "integer")
-        assert column["comparisonGroup"]
-    request = model_request(catalog)
-    saved = api(user, "POST", "/schemoo/models", request, 201)
-    path = "/schemoo/models/" + saved["id"]
-    model = api(user, "GET", path)
-    query = dict(expectedRevision=model["revision"], explore=model["explore"])
+        catalog = catalogs[reader]
+        assert catalog["supportsListAggregate"] is fixture.list_aggregate
+        if fixture.seed:
+            # This layout was saved through the snapshot API before the model was opened.
+            assert catalog["positions"] == [dict(name="notes", x=42, y=-8)]
+        columns = {(t["name"], c["name"]): c for t in catalog["tables"] for c in t["columns"]}
+        assert columns.keys() == COLUMNS
+        for (_, name), column in columns.items():
+            assert column["family"] == ("text" if name == "title" else "integer")
+            assert column["comparisonGroup"]
+    with step("model-save"):
+        request = model_request(catalog)
+        saved = api(user, "POST", "/schemoo/models", request, 201)
+        path = "/schemoo/models/" + saved["id"]
+        model = api(user, "GET", path)
+        query = dict(expectedRevision=model["revision"], explore=model["explore"])
 
-    # Change only the second component of one baseline. The saved model must remain usable.
-    draft = deepcopy(model["definition"])
-    assert [(n["id"], n["table"]) for n in draft["nodes"]] == [("link", "links"), ("src", "pages"), ("dst", "pages")]
-    assert draft["sourceContract"]["relationships"] == catalog["relationships"]
-    source_id = request["definition"]["edges"][0]["relationshipId"]
-    source, = (r for r in draft["sourceContract"]["relationships"] if r["id"] == source_id)
-    source["pairs"][1]["sourceColumn"] = "dst"
-    error = api(user, "POST", path + "/validate", dict(**query, definition=draft), 422)["error"]
-    assert error["code"] == "model_source_drift"
-    assert any(i["kind"] == "changed_relationship" and i["relationshipId"] == source_id
-               for i in error["details"]["issues"])
+    with step("model-drift"):
+        # Change only the second component of one baseline. The saved model must remain usable.
+        draft = deepcopy(model["definition"])
+        assert [(n["id"], n["table"]) for n in draft["nodes"]] == [("link", "links"), ("src", "pages"), ("dst", "pages")]
+        assert draft["sourceContract"]["relationships"] == catalog["relationships"]
+        source_id = request["definition"]["edges"][0]["relationshipId"]
+        source, = (r for r in draft["sourceContract"]["relationships"] if r["id"] == source_id)
+        source["pairs"][1]["sourceColumn"] = "dst"
+        error = api(user, "POST", path + "/validate", dict(**query, definition=draft), 422)["error"]
+        assert error["code"] == "model_source_drift"
+        assert any(i["kind"] == "changed_relationship" and i["relationshipId"] == source_id
+                   for i in error["details"]["issues"])
 
-    check_rows(api, user, path, query, DETAIL)
-    check_number_scope(api, user, catalog)
+    with step("model-rows"):
+        check_rows(api, user, path, query, DETAIL)
+    with step("model-number-scope"):
+        check_number_scope(api, user, catalog)
     return model, catalog
 
 
@@ -294,6 +299,8 @@ def check_stream(viewer, path, request, expected):
 
 
 def check_reports(case, api, admin, author, viewer, model, reader, fixture, alias=None):
+    # Only the managed restart supplies an alias. Keep the paired case inventory unchanged.
+    step = case if alias else nullcontext
     with case("shared-dashboard"):
         root = "/schemer/dashboards"
         dashboard = api(author, "POST", root, dashboard_request(model), 201)
@@ -314,19 +321,21 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
         saved = api(admin, "POST", "/admin/accounts", dict(**login, display_name="Viewer", **access()), 201)
         account = "/admin/accounts/" + saved["id"]
         if alias:
-            invalid = access(can_export=True)
-            for key in ("connections", "dashboards"):
-                invalid["direct_access"][key][0]["connection_id"] = alias["id"]
-            api(admin, "PATCH", account, invalid, 422)
-        assert api(viewer, "POST", "/auth/login", login)["capabilities"] == ["schemer:access"]
-        api(viewer, "GET", "/connections/discovery?product=schemer", status=403)
-        query = dict(modelId=model["id"], expectedRevision=model["revision"], explore=model["explore"])
-        api(viewer, "POST", "/schemer/query", query, 403)
-        api(viewer, "POST", root, dashboard_request(model), 403)
-        context = api(viewer, "GET", path + "/context")
-        assert not context["catalog"] and context["model"]["definition"] == {"scopes": []}
-        assert context["permissions"] == dict(edit=False, drill=False, export=False)
-        check_stream(viewer, path, request, dict(detail=DETAIL, chart=[[7, 1]], group=[[7, 1, 1]], total=[[1]]))
+            with step("alias-reject"):
+                invalid = access(can_export=True)
+                for key in ("connections", "dashboards"):
+                    invalid["direct_access"][key][0]["connection_id"] = alias["id"]
+                api(admin, "PATCH", account, invalid, 422)
+        with step("dashboard-read"):
+            assert api(viewer, "POST", "/auth/login", login)["capabilities"] == ["schemer:access"]
+            api(viewer, "GET", "/connections/discovery?product=schemer", status=403)
+            query = dict(modelId=model["id"], expectedRevision=model["revision"], explore=model["explore"])
+            api(viewer, "POST", "/schemer/query", query, 403)
+            api(viewer, "POST", root, dashboard_request(model), 403)
+            context = api(viewer, "GET", path + "/context")
+            assert not context["catalog"] and context["model"]["definition"] == {"scopes": []}
+            assert context["permissions"] == dict(edit=False, drill=False, export=False)
+            check_stream(viewer, path, request, dict(detail=DETAIL, chart=[[7, 1]], group=[[7, 1, 1]], total=[[1]]))
 
     def forbidden(url, payload):
         assert api(viewer, "POST", url, payload, 403)["error"]["code"] == "report_action_forbidden"
@@ -364,17 +373,19 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
         api(admin, "PATCH", account, access(can_export=True))
         download()
         if alias and Op.AI_READ in fixture.reads:
-            check_assistant_chats(api, admin, author, viewer, model, dashboard, reader)
-        api(viewer, "POST", "/auth/logout")
+            check_assistant_chats(step, api, admin, author, viewer, model, dashboard, reader)
+        with step("viewer-logout"):
+            api(viewer, "POST", "/auth/logout")
 
 
-def check_assistant_chats(api, admin, author, viewer, model, dashboard, reader):
+def check_assistant_chats(case, api, admin, author, viewer, model, dashboard, reader):
     """Exercise the saved subjects after restart without contacting a provider."""
     from schemii.common.ai.pi import PiReply
 
     selection = dict(providerId="openai", aiModelId="fixture")
-    denied = api(viewer, "POST", "/schemer/ai/chats", dict(selection, dashboardId=dashboard["id"]), 404)
-    assert denied["error"]["code"] == "connection_not_found"
+    with case("assistant-denied"):
+        denied = api(viewer, "POST", "/schemer/ai/chats", dict(selection, dashboardId=dashboard["id"]), 404)
+        assert denied["error"]["code"] == "connection_not_found"
     chats = []
     with ExitStack() as stack:
         for product, subject, key, modes, read, write in (
@@ -383,62 +394,77 @@ def check_assistant_chats(api, admin, author, viewer, model, dashboard, reader):
             ("schemer", dashboard, "dashboardId", dict(get_dashboard="ask", list_dashboards="disabled"),
              "get_dashboard", "update_dashboard"),
         ):
-            service = getattr(author.app.state, product + "_ai")
-            runtime = stack.enter_context(patch.object(service, "runtime"))
-            runtime.run.return_value = PiReply("Ready", ())
-            path = f"/{product}/ai/chats"
-            body = {**selection, key: subject["id"], "modes": modes}
-            chat = api(author, "POST", path, body, 201)
-            path += "/" + chat["id"]
-            api(author, "POST", path + "/messages", dict(expectedRevision=chat["revision"], text="Help"), 202)
-            current = api(author, "GET", path)
-            assert current["status"] == "idle" and current["messages"][-1]["text"] == "Ready"
-            args, options = runtime.run.call_args
-            system, tools = args[4], args[6]
-            check_dialect(reader, json.loads(system.split("\nDIALECT ")[1].splitlines()[0]))
-            messages = json.dumps(options["messages"], ensure_ascii=False)
-            assert subject["id"] in messages and reader["id"] not in messages
-            assert not any(field in messages for field in ("sourceContract", "tileSummaries", "Café"))
-            assert read in str(tools) and write not in str(tools)
-            chats.append((path, current["revision"], runtime))
+            with case("assistant-" + product):
+                service = getattr(author.app.state, product + "_ai")
+                runtime = stack.enter_context(patch.object(service, "runtime"))
+                runtime.run.return_value = PiReply("Ready", ())
+                path = f"/{product}/ai/chats"
+                body = {**selection, key: subject["id"], "modes": modes}
+                chat = api(author, "POST", path, body, 201)
+                path += "/" + chat["id"]
+                api(author, "POST", path + "/messages", dict(expectedRevision=chat["revision"], text="Help"), 202)
+                current = api(author, "GET", path)
+                assert current["status"] == "idle" and current["messages"][-1]["text"] == "Ready"
+                args, options = runtime.run.call_args
+                system, tools = args[4], args[6]
+                check_dialect(reader, json.loads(system.split("\nDIALECT ")[1].splitlines()[0]))
+                messages = json.dumps(options["messages"], ensure_ascii=False)
+                assert subject["id"] in messages and reader["id"] not in messages
+                assert not any(field in messages for field in ("sourceContract", "tileSummaries", "Café"))
+                assert read in str(tools) and write not in str(tools)
+                chats.append((path, current["revision"], runtime))
 
-        # Retain product, authoring and analytics access. Only AI access changes.
-        reduced = inputs.access(reader, managed=True)
-        reduced["direct_access"]["connections"][0]["allow_ai"] = False
-        api(admin, "PATCH", "/admin/accounts/" + dashboard["ownerId"], reduced)
-        assert api(author, "GET", "/connections/" + reader["id"]) == reader
-        for path, revision, runtime in chats:
-            blocked = api(author, "POST", path + "/messages", dict(expectedRevision=revision, text="Retry"), 404)
-            assert blocked["error"]["code"] == "connection_not_found"
-            runtime.run.assert_called_once()
+        with case("assistant-revoke"):
+            # Retain product, authoring and analytics access. Only AI access changes.
+            reduced = inputs.access(reader, managed=True)
+            reduced["direct_access"]["connections"][0]["allow_ai"] = False
+            api(admin, "PATCH", "/admin/accounts/" + dashboard["ownerId"], reduced)
+            assert api(author, "GET", "/connections/" + reader["id"]) == reader
+            for path, revision, runtime in chats:
+                blocked = api(author, "POST", path + "/messages", dict(expectedRevision=revision, text="Retry"), 404)
+                assert blocked["error"]["code"] == "connection_not_found"
+                runtime.run.assert_called_once()
 
 
-def reopen_files(api, admin, origin, registrations):
+@contextmanager
+def managed_clients(app, options):
+    with closing(TestClient(app, **options)) as user, closing(TestClient(app, **options)) as viewer:
+        yield user, viewer
+
+
+def reopen_files(api, admin, origin, registrations, progress):
     """Read both registrations from PostgreSQL in the restarted process. Grant only one."""
     options = dict(base_url=origin, headers={"Origin": origin}, follow_redirects=False)
     for fixture in inputs.mounted_files():
         reader, alias, login, actor = registrations[fixture.engine]
         key = reader["id"]
-        with closing(TestClient(admin.app, **options)) as user, closing(TestClient(admin.app, **options)) as viewer:
-            api(user, "POST", "/auth/login", login)
-            me = api(user, "GET", "/auth/me")
-            assert me["user"]["id"] == actor and not me["is_admin"]
-            assert api(user, "GET", "/connections/" + key) == reader
-            api(user, "GET", "/connections/" + alias["id"], status=404)
-            api(admin, "GET", "/admin/schemii-connections/" + key, status=404)
-            picker = "/connections/discovery?product="
-            choice, = api(user, "GET", picker + "schemii")["connections"]
-            assert choice["profile"] == reader and choice["available"] and "inspect_catalog" in choice["actions"]
-            path, saved = diagram(api, user, reader, fixture, choice)
-            assert api(user, "GET", path) == saved
-            source, = api(user, "GET", picker + "schemoo")["connections"]
-            assert source["profile"] == reader
-            model, _ = check_model(api, user, fixture, key, {key: source})
-            check_reports(nullcontext, api, admin, user, viewer, model, reader, fixture, alias)
-            # A grant on the alias cannot keep the original profile visible or release its saved layout.
-            api(admin, "PATCH", "/admin/accounts/" + actor, inputs.access(alias, managed=True))
-            other, = api(user, "GET", picker + "schemii")["connections"]
-            assert other["profile"] == alias and other["database"] == choice["database"]
-            api(user, "GET", "/connections/" + key, status=404)
-            api(user, "GET", path, status=404)
-            api(user, "POST", "/auth/logout")
+        clients = managed_clients(admin.app, options)
+        with progress.provider(fixture.engine) as step, progress.resource("clients", clients) as (user, viewer):
+            with step("reader-login"):
+                api(user, "POST", "/auth/login", login)
+                me = api(user, "GET", "/auth/me")
+                assert me["user"]["id"] == actor and not me["is_admin"]
+                assert api(user, "GET", "/connections/" + key) == reader
+                api(user, "GET", "/connections/" + alias["id"], status=404)
+                api(admin, "GET", "/admin/schemii-connections/" + key, status=404)
+            with step("discovery"):
+                picker = "/connections/discovery?product="
+                choice, = api(user, "GET", picker + "schemii")["connections"]
+                assert choice["profile"] == reader and choice["available"] and "inspect_catalog" in choice["actions"]
+            with step("diagram"):
+                path, saved = diagram(api, user, reader, fixture, choice)
+                assert api(user, "GET", path) == saved
+            with step("model-discovery"):
+                source, = api(user, "GET", picker + "schemoo")["connections"]
+                assert source["profile"] == reader
+            model, _ = check_model(api, user, fixture, key, {key: source}, step)
+            check_reports(step, api, admin, user, viewer, model, reader, fixture, alias)
+            with step("alias-grant"):
+                # A grant on the alias cannot keep the original profile visible or release its saved layout.
+                api(admin, "PATCH", "/admin/accounts/" + actor, inputs.access(alias, managed=True))
+                other, = api(user, "GET", picker + "schemii")["connections"]
+                assert other["profile"] == alias and other["database"] == choice["database"]
+                api(user, "GET", "/connections/" + key, status=404)
+                api(user, "GET", path, status=404)
+            with step("reader-logout"):
+                api(user, "POST", "/auth/logout")

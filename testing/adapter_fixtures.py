@@ -5,10 +5,12 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from secrets import token_urlsafe
+from time import monotonic
 
 from schemii.common.backends import TargetOperation as Op
 
@@ -150,14 +152,75 @@ def setup_admin(api, admin, root):
     assert api(admin, "POST", "/auth/setup", body)["is_admin"]
 
 
-def persistent_files(api, admin):
+class ManagedProgress:
+    """Pass only the progress cursor and monotonic origin to the restarted worker."""
+
+    STEPS = frozenset("""
+        settings-open settings-close application-open application-close admin-setup admin-login
+        worker-spawn worker-stop provider register-profiles grant-reader clients-open clients-close
+        reader-login discovery diagram model-discovery model-catalog model-save model-drift model-rows
+        model-number-scope shared-dashboard alias-reject dashboard-read shared-drill shared-export
+        shared-revoke viewer-logout
+        assistant-denied assistant-schemoo assistant-schemer assistant-revoke alias-grant reader-logout
+    """.split())
+
+    def __init__(self):
+        self.started = monotonic()
+        self.stage = "registration"
+        self.engine = self.provider_started = self.last_completed = None
+
+    def emit(self, step, *, complete=False):
+        if self.stage not in ("registration", "restart") or step not in self.STEPS:
+            raise ValueError("Unknown managed step")
+        now = monotonic()
+        if complete:
+            self.last_completed = f"{self.stage}/{self.engine or '-'}/{step}"
+        provider_ms = None if self.engine is None else round((now - self.provider_started) * 1000, 3)
+        event = dict(suite="managed-files", event="complete" if complete else "start",
+                     stage=self.stage, engine=self.engine, step=step, last_completed=self.last_completed,
+                     elapsed_ms=round((now - self.started) * 1000, 3), provider_elapsed_ms=provider_ms)
+        print(json.dumps(event), file=sys.stderr, flush=True)
+
+    @contextmanager
+    def step(self, name):
+        self.emit(name)
+        yield
+        self.emit(name, complete=True)
+
+    @contextmanager
+    def provider(self, engine):
+        if engine not in {f.engine for f in FIXTURES if f.seed}:
+            raise ValueError("Unknown managed engine")
+        self.engine, self.provider_started = engine, monotonic()
+        try:
+            with self.step("provider"):
+                yield self.step
+        finally:
+            self.engine = self.provider_started = None
+
+    @contextmanager
+    def resource(self, name, manager):
+        self.emit(name + "-open")
+        with manager as resource:
+            self.emit(name + "-open", complete=True)
+            yield resource
+            self.emit(name + "-close")
+        self.emit(name + "-close", complete=True)
+
+
+def persistent_files(api, admin, root, progress):
+    with progress.step("admin-setup"):
+        setup_admin(api, admin, root)
     files = {}
     for fixture in mounted_files():
-        reader, alias = register(api, admin, fixture)
-        login = dict(username=fixture.engine + "-reader", password=token_urlsafe())
-        body = dict(**login, display_name="Reader", **access(reader, managed=True))
-        account = api(admin, "POST", "/admin/accounts", body, 201)
-        files[fixture.engine] = reader, alias, login, account["id"]
+        with progress.provider(fixture.engine) as step:
+            with step("register-profiles"):
+                reader, alias = register(api, admin, fixture)
+            with step("grant-reader"):
+                login = dict(username=fixture.engine + "-reader", password=token_urlsafe())
+                body = dict(**login, display_name="Reader", **access(reader, managed=True))
+                account = api(admin, "POST", "/admin/accounts", body, 201)
+                files[fixture.engine] = reader, alias, login, account["id"]
     return files
 
 
