@@ -1,17 +1,21 @@
 """Durable row-edit scenarios inside the disposable adapter fixture."""
 
 import os
+import traceback
 from base64 import urlsafe_b64encode
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing, contextmanager
 from multiprocessing import get_context
 from secrets import token_bytes, token_urlsafe
 from tempfile import NamedTemporaryFile
+from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from schemii.common.backends.files import WorkingError
+from schemii.common.backends.results import RowPatch
 from schemii.common.metadata.config import MetadataConfig
 from schemii.common.metadata.database import MetadataConnectionFactory, MetadataMigrator, packaged_migrations
 
@@ -82,6 +86,9 @@ def register(api, admin, writable):
 def setup(api, admin, user, writable, root, author):
     body = dict(**root, display_name="Admin", setup_token=os.environ["SCHEMII_SETUP_TOKEN"])
     assert api(admin, "POST", "/auth/setup", body)["is_admin"]
+    if writable is None:
+        copies = api(admin, "GET", REGISTRY + "/available")["workingCopies"]
+        writable, = (item["writableId"] for item in copies if item["label"] == "Notes")
     profile = register(api, admin, writable)
     account = dict(**author, display_name="Editor", **grant([profile]))
     actor = api(admin, "POST", "/admin/accounts", account, 201)["id"]
@@ -129,11 +136,12 @@ class Editor:
 def evidence(factory, request, outcome, writable, row):
     with factory() as connection, connection.cursor() as cursor:
         cursor.execute("""
-            SELECT outcome, nonce, store_id, writable_id, device, inode, birth, started_digest, intended_digest
+            SELECT outcome, nonce, claimed_at, store_id, writable_id, device, inode, birth,
+                   started_digest, intended_digest
             FROM schemii.working_outcomes WHERE operation_id = %s
         """, (request["operationId"],))
         receipt, = cursor.fetchall()
-    assert receipt["outcome"] == outcome and receipt["nonce"]
+    assert receipt["outcome"] == outcome and receipt["nonce"] and receipt["claimed_at"]
     assert receipt["writable_id"] == writable and len(receipt["store_id"]) == 64
     assert receipt["started_digest"] == request["rowDigest"]
     assert receipt["intended_digest"] == row["rowDigest"] != request["rowDigest"]
@@ -181,30 +189,83 @@ def check_upgrade(api, origin, writable, key, root, author):
             cursor.execute("""
                 SELECT operation_id FROM schemii.working_outcomes
                 WHERE profile_id = %s AND outcome = 'uncertain' AND nonce IS NULL
-                    AND writable_id IS NULL AND store_id IS NULL AND inode IS NULL
+                    AND claimed_at IS NULL AND writable_id IS NULL AND store_id IS NULL AND inode IS NULL
             """, (deleted,))
             assert {row["operation_id"] for row in cursor.fetchall()} == operations
 
 
-def check_edit(api, origin, writable):
+def check_unclaimed(db, refusal):
+    before = db.row("notes", "2")
+    change = RowPatch("notes", "2", before.schema_fingerprint, before.row_digest, {"title": ("text", "new")})
+    with refusal(WorkingError, "working_denied"):
+        db.update_row(change)
+
+
+@contextmanager
+def claim_settings():
     root = dict(username="admin", password=token_urlsafe())
     author = dict(username="editor", password=token_urlsafe())
     with NamedTemporaryFile() as key:
         key.write(urlsafe_b64encode(token_bytes(32)))
         key.flush()
-        env = settings("claims", key.name)
-        with application(origin, env) as (admin, user, factory):
-            actor, first = setup(api, admin, user, writable, root, author)
-            editor = Editor(api, user, actor, first)
-            before = editor.read("Café")
-            saved = editor.change(before, "new")
-            editor.save(saved, "committed")
-            current = editor.read("new")
-            original = evidence(factory, saved, "committed", writable, current)
-            editor.replay(saved, "committed")
-            editor.save(editor.change(before, "stale"), "stale")
-            assert editor.read("new") == current
+        yield settings("claims", key.name), root, author
 
+
+def commit_row(editor, factory, writable):
+    before = editor.read("Café")
+    saved = editor.change(before, "new")
+    editor.save(saved, "committed")
+    current = editor.read("new")
+    original = evidence(factory, saved, "committed", writable, current)
+    return before, saved, current, original
+
+
+def check_edit(api, origin, writable):
+    with claim_settings() as (env, root, author), application(origin, env) as (admin, user, factory):
+        actor, first = setup(api, admin, user, writable, root, author)
+        editor = Editor(api, user, actor, first)
+        before, saved, current, _ = commit_row(editor, factory, writable)
+        editor.replay(saved, "committed")
+        editor.save(editor.change(before, "stale"), "stale")
+        assert editor.read("new") == current
+
+
+class RestartFailure(Exception):
+    """Carry only safe diagnostics across the process boundary."""
+
+
+def failure(error, *files):
+    if isinstance(error, RestartFailure):
+        return dict(stage="restart", **error.args[0])
+    frames = traceback.extract_tb(error.__traceback__)
+    lines = [f.lineno for f in frames if f.filename == __file__ or f.filename in files]
+    return dict(error=type(error).__name__, lines=lines)
+
+
+def restart_worker(api, *args):
+    try:
+        check_restart(api, *args)
+    except Exception as error:
+        raise RestartFailure(failure(error, api.__code__.co_filename)) from None
+
+
+@contextmanager
+def stage(timings, name):
+    start = monotonic()
+    try:
+        yield
+    finally:
+        timings[name] = round((monotonic() - start) * 1000, 3)
+
+
+def check_recovery(api, origin, timings):
+    with claim_settings() as (env, root, author):
+        with stage(timings, "interruption"), application(origin, env) as (admin, user, factory):
+            actor, first = setup(api, admin, user, None, root, author)
+            writable = first["writableId"]
+            editor = Editor(api, user, actor, first)
+            # Preserve a known prior commit alongside the unresolved receipt.
+            _, saved, current, original = commit_row(editor, factory, writable)
             pending = editor.change(current, "pending")
             with lose_publication(factory):
                 editor.save(pending, "uncertain")
@@ -215,10 +276,11 @@ def check_edit(api, origin, writable):
             editor.blocked()
 
         # The new interpreter shares only durable storage and the fixture inputs.
-        with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as process:
-            process.submit(check_restart, api, origin, env, root, author, actor, first,
+        with stage(timings, "restart"), ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as process:
+            process.submit(restart_worker, api, origin, env, root, author, actor, first,
                            (saved, current, original), (pending, latest, claim)).result()
-        check_upgrade(api, origin, writable, key.name, root, author)
+        with stage(timings, "upgrade"):
+            check_upgrade(api, origin, writable, env["SCHEMII_METADATA_ENCRYPTION_KEY_FILE"], root, author)
 
 
 def check_restart(api, origin, env, root, author, actor, first, committed, uncertain):

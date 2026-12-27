@@ -31,6 +31,10 @@ relevant check and record its result and elapsed time.
 - For the shared adapter cases, confirm image readiness with
   `./start.sh --check-adapters`, then run `./start.sh --test-adapters`.
   Use `./start.sh --prepare-adapters` to warm missing or stale images.
+- For working-copy recovery, use the same prepared images and run
+  `./start.sh --test-adapters --recovery` separately. Check that the
+  `working-recovery` report passed with timings for `interruption`,
+  `restart` and `upgrade`, followed by a successful cleanup record.
 - For the offline viewer drill, run
   `node --test --test-reporter=tap testing/schemer-drill.test.js`.
 - For query plan normalization, run `node --test testing/query-plan.test.js`.
@@ -68,6 +72,14 @@ Python, SQL, migrations, dependency and fixture changes select the shared
 adapter suite. Each registered engine must report the same 40–60 distinct
 cases and per-case timings with no skips. The launcher provides disposable
 PostgreSQL and managed SQLite fixtures.
+
+The shared edit case covers a denied unclaimed write, a durable save,
+replay and a stale edit. Its suite keeps the 17-second runner limit.
+The separate recovery command uses a fresh disposable fixture and a
+27-second runner limit. It interrupts receipt publication after commit,
+checks that a new process and a second profile stay blocked, and upgrades
+0053 receipts whose originating profile was deleted. Record that run and
+its teardown separately. It contributes no cases to the shared CI count.
 
 Web assets, frontend registration, document handling and the Artisan sweep
 select a single UI run. It checks eleven views at 1440 and 390 pixels, including
