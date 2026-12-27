@@ -19,11 +19,12 @@ from schemii.common.backends.results import RowPatch
 from schemii.common.metadata.config import MetadataConfig
 from schemii.common.metadata.database import MetadataConnectionFactory, MetadataMigrator, packaged_migrations
 
+import adapter_fixtures
+import model_relationships
 import working_reviews
 from working_reviews import COPIES, DIAGRAMS, REVIEWS, Reviews, batch, checkpoint
 
 REGISTRY = "/admin/schemii-working-copies"
-FILE_GRANTS = dict(allow_schema_changes=True, allow_schema_apply=True, allow_import=True)
 
 
 def seed_legacy(config, writable):
@@ -102,8 +103,7 @@ def register(api, admin, writable):
 
 
 def setup(api, admin, user, writable, root, author):
-    body = dict(**root, display_name="Admin", setup_token=os.environ["SCHEMII_SETUP_TOKEN"])
-    assert api(admin, "POST", "/auth/setup", body)["is_admin"]
+    adapter_fixtures.setup_admin(api, admin, root)
     profile = register(api, admin, writable or resources(api, admin)["Notes"])
     account = dict(**author, display_name="Editor", **grant([profile]))
     actor = api(admin, "POST", "/admin/accounts", account, 201)["id"]
@@ -279,15 +279,15 @@ class RestartFailure(Exception):
 def failure(error, *files):
     if isinstance(error, RestartFailure):
         return dict(stage="restart", **error.args[0])
-    files = (*files, working_reviews.__file__)
+    files = (*files, working_reviews.__file__, adapter_fixtures.__file__, model_relationships.__file__)
     frames = traceback.extract_tb(error.__traceback__)
     lines = [f.lineno for f in frames if f.filename == __file__ or f.filename in files]
     return dict(error=type(error).__name__, lines=lines)
 
 
-def restart_worker(api, *args):
+def restart_worker(check, api, *args):
     try:
-        check_restart(api, *args)
+        check(api, *args)
     except Exception as error:
         raise RestartFailure(failure(error, api.__code__.co_filename)) from None
 
@@ -299,6 +299,12 @@ def stage(timings, name):
         yield
     finally:
         timings[name] = round((monotonic() - start) * 1000, 3)
+
+
+def restart(timings, check, api, *args):
+    # The new interpreter shares only durable storage and the fixture inputs.
+    with stage(timings, "restart"), ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as process:
+        process.submit(restart_worker, check, api, *args).result()
 
 
 def check_recovery(api, origin, timings):
@@ -319,10 +325,8 @@ def check_recovery(api, origin, timings):
             editor.blocked()
             interrupted = interrupt(api, admin, user, actor, first, factory)
 
-        # The new interpreter shares only durable storage and the fixture inputs.
-        with stage(timings, "restart"), ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as process:
-            process.submit(restart_worker, api, origin, env, root, author, actor, first,
-                           (saved, current, original), (pending, latest, claim), interrupted).result()
+        restart(timings, check_restart, api, origin, env, root, author, actor, first,
+                (saved, current, original), (pending, latest, claim), interrupted)
         with stage(timings, "upgrade"):
             check_upgrade(api, origin, writable, env["SCHEMII_METADATA_ENCRYPTION_KEY_FILE"], root, author)
 

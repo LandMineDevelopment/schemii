@@ -2,10 +2,12 @@
 [[ ${BASH_SOURCE[1]-} -ef "$ROOT_DIR/start.sh" ]] || exit 2
 adapter_seconds=27
 legacy_setup=
-if [[ $# == 2 && $1 == --test-adapters && ${2-} == --recovery ]]; then
-  legacy_setup='CREATE DATABASE legacy OWNER metadata_login;'
-elif [[ $# != 1 ]]; then
-  fail "only --test-adapters accepts the optional --recovery flag"
+if [[ $# != 1 ]]; then
+  [[ $# == 2 && $1 == --test-adapters && (${2-} == --managed || ${2-} == --recovery) ]] ||
+    fail "only --test-adapters accepts one optional flag, --managed or --recovery"
+  if [[ $2 == --recovery ]]; then
+    legacy_setup='CREATE DATABASE legacy OWNER metadata_login;'
+  fi
 fi
 set +x
 umask 077
@@ -49,7 +51,7 @@ retire() {
      -d $root && ! -L $root && -O $root && $(stat -c %d:%i:%W "$root") == "$(<"$receipt")" ]] ||
     fail "fixture ownership changed, retained $receipt"
   label=org.schemii.fixture.$token
-  for role in runner postgres; do
+  for role in runner seed postgres; do
     id=$(timeout -k 1 2 docker ps -aq --no-trunc --filter "label=$label=$role")
     [[ -n $id ]] || continue
     [[ $id =~ ^[a-f0-9]{64}$ ]] || fail "ambiguous fixture ownership"
@@ -67,7 +69,7 @@ retire() {
 }
 
 exercise() {
-  local old token root db writer reader metadata seed suite
+  local old token root db writer reader metadata seed suite identity
   for old in "$state"/*.owner; do [[ ! -e $old ]] || retire "$old"; done
   token=$(openssl rand -hex 16)
   root=$state/$token
@@ -87,20 +89,16 @@ exercise() {
       wait "$setup"
       postgres -D "$PGDATA/metadata" -h 127.0.0.1 -p 55432 -k /tmp -c shared_buffers=16MB &
       exec postgres -D "$PGDATA/target" -h 127.0.0.1 -k /tmp')
-  # Both references omit the parent columns. Neither component alone identifies a page.
-  seed="CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
-        INSERT INTO notes VALUES (1,'one'),(2,'Café'),(3,'three');
-        CREATE TABLE pages(page INTEGER NOT NULL, book INTEGER NOT NULL, PRIMARY KEY(book, page));
-        CREATE TABLE links(book INTEGER NOT NULL, src INTEGER NOT NULL, dst INTEGER NOT NULL DEFAULT 2,
-                           PRIMARY KEY(book, src, dst),
-                           FOREIGN KEY(book, src) REFERENCES pages,
-                           FOREIGN KEY(book, dst) REFERENCES pages);
-        INSERT INTO pages(book, page) VALUES (7, 1), (7, 2), (8, 1), (8, 2);
-        INSERT INTO links(book, src) VALUES (7, 1);"
-  sqlite3 -batch -init /dev/null "$root/seed.sqlite" "$seed"
+  mkdir "$root/managed"
+  seed=$(timeout -k 1 4 docker run "${fixture[@]}" --label "$label=seed" --network none \
+    --user "$UID:$(id -g)" --env PYTHONPATH=/src \
+    --mount "type=bind,src=$root/managed,dst=/run/schemii/managed" \
+    --mount "type=bind,src=$ROOT_DIR/src,dst=/src,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/adapter_fixtures.py,dst=/testing/adapter_fixtures.py,readonly" \
+    "$runner" python /testing/adapter_fixtures.py)
   SCHEMII_PRIMARY_WORKTREE_ROOT=$root
-  snapshot_operator --snapshot-add "$root/seed.sqlite" Notes >&2
-  writable_operator --writable-add "$root/seed.sqlite" Notes >&2
+  snapshot_operator --snapshot-add "$root/managed/sqlite" Notes >&2
+  writable_operator --writable-add "$root/managed/sqlite" Notes >&2
   # The reviewed rebuild needs an exact backup, independent of the paired Notes catalog.
   sqlite3 -batch -init /dev/null "$root/actions.sqlite" "
     CREATE TABLE parts(id INTEGER PRIMARY KEY, title TEXT);
@@ -126,8 +124,13 @@ exercise() {
   metadata=$(openssl rand -hex 24)
   printf '%s\n' "$writer" "$reader" > "$root/logins"
   printf '%s\n' "$metadata" > "$root/metadata"
-  chgrp "$SCHEMII_WRITABLE_GID" "$root/logins" "$root/metadata"
-  chmod 440 "$root/logins" "$root/metadata"
+  chgrp "$SCHEMII_WRITABLE_GID" "$root/logins" "$root/metadata" "$root/managed" "$root/managed/"*
+  chmod 440 "$root/logins" "$root/metadata" "$root/managed/"*
+  chmod 550 "$root/managed"
+  (cd "$root/managed" && sha256sum -- *) > "$root/inputs"
+  chgrp "$SCHEMII_WRITABLE_GID" "$root/inputs"
+  chmod 440 "$root/inputs"
+  identity=$(stat -c '%d:%i:%z' "$root/managed" "$root/managed/"*)
   if ! timeout -k 1 4 docker exec -i "$db" sh -ec '
     read -r password
     until pg_isready -q -h /tmp && pg_isready -q -h /tmp -p 55432; do sleep .1; done
@@ -164,8 +167,11 @@ SQL
     --env PYTHONPATH=/src --env PYTHONPYCACHEPREFIX=/tmp --env SQLITE_TMPDIR=/tmp \
     --env SCHEMII_SQLITE_SNAPSHOT_ROOT=/run/schemii/snapshots --env SCHEMII_SQLITE_WRITABLE_PIN \
     --env SCHEMII_SQLITE_WRITABLE_ROOT=/run/schemii/writable \
+    --mount "type=bind,src=$root/managed,dst=/run/schemii/managed,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/adapter_fixtures.py,dst=/testing/adapter_fixtures.py,readonly" \
     --mount "type=bind,src=$SCHEMII_SNAPSHOT_DIRECTORY,dst=/run/schemii/snapshots,readonly" \
     --mount "type=bind,src=$SCHEMII_WRITABLE_DIRECTORY,dst=/run/schemii/writable" \
+    --mount "type=bind,src=$root/inputs,dst=/run/inputs,readonly" \
     --mount "type=bind,src=$root/logins,dst=/run/logins,readonly" \
     --mount "type=bind,src=$root/metadata,dst=/run/metadata,readonly" \
     --mount "type=bind,src=$ROOT_DIR/src,dst=/src,readonly" \
@@ -178,11 +184,14 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \
     "$runner" timeout -k 1 "$adapter_seconds" sh -ec '
       python -c "import schemii,sys; sys.exit(not __debug__ or schemii.__file__ != \"/src/schemii/__init__.py\")"
+      (cd /run/schemii/managed && sha256sum --strict --quiet -c /run/inputs)
       python -m schemii.common.sqlite.preflight snapshots >&2
       python -m schemii.common.sqlite.preflight writable >&2
       exec python /testing/test_adapters.py "$@"' adapters "$@")
   timeout --foreground -k 1 "$((adapter_seconds + 3))" docker start -a "$suite" &
   wait "$!"
+  [[ $(stat -c '%d:%i:%z' "$root/managed" "$root/managed/"*) == "$identity" ]] ||
+    fail "managed test input changed"
   snapshot_check_identity
   writable_check_identity
 }

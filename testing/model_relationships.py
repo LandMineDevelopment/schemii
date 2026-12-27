@@ -2,18 +2,22 @@
 
 import csv
 import json
-from contextlib import closing
+from contextlib import closing, nullcontext
 from copy import deepcopy
 from secrets import token_hex, token_urlsafe
 from unittest import TestCase
 from unittest.mock import Mock
 
+from fastapi.testclient import TestClient
 from sqlglot import exp
+
+import adapter_fixtures as inputs
 
 from schemii.common.auth.service import COOKIE
 from schemii.common.backends import TargetOperation as Op
 from schemii.common.query_executions.cancellation import WorkerSession
 from schemii.common.query_executions.errors import ConsoleServiceError
+from working_reviews import DIAGRAMS
 
 KEYS = {"links": ("book", "src", "dst"), "notes": ("id",), "pages": ("book", "page")}
 COLUMNS = {(name, col) for name, key in KEYS.items() for col in key} | {("notes", "title")}
@@ -42,7 +46,7 @@ def check_late_grant(actor, user, reserve, set_access, reduced, full):
     assert restored and denial.exception.status == 403 and denial.exception.code == "console_connection_revoked"
 
 
-def check_retained(open_session, statement, signal, rows, mode, op):
+def check_retained(open_session, statement, signal, rows, counted_pages, op):
     publish = Mock(return_value=True)
     with open_session(cancel=signal) as db:
         read = db.open_read((statement,), page_memory_bytes=4096, on_started=publish)
@@ -52,7 +56,7 @@ def check_retained(open_session, statement, signal, rows, mode, op):
         assert signal.releases == 1 and not signal.interrupts
         result, = read.results
         export = op == Op.REPORT_EXPORT
-        assert not result.rows and result.row_count == (None if export or mode == "server" else len(rows))
+        assert not result.rows and result.row_count == (len(rows) if counted_pages and not export else None)
         assert read.page(0, 0, 2, session=db) == rows[:2]
         # Fresh report downloads have one forward-only cursor. Console exports are independent.
         if not export:
@@ -85,11 +89,11 @@ def check_readable(readable, namespace, profile):
     return visible
 
 
-def check_calendar(case, session, dialect, fingerprint, mode):
+def check_calendar(case, session, dialect, fingerprint, cast_instants):
     # Local midnight in New York moves from 05:00 to 04:00 UTC at the spring transition.
     def local_day(index):
         instant = exp.Placeholder(this=index)
-        if mode == "server":
+        if cast_instants:
             instant = exp.cast(instant, "timestamp with time zone")
         return dialect.bucket_time(instant, "day", "America/New_York", "timestamp with time zone")
 
@@ -135,7 +139,30 @@ def model_request(catalog):
                 definition=dict(root="link", nodes=nodes, edges=edges), explore=dict(fields=fields))
 
 
-def check_model(api, user, namespace, reader, sources, mode):
+def diagram(api, user, reader, fixture, choice):
+    namespace = fixture.namespace
+    assert choice["mode"] == "read_only" and choice["namespace"] == namespace
+    assert choice["generation"] == str(reader["generation"])
+    request = dict(connectionId=reader["id"], expectedConnectionRevision=reader["revision"],
+                   generation=choice["generation"])
+    opened = api(user, "POST", DIAGRAMS, request)
+    saved = opened["workspace"]
+    assert saved["connectionId"] == reader["id"] and saved["connectionRevision"] == reader["revision"]
+    assert saved["namespace"] == namespace and saved["database"] == choice["database"]
+    assert saved["mode"] == "read_only" and saved["generation"] == choice["generation"]
+    assert saved["fingerprint"] == opened["catalog"]["fingerprint"]
+    path = DIAGRAMS + "/" + saved["id"]
+    layout = dict(expectedRevision=1, tables=[dict(name="notes", x=42, y=-8)])
+    moved = api(user, "PUT", path + "/layout", layout)
+    assert moved["catalog"] == opened["catalog"]
+    assert moved["tables"] == layout["tables"] and moved["workspace"]["revision"] == 2
+    assert api(user, "POST", DIAGRAMS, request) == moved
+    assert moved["canDesign"] is (fixture.edit is not None)
+    return path, moved
+
+
+def check_model(api, user, fixture, reader, sources):
+    namespace = fixture.namespace
     catalogs = {}
     for key, source in sources.items():
         assert source["available"] and "model_read" in source["actions"]
@@ -144,8 +171,8 @@ def check_model(api, user, namespace, reader, sources, mode):
         catalogs[key] = item
 
     catalog = catalogs[reader]
-    assert catalog["supportsListAggregate"] is (mode == "server")
-    if mode != "server":
+    assert catalog["supportsListAggregate"] is fixture.list_aggregate
+    if fixture.seed:
         # This layout was saved through the snapshot API before the model was opened.
         assert catalog["positions"] == [dict(name="notes", x=42, y=-8)]
     columns = {(t["name"], c["name"]): c for t in catalog["tables"] for c in t["columns"]}
@@ -266,7 +293,7 @@ def check_stream(viewer, path, request, expected):
         assert done["snapshotAt"] == start["snapshotAt"]
 
 
-def check_reports(case, api, admin, author, viewer, model, reader, file_source):
+def check_reports(case, api, admin, author, viewer, model, reader, fixture, alias=None):
     with case("shared-dashboard"):
         root = "/schemer/dashboards"
         dashboard = api(author, "POST", root, dashboard_request(model), 201)
@@ -277,7 +304,7 @@ def check_reports(case, api, admin, author, viewer, model, reader, file_source):
 
         def access(*, can_drill=False, can_export=False):
             connection = dict(owner_id=reader["ownerId"], connection_id=reader["id"],
-                              allow_authoring=False, allow_analytics=file_source)
+                              allow_authoring=False, allow_analytics=fixture.seed is not None)
             grant = dict(dashboard_id=dashboard["id"], owner_id=dashboard["ownerId"],
                          connection_id=reader["id"], connection_owner_id=reader["ownerId"],
                          can_drill=can_drill, can_export=can_export)
@@ -286,6 +313,11 @@ def check_reports(case, api, admin, author, viewer, model, reader, file_source):
         login = dict(username="viewer-" + dashboard["id"], password=token_urlsafe())
         saved = api(admin, "POST", "/admin/accounts", dict(**login, display_name="Viewer", **access()), 201)
         account = "/admin/accounts/" + saved["id"]
+        if alias:
+            invalid = access(can_export=True)
+            for key in ("connections", "dashboards"):
+                invalid["direct_access"][key][0]["connection_id"] = alias["id"]
+            api(admin, "PATCH", account, invalid, 422)
         assert api(viewer, "POST", "/auth/login", login)["capabilities"] == ["schemer:access"]
         api(viewer, "GET", "/connections/discovery?product=schemer", status=403)
         query = dict(modelId=model["id"], expectedRevision=model["revision"], explore=model["explore"])
@@ -310,6 +342,9 @@ def check_reports(case, api, admin, author, viewer, model, reader, file_source):
         forbidden(export, request)
 
     def download():
+        if Op.REPORT_EXPORT not in fixture.reads:
+            assert api(viewer, "POST", export, request, 403)["error"]["code"] == "target_operation_unsupported"
+            return
         response = viewer.post("/api/v1" + export, json=request)
         assert response.status_code == 200 and response.headers["x-schemer-snapshot"] == "fresh"
         assert response.headers["content-type"].startswith("text/csv")
@@ -329,3 +364,34 @@ def check_reports(case, api, admin, author, viewer, model, reader, file_source):
         api(admin, "PATCH", account, access(can_export=True))
         download()
         api(viewer, "POST", "/auth/logout")
+
+
+def reopen_files(api, admin, origin, registrations):
+    """Read both registrations from PostgreSQL in the restarted process. Grant only one."""
+    options = dict(base_url=origin, headers={"Origin": origin}, follow_redirects=False)
+    for fixture in inputs.mounted_files():
+        reader, alias, login, actor = registrations[fixture.engine]
+        key = reader["id"]
+        with closing(TestClient(admin.app, **options)) as user, closing(TestClient(admin.app, **options)) as viewer:
+            api(user, "POST", "/auth/login", login)
+            me = api(user, "GET", "/auth/me")
+            assert me["user"]["id"] == actor and not me["is_admin"]
+            assert api(user, "GET", "/connections/" + key) == reader
+            api(user, "GET", "/connections/" + alias["id"], status=404)
+            api(admin, "GET", "/admin/schemii-connections/" + key, status=404)
+            picker = "/connections/discovery?product="
+            choice, = api(user, "GET", picker + "schemii")["connections"]
+            assert choice["profile"] == reader and choice["available"] and "inspect_catalog" in choice["actions"]
+            path, saved = diagram(api, user, reader, fixture, choice)
+            assert api(user, "GET", path) == saved
+            source, = api(user, "GET", picker + "schemoo")["connections"]
+            assert source["profile"] == reader
+            model, _ = check_model(api, user, fixture, key, {key: source})
+            check_reports(nullcontext, api, admin, user, viewer, model, reader, fixture, alias)
+            # A grant on the alias cannot keep the original profile visible or release its saved layout.
+            api(admin, "PATCH", "/admin/accounts/" + actor, inputs.access(alias, managed=True))
+            other, = api(user, "GET", picker + "schemii")["connections"]
+            assert other["profile"] == alias and other["database"] == choice["database"]
+            api(user, "GET", "/connections/" + key, status=404)
+            api(user, "GET", path, status=404)
+            api(user, "POST", "/auth/logout")

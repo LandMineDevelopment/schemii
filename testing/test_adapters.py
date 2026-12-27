@@ -17,6 +17,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from sqlglot import exp
 
+import adapter_fixtures as inputs
 import bulk_cancellation as bulk
 import model_relationships as analytics
 import working_claims
@@ -27,7 +28,7 @@ from schemii.common.backends import TargetOperation as Op
 from schemii.common.backends.budgets import ReadCancellation
 from schemii.common.backends.console import ConsoleStatementValidationError
 from schemii.common.backends.ddl import DDLRequest
-from schemii.common.backends.design import DefinitionEdit, DesignColumn
+from schemii.common.backends.design import DesignDialect
 from schemii.common.backends.errors import ConsoleCancelledError, ConsoleQueryError
 from schemii.common.backends.files import SnapshotReadError
 from schemii.common.backends.results import BrowseRequest, Statement
@@ -38,14 +39,8 @@ from schemii.common.query_executions.activity import report_progress
 from schemii.common.query_executions.cancellation import QueryCancellationRegistry
 
 ORIGIN = "https://localhost:8001"
-CAPS = ["schemii:access", "schemoo:access", "schemer:access", "schemer:author"]
 ROWS = ((1, "one"), (2, "Café"), (3, "three"))
 SELECT = Statement("SELECT id, title FROM notes ORDER BY id")
-SNAPSHOT = {Op.ASSIGN_ROLE, Op.TEST_CONNECTION, Op.INSPECT_CATALOG, Op.BROWSE_ROWS,
-            Op.LIST_NAMESPACES, Op.INSPECT_READABLE, Op.CONSOLE_READ, Op.CSV_EXPORT, Op.EXPLAIN, Op.MODEL_READ,
-            Op.REPORT_READ, Op.REPORT_EXPORT, Op.AI_READ}
-WORKING = SNAPSHOT | {Op.UPDATE_ROW, Op.MIGRATION_REVIEW, Op.MIGRATION_APPLY, Op.BULK_IMPORT}
-SERVER = SNAPSHOT | {Op.RAW_SESSION, Op.BULK_IMPORT, Op.AI_WRITE, Op.MIGRATION_REVIEW, Op.MIGRATION_APPLY}
 raises = TestCase().assertRaises
 
 
@@ -72,30 +67,17 @@ def check_demo(state, writer):
 
 
 def fixtures(admin, state):
-    def add_column(document):
-        edited = document.model_copy(deep=True)
-        notes = next(t for t in edited.tables if t.name == "notes")
-        notes.columns.append(DesignColumn(id="col_" + "a" * 32, name="memo", data_type="text"))
-        return edited
-
     def server(role, password):
         body = dict(name=role, host="127.0.0.1", database="conformance", username=role,
                     password=password, sslMode="disable")
         return api(admin, "POST", "/admin/schemii-connections", body, 201)
 
-    def register(path, collection, *fields):
-        item, = (p for p in api(admin, "GET", path + "/available")[collection] if p["label"] == "Notes")
-        return api(admin, "POST", path, {k: item[k] for k in fields}, 201)
-
     writer, reader = Path("/run/logins").read_text().splitlines()
     check_demo(state, writer)
-    yield ("postgresql", "public", "server", server("reader", reader), server("writer", writer),
-           SERVER, SERVER, add_column, 4, None)
-    snapshot = register("/admin/schemii-snapshots", "snapshots", "snapshotId", "generation")
-    copy = register("/admin/schemii-working-copies", "workingCopies", "writableId")
-    sql = "CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL, memo TEXT)"
-    edit = DefinitionEdit(kind="table", name="notes", sql=sql)
-    yield ("sqlite", "main", "read_only", snapshot, copy, SNAPSHOT, WORKING, lambda _: (edit,), 2, working_claims.check_edit)
+    remote, = (f for f in inputs.FIXTURES if not f.seed)
+    yield remote, server("reader", reader), server("writer", writer)
+    for fixture in inputs.mounted_files():
+        yield fixture, *inputs.register(api, admin, fixture, working=Op.UPDATE_ROW in fixture.writes)
 
 
 @contextmanager
@@ -121,25 +103,19 @@ class ObservedCancellation(ReadCancellation):
             self.releases += 1
 
 
-def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader, writer, reads, writes, edit, slots, reviewed):
+def exercise(state, admin, user, timings, fixture, reader, writer):
+    engine, namespace = fixture.engine, fixture.namespace
+    reads, writes = fixture.reads, fixture.writes
+    managed, working = fixture.seed is not None, Op.UPDATE_ROW in writes
+
     @contextmanager
     def case(name, op=None, policy=reads):
         assert name not in timings
-        start = monotonic()
         expected = nullcontext() if op is None or op in policy else refusal(Forbidden, "target_operation_unsupported")
-        try:
-            with expected:
-                yield
-        finally:
-            timings[name] = round((monotonic() - start) * 1000, 3)
+        with working_claims.stage(timings, name), expected:
+            yield
 
-    def access(*profiles):
-        grants = [dict(owner_id=p["ownerId"], connection_id=p["id"], allow_authoring=True,
-                       allow_analytics=reader_mode != "server", allow_ai=reader_mode != "server",
-                       allow_row_updates=p is writer and Op.UPDATE_ROW in writes,
-                       **(working_claims.FILE_GRANTS if reviewed and p is writer else {})) for p in profiles]
-        return dict(direct_access=dict(capabilities=CAPS, connections=grants))
-
+    access = partial(inputs.access, managed=managed, writer=writer if working else None)
     full = access(reader, writer)
     login = dict(username=engine + "-author", password=token_urlsafe())
     actor = api(admin, "POST", "/admin/accounts", dict(**login, display_name="Author", **full), 201)["id"]
@@ -159,7 +135,7 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
     with case("login"):
         api(user, "POST", "/auth/login", login)
         me = api(user, "GET", "/auth/me")
-        assert me["user"]["id"] == actor and not me["is_admin"] and set(me["capabilities"]) == set(CAPS)
+        assert me["user"]["id"] == actor and not me["is_admin"] and set(me["capabilities"]) == set(inputs.CAPS)
 
     token = user.cookies[COOKIE]
     original = WriteSession(state.auth, token)
@@ -175,7 +151,7 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
 
     def retained(op, product, statement, profile=reader):
         open_session = partial(session, op, profile, product=product)
-        analytics.check_retained(open_session, statement, ObservedCancellation(), ROWS, reader_mode, op)
+        analytics.check_retained(open_session, statement, ObservedCancellation(), ROWS, fixture.counted_pages, op)
 
     for name, profile, policy in (("reader", reader, reads), ("writer", writer, writes)):
         with case(name + "-capabilities"), use(Op.TEST_CONNECTION, profile) as target:
@@ -202,31 +178,23 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         assert schema.identity == binding.identity and schema.namespace == namespace
         sources = discover(reader, writer)
         choice = sources[reader["id"]]
-        if reviewed:
+        if working:
             working_claims.check_memory(sources[writer["id"]])
         assert choice["available"] and "inspect_catalog" in choice["actions"]
-        assert choice["mode"] == reader_mode and choice["database"] == schema.database
-        request = dict(connectionId=reader["id"], expectedConnectionRevision=reader["revision"],
-                       generation=choice["generation"])
-        if reader_mode == "server":
-            assert choice["namespace"] is None and choice["generation"] is None
+        assert choice["profile"] == reader and choice["database"] == schema.database
+        assert choice["canAnalyze"] is fixture.analyze
+        assert ("explain" in choice["actions"]) is (Op.EXPLAIN in reads)
+        assert isinstance(dialect, DesignDialect) is (fixture.edit is not None)
+        assert dialect.supports_analyze is fixture.analyze
+        if managed:
+            path, moved = analytics.diagram(api, user, reader, fixture, choice)
+            assert moved["catalog"]["fingerprint"] == schema.fingerprint
+            revoked = [dict(id=moved["workspace"]["id"], revision=2, access="revoked")]
+        else:
+            assert choice["mode"] == "server" and choice["namespace"] is None and choice["generation"] is None
+            request = dict(connectionId=reader["id"], expectedConnectionRevision=reader["revision"], generation=None)
             api(user, "POST", diagrams, request, 422)
             revoked = []
-        else:
-            assert choice["namespace"] == namespace and choice["generation"] == str(reader["generation"])
-            opened = api(user, "POST", diagrams, request)
-            saved = opened["workspace"]
-            assert saved["connectionId"] == reader["id"] and saved["connectionRevision"] == reader["revision"]
-            assert saved["namespace"] == namespace and saved["database"] == choice["database"]
-            assert saved["mode"] == reader_mode and saved["generation"] == choice["generation"]
-            assert saved["fingerprint"] == opened["catalog"]["fingerprint"] == schema.fingerprint
-            path = diagrams + "/" + saved["id"]
-            layout = dict(expectedRevision=1, tables=[dict(name="notes", x=42, y=-8)])
-            moved = api(user, "PUT", path + "/layout", layout)
-            assert moved["catalog"] == opened["catalog"]
-            assert moved["tables"] == layout["tables"] and moved["workspace"]["revision"] == 2
-            assert api(user, "POST", diagrams, request) == moved
-            revoked = [dict(id=saved["id"], revision=2, access="revoked")]
     with case("columns"):
         notes = next(t for t in schema.tables if t.name == "notes")
         assert [(c.name, c.family, c.nullable) for c in notes.columns] == [
@@ -265,14 +233,22 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             p = exp.Placeholder(this="1")
             bound = dialect.compile(exp.select(p, p.copy()), (literal,))
             assert literal not in bound.sql and db.execute((bound,))[0].rows == ((literal, literal),)
+            condition = exp.LTE(this=exp.column("id"), expression=exp.Placeholder(this="1"))
+            query = exp.select("id", "title").from_("notes").where(condition)
+            ordered = query.order_by("title")  # No title index. The generated read requires bounded scratch.
+            generated = dialect.compile(ordered, (2,), catalog_fingerprint=visible.fingerprint)
+            assert generated.purpose == "analytics" and generated.parameters == (2,)
+            assert generated.engine == engine and generated.dialect_version == dialect.version
+            assert generated.catalog_fingerprint == visible.fingerprint
     with case("explain", Op.EXPLAIN):
-        condition = exp.LTE(this=exp.column("id"), expression=exp.Placeholder(this="1"))
-        query = exp.select("id", "title").from_("notes").where(condition)
-        ordered = query.order_by("title")  # No title index. The generated read requires bounded scratch.
-        generated = dialect.compile(ordered, (2,), catalog_fingerprint=visible.fingerprint)
-        assert generated.purpose == "analytics" and generated.parameters == (2,)
-        assert generated.engine == engine and generated.dialect_version == dialect.version
-        assert generated.catalog_fingerprint == visible.fingerprint
+        with session(Op.EXPLAIN) as db:
+            ordinary = dialect.compile(query, (2,))
+            fixture.plan(db.explain(ordinary), False)
+            if fixture.analyze:
+                fixture.plan(db.explain(ordinary, analyze=True), True)
+            else:
+                with refusal(Forbidden, "target_operation_unsupported"):
+                    db.explain(ordinary, analyze=True)
         # A scoped check for one operation cannot supply the other half of a plan grant.
         connections = state.services.connections
         models = connections.for_product("schemoo")
@@ -281,26 +257,12 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             with connections.use_checked_operation(check, op) as target, target.adapter.session(namespace) as db:
                 with refusal(Forbidden, "target_operation_forbidden"):
                     db.explain(generated)
-        with session(Op.EXPLAIN) as db:
-            ordinary = dialect.compile(query, (2,))
-            plan = db.explain(ordinary)
-            assert dialect.supports_analyze is (reader_mode == "server")
-            if dialect.supports_analyze:
-                assert "Node Type" in plan.rows[0][0][0]["Plan"]
-                assert "Actual Rows" in db.explain(ordinary, analyze=True).rows[0][0][0]["Plan"]
-            else:
-                assert [c.name for c in plan.columns] == ["id", "parent", "notused", "detail"]
-                assert plan.rows and all(row[3] for row in plan.rows)
-                with refusal(Forbidden, "target_operation_unsupported"):
-                    db.explain(ordinary, analyze=True)
         with session(Op.MODEL_READ, product="schemoo", also=(Op.EXPLAIN,)) as db:
             read = db.open_read((generated,), page_memory_bytes=16384, explain_analyze=False)
         with closing(read), session(Op.MODEL_READ, product="schemoo") as db:
             result, = read.results
             assert result.command == "EXPLAIN" and not result.rows and result.row_count
             assert len(read.page(0, 0, result.row_count, session=db)) == result.row_count
-            with raises(TargetChangedError):
-                db.execute((dialect.compile(ordered, (2,), catalog_fingerprint="0" * 64),))
     for product, op in (("schemoo", Op.MODEL_READ), ("schemer", Op.REPORT_READ)):
         with case(op.value, op):
             copied = Statement(generated.sql, generated.parameters)
@@ -308,6 +270,9 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
                 with refusal(Forbidden, "target_operation_forbidden"):
                     db.execute((copied,))
                 assert db.execute((generated,))[0].rows == (ROWS[1], ROWS[0])
+                if op == Op.MODEL_READ:
+                    with raises(TargetChangedError):
+                        db.execute((dialect.compile(ordered, (2,), catalog_fingerprint="0" * 64),))
             if op == Op.MODEL_READ:
                 with session(Op.INSPECT_READABLE, writer, product=product) as db:
                     fingerprint = analytics.check_readable(db.inspect_readable(), namespace, writer["id"]).fingerprint
@@ -317,25 +282,29 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
                 with session(op, writer, product=product) as db:
                     page, total = db.execute(batch)
                     assert page.rows == (ROWS[1], ROWS[0]) and total.rows == ((len(ROWS),),)
-                if reader_mode != "server":
+                if managed:
                     with session() as db, refusal(SnapshotReadError, "snapshot_denied"):
                         db.execute((copied,))
     for op, profile, policy in ((Op.AI_READ, reader, reads), (Op.AI_WRITE, writer, writes)):
         with case(op.value, op, policy), use(op, profile) as target:
             assert target.binding.actor_id == actor and target.binding.identity.profile_id == profile["id"]
-    analytics.check_calendar(case, session, dialect, visible.fingerprint, reader_mode)
+    analytics.check_calendar(case, session, dialect, visible.fingerprint, fixture.cast_instants)
     with case("report-export", Op.REPORT_EXPORT):
         rows = exp.select("id", "title").from_("notes").order_by("id")
         retained(Op.REPORT_EXPORT, "schemer", dialect.compile(rows, catalog_fingerprint=visible.fingerprint))
 
     with case("saved-model"):
         sources = discover(reader, writer, product="schemoo")
-        model, catalog = analytics.check_model(api, user, namespace, reader["id"], sources, reader_mode)
+        model, catalog = analytics.check_model(api, user, fixture, reader["id"], sources)
     with case("assistant-catalog"):
         tool = partial(analytics.tool_catalog, state.services, actor, namespace, reader["id"])
-        analytics.check_tool(catalog, tool())
+        if Op.AI_READ in reads:
+            analytics.check_tool(catalog, tool())
+        else:
+            with refusal(ApiProblem, "target_operation_unsupported"):
+                tool()
     with closing(TestClient(user.app, base_url=ORIGIN, headers={"Origin": ORIGIN})) as viewer:
-        analytics.check_reports(case, api, admin, user, viewer, model, reader, reader_mode != "server")
+        analytics.check_reports(case, api, admin, user, viewer, model, reader, fixture)
 
     cancelled = partial(refusal, (ConsoleCancelledError, SnapshotReadError), "postgres_console_cancelled", "snapshot_cancelled")
     with case("cancel-started"):
@@ -355,7 +324,7 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         with session() as db, cancelled():
             db.open_read((SELECT,), page_memory_bytes=4096, on_started=lambda lease: False)
 
-        if reader_mode == "server":
+        if Op.RAW_SESSION in reads:
             def slow_read():
                 with turns.scope(*key), cancelled(), session(cancel=signal) as slow:
                     slow.execute((bulk.SLEEP,))
@@ -392,8 +361,8 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
 
     with case("reuse"):
         filled = []
-        fill(slots)
-        assert filled == list(range(1, slots + 1))
+        fill(fixture.slots)
+        assert filled == list(range(1, fixture.slots + 1))
 
     with case("restricted-transaction", Op.RAW_SESSION), session(Op.RAW_SESSION) as db:
         with closing(db.open_transaction()) as tx, raises(ConsoleQueryError) as error:
@@ -401,14 +370,23 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         assert error.exception.sqlstate == "42501"
     with case("design-import"), session(Op.INSPECT_CATALOG, writer) as db:
         live = db.inspect_catalog()
-        source = dialect.import_design(live).document
-        dialect.validate_design(source)
+        if fixture.edit:
+            source = dialect.import_design(live).document
+            dialect.validate_design(source)
+        else:
+            error = api(user, "GET", path + "/design", status=422)["error"]
+            assert error["code"] == "unsupported_definition"
     with case("design-edit"):
-        desired = dialect.edit_design(source, edit(source))
-        assert "memo" in dialect.export_design(desired, "sql")
-        assert "memo" not in dialect.export_design(source, "json")
-    if reviewed:
-        reviewed(api, ORIGIN, writer["writableId"], case, partial(session, Op.UPDATE_ROW, writer), refusal)
+        if fixture.edit:
+            desired = dialect.edit_design(source, fixture.edit(source))
+            assert "memo" in dialect.export_design(desired, "sql")
+            assert "memo" not in dialect.export_design(source, "json")
+        else:
+            update = dict(expectedRevision=2, sourceFingerprint=schema.fingerprint,
+                          edits=[dict(kind="table", name="notes", sql="CREATE TABLE notes(id INTEGER)")])
+            assert api(user, "PUT", path + "/design", update, 422)["error"]["code"] == "unsupported_definition"
+    if working:
+        working_claims.check_edit(api, ORIGIN, writer["writableId"], case, partial(session, Op.UPDATE_ROW, writer), refusal)
     else:
         with case("edit", Op.UPDATE_ROW, writes), session(Op.UPDATE_ROW, writer):
             raise AssertionError("Unexpected row edit support")
@@ -434,7 +412,7 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         page = f"/common/query-executions/{execution}/results/{result.id}"
         first = api(user, "GET", page)
         assert first["rows"] == [list(ROWS[0])] and first["nextCursor"]
-        queued = reserve(explain_analyze=False).id
+        queued = reserve(explain_analyze=False if Op.EXPLAIN in reads else None).id
         with raises(ConnectionNotFoundError), session() as db:
             with closing(db.open_read((SELECT,), page_memory_bytes=4096)) as read:
                 assert read.page(0, 0, 1, session=db) == ROWS[:1]
@@ -447,7 +425,7 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         with refusal(ApiProblem, "connection_not_found"):
             tool()
         assert api(user, "GET", diagrams + "?savedOnly=true")["workspaces"] == revoked
-        if reader_mode != "server":
+        if managed:
             api(user, "GET", path, status=404)
     with case("restoration"):
         set_access(full)
@@ -461,7 +439,7 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             assert db.execute((SELECT,))[0].rows == ROWS
         assert api(user, "POST", probe)["ok"]
         assert discover(reader, writer)[reader["id"]] == choice
-        if reader_mode != "server":
+        if managed:
             assert api(user, "GET", path) == moved
     with case("logout"):
         api(user, "POST", "/auth/logout")
@@ -469,32 +447,49 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
         api(user, "POST", probe, status=401)
 
 
+def reopen_managed(api, env, root, files):
+    with working_claims.application(ORIGIN, env) as (admin, _, _):
+        api(admin, "POST", "/auth/login", root)
+        analytics.reopen_files(api, admin, ORIGIN, files)
+
+
+def check_managed(timings):
+    with working_claims.claim_settings() as (env, root, _):
+        with working_claims.stage(timings, "registration"), working_claims.application(ORIGIN, env) as (admin, _, _):
+            inputs.setup_admin(api, admin, root)
+            files = inputs.persistent_files(api, admin)
+            assert files
+        working_claims.restart(timings, reopen_managed, api, env, root, files)
+
+
 if __name__ == "__main__":
-    recovery = sys.argv[1:] == ["--recovery"]
-    report = dict(suite="working-recovery" if recovery else "adapters", status="failed", timings_ms={})
+    suites = {(): "adapters", ("--managed",): "managed-files", ("--recovery",): "working-recovery"}
+    suite = suites.get(tuple(sys.argv[1:]))
+    report = dict(suite=suite, status="failed", timings_ms={})
     try:
-        if not __debug__ or (sys.argv[1:] and not recovery):
+        if not __debug__ or not suite:
             raise RuntimeError("Assertions and a supported suite are required")
         os.environ.update(SCHEMII_STORAGE_MODE="memory", SCHEMII_DEPLOYMENT_MODE="authenticated",
                           SCHEMII_AUTH_ENABLED="1", SCHEMII_TRUSTED_ORIGINS=ORIGIN,
                           SCHEMII_SETUP_TOKEN=token_urlsafe(), SCHEMII_TARGET_EGRESS_MODE="internal-only",
                           SCHEMII_ALLOWED_TARGET_HOSTS="127.0.0.1,demo-postgres")
-        if recovery:
+        if suite == "managed-files":
+            check_managed(report["timings_ms"])
+        elif suite == "working-recovery":
             working_claims.check_recovery(api, ORIGIN, report["timings_ms"])
         else:
             from schemii.main import app
 
             options = dict(base_url=ORIGIN, headers={"Origin": ORIGIN}, follow_redirects=False)
             with TestClient(app, **options) as admin, closing(TestClient(app, **options)) as user:
-                body = dict(username="admin", display_name="Admin", password=token_urlsafe(),
-                            setup_token=os.environ["SCHEMII_SETUP_TOKEN"])
-                assert api(admin, "POST", "/auth/setup", body)["is_admin"]
-                for engine, *fixture in fixtures(admin, app.state):
+                inputs.setup_admin(api, admin, dict(username="admin", password=token_urlsafe()))
+                for fixture, reader, writer in fixtures(admin, app.state):
+                    engine = fixture.engine
                     assert engine not in report["timings_ms"]
                     timings = report["timings_ms"][engine] = {}
-                    exercise(app.state, admin, user, timings, engine, *fixture)
+                    exercise(app.state, admin, user, timings, fixture, reader, writer)
         report["status"] = "passed"
     except Exception as error:
-        report.update(working_claims.failure(error, __file__, bulk.__file__, analytics.__file__))
+        report.update(working_claims.failure(error, __file__, bulk.__file__))
     print(json.dumps(report))
     raise SystemExit(report["status"] != "passed")
