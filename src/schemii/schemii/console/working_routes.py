@@ -24,6 +24,7 @@ from schemii.common.backends.adapter import DatabaseSession
 from schemii.common.backends.budgets import ReadBudget
 from schemii.common.backends.files import SnapshotReadError, WorkingError
 from schemii.common.backends.results import BrowseRequest, RowPatch
+from schemii.common.backends.working import WorkingWrite
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata import Principal, get_current_principal
@@ -281,7 +282,7 @@ class _Access:
         def checked(expected: TargetBinding | None = None) -> TargetBinding:
             return self.access.check_outcome(self.actor, connection_id, expected=expected, **options)
 
-        def update() -> None:
+        def update(write: WorkingWrite) -> None:
             assert isinstance(body, Save)
             patch = RowPatch(
                 body.table, body.key.value, body.schema_fingerprint, body.row_digest,
@@ -289,7 +290,8 @@ class _Access:
             )
             with (
                 self.access.use_operation(
-                    self.actor, connection_id, TargetOperation.UPDATE_ROW, expected=binding, **options
+                    self.actor, connection_id, TargetOperation.UPDATE_ROW,
+                    expected=binding, write=write, **options,
                 ) as target,
                 target.adapter.session("main") as session,
             ):

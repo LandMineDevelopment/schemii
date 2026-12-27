@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from pydantic import SecretStr
 
     from schemii.common.auth.sessions import WriteSession
+    from schemii.common.backends.working import WorkingWrite
 
     from .service import ConnectionService
 
@@ -177,6 +178,7 @@ def open_operation(
     expected_password: SecretStr | None = None,
     check_operation: Callable[[TargetOperation, TargetPermissions], TargetBinding] | None = None,
     write_session: WriteSession | None = None,
+    write: WorkingWrite | None = None,
     deadline: float | None = None,
     cancel: ReadCancellation | None = None,
 ) -> Iterator[AuthorizedTarget]:
@@ -189,6 +191,11 @@ def open_operation(
         owner, key = identity.owner_id, identity.profile_id
         if not owner:
             raise TargetChangedError()
+        if write is not None and (
+            type(selected.file) is not ResolvedWorkingCopy or operation not in FILE_WRITES
+            or selected.binding.product != "schemii" or write_session is None
+        ):
+            raise ConnectionNotFoundError("Working copy was not found")
         if expected_password is not None and (
             operation is not TargetOperation.TEST_CONNECTION
             or owner != selected.binding.actor_id
@@ -206,7 +213,7 @@ def open_operation(
             budget = ReadBudget.start(deadline, cancel)
             deadline, cancel = budget.deadline, budget.cancel
             # Working copies permit concurrent optimistic readers. Only the final
-            # UPDATE commit takes a short, non-waiting metadata pin.
+            # write commit takes a short, non-waiting metadata pin.
             lock = (
                 nullcontext()
                 if is_working_id(key)
@@ -269,6 +276,7 @@ def open_operation(
             def commit_guard() -> Iterator[Callable[[], None]]:
                 if (
                     type(target) is not ResolvedWorkingCopy
+                    or write is None
                     or write_session is None
                     or budget is None
                     or operation not in FILE_WRITES
@@ -289,6 +297,12 @@ def open_operation(
                     ) as recheck_session,
                 ):
                     budget.check()
+                    if cursor is None or selected.permissions.revoked:
+                        raise ConnectionNotFoundError("Working copy was not found")
+                    # The grant and session are pinned on this profile cursor.
+                    # Reuse it for the claim and any one-use review approval.
+                    write.pin(cursor)
+                    budget.check()
                     yield recheck_session
 
             scope = OperationScope(
@@ -302,6 +316,7 @@ def open_operation(
                 deadline=deadline,
                 cancel=cancel,
                 permissions=selected.permissions,
+                write=write,
                 commit_guard=commit_guard
                 if type(target) is ResolvedWorkingCopy
                 else nullcontext,

@@ -17,6 +17,7 @@ from .store import ConnectionNotFoundError
 if TYPE_CHECKING:
     from schemii.common.backends.adapter import DatabaseAdapter
     from schemii.common.backends.budgets import ReadCancellation
+    from schemii.common.backends.working import WorkingWrite
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,7 @@ class OperationScope:
     )
     deadline: float | None = None
     cancel: ReadCancellation | None = field(default=None, repr=False)
+    write: WorkingWrite | None = field(default=None, repr=False)
     commit_guard: Callable[[], AbstractContextManager[Callable[[], None] | None]] = (
         field(default=nullcontext, repr=False)
     )

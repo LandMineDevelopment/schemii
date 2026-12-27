@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, NoReturn
 
@@ -29,7 +30,12 @@ from schemii.common.backends.results import (
     UpdateOutcome,
 )
 from schemii.common.backends.schema import ReadableSchema, SchemaModel
-from schemii.common.connections.operations import OperationScope, TargetChangedError
+from schemii.common.connections.operations import (
+    FILE_WRITES,
+    OperationScope,
+    TargetChangedError,
+    file_permitted,
+)
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.query_executions.activity import statement_progress
 
@@ -40,7 +46,8 @@ from .codec import native_catalog, normalize, readable
 from .dialect import SQLiteDialect
 from .policy import Scope, validate_read
 from .reader import StepCounter, _execution, admit, probe
-from .storage import SQLiteTarget, SnapshotFiles, WorkingFiles, commit
+from .storage import SQLiteTarget, SnapshotFiles, WorkingFiles
+from .transaction import WriteTransaction
 
 if TYPE_CHECKING:
     import sqlite3
@@ -105,11 +112,19 @@ class SQLiteAdapter:
         self._scope = scope
         self._budget = ReadBudget.start(scope.deadline, scope.cancel)
         self._committed = False
+        self._write_once = Lock()
         self.dialect = SQLiteDialect()
         if not scope.binding.actor_id or scope.binding.identity != target.identity:
             raise TargetChangedError()
-        if scope.operation is TargetOperation.UPDATE_ROW and (
-            not scope.permissions.allow_row_updates or scope.commit_guard is nullcontext
+        if scope.operation in FILE_WRITES and (
+            scope.binding.product != "schemii"
+            or scope.commit_guard is nullcontext
+            or not file_permitted(
+                scope.binding.product,
+                target.identity.profile_id,
+                (scope.operation,),
+                scope.permissions,
+            )
         ):
             raise WorkingError("working_denied")
 
@@ -141,36 +156,41 @@ class SQLiteAdapter:
 
     @contextmanager
     def _transaction(
-        self, operation: TargetOperation, budget: ReadBudget, *, write: bool = False
+        self, operation: TargetOperation, budget: ReadBudget
     ) -> Iterator[tuple[sqlite3.Connection, ReadBudget]]:
         self._require(operation)
-        if write and (
-            self._target.mode != "read_write"
-            or operation is not TargetOperation.UPDATE_ROW
-            or self._committed
-        ):
-            raise WorkingError("working_denied")
         with admit(budget, self._scope.binding.actor_id, self._target.resource):
             self._require(operation)
-            with self._storage._database(self._target, budget, write) as connection:
-                # Pin the actual file first. No metadata transaction waits for SQLite.
+            with self._storage._database(self._target, budget, False) as connection:
                 self._require(operation)
-                guard = self._scope.commit_guard() if write else nullcontext()
-                with guard as recheck_session:
-                    if write and not callable(recheck_session):
-                        raise WorkingError("working_denied")
-                    query_budget = ReadBudget.start(
-                        min(budget.deadline, monotonic() + QUERY_SECONDS), budget.cancel
-                    )
-                    yield connection, query_budget
-                    if recheck_session is not None:
-                        # The same one-use profile and grant pins cover dispatch
-                        # and commit. Reject a replacement even while pins hold.
-                        self._storage._verify(self._target, query_budget)
-                        recheck_session()
-                        commit(connection, query_budget)
-                        self._committed = True
+                query_budget = ReadBudget.start(
+                    min(budget.deadline, monotonic() + QUERY_SECONDS), budget.cancel
+                )
+                yield connection, query_budget
             self._storage._verify(self._target, budget)
+            self._require(operation)
+
+    @contextmanager
+    def _write_transaction(
+        self, operation: TargetOperation, budget: ReadBudget
+    ) -> Iterator[WriteTransaction]:
+        self._require(operation)
+        scope = self._scope
+        if (
+            operation not in FILE_WRITES
+            or not isinstance(self._storage, WorkingFiles)
+            or self._target.mode != "read_write"
+            or scope.write is None
+            or not self._write_once.acquire(blocking=False)
+        ):
+            raise WorkingError("working_denied")
+        with admit(budget, scope.binding.actor_id, self._target.resource):
+            transaction = WriteTransaction(
+                self._storage, self._target, scope, scope.write
+            )
+            with transaction.open(budget):
+                yield transaction
+            self._committed = True
             self._require(operation)
 
     def _probe(self, operation: TargetOperation) -> str:
@@ -426,12 +446,16 @@ class SQLiteSession:
             )
 
     def update_row(self, patch: RowPatch) -> UpdateOutcome:
-        with self._active._transaction(
-            TargetOperation.UPDATE_ROW, self._budget, write=True
-        ) as (
-            db,
-            budget,
-        ):
-            return working_rows.update_row(
-                db, budget, _catalog(self._active.identity, db, budget), patch
+        with self._active._write_transaction(
+            TargetOperation.UPDATE_ROW, self._budget
+        ) as tx:
+            catalog = _catalog(self._active.identity, tx.db, tx.budget)
+            result = working_rows.update_row(
+                tx.db,
+                tx.budget,
+                catalog,
+                patch,
+                on_started=tx.started,
             )
+            tx.committing(result.row.row_digest)
+            return result

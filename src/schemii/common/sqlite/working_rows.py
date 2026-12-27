@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import closing
 import hashlib
 import json
@@ -204,6 +205,8 @@ def update_row(
     budget: ReadBudget,
     catalog: SQLiteCatalog,
     request: RowPatch,
+    *,
+    on_started: Callable[[str], None],
 ) -> UpdateOutcome:
     import sqlite3
 
@@ -233,6 +236,7 @@ def update_row(
     sql = f'UPDATE OR ABORT "main".{_quote(table)} SET {assignments} WHERE {_quote(identity)} = ?'
     if len(sql.encode()) > _MAX_SQL:
         raise WorkingError("working_limit")
+    on_started(current.row_digest)
     db.execute("PRAGMA query_only=OFF")
     with _execution(
         db,

@@ -19,6 +19,7 @@ from sqlglot import exp
 
 import bulk_cancellation as bulk
 import model_relationships as analytics
+import working_claims
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.service import COOKIE
 from schemii.common.auth.sessions import WriteSession
@@ -400,11 +401,9 @@ def exercise(state, admin, user, timings, engine, namespace, reader_mode, reader
             before = db.row("notes", "2")
             patch = RowPatch("notes", "2", before.schema_fingerprint, before.row_digest,
                              {"title": ("text", "new")})
-            assert db.update_row(patch).row.result.rows == ((2, "new"),)
-        with session(Op.UPDATE_ROW, writer) as db:
-            assert db.row("notes", "2").result.rows == ((2, "new"),)
-            with refusal(WorkingError, "working_stale"):
+            with refusal(WorkingError, "working_denied"):
                 db.update_row(patch)
+        working_claims.check_edit(api, ORIGIN, writer["writableId"])
 
     with case("design-import"), session(Op.INSPECT_CATALOG, writer) as db:
         live = db.inspect_catalog()
@@ -494,7 +493,7 @@ if __name__ == "__main__":
         report["status"] = "passed"
     except Exception as error:
         frames = traceback.extract_tb(error.__traceback__)
-        files = (__file__, bulk.__file__, analytics.__file__)
+        files = (__file__, bulk.__file__, analytics.__file__, working_claims.__file__)
         report.update(error=type(error).__name__, lines=[f.lineno for f in frames if f.filename in files])
     print(json.dumps(report))
     raise SystemExit(report["status"] != "passed")

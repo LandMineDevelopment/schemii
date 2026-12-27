@@ -61,7 +61,7 @@ retire() {
 }
 
 exercise() {
-  local old token root db writer reader seed suite
+  local old token root db writer reader metadata seed suite
   for old in "$state"/*.owner; do [[ ! -e $old ]] || retire "$old"; done
   token=$(openssl rand -hex 16)
   root=$state/$token
@@ -70,10 +70,17 @@ exercise() {
   receipt=$root.owner
   local label=org.schemii.fixture.$token
   db=$(timeout -k 1 4 docker run -d "${fixture[@]}" --label "$label=postgres" --network none --user postgres \
-    --tmpfs /var/lib/postgresql/data:size=128m,mode=1777 "$pg_image" timeout -s KILL 25 sh -ec '
-      export PGDATA=$PGDATA/cluster
-      initdb --no-sync --auth-local=peer --auth-host=scram-sha-256 --encoding=UTF8
-      exec postgres -h 127.0.0.1 -k /tmp')
+    --tmpfs /var/lib/postgresql/data:size=256m,mode=1777 "$pg_image" timeout -s KILL 25 sh -ec '
+      init_cluster() {
+        initdb -D "$PGDATA/$1" --no-sync --auth-local=peer --auth-host=scram-sha-256 --encoding=UTF8
+      }
+      # Keep control-plane data off the target server, under the same teardown.
+      init_cluster metadata &
+      setup=$!
+      init_cluster target
+      wait "$setup"
+      postgres -D "$PGDATA/metadata" -h 127.0.0.1 -p 55432 -k /tmp -c shared_buffers=16MB &
+      exec postgres -D "$PGDATA/target" -h 127.0.0.1 -k /tmp')
   # Both references omit the parent columns. Neither component alone identifies a page.
   seed="CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
         INSERT INTO notes VALUES (1,'one'),(2,'Café'),(3,'three');
@@ -92,15 +99,19 @@ exercise() {
   writable_prepare
   writer=$(openssl rand -hex 24)
   reader=$(openssl rand -hex 24)
+  metadata=$(openssl rand -hex 24)
   printf '%s\n' "$writer" "$reader" > "$root/logins"
-  chgrp "$SCHEMII_WRITABLE_GID" "$root/logins"
-  chmod 440 "$root/logins"
+  printf '%s\n' "$metadata" > "$root/metadata"
+  chgrp "$SCHEMII_WRITABLE_GID" "$root/logins" "$root/metadata"
+  chmod 440 "$root/logins" "$root/metadata"
   if ! timeout -k 1 4 docker exec -i "$db" sh -ec '
     read -r password
-    until pg_isready -q -h /tmp; do sleep .1; done
+    until pg_isready -q -h /tmp && pg_isready -q -h /tmp -p 55432; do sleep .1; done
     psql -Xq -h /tmp -v ON_ERROR_STOP=1 >/dev/null 2>&1
     export PGHOST=127.0.0.1 PGDATABASE=conformance PGUSER=writer
     test "$(PGPASSWORD=$password psql -XAtc "SELECT count(*) FROM notes")" = 3
+    PGPASSWORD=wrong psql -Xwc "SELECT 1" 2>&1 | grep -q "password authentication failed"
+    export PGPORT=55432 PGDATABASE=claims PGUSER=metadata_login
     PGPASSWORD=wrong psql -Xwc "SELECT 1" 2>&1 | grep -q "password authentication failed"' <<SQL
 $writer
 CREATE DATABASE conformance;
@@ -116,6 +127,10 @@ CREATE TABLE bookstore.orders(id INTEGER PRIMARY KEY);
 CREATE TABLE bookstore.books(id INTEGER PRIMARY KEY);
 CREATE TABLE bookstore.customers(id INTEGER PRIMARY KEY);
 GRANT SELECT ON notes, pages, links TO reader;
+\connect postgres postgres /tmp 55432
+CREATE ROLE metadata_login LOGIN PASSWORD '$metadata';
+CREATE DATABASE claims OWNER metadata_login;
+CREATE DATABASE legacy OWNER metadata_login;
 SQL
   then fail "PostgreSQL fixture failed to initialize or authenticate"; fi
   snapshot_check_identity
@@ -128,11 +143,13 @@ SQL
     --mount "type=bind,src=$SCHEMII_SNAPSHOT_DIRECTORY,dst=/run/schemii/snapshots,readonly" \
     --mount "type=bind,src=$SCHEMII_WRITABLE_DIRECTORY,dst=/run/schemii/writable" \
     --mount "type=bind,src=$root/logins,dst=/run/logins,readonly" \
+    --mount "type=bind,src=$root/metadata,dst=/run/metadata,readonly" \
     --mount "type=bind,src=$ROOT_DIR/src,dst=/src,readonly" \
     --mount "type=bind,src=$ROOT_DIR/dev/demo/prepare.py,dst=/prepare.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/dev/postgres/demo-fixture.py,dst=/demo-fixture.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/bulk_cancellation.py,dst=/testing/bulk_cancellation.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/model_relationships.py,dst=/testing/model_relationships.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/working_claims.py,dst=/testing/working_claims.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \
     "$runner" timeout -k 1 17 sh -ec '
       python -c "import schemii,sys; sys.exit(not __debug__ or schemii.__file__ != \"/src/schemii/__init__.py\")"
