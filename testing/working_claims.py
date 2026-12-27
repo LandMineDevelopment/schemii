@@ -22,9 +22,7 @@ from schemii.common.metadata.database import MetadataConnectionFactory, Metadata
 import adapter_fixtures
 import model_relationships
 import working_reviews
-from working_reviews import COPIES, DIAGRAMS, REVIEWS, Reviews, batch, checkpoint
-
-REGISTRY = "/admin/schemii-working-copies"
+from working_reviews import COPIES, DIAGRAMS, REVIEWS, Reviews, batch, checkpoint, grant, register, resources
 
 
 def seed_legacy(config, writable):
@@ -64,8 +62,8 @@ def seed_legacy(config, writable):
             cursor.execute("""INSERT INTO metadata.auth_roles VALUES ('prior', 'Prior', '["schemii:access"]')""")
             cursor.execute("""
                 INSERT INTO metadata.auth_role_connections
-                    (role_id, connection_id, owner_id, allow_authoring, allow_schema_changes, allow_import)
-                SELECT 'prior', id, owner_id, true, true, true FROM metadata.postgres_connections
+                    (role_id, connection_id, owner_id, allow_authoring, allow_schema_changes, allow_import, allow_ai)
+                SELECT 'prior', id, owner_id, true, true, true, true FROM metadata.postgres_connections
                 WHERE writable_id = %s
             """, (writable,))
             assert cursor.rowcount == 1
@@ -89,17 +87,6 @@ def application(origin, env):
     with patch.dict(os.environ, env):
         with TestClient(create_app(), **options) as admin, closing(TestClient(admin.app, **options)) as user:
             yield admin, user, admin.app.state.services.metadata.connection_factory
-
-
-def grant(profiles, *, updates=True, changes=False, apply=False, imports=False):
-    connections = [dict(owner_id=p["ownerId"], connection_id=p["id"],
-                        allow_authoring=True, allow_row_updates=updates,
-                        allow_schema_changes=changes, allow_schema_apply=apply, allow_import=imports) for p in profiles]
-    return dict(direct_access=dict(capabilities=["schemii:access"], connections=connections))
-
-
-def register(api, admin, writable):
-    return api(admin, "POST", REGISTRY, dict(writableId=writable), 201)
 
 
 def setup(api, admin, user, writable, root, author):
@@ -217,10 +204,11 @@ def check_upgrade(api, origin, writable, key, root, author):
             """, (deleted,))
             assert {row["operation_id"] for row in cursor.fetchall()} == operations
             cursor.execute("""
-                SELECT allow_schema_changes, allow_schema_apply, allow_import
+                SELECT allow_schema_changes, allow_schema_apply, allow_import, allow_ai, allow_ai_write
                 FROM metadata.auth_role_connections WHERE role_id = 'prior'
             """)
-            assert cursor.fetchall() == [dict(allow_schema_changes=True, allow_schema_apply=False, allow_import=False)]
+            assert cursor.fetchall() == [dict(allow_schema_changes=True, allow_schema_apply=False, allow_import=False,
+                                              allow_ai=True, allow_ai_write=False)]
 
 
 def check_memory(choice):
@@ -307,6 +295,33 @@ def restart(timings, check, api, *args):
         process.submit(restart_worker, check, api, *args).result()
 
 
+def reopen_managed(api, origin, env, root, files):
+    with application(origin, env) as (admin, _, _):
+        api(admin, "POST", "/auth/login", root)
+        model_relationships.reopen_files(api, admin, origin, files)
+
+
+def check_assistant(api, origin, timings):
+    with claim_settings() as (env, root, author), application(origin, env) as (admin, user, factory):
+        with stage(timings, "review"):
+            actor, _ = setup(api, admin, user, None, root, author)
+            work = Reviews(api, user, actor)
+            target = register(api, admin, resources(api, admin)["Actions"])
+            api(admin, "PATCH", "/admin/accounts/" + actor, grant([target], updates=False, changes=True))
+            role = work.apply_role(admin, target, assistant=True)
+            work.permissions(target, {"migration_review", "migration_apply"})
+            saved = work.design(target)
+            plan = work.review(saved)
+        with stage(timings, "approval"):
+            chat = work.assistant(target, plan)
+            work.verify_rebuild(factory, target, saved, plan)
+            work.apply(plan, "committed")  # A direct replay sees the assistant receipt.
+        with stage(timings, "revocation"):
+            work.revoke_role(admin, role, target)
+            work.revoked_attachment(chat, plan)
+            work.permissions(target, {"bulk_import"})
+
+
 def check_recovery(api, origin, timings):
     with claim_settings() as (env, root, author):
         with stage(timings, "interruption"), application(origin, env) as (admin, user, factory):
@@ -353,11 +368,6 @@ def check_restart(api, origin, env, root, author, actor, first, committed, uncer
         assert evidence(factory, saved, "committed", writable, current) == original
 
 
-def resources(api, admin):
-    choices = api(admin, "GET", REGISTRY + "/available")["workingCopies"]
-    return {p["label"]: p["writableId"] for p in choices}
-
-
 def approved_changes(api, admin, user, actor, case, factory):
     work = Reviews(api, user, actor)
     resource = resources(api, admin)["Actions"]
@@ -368,17 +378,10 @@ def approved_changes(api, admin, user, actor, case, factory):
     initial = batch((2, "kept"))
     child = ["id", "parent_id", "order_id"]
 
-    def permissions(expected):
-        choices = api(user, "GET", "/connections/discovery?product=schemii")["connections"]
-        selected, = (p for p in choices if p["profile"]["id"] == target["id"])
-        writes = {"update_row", "migration_review", "migration_apply", "bulk_import", "ai_write"}
-        assert selected["available"] and writes.intersection(selected["actions"]) == expected
-        assert selected["canReview"] == ("migration_review" in expected)
-
     with case("review"):
         api(admin, "PATCH", accounts, grant([target], apply=True), 422)
         api(admin, "PATCH", accounts, grant([target, cascade], updates=False, changes=True))
-        permissions({"migration_review"})
+        work.permissions(target, {"migration_review"})
         work.review(work.opened(target), initial, denied)
         unsafe = work.design(cascade, "parents", "label TEXT, memo TEXT")
         work.review(unsafe, error=(403, "working_denied"))
@@ -392,20 +395,15 @@ def approved_changes(api, admin, user, actor, case, factory):
 
     with case("reviewed-apply"):
         # A second role cannot approve the original role's review.
-        rights = grant([target], updates=False, changes=True, apply=True)["direct_access"]
-        role = api(admin, "POST", "/admin/roles", dict(name="Apply", user_ids=[actor], **rights), 201)
-        permissions({"migration_review", "migration_apply"})
+        role = work.apply_role(admin, target)
+        work.permissions(target, {"migration_review", "migration_apply"})
         work.apply(plan, error=denied)
         plan = work.review(safe)
         work.apply(plan, confirmed=False, error=(403, "working_denied"))
         work.apply(plan, "committed", replay=True)
-        checkpoint(factory, plan, "committed", True)
-        work.rows(target, "parts", ["id", "title", "memo"], [["3", "élan", None], ["9", "old", None]])
-        fresh = work.opened(target)
-        assert fresh["id"] != safe["id"] and fresh["fingerprint"] != safe["fingerprint"]
-        api(admin, "DELETE", "/admin/roles/" + role["id"], status=204)
-        api(admin, "PATCH", accounts, grant([target], updates=False, imports=True))
-        permissions({"bulk_import"})
+        fresh = work.verify_rebuild(factory, target, safe, plan)
+        work.revoke_role(admin, role, target)
+        work.permissions(target, {"bulk_import"})
         insert = work.review(fresh, initial)
         changed = batch((88, "different"))
         work.apply(insert, data=changed, error=(409, "working_stale"))

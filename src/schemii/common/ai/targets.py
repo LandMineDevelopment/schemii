@@ -1,6 +1,7 @@
 """Additional database authority for assistant actions and data delivery."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -10,6 +11,7 @@ if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.models import is_file_id, is_working_id
 from schemii.common.connections.operations import (
@@ -27,9 +29,12 @@ from schemii.common.connections.service import ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
 
 
+# Active only for the signed-in Schemii request or its explicit background task.
+# Shared provider administration and unscoped inventories never inherit a grant.
+assistant_session: ContextVar[WriteSession | None] = ContextVar("assistant_session", default=None)
+
+
 def needs_working_session(product, key):
-    # Schemii working-copy reads require the initiating WriteSession. A
-    # background assistant turn has no such login. Analytics use separate roles.
     return product == "schemii" and is_working_id(key)
 
 
@@ -65,8 +70,11 @@ def check_target(
     """Keep the caller's specialized access and intersect it with assistant access."""
     with discovery_errors():
         if isinstance(access, ProductConnectionAccess):
+            options = {}
+            if needs_working_session(access.product, connection_id):
+                options["write_session"] = assistant_session.get()
             return access.check_operation(
-                actor, connection_id, TargetOperation.AI_READ, expected=expected, also=operations
+                actor, connection_id, TargetOperation.AI_READ, expected=expected, also=operations, **options
             )
         binding = access.check_operation(
             actor, connection_id, TargetOperation.AI_READ, expected=expected
@@ -101,6 +109,7 @@ def use_probe(
     *,
     check_sources=None,
     also=(),
+    expected_permissions=None,
 ):
     """Recheck assistant authority after waiting for the target and before disclosure."""
     actor, key = binding.actor_id, binding.identity.profile_id
@@ -109,6 +118,9 @@ def use_probe(
     # validation inside the provider's callback would need a nested reader.
     joint = isinstance(access, ProductConnectionAccess) and is_file_id(key)
     options = {"also": (TargetOperation.AI_READ, *also)} if joint else {}
+
+    if joint and needs_working_session(binding.product, key):
+        options.update(write_session=assistant_session.get(), expected_permissions=expected_permissions)
 
     def check_access():
         if not joint:

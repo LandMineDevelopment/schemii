@@ -16,7 +16,12 @@ def file_target(binding):
 
 
 def file_schema(access, binding):
-    """Only a comparison digest survives. Never serialize a native schema or profile."""
+    """Only the comparison digest survives. Never serialize native evidence."""
+    return inspect_file(access, binding)[0]
+
+
+def inspect_file(access, binding, *, also=(), expected_permissions=None):
+    """Compare the version and column mask from the same live inspection."""
     identity = binding.identity
     actor, key = binding.actor_id, identity.profile_id
     origin = {"schemii": TargetOperation.INSPECT_CATALOG, "schemoo": TargetOperation.MODEL_READ,
@@ -27,7 +32,8 @@ def file_schema(access, binding):
         version = profile.profile_version
         engine = identity.resource.backend
         namespace = file_namespace(engine, version)
-        with use_probe(access, binding, TargetOperation.INSPECT_READABLE, also=(origin,)) as target:
+        with use_probe(access, binding, TargetOperation.INSPECT_READABLE, also=(origin, *also),
+                       expected_permissions=expected_permissions) as target:
             dialect = target.adapter.dialect
             with target.adapter.session(namespace) as session:
                 readable = session.inspect_readable()
@@ -38,7 +44,9 @@ def file_schema(access, binding):
                 raise TargetChangedError()
             facts = [engine, version, dialect.version, schema.version, namespace,
                      schema.fingerprint, sorted(readable.allowed_columns)]
-        return _digest(facts)
+            if identity.role == "working" and binding.product == "schemii":
+                facts.append(target.permissions.role_id)
+        return _digest(facts), readable
 
 
 def _digest(value):

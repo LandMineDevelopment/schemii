@@ -15,6 +15,7 @@ from schemii.schemii.ai.action_policy import action_modes, ActionReference, REVI
 from schemii.schemii.ai.app_actions import INVENTORIES, InventoryBinding, file_tools
 from schemii.schemii.ai.source_decision import DIRECT_OPERATIONS, LiveSource
 from schemii.schemii.ai.repository import AiNotFoundError
+from . import working
 from schemii.schemii.ai.tools import (
     DIRECT_TOOLS, permission_label, proposal_tool_arguments, tool_definitions,
     tool_enabled, tool_permission_label,
@@ -57,7 +58,7 @@ def _raw_acknowledgement(operation):
 
 
 def run_read_workflow(service, owner, chat, turn, system, prompt,
-                      on_text, is_authorized, record_stage, *, sources=None, primary=None, state=None):
+                      on_text, is_authorized, record_stage, *, sources=None, primary=None, state=None, attached=None):
     """Execute authorized product actions, or pause with only reference IDs persisted.
 
     Approval resumes the pending native tool calls with completed results. Only
@@ -65,9 +66,12 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
     """
     repository, policy = service.repository, service.policy
     managed = file_target(primary)
-    offered = file_tools(action_modes(chat.capabilities)) if managed else tool_definitions(chat.capabilities)
     if state is None:
         state = repository.continuation(owner, chat.id, turn.id) or {}
+    if attached and (status := working.resolution(service, owner, chat, turn, state, attached, primary)):
+        return ReadWorkflowReply(PiReply(status, ()))
+    offered = (working.tools(service, chat, attached, primary) if attached else
+               file_tools(action_modes(chat.capabilities)) if managed else tool_definitions(chat.capabilities))
     rounds = state.get("toolRounds", 0)
     used_operations = list(dict.fromkeys(state.get("usedOperationIds", [])))
     used_runs = list(dict.fromkeys(state.get("usedRunIds", [])))
@@ -106,7 +110,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
             reference = ActionReference(proposal.id, proposal.digest)
             sources.add(reference)
             reviewed_bindings[reference] = binding
-            delivery_checks.append(allowed)
+            delivery_checks.append(partial(allowed, delivery=True) if attached else allowed)
 
     def delivery_authorized():
         # A provider request may carry several earlier results, including ones
@@ -248,7 +252,9 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
         }
         if request_sources:
             continuation["priorSources"] = source_evidence(request_sources)
-        if primary is not None and any(isinstance(item, LiveSource) for item in sources):
+        if attached:
+            continuation["workingSource"] = attached.model_dump(by_alias=True)
+        if attached or primary is not None and any(isinstance(item, LiveSource) for item in sources):
             continuation["liveTarget"] = fingerprint(primary)
         repository.save_continuation(owner, chat.id, turn.id, continuation)
         repository.pause_turn(owner, chat.id, turn.id)
@@ -277,7 +283,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
         calls, returned = [], []
         for call in pending_calls:
             name, proposal_id = call["name"], call.get("proposalId")
-            if managed and (name != "schemii_app_action" or not proposal_id):
+            if managed and (name not in (working.ACTIONS if attached else {"schemii_app_action"}) or not proposal_id):
                 raise PiError("permission_changed", status=409)
             arguments = {}
             result = {"error": "tool_not_completed", "message": "The earlier tool did not complete. Do not claim success."}
@@ -287,7 +293,10 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                 if proposal or (operation and operation.kind in REVIEWED_ACTIONS):
                     action, result = resume_operation(proposal, operation, native=True)
                     if action is not None:
-                        if name == "schemii_get_read_results":
+                        if attached:
+                            if action.get("operation") != working.ACTIONS[name]:
+                                raise PiError("permission_changed", status=409)
+                        elif name == "schemii_get_read_results":
                             arguments = {"runIds": call.get("runIds", []), "refresh": call.get("refresh", False)}
                         elif name == "schemii_raw_console":
                             arguments = {"operation": action["operation"]}
@@ -351,6 +360,8 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
         if not reply.tool_calls:
             return ReadWorkflowReply(reply, used_rows=used_rows, rerun=rerun)
 
+        if attached:
+            working.validate_calls(reply.tool_calls, tools)
         tool_results = []
         status_only_calls = set()
         pending_calls = []
@@ -373,8 +384,8 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
             # Design authority depends on the actual before/after object diff.
             # Even an unadvertised call reaches that classifier so a denial names
             # the exact blocked action, rather than suggesting broad access.
-            denied = name != "schemii_design_change" and not tool_enabled(name, chat.capabilities, arguments)
-            if managed and (name != "schemii_app_action" or arguments.get("operation") != "get_catalog"):
+            denied = not attached and name != "schemii_design_change" and not tool_enabled(name, chat.capabilities, arguments)
+            if managed and not attached and (name != "schemii_app_action" or arguments.get("operation") != "get_catalog"):
                 result = {"error": "permission_denied", "message": "This source permits only catalog inspection."}
             elif denied:
                 result = {"error": "permission_denied", "requiredPermission": tool_permission_label(name, arguments),
@@ -413,7 +424,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
                         # App actions may explicitly select a different destination.
                         expected = None if name == "schemii_app_action" else primary
                         proposal = service._save_tool_proposal(owner, chat, turn.id, name, arguments,
-                                                              expected=expected, sources=request_sources)
+                                                              expected=expected, sources=request_sources, attached=attached)
                         call_ref["proposalId"] = proposal.id
                         action = repository.proposal_action(owner, chat.id, proposal.id)
                         if requires_approval(chat.capabilities, proposal.action_type, action, primary):

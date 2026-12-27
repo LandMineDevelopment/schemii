@@ -201,14 +201,39 @@ The server checks inserted values and verifies that existing rows remain
 unchanged. `INSERT OR ABORT` rolls back the batch on conflict, even with
 a replacement policy. Earlier committed batches remain.
 
+### Ask the assistant about a working copy
+
+For catalog questions, grant **AI** alongside Schemii access and **App tools**
+on the working profile. A rebuild also needs **Review schema**, **Apply schema**
+and **AI schema apply** on that same grant. Migration 0063 leaves the new
+assistant write permission (`allow_ai_write`) off by default.
+
+1. Open a Schemii workspace for the conversation. Select a personal OpenAI
+   or Codex model. In **Assistant settings**, enable **Refresh workspace catalog**.
+   For rebuild requests, also enable **Apply migration**.
+2. Choose **Ask assistant** in the working diagram for readable schema
+   information or in **Review table rebuild** for the exact reviewed change.
+   Check the attachment before sending. It applies to the next message
+   and its approval only. Choose **Remove working copy** to detach it.
+3. On a rebuild proposal, choose **Dismiss** to decline or **Review action**
+   to check the target, diagram revision, columns and warning. Choose
+   **Rebuild working table** to confirm, even in automatic mode. After a
+   confirmed commit, inspect the updated copy to save a new diagram.
+
+The assistant can request only the attached rebuild. Every existing column
+of that table must be readable. This attachment allows no row reads or
+edits, imports, raw SQL or changes to the plan.
+
 ### Check an interrupted rebuild or import
 
 In the same browser and account, open **Workspaces → File diagrams**.
 Under **Saved diagrams**, open the original diagram marked **Pending change**
 and choose **Check outcome**. This checks the receipt without resubmitting.
-If access was revoked, ask an administrator to restore it. Schemii remembers
-the operation ID and type without saving pasted rows. Keep the ID if the
-result stays [uncertain](#if-the-outcome-stays-uncertain).
+If an assistant approval is still pending, dismiss it in the conversation
+and check again. If access was revoked, ask an administrator to restore it.
+Schemii remembers the IDs needed to check an approval or write without
+saving pasted rows. Keep the operation ID if the result stays
+[uncertain](#if-the-outcome-stays-uncertain).
 
 ### Submit and check the result
 

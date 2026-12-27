@@ -16,7 +16,7 @@ from schemii.common.metadata.database import MetadataConnectionFactory
 
 PRODUCT_CAPABILITIES = ('schemii:access', 'schemoo:access', 'schemer:access')
 SCHEMER_AUTHOR = 'schemer:author'
-WORKING_FLAGS = ('allow_row_updates', 'allow_schema_changes', 'allow_schema_apply', 'allow_import')
+WORKING_FLAGS = ('allow_row_updates', 'allow_schema_changes', 'allow_schema_apply', 'allow_import', 'allow_ai_write')
 FILE_FLAGS = ('allow_analytics', 'allow_ai', *WORKING_FLAGS)
 
 
@@ -33,7 +33,7 @@ def _authoring_capabilities(product, connection_id, required):
 def _grant_priority(required):
     # A saved schema review pins its role. Prefer one that can also apply it.
     if 'allow_schema_changes' in required:
-        return ('allow_schema_apply', 'allow_row_updates')
+        return ('allow_schema_apply', 'allow_ai_write', 'allow_row_updates')
     return ('allow_row_updates',)
 
 

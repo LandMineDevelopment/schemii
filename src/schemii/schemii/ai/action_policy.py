@@ -44,6 +44,8 @@ def policy_kind(action_type, action):
 
 
 def requires_approval(capabilities, action_type, action, binding):
+    if action_type == "app_action" and action.get("operation") == "working_apply":
+        return True
     modes = action_modes(capabilities)
     if action_type == "design_change" and "requiredActions" not in action:
         # Previously saved proposals lack the effect classification. Never
@@ -281,6 +283,8 @@ def required_action_ids(kind, action, binding):
         return required_actions(action, binding)
     if kind == "app_action":
         from .app_actions import permission_id
+        if action.get("operation") == "working_apply":
+            return ("workspace.catalog", "migration.apply")
         return (permission_id(action),)
     if kind == "design_change":
         # Actual effects are classified by the server against the current design.

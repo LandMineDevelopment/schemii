@@ -1,3 +1,5 @@
+import { trackApproval } from "./working-changes.js";
+import { bindWorkingAssistant, workingRecovery, workingReview } from "./ai-working.js";
 import { populateScopedReasoningOptions, reasoningForSelection } from "#common/ai-reasoning.js";
 import { designExportReceipt, workspaceReceiptUrl } from "./ai-app-receipts.js";
 import { MAX_LINKED_SQL_LENGTH } from "./workspace-navigation.js";
@@ -90,7 +92,7 @@ let pollTimer = null;
 let elapsedTimer = null;
 let activitySequence = 0;
 let activityRun = null;
-let resultContextOperationId = null;
+const attachment = bindWorkingAssistant(elements, openAssistant, () => !loading && !sending && !changingModel, setNotice);
 let timelineTurnId = null;
 let timelineMessages = [];
 let timelineProposals = [];
@@ -231,7 +233,6 @@ function updateContextControls() {
   if (privacyNotice) elements.disclosure.textContent += ` ${privacyNotice}`;
 }
 
-
 function emptyTranscript() {
   return assistantEmpty({
     title: "Ask about the current workspace",
@@ -296,19 +297,6 @@ function renderStream(stream) {
   if (view.node.parentElement !== section) section.append(view.node);
 }
 
-function renderAttachment() {
-  if (!elements.attachment) return;
-  if (!resultContextOperationId) {
-    elements.attachment.hidden = true;
-    elements.attachment.replaceChildren();
-    return;
-  }
-  const copy = document.createElement("span"); copy.textContent = "Temporary query rows attached to next message";
-  const remove = createIconButton({ icon: "close", label: "Remove attached query rows", className: "compact" });
-  remove.addEventListener("click", () => { resultContextOperationId = null; renderAttachment(); elements.input.focus(); });
-  elements.attachment.replaceChildren(copy, remove); elements.attachment.hidden = false;
-}
-
 function turnKey(item, fallback) {
   return item.turnId || fallback;
 }
@@ -354,7 +342,7 @@ function renderTimeline(messages, proposals, operations, turnId = proposals.at(-
     section.append(...userMessages.map(messageNode));
     const activitySlot = document.createElement("div"); activitySlot.className = "ai-turn__activity";
     const pending = approval === "executing" ? [] : group.proposals.filter(item => item.status === "pending");
-    if (pending.length > 1 && pending.every(hasProposalDetails)) {
+    if (pending.length > 1 && pending.every(item => hasProposalDetails(item) && item.details.operation !== "working_apply")) {
       const batch = document.createElement("button"); batch.type = "button"; batch.className = "ui-button compact primary";
       batch.dataset.reviewBatch = group.key; batch.textContent = `Review pending batch (${pending.length})`;
       section.append(batch);
@@ -481,10 +469,9 @@ function resetConversation() {
   clearActivity();
   progressPollFailures = 0;
   activitySequence = 0; streamingResponse = null;
-  resultContextOperationId = null;
+  attachment.clear();
   turns.clear(); timelineTurnId = null; timelineMessages = []; timelineProposals = []; timelineOperations = [];
   elements.messages.replaceChildren();
-  renderAttachment();
 }
 
 function escapeHtml(value) {
@@ -548,6 +535,10 @@ function proposalDetailsNode(proposal) {
   addMetadata("Action", proposal.actionType.replaceAll("_", " "));
   addMetadata("Required permission", proposal.capability.replaceAll("_", " "));
   wrapper.append(summary, metadata);
+  if (proposal.details?.operation === "working_apply") {
+    workingReview(proposal.details, addMetadata, wrapper);
+    return wrapper;
+  }
   const scope = document.createElement("p"); scope.textContent = actionPresentation(proposal.actionType).scope || ""; wrapper.append(scope);
   if (proposal.destructive) {
     const warning = document.createElement("p"); warning.className = "ai-warning";
@@ -668,7 +659,8 @@ function openProposalReview(proposal, invoker) {
   proposalReviewOpenedAt = Date.now();
   globalThis.clearTimeout(proposalArmTimer);
   elements.proposalReview.replaceChildren(proposalDetailsNode(proposal));
-  elements.proposalConfirm.textContent = actionPresentation(proposal.actionType).confirm || "Confirm action";
+  elements.proposalConfirm.textContent = proposal.details?.operation === "working_apply"
+    ? "Rebuild working table" : actionPresentation(proposal.actionType).confirm || "Confirm action";
   elements.proposalConfirm.classList.toggle("danger", Boolean(proposal.destructive));
   elements.proposalConfirm.classList.toggle("primary", !proposal.destructive);
   elements.proposalConfirm.disabled = true;
@@ -1059,6 +1051,7 @@ async function refresh({ snapshot = true } = {}) {
     if (follow) elements.body.scrollTop = elements.body.scrollHeight;
     if (needsProgress()) scheduleProgressPoll(chat.status === "working" && snapshot && !streamingResponse);
     else if (!snapshot && chat.status === "failed") await refreshProviderStatus();
+    return page.operations ?? [];
   } catch (error) {
     if (!controller.signal.aborted) throw error;
   } finally {
@@ -1070,27 +1063,33 @@ function showRefreshFailure(message, onRetry = openAssistant) {
   loadFailed = true;
   globalThis.clearInterval(elapsedTimer); elapsedTimer = null;
   setNotice(message, "error");
-  const retry = document.createElement("button");
-  retry.className = "ui-button"; retry.type = "button"; retry.textContent = "Retry";
+  const retry = element("button", { className: "ui-button", type: "button", text: "Retry" });
   retry.onclick = () => { retry.disabled = true; return onRetry(); };
   elements.notice.append(retry);
   updateContextControls();
 }
 
-async function refreshAfterDecision(chatId) {
+async function refreshAfterDecision(chatId, { recovery, error } = {}) {
   if (chat?.id !== chatId) return;
-  // The server accepted the decision. Only a fresh transcript can offer another one.
+  if (recovery && !loadFailed) setNotice(recovery.initial.message, recovery.initial.tone);
+  else if (error) setNotice(error.message || "Check the current action status.", "error");
+  // Only a fresh transcript can offer another decision.
   for (const control of elements.messages.querySelectorAll(".ai-proposal footer, [data-review-batch]")) control.remove();
-  try {
-    await refresh();
-    if (chat?.id === chatId && loadFailed) {
-      loadFailed = false;
-      setNotice("");
-      updateContextControls();
-      elements.input.focus({ preventScroll: true });
-    }
-  } catch {
-    if (chat?.id === chatId) showRefreshFailure("Decision received. Retry to check the result.", () => refreshAfterDecision(chatId));
+  const previous = elements.notice.firstChild;
+  const operations = await refresh().catch(() => null);
+  if (chat?.id !== chatId) return;
+  const unchanged = previous === elements.notice.firstChild;
+  const result = recovery?.report(operations, unchanged ? null : elements.notice.textContent);
+  if (!operations) {
+    const warning = result?.message ?? "Couldn’t refresh the conversation.";
+    return showRefreshFailure(warning, () => refreshAfterDecision(chatId, { recovery }));
+  }
+  if (result) setNotice(result.message, result.tone);
+  else if (unchanged && (loadFailed || (error && approvalState() === "executing"))) setNotice("");
+  if (loadFailed) {
+    loadFailed = false;
+    updateContextControls();
+    elements.input.focus({ preventScroll: true });
   }
 }
 
@@ -1109,6 +1108,7 @@ async function openAssistant() {
     await loadAssistant();
     await refresh();
     setNotice("");
+    return true;
   } catch (error) {
     loadFailed = true;
     setNotice("");
@@ -1131,6 +1131,7 @@ async function openAssistant() {
 }
 
 function closeAssistant() {
+  attachment.clear();
   if (elements.panel.contains(document.activeElement)) elements.button.focus({ preventScroll: true });
   elements.panel.classList.remove("open"); elements.panel.setAttribute("aria-hidden", "true"); elements.panel.setAttribute("inert", ""); elements.button.setAttribute("aria-expanded", "false");
   pauseProgress();
@@ -1379,6 +1380,8 @@ elements.input?.addEventListener("keydown", event => {
 elements.form?.addEventListener("submit", async event => {
   event.preventDefault(); const text = elements.input.value.trim(); if (!text || !chat || elements.send.disabled) return;
   const provider = runtime?.providers?.find(item => item.id === chat.providerId);
+  const workingSource = attachment.source;
+  if (workingSource && !["openai", "openai-codex"].includes(chat.providerId)) return setNotice("Select a personal OpenAI or Codex model for this working copy.", "error");
   const requiresAcknowledgment = chat.providerId === "opencode";
   if (requiresAcknowledgment && !window.confirm(`${provider?.privacy || provider?.privacyNotice || "OpenCode Zen free models may use prompts and responses for training. Do not send sensitive, private, or confidential data."}\n\nSend this message and the conversation context to this provider?`)) return;
   const draft = elements.input.value, revision = draftRevision;
@@ -1388,10 +1391,10 @@ elements.form?.addEventListener("submit", async event => {
   if (follow) elements.body.scrollTop = elements.body.scrollHeight;
   try {
     design = await requestJson(`/api/v1/schemii/workspaces/${workspaceId()}/design`);
-    const turn = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/messages`, { method: "POST", body: { text, expectedChatRevision: chat.revision, expectedDesignRevision: design.revision, resultContextOperationId, ...(requiresAcknowledgment ? { acknowledgeProviderDataPolicy: true } : {}) } });
+    const turn = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/messages`, { method: "POST", body: { text, expectedChatRevision: chat.revision, expectedDesignRevision: design.revision, workingSource, ...(requiresAcknowledgment ? { acknowledgeProviderDataPolicy: true } : {}) } });
     sent = true;
     if (activityRun) { activityRun.turnId = turn.id; renderActivity(); placeActivity(); }
-    resultContextOperationId = null; renderAttachment(); await refresh();
+    attachment.clear(); await refresh();
   } catch (error) {
     if (sent) {
       showRefreshFailure("Message sent. Refresh to check the current turn.");
@@ -1455,16 +1458,18 @@ elements.proposalConfirm?.addEventListener("click", async () => {
       await refreshAfterDecision(batch.chatId);
       return;
     }
+    try { trackApproval(proposal, "sending"); }
+    catch (error) { closeProposalReview(); return setNotice(error.message || "Enable browser storage before approving.", "error"); }
     const operation = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/proposals/${proposal.id}/executions`, { method: "POST", body: { expectedChatRevision: proposal.expectedChatRevision, expectedProposalRevision: proposal.revision, proposalDigest: proposal.digest, confirmed: true } });
     if (!link || proposal === pendingProposal) {
       closeProposalReview();
       if (link) openConsole(link, operation, proposal);
     }
-    await refreshAfterDecision(chatId);
-    if (chat?.id === chatId && !loadFailed && operation.kind === "data_read") await showQueryResult(operation.id);
+    await refreshAfterDecision(chatId, { recovery: workingRecovery(proposal, operation, trackApproval) });
+    if (chat?.id === chatId && !loadFailed && operation?.kind === "data_read") await showQueryResult(operation.id);
   } catch (error) {
     if (!link || proposal === pendingProposal) closeProposalReview();
-    await reconcileDecision(chatId, error);
+    await refreshAfterDecision(chatId, { error, recovery: workingRecovery(proposal, undefined, trackApproval) });
   }
 });
 
@@ -1500,14 +1505,6 @@ elements.historyList?.addEventListener("click", async event => {
 
 const decisionSelector = "[data-apply], [data-dismiss], [data-review-batch]";
 
-async function reconcileDecision(chatId, error) {
-  if (chat?.id !== chatId) return;
-  setNotice(error.message || "Check the current action status.", "error");
-  // A stale or uncertain write can only be reconciled with a read.
-  await refreshAfterDecision(chatId);
-  if (chat?.id === chatId && !loadFailed && approvalState() === "executing") setNotice("");
-}
-
 async function handleProposalAction(button) {
   if (!chat || loadFailed || button.disabled || button.isConnected === false || approvalState() === "executing") return;
   const chatId = chat.id;
@@ -1541,7 +1538,7 @@ async function handleProposalAction(button) {
     }
     await refreshAfterDecision(chatId);
   } catch (error) {
-    await reconcileDecision(chatId, error);
+    await refreshAfterDecision(chatId, { error });
   } finally {
     for (const control of controls) control.disabled = false;
   }
@@ -1560,7 +1557,7 @@ elements.body?.addEventListener("click", async event => {
       if (chat?.id === chatId && result.resumed) setNotice("");
       await refreshAfterDecision(chatId);
       if (chat?.id === chatId && !loadFailed && !result.resumed && chat.status === "waiting_approval") setNotice("The answer has not resumed. Check its current status and try again.");
-    } catch (error) { await reconcileDecision(chatId, error); }
+    } catch (error) { await refreshAfterDecision(chatId, { error }); }
     return;
   }
   const operationCard = event.target.closest("[data-operation-id]");

@@ -57,6 +57,7 @@ class TargetPermissions:
     allow_row_updates: bool = False
     allow_analytics: bool = False
     allow_ai: bool = False
+    allow_ai_write: bool = False
     allow_schema_changes: bool = False
     allow_schema_apply: bool = False
     allow_import: bool = False
@@ -96,7 +97,7 @@ class TargetPermissions:
 _FILE_RIGHTS = {
     TargetOperation.UPDATE_ROW: "allow_row_updates",
     TargetOperation.AI_READ: "allow_ai",
-    TargetOperation.AI_WRITE: "allow_ai",
+    TargetOperation.AI_WRITE: "allow_ai_write",
     TargetOperation.MIGRATION_REVIEW: "allow_schema_changes",
     TargetOperation.MIGRATION_APPLY: "allow_schema_apply",
     TargetOperation.BULK_IMPORT: "allow_import",
@@ -120,6 +121,8 @@ def required_grants(
         required.add("allow_analytics")
     if require_schema or TargetOperation.MIGRATION_APPLY in operations:
         required.add("allow_schema_changes")
+    if TargetOperation.AI_WRITE in operations:
+        required.add("allow_ai")
     return tuple(sorted(required))
 
 
@@ -134,7 +137,9 @@ def file_permitted(
     if require_schema or FILE_WRITES.intersection(operations) or TargetOperation.AI_WRITE in operations:
         if product != "schemii" or not is_working_id(key):
             return False
-        if TargetOperation.AI_WRITE in operations and not FILE_WRITES.intersection(operations):
+        if TargetOperation.AI_WRITE in operations and FILE_WRITES.intersection(operations) != {
+            TargetOperation.MIGRATION_APPLY
+        }:
             return False
     return permissions.role_id is not None and permissions.allows(
         required_grants(product, operations, require_schema=require_schema)

@@ -11,7 +11,7 @@ from schemii.common.backends.files import SnapshotReadError, WorkingError
 from schemii.common.backends.working import WorkingFile, WorkingWrite
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.store import ConnectionNotFoundError
-from schemii.schemii.working_claims import Factory, Outcome, Receipt, ReservationBusy, WorkingClaim
+from schemii.schemii.working_claims import Factory, Outcome, Receipt, ReservationBusy, WorkingAttempt, WorkingClaim
 
 _FAILURES: dict[str, Outcome] = {
     "working_busy": "busy",
@@ -56,6 +56,7 @@ class WorkingOutcomes:
         review_digest: str | None = None,
         expected_file: WorkingFile | None = None,
         pin_review: Callable[[Any], None] | None = None,
+        attempt: WorkingAttempt | None = None,
     ) -> Outcome:
         receipt = Receipt(binding, operation_id, operation, workspace_id, review_digest)
         fingerprint = sha256(request).digest()
@@ -82,7 +83,7 @@ class WorkingOutcomes:
                 return previous
             raise
         finally:
-            claim.close()
+            claim.close(attempt)
 
     @staticmethod
     def _run(

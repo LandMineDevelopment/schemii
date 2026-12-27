@@ -39,6 +39,12 @@ relevant check and record its result and elapsed time.
   `./start.sh --test-adapters --recovery` separately. Check that the
   `working-recovery` report passed with timings for `interruption`,
   `restart` and `upgrade`, followed by a successful cleanup record.
+- For changes to working-copy assistant grants, attachment, approval or
+  recovery, require both the paired adapters and a separate
+  `./start.sh --test-adapters --assistant` run on the same source. Use the
+  prepared images. Check for a passed `working-assistant` report with
+  `review`, `approval` and `revocation` timings. Both launchers must exit
+  successfully and report cleanup. Reuse matching CI adapter results.
 - For the offline viewer drill, run
   `node --test --test-reporter=tap testing/schemer-drill.test.js`.
 - For query plan normalization, run `node --test testing/query-plan.test.js`.
@@ -77,12 +83,19 @@ adapter suite. Each registered engine must report the same 40–60 distinct
 cases and per-case timings with no skips. The launcher provides disposable
 PostgreSQL and managed SQLite fixtures.
 
-The shared suite, managed-file checks and recovery checks each have a
+The paired, managed-file, recovery and assistant suites each have a
 27-second runner limit. The shared edit case covers a denied unclaimed
 write, a durable save, replay and a stale edit.
 The paired review and apply cases check SQLite grants, reject unsafe
 cascades, replay approved rebuilds and imports, and verify that a conflict
 rolls back the entire batch.
+
+The assistant command uses a scripted provider with disposable PostgreSQL
+metadata and a writable SQLite copy. It checks catalog visibility and
+recovery from a revision conflict before the write starts. It rejects
+invalid approval, confirms the exact rebuild and checks the saved rows and
+receipt. After access is revoked, the chat must hide the working-copy
+details. Record this run separately from the shared CI count.
 
 The managed-file command registers each mounted file twice and grants a
 reader access to one profile in disposable PostgreSQL metadata. A fresh

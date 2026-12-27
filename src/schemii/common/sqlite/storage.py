@@ -261,6 +261,7 @@ class WorkingFiles:
             self.operations |= {
                 TargetOperation.MIGRATION_REVIEW,
                 TargetOperation.MIGRATION_APPLY,
+                TargetOperation.AI_WRITE,
             }
         # A change of launcher selection requires a new runtime.
         self._pin = os.environ["SCHEMII_SQLITE_WRITABLE_PIN"]

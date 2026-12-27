@@ -89,7 +89,8 @@ WORKSPACE_METADATA = {'get_workspace', 'update_workspace', 'delete_workspace'}
 PROFILE_WRITES = {'create_connection', 'update_connection', 'delete_connection'}
 METADATA_WRITES = PROFILE_WRITES | {'create_workspace', 'update_workspace', 'delete_workspace'}
 _CONNECTION_PROBES = {'list_namespaces', 'test_connection'}
-GUARDED_ACTIONS = METADATA_WRITES | _WORKSPACE_INSPECTIONS | _CONNECTION_PROBES
+WORKING_ACTIONS = {"working_catalog": "workspace.catalog", "working_apply": "migration.apply"}
+GUARDED_ACTIONS = METADATA_WRITES | _WORKSPACE_INSPECTIONS | _CONNECTION_PROBES | WORKING_ACTIONS.keys()
 INVENTORIES = {'list_connections', 'list_workspaces'}
 
 
@@ -253,6 +254,8 @@ def check_file_action(workspace_id, kind, action):
 
 
 def permission_id(action):
+    if action.get("operation") in WORKING_ACTIONS:
+        return WORKING_ACTIONS[action["operation"]]
     return OPERATIONS[AppAction.model_validate(action).root.operation].permission
 
 
@@ -262,6 +265,11 @@ def targets_database(name):
 
 
 def target_operations(name):
+    if name == "working_apply":
+        from schemii.schemii.migrations.working_service import AssistantApproval
+        return AssistantApproval.operations
+    if name == "working_catalog":
+        return CATALOG_OPERATIONS
     if name in {'get_catalog', 'update_browser_layout'}:
         return CATALOG_OPERATIONS
     if name in _WORKSPACE_INSPECTIONS:

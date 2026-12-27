@@ -214,6 +214,8 @@
 @keyframes ai-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
   :is(.ai-assistant, .model-ai) { transition: none; }
+  /* Inherited visibility must change immediately for keyboard focus on open. */
+  .ai-assistant * { transition-property: none; }
   .ai-run.working .ai-run-indicator { animation: none; }
 }
 

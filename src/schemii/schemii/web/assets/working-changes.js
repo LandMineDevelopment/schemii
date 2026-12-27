@@ -1,4 +1,5 @@
 import { element, replace } from "#common/dom.js";
+import { canAttachWorking, askWorking } from "./ai-working.js";
 import { workingReviewApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { importEditor, importPreview } from "./working-import.js";
@@ -9,6 +10,7 @@ const uuid = id => typeof id === "string" && /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}
 const reviewPrefix = "schemii.review.";
 const prefix = (actor, workspace) => `${reviewPrefix}${JSON.stringify([actor, workspace])}.`;
 const backup = "Ask an administrator for a fresh immutable backup of this exact working copy. Refresh and review again.";
+const rebuiltNotice = "The working table was rebuilt. This saved diagram still shows the previous schema.";
 const unknown = "Outcome unknown. Do not submit again. Check the outcome using this ID. If it stays uncertain, ask an administrator to preserve the original workspace and record recovery separately on a new copy.";
 const outcomes = new Map([
   ["busy", "The copy was busy. Wait before starting a new review."],
@@ -18,10 +20,54 @@ const outcomes = new Map([
   ["revoked", "Access changed. Ask an administrator to check your permissions."],
 ]);
 
+// Storage events reach other tabs. Tell the open diagram in this tab too.
+const reviewUpdates = new EventTarget();
+const approvalId = value => /^chat_[a-f\d]{32}\/prop_[a-f\d]{32}$/.test(value);
+function notify(actorId, workspaceId, committed = false) {
+  reviewUpdates.dispatchEvent(new CustomEvent("change", { detail: { actorId, workspaceId, committed } }));
+}
+
 // Store only the IDs needed to recover an interrupted request and its kind.
 // Keep simultaneous tabs independent. Status always checks today's authority.
 export function rememberReview(actorId, workspaceId, reviewId, operation) {
   localStorage.setItem(prefix(actorId, workspaceId) + reviewId, operation);
+  notify(actorId, workspaceId);
+}
+
+// A request can fail before the writer reserves a receipt. Keep its lookup
+// IDs until we have a matching operation or a definitive approval decision.
+export function trackApproval(proposal, response) {
+  if (proposal?.details?.operation !== "working_apply") return;
+  const { args: { review }, reviewContext: { actorId } } = proposal.details;
+  const { workspaceId, reviewId } = review;
+  const attempt = `${proposal.chatId}/${proposal.id}`;
+  if (response === "sending") {
+    const pending = pendingReview(actorId, workspaceId);
+    if (pending) throw new Error(pending.warning || "Check the existing outcome in the saved diagram before approving.");
+    if (!approvalId(attempt) || !uuid(reviewId)) throw new Error("Refresh this approval before continuing.");
+    rememberReview(actorId, workspaceId, reviewId, attempt);
+    return;
+  }
+  if (response?.kind !== "app_action" || response.chatId !== proposal.chatId || response.proposalId !== proposal.id) return;
+  const { status, resultSummary } = response;
+  const key = prefix(actorId, workspaceId) + reviewId;
+  if (localStorage.getItem(key) !== attempt) return;
+  // A rejection proves only that this proposal did not dispatch. Another
+  // invocation can own the review's receipt, so Check outcome still needs the IDs.
+  if (resultSummary?.approvalStatus != null) {
+    if (status === "failed" && resultSummary.operationId === reviewId
+        && resultSummary.approvalStatus === "not_applied" && Object.keys(resultSummary).length === 2) return "not_applied";
+    return;
+  }
+  const committed = status === "succeeded";
+  // An app action can fail before dispatch or lose its result after commit.
+  // Keep the approval identity until a matching working receipt settles it.
+  if (!matchesOutcome(resultSummary, reviewId, true)) return;
+  const failed = status === "failed" && outcomes.has(resultSummary.outcome);
+  if (!failed && !(committed && resultSummary.outcome === "committed")) return;
+  localStorage.removeItem(key);
+  notify(actorId, workspaceId, committed);
+  return status;
 }
 
 // Only a completed lookup can establish that no operation needs recovery.
@@ -36,6 +82,7 @@ export function pendingReview(actorId, workspaceId) {
       const reviewId = key.slice(start.length);
       const operation = localStorage.getItem(key);
       if (uuid(reviewId) && [rebuild, insert].includes(operation)) return { operation, reviewId };
+      if (uuid(reviewId) && approvalId(operation)) return { operation: rebuild, reviewId, attempt: operation };
       unreadable = storageUnavailable;
     }
   } catch { return storageUnavailable; }
@@ -114,29 +161,40 @@ function refusal(error) {
   if (error?.status === 503 && error.code === "working_busy") return outcomes.get("busy");
 }
 
+function matchesOutcome(result, reviewId, schema) {
+  return result?.operationId === reviewId && result.refreshBaseline === (schema && result.outcome === "committed");
+}
+
 // Reconcile only the requested ID. A separate tab can still have its own
 // outstanding change on this diagram, even after a definitive response.
-export function receiveWorkingOutcome(session, { operation, reviewId }, result, applyError) {
+export function receiveWorkingOutcome(session, { operation, reviewId, attempt }, result, applyError) {
   const schema = operation === rebuild;
-  const verified = result?.operationId === reviewId
-    && result.refreshBaseline === (schema && result.outcome === "committed");
+  const verified = matchesOutcome(result, reviewId, schema);
   const committed = verified && result.outcome === "committed";
   const success = schema ? "Table rebuilt. Inspect the updated copy to save a separate diagram. Your original diagram is preserved."
     : "Rows inserted. This batch committed.";
-  const message = committed ? success : (verified && outcomes.get(result.outcome)) || refusal(applyError);
-  let warning = "";
-  if (message) {
+  let message = committed ? success : (verified && outcomes.get(result.outcome)) || refusal(applyError);
+  let warning = "", guidance;
+  const decision = schema && attempt && verified && result.outcome === "uncertain" && result.approvalStatus;
+  if (message || decision) {
     const { actorId, view } = session.state;
-    try { localStorage.removeItem(prefix(actorId, view.workspace.id) + reviewId); }
-    catch { warning = "Could not dismiss the saved operation ID."; }
+    const key = prefix(actorId, view.workspace.id) + reviewId;
+    try {
+      // Another tab may have started a new attempt for the same review.
+      if (localStorage.getItem(key) === (attempt ?? operation)) {
+        if (decision === "not_applied") message = "The rebuild did not run. Review the working copy again.";
+        if (decision === "pending") guidance = "Approval is still pending. Do not submit again. Dismiss it in the conversation, then check again.";
+        if (message) localStorage.removeItem(key);
+      }
+    } catch { warning = "Could not dismiss the saved operation ID."; }
   }
   if (committed && schema) {
-    session.invalidateRead("changed", "The working table was rebuilt. This saved diagram still shows the previous schema.");
+    session.invalidateRead("changed", rebuiltNotice);
   } else if (!message && schema && session.state.review) {
     // The prior design comparison can no longer promise an unchanged table.
-    session.invalidateRead(null);
+    session.invalidateRead(null, session.state.notice);
   } else session.refreshReviews();
-  return { committed, message, warning };
+  return { committed, message, warning, guidance };
 }
 
 function reviewFailure(error) {
@@ -153,7 +211,8 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
   const plan = button("Review rebuild", () => open(rebuild), "primary");
   const check = button("Check outcome", recover);
   const designCheck = button("Check outcome", recover);
-  get("open-design").after(add, check);
+  const ask = button("Ask assistant", () => attach());
+  get("open-design").after(add, check, ask);
   get("design-review").after(plan, designCheck);
   let active;
 
@@ -163,7 +222,7 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
 
   function recover() {
     const receipt = pending();
-    if (receipt?.reviewId) open(receipt.operation, receipt.reviewId);
+    if (receipt?.reviewId) open(receipt.operation, receipt.reviewId, receipt.attempt);
     else session.refreshReviews();
   }
 
@@ -171,6 +230,8 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
     const state = session.state;
     const working = state.view?.workspace.mode === "read_write" && !state.blocked && state.busy !== "verify";
     const receipt = working && state.pendingReview;
+    ask.hidden = !working || !!receipt || state.designOpen || !state.live?.canAskAboutSchema || !canAttachWorking();
+    ask.disabled = Boolean(state.busy);
     add.hidden = !working || !!receipt || !allowed(state, insert);
     plan.hidden = !working || !!receipt || !allowed(state, rebuild);
     check.hidden = !receipt?.reviewId || state.designOpen;
@@ -179,7 +240,20 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
     active?.sync(state);
   }
 
-  function open(operation, recoveryId) {
+  function attach(plan) {
+    const { actorId, view } = session.state;
+    leave(() => {
+      const state = session.state;
+      if (!actorId || !view || actorId !== state.actorId || view !== state.view || !state.live?.canAskAboutSchema
+          || !get("dialog").open || state.blocked || state.busy || pending() || !canAttachWorking()) return;
+      session.close();
+      get("dialog").close();
+      document.getElementById("workspaces-dialog").close();
+      askWorking(view.workspace, plan);
+    });
+  }
+
+  function open(operation, recoveryId, attempt) {
     const original = session.state;
     if (active || !get("dialog").open || original.busy || original.blocked || !original.view
         || !original.actorId || (!recoveryId && !allowed(original, operation))) return;
@@ -325,8 +399,10 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
         importPreview(batch),
         element("small", { text: "Text appears in quotes. Unmapped columns receive NULL." }),
       ];
+      const assistant = schema && original.live.canAskAboutSchema && canAttachWorking() &&
+        button("Ask assistant", () => { close(); attach(result); });
       show(schema ? "Review table rebuild" : "Review import",
-        [element("h3", { text: JSON.stringify(result.table) }), ...details], editor && button("Edit rows", edit), submit);
+        [element("h3", { text: JSON.stringify(result.table) }), ...details], editor && button("Edit rows", edit), assistant, submit);
     }
 
     function resolve(reviewId, payload) {
@@ -334,16 +410,16 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
       cancel.disabled = applying;
       const receipt = element("code", { text: reviewId });
       show(payload ? "Applying reviewed change…" : "Checking outcome…", ["Operation ID", receipt]);
-      function outcome(result, error) {
+      function outcome({ result, error }) {
         applying = cancel.disabled = false;
         finished = true;
-        const { committed, message, warning } = receiveWorkingOutcome(
-          session, { operation, reviewId }, result, payload && error,
+        const { committed, message, warning, guidance } = receiveWorkingOutcome(
+          session, { operation, reviewId, attempt }, result, payload && error,
         );
         const denied = [401, 403, 404, 410].includes(error?.status);
         cancel.textContent = "Close";
         show(message ? (committed ? "Change committed" : "Change not applied") : "Check the outcome",
-          [element("p", { text: message || (denied ? "Access denied. " : "") + unknown }),
+          [element("p", { text: message || guidance || (denied ? "Access denied. " : "") + unknown }),
             "Operation ID", receipt],
           !message && button("Check outcome", () => resolve(reviewId), "primary"),
           committed && schema && session.state.live && button("Inspect new baseline", () => {
@@ -352,8 +428,11 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
           }, "primary"));
         status.textContent = warning;
       }
-      run(signal => payload ? workingReviewApi.apply(reviewId, payload, signal)
-        : workingReviewApi.status(reviewId, actorId, signal), outcome, error => outcome(null, error));
+      run(async signal => {
+        if (payload) return { result: await workingReviewApi.apply(reviewId, payload, signal) };
+        const query = { actorId, workspaceId: workspace.id, attempt };
+        return { result: await workingReviewApi.status(reviewId, query, signal) };
+      }, outcome, error => outcome({ error }));
     }
 
     active = { dismiss, sync, get dirty() { return Boolean(editor?.dirty); } };
@@ -369,6 +448,13 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
     }
   }
 
+  reviewUpdates.addEventListener("change", ({ detail }) => {
+    const { actorId, view } = session.state;
+    if (actorId !== detail.actorId) return;
+    if (detail.committed && view?.workspace.id === detail.workspaceId)
+      session.invalidateRead("changed", rebuiltNotice);
+    else session.refreshReviews();
+  });
   window.addEventListener("storage", event => {
     if (event.key === null || event.key.startsWith(reviewPrefix)) session.refreshReviews();
   });
