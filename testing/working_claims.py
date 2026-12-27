@@ -2,7 +2,9 @@
 
 import os
 from base64 import urlsafe_b64encode
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing, contextmanager
+from multiprocessing import get_context
 from secrets import token_bytes, token_urlsafe
 from tempfile import NamedTemporaryFile
 from unittest.mock import patch
@@ -212,21 +214,29 @@ def check_edit(api, origin, writable):
             assert all(claim[k] == original[k] for k in ("store_id", "device", "inode", "birth"))
             editor.blocked()
 
-        # Recreate the application and sign in again. Register a fresh profile after the failure.
-        with application(origin, env) as (admin, user, factory):
-            api(admin, "POST", "/auth/login", root)
-            alias = register(api, admin, writable)
-            assert alias["id"] != first["id"]
-            api(admin, "PATCH", "/admin/accounts/" + actor, grant([first, alias]))
-            api(user, "POST", "/auth/login", author)
-            editor = Editor(api, user, actor, first)
-            editor.replay(saved, "committed")
-            editor.replay(pending, "uncertain")
-            other = Editor(api, user, actor, alias)
-            error = api(user, "POST", other.path + "/save", dict(saved, **other.binding), 409)["error"]
-            assert error["code"] == "working_stale"
-            other.blocked()
-            assert evidence(factory, pending, "uncertain", writable, latest) == claim
-            assert evidence(factory, saved, "committed", writable, current) == original
-
+        # The new interpreter shares only durable storage and the fixture inputs.
+        with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as process:
+            process.submit(check_restart, api, origin, env, root, author, actor, first,
+                           (saved, current, original), (pending, latest, claim)).result()
         check_upgrade(api, origin, writable, key.name, root, author)
+
+
+def check_restart(api, origin, env, root, author, actor, first, committed, uncertain):
+    saved, current, original = committed
+    pending, latest, claim = uncertain
+    writable = first["writableId"]
+    with application(origin, env) as (admin, user, factory):
+        api(admin, "POST", "/auth/login", root)
+        alias = register(api, admin, writable)
+        assert alias["id"] != first["id"]
+        api(admin, "PATCH", "/admin/accounts/" + actor, grant([first, alias]))
+        api(user, "POST", "/auth/login", author)
+        editor = Editor(api, user, actor, first)
+        editor.replay(saved, "committed")
+        editor.replay(pending, "uncertain")
+        other = Editor(api, user, actor, alias)
+        error = api(user, "POST", other.path + "/save", dict(saved, **other.binding), 409)["error"]
+        assert error["code"] == "working_stale"
+        other.blocked()
+        assert evidence(factory, pending, "uncertain", writable, latest) == claim
+        assert evidence(factory, saved, "committed", writable, current) == original
