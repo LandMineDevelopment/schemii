@@ -432,39 +432,38 @@ def managed_clients(app, options):
         yield user, viewer
 
 
-def reopen_files(api, admin, origin, registrations, progress):
+def reopen_file(api, admin, origin, fixture, registration, progress):
     """Read both registrations from PostgreSQL in the restarted process. Grant only one."""
     options = dict(base_url=origin, headers={"Origin": origin}, follow_redirects=False)
-    for fixture in inputs.mounted_files():
-        reader, alias, login, actor = registrations[fixture.engine]
-        key = reader["id"]
-        clients = managed_clients(admin.app, options)
-        with progress.provider(fixture.engine) as step, progress.resource("clients", clients) as (user, viewer):
-            with step("reader-login"):
-                api(user, "POST", "/auth/login", login)
-                me = api(user, "GET", "/auth/me")
-                assert me["user"]["id"] == actor and not me["is_admin"]
-                assert api(user, "GET", "/connections/" + key) == reader
-                api(user, "GET", "/connections/" + alias["id"], status=404)
-                api(admin, "GET", "/admin/schemii-connections/" + key, status=404)
-            with step("discovery"):
-                picker = "/connections/discovery?product="
-                choice, = api(user, "GET", picker + "schemii")["connections"]
-                assert choice["profile"] == reader and choice["available"] and "inspect_catalog" in choice["actions"]
-            with step("diagram"):
-                path, saved = diagram(api, user, reader, fixture, choice)
-                assert api(user, "GET", path) == saved
-            with step("model-discovery"):
-                source, = api(user, "GET", picker + "schemoo")["connections"]
-                assert source["profile"] == reader
-            model, _ = check_model(api, user, fixture, key, {key: source}, step)
-            check_reports(step, api, admin, user, viewer, model, reader, fixture, alias)
-            with step("alias-grant"):
-                # A grant on the alias cannot keep the original profile visible or release its saved layout.
-                api(admin, "PATCH", "/admin/accounts/" + actor, inputs.access(alias, managed=True))
-                other, = api(user, "GET", picker + "schemii")["connections"]
-                assert other["profile"] == alias and other["database"] == choice["database"]
-                api(user, "GET", "/connections/" + key, status=404)
-                api(user, "GET", path, status=404)
-            with step("reader-logout"):
-                api(user, "POST", "/auth/logout")
+    reader, alias, login, actor = registration
+    key = reader["id"]
+    step = progress.step
+    with progress.resource("clients", managed_clients(admin.app, options)) as (user, viewer):
+        with step("reader-login"):
+            api(user, "POST", "/auth/login", login)
+            me = api(user, "GET", "/auth/me")
+            assert me["user"]["id"] == actor and not me["is_admin"]
+            assert api(user, "GET", "/connections/" + key) == reader
+            api(user, "GET", "/connections/" + alias["id"], status=404)
+            api(admin, "GET", "/admin/schemii-connections/" + key, status=404)
+        with step("discovery"):
+            picker = "/connections/discovery?product="
+            choice, = api(user, "GET", picker + "schemii")["connections"]
+            assert choice["profile"] == reader and choice["available"] and "inspect_catalog" in choice["actions"]
+        with step("diagram"):
+            path, saved = diagram(api, user, reader, fixture, choice)
+            assert api(user, "GET", path) == saved
+        with step("model-discovery"):
+            source, = api(user, "GET", picker + "schemoo")["connections"]
+            assert source["profile"] == reader
+        model, _ = check_model(api, user, fixture, key, {key: source}, step)
+        check_reports(step, api, admin, user, viewer, model, reader, fixture, alias)
+        with step("alias-grant"):
+            # A grant on the alias cannot keep the original profile visible or release its saved layout.
+            api(admin, "PATCH", "/admin/accounts/" + actor, inputs.access(alias, managed=True))
+            other, = api(user, "GET", picker + "schemii")["connections"]
+            assert other["profile"] == alias and other["database"] == choice["database"]
+            api(user, "GET", "/connections/" + key, status=404)
+            api(user, "GET", path, status=404)
+        with step("reader-logout"):
+            api(user, "POST", "/auth/logout")

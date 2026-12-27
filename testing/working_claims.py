@@ -295,15 +295,6 @@ def restart(timings, check, api, *args):
         process.submit(restart_worker, check, api, *args).result()
 
 
-def reopen_managed(api, origin, env, root, files, progress):
-    progress.emit("worker-spawn", complete=True)
-    with progress.resource("application", application(origin, env)) as (admin, _, _):
-        with progress.step("admin-login"):
-            api(admin, "POST", "/auth/login", root)
-        model_relationships.reopen_files(api, admin, origin, files, progress)
-    progress.emit("worker-stop")
-
-
 def check_assistant(api, origin, timings):
     with claim_settings() as (env, root, author), application(origin, env) as (admin, user, factory):
         with stage(timings, "review"):

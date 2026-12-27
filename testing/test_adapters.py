@@ -451,23 +451,10 @@ def exercise(state, admin, user, timings, fixture, reader, writer):
         api(user, "POST", probe, status=401)
 
 
-def check_managed(api, origin, timings):
-    progress = inputs.ManagedProgress()
-    with progress.resource("settings", working_claims.claim_settings()) as (env, root, _):
-        app = working_claims.application(origin, env)
-        with working_claims.stage(timings, "registration"), progress.resource("application", app) as (admin, _, _):
-            files = inputs.persistent_files(api, admin, root, progress)
-            assert files
-        progress.stage = "restart"
-        progress.emit("worker-spawn")
-        working_claims.restart(timings, working_claims.reopen_managed, api, origin, env, root, files, progress)
-        progress.emit("worker-stop", complete=True)
-
-
 if __name__ == "__main__":
     suites = {
         (): ("adapters", None),
-        ("--managed",): ("managed-files", check_managed),
+        ("--managed",): ("managed-files", inputs.check_managed),
         ("--recovery",): ("working-recovery", working_claims.check_recovery),
         ("--assistant",): ("working-assistant", working_claims.check_assistant),
     }
