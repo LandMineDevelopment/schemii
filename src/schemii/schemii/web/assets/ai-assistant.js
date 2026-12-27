@@ -1,3 +1,5 @@
+import { trackApproval } from "./working-changes.js";
+import { bindWorkingAssistant, reportWorking, workingReview } from "./ai-working.js";
 import { populateScopedReasoningOptions, reasoningForSelection } from "#common/ai-reasoning.js";
 import { designExportReceipt, workspaceReceiptUrl } from "./ai-app-receipts.js";
 import { MAX_LINKED_SQL_LENGTH } from "./workspace-navigation.js";
@@ -90,7 +92,7 @@ let pollTimer = null;
 let elapsedTimer = null;
 let activitySequence = 0;
 let activityRun = null;
-let resultContextOperationId = null;
+const attachment = bindWorkingAssistant(elements, openAssistant, () => !loading && !sending && !changingModel, setNotice);
 let timelineTurnId = null;
 let timelineMessages = [];
 let timelineProposals = [];
@@ -296,19 +298,6 @@ function renderStream(stream) {
   if (view.node.parentElement !== section) section.append(view.node);
 }
 
-function renderAttachment() {
-  if (!elements.attachment) return;
-  if (!resultContextOperationId) {
-    elements.attachment.hidden = true;
-    elements.attachment.replaceChildren();
-    return;
-  }
-  const copy = document.createElement("span"); copy.textContent = "Temporary query rows attached to next message";
-  const remove = createIconButton({ icon: "close", label: "Remove attached query rows", className: "compact" });
-  remove.addEventListener("click", () => { resultContextOperationId = null; renderAttachment(); elements.input.focus(); });
-  elements.attachment.replaceChildren(copy, remove); elements.attachment.hidden = false;
-}
-
 function turnKey(item, fallback) {
   return item.turnId || fallback;
 }
@@ -354,7 +343,7 @@ function renderTimeline(messages, proposals, operations, turnId = proposals.at(-
     section.append(...userMessages.map(messageNode));
     const activitySlot = document.createElement("div"); activitySlot.className = "ai-turn__activity";
     const pending = approval === "executing" ? [] : group.proposals.filter(item => item.status === "pending");
-    if (pending.length > 1 && pending.every(hasProposalDetails)) {
+    if (pending.length > 1 && pending.every(item => hasProposalDetails(item) && item.details.operation !== "working_apply")) {
       const batch = document.createElement("button"); batch.type = "button"; batch.className = "ui-button compact primary";
       batch.dataset.reviewBatch = group.key; batch.textContent = `Review pending batch (${pending.length})`;
       section.append(batch);
@@ -481,10 +470,9 @@ function resetConversation() {
   clearActivity();
   progressPollFailures = 0;
   activitySequence = 0; streamingResponse = null;
-  resultContextOperationId = null;
+  attachment.clear();
   turns.clear(); timelineTurnId = null; timelineMessages = []; timelineProposals = []; timelineOperations = [];
   elements.messages.replaceChildren();
-  renderAttachment();
 }
 
 function escapeHtml(value) {
@@ -548,6 +536,10 @@ function proposalDetailsNode(proposal) {
   addMetadata("Action", proposal.actionType.replaceAll("_", " "));
   addMetadata("Required permission", proposal.capability.replaceAll("_", " "));
   wrapper.append(summary, metadata);
+  if (proposal.details?.operation === "working_apply") {
+    workingReview(proposal.details, addMetadata, wrapper);
+    return wrapper;
+  }
   const scope = document.createElement("p"); scope.textContent = actionPresentation(proposal.actionType).scope || ""; wrapper.append(scope);
   if (proposal.destructive) {
     const warning = document.createElement("p"); warning.className = "ai-warning";
@@ -668,7 +660,8 @@ function openProposalReview(proposal, invoker) {
   proposalReviewOpenedAt = Date.now();
   globalThis.clearTimeout(proposalArmTimer);
   elements.proposalReview.replaceChildren(proposalDetailsNode(proposal));
-  elements.proposalConfirm.textContent = actionPresentation(proposal.actionType).confirm || "Confirm action";
+  elements.proposalConfirm.textContent = proposal.details?.operation === "working_apply"
+    ? "Rebuild working table" : actionPresentation(proposal.actionType).confirm || "Confirm action";
   elements.proposalConfirm.classList.toggle("danger", Boolean(proposal.destructive));
   elements.proposalConfirm.classList.toggle("primary", !proposal.destructive);
   elements.proposalConfirm.disabled = true;
@@ -1131,6 +1124,7 @@ async function openAssistant() {
 }
 
 function closeAssistant() {
+  attachment.clear();
   if (elements.panel.contains(document.activeElement)) elements.button.focus({ preventScroll: true });
   elements.panel.classList.remove("open"); elements.panel.setAttribute("aria-hidden", "true"); elements.panel.setAttribute("inert", ""); elements.button.setAttribute("aria-expanded", "false");
   pauseProgress();
@@ -1379,6 +1373,8 @@ elements.input?.addEventListener("keydown", event => {
 elements.form?.addEventListener("submit", async event => {
   event.preventDefault(); const text = elements.input.value.trim(); if (!text || !chat || elements.send.disabled) return;
   const provider = runtime?.providers?.find(item => item.id === chat.providerId);
+  const workingSource = attachment.source;
+  if (workingSource && !["openai", "openai-codex"].includes(chat.providerId)) return setNotice("Select a personal OpenAI or Codex model for this working copy.", "error");
   const requiresAcknowledgment = chat.providerId === "opencode";
   if (requiresAcknowledgment && !window.confirm(`${provider?.privacy || provider?.privacyNotice || "OpenCode Zen free models may use prompts and responses for training. Do not send sensitive, private, or confidential data."}\n\nSend this message and the conversation context to this provider?`)) return;
   const draft = elements.input.value, revision = draftRevision;
@@ -1388,10 +1384,10 @@ elements.form?.addEventListener("submit", async event => {
   if (follow) elements.body.scrollTop = elements.body.scrollHeight;
   try {
     design = await requestJson(`/api/v1/schemii/workspaces/${workspaceId()}/design`);
-    const turn = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/messages`, { method: "POST", body: { text, expectedChatRevision: chat.revision, expectedDesignRevision: design.revision, resultContextOperationId, ...(requiresAcknowledgment ? { acknowledgeProviderDataPolicy: true } : {}) } });
+    const turn = await requestJson(`/api/v1/schemii/ai/chats/${chat.id}/messages`, { method: "POST", body: { text, expectedChatRevision: chat.revision, expectedDesignRevision: design.revision, workingSource, ...(requiresAcknowledgment ? { acknowledgeProviderDataPolicy: true } : {}) } });
     sent = true;
     if (activityRun) { activityRun.turnId = turn.id; renderActivity(); placeActivity(); }
-    resultContextOperationId = null; renderAttachment(); await refresh();
+    attachment.clear(); await refresh();
   } catch (error) {
     if (sent) {
       showRefreshFailure("Message sent. Refresh to check the current turn.");
@@ -1455,7 +1451,10 @@ elements.proposalConfirm?.addEventListener("click", async () => {
       await refreshAfterDecision(batch.chatId);
       return;
     }
+    try { trackApproval(proposal, "sending"); }
+    catch (error) { closeProposalReview(); return setNotice(error.message || "Enable browser storage before approving.", "error"); }
     const operation = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/proposals/${proposal.id}/executions`, { method: "POST", body: { expectedChatRevision: proposal.expectedChatRevision, expectedProposalRevision: proposal.revision, proposalDigest: proposal.digest, confirmed: true } });
+    reportWorking(proposal, operation, setNotice, trackApproval);
     if (!link || proposal === pendingProposal) {
       closeProposalReview();
       if (link) openConsole(link, operation, proposal);
@@ -1465,6 +1464,7 @@ elements.proposalConfirm?.addEventListener("click", async () => {
   } catch (error) {
     if (!link || proposal === pendingProposal) closeProposalReview();
     await reconcileDecision(chatId, error);
+    if (chat?.id === chatId) reportWorking(proposal, timelineOperations.find(item => item.proposalId === proposal?.id), setNotice, trackApproval);
   }
 });
 

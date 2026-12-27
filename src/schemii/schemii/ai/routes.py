@@ -4,6 +4,10 @@ from typing import Literal
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from schemii.common.api.errors import ApiProblem
 from schemii.common.ai.limits import limit_notice, record_ai_limit
+from schemii.common.ai.targets import assistant_session
+from schemii.common.auth.service import COOKIE
+from schemii.common.auth.sessions import WriteSession
+from schemii.common.connections.file_http import SnapshotRequestBudget
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 from .models import (
@@ -35,7 +39,27 @@ from .repository import AiCapacityError, AiConflictError, AiNotFoundError
 from .action_policy import historical_operation
 from .service import AiService, AiServiceError
 
-router = APIRouter(tags=["schemii-assistant"])
+
+async def _login(request: Request, principal: Principal = Depends(get_current_principal)):
+    session = None
+    if principal.authentication_source == "session":
+        session = WriteSession(request.app.state.auth, request.cookies.get(COOKIE))
+    marker = assistant_session.set(session)
+    try:
+        yield
+    finally:
+        assistant_session.reset(marker)
+
+
+def _run(session, service, owner, chat_id, turn_id):
+    marker = assistant_session.set(session)
+    try:
+        service.run_turn(owner, chat_id, turn_id)
+    finally:
+        assistant_session.reset(marker)
+
+
+router = APIRouter(tags=["schemii-assistant"], dependencies=[Depends(_login)])
 def _service(request: Request) -> AiService: return request.app.state.ai_service
 def _resume(service, owner, chat_id, tasks):
     try:
@@ -46,13 +70,13 @@ def _resume(service, owner, chat_id, tasks):
             "message": "Actions are resolved, but assistant capacity is full. Use Continue to resume; completed actions will not be repeated."})
         return
     if turn is not None:
-        tasks.add_task(service.run_turn, owner, chat_id, turn.id)
+        tasks.add_task(_run, assistant_session.get(), service, owner, chat_id, turn.id)
 
 @router.post("/ai/chats/{chat_id}/continue")
 def continue_turn(chat_id: str, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
     turn = _call(_service(request).ready_continuation, principal.user_id, chat_id)
     if turn is not None:
-        tasks.add_task(_service(request).run_turn, principal.user_id, chat_id, turn.id)
+        tasks.add_task(_run, assistant_session.get(), _service(request), principal.user_id, chat_id, turn.id)
     return {"resumed": turn is not None}
 def _call(function, *args, **kwargs):
     try: return function(*args, **kwargs)
@@ -93,7 +117,7 @@ def messages(chat_id: str, request: Request, principal: Principal = Depends(get_
     return SchemiiMessageListResponse(messages=_call(_service(request).messages, principal.user_id, chat_id))
 @router.post("/ai/chats/{chat_id}/messages", response_model=SchemiiTurn, status_code=202)
 def send(chat_id: str, body: SchemiiMessageCreate, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
-    turn, _ = _call(_service(request).send, principal.user_id, chat_id, body); tasks.add_task(_service(request).run_turn, principal.user_id, chat_id, turn.id); return turn
+    turn, _ = _call(_service(request).send, principal.user_id, chat_id, body); tasks.add_task(_run, assistant_session.get(), _service(request), principal.user_id, chat_id, turn.id); return turn
 @router.get("/ai/chats/{chat_id}/transient-responses", response_model=SchemiiTransientResponseList)
 def transient_responses(chat_id: str, request: Request, principal: Principal = Depends(get_current_principal)):
     return SchemiiTransientResponseList(responses=_call(_service(request).transient_responses, principal.user_id, chat_id))
@@ -145,12 +169,12 @@ def dismiss(chat_id: str, proposal_id: str, tasks: BackgroundTasks, request: Req
         visible, _ = _call(service.visible_history, principal.user_id, chat_id, [result], ())
         return visible[0]
 @router.post("/ai/chats/{chat_id}/proposals/{proposal_id}/executions", response_model=SchemiiAiOperation, status_code=201)
-def execute(chat_id: str, proposal_id: str, body: SchemiiProposalExecutionCreate, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
+def execute(chat_id: str, proposal_id: str, body: SchemiiProposalExecutionCreate, budget: SnapshotRequestBudget, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
     service = _service(request)
     with service.approval_scope(principal.user_id, chat_id, (proposal_id,)):
         checks = []
         result = _call(service.execute, principal.user_id, chat_id, proposal_id, body,
-                       _on_target_result=lambda allowed, binding: checks.append(allowed))
+                       _budget=budget, _on_target_result=lambda allowed, binding: checks.append(allowed))
         _resume(service, principal.user_id, chat_id, tasks)
         # Resuming may have waited on another approval after the action finished.
         if checks:

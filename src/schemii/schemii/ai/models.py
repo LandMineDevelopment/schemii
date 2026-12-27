@@ -123,7 +123,20 @@ class SchemiiChatListResponse(ApiModel):
     chats: list[SchemiiChat]
 
 
+class AttachedReview(ApiModel):
+    review_id: str = Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    workspace_id: str = Field(pattern=r"^sw_[0-9a-f]{32}$")
+    revision: int = Field(strict=True, ge=1)
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class WorkingSource(ApiModel):
+    connection_id: str = Field(pattern=r"^work_[0-9a-f]{32}$")
+    review: AttachedReview | None = None
+
+
 class SchemiiMessageCreate(ApiModel):
+    working_source: WorkingSource | None = None
     acknowledge_provider_data_policy: bool = Field(default=False, strict=True)
     # The service applies ai.prompt_bytes; HTTP middleware bounds request bodies.
     text: Annotated[str, Field(min_length=1)]
@@ -222,7 +235,7 @@ class SchemiiProposalExecutionCreate(ApiModel):
     expected_chat_revision: Annotated[int, Field(strict=True, ge=1)]
     expected_proposal_revision: Annotated[int, Field(strict=True, ge=1)]
     proposal_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    confirmed: bool
+    confirmed: bool = Field(strict=True)
 
     @model_validator(mode="after")
     def require_confirmation(self) -> "SchemiiProposalExecutionCreate":

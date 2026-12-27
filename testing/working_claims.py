@@ -64,8 +64,8 @@ def seed_legacy(config, writable):
             cursor.execute("""INSERT INTO metadata.auth_roles VALUES ('prior', 'Prior', '["schemii:access"]')""")
             cursor.execute("""
                 INSERT INTO metadata.auth_role_connections
-                    (role_id, connection_id, owner_id, allow_authoring, allow_schema_changes, allow_import)
-                SELECT 'prior', id, owner_id, true, true, true FROM metadata.postgres_connections
+                    (role_id, connection_id, owner_id, allow_authoring, allow_schema_changes, allow_import, allow_ai)
+                SELECT 'prior', id, owner_id, true, true, true, true FROM metadata.postgres_connections
                 WHERE writable_id = %s
             """, (writable,))
             assert cursor.rowcount == 1
@@ -217,10 +217,11 @@ def check_upgrade(api, origin, writable, key, root, author):
             """, (deleted,))
             assert {row["operation_id"] for row in cursor.fetchall()} == operations
             cursor.execute("""
-                SELECT allow_schema_changes, allow_schema_apply, allow_import
+                SELECT allow_schema_changes, allow_schema_apply, allow_import, allow_ai, allow_ai_write
                 FROM metadata.auth_role_connections WHERE role_id = 'prior'
             """)
-            assert cursor.fetchall() == [dict(allow_schema_changes=True, allow_schema_apply=False, allow_import=False)]
+            assert cursor.fetchall() == [dict(allow_schema_changes=True, allow_schema_apply=False, allow_import=False,
+                                              allow_ai=True, allow_ai_write=False)]
 
 
 def check_memory(choice):
@@ -393,11 +394,13 @@ def approved_changes(api, admin, user, actor, case, factory):
     with case("reviewed-apply"):
         # A second role cannot approve the original role's review.
         rights = grant([target], updates=False, changes=True, apply=True)["direct_access"]
+        rights["connections"][0].update(allow_ai=True, allow_ai_write=True)
         role = api(admin, "POST", "/admin/roles", dict(name="Apply", user_ids=[actor], **rights), 201)
         permissions({"migration_review", "migration_apply"})
         work.apply(plan, error=denied)
         plan = work.review(safe)
         work.apply(plan, confirmed=False, error=(403, "working_denied"))
+        work.assistant(target, plan)
         work.apply(plan, "committed", replay=True)
         checkpoint(factory, plan, "committed", True)
         work.rows(target, "parts", ["id", "title", "memo"], [["3", "élan", None], ["9", "old", None]])

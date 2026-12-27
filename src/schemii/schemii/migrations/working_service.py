@@ -48,6 +48,22 @@ def _batch(operation: TargetOperation, body: Batch | None) -> ImportBatch | None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class AssistantApproval:
+    """The exact role and extra checks required by a reviewed assistant action."""
+
+    permissions: TargetPermissions
+    pin: Callable[[object], None]
+    operations = (
+        TargetOperation.AI_READ,
+        TargetOperation.AI_WRITE,
+        TargetOperation.INSPECT_CATALOG,
+        TargetOperation.INSPECT_READABLE,
+        TargetOperation.MIGRATION_REVIEW,
+        TargetOperation.MIGRATION_APPLY,
+    )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _Prepared:
     """Only this request holds the reviewed inputs and the selected role."""
 
@@ -57,6 +73,7 @@ class _Prepared:
     permissions: TargetPermissions
     design: DefinitionDesign
     plan: ImportPlan | RebuildPlan
+    also: tuple[TargetOperation, ...]
 
     def preview(self) -> Preview:
         plan = self.plan
@@ -88,6 +105,7 @@ class _Prepared:
             else self.review.operation,
             expected=binding,
             expected_permissions=self.permissions,
+            also=self.also,
             write_session=workspaces.session,
             **budget_options(self.guard.budget),
         )
@@ -112,6 +130,7 @@ class _Prepared:
                 self.review.operation,
                 expected=binding,
                 expected_permissions=self.permissions,
+                also=self.also,
                 write_session=workspaces.session,
                 write=write,
                 check_access=self._check_workspace,
@@ -144,6 +163,7 @@ class WorkingChanges:
     guard_for: Callable[[str], RevisionGuard]
     reviews: WorkingRepository
     outcomes: WorkingOutcomes
+    approval: AssistantApproval | None = None
 
     def load(self, review_id: UUID) -> WorkingReview:
         self.budget.check()
@@ -172,6 +192,10 @@ class WorkingChanges:
         if state.design_json is not None:
             desired = review_definitions(saved, editor.document).design_fingerprint
         rebuild = operation is TargetOperation.MIGRATION_APPLY
+        approval = self.approval
+        if approval and not rebuild:
+            raise WorkingError("working_denied")
+        also = approval.operations if approval else ()
         if rebuild and desired is None:
             raise WorkingError("working_invalid")
         workspaces = guard.workspaces
@@ -183,6 +207,8 @@ class WorkingChanges:
                 if rebuild
                 else TargetOperation.BULK_IMPORT,
                 expected=binding,
+                also=also,
+                expected_permissions=approval.permissions if approval else None,
                 write_session=workspaces.session,
                 **budget_options(self.budget),
             ) as target,
@@ -230,7 +256,7 @@ class WorkingChanges:
             batch_digest=batch.fingerprint(review_id) if batch is not None else None,
         )
         return _Prepared(
-            review, guard, saved.summary(), target.permissions, editor.document, plan
+            review, guard, saved.summary(), target.permissions, editor.document, plan, also
         )
 
     def review(
@@ -261,6 +287,11 @@ class WorkingChanges:
             raise WorkingError("working_stale")
         return prepared
 
+    def preview_rebuild(self, review: WorkingReview) -> Preview:
+        prepared = self._reproduce(review, None)
+        prepared.confirm()
+        return prepared.preview()
+
     def outcome(
         self, review: WorkingReview, body: ApplyRequest | None = None
     ) -> Result:
@@ -276,16 +307,18 @@ class WorkingChanges:
             if body.digest != review.digest or body.confirmed != review.destructive:
                 raise WorkingError("working_denied")
             batch = _batch(review.operation, body.batch)
-            if (
-                batch is not None
-                and batch.fingerprint(review.id) != review.batch_digest
-            ):
+            if batch is not None and batch.fingerprint(review.id) != review.batch_digest:
                 raise WorkingError("working_stale")
 
             def update(write: WorkingWrite) -> None:
                 # save first resolves a matching receipt, even if the original
                 # workspace revision or physical file has since been retired.
                 self._reproduce(review, batch).run(write)
+
+            def pin(cursor: object) -> None:
+                self.reviews.pin(cursor, review, confirmed=body.confirmed)
+                if self.approval:
+                    self.approval.pin(cursor)
 
             outcome = self.outcomes.save(
                 review.binding,
@@ -296,9 +329,7 @@ class WorkingChanges:
                 workspace_id=review.workspace_id,
                 expected_file=review.file,
                 review_digest=review.digest,
-                pin_review=lambda cursor: self.reviews.pin(
-                    cursor, review, confirmed=body.confirmed
-                ),
+                pin_review=pin,
             )
         # Open a fresh baseline through snapshot-workspaces after DDL. Never
         # rewrite the reviewed workspace or reinterpret an uncertain result.

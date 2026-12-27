@@ -77,6 +77,60 @@ class Reviews:
         assert result["columns"] == columns and not result["hasMore"]
         assert [[cell["value"] for cell in row] for row in result["rows"]] == expected
 
+    def assistant(self, target, plan):
+        """A scripted personal provider can request an exact, separately approved rebuild."""
+        path = "/schemii/workspaces"
+        workspace = self.api(self.user, "POST", path, {"name": "Assistant host"}, 201)
+        path += "/" + workspace["id"]
+        revision = self.api(self.user, "GET", path + "/design")["revision"]
+        modes = {"workspace.catalog": "automatic", "migration.apply": "automatic"}
+        provider = AssistantFixture()
+        with patch.object(self.user.app.state.ai_service, "runtime", provider):
+            body = dict(providerId="openai", modelId="fixture", capabilities=dict(actionModes=modes))
+            chat = self.api(self.user, "POST", path + "/ai/chats", body, 201)
+            path = "/schemii/ai/chats/" + chat["id"]
+            source = dict(connectionId=target["id"])
+            message = dict(expectedChatRevision=chat["revision"], expectedDesignRevision=revision, workingSource=source)
+            self.api(self.user, "POST", path + "/messages", dict(text="Inspect", **message), 202)
+            assert provider.round == 2 and self.api(self.user, "GET", path)["status"] == "idle"
+            source["review"] = {key: plan[key] for key in ("reviewId", "workspaceId", "revision", "digest")}
+            self.api(self.user, "POST", path + "/messages", dict(text="Request rebuild", **message), 202)
+            pending, = (p for p in self.api(self.user, "GET", path + "/proposals")["proposals"] if p["status"] == "pending")
+            assert pending["destructive"] and pending["details"]["args"]["review"] == source["review"]
+            approval = dict(expectedChatRevision=chat["revision"], expectedProposalRevision=pending["revision"],
+                            proposalDigest=pending["digest"], confirmed=True)
+            decision = path + "/proposals/" + pending["id"] + "/executions"
+            self.api(self.user, "POST", decision, dict(approval, proposalDigest="0" * 64), 409)
+            self.api(self.user, "POST", decision, dict(approval, confirmed=False), 422)
+            receipt = self.api(self.user, "POST", decision, approval, 201)
+            assert receipt["status"] == "succeeded" and provider.round == 3
+            assert self.api(self.user, "GET", path)["status"] == "idle"
+
+
+class AssistantFixture:
+    round = 0
+
+    def status(self, owner):
+        return {"providers": [{"id": "openai", "available": True, "models": [{"id": "fixture", "status": "active"}]}]}
+
+    def run(self, owner, turn, provider, model, system, prompt, tools, **options):
+        from schemii.common.ai.pi import PiReply
+
+        catalog, apply = "schemii_working_catalog", "schemii_apply_working_review"
+        self.round += 1
+        offered = {item["name"] for item in tools}
+        assert options["is_authorized"]() and "Assistant host" not in system
+        assert offered == ({catalog, apply} if self.round == 3 else {catalog})
+        if self.round == 2:
+            content = options["messages"][-1]["content"][0]["text"]
+            assert "parts" in content
+            assert "élan" not in content and "reviewId" not in content
+            return PiReply("Done", ())
+        name = catalog if self.round == 1 else apply
+        message = dict(role="assistant", provider=provider, model=model,
+                       content=[dict(type="toolCall", id="request", name=name, arguments={})])
+        return PiReply("", ((name, {}),), message, ("request",))
+
 
 def checkpoint(factory, plan, outcome, approval):
     with factory() as connection, connection.cursor() as cursor:

@@ -286,6 +286,10 @@ def exercise(state, admin, user, timings, fixture, reader, writer):
                     with session() as db, refusal(SnapshotReadError, "snapshot_denied"):
                         db.execute((copied,))
     for op, profile, policy in ((Op.AI_READ, reader, reads), (Op.AI_WRITE, writer, writes)):
+        if working and op is Op.AI_WRITE:
+            with case(op.value, op, policy), raises(ConnectionNotFoundError), use(op, profile):
+                raise AssertionError("Working assistant writes require an approved migration")
+            continue
         with case(op.value, op, policy), use(op, profile) as target:
             assert target.binding.actor_id == actor and target.binding.identity.profile_id == profile["id"]
     analytics.check_calendar(case, session, dialect, visible.fingerprint, fixture.cast_instants)

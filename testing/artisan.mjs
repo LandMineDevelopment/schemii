@@ -176,7 +176,8 @@ async function populated(page, view) {
   await click("Register");
   await click("Create role");
   await page.getByLabel("Role name").fill("Schema designers");
-  const grants = [/^Schemii —/, /^Notes · Working copy/, "App tools"];
+  const notes = /^Notes · Working copy/;
+  const grants = [/^Schemii —/, notes, "App tools"];
   for (const name of grants) await box(name).check();
   await expect(box("Apply schema")).toBeDisabled();
   await box("Review schema").check();
@@ -186,7 +187,7 @@ async function populated(page, view) {
   await expect(locate(".admin-content .account-message")).toContainText("Role saved.");
   await click("Edit role");
   for (const name of [...grants, "Review schema"]) await expect(box(name)).toBeChecked();
-  for (const name of ["Analytics", "AI", "Edit existing rows", "Apply schema", "Import data"])
+  for (const name of ["Analytics", "AI", "Edit existing rows", "Apply schema", "Import data", "AI schema apply"])
     await expect(box(name)).toBeChecked({ checked: false });
   await pair("grants", box("Edit existing rows"), box("Review schema"));
 
@@ -201,6 +202,20 @@ async function populated(page, view) {
   await page.getByRole("group", { name: archive }).getByRole("checkbox", { name: "App tools" }).check();
   await box("Apply schema").check();
   await box("Import data").check();
+  const assistant = box("AI schema apply");
+  const ai = page.getByRole("group", { name: notes }).getByRole("checkbox", { name: "AI", exact: true });
+  await expect(assistant).toBeDisabled();
+  await ai.check();
+  await expect(assistant).not.toBeChecked();
+  for (const width of [390, 1440]) {
+    await page.setViewportSize(viewport(width));
+    await box("Import data").press("Tab");
+    await expect(assistant).toBeFocused();
+    assert.deepEqual(await page.evaluate(inspect, true), [], `${width}: AI schema apply`);
+    await page.keyboard.press("Tab");
+    await expect(button("Delete role")).toBeFocused();
+  }
+  await ai.uncheck();
   await click("Save role");
   await expect(locate(".admin-content .account-message")).toContainText("Role saved.");
 

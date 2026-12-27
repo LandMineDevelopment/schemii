@@ -26,7 +26,7 @@ export function wrappingChoice(caption, select) {
   return { node: label(caption, el('span', { className: 'admin-choice' }, [select, value])), sync };
 }
 export const fileHelp = 'App tools allow direct access to the whole file. To share only a dashboard, enable Schemer viewing and Analytics, select the dashboard and leave App tools and AI off.';
-const fileAvailability = 'On working copies, enable Schemii and App tools first. Review schema allows comparison without writing. Apply schema also requires Review schema and lets users confirm table rebuilds with a verified backup. Import data allows reviewed batches of up to 100 new rows. Each batch commits separately.';
+const fileAvailability = 'On working copies, enable Schemii and App tools first. Review schema allows comparison without writing. Apply schema also requires Review schema and lets users confirm table rebuilds with a verified backup. Import data allows reviewed batches of up to 100 new rows. Each batch commits separately. AI schema apply lets the assistant apply a reviewed rebuild with user confirmation. It requires AI and Apply schema on this grant.';
 const dashboardKey = (owner, id) => JSON.stringify([owner, id]);
 
 function profileGrant(id, source, saved, preselected, onChange, schemii) {
@@ -52,8 +52,10 @@ function profileGrant(id, source, saved, preselected, onChange, schemii) {
     for (const [key, input] of fields) {
       const needsTools = key !== 'allow_analytics' && key !== 'allow_authoring';
       const needsReview = key === 'allow_schema_apply' && !fields.get('allow_schema_changes')?.checked;
-      const needsSchemii = ['allow_schema_changes', 'allow_schema_apply', 'allow_import'].includes(key);
-      input.disabled = !input.checked && ((!available && !saved?.[key]) || needsReview ||
+      const needsAI = key === 'allow_ai_write' && (!fields.get('allow_ai')?.checked ||
+        !fields.get('allow_schema_changes')?.checked || !fields.get('allow_schema_apply')?.checked);
+      const needsSchemii = ['allow_schema_changes', 'allow_schema_apply', 'allow_import', 'allow_ai_write'].includes(key);
+      input.disabled = !input.checked && ((!available && !saved?.[key]) || needsReview || needsAI ||
         (needsSchemii && !schemii.checked) || (needsTools && !fields.get('allow_authoring')?.checked));
     }
     hint.textContent = [
@@ -62,6 +64,8 @@ function profileGrant(id, source, saved, preselected, onChange, schemii) {
         'New write access · Can rebuild tables',
       enabled.input.checked && !saved?.allow_import && fields.get('allow_import')?.checked &&
         'New write access · Can insert rows',
+      enabled.input.checked && !saved?.allow_ai_write && fields.get('allow_ai_write')?.checked &&
+        'New write access · Assistant can apply confirmed rebuilds',
       !available && 'Unavailable · Keep, reduce or remove saved access.',
       saved && !enabled.input.checked && 'Removed on save',
     ].filter(Boolean).join(' · ');
@@ -222,6 +226,9 @@ export function accessEditor(access, { resources, sources, reload, direct }, sel
     for (const grant of connections) {
       const { source, name } = profiles.get(grant.connection_id);
       const schemii = apps.includes('schemii:access');
+      if (grant.allow_ai_write && !(grant.allow_ai && grant.allow_schema_apply)) {
+        throw new Error(`Check AI and Apply schema for “${name}” or clear AI schema apply.`);
+      }
       if (grant.allow_schema_apply && !grant.allow_schema_changes) {
         throw new Error(`Check Review schema for “${name}” or clear Apply schema.`);
       }

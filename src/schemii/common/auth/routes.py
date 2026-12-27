@@ -66,6 +66,7 @@ class ConnectionGrant(Input):
     allow_row_updates: bool = Field(default=False, strict=True)
     allow_analytics: bool = Field(default=False, strict=True)
     allow_ai: bool = Field(default=False, strict=True)
+    allow_ai_write: bool = Field(default=False, strict=True)
     allow_schema_changes: bool = Field(default=False, strict=True)
     allow_schema_apply: bool = Field(default=False, strict=True)
     allow_import: bool = Field(default=False, strict=True)
@@ -341,6 +342,8 @@ def _validate_access_fields(access):
             raise HTTPException(422, 'Working copy permissions require Schemii authoring in the same role')
         if grant.get('allow_schema_apply') and not grant.get('allow_schema_changes'):
             raise HTTPException(422, 'Applying schema changes requires schema review in the same role')
+        if grant.get('allow_ai_write') and not (grant.get('allow_ai') and grant.get('allow_schema_apply')):
+            raise HTTPException(422, 'AI schema apply requires AI and schema apply in the same role')
 
 
 def matches_file_source(model, source):

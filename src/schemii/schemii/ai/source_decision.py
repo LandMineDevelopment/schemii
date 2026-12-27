@@ -10,7 +10,7 @@ from hashlib import sha256
 from typing import Any
 
 from schemii.common.ai.authorization import memory_profiles, profile_query, profile_rows
-from schemii.common.ai.targets import fingerprint
+from schemii.common.ai.targets import assistant_session, fingerprint, needs_working_session
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.operations import (
     TargetBinding,
@@ -70,12 +70,21 @@ def _profiles(connections, actor, ids, *, cursor=None):
     return profile_rows(rows)
 
 
-def _check(connections, actor, profile, grants, operations=(), *, expected=None):
+def _check(connections, actor, profile, grants, operations=(), *, expected=None, cursor=None):
     # Recheck all operations on one role, even when the assistant retained
     # multiple observations of the same profile across different actions.
-    also = tuple(operations)
+    working = needs_working_session("schemii", profile.id)
+    also = (*operations, *CATALOG_OPERATIONS) if working else tuple(operations)
     flags = required_grants("schemii", (TargetOperation.AI_READ, *also))
     grant = next((g for g in grants if all(g.get(flag) is True for flag in flags)), None)
+    if working:
+        session = assistant_session.get()
+        if not session or not grant:
+            raise TargetChangedError()
+        grant = session.connection_access(
+            connections._auth, actor, profile.id, "schemii", required=flags,
+            role_id=grant["role_id"], cursor=cursor,
+        )
     return connections.check_profile_operation(
         actor, "schemii", profile, TargetOperation.AI_READ, also=also,
         grant=grant, expected=expected,
@@ -237,6 +246,6 @@ def check_mutation_sources(
         required = {TargetOperation(key) for key in source.operations} if source else set()
         destination = target if target and profile.id == target.identity.profile_id else None
         binding = _check(connections, actor, profile, rights,
-                         required.union(operations) if destination else required, expected=destination)
+                         required.union(operations) if destination else required, expected=destination, cursor=cursor)
         if source and ApprovedSource.capture(binding, profile.created_at, required) != source:
             raise TargetChangedError()
