@@ -1350,6 +1350,7 @@ class AiService:
     def _dispatch(self, owner, chat, workspace, proposal, body, authorized_action,
                   design, candidate, binding, authorized, sources, required, budget):
         chat_id, proposal_id = chat.id, proposal.id
+        attempt = working.approval_attempt(proposal)
         operation, proposal, action = self.repository.begin_operation(
             owner, chat_id, proposal_id, body.expected_proposal_revision, body.proposal_digest,
             body.expected_chat_revision, proposal.capability, datetime.now(timezone.utc), required_actions=required,
@@ -1379,7 +1380,7 @@ class AiService:
                 resource_kind = "rawConsoleSession"
                 resource_id = summary.get("sessionId") or summary.get("id")
             elif proposal.action_type == "app_action" and action.get("operation") in working.ACTIONS.values():
-                summary = working.dispatch(self, owner, chat, proposal, operation, action, binding, body, budget)
+                summary = working.dispatch(self, owner, chat, proposal, operation, action, binding, body, budget, attempt)
             elif proposal.action_type == "app_action":
                 from .app_actions import execute_action
                 summary = execute_action(self.services, owner, chat.workspace_id, action,
@@ -1459,12 +1460,11 @@ class AiService:
         except Exception as error:
             record_ai_limit(getattr(getattr(self.services, "metadata", None), "limit_events", None), error, self.policy, owner, "schemii_ai", workspace_id=chat.workspace_id)
             try:
-                attached = action.get("operation") in working.ACTIONS.values()
+                failure = working.failure(action, summary, attempt)
                 self.repository.finish_operation(
                     owner, chat_id, operation.id,
-                    status="uncertain" if attached and summary is not None else "failed",
                     error_code=getattr(error, "code", "ai_operation_failed"),
-                    error_message="Check the working-copy operation." if attached else str(error),
+                    **(failure or dict(status="failed", error_message=str(error))),
                 )
             except AiNotFoundError:
                 pass  # Deleted chats have no receipt to update; retain the cause.

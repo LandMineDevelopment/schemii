@@ -50,14 +50,21 @@ export function trackApproval(proposal, response) {
   }
   if (response?.kind !== "app_action" || response.chatId !== proposal.chatId || response.proposalId !== proposal.id) return;
   const { status, resultSummary } = response;
+  const key = prefix(actorId, workspaceId) + reviewId;
+  if (localStorage.getItem(key) !== attempt) return;
+  // A rejection proves only that this proposal did not dispatch. Another
+  // invocation can own the review's receipt, so Check outcome still needs the IDs.
+  if (resultSummary?.approvalStatus != null) {
+    if (status === "failed" && resultSummary.operationId === reviewId
+        && resultSummary.approvalStatus === "not_applied" && Object.keys(resultSummary).length === 2) return "not_applied";
+    return;
+  }
   const committed = status === "succeeded";
   // An app action can fail before dispatch or lose its result after commit.
   // Keep the approval identity until a matching working receipt settles it.
   if (!matchesOutcome(resultSummary, reviewId, true)) return;
   const failed = status === "failed" && outcomes.has(resultSummary.outcome);
   if (!failed && !(committed && resultSummary.outcome === "committed")) return;
-  const key = prefix(actorId, workspaceId) + reviewId;
-  if (localStorage.getItem(key) !== attempt) return;
   localStorage.removeItem(key);
   notify(actorId, workspaceId, committed);
   return status;

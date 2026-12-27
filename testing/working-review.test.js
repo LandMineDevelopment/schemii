@@ -80,11 +80,24 @@ const proposalId = "prop_" + "b".repeat(32);
 const proposal = { chatId, id: proposalId, details: { operation: "working_apply",
   args: { review: { workspaceId: copy.id, reviewId: first } }, reviewContext: { actorId: actor } } };
 
+const action = { chatId, proposalId, kind: "app_action" };
+const rollback = { ...action, status: "failed", resultSummary: { operationId: first, outcome: "rolled_back", refreshBaseline: false } };
+const uncertain = { ...action, status: "uncertain", resultSummary: { operationId: first, outcome: "uncertain", refreshBaseline: false } };
+const rebuilt = { ...action, status: "succeeded", resultSummary: { operationId: first, outcome: "committed", refreshBaseline: true } };
+
 test("status checks bind the exact approval and only a verified rejection releases its own attempt", async t => {
   mockStorage(t);
   trackApproval(proposal, "sending");
   const current = () => pendingReview(actor, copy.id);
   const attempt = current();
+  const proof = { ...action, status: "failed", resultSummary: { operationId: first, approvalStatus: "not_applied" } };
+  const recovery = workingRecovery(proposal, undefined, trackApproval);
+  assert.match(recovery.report([{ ...proof, resultSummary: null }]).message, /^Do not submit again/);
+  assert.match(recovery.report([{ ...proof, chatId: "other" }]).message, /^Do not submit again/);
+  const contradictory = { ...proof, resultSummary: { ...proof.resultSummary, ...rollback.resultSummary } };
+  assert.match(recovery.report([contradictory]).message, /^Do not submit again/);
+  assert.match(recovery.report([proof]).message, /This approval did not start.*Check outcome/);
+  assert.deepEqual(current(), attempt);
   const body = { actorId: actor, workspaceId: copy.id, attempt: attempt.attempt };
   const rejected = { operationId: first, outcome: "uncertain", refreshBaseline: false, approvalStatus: "not_applied" };
   const requests = [];
@@ -114,22 +127,36 @@ test("status checks bind the exact approval and only a verified rejection releas
   assert.equal(current(), undefined);
 });
 
-test("a failed conversation refresh keeps a read-only Retry warning until a matching receipt arrives", t => {
+for (const [scenario, response] of [["lost submission response", undefined], ["HTTP 201 with uncertain outcome", uncertain]]) {
+  test(`${scenario} keeps the same approval through repeated read failures`, t => {
+    mockStorage(t);
+    trackApproval(proposal, "sending");
+    const attempt = pendingReview(actor, copy.id);
+    const recovery = workingRecovery(proposal, response, trackApproval);
+    assert.match(recovery.initial.message, /Do not submit again.*Check outcome/);
+    for (const notice of ["Keep this notice.", null]) {
+      assert.match(recovery.report(null, notice).message, /Do not submit again.*Retry only refreshes.*Keep this notice/);
+      assert.deepEqual(pendingReview(actor, copy.id), attempt);
+    }
+    for (const resultSummary of [undefined, { ...rollback.resultSummary, operationId: second }, uncertain.resultSummary]) {
+      assert.match(recovery.report([{ ...rollback, resultSummary }]).message, /Check outcome/);
+      assert.deepEqual(pendingReview(actor, copy.id), attempt);
+    }
+    assert.match(recovery.report([rollback]).message, /did not complete.*Keep this notice/);
+    assert.equal(pendingReview(actor, copy.id), undefined);
+  });
+}
+
+test("a verified working receipt survives a failed refresh and a stale transcript", t => {
   mockStorage(t);
-  trackApproval(proposal, "sending");
-  let message;
-  const recovery = workingRecovery(proposal, text => { message = text; }, trackApproval);
-  assert.match(recovery.warning, /Do not submit again.*Retry only refreshes/);
-  const operation = { chatId, proposalId, kind: "app_action", status: "failed" };
-  const rollback = { operationId: first, outcome: "rolled_back", refreshBaseline: false };
-  for (const resultSummary of [undefined, { ...rollback, operationId: second }, { ...rollback, outcome: "uncertain" }]) {
-    recovery.report([{ ...operation, resultSummary }]);
-    assert.match(message, /Check outcome/);
-    assert.ok(pendingReview(actor, copy.id)?.attempt);
+  for (const [receipt, expected] of [[rebuilt, /table rebuilt/], [rollback, /did not complete/]]) {
+    trackApproval(proposal, "sending");
+    const recovery = workingRecovery(proposal, receipt, trackApproval);
+    assert.match(recovery.initial.message, expected);
+    assert.doesNotMatch(recovery.report(null).message, /Do not submit|Check outcome/);
+    assert.deepEqual(recovery.report([uncertain]), recovery.initial);
+    assert.equal(pendingReview(actor, copy.id), undefined);
   }
-  recovery.report([{ ...operation, resultSummary: rollback }]);
-  assert.match(message, /did not complete/);
-  assert.equal(pendingReview(actor, copy.id), undefined);
 });
 
 test("resolving the last pending import clears only the recovery warning, including changes from other tabs", async t => {

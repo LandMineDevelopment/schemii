@@ -62,37 +62,38 @@ export function workingReview(details, add, wrapper) {
   wrapper.append(warning);
 }
 
-function uncertain(reviewId) {
-  return `Do not submit again. Open the saved diagram and choose Check outcome for ${reviewId}.`;
-}
-
-// Keep the interrupted approval separate from the replaceable transcript.
-// Retry only reads the conversation. A missing receipt still needs Check outcome.
-export function workingRecovery(proposal, notice, track) {
+// A returned operation can be just as inconclusive as a lost response.
+// Retry only reads the conversation. Never infer a result from a stale timeline.
+export function workingRecovery(proposal, operation, track) {
   if (proposal?.details?.operation !== "working_apply") return;
   const { reviewId } = proposal.details.args.review;
+  const unknown = `Do not submit again. Open the saved diagram and choose Check outcome for ${reviewId}.`;
+  let confirmed;
+
+  function inspect(receipt) {
+    let status;
+    try { status = track(proposal, receipt); }
+    catch { return { message: `Do not submit again. Enable storage and check the outcome for ${reviewId}.`, tone: "error" }; }
+    if (status === "not_applied") return { message: `This approval did not start the rebuild. ${unknown}`, tone: "error" };
+    if (status === "succeeded") {
+      confirmed = { message: "Working table rebuilt. Inspect the updated copy to save a separate diagram." };
+    } else if (status === "failed") {
+      confirmed = { message: "The rebuild did not complete. Check access and review the working copy again.", tone: "error" };
+    }
+    return confirmed ?? { message: unknown, tone: "error" };
+  }
+
+  const initial = inspect(operation);
+  let retained;
   return {
-    warning: `${uncertain(reviewId)} Retry only refreshes the conversation.`,
-    report(operations) {
-      reportWorking(proposal, operations.find(item => item.proposalId === proposal.id), notice, track);
+    initial,
+    report(operations, newerNotice) {
+      // Preserve a notice posted by another action while the read was in flight.
+      if (newerNotice) retained = newerNotice;
+      const result = operations
+        ? confirmed ?? inspect(operations.find(item => item.proposalId === proposal.id))
+        : { message: `${(confirmed ?? initial).message} Retry only refreshes the conversation.`, tone: "error" };
+      return retained ? { ...result, message: `${result.message} ${retained}` } : result;
     },
   };
-}
-
-export function reportWorking(proposal, operation, notice, track) {
-  if (proposal?.details?.operation !== "working_apply") return;
-  const { review } = proposal.details.args;
-  let status;
-  try { status = track(proposal, operation); }
-  catch {
-    notice(`Do not submit again. Enable storage and check the outcome for ${review.reviewId}.`, "error");
-    return;
-  }
-  if (status === "succeeded") {
-    notice("Working table rebuilt. Inspect the updated copy to save a separate diagram.");
-  } else if (status === "failed") {
-    notice("The rebuild did not complete. Check access and review the working copy again.", "error");
-  } else {
-    notice(uncertain(review.reviewId), "error");
-  }
 }

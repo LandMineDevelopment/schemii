@@ -28,6 +28,14 @@ class ReservationBusy(Exception):
     """A different claim blocked this write and its rejection is durable."""
 
 
+@dataclass(slots=True)
+class WorkingAttempt:
+    """One approval starts outside the writer. Only a fresh claim can restore that proof."""
+
+    operation_id: UUID
+    unreserved: bool = True
+
+
 def _digest(value: object) -> bool:
     return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
@@ -141,7 +149,13 @@ class WorkingClaim:
     def reserved(self) -> bool:
         return self._file is not None
 
-    def close(self) -> None:
+    def close(self, attempt: WorkingAttempt | None = None) -> None:
+        # A missing reservation acknowledgement can hide a metadata commit.
+        # Only the initial phase proves we never even attempted the INSERT.
+        if attempt is not None:
+            attempt.unreserved = (
+                self._phase == "new" and self._receipt.operation_id == attempt.operation_id
+            )
         self._phase = "closed"
 
     def reserve(

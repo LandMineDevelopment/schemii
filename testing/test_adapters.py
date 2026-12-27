@@ -451,24 +451,23 @@ def exercise(state, admin, user, timings, fixture, reader, writer):
         api(user, "POST", probe, status=401)
 
 
-def reopen_managed(api, env, root, files):
-    with working_claims.application(ORIGIN, env) as (admin, _, _):
-        api(admin, "POST", "/auth/login", root)
-        analytics.reopen_files(api, admin, ORIGIN, files)
-
-
-def check_managed(timings):
+def check_managed(api, origin, timings):
     with working_claims.claim_settings() as (env, root, _):
-        with working_claims.stage(timings, "registration"), working_claims.application(ORIGIN, env) as (admin, _, _):
+        with working_claims.stage(timings, "registration"), working_claims.application(origin, env) as (admin, _, _):
             inputs.setup_admin(api, admin, root)
             files = inputs.persistent_files(api, admin)
             assert files
-        working_claims.restart(timings, reopen_managed, api, env, root, files)
+        working_claims.restart(timings, working_claims.reopen_managed, api, origin, env, root, files)
 
 
 if __name__ == "__main__":
-    suites = {(): "adapters", ("--managed",): "managed-files", ("--recovery",): "working-recovery"}
-    suite = suites.get(tuple(sys.argv[1:]))
+    suites = {
+        (): ("adapters", None),
+        ("--managed",): ("managed-files", check_managed),
+        ("--recovery",): ("working-recovery", working_claims.check_recovery),
+        ("--assistant",): ("working-assistant", working_claims.check_assistant),
+    }
+    suite, check = suites.get(tuple(sys.argv[1:]), (None, None))
     report = dict(suite=suite, status="failed", timings_ms={})
     try:
         if not __debug__ or not suite:
@@ -477,10 +476,8 @@ if __name__ == "__main__":
                           SCHEMII_AUTH_ENABLED="1", SCHEMII_TRUSTED_ORIGINS=ORIGIN,
                           SCHEMII_SETUP_TOKEN=token_urlsafe(), SCHEMII_TARGET_EGRESS_MODE="internal-only",
                           SCHEMII_ALLOWED_TARGET_HOSTS="127.0.0.1,demo-postgres")
-        if suite == "managed-files":
-            check_managed(report["timings_ms"])
-        elif suite == "working-recovery":
-            working_claims.check_recovery(api, ORIGIN, report["timings_ms"])
+        if check is not None:
+            check(api, ORIGIN, report["timings_ms"])
         else:
             from schemii.main import app
 

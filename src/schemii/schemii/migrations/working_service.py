@@ -24,6 +24,7 @@ from schemii.common.connections.operations import TargetPermissions
 from schemii.schemii.console.working_service import WorkingOutcomes
 from schemii.schemii.designs.delivery import RevisionGuard
 from schemii.schemii.designs.service import review_definitions
+from schemii.schemii.working_claims import WorkingAttempt
 from schemii.schemii.workspaces.snapshot_models import SnapshotWorkspaceSummary
 from schemii.schemii.workspaces.store import (
     WorkspaceConflictError,
@@ -293,7 +294,11 @@ class WorkingChanges:
         return prepared.preview()
 
     def outcome(
-        self, review: WorkingReview, body: ApplyRequest | None = None
+        self,
+        review: WorkingReview,
+        body: ApplyRequest | None = None,
+        *,
+        attempt: WorkingAttempt | None = None,
     ) -> Result:
         if body is None:
             outcome = self.outcomes.status(
@@ -330,6 +335,7 @@ class WorkingChanges:
                 expected_file=review.file,
                 review_digest=review.digest,
                 pin_review=pin,
+                attempt=attempt,
             )
         # Open a fresh baseline through snapshot-workspaces after DDL. Never
         # rewrite the reviewed workspace or reinterpret an uncertain result.

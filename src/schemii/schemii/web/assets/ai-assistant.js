@@ -1,5 +1,5 @@
 import { trackApproval } from "./working-changes.js";
-import { bindWorkingAssistant, reportWorking, workingRecovery, workingReview } from "./ai-working.js";
+import { bindWorkingAssistant, workingRecovery, workingReview } from "./ai-working.js";
 import { populateScopedReasoningOptions, reasoningForSelection } from "#common/ai-reasoning.js";
 import { designExportReceipt, workspaceReceiptUrl } from "./ai-app-receipts.js";
 import { MAX_LINKED_SQL_LENGTH } from "./workspace-navigation.js";
@@ -1069,23 +1069,28 @@ function showRefreshFailure(message, onRetry = openAssistant) {
   updateContextControls();
 }
 
-async function refreshAfterDecision(chatId, recovery) {
+async function refreshAfterDecision(chatId, { recovery, error } = {}) {
   if (chat?.id !== chatId) return;
+  if (recovery && !loadFailed) setNotice(recovery.initial.message, recovery.initial.tone);
+  else if (error) setNotice(error.message || "Check the current action status.", "error");
   // Only a fresh transcript can offer another decision.
   for (const control of elements.messages.querySelectorAll(".ai-proposal footer, [data-review-batch]")) control.remove();
+  const previous = elements.notice.firstChild;
   const operations = await refresh().catch(() => null);
   if (chat?.id !== chatId) return;
+  const unchanged = previous === elements.notice.firstChild;
+  const result = recovery?.report(operations, unchanged ? null : elements.notice.textContent);
   if (!operations) {
-    const warning = recovery?.warning ?? "Couldn’t check the result. Retry to refresh the conversation.";
-    return showRefreshFailure(warning, () => refreshAfterDecision(chatId, recovery));
+    const warning = result?.message ?? "Couldn’t refresh the conversation.";
+    return showRefreshFailure(warning, () => refreshAfterDecision(chatId, { recovery }));
   }
+  if (result) setNotice(result.message, result.tone);
+  else if (unchanged && (loadFailed || (error && approvalState() === "executing"))) setNotice("");
   if (loadFailed) {
     loadFailed = false;
-    setNotice("");
     updateContextControls();
     elements.input.focus({ preventScroll: true });
   }
-  recovery?.report(operations);
 }
 
 function showError(error) {
@@ -1456,16 +1461,15 @@ elements.proposalConfirm?.addEventListener("click", async () => {
     try { trackApproval(proposal, "sending"); }
     catch (error) { closeProposalReview(); return setNotice(error.message || "Enable browser storage before approving.", "error"); }
     const operation = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/proposals/${proposal.id}/executions`, { method: "POST", body: { expectedChatRevision: proposal.expectedChatRevision, expectedProposalRevision: proposal.revision, proposalDigest: proposal.digest, confirmed: true } });
-    reportWorking(proposal, operation, setNotice, trackApproval);
     if (!link || proposal === pendingProposal) {
       closeProposalReview();
       if (link) openConsole(link, operation, proposal);
     }
-    await refreshAfterDecision(chatId);
-    if (chat?.id === chatId && !loadFailed && operation.kind === "data_read") await showQueryResult(operation.id);
+    await refreshAfterDecision(chatId, { recovery: workingRecovery(proposal, operation, trackApproval) });
+    if (chat?.id === chatId && !loadFailed && operation?.kind === "data_read") await showQueryResult(operation.id);
   } catch (error) {
     if (!link || proposal === pendingProposal) closeProposalReview();
-    await reconcileDecision(chatId, error, workingRecovery(proposal, setNotice, trackApproval));
+    await refreshAfterDecision(chatId, { error, recovery: workingRecovery(proposal, undefined, trackApproval) });
   }
 });
 
@@ -1501,13 +1505,6 @@ elements.historyList?.addEventListener("click", async event => {
 
 const decisionSelector = "[data-apply], [data-dismiss], [data-review-batch]";
 
-async function reconcileDecision(chatId, error, recovery) {
-  if (chat?.id !== chatId) return;
-  setNotice(recovery?.warning || error.message || "Check the current action status.", "error");
-  await refreshAfterDecision(chatId, recovery);
-  if (!recovery && chat?.id === chatId && !loadFailed && approvalState() === "executing") setNotice("");
-}
-
 async function handleProposalAction(button) {
   if (!chat || loadFailed || button.disabled || button.isConnected === false || approvalState() === "executing") return;
   const chatId = chat.id;
@@ -1541,7 +1538,7 @@ async function handleProposalAction(button) {
     }
     await refreshAfterDecision(chatId);
   } catch (error) {
-    await reconcileDecision(chatId, error);
+    await refreshAfterDecision(chatId, { error });
   } finally {
     for (const control of controls) control.disabled = false;
   }
@@ -1560,7 +1557,7 @@ elements.body?.addEventListener("click", async event => {
       if (chat?.id === chatId && result.resumed) setNotice("");
       await refreshAfterDecision(chatId);
       if (chat?.id === chatId && !loadFailed && !result.resumed && chat.status === "waiting_approval") setNotice("The answer has not resumed. Check its current status and try again.");
-    } catch (error) { await reconcileDecision(chatId, error); }
+    } catch (error) { await refreshAfterDecision(chatId, { error }); }
     return;
   }
   const operationCard = event.target.closest("[data-operation-id]");

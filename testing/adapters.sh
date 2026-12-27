@@ -3,8 +3,8 @@
 adapter_seconds=27
 legacy_setup=
 if [[ $# != 1 ]]; then
-  [[ $# == 2 && $1 == --test-adapters && (${2-} == --managed || ${2-} == --recovery) ]] ||
-    fail "only --test-adapters accepts one optional flag, --managed or --recovery"
+  [[ $# == 2 && $1 == --test-adapters && (${2-} == --managed || ${2-} == --recovery || ${2-} == --assistant) ]] ||
+    fail "only --test-adapters accepts one optional flag, --managed, --recovery or --assistant"
   if [[ $2 == --recovery ]]; then
     legacy_setup='CREATE DATABASE legacy OWNER metadata_login;'
   fi

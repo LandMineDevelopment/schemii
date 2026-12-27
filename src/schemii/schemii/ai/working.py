@@ -24,6 +24,7 @@ from schemii.schemii.migrations.working_models import (
 )
 from schemii.schemii.migrations.working_repository import WorkingRepository
 from schemii.schemii.migrations.working_service import AssistantApproval, WorkingChanges
+from schemii.schemii.working_claims import WorkingAttempt
 from schemii.schemii.workspaces.snapshot_service import SnapshotWorkspaceService
 
 from .action_policy import action_modes
@@ -145,6 +146,30 @@ def validate_calls(calls, offered):
         )
 
 
+def approval_attempt(proposal):
+    if proposal.action_type == "app_action" and proposal.details.get("operation") == "working_apply":
+        return WorkingAttempt(UUID(proposal.details["args"]["review"]["reviewId"]))
+
+
+def _rejection(review_id):
+    return dict(operationId=str(review_id), approvalStatus="not_applied")
+
+
+def failure(action, summary, attempt):
+    if action.get("operation") not in ACTIONS.values():
+        return None
+    if attempt and attempt.unreserved and summary is None:
+        return dict(
+            status="failed",
+            result_summary=_rejection(attempt.operation_id),
+            error_message="This approval did not start a rebuild.",
+        )
+    return dict(
+        status="uncertain" if attempt or summary is not None else "failed",
+        error_message="Check the working-copy operation.",
+    )
+
+
 def _decision(row, review):
     if not row:
         return None
@@ -169,10 +194,13 @@ def _decision(row, review):
             return "not_applied"
         if row["status"] == "pending":
             return "not_applied" if row["expired"] else "pending"
-    # An exception after an ambiguous dispatch is not proof of rejection.
+    if row["status"] != "failed" or row["operation_status"] != "failed":
+        return None
+    if row["result_summary"] == _rejection(review.id):
+        return "not_applied"
+    # Preserve decisions for older failures recorded without reservation evidence.
     if (
-        row["status"] == row["operation_status"] == "failed"
-        and row["result_summary"] is None
+        row["result_summary"] is None
         and row["error_code"] in {
             "working_denied", "working_stale", "working_invalid", "working_limit",
             "working_backup_required", "working_busy", "ai_request_cancelled",
@@ -383,7 +411,7 @@ def _pin(cursor, owner, chat, proposal, operation):
     _check_stop()
 
 
-def dispatch(service, owner, chat, proposal, operation, action, binding, body, budget):
+def dispatch(service, owner, chat, proposal, operation, action, binding, body, budget, attempt):
     if proposal.details != action or binding.actor_id != owner:
         raise _denied()
     source = WorkingSource.model_validate(action["args"])
@@ -400,6 +428,9 @@ def dispatch(service, owner, chat, proposal, operation, action, binding, body, b
         }
     if (
         action["operation"] != "working_apply"
+        or attempt is None
+        or source.review is None
+        or str(attempt.operation_id) != source.review.review_id
         or budget is None
         or type(body) is not SchemiiProposalExecutionCreate
         or body.confirmed is not True
@@ -415,9 +446,13 @@ def dispatch(service, owner, chat, proposal, operation, action, binding, body, b
         pin=lambda cursor: _pin(cursor, owner, chat, proposal, operation),
     )
     with _errors():
+        # Handing off to the writer ends our proof of non-submission. The claim
+        # can restore it only if the operation stopped before reservation.
+        attempt.unreserved = False
         result = changes.outcome(
             review,
             ApplyRequest(actorId=owner, digest=source.review.digest, confirmed=True),
+            attempt=attempt,
         )
     return result.model_dump(mode="json", by_alias=True)
 

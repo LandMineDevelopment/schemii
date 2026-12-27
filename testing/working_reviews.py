@@ -1,12 +1,14 @@
 """Working-copy requests, overlapping saves and approval evidence."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Event
 from unittest.mock import patch
 
 COPIES = "/schemii/working-copies/"
 DIAGRAMS = "/schemii/snapshot-workspaces"
 REVIEWS = "/schemii/working-reviews/"
+REGISTRY = "/admin/schemii-working-copies"
 
 
 def batch(*rows):
@@ -77,46 +79,108 @@ class Reviews:
         assert result["columns"] == columns and not result["hasMore"]
         assert [[cell["value"] for cell in row] for row in result["rows"]] == expected
 
+    def permissions(self, target, expected):
+        choices = self.api(self.user, "GET", "/connections/discovery?product=schemii")["connections"]
+        selected, = (p for p in choices if p["profile"]["id"] == target["id"])
+        writes = {"update_row", "migration_review", "migration_apply", "bulk_import", "ai_write"}
+        assert selected["available"] and writes.intersection(selected["actions"]) == expected
+        assert selected["canReview"] == ("migration_review" in expected)
+
+    def apply_role(self, admin, target, *, assistant=False):
+        rights = grant([target], updates=False, changes=True, apply=True)["direct_access"]
+        if assistant:
+            rights["connections"][0].update(allow_ai=True, allow_ai_write=True)
+        role = dict(name="Apply", user_ids=[self.actor], **rights)
+        return self.api(admin, "POST", "/admin/roles", role, 201)
+
+    def revoke_role(self, admin, role, target):
+        self.api(admin, "DELETE", "/admin/roles/" + role["id"], status=204)
+        self.api(admin, "PATCH", "/admin/accounts/" + self.actor, grant([target], updates=False, imports=True))
+
+    def verify_rebuild(self, factory, target, saved, plan):
+        checkpoint(factory, plan, "committed", True)
+        self.rows(target, "parts", ["id", "title", "memo"], [["3", "élan", None], ["9", "old", None]])
+        fresh = self.opened(target)
+        assert fresh["id"] != saved["id"] and fresh["fingerprint"] != saved["fingerprint"]
+        return fresh
+
     def assistant(self, target, plan):
         """A scripted personal provider can request an exact, separately approved rebuild."""
         path = "/schemii/workspaces"
         workspace = self.api(self.user, "POST", path, {"name": "Assistant host"}, 201)
         path += "/" + workspace["id"]
+        chats = path + "/ai/chats"
         revision = self.api(self.user, "GET", path + "/design")["revision"]
         modes = {"workspace.catalog": "automatic", "migration.apply": "automatic"}
         provider = AssistantFixture()
         with patch.object(self.user.app.state.ai_service, "runtime", provider):
             body = dict(providerId="openai", modelId="fixture", capabilities=dict(actionModes=modes))
-            chat = self.api(self.user, "POST", path + "/ai/chats", body, 201)
+            chat = self.api(self.user, "POST", chats, body, 201)
             path = "/schemii/ai/chats/" + chat["id"]
             source = dict(connectionId=target["id"])
             message = dict(expectedChatRevision=chat["revision"], expectedDesignRevision=revision, workingSource=source)
             self.api(self.user, "POST", path + "/messages", dict(text="Inspect", **message), 202)
             assert provider.round == 2 and self.api(self.user, "GET", path)["status"] == "idle"
             source["review"] = {key: plan[key] for key in ("reviewId", "workspaceId", "revision", "digest")}
-            self.api(self.user, "POST", path + "/messages", dict(text="Request rebuild", **message), 202)
-            pending, = (p for p in self.api(self.user, "GET", path + "/proposals")["proposals"] if p["status"] == "pending")
-            assert pending["destructive"] and pending["details"]["args"]["review"] == source["review"]
-            approval = dict(expectedChatRevision=chat["revision"], expectedProposalRevision=pending["revision"],
-                            proposalDigest=pending["digest"], confirmed=True)
-            decision = path + "/proposals/" + pending["id"] + "/executions"
+            status = REVIEWS + plan["reviewId"] + "/status"
+            unresolved = dict(operationId=plan["reviewId"], outcome="uncertain", refreshBaseline=False)
+            other = self.api(self.user, "POST", chats, body, 201)
+            self.conflicted_approval(other, message, status, unresolved)
+            assert provider.round == 3
+
+            decision, approval, lookup = self.request_rebuild(chat, message)
             self.api(self.user, "POST", decision, dict(approval, proposalDigest="0" * 64), 409)
             self.api(self.user, "POST", decision, dict(approval, confirmed=False), 422)
             # Rejected confirmation left the proposal pending. Status cannot submit it.
-            status = REVIEWS + plan["reviewId"] + "/status"
-            attempt = dict(chatId=chat["id"], proposalId=pending["id"], workspaceId=plan["workspaceId"])
-            lookup = dict(**self.who, approval=attempt)
-            unresolved = dict(operationId=plan["reviewId"], outcome="uncertain", refreshBaseline=False)
-            assert self.api(self.user, "POST", status, lookup) == dict(unresolved, approvalStatus="pending")
-            wrong = dict(attempt, proposalId="prop_" + "0" * 32)
-            assert self.api(self.user, "POST", status, dict(**self.who, approval=wrong)) == unresolved
+            self.check_approval(status, lookup, unresolved, "pending")
             receipt = self.api(self.user, "POST", decision, approval, 201)
-            assert receipt["status"] == "succeeded" and provider.round == 3
+            assert receipt["status"] == "succeeded" and provider.round == 4
             assert self.api(self.user, "POST", status, lookup) == dict(
                 operationId=plan["reviewId"], outcome="committed", refreshBaseline=True)
             page = self.api(self.user, "GET", path + "/activity?view=snapshot")
             assert page["status"] == "idle" and any("rebuild committed" in r["text"] for r in page["responses"])
             return path
+
+    def request_rebuild(self, chat, message):
+        path = "/schemii/ai/chats/" + chat["id"]
+        request = dict(message, expectedChatRevision=chat["revision"], text="Request rebuild")
+        self.api(self.user, "POST", path + "/messages", request, 202)
+        proposals = self.api(self.user, "GET", path + "/proposals")["proposals"]
+        pending, = (p for p in proposals if p["status"] == "pending")
+        review = request["workingSource"]["review"]
+        assert pending["destructive"] and pending["details"]["args"]["review"] == review
+        approval = dict(expectedChatRevision=chat["revision"], expectedProposalRevision=pending["revision"],
+                        proposalDigest=pending["digest"], confirmed=True)
+        decision = path + "/proposals/" + pending["id"] + "/executions"
+        attempt = dict(chatId=chat["id"], proposalId=pending["id"], workspaceId=review["workspaceId"])
+        return decision, approval, dict(**self.who, approval=attempt)
+
+    def conflicted_approval(self, chat, message, status, unresolved):
+        decision, approval, lookup = self.request_rebuild(chat, message)
+        review = message["workingSource"]["review"]
+        store = self.user.app.state.services.workspaces
+        read = store.get_snapshot_design
+
+        def changed(owner_id, workspace_id, **options):
+            state = read(owner_id, workspace_id, **options)
+            if owner_id != self.actor or workspace_id != review["workspaceId"]:
+                return state
+            # Only this approval sees another tab's newer revision.
+            assert state.workspace.revision == review["revision"]
+            newer = replace(state.workspace, revision=review["revision"] + 1)
+            return replace(state, workspace=newer)
+
+        with patch.object(store, "get_snapshot_design", changed):
+            result = self.api(self.user, "POST", decision, approval, 409)
+        assert result["error"]["code"] == "workspace_conflict"
+        assert result["error"]["details"]["currentRevision"] == review["revision"] + 1
+        self.check_approval(status, lookup, unresolved, "not_applied")
+        assert self.api(self.user, "POST", status, self.who) == unresolved
+
+    def check_approval(self, status, lookup, unresolved, expected):
+        assert self.api(self.user, "POST", status, lookup) == dict(unresolved, approvalStatus=expected)
+        wrong = dict(lookup["approval"], proposalId="prop_" + "0" * 32)
+        assert self.api(self.user, "POST", status, dict(**self.who, approval=wrong)) == unresolved
 
     def revoked_attachment(self, path, plan):
         page = self.api(self.user, "GET", path + "/activity?view=snapshot")
@@ -140,7 +204,7 @@ class AssistantFixture:
         self.round += 1
         offered = {item["name"] for item in tools}
         assert options["is_authorized"]() and "Assistant host" not in system
-        assert offered == ({catalog, apply} if self.round == 3 else {catalog})
+        assert offered == ({catalog, apply} if self.round in (3, 4) else {catalog})
         if self.round == 2:
             content = options["messages"][-1]["content"][0]["text"]
             assert "parts" in content
@@ -198,3 +262,19 @@ def overlapping_save(editor, before, saved):
     changed = dict(saved, operationId=other["operationId"])
     error = editor.api(editor.user, "POST", editor.path + "/save", changed, 409)["error"]
     assert error["code"] == "working_stale"
+
+
+def grant(profiles, *, updates=True, changes=False, apply=False, imports=False):
+    connections = [dict(owner_id=p["ownerId"], connection_id=p["id"],
+                        allow_authoring=True, allow_row_updates=updates,
+                        allow_schema_changes=changes, allow_schema_apply=apply, allow_import=imports) for p in profiles]
+    return dict(direct_access=dict(capabilities=["schemii:access"], connections=connections))
+
+
+def register(api, admin, writable):
+    return api(admin, "POST", REGISTRY, dict(writableId=writable), 201)
+
+
+def resources(api, admin):
+    choices = api(admin, "GET", REGISTRY + "/available")["workingCopies"]
+    return {p["label"]: p["writableId"] for p in choices}
