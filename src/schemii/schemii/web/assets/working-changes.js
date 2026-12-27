@@ -1,5 +1,5 @@
 import { element, replace } from "#common/dom.js";
-import { canAttachWorking, askWorking, approvalStatus } from "./ai-working.js";
+import { canAttachWorking, askWorking } from "./ai-working.js";
 import { workingReviewApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { importEditor, importPreview } from "./working-import.js";
@@ -51,16 +51,15 @@ export function trackApproval(proposal, response) {
   if (response?.kind !== "app_action" || response.chatId !== proposal.chatId || response.proposalId !== proposal.id) return;
   const { status, resultSummary } = response;
   const committed = status === "succeeded";
-  if (resultSummary && (!matchesOutcome(resultSummary, reviewId, true)
-      || (resultSummary.outcome === "committed") !== committed
-      || (status === "failed" && !outcomes.has(resultSummary.outcome)))) return;
+  // An app action can fail before dispatch or lose its result after commit.
+  // Keep the approval identity until a matching working receipt settles it.
+  if (!matchesOutcome(resultSummary, reviewId, true)) return;
+  const failed = status === "failed" && outcomes.has(resultSummary.outcome);
+  if (!failed && !(committed && resultSummary.outcome === "committed")) return;
   const key = prefix(actorId, workspaceId) + reviewId;
   if (localStorage.getItem(key) !== attempt) return;
-  if (["running", "uncertain"].includes(status)) rememberReview(actorId, workspaceId, reviewId, rebuild);
-  else if (["succeeded", "failed", "cancelled"].includes(status)) {
-    localStorage.removeItem(key);
-    notify(actorId, workspaceId, committed);
-  } else return;
+  localStorage.removeItem(key);
+  notify(actorId, workspaceId, committed);
   return status;
 }
 
@@ -161,30 +160,34 @@ function matchesOutcome(result, reviewId, schema) {
 
 // Reconcile only the requested ID. A separate tab can still have its own
 // outstanding change on this diagram, even after a definitive response.
-export function receiveWorkingOutcome(session, { operation, reviewId, attempt }, result, applyError, approval) {
+export function receiveWorkingOutcome(session, { operation, reviewId, attempt }, result, applyError) {
   const schema = operation === rebuild;
   const verified = matchesOutcome(result, reviewId, schema);
   const committed = verified && result.outcome === "committed";
   const success = schema ? "Table rebuilt. Inspect the updated copy to save a separate diagram. Your original diagram is preserved."
     : "Rows inserted. This batch committed.";
   let message = committed ? success : (verified && outcomes.get(result.outcome)) || refusal(applyError);
-  let warning = "";
-  if (message || (attempt && verified && result.outcome === "uncertain" && approval?.refused)) {
+  let warning = "", guidance;
+  const decision = schema && attempt && verified && result.outcome === "uncertain" && result.approvalStatus;
+  if (message || decision) {
     const { actorId, view } = session.state;
     const key = prefix(actorId, view.workspace.id) + reviewId;
     try {
-      // Dismissing an older proposal must not clear a newer attempt for this review.
-      if (!message && localStorage.getItem(key) === attempt) message = approval.refused;
-      if (message) localStorage.removeItem(key);
+      // Another tab may have started a new attempt for the same review.
+      if (localStorage.getItem(key) === (attempt ?? operation)) {
+        if (decision === "not_applied") message = "The rebuild did not run. Review the working copy again.";
+        if (decision === "pending") guidance = "Approval is still pending. Do not submit again. Dismiss it in the conversation, then check again.";
+        if (message) localStorage.removeItem(key);
+      }
     } catch { warning = "Could not dismiss the saved operation ID."; }
   }
   if (committed && schema) {
     session.invalidateRead("changed", rebuiltNotice);
   } else if (!message && schema && session.state.review) {
     // The prior design comparison can no longer promise an unchanged table.
-    session.invalidateRead(null);
+    session.invalidateRead(null, session.state.notice);
   } else session.refreshReviews();
-  return { committed, message, warning };
+  return { committed, message, warning, guidance };
 }
 
 function reviewFailure(error) {
@@ -400,16 +403,16 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
       cancel.disabled = applying;
       const receipt = element("code", { text: reviewId });
       show(payload ? "Applying reviewed change…" : "Checking outcome…", ["Operation ID", receipt]);
-      function outcome({ result, error, approval }) {
+      function outcome({ result, error }) {
         applying = cancel.disabled = false;
         finished = true;
-        const { committed, message, warning } = receiveWorkingOutcome(
-          session, { operation, reviewId, attempt }, result, payload && error, approval,
+        const { committed, message, warning, guidance } = receiveWorkingOutcome(
+          session, { operation, reviewId, attempt }, result, payload && error,
         );
         const denied = [401, 403, 404, 410].includes(error?.status);
         cancel.textContent = "Close";
         show(message ? (committed ? "Change committed" : "Change not applied") : "Check the outcome",
-          [element("p", { text: message || approval?.guidance || (denied ? "Access denied. " : "") + unknown }),
+          [element("p", { text: message || guidance || (denied ? "Access denied. " : "") + unknown }),
             "Operation ID", receipt],
           !message && button("Check outcome", () => resolve(reviewId), "primary"),
           committed && schema && session.state.live && button("Inspect new baseline", () => {
@@ -420,12 +423,8 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
       }
       run(async signal => {
         if (payload) return { result: await workingReviewApi.apply(reviewId, payload, signal) };
-        const result = await workingReviewApi.status(reviewId, actorId, signal);
-        if (attempt && matchesOutcome(result, reviewId, schema) && result.outcome === "uncertain") {
-          const approval = await approvalStatus(attempt, signal, actorId, workspace.id, reviewId);
-          return { result, approval };
-        }
-        return { result };
+        const query = { actorId, workspaceId: workspace.id, attempt };
+        return { result: await workingReviewApi.status(reviewId, query, signal) };
       }, outcome, error => outcome({ error }));
     }
 

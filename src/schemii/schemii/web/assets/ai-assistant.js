@@ -1,5 +1,5 @@
 import { trackApproval } from "./working-changes.js";
-import { bindWorkingAssistant, reportWorking, workingReview } from "./ai-working.js";
+import { bindWorkingAssistant, reportWorking, workingRecovery, workingReview } from "./ai-working.js";
 import { populateScopedReasoningOptions, reasoningForSelection } from "#common/ai-reasoning.js";
 import { designExportReceipt, workspaceReceiptUrl } from "./ai-app-receipts.js";
 import { MAX_LINKED_SQL_LENGTH } from "./workspace-navigation.js";
@@ -1051,6 +1051,7 @@ async function refresh({ snapshot = true } = {}) {
     if (follow) elements.body.scrollTop = elements.body.scrollHeight;
     if (needsProgress()) scheduleProgressPoll(chat.status === "working" && snapshot && !streamingResponse);
     else if (!snapshot && chat.status === "failed") await refreshProviderStatus();
+    return page.operations ?? [];
   } catch (error) {
     if (!controller.signal.aborted) throw error;
   } finally {
@@ -1062,28 +1063,29 @@ function showRefreshFailure(message, onRetry = openAssistant) {
   loadFailed = true;
   globalThis.clearInterval(elapsedTimer); elapsedTimer = null;
   setNotice(message, "error");
-  const retry = document.createElement("button");
-  retry.className = "ui-button"; retry.type = "button"; retry.textContent = "Retry";
+  const retry = element("button", { className: "ui-button", type: "button", text: "Retry" });
   retry.onclick = () => { retry.disabled = true; return onRetry(); };
   elements.notice.append(retry);
   updateContextControls();
 }
 
-async function refreshAfterDecision(chatId) {
+async function refreshAfterDecision(chatId, recovery) {
   if (chat?.id !== chatId) return;
-  // The server accepted the decision. Only a fresh transcript can offer another one.
+  // Only a fresh transcript can offer another decision.
   for (const control of elements.messages.querySelectorAll(".ai-proposal footer, [data-review-batch]")) control.remove();
-  try {
-    await refresh();
-    if (chat?.id === chatId && loadFailed) {
-      loadFailed = false;
-      setNotice("");
-      updateContextControls();
-      elements.input.focus({ preventScroll: true });
-    }
-  } catch {
-    if (chat?.id === chatId) showRefreshFailure("Decision received. Retry to check the result.", () => refreshAfterDecision(chatId));
+  const operations = await refresh().catch(() => null);
+  if (chat?.id !== chatId) return;
+  if (!operations) {
+    const warning = recovery?.warning ?? "Couldn’t check the result. Retry to refresh the conversation.";
+    return showRefreshFailure(warning, () => refreshAfterDecision(chatId, recovery));
   }
+  if (loadFailed) {
+    loadFailed = false;
+    setNotice("");
+    updateContextControls();
+    elements.input.focus({ preventScroll: true });
+  }
+  recovery?.report(operations);
 }
 
 function showError(error) {
@@ -1463,8 +1465,7 @@ elements.proposalConfirm?.addEventListener("click", async () => {
     if (chat?.id === chatId && !loadFailed && operation.kind === "data_read") await showQueryResult(operation.id);
   } catch (error) {
     if (!link || proposal === pendingProposal) closeProposalReview();
-    await reconcileDecision(chatId, error);
-    if (chat?.id === chatId) reportWorking(proposal, timelineOperations.find(item => item.proposalId === proposal?.id), setNotice, trackApproval);
+    await reconcileDecision(chatId, error, workingRecovery(proposal, setNotice, trackApproval));
   }
 });
 
@@ -1500,12 +1501,11 @@ elements.historyList?.addEventListener("click", async event => {
 
 const decisionSelector = "[data-apply], [data-dismiss], [data-review-batch]";
 
-async function reconcileDecision(chatId, error) {
+async function reconcileDecision(chatId, error, recovery) {
   if (chat?.id !== chatId) return;
-  setNotice(error.message || "Check the current action status.", "error");
-  // A stale or uncertain write can only be reconciled with a read.
-  await refreshAfterDecision(chatId);
-  if (chat?.id === chatId && !loadFailed && approvalState() === "executing") setNotice("");
+  setNotice(recovery?.warning || error.message || "Check the current action status.", "error");
+  await refreshAfterDecision(chatId, recovery);
+  if (!recovery && chat?.id === chatId && !loadFailed && approvalState() === "executing") setNotice("");
 }
 
 async function handleProposalAction(button) {

@@ -29,7 +29,11 @@ export const workingReviewApi = Object.freeze({
     method: "POST", body, signal,
   }),
   apply: (id, body, signal) => reviewRequest(id, "apply", body, signal),
-  status: (id, actorId, signal) => reviewRequest(id, "status", { actorId }, signal),
+  status(id, { actorId, workspaceId, attempt }, signal) {
+    const [chatId, proposalId] = attempt?.split("/") ?? [];
+    const approval = attempt ? { chatId, proposalId, workspaceId } : undefined;
+    return reviewRequest(id, "status", { actorId, approval }, signal);
+  },
 });
 
 const snapshotDesignRoot = id => `${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/design`;

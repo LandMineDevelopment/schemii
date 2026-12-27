@@ -74,6 +74,16 @@ class Actor(_Input):
     actor_id: str = Field(strict=True, min_length=1, max_length=128)
 
 
+class ApprovalAttempt(_Input):
+    chat_id: str = Field(pattern=r"^chat_[0-9a-f]{32}$")
+    proposal_id: str = Field(pattern=r"^prop_[0-9a-f]{32}$")
+    workspace_id: str = Field(pattern=r"^sw_[0-9a-f]{32}$")
+
+
+class StatusRequest(Actor):
+    approval: ApprovalAttempt | None = None
+
+
 class ReviewRequest(Actor):
     expected_revision: Revision
     source_fingerprint: Digest
@@ -111,6 +121,10 @@ class Result(ApiModel):
     operation_id: UUID4
     outcome: Outcome
     refresh_baseline: bool
+
+
+class StatusResult(Result):
+    approval_status: Literal["pending", "not_applied"] | None = None
 
 
 class Disposition(ApiModel):

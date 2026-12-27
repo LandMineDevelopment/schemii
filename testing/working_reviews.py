@@ -102,9 +102,29 @@ class Reviews:
             decision = path + "/proposals/" + pending["id"] + "/executions"
             self.api(self.user, "POST", decision, dict(approval, proposalDigest="0" * 64), 409)
             self.api(self.user, "POST", decision, dict(approval, confirmed=False), 422)
+            # Rejected confirmation left the proposal pending. Status cannot submit it.
+            status = REVIEWS + plan["reviewId"] + "/status"
+            attempt = dict(chatId=chat["id"], proposalId=pending["id"], workspaceId=plan["workspaceId"])
+            lookup = dict(**self.who, approval=attempt)
+            unresolved = dict(operationId=plan["reviewId"], outcome="uncertain", refreshBaseline=False)
+            assert self.api(self.user, "POST", status, lookup) == dict(unresolved, approvalStatus="pending")
+            wrong = dict(attempt, proposalId="prop_" + "0" * 32)
+            assert self.api(self.user, "POST", status, dict(**self.who, approval=wrong)) == unresolved
             receipt = self.api(self.user, "POST", decision, approval, 201)
             assert receipt["status"] == "succeeded" and provider.round == 3
-            assert self.api(self.user, "GET", path)["status"] == "idle"
+            assert self.api(self.user, "POST", status, lookup) == dict(
+                operationId=plan["reviewId"], outcome="committed", refreshBaseline=True)
+            page = self.api(self.user, "GET", path + "/activity?view=snapshot")
+            assert page["status"] == "idle" and any("rebuild committed" in r["text"] for r in page["responses"])
+            return path
+
+    def revoked_attachment(self, path, plan):
+        page = self.api(self.user, "GET", path + "/activity?view=snapshot")
+        assert page["status"] == "idle" and page["messages"] and not page["responses"]
+        assert any(item["text"] == "Request rebuild" for item in page["messages"])
+        assert all(not p["details"] for p in page["proposals"])
+        assert all(op.get("resultSummary") is None for op in page["operations"])
+        assert plan["reviewId"] not in str(page) and "rebuild committed" not in str(page)
 
 
 class AssistantFixture:

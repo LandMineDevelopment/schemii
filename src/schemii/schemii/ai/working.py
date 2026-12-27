@@ -17,14 +17,18 @@ from schemii.common.query_executions.cancellation import check_query_stop
 from schemii.schemii.catalog.service import visible_catalog_document
 from schemii.schemii.console.working_service import WorkingOutcomes
 from schemii.schemii.designs.delivery import RevisionGuard, _errors
-from schemii.schemii.migrations.working_models import ApplyRequest
+from schemii.schemii.migrations.working_models import (
+    ApplyRequest,
+    ApprovalAttempt,
+    StatusResult,
+)
 from schemii.schemii.migrations.working_repository import WorkingRepository
 from schemii.schemii.migrations.working_service import AssistantApproval, WorkingChanges
 from schemii.schemii.workspaces.snapshot_service import SnapshotWorkspaceService
 
 from .action_policy import action_modes
 from .models import SchemiiProposalExecutionCreate, WorkingSource
-from .repository import stored_action
+from .repository import _action_payload, stored_action
 from .source_decision import CATALOG_OPERATIONS
 from .tools import ToolProposal
 
@@ -57,7 +61,7 @@ def _unapproved(cursor):
     raise WorkingError("working_denied")
 
 
-def _review(service, binding, source, *, pin=_unapproved, budget=None):
+def _review(service, binding, source, *, pin=_unapproved, budget=None, historical=False):
     ref = source.review
     if ref is None or binding.identity.profile_id != source.connection_id:
         raise _denied()
@@ -116,13 +120,14 @@ def _review(service, binding, source, *, pin=_unapproved, budget=None):
             or review.revision != ref.revision
         ):
             raise WorkingError("working_stale")
-        saved = workspaces.store.get_snapshot_summary(actor, ref.workspace_id)
-        if (
-            saved.binding != binding
-            or saved.revision != ref.revision
-            or saved.fingerprint != review.source_fingerprint
-        ):
-            raise WorkingError("working_stale")
+        if not historical:
+            saved = workspaces.store.get_snapshot_summary(actor, ref.workspace_id)
+            if (
+                saved.binding != binding
+                or saved.revision != ref.revision
+                or saved.fingerprint != review.source_fingerprint
+            ):
+                raise WorkingError("working_stale")
         check_session()
     return changes, review
 
@@ -140,6 +145,75 @@ def validate_calls(calls, offered):
         )
 
 
+def _decision(row, review):
+    if not row:
+        return None
+    action = _action_payload(row["action"])
+    expected = dict(
+        connectionId=review.binding.identity.profile_id,
+        review=dict(
+            workspaceId=review.workspace_id,
+            revision=review.revision,
+            reviewId=str(review.id),
+            digest=review.digest,
+        ),
+    )
+    if (
+        action.get("operation") != "working_apply"
+        or action.get("args") != expected
+        or action.get("reviewContext", {}).get("actorId") != review.binding.actor_id
+    ):
+        return None
+    if row["operation_status"] is None:
+        if row["status"] in {"dismissed", "expired"}:
+            return "not_applied"
+        if row["status"] == "pending":
+            return "not_applied" if row["expired"] else "pending"
+    # An exception after an ambiguous dispatch is not proof of rejection.
+    if (
+        row["status"] == row["operation_status"] == "failed"
+        and row["result_summary"] is None
+        and row["error_code"] in {
+            "working_denied", "working_stale", "working_invalid", "working_limit",
+            "working_backup_required", "working_busy", "ai_request_cancelled",
+        }
+    ):
+        return "not_applied"
+
+
+def approval_result(changes, review, attempt):
+    """Only an exact, authorized approval can explain an absent working receipt."""
+    result = changes.outcome(review)
+    if (
+        result.outcome != "uncertain"
+        or not review.destructive
+        or attempt.workspace_id != review.workspace_id
+    ):
+        return result
+    with changes.reviews.approval_reader(review, AssistantApproval.operations) as cursor:
+        # Distinguish absent from reserved, including a claim that appeared
+        # after the ordinary lookup. Never infer rejection from a missing row.
+        cursor.execute(
+            """
+            SELECT p.action, p.status, p.expires_at <= statement_timestamp() AS expired,
+                   o.status AS operation_status, o.error_code, o.result_summary
+            FROM schemii.ai_proposals p
+            JOIN schemii.ai_chats c ON c.id=p.chat_id AND c.owner_id=p.owner_id
+            LEFT JOIN schemii.ai_operations o ON o.proposal_id=p.id
+            WHERE p.owner_id=%s AND p.chat_id=%s AND p.id=%s
+              AND p.destructive AND p.action_type='app_action' AND p.capability='migration_apply'
+              AND (o.id IS NULL OR (o.owner_id=p.owner_id AND o.chat_id=p.chat_id AND o.kind='app_action'))
+              AND NOT EXISTS (SELECT 1 FROM schemii.working_outcomes WHERE operation_id=%s)
+            FOR SHARE OF p SKIP LOCKED
+            """,
+            (changes.actor, attempt.chat_id, attempt.proposal_id, review.id),
+        )
+        decision = _decision(cursor.fetchone(), review)
+    if decision:
+        return StatusResult(**result.model_dump(), approval_status=decision)
+    return result
+
+
 def resolution(service, owner, chat, turn, state, source, binding):
     # Rebuilding invalidates every previous schema observation in this turn.
     # Deliver the owner's status locally without replaying evidence or invoking Pi.
@@ -153,11 +227,18 @@ def resolution(service, owner, chat, turn, state, source, binding):
             or proposal.details.get("args") != source.model_dump(by_alias=True)
         ):
             raise _denied()
-        _review(service, binding, source)
-        if proposal.status == "succeeded":
+        changes, review = _review(service, binding, source, historical=True)
+        attempt = ApprovalAttempt(
+            chatId=chat.id, proposalId=proposal.id, workspaceId=review.workspace_id
+        )
+        with _errors():
+            result = approval_result(changes, review, attempt)
+        if result.outcome == "committed":
             return "The rebuild committed. Inspect the working copy again for the updated schema."
-        if proposal.status in {"dismissed", "expired"}:
-            return "This rebuild was not approved."
+        if result.outcome != "uncertain" or (
+            isinstance(result, StatusResult) and result.approval_status == "not_applied"
+        ):
+            return "The rebuild was not applied. Review the working copy before requesting another change."
         return "The rebuild is unconfirmed. Check its outcome before making another change."
 
 

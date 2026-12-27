@@ -160,6 +160,7 @@ class WorkingRepository:
         *,
         historical: bool = False,
         preview: bool = False,
+        also: tuple[TargetOperation, ...] = (),
     ) -> Iterator[None]:
         binding = review.binding
         operation = (
@@ -177,7 +178,7 @@ class WorkingRepository:
             cursor,
             binding,
             role_id=review.role_id,
-            required=required_grants(binding.product, (operation,)),
+            required=required_grants(binding.product, (operation, *also)),
         ) as recheck:
             if saved.fingerprint != review.source_fingerprint:
                 raise WorkingError("working_stale")
@@ -228,6 +229,17 @@ class WorkingRepository:
             review = _read(cursor, actor_id, review_id)
             with self._authorized(cursor, review, historical=True):
                 return review
+
+    @contextmanager
+    def approval_reader(
+        self, review: WorkingReview, operations: tuple[TargetOperation, ...]
+    ) -> Iterator[Any]:
+        """Authorize the historical review and the assistant action on the same role."""
+        with (
+            self._transaction() as cursor,
+            self._authorized(cursor, review, historical=True, also=operations),
+        ):
+            yield cursor
 
     def pin(self, cursor: Any, review: WorkingReview, *, confirmed: bool) -> None:
         """Use only the claim's already-open final profile and authority transaction."""

@@ -481,9 +481,7 @@ class AiService:
         except Exception:
             return False
 
-    def transient_responses(
-        self, owner: str, chat_id: str
-    ) -> list[SchemiiTransientResponse]:
+    def transient_responses(self, owner: str, chat_id: str) -> list[SchemiiTransientResponse]:
         self.repository.get_chat(owner, chat_id)
         responses = self._response_candidates(owner, chat_id)
         evidence = {item for _, sources in responses for item in sources}
@@ -496,21 +494,22 @@ class AiService:
             responses = [(response, binding, sources)
                          for (actor, chat, turn), (response, _, binding, sources) in self._transient_responses.items()
                          if actor == owner and chat == chat_id and (answered is None or turn in answered)]
+        unavailable = set()
         for binding in {binding for _, binding, sources in responses if not sources}:
-            self._check_delivery(binding)
+            try:
+                self._check_delivery(binding)
+            except ApiProblem:
+                unavailable.add(binding)
         return [(response.model_copy(deep=True), sources | {binding} if binding else sources)
-                for response, binding, sources in responses]
+                for response, binding, sources in responses if binding not in unavailable]
 
     def _store_transient_response(
         self, owner: str, chat_id: str, turn_id: str, text: str, *, binding=None, sources=()
     ) -> None:
         now = datetime.now(timezone.utc)
         response = SchemiiTransientResponse(
-            turn_id=turn_id,
-            text=text,
-            created_at=now,
-            expires_at=now
-            + timedelta(seconds=self.policy.transient_response_ttl_seconds),
+            turn_id=turn_id, text=text, created_at=now,
+            expires_at=now + timedelta(seconds=self.policy.transient_response_ttl_seconds),
         )
         size = len(text.encode("utf-8"))
         key = (owner, chat_id, turn_id)

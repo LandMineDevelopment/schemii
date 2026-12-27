@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { askWorking, bindWorkingAssistant } from "../src/schemii/schemii/web/assets/ai-working.js";
+import { workingReviewApi } from "../src/schemii/schemii/web/assets/api.js";
+import { askWorking, bindWorkingAssistant, workingRecovery } from "../src/schemii/schemii/web/assets/ai-working.js";
 import { createSnapshotSession, snapshotStatus } from "../src/schemii/schemii/web/assets/snapshot-workspaces.js";
-import { receiveWorkingOutcome, rememberReview } from "../src/schemii/schemii/web/assets/working-changes.js";
+import { pendingReview, receiveWorkingOutcome, rememberReview, trackApproval } from "../src/schemii/schemii/web/assets/working-changes.js";
 import { typedBatch } from "../src/schemii/schemii/web/assets/working-import.js";
 
 const copy = { id: "sw_test", name: "Notes", access: "granted", revision: 1, fingerprint: "schema",
@@ -68,11 +69,71 @@ test("a missing actor or unreadable receipts block deletion while immutable snap
   assert.deepEqual(deleted, [snapshots.id, snapshots.id, copy.id]);
 });
 
-test("resolving the last pending import clears only the recovery warning, including changes from other tabs", async t => {
-  const entries = {
+function mockStorage(t) {
+  replaceGlobal(t, "localStorage", {
     setItem(key, value) { this[key] = value; }, getItem(key) { return this[key]; }, removeItem(key) { delete this[key]; },
-  };
-  replaceGlobal(t, "localStorage", entries);
+  });
+}
+
+const chatId = "chat_" + "a".repeat(32);
+const proposalId = "prop_" + "b".repeat(32);
+const proposal = { chatId, id: proposalId, details: { operation: "working_apply",
+  args: { review: { workspaceId: copy.id, reviewId: first } }, reviewContext: { actorId: actor } } };
+
+test("status checks bind the exact approval and only a verified rejection releases its own attempt", async t => {
+  mockStorage(t);
+  trackApproval(proposal, "sending");
+  const current = () => pendingReview(actor, copy.id);
+  const attempt = current();
+  const body = { actorId: actor, workspaceId: copy.id, attempt: attempt.attempt };
+  const rejected = { operationId: first, outcome: "uncertain", refreshBaseline: false, approvalStatus: "not_applied" };
+  const requests = [];
+  replaceGlobal(t, "fetch", async (url, options) => {
+    requests.push([url, options.method, JSON.parse(options.body)]);
+    return { ok: true, json: async () => rejected };
+  });
+  const result = await workingReviewApi.status(first, body);
+  await workingReviewApi.status(second, { actorId: actor });
+  const path = id => `/api/v1/schemii/working-reviews/${id}/status`;
+  assert.deepEqual(requests, [
+    [path(first), "POST", { actorId: actor, approval: { chatId, proposalId, workspaceId: copy.id } }],
+    [path(second), "POST", { actorId: actor }],
+  ]);
+  const session = { state: { actorId: actor, view: { workspace: copy } }, refreshReviews() {} };
+  const receive = response => receiveWorkingOutcome(session, attempt, response);
+  assert.match(receive({ ...result, approvalStatus: "pending" }).guidance, /Dismiss/);
+  for (const patch of [{ operationId: second }, { outcome: undefined }, { approvalStatus: undefined }, { refreshBaseline: true }]) {
+    assert.ok(!receive({ ...result, ...patch }).message);
+    assert.deepEqual(current(), attempt);
+  }
+  const later = chatId + "/prop_" + "c".repeat(32);
+  rememberReview(actor, copy.id, first, later);
+  assert.ok(!receive(result).message);
+  assert.equal(current().attempt, later);
+  assert.match(receiveWorkingOutcome(session, current(), result).message, /did not run/);
+  assert.equal(current(), undefined);
+});
+
+test("a failed conversation refresh keeps a read-only Retry warning until a matching receipt arrives", t => {
+  mockStorage(t);
+  trackApproval(proposal, "sending");
+  let message;
+  const recovery = workingRecovery(proposal, text => { message = text; }, trackApproval);
+  assert.match(recovery.warning, /Do not submit again.*Retry only refreshes/);
+  const operation = { chatId, proposalId, kind: "app_action", status: "failed" };
+  const rollback = { operationId: first, outcome: "rolled_back", refreshBaseline: false };
+  for (const resultSummary of [undefined, { ...rollback, operationId: second }, { ...rollback, outcome: "uncertain" }]) {
+    recovery.report([{ ...operation, resultSummary }]);
+    assert.match(message, /Check outcome/);
+    assert.ok(pendingReview(actor, copy.id)?.attempt);
+  }
+  recovery.report([{ ...operation, resultSummary: rollback }]);
+  assert.match(message, /did not complete/);
+  assert.equal(pendingReview(actor, copy.id), undefined);
+});
+
+test("resolving the last pending import clears only the recovery warning, including changes from other tabs", async t => {
+  mockStorage(t);
   const session = createSnapshotSession({
     list: () => ({ actorId: actor, profiles: [], workspaces: [copy] }),
     open: () => ({ workspace: copy, canDesign: true, tables: [],

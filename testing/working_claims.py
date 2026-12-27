@@ -368,7 +368,6 @@ def approved_changes(api, admin, user, actor, case, factory):
     denied = (404, "workspace_not_found")
     initial = batch((2, "kept"))
     child = ["id", "parent_id", "order_id"]
-
     def permissions(expected):
         choices = api(user, "GET", "/connections/discovery?product=schemii")["connections"]
         selected, = (p for p in choices if p["profile"]["id"] == target["id"])
@@ -400,7 +399,7 @@ def approved_changes(api, admin, user, actor, case, factory):
         work.apply(plan, error=denied)
         plan = work.review(safe)
         work.apply(plan, confirmed=False, error=(403, "working_denied"))
-        work.assistant(target, plan)
+        chat = work.assistant(target, plan)
         work.apply(plan, "committed", replay=True)
         checkpoint(factory, plan, "committed", True)
         work.rows(target, "parts", ["id", "title", "memo"], [["3", "élan", None], ["9", "old", None]])
@@ -408,6 +407,7 @@ def approved_changes(api, admin, user, actor, case, factory):
         assert fresh["id"] != safe["id"] and fresh["fingerprint"] != safe["fingerprint"]
         api(admin, "DELETE", "/admin/roles/" + role["id"], status=204)
         api(admin, "PATCH", accounts, grant([target], updates=False, imports=True))
+        work.revoked_attachment(chat, plan)
         permissions({"bulk_import"})
         insert = work.review(fresh, initial)
         changed = batch((88, "different"))

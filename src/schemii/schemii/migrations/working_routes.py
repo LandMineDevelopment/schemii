@@ -10,6 +10,7 @@ from schemii.common.auth.service import PROVISION_CAPABILITY
 from schemii.common.backends.budgets import ReadBudget
 from schemii.common.backends.files import WorkingError
 from schemii.common.connections.file_http import SnapshotRequestBudget
+from schemii.schemii.ai.working import approval_result
 from schemii.schemii.console.working_routes import _CheckedResponse, _WorkingRoute
 from schemii.schemii.designs.delivery import DesignRoute, _errors, _guard
 from schemii.schemii.workspaces.snapshot_routes import Service, WorkspaceId
@@ -22,6 +23,8 @@ from .working_models import (
     Preview,
     Result,
     ReviewRequest,
+    StatusRequest,
+    StatusResult,
 )
 from .working_repository import WorkingRepository
 from .working_service import WorkingChanges
@@ -73,13 +76,20 @@ def _result(review_id: UUID4, body: Actor, changes: WorkingChanges) -> Response:
     with _errors():
         _owner(changes, body)
         review = changes.load(review_id)
-        result = changes.outcome(
-            review, body if isinstance(body, ApplyRequest) else None
-        )
+        attempt = body.approval if isinstance(body, StatusRequest) else None
+        if attempt:
+            result = approval_result(changes, review, attempt)
+        else:
+            result = changes.outcome(
+                review, body if isinstance(body, ApplyRequest) else None
+            )
 
         def confirm() -> None:
             if changes.load(review_id) != review:
                 raise WorkingError("working_stale")
+            if attempt and isinstance(result, StatusResult):
+                if approval_result(changes, review, attempt) != result:
+                    raise WorkingError("working_stale")
 
         return _CheckedResponse(result, confirm)
 
@@ -92,7 +102,9 @@ def apply_working_change(
     return _result(review_id, body, changes)
 
 
-def working_change_status(review_id: UUID4, body: Actor, changes: Changes) -> Response:
+def working_change_status(
+    review_id: UUID4, body: StatusRequest, changes: Changes
+) -> Response:
     """Check the receipt without opening the file or restarting a write."""
     return _result(review_id, body, changes)
 
@@ -102,7 +114,7 @@ router.add_api_route(
     "/working-reviews/{review_id}/status",
     working_change_status,
     methods=["POST"],
-    response_model=Result,
+    response_model=StatusResult,
     route_class_override=_WorkingRoute,
 )
 
