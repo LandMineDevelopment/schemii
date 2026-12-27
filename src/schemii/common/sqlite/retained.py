@@ -1,4 +1,4 @@
-"""Bounded, materialized Console reads. No cursor or authority survives dispatch."""
+"""Bounded materialized reads and one authorized forward-only report export."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import json
 from math import isfinite
 from sys import getsizeof
 from threading import BoundedSemaphore, Lock
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from schemii.common.backends import TargetOperation
 from schemii.common.backends.adapter import DatabaseSession, RetainedRead
@@ -27,7 +27,10 @@ from schemii.common.backends.files import (
 from schemii.common.backends.results import QueryResult, Row, Statement
 from schemii.common.connections.operations import TargetChangedError
 
-from .adapter import SQLiteSession
+from .adapter import SQLiteSession, _validate
+
+if TYPE_CHECKING:
+    from .export import Export
 
 # Direct callers can bypass Console eviction. Bound retained buffers to 48 MiB
 # process-wide, leaving every native read slot available for fresh verification.
@@ -100,6 +103,7 @@ class _Read:
         self._lock = Lock()
         self._workers: set[ReadCancellation] = set()
         self._closed = False
+        self._stream: Export | None = None
         if not _BUFFERS.acquire(blocking=False):
             raise SnapshotReadError("snapshot_busy")
 
@@ -117,7 +121,12 @@ class _Read:
         if self._closed and not self._workers:
             self._rows = ()
             self._results = ()
-            _BUFFERS.release()
+            try:
+                if self._stream is not None:
+                    self._stream.close()
+                    self._stream = None
+            finally:
+                _BUFFERS.release()
 
     def close(self) -> None:
         with self._lock:
@@ -146,7 +155,9 @@ class _Read:
         signal = session._budget.cancel
         with self._lock:
             self._check_open()
-            if signal in self._workers:
+            if signal in self._workers or (
+                self._operation is TargetOperation.REPORT_EXPORT and self._workers
+            ):
                 raise SnapshotReadError("snapshot_busy")
             self._workers.add(signal)
         finished = False
@@ -169,9 +180,14 @@ class _Read:
             if not preparing:
                 # Reinspect metadata only, never rerun the submitted statement.
                 # During dispatch there may be no published fingerprint yet.
-                current = session._read_fingerprint()
-                if self._fingerprint is not None and current != self._fingerprint:
-                    raise TargetChangedError()
+                if self._stream is not None and self._stream.buffered:
+                    # The live read transaction pins the schema. Check the
+                    # file before every chunk and inspect afresh after EOF.
+                    adapter._confirm()
+                else:
+                    current = session._read_fingerprint()
+                    if self._fingerprint is not None and current != self._fingerprint:
+                        raise TargetChangedError()
                 session._confirm_read(explain=self._explain, export=export)
             finished = True
         finally:
@@ -220,6 +236,10 @@ class _Read:
         # Console owns cursor claims. Counted results use the caller's separate
         # UI and export offsets, including new exports starting from row zero.
         with self._using(session, export=export) as current:
+            if self._stream is not None:
+                if type(index) is not int or index != 0:
+                    raise SnapshotReadError("snapshot_invalid")
+                return self._stream.page(offset, size, current._budget)
             rows = self._statement(index)
             if (
                 type(offset) is not int
@@ -238,6 +258,10 @@ class _Read:
         self, statement_index: int, *, session: DatabaseSession
     ) -> bool:
         with self._using(session):
+            if self._stream is not None:
+                if type(statement_index) is not int or statement_index != 0:
+                    raise SnapshotReadError("snapshot_invalid")
+                return self._stream.buffered
             self._statement(statement_index)
             return False  # Exact counts, no cursor lookahead.
 
@@ -246,7 +270,9 @@ class _Read:
             return {"monitoringAvailable": False}
 
     def observation_snapshot(self) -> dict:
-        return {"status": "available", "nativeCursors": 0}
+        with self._lock:
+            active = self._stream is not None and self._stream.active
+            return {"status": "available", "nativeCursors": int(active)}
 
 
 def open_read(
@@ -268,9 +294,22 @@ def open_read(
     read = _Read(session, explain=explain_analyze is False)
     try:
         with read._using(session, preparing=True):
+            if read._operation is TargetOperation.REPORT_EXPORT:
+                _validate(statements, generated=True, single=True)
             if on_started is not None and on_started(read) is not True:
                 raise SnapshotReadError("snapshot_cancelled")
             read._check_open()
+            if read._operation is TargetOperation.REPORT_EXPORT:
+                from .export import Export
+
+                read._stream = Export(session, limit)
+                summary = read._stream.open(session, statements[0])
+                session._confirm_read(explain=False)
+                with read._lock:
+                    read._check_open()
+                    read._fingerprint = statements[0].catalog_fingerprint
+                    read._results = (summary,)
+                return read
             results, fingerprint = session._read(
                 statements, explain_analyze=explain_analyze, page_memory_bytes=limit
             )

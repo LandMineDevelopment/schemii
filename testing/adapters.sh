@@ -74,8 +74,16 @@ exercise() {
       export PGDATA=$PGDATA/cluster
       initdb --no-sync --auth-local=peer --auth-host=scram-sha-256 --encoding=UTF8
       exec postgres -h 127.0.0.1 -k /tmp')
+  # Both references omit the parent columns. Neither component alone identifies a page.
   seed="CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
-        INSERT INTO notes VALUES (1,'one'),(2,'Café'),(3,'three');"
+        INSERT INTO notes VALUES (1,'one'),(2,'Café'),(3,'three');
+        CREATE TABLE pages(page INTEGER NOT NULL, book INTEGER NOT NULL, PRIMARY KEY(book, page));
+        CREATE TABLE links(book INTEGER NOT NULL, src INTEGER NOT NULL, dst INTEGER NOT NULL DEFAULT 2,
+                           PRIMARY KEY(book, src, dst),
+                           FOREIGN KEY(book, src) REFERENCES pages,
+                           FOREIGN KEY(book, dst) REFERENCES pages);
+        INSERT INTO pages(book, page) VALUES (7, 1), (7, 2), (8, 1), (8, 2);
+        INSERT INTO links(book, src) VALUES (7, 1);"
   sqlite3 -batch -init /dev/null "$root/seed.sqlite" "$seed"
   SCHEMII_PRIMARY_WORKTREE_ROOT=$root
   snapshot_operator --snapshot-add "$root/seed.sqlite" Notes >&2
@@ -107,7 +115,7 @@ $seed
 CREATE TABLE bookstore.orders(id INTEGER PRIMARY KEY);
 CREATE TABLE bookstore.books(id INTEGER PRIMARY KEY);
 CREATE TABLE bookstore.customers(id INTEGER PRIMARY KEY);
-GRANT SELECT ON notes TO reader;
+GRANT SELECT ON notes, pages, links TO reader;
 SQL
   then fail "PostgreSQL fixture failed to initialize or authenticate"; fi
   snapshot_check_identity
@@ -124,6 +132,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/dev/demo/prepare.py,dst=/prepare.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/dev/postgres/demo-fixture.py,dst=/demo-fixture.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/bulk_cancellation.py,dst=/testing/bulk_cancellation.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/model_relationships.py,dst=/testing/model_relationships.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \
     "$runner" timeout -k 1 17 sh -ec '
       python -c "import schemii,sys; sys.exit(not __debug__ or schemii.__file__ != \"/src/schemii/__init__.py\")"

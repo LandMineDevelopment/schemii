@@ -1,4 +1,5 @@
 import { splitDraft } from "./model-state.js";
+import { columnPairs, needsRole, relationshipContract } from "./relationships.js";
 
 export function modelFromCatalog(name, connectionId, namespace, catalog) {
   if (connectionId !== catalog.connectionId || namespace !== catalog.namespace || !catalog.sourceToken || !catalog.fingerprint) {
@@ -19,7 +20,9 @@ export function importedDraft(catalog) {
   });
   const root = nodes[0].id;
   const columns = catalog.tables.find(t => t.name === root).columns;
-  return { root, nodes, edges: catalog.relationships.map(r => ({ id: r.id, relationshipId: r.id, source: r.sourceTable, target: r.targetTable, enabled: true })),
+  const edges = catalog.relationships.map(r => ({ id: r.id, relationshipId: r.id, source: r.sourceTable, target: r.targetTable }));
+  for (const edge of edges) edge.enabled = !needsRole(edge, edges);
+  return { root, nodes, edges,
     sourceContract: catalogContract(catalog),
     exposedFields: catalog.tables.flatMap(table => table.columns.map(column => ({ table: table.name, column: column.name, aggregate: "none" }))),
     fields: columns.length ? [{ table: root, column: (columns.find(c => c.name === "name") || columns[0]).name, aggregate: "none" }] : [],
@@ -29,7 +32,7 @@ export function importedDraft(catalog) {
 export function catalogContract(catalog) {
   return {
     tables:(catalog.tables || []).map(table=>({name:table.name,primaryKey:[...(table.primaryKey || [])],columns:(table.columns || []).map(column=>({name:column.name,dataType:column.dataType || "",nullable:column.nullable ?? true}))})),
-    relationships:(catalog.relationships || []).map(relationship=>Object.fromEntries(["id","name","sourceTable","sourceColumn","targetTable","targetColumn"].map(key=>[key,relationship[key] || ""]))),
+    relationships: (catalog.relationships || []).map(relation => relationshipContract(relation, catalog.namespace)),
   };
 }
 
@@ -55,7 +58,8 @@ export function staffingDraft(catalog) {
   ]);
   for (const edge of draft.edges) {
     const r = catalog.relationships.find(r => r.id === edge.relationshipId);
-    const key = `${r.sourceTable}.${r.sourceColumn}`;
+    const pairs = columnPairs(r);
+    const key = pairs.length === 1 ? `${r.sourceTable}.${pairs[0].sourceColumn}` : null;
     edge.enabled = keep.has(key);
     if (key === "org_hier.parent_id") edge.target = "ancestor_org";
     if (key === "job_slot_fact.required_certification_1_id") edge.target = "job_requirement_1";

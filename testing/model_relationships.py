@@ -1,0 +1,331 @@
+"""Follow one authorized schema through a saved model, a read tool and a shared dashboard."""
+
+import csv
+import json
+from contextlib import closing
+from copy import deepcopy
+from secrets import token_hex, token_urlsafe
+from unittest import TestCase
+from unittest.mock import Mock
+
+from sqlglot import exp
+
+from schemii.common.auth.service import COOKIE
+from schemii.common.backends import TargetOperation as Op
+from schemii.common.query_executions.cancellation import WorkerSession
+from schemii.common.query_executions.errors import ConsoleServiceError
+
+KEYS = {"links": ("book", "src", "dst"), "notes": ("id",), "pages": ("book", "page")}
+COLUMNS = {(name, col) for name, key in KEYS.items() for col in key} | {("notes", "title")}
+DETAIL = [[7, 1, 2]]
+
+
+def check_late_grant(actor, user, reserve, set_access, reduced, full):
+    """Restoring access cannot release a page fetched under an earlier grant."""
+    console = user.app.state.services.console
+    login = WorkerSession(user.app.state.auth, actor, user.cookies[COOKIE])
+    execution = reserve(check_session=login).id
+    console.run(actor, execution, check_session=login)
+    result, = console.get(actor, None, execution, check_session=login).results
+    restored = False
+
+    def check_session():
+        nonlocal restored
+        if not restored and console.activity(actor, execution)["fetchedRows"]:
+            set_access(reduced)
+            set_access(full)
+            restored = True
+        login()
+
+    with TestCase().assertRaises(ConsoleServiceError) as denial:
+        console.page(actor, None, execution, result.id, None, check_session=check_session)
+    assert restored and denial.exception.status == 403 and denial.exception.code == "console_connection_revoked"
+
+
+def check_retained(open_session, statement, signal, rows, mode, op):
+    publish = Mock(return_value=True)
+    with open_session(cancel=signal) as db:
+        read = db.open_read((statement,), page_memory_bytes=4096, on_started=publish)
+    with closing(read), open_session() as db:
+        signal.cancel()  # The dispatch operation no longer owns this lease.
+        publish.assert_called_once_with(read)
+        assert signal.releases == 1 and not signal.interrupts
+        result, = read.results
+        export = op == Op.REPORT_EXPORT
+        assert not result.rows and result.row_count == (None if export or mode == "server" else len(rows))
+        assert read.page(0, 0, 2, session=db) == rows[:2]
+        # Fresh report downloads have one forward-only cursor. Console exports are independent.
+        if not export:
+            assert read.export_page(0, 0, 1, session=db) == rows[:1]
+        assert read.page(0, 2, 2, session=db) == rows[2:]
+        if not export:
+            assert read.export_page(0, 1, 2, session=db) == rows[1:]
+
+
+def check_readable(readable, namespace, profile):
+    assert readable.schema.identity.profile_id == profile
+    assert readable.allowed_columns == COLUMNS
+    tables = {t.name: t for t in readable.schema.tables}
+    for name, key in KEYS.items():
+        assert tables[name].primary_key.columns == key
+        assert all(c.nullable is False for c in tables[name].columns if c.name in key)
+    edges = readable.schema.relationships
+    assert sorted(e.source_columns for e in edges) == [("book", "dst"), ("book", "src")]
+    for edge in edges:
+        assert edge.source_namespace == edge.target_namespace == namespace
+        assert (edge.source_table, edge.target_table, edge.target_columns) == ("links", "pages", KEYS["pages"])
+    visible = readable.visible()
+    assert visible.fingerprint == readable.schema.fingerprint and not visible.warnings
+    assert not (visible.evidence or visible.relationships or visible.dependencies or visible.identity)
+    assert sorted(t.name for t in visible.objects) == sorted(KEYS)
+    assert {(t.name, c.name) for t in visible.objects for c in t.columns} == COLUMNS
+    for table in visible.objects:
+        assert table.namespace == namespace and not (table.primary_key or table.indexes or table.definition)
+        assert all(c.default_expression is None and c.collation_name is None for c in table.columns)
+    return visible
+
+
+def check_calendar(case, session, dialect, fingerprint, mode):
+    # Local midnight in New York moves from 05:00 to 04:00 UTC at the spring transition.
+    def local_day(index):
+        instant = exp.Placeholder(this=index)
+        if mode == "server":
+            instant = exp.cast(instant, "timestamp with time zone")
+        return dialect.bucket_time(instant, "day", "America/New_York", "timestamp with time zone")
+
+    with case("calendar-boundaries"):
+        first = exp.cast(exp.Placeholder(this="1"), "date")
+        leap = exp.cast(exp.Placeholder(this="2"), "date")
+        with TestCase().assertRaises(ValueError):
+            dialect.bucket_time(first, "day", "Invalid/Zone", "date")
+        prior = dialect.previous_period(leap, "day", prior_year=True, week_start="monday")
+        query = exp.select(
+            dialect.bucket_time(first, "week", "UTC", "date", week_start="monday"),
+            dialect.bucket_time(first, "week", "UTC", "date", week_start="sunday"),
+            dialect.bucket_time(prior, "day", "UTC", "date"),
+            local_day("3"), local_day("4"),
+        )
+        inputs = ("2024-01-01", "2024-02-29", "2024-03-10T04:30:00Z", "2024-03-11T04:30:00Z")
+        statement = dialect.compile(query, inputs, catalog_fingerprint=fingerprint)
+        with session(Op.MODEL_READ, product="schemoo") as db:
+            result, = db.execute((statement,))
+        row, = result.rows
+        assert tuple(map(str, row)) == ("2024-01-01", "2023-12-31", "2023-02-28", "2024-03-09", "2024-03-11")
+
+
+def model_request(catalog):
+    assert len(catalog["relationships"]) == 2
+    assert {t["name"]: tuple(t["primaryKey"]) for t in catalog["tables"]} == KEYS
+    nodes = [dict(id="link", table="links", label="Link")]
+    edges = []
+    fields = [dict(table="link", column="book")]
+    for side in ("src", "dst"):
+        pairs = [dict(sourceColumn="book", targetColumn="book"), dict(sourceColumn=side, targetColumn="page")]
+        relation, = (r for r in catalog["relationships"] if r["pairs"] == pairs)
+        assert relation["sourceNamespace"] == relation["targetNamespace"] == catalog["namespace"]
+        assert (relation["sourceTable"], relation["targetTable"]) == ("links", "pages")
+        assert not {"sourceColumn", "targetColumn"}.intersection(relation)
+        nodes.append(dict(id=side, table="pages", label=side))
+        edges.append(dict(id="to-" + side, source="link", target=side, relationshipId=relation["id"]))
+        fields.append(dict(table=side, column="page"))
+    assert edges[0]["relationshipId"] != edges[1]["relationshipId"]
+    return dict(name="Linked pages", connectionId=catalog["connectionId"], database=catalog["database"],
+                namespace=catalog["namespace"],
+                sourceToken=catalog["sourceToken"], catalogFingerprint=catalog["fingerprint"],
+                definition=dict(root="link", nodes=nodes, edges=edges), explore=dict(fields=fields))
+
+
+def check_model(api, user, namespace, reader, sources, mode):
+    catalogs = {}
+    for key, source in sources.items():
+        assert source["available"] and "model_read" in source["actions"]
+        item = api(user, "GET", "/schemoo/catalog", params=dict(connection_id=key, namespace=namespace))
+        assert item["connectionId"] == key and item["namespace"] == namespace
+        catalogs[key] = item
+
+    catalog = catalogs[reader]
+    assert catalog["supportsListAggregate"] is (mode == "server")
+    if mode != "server":
+        # This layout was saved through the snapshot API before the model was opened.
+        assert catalog["positions"] == [dict(name="notes", x=42, y=-8)]
+    columns = {(t["name"], c["name"]): c for t in catalog["tables"] for c in t["columns"]}
+    assert columns.keys() == COLUMNS
+    for (_, name), column in columns.items():
+        assert column["family"] == ("text" if name == "title" else "integer")
+        assert column["comparisonGroup"]
+    request = model_request(catalog)
+    saved = api(user, "POST", "/schemoo/models", request, 201)
+    path = "/schemoo/models/" + saved["id"]
+    model = api(user, "GET", path)
+    query = dict(expectedRevision=model["revision"], explore=model["explore"])
+
+    # Change only the second component of one baseline. The saved model must remain usable.
+    draft = deepcopy(model["definition"])
+    assert [(n["id"], n["table"]) for n in draft["nodes"]] == [("link", "links"), ("src", "pages"), ("dst", "pages")]
+    assert draft["sourceContract"]["relationships"] == catalog["relationships"]
+    source_id = request["definition"]["edges"][0]["relationshipId"]
+    source, = (r for r in draft["sourceContract"]["relationships"] if r["id"] == source_id)
+    source["pairs"][1]["sourceColumn"] = "dst"
+    error = api(user, "POST", path + "/validate", dict(**query, definition=draft), 422)["error"]
+    assert error["code"] == "model_source_drift"
+    assert any(i["kind"] == "changed_relationship" and i["relationshipId"] == source_id
+               for i in error["details"]["issues"])
+
+    check_rows(api, user, path, query, DETAIL)
+    check_number_scope(api, user, catalog)
+    return model, catalog
+
+
+def check_rows(api, user, path, query, expected):
+    run = api(user, "POST", path + "/executions", dict(**query, consoleId="con_" + token_hex(16)), 201)
+    execution = "/common/query-executions/" + run["execution"]["id"]
+    receipt = api(user, "GET", execution)
+    assert receipt["status"] == "succeeded", receipt["errorCode"]
+    result, = receipt["results"]
+    page = execution + "/results/" + result["id"]
+    try:
+        data = api(user, "GET", page)
+        assert data["rows"] == expected and not data["truncated"] and data["nextCursor"] is None
+    finally:
+        api(user, "DELETE", page, status=204)
+    return run["plan"]
+
+
+def check_number_scope(api, user, catalog):
+    request = model_request(catalog)
+    request["name"] = "Required book number"
+    alternative = dict(id="by-book", inputs=[dict(id="book", type="number", label="Book")],
+                       conditions=[dict(table="link", column="book", operator="eq", parameterId="book")])
+    request["definition"]["scopes"] = [dict(id="books", kind="required", alternatives=[alternative])]
+    model = api(user, "POST", "/schemoo/models", request, 201)
+    path = "/schemoo/models/" + model["id"]
+
+    def query(value):
+        selection = dict(alternativeId="by-book", values=dict(book=value))
+        explore = dict(model["explore"], selections=dict(books=selection))
+        return dict(expectedRevision=model["revision"], explore=explore)
+
+    large = 9007199254740993
+    check_rows(api, user, path, query("7"), DETAIL)
+    plan = check_rows(api, user, path, query(str(large)), [])
+    assert plan["activeScopes"] == ["books"] and str(large) in plan["sql"]
+    assert plan["parameterValues"]["books"]["book"] == large
+    for value, expected in ((large, large), (f"{large}.0", large), ("9.007199254740993e15", large), ("0.1", 0.1)):
+        plan = api(user, "POST", path + "/plan", query(value))
+        assert plan["parameterValues"]["books"]["book"] == expected
+
+    # The only row has book 7. Rounding the first input would expose that row.
+    for value in ("7.0000000000000001", "1e-999999", "1e999999", "NaN", "1__2", True):
+        error = api(user, "POST", path + "/plan", query(value), 422)["error"]
+        assert error["code"] == "invalid_model_query"
+
+
+def tool_catalog(services, actor, namespace, reader):
+    from schemii.schemoo.ai_tools import execute_action
+
+    action = dict(operation="catalog", args=dict(connectionId=reader, namespace=namespace))
+    return execute_action(services, actor, None, action)
+
+
+def check_tool(catalog, result):
+    assert result["relationships"] == catalog["relationships"]
+    assert not {"workspaceId", "positions"}.intersection(result)
+    columns = [(t["name"], c) for t in result["tables"] for c in t["columns"]]
+    assert {(table, c["name"]) for table, c in columns} == COLUMNS
+    assert all(set(c) == {"name", "ordinal", "dataType", "nullable"} for _, c in columns)
+
+
+def dashboard_request(model):
+    fields = model["explore"]["fields"]
+    book, src, dst = fields
+    tiles = [
+        dict(id="detail", kind="detail", title="Links", detailFields=fields),
+        dict(id="chart", kind="bar", title="Sources", dimensions=[book], detailFields=fields,
+             measures=[dict(src, aggregate="count_distinct")]),
+        dict(id="group", kind="aggregate", title="Links by book", dimensions=[book],
+             measures=[dict(src, aggregate="count"), dict(dst, aggregate="count_distinct")]),
+        dict(id="total", kind="kpi", title="Destinations", measures=[dict(dst, aggregate="count")]),
+    ]
+    return dict(name="Pages", modelId=model["id"], modelRevision=model["revision"], tiles=tiles)
+
+
+def check_stream(viewer, path, request, expected):
+    response = viewer.post("/api/v1" + path + "/executions/stream", json=request)
+    assert response.status_code == 200
+    start, execution, *events, end = map(json.loads, response.iter_lines())
+    assert start["type"] == "start" and not start["tileErrors"]
+    assert execution["type"] == "execution" and execution["executionId"] and end == {"type": "end"}
+    assert [t["tileId"] for t in start["tiles"]] == list(expected)
+    assert all("sql" not in t["plan"] for t in start["tiles"])
+    assert len(events) == 2 * len(expected)
+    for i, (tile, rows) in enumerate(expected.items()):
+        page, done = events[2 * i:2 * i + 2]
+        assert page["tileId"] == done["tileId"] == tile
+        assert page["type"] == "rows" and page["rows"] == rows
+        assert done["type"] == "complete" and done["rowCount"] == len(rows) and not done["limitReached"]
+        assert done["snapshotAt"] == start["snapshotAt"]
+
+
+def check_reports(case, api, admin, author, viewer, model, reader, file_source):
+    with case("shared-dashboard"):
+        root = "/schemer/dashboards"
+        dashboard = api(author, "POST", root, dashboard_request(model), 201)
+        path = root + "/" + dashboard["id"]
+        chart, export = path + "/tiles/chart", path + "/tiles/detail/export"
+        request = dict(expectedRevision=dashboard["revision"])
+        drill = dict(request, selection=dict(measureIndex=0, dimensions=[dict(table="link", column="book", value=7)]))
+
+        def access(*, can_drill=False, can_export=False):
+            connection = dict(owner_id=reader["ownerId"], connection_id=reader["id"],
+                              allow_authoring=False, allow_analytics=file_source)
+            grant = dict(dashboard_id=dashboard["id"], owner_id=dashboard["ownerId"],
+                         connection_id=reader["id"], connection_owner_id=reader["ownerId"],
+                         can_drill=can_drill, can_export=can_export)
+            return dict(direct_access=dict(capabilities=["schemer:access"], connections=[connection], dashboards=[grant]))
+
+        login = dict(username="viewer-" + dashboard["id"], password=token_urlsafe())
+        saved = api(admin, "POST", "/admin/accounts", dict(**login, display_name="Viewer", **access()), 201)
+        account = "/admin/accounts/" + saved["id"]
+        assert api(viewer, "POST", "/auth/login", login)["capabilities"] == ["schemer:access"]
+        api(viewer, "GET", "/connections/discovery?product=schemer", status=403)
+        query = dict(modelId=model["id"], expectedRevision=model["revision"], explore=model["explore"])
+        api(viewer, "POST", "/schemer/query", query, 403)
+        api(viewer, "POST", root, dashboard_request(model), 403)
+        context = api(viewer, "GET", path + "/context")
+        assert not context["catalog"] and context["model"]["definition"] == {"scopes": []}
+        assert context["permissions"] == dict(edit=False, drill=False, export=False)
+        check_stream(viewer, path, request, dict(detail=DETAIL, chart=[[7, 1]], group=[[7, 1, 1]], total=[[1]]))
+
+    def forbidden(url, payload):
+        assert api(viewer, "POST", url, payload, 403)["error"]["code"] == "report_action_forbidden"
+
+    with case("shared-drill"):
+        forbidden(chart + "/executions/stream", drill)
+        forbidden(export, request)
+        api(admin, "PATCH", account, access(can_drill=True))
+        other = dict(request, selection=dict(measureIndex=0, dimensions=[dict(table="notes", column="id", value=1)]))
+        error = api(viewer, "POST", chart + "/executions/stream", other, 422)["error"]
+        assert error["code"] == "invalid_tile_drill"
+        check_stream(viewer, chart, drill, dict(chart=DETAIL))
+        forbidden(export, request)
+
+    def download():
+        response = viewer.post("/api/v1" + export, json=request)
+        assert response.status_code == 200 and response.headers["x-schemer-snapshot"] == "fresh"
+        assert response.headers["content-type"].startswith("text/csv")
+        assert list(csv.reader(response.iter_lines())) == [["Link.book", "src.page", "dst.page"], ["7", "1", "2"]]
+
+    with case("shared-export"):
+        api(admin, "PATCH", account, access(can_export=True))
+        forbidden(chart + "/executions/stream", drill)
+        download()
+
+    with case("shared-revoke"):
+        api(admin, "PATCH", account, access())
+        forbidden(export, request)
+        api(admin, "PATCH", account, dict(direct_access=dict(capabilities=["schemer:access"])))
+        api(viewer, "POST", path + "/executions/stream", request, 404)
+        assert not api(viewer, "GET", root)["dashboards"]
+        api(admin, "PATCH", account, access(can_export=True))
+        download()
+        api(viewer, "POST", "/auth/logout")

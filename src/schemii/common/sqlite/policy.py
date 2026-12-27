@@ -16,6 +16,8 @@ from schemii.common.backends.files import (
     size,
 )
 
+from .analytics import FUNCTIONS, install_functions
+
 if TYPE_CHECKING:
     import sqlite3
 
@@ -51,7 +53,7 @@ _FUNCTIONS = {
     Scope.INSPECT: set(),
     Scope.PREVIEW: set(),
     Scope.UPDATE: set(),
-    Scope.GENERATED: {"count", "min", "max"},
+    Scope.GENERATED: FUNCTIONS,
     Scope.READ: {
         "abs",
         "avg",
@@ -74,19 +76,30 @@ _FUNCTIONS = {
 }
 
 
-def validate_read(sql: str, parameters: tuple[object, ...]) -> Row:
+def validate_read(
+    sql: str, parameters: tuple[object, ...], *, generated: bool = False
+) -> Row:
     if type(sql) is not str or type(parameters) is not tuple:
         raise SnapshotReadError("snapshot_denied")
+    if len(parameters) > _MAX_BINDS:
+        raise SnapshotReadError("snapshot_limit")
+    # Preserve booleans on the immutable Statement. Only the native bind
+    # boundary maps them to SQLite's INTEGER storage class.
+    if generated and any(type(value) is bool for value in parameters):
+        parameters = tuple(
+            int(value) if type(value) is bool else value for value in parameters
+        )
     try:
         if len(sql) > _MAX_SQL or size(sql) > _MAX_SQL:
             raise SnapshotReadError("snapshot_limit")
-        if len(parameters) > _MAX_BINDS or sum(map(size, parameters)) > MAX_VALUE:
+        if sum(map(size, parameters)) > MAX_VALUE:
             raise SnapshotReadError("snapshot_limit")
     except UnicodeError:
         raise SnapshotReadError("snapshot_denied") from None
     # SQLite's single-statement execute rejects trailing statements. Restrict
     # the entry point too, including EXPLAIN and commands with no authorizer event.
-    if "\0" in sql or not re.match(r"\s*select\b", sql, re.ASCII | re.IGNORECASE):
+    entry = r"\s*(?:select|with)\b" if generated else r"\s*select\b"
+    if "\0" in sql or not re.match(entry, sql, re.ASCII | re.IGNORECASE):
         raise SnapshotReadError("snapshot_denied")
     if ";" in sql:
         import sqlite3
@@ -140,10 +153,16 @@ def install(
         if allowed_columns is None:
             raise SnapshotReadError("snapshot_denied")
         # Missing quoted identifiers must never silently become string literals.
-        dqs = getattr(sqlite3, "SQLITE_DBCONFIG_DQS_DML")
-        getattr(connection, "setconfig")(dqs, False)
-        if getattr(connection, "getconfig")(dqs):
-            raise SnapshotReadError("sqlite_unavailable")
+        # SQLite attributes CTE reads to a source, just like views and
+        # triggers. Disable both schema programs before admitting CTEs.
+        for flag in ("DQS_DML", "ENABLE_VIEW", "ENABLE_TRIGGER"):
+            option = getattr(sqlite3, "SQLITE_DBCONFIG_" + flag, None)
+            if option is None:
+                raise SnapshotReadError("sqlite_unavailable")
+            getattr(connection, "setconfig")(option, False)
+            if getattr(connection, "getconfig")(option):
+                raise SnapshotReadError("sqlite_unavailable")
+        install_functions(connection)
     # Python 3.10 hosts can run PostgreSQL without these SQLite controls.
     set_limit = getattr(connection, "setlimit")
     get_limit = getattr(connection, "getlimit")
@@ -191,7 +210,7 @@ def install(
         database: str | None,
         source: str | None,
     ) -> int:
-        if source is not None:  # No execution through schema-defined programs.
+        if source is not None and scope is not Scope.GENERATED:
             return sqlite3.SQLITE_DENY
         if scope is Scope.UPDATE and action == sqlite3.SQLITE_UPDATE:
             if (

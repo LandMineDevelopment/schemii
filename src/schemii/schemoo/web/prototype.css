@@ -108,7 +108,7 @@ h3 { margin: 8px 0; font-size: 13px; }
 #sources button:focus-visible, .relationship button:focus-visible { outline-offset: -2px; }
 .relationship { display: flex; gap: 9px; align-items: center; padding: 3px 6px; border-left: 2px solid var(--line); }
 .relationship + .relationship { margin-top: 4px; }
-.relationship button { flex: 1; min-width: 0; text-align: left; padding: 5px 0; background: transparent; border: 0; color: var(--muted); font: 12px/1.55 var(--font-mono); overflow-wrap: anywhere; }
+.relationship button { flex: 1; min-width: 0; text-align: left; padding: 5px; background: transparent; border: 0; color: var(--muted); font: 12px/1.55 var(--font-mono); overflow-wrap: anywhere; }
 .relationship.in-preview { border-color: var(--preview-path); background: var(--preview-bg); }
 .relationship.in-preview button { color: var(--text); }
 .relationship.cyclic { border-color: var(--danger); }

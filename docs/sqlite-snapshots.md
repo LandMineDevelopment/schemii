@@ -3,11 +3,15 @@
 A normal `./start.sh` launch keeps PostgreSQL metadata and target behavior unchanged.
 Use `--sqlite-snapshots` **on each start or rebuild** that should expose the
 selected instance's approved snapshots. Provisioning and mounting grant no user
-access. A managed read grant covers the **whole dataset**. Only provision data
-suitable for that scope. Readers use a saved diagram in Schemii to query the
-copy. They cannot upload a file, connect to a live database file or change the
-schema or data. Migrations, Schemoo models, Schemer dashboards and AI are
-unavailable for SQLite.
+access. **App tools** give direct access to the **whole dataset**. Readers can
+query the copy from a saved diagram in Schemii. They cannot upload a file,
+connect to a live database file or change the snapshot's schema or data.
+
+With **Analytics** and the corresponding app permissions, authors can build
+Schemoo models and Schemer dashboards. For dashboard viewing only, grant
+Schemer viewing, **Analytics** on the matching profile and the dashboard
+together. Leave **App tools** and **AI** off. Separately authorized AI tools
+can discover and analyze permitted data.
 
 ## Prepare a trusted copy
 

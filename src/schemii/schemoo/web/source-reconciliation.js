@@ -1,7 +1,6 @@
 import { ensureAliasConnections } from "./alias-model.js";
 import { catalogContract } from "./model-draft.js";
 
-const relationshipFields = ["id","name","sourceTable","sourceColumn","targetTable","targetColumn"];
 const edgeKey = (relationshipId, source, target) => JSON.stringify([relationshipId,source,target]);
 
 function mergeContract(contract, current) {
@@ -44,17 +43,7 @@ export function reconcileSourceCatalog(draft,catalog) {
     draft.nodes.push({id,table:table.name,label:table.name,...(Number.isFinite(position?.x)&&Number.isFinite(position?.y)?{x:position.x,y:position.y}:{})});
     canonical.set(table.name,id);
   }
-  const tuples=new Set((draft.edges || []).map(edge=>edgeKey(edge.relationshipId,edge.source,edge.target)));
-  const ids=new Set((draft.edges || []).map(edge=>edge.id));
-  for(const relationship of catalog.relationships || []) {
-    const source=canonical.get(relationship.sourceTable),target=canonical.get(relationship.targetTable);
-    if(!source||!target||tuples.has(edgeKey(relationship.id,source,target)))continue;
-    let id=`source_fk_${relationship.id}`,suffix=2;
-    while(ids.has(id))id=`source_fk_${relationship.id}_${suffix++}`;
-    draft.edges.push({id,relationshipId:relationship.id,source,target,enabled:false});
-    ids.add(id);tuples.add(edgeKey(relationship.id,source,target));
-  }
-  ensureAliasConnections(draft,catalog);
+  ensureSourceConnections(draft, catalog, canonical);
   // Physical columns come from the live catalog. Discard obsolete output choices,
   // including alias choices, but preserve predicates and calculations for repair.
   // Missing tables remain explicit structural issues rather than losing selections.
@@ -67,6 +56,21 @@ export function reconcileSourceCatalog(draft,catalog) {
   if(Array.isArray(draft.exposedFields))draft.exposedFields=draft.exposedFields.filter(available);
   if(Array.isArray(draft.fields))draft.fields=draft.fields.filter(available);
   return result;
+}
+
+export function ensureSourceConnections(draft, catalog, canonical) {
+  const tuples = new Set(draft.edges.map(edge => edgeKey(edge.relationshipId, edge.source, edge.target)));
+  const ids = new Set(draft.edges.map(edge => edge.id));
+  for (const relationship of catalog.relationships || []) {
+    const source = canonical.get(relationship.sourceTable), target = canonical.get(relationship.targetTable);
+    const tuple = edgeKey(relationship.id, source, target);
+    if (!source || !target || tuples.has(tuple)) continue;
+    let id = `source_fk_${relationship.id}`, suffix = 2;
+    while (ids.has(id)) id = `source_fk_${relationship.id}_${suffix++}`;
+    draft.edges.push({ id, relationshipId: relationship.id, source, target, enabled: false });
+    ids.add(id); tuples.add(tuple);
+  }
+  ensureAliasConnections(draft, catalog);
 }
 
 export function acceptSourceIssue(draft,catalog,issue) {
@@ -94,7 +98,7 @@ export function acceptSourceIssue(draft,catalog,issue) {
     const current=catalogContract(catalog).relationships.find(relationship=>relationship.id===issue.relationshipId);
     const index=draft.sourceContract.relationships.findIndex(relationship=>relationship.id===issue.relationshipId);
     if(!current||index<0)return false;
-    draft.sourceContract.relationships[index]=Object.fromEntries(relationshipFields.map(key=>[key,current[key]||""]));
+    draft.sourceContract.relationships[index]=current;
     for(const edge of draft.edges || []) if(edge.relationshipId===issue.relationshipId)edge.enabled=false;
     return true;
   }

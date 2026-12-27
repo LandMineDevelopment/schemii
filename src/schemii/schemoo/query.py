@@ -7,6 +7,7 @@ import re
 
 from sqlglot import exp
 
+from schemii.common.api.errors import ApiProblem
 from schemii.common.backends.adapter import AnalyticsDialect
 from schemii.common.backends.results import Statement
 
@@ -27,13 +28,15 @@ class GeneratedQuery:
     metadata: dict
 
     def render(self) -> QueryPlan:
-        statement = self.dialect.compile(
-            self.select, tuple(self.parameters),
-            catalog_fingerprint=self.metadata["catalogFingerprint"],
-        )
-        return QueryPlan(
-            statement, {**self.metadata, "sql": self.dialect.display_sql(statement)}
-        )
+        try:
+            statement = self.dialect.compile(
+                self.select, tuple(self.parameters),
+                catalog_fingerprint=self.metadata["catalogFingerprint"],
+            )
+            sql = self.dialect.display_sql(statement)
+        except ValueError as error:
+            raise ApiProblem(422, "invalid_model_query", str(error)) from error
+        return QueryPlan(statement, {**self.metadata, "sql": sql})
 
 
 def validate_scalar(value: object) -> None:

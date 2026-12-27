@@ -1,4 +1,5 @@
 import { element } from '#common/dom.js';
+import { mappingLabel } from './relationships.js';
 
 export function repetitionDiagnostics(plan) {
   return (plan?.repetitionDiagnostics || []).filter(item => item.code === 'measure_repetition');
@@ -38,9 +39,12 @@ export function openRepetitionInspector(plan, { draft, onCreateSummary, onEditSu
     const section = element('section', { className: 'repetition-measure' }, [element('h3', { text: diagnostic.measure.label })]);
     const paths = element('ul');
     for (const relationship of diagnostic.relationships) {
+      const { source, target } = relationship;
+      const children = source.columns ?? [source.column], parents = target.columns ?? [target.column];
+      const pairs = children.map((sourceColumn, i) => ({ sourceColumn, targetColumn: parents[i] }));
       paths.append(element('li', {}, [
         element('strong', { text: relationship.path.map(item => item.label).join(' → ') }),
-        element('p', { text: `${relationship.source.label}.${relationship.source.column} → ${relationship.target.label}.${relationship.target.column}` }),
+        element('p', { text: mappingLabel(source.label, target.label, pairs) }),
       ]));
     }
     section.append(paths, element('p', { text: diagnostic.measure.aggregate === 'avg'

@@ -60,15 +60,18 @@ def normalized_type(value: str | None) -> str:
     return _ALIASES.get(value, value)
 
 
+def comparison_group(kind: str | None) -> str:
+    value = normalized_type(kind)
+    if value in _NUMERIC:
+        return "numeric"
+    if value == "character varying":
+        return "text"
+    return value if value in _EQUALITY else ""
+
+
 def comparable_types(left: str | None, right: str | None) -> bool:
-    left, right = normalized_type(left), normalized_type(right)
-    if left not in _EQUALITY or right not in _EQUALITY:
-        return False
-    return (
-        left == right
-        or {left, right} <= _NUMERIC
-        or {left, right} <= {"text", "character varying"}
-    )
+    group = comparison_group(left)
+    return bool(group) and group == comparison_group(right)
 
 
 _FAMILIES: dict[str, TypeFamily] = {

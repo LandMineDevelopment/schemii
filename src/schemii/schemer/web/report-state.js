@@ -1,5 +1,5 @@
 import { exposedFields } from '#model/model-state.js';
-import { fieldLabel, nodeColumns } from '#model/model-columns.js';
+import { fieldLabel } from '#model/model-columns.js';
 import { serializeCsv } from '#common/csv.js';
 
 export function reportDraft(model, explore = model.explore) {
@@ -15,15 +15,6 @@ export function availableFields(draft, catalog, search = '') {
   const needle = search.trim().toLocaleLowerCase();
   return exposedFields(draft, catalog).map(field => ({ ...field, label: fieldLabel(draft, catalog, field) }))
     .filter(field => field.label.toLocaleLowerCase().includes(needle));
-}
-export function aggregateChoices(draft, catalog, field) {
-  const node = draft.nodes.find(n => n.id === field.table);
-  if (node?.derivation?.kind === 'aggregate') return [['none', 'Summary value']];
-  const type = nodeColumns(draft, catalog, node).find(c => c.name === field.column)?.dataType || '';
-  const numeric = /^(smallint|integer|bigint|numeric|decimal|real|double precision)/.test(type);
-  const comparable = numeric || /^(date|timestamp|time|text|character|varchar)/.test(type);
-  return [['none', 'Plain field'], ['count', 'Count'], ['count_distinct', 'Count distinct'],
-    ...(numeric ? [['sum', 'Sum'], ['avg', 'Average']] : []), ...(comparable ? [['min', 'Minimum'], ['max', 'Maximum']] : [])];
 }
 export function csvContent(result) {
   return serializeCsv(result.columns.map(column => column.name), result.rows);

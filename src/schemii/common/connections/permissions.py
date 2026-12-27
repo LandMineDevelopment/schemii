@@ -120,7 +120,10 @@ class ProductConnectionAccess:
                 self._authorize(actor_id, profile)
                 return profile
         profile = self._connections.get(SCHEMII_CONNECTION_OWNER_ID, connection_id)
-        self._authorize(actor_id, profile)
+        # Saved model definitions can include a schema baseline even offline.
+        # Require the product's file rights before releasing that metadata.
+        required = required_grants(self.product, ()) if is_file_id(connection_id) else ()
+        self._authorize(actor_id, profile, required=required)
         return profile
 
     def saved_binding(self, actor_id: str, profile: ConnectionProfile) -> TargetBinding:
@@ -274,13 +277,9 @@ class ProductConnectionAccess:
                 budget = ReadBudget.start(deadline, cancel)
                 selected = decide()
                 if selected.file is not None:
-                    files = self._connections.backends.for_target(selected.file).files
-                    if files is None:
-                        raise BackendUnavailableError()
                     check_turn()
                     budget.check()
-                    files.validate(selected.file, actor_id, budget)
-                    budget.check()
+                    selected.validate_file(self._connections, budget)
                     selected.require_current(decide(selected.permissions))
                 check_turn()
                 budget.check()

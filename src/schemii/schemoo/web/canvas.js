@@ -1,10 +1,10 @@
 import { createLinkLayer, svgNode } from "./canvas-links.js";
 import { PREVIEW_OUTPUT_LIMIT } from "./preview-state.js";
-import { comparableTypes, validateLogicalRelationship } from "./logical-relationships.js";
+import { validateLogicalRelationship } from "./logical-relationships.js";
 import { GraphViewport } from "#common/graph-viewport.js";
 import { isAlias } from "./alias-model.js";
 import { setFieldExposure } from "./model-state.js";
-import { nodeColumns } from "./model-columns.js";
+import { comparableColumns, nodeColumns } from "./model-columns.js";
 import { indexColumnBindings } from "./model-filter-links.js";
 import { createIconElement } from "/assets/common/ui.js";
 
@@ -46,7 +46,6 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
   function syncConnection() {
     const focused = document.activeElement?.closest(".sc-column");
     let focusTarget;
-    const compatibleTypes = new Map();
     for (const view of fieldViews.values()) {
       const { row, node, column, input, quick, label } = view;
       if (input.disabled !== connecting) {
@@ -62,9 +61,7 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
       }
       if (connecting) {
         const chosen = connectionSource?.node.id === node.id && connectionSource.column.name === column.name;
-        const type = column.dataType;
-        if (!compatibleTypes.has(type)) compatibleTypes.set(type, comparableTypes(connectionSource ? connectionSource.column.dataType : type, type));
-        const compatible = !node.derivation && compatibleTypes.get(type);
+        const compatible = !node.derivation && comparableColumns(connectionSource?.column || column, column);
         row.classList.toggle("sc-connection-source", chosen);
         row.classList.toggle("sc-connection-target", !!connectionSource && compatible && !chosen);
         row.classList.toggle("sc-connection-invalid", !compatible);

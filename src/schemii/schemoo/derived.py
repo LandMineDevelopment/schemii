@@ -11,20 +11,12 @@ import math
 from uuid import UUID
 
 from .join_types import type_family
+from .joins import Join, same_comparison, unique_keys
 from .models import Derivation
 
 
 ARITHMETIC = {"add", "subtract", "multiply", "divide"}
 AGGREGATES = {"list", "count", "count_distinct", "sum", "avg", "min", "max"}
-
-
-def unique_keys(model, source):
-    table = model.table_details[model.nodes[source]["table"]]
-    keys = [key for key in table.get("uniqueKeys", []) if key and all(
-        model.column_details[table["name"]][column].nullable is False for column in key)]
-    if table.get("primaryKey"):
-        keys.append(table["primaryKey"])
-    return keys
 
 
 def validate_conditions(model, output, owner, kind):
@@ -115,10 +107,11 @@ def configure(model):
             if not any(set(key).issubset(targets) for key in unique_keys(model, target)):
                 raise ValueError("The summary connection must include the target's complete primary key or a nonnullable unique key.")
             for item in mappings:
-                source_type = type_family(model.column_details[model.nodes[source]["table"]][item["source"]])
-                target_type = type_family(model.column_details[model.nodes[target]["table"]][item["target"]])
-                if source_type and target_type and source_type != target_type:
-                    raise ValueError("Summary connection columns must have compatible data types.")
+                left = model.column_details[model.nodes[source]["table"]][item["source"]]
+                right = model.column_details[model.nodes[target]["table"]][item["target"]]
+                if (not model.dialect.comparable_types(left.data_type, right.data_type)
+                        or not same_comparison(model, source, left.name, target, right.name)):
+                    raise ValueError("Summary connection keys need matching types and equality comparisons.")
         elif definition["kind"] == "aggregate":
             # Existing persisted definitions group by their owning record key.
             if not any(set(key).issubset(groups) for key in unique_keys(model, source)):
@@ -179,10 +172,12 @@ def attach(model):
         groups = definition["groupBy"]
         connection = definition.get("connection")
         target = connection["target"] if connection else source
-        mapping = connection["columns"][0] if connection else None
-        model.edges[edge_id] = {"id": edge_id, "source": key, "target": target,
-                                "sourceColumn": mapping["source"] if mapping else groups[0] if groups else "",
-                                "targetColumn": mapping["target"] if mapping else groups[0] if groups else "",
-                                "derived": True, "enabled": True}
+        pairs = (
+            tuple((pair["source"], pair["target"]) for pair in connection["columns"])
+            if connection else tuple((column, column) for column in groups)
+        )
+        # Row expressions inline. A summary groups by its entire mapped key
+        # and configure() requires a complete key on the other side.
+        model.edges[edge_id] = Join(key, target, "derived", pairs, frozenset((key, target)))
         model.graph[key].append((target, edge_id))
         model.graph[target].append((key, edge_id))

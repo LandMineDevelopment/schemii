@@ -49,18 +49,48 @@ class SourceTableContract(Contract):
     primaryKey: list[Identifier] = Field(default_factory=list, max_length=32)
 
 
+class SourceColumnPair(Contract):
+    sourceColumn: Identifier
+    targetColumn: Identifier
+
+
 class SourceRelationshipContract(Contract):
     id: Identifier
     name: str = Field(default="", max_length=200)
+    sourceNamespace: Identifier | None = None
     sourceTable: Identifier
-    sourceColumn: Identifier
+    targetNamespace: Identifier | None = None
     targetTable: Identifier
-    targetColumn: Identifier
+    pairs: list[SourceColumnPair] = Field(min_length=1, max_length=1000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_singleton(cls, value):
+        """Read old baselines and live singleton documents without storing two versions."""
+        if not isinstance(value, dict):
+            return value
+        # The catalog can include a live UI hint. It is never saved as key evidence.
+        if "sourceUnique" in value:
+            value = {key: part for key, part in value.items() if key != "sourceUnique"}
+        if bool(value.get("sourceNamespace")) != bool(value.get("targetNamespace")):
+            raise ValueError("Both relationship namespaces are required together.")
+        if "sourceColumn" in value or "targetColumn" in value:
+            value = dict(value)
+            single = [{key: value.pop(key, None) for key in ("sourceColumn", "targetColumn")}]
+            if value.setdefault("pairs", single) != single:
+                raise ValueError("The relationship columns disagree with the ordered pairs.")
+        return value
 
 
 class SourceContract(Contract):
     tables: list[SourceTableContract] = Field(default_factory=list, max_length=100)
     relationships: list[SourceRelationshipContract] = Field(default_factory=list, max_length=200)
+
+    @model_validator(mode="after")
+    def unique_relationships(self):
+        if len({r.id for r in self.relationships}) != len(self.relationships):
+            raise ValueError("Duplicate source relationship IDs are not allowed.")
+        return self
 
 
 class DomainValues(Contract):

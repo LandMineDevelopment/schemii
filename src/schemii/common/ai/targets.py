@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import BackendUnavailableError
-from schemii.common.connections.models import is_file_id
+from schemii.common.connections.models import is_file_id, is_working_id
 from schemii.common.connections.operations import (
     TargetBinding,
     TargetChangedError,
@@ -27,16 +27,25 @@ from schemii.common.connections.service import ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
 
 
+def needs_working_session(product, key):
+    # Schemii working-copy reads require the initiating WriteSession. A
+    # background assistant turn has no such login. Analytics use separate roles.
+    return product == "schemii" and is_working_id(key)
+
+
 def ai_file_grants(auth, actor, product, profiles):
     """Only grant-bearing picker results can enter a file assistant inventory."""
     if not auth or not auth.enabled or not any(is_file_id(p.id) for p in profiles):
         return {}
     return {g["connection_id"]: g for _, g in auth.authoring_grants(actor, product)
-            if g.get("allow_ai") is True and is_file_id(g["connection_id"])}
+            if g.get("allow_ai") is True and is_file_id(g["connection_id"])
+            and not needs_working_session(product, g["connection_id"])}
 
 
 def supports_assistant(connections, actor, product, profile, *, grant=None) -> bool:
     """Filter an already grant-scoped inventory, including detached admin snapshots."""
+    if needs_working_session(product, profile.id):
+        return False
     try:
         connections.check_profile_operation(
             actor, product, profile, TargetOperation.AI_READ, grant=grant
@@ -91,21 +100,30 @@ def use_probe(
     operation: TargetOperation,
     *,
     check_sources=None,
+    also=(),
 ):
     """Recheck assistant authority after waiting for the target and before disclosure."""
     actor, key = binding.actor_id, binding.identity.profile_id
 
+    # Keep file checks on the original role and permit. A second file
+    # validation inside the provider's callback would need a nested reader.
+    joint = isinstance(access, ProductConnectionAccess) and is_file_id(key)
+    options = {"also": (TargetOperation.AI_READ, *also)} if joint else {}
+
     def check_access():
-        check_target(access, actor, key, operation, expected=binding)
+        if not joint:
+            check_target(access, actor, key, operation, *also, expected=binding)
         if check_sources is not None:
             check_sources()
 
     with discovery_errors():
         with access.use_operation(
-            actor, key, operation, expected=binding, check_access=check_access
+            actor, key, operation, expected=binding, check_access=check_access, **options
         ) as target:
             check_access()
             yield target
+        if joint:
+            check_target(access, actor, key, operation, *also, expected=binding)
         check_access()
 
 

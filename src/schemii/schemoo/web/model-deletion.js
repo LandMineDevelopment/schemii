@@ -15,7 +15,7 @@ export function confirmModelDeletion(model) {
   confirm.disabled = true;
   const body = element("div", { className: "ui-confirmation__body" }, [
     element("p", { text: `Are you sure you want to delete “${model.name}”?` }),
-    element("p", { className: "hint", text: "This permanently deletes the saved model, its layout, and saved previews. Your PostgreSQL tables and data are not changed. This cannot be undone." }),
+    element("p", { className: "hint", text: "This permanently deletes the saved model, its layout, and saved previews. Your source tables and data stay unchanged. This cannot be undone." }),
     status, dependents, error,
   ]);
   dialog.append(element("header", { className: "ui-dialog__head" }, [element("h2", { text: "Delete model?" })]),

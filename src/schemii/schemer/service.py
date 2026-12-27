@@ -12,8 +12,16 @@ import time
 import anyio
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.backends import BackendUnavailableError, TargetOperation
+from schemii.common.backends.budgets import ReadBudget
 from schemii.common.backends.errors import ConsoleCancelledError
+from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
+from schemii.common.connections.access import checked_decision
+from schemii.common.connections.file_http import snapshot_problem, working_problem
+from schemii.common.connections.models import is_file_id, is_working_id
+from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.schemoo.service import document, load_model, model_catalog, plan_query
+from .access import OwnerReportAccess, ReportAccess
 from .admission import join, run_cleanup, run_native
 
 
@@ -24,6 +32,39 @@ def report_plan(services, owner, body, *, fresh=False, bounded=True):
     plan = plan_query(model_catalog(services, owner, model, fresh=fresh),
                       model.definition, body.explore, model.catalog_fingerprint, _bounded=bounded)
     return model, plan
+
+
+def check_delivery(access, owner, model, fingerprint=None):
+    """Buffered rows can outlive both the last page check and the source lease."""
+    try:
+        if isinstance(access, OwnerReportAccess) and model is not None:
+            access.check_source(owner, model.connection_id, model.database, model.connection_owner_id or owner)
+        else:
+            access.check()
+        if not fingerprint or not isinstance(access, (OwnerReportAccess, ReportAccess)):
+            return
+        binding = access.binding
+        key = binding.identity.profile_id
+        if not is_file_id(key):
+            return
+        if is_working_id(key):
+            # Compare schema only. A concurrent data edit must not replay the report.
+            with access.use_operation(owner, key, TargetOperation.INSPECT_READABLE, expected=binding) as target:
+                with target.adapter.session(model.namespace) as session:
+                    if session.inspect_readable().schema.fingerprint != fingerprint:
+                        raise ApiProblem(409, "report_connection_changed", "The report schema changed. Reload the report.")
+        else:
+            # Validate immutable bytes without contending with the producer's profile lock.
+            connections = access.services.connections
+            selected = checked_decision(connections, (binding, access.permissions), access.operation)
+            selected.validate_file(connections, ReadBudget.start())
+            access.check()
+    except (BackendUnavailableError, ConnectionNotFoundError, SnapshotError, SnapshotReadError, WorkingError) as error:
+        if isinstance(error, (SnapshotError, SnapshotReadError, WorkingError)) and error.code.endswith(
+            ("_limit", "_busy", "_timeout", "_cancelled")
+        ):
+            raise (working_problem(error) if isinstance(error, WorkingError) else snapshot_problem(error)) from error
+        raise ApiProblem(409, "report_connection_changed", "The report source is unavailable. Reload the report.") from error
 
 
 def _materialize(console, owner, receipt, plan, limit, stopped):
@@ -57,7 +98,7 @@ def _materialize(console, owner, receipt, plan, limit, stopped):
             warnings.append("The database result reached an execution resource limit.")
         return {"plan": plan, "columns": columns, "rows": rows,
                 "elapsedMs": round((time.monotonic() - started) * 1000, 3),
-                "rowLimit": limit, "limitReached": len(rows) >= limit,
+                "rowLimit": limit, "limitReached": truncated or len(rows) >= limit,
                 "warnings": warnings}
     finally:
         # Fetch final state because even failed runs may have produced results.
@@ -158,6 +199,6 @@ async def _execute(services, owner, model, plan, row_limit, started):
         raise
     response = work.result()
     if access is not None:
-        await run_native(access.check)
+        await run_native(check_delivery, access, owner, model, plan.statement.catalog_fingerprint)
     response["elapsedMs"] = round((time.monotonic() - started) * 1000, 3)
     return response

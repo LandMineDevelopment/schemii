@@ -10,8 +10,12 @@ from time import monotonic
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends.adapter import AnalyticsDialect
-from schemii.common.backends.schema import SchemaColumn
+from schemii.common.backends.schema import SchemaColumn, SchemaModel
+from schemii.common.connections.models import is_file_id
 from schemii.common.connections.operations import TargetBinding, TargetOperation
+from schemii.schemii.workspaces.layout import workspace_positions
+
+from .relationships import baseline, column_pairs, equality_key, project_relationships, signature
 
 
 def source_token_prefix(binding: TargetBinding, namespace: str) -> str:
@@ -43,6 +47,68 @@ class ModelCatalog:
     columns: dict[str, dict[str, SchemaColumn]]
     dialect: AnalyticsDialect
     assistant: bool = False
+    unique_sources: frozenset[str] = frozenset()
+
+
+def project_catalog(
+    live: SchemaModel, projected: SchemaModel, *, binding: TargetBinding, database: str,
+    namespace: str, dialect: AnalyticsDialect, assistant: bool = False,
+) -> ModelCatalog:
+    """Fields, visible keys and FK comparison evidence share one inspected schema."""
+    if (live.namespace != namespace or projected.namespace != namespace
+            or live.engine != binding.identity.resource.backend
+            or (live.identity is not None and live.identity != binding.identity)
+            or live.database != database or (dialect.engine, dialect.version) != (live.engine, live.version)
+            or live.fingerprint != projected.fingerprint or live.engine != projected.engine
+            or live.version != projected.version or live.database != projected.database):
+        raise ApiProblem(409, "model_source_changed", "The database schema changed. Reload its source.")
+    relations = {}
+    for relation in (*live.tables, *live.views, *live.materialized_views):
+        if relation.namespace == namespace:
+            if relation.name in relations:
+                raise ApiProblem(409, "model_source_changed", "The source has ambiguous relation names.")
+            relations[relation.name] = relation
+    # Assign opaque numbers only among visible fields in this one inspection.
+    # Even the name of a column's collation may identify a protected object.
+    comparisons = {}
+
+    def field(column, native):
+        comparison = equality_key(native)
+        return {**column.model_dump(by_alias=True), "family": column.family,
+                "comparisonGroup": dialect.comparison_group(column.data_type),
+                "equalityGroup": comparisons.setdefault(comparison, len(comparisons) + 1)
+                if comparison is not None else None}
+
+    tables, columns = [], {}
+    for relation in (*projected.tables, *projected.views, *projected.materialized_views):
+        if relation.namespace != namespace:
+            continue
+        visible = {c.name: c for c in relation.columns}
+        full = relations.get(relation.name)
+        native = {c.name: c for c in full.columns} if full else {}
+        if (full is None or full.kind != relation.kind or relation.name in columns
+                or len(visible) != len(relation.columns)
+                or len(native) != len(full.columns) or not visible.keys() <= native.keys()):
+            raise ApiProblem(409, "model_source_changed", "The database schema changed. Reload its source.")
+        columns[relation.name] = visible
+        primary = full.primary_key
+        tables.append({
+            "name": relation.name,
+            "columns": [field(c, native[c.name]) for c in visible.values()],
+            "primaryKey": list(primary.columns) if primary and primary.validated
+                          and all(c in visible for c in primary.columns) else [],
+            "uniqueKeys": [list(key.columns) for key in full.unique_constraints if key.validated
+                           and key.columns and all(c in visible for c in key.columns)],
+        })
+    relationships, unique_sources = project_relationships(live, columns, relations, namespace)
+    document = {
+        "connectionId": binding.identity.profile_id, "connectionRevision": binding.identity.revision,
+        "namespace": namespace, "database": database, "fingerprint": live.fingerprint,
+        "supportsListAggregate": dialect.supports_list_aggregate,
+        "tables": tables, "relationships": relationships,
+        "notice": "Live schema · Model saves never change the database.", "positions": [],
+    }
+    return ModelCatalog(document, columns, dialect, assistant, unique_sources)
 
 
 def assistant_inspections(binding):
@@ -64,7 +130,11 @@ class ModelCatalogs:
         # read. Never consult or populate the editing cache for that snapshot.
         access = services.connections
         read = TargetOperation.MODEL_READ if access.product == "schemoo" else access.operation
-        binding = access.check_operation(owner, connection_id, read, expected=expected)
+        file_model = access.product == "schemoo" and is_file_id(connection_id)
+        if file_model:
+            binding, rights = access.check_permissions(owner, connection_id, read, expected=expected)
+        else:
+            binding = access.check_operation(owner, connection_id, read, expected=expected)
         if expected_profile is not None and access.get(owner, connection_id) != expected_profile:
             raise ApiProblem(409, "model_source_changed", "The database connection changed. Reload its source.")
         assistant = getattr(access, "assistant", False)
@@ -83,11 +153,12 @@ class ModelCatalogs:
                 access.check_operation(owner, connection_id, inspect, expected=binding)
                 access.check_operation(owner, connection_id, read, expected=binding)
                 return result
-        def check_read():
-            access.check_operation(owner, connection_id, read, expected=binding)
-
-        with access.use_operation(owner, connection_id, inspect, expected=binding,
-                                  check_access=check_read) as target:
+        # The file provider already owns a read permit. Intersect inspection
+        # and modeling on that same role without opening another reader from
+        # its in-transaction access callback.
+        options = ({"also": (read,), "expected_permissions": rights} if file_model else
+                   {"check_access": lambda: access.check_operation(owner, connection_id, read, expected=binding)})
+        with access.use_operation(owner, connection_id, inspect, expected=binding, **options) as target:
             database = target.adapter.database
             dialect = target.adapter.dialect
             if not isinstance(dialect, AnalyticsDialect):
@@ -99,48 +170,13 @@ class ModelCatalogs:
                     projected = readable.visible()
                 else:
                     live = projected = session.inspect_catalog()
-        # Use only names, types and columns from the same authorized projection.
-        # Schemoo also needs keys, but only when every component is visible.
-        keys = {relation.name: relation for relation in live.objects if relation.namespace == namespace
-                and (relation.primary_key or relation.unique_constraints)}
-        tables, columns = [], {}
-        for relation in (*projected.tables, *projected.views, *projected.materialized_views):
-            if relation.namespace != namespace:
-                continue
-            visible_columns = {c.name: c for c in relation.columns}
-            columns[relation.name] = visible_columns
-            full = keys.get(relation.name, relation)
-            primary_key = full.primary_key
-            tables.append({
-                "name": relation.name,
-                "columns": [c.model_dump(by_alias=True) for c in visible_columns.values()],
-                "primaryKey": list(primary_key.columns) if primary_key and primary_key.validated
-                              and all(c in visible_columns for c in primary_key.columns) else [],
-                "uniqueKeys": [list(key.columns) for key in full.unique_constraints if key.validated
-                               and all(c in visible_columns for c in key.columns)],
-            })
-        relationships, omitted = [], 0
-        for rel in live.relationships:
-            if (len(rel.source_columns) != 1 or not rel.target_columns or len(rel.target_columns) != 1
-                    or rel.source_namespace != namespace or rel.target_namespace != namespace
-                    or rel.source_columns[0] not in columns.get(rel.source_table, {})
-                    or rel.target_columns[0] not in columns.get(rel.target_table, {})):
-                omitted += 1
-                continue
-            relationships.append({
-                "id": hashlib.sha256(f"{rel.source_table}:{rel.name}".encode()).hexdigest()[:20],
-                "name": rel.name, "sourceTable": rel.source_table,
-                "sourceColumn": rel.source_columns[0], "targetTable": rel.target_table,
-                "targetColumn": rel.target_columns[0],
-            })
-        document = {"connectionId": connection_id, "connectionRevision": binding.identity.revision,
-                  "namespace": namespace, "database": database, "fingerprint": live.fingerprint,
-                  "tables": tables, "relationships": relationships,
-                  "notice": f"Live schema · {omitted} composite or cross-schema relationships omitted. Model saves never change the database.",
-                  "positions": []}
-        result = ModelCatalog(document, columns, dialect, assistant)
-        access.check_operation(owner, connection_id, inspect, expected=binding)
-        check_read()
+        result = project_catalog(live, projected, binding=binding, database=database,
+                                 namespace=namespace, dialect=dialect, assistant=assistant)
+        if file_model:
+            access.check_operation(owner, connection_id, inspect, expected=binding, **options)
+        else:
+            access.check_operation(owner, connection_id, inspect, expected=binding)
+            access.check_operation(owner, connection_id, read, expected=binding)
         if not restricted:
             with self._lock:
                 if expected_profile is not None:
@@ -156,23 +192,23 @@ class ModelCatalogs:
         return result
 
 
-def initial_positions(services, owner, catalog):
-    """Seed presentation only; saved models never depend on a design workspace."""
-    matches = [w for w in services.workspaces.list(owner)
-               if (w.connection_id, w.database, w.namespace) ==
-               (catalog["connectionId"], catalog["database"], catalog["namespace"])]
-    if not matches:
-        return catalog
-    # Stable choice, not an ambiguous target resolver. This only seeds layout.
-    workspace = min(matches, key=lambda w: (w.created_at, w.id))
-    catalog["workspaceId"] = workspace.id
-    design = services.designs.get(owner, workspace.id)
-    layout = services.designs.get_layout(owner, workspace.id)
-    names = {t.id: t.name for t in design.content.tables}
-    live_names = {table["name"] for table in catalog["tables"]}
-    catalog["positions"] = [{"name": names[p.object_id], "x": p.x, "y": p.y}
-                            for p in layout.content.objects
-                            if p.layer == "tables" and names.get(p.object_id) in live_names]
+def initial_positions(services, owner, catalog, binding):
+    """Seed presentation only from visible relations on the inspected target."""
+    if (binding.product != "schemoo" or binding.actor_id != owner
+            or binding.identity.profile_id != catalog["connectionId"]
+            or binding.identity.revision != catalog["connectionRevision"]):
+        raise ApiProblem(409, "model_source_changed", "Reload the model source.")
+    placement = workspace_positions(
+        services.workspaces, services.designs, services.workspace_connections,
+        binding, catalog["database"], catalog["namespace"],
+    )
+    if placement:
+        workspace_id, positions = placement
+        catalog["workspaceId"] = workspace_id
+        catalog["positions"] = [
+            {"name": table["name"], "x": position.x, "y": position.y}
+            for table in catalog["tables"] if (position := positions.get(table["name"])) is not None
+        ]
     return catalog
 
 
@@ -181,11 +217,10 @@ def catalog_contract(catalog):
     return {
         "tables": [{"name": table["name"], "primaryKey": list(table.get("primaryKey", [])),
                     "columns": [{"name": column["name"], "dataType": column.get("dataType", ""),
-                                 "nullable": column.get("nullable", True)}
+                                 "nullable": column.get("nullable") is not False}
                                 for column in table.get("columns", [])]}
                    for table in catalog.get("tables", [])],
-        "relationships": [{key: relationship.get(key, "") for key in
-                           ("id", "name", "sourceTable", "sourceColumn", "targetTable", "targetColumn")}
+        "relationships": [baseline(relationship, catalog["namespace"])
                           for relationship in catalog.get("relationships", [])],
     }
 
@@ -202,9 +237,17 @@ def source_drift(catalog, definition):
             nodes_by_table.setdefault(node["table"], []).append(node["id"])
     unrestricted = definition.get("exposedFields") is None
     referenced = {(field.get("table"), field.get("column")) for field in definition.get("exposedFields") or []}
+    prior = {r["id"]: r for r in contract.get("relationships", [])}
+    used_edges: dict[str, list[dict]] = {}
     for edge in definition.get("edges", []):
         if edge.get("kind") == "logical":
             referenced.update((edge.get(side), edge.get(f"{side}Column")) for side in ("source", "target"))
+            continue
+        key = edge["relationshipId"]
+        used_edges.setdefault(key, []).append(edge)
+        if key in prior:
+            for child, parent in column_pairs(prior[key]):
+                referenced.update(((edge["source"], child), (edge["target"], parent)))
     for scope in definition.get("scopes", []):
         for option in scope.get("alternatives", []):
             referenced.update((condition.get("table"), condition[key]) for condition in option.get("conditions", [])
@@ -256,30 +299,24 @@ def source_drift(catalog, definition):
             changes = []
             if column.get("dataType", "") != current.get("dataType", ""):
                 changes.append(f"type {column.get('dataType') or 'unknown'} → {current.get('dataType') or 'unknown'}")
-            if column.get("nullable", True) != current.get("nullable", True):
+            if column.get("nullable", True) != (current.get("nullable") is not False):
                 changes.append(f"nullable {column.get('nullable', True)} → {current.get('nullable', True)}")
             if changes and affected:
                 issues.append({"kind": "changed_column", "severity": "breaking", "table": expected["name"],
                                "column": column["name"], "nodeIds": affected, "acknowledge": True,
                                "message": f"Referenced column {expected['name']}.{column['name']} changed ({'; '.join(changes)}). Review filters and calculations before accepting it."})
     live_relationships = {relationship["id"]: relationship for relationship in catalog.get("relationships", [])}
-    used_edges: dict[str, list[dict]] = {}
-    for edge in definition.get("edges", []):
-        if edge.get("kind") != "logical":
-            used_edges.setdefault(edge["relationshipId"], []).append(edge)
-    signature = lambda relationship: tuple(relationship.get(key, "") for key in
-        ("name", "sourceTable", "sourceColumn", "targetTable", "targetColumn"))
-    for expected in contract.get("relationships", []):
-        live = live_relationships.get(expected["id"])
-        if not live and expected["id"] not in used_edges:
-            issues.append({"kind": "removed_relationship", "severity": "warning", "relationshipId": expected["id"],
+    namespace = catalog.get("namespace", "")
+    for key, expected in prior.items():
+        live = live_relationships.get(key)
+        if live is None and key not in used_edges:
+            issues.append({"kind": "removed_relationship", "severity": "warning", "relationshipId": key,
                            "acknowledge": True,
-                           "message": f"Foreign key {expected.get('name') or expected['id']} was removed from the source. No model connection used it."})
-        if live and signature(expected) != signature(live) and expected["id"] in used_edges:
-            edges = used_edges[expected["id"]]
-            issues.append({"kind": "changed_relationship", "severity": "breaking", "relationshipId": expected["id"],
-                           "edgeIds": [edge["id"] for edge in edges], "acknowledge": True,
-                           "message": f"Foreign key {expected.get('name') or expected['id']} changed from {expected['sourceTable']}.{expected['sourceColumn']} → {expected['targetTable']}.{expected['targetColumn']} to {live['sourceTable']}.{live['sourceColumn']} → {live['targetTable']}.{live['targetColumn']}. Review every affected connection before accepting it."})
+                           "message": f"Foreign key {expected.get('name') or key} was removed from the source. No model connection used it."})
+        elif live and key in used_edges and signature(expected, namespace) != signature(live, namespace):
+            issues.append({"kind": "changed_relationship", "severity": "breaking", "relationshipId": key,
+                           "edgeIds": [edge["id"] for edge in used_edges[key]], "acknowledge": True,
+                           "message": f"Foreign key {expected.get('name') or key} changed. Review the tables and every column pair before accepting it."})
     return issues
 
 
@@ -289,7 +326,7 @@ def source_issues(catalog, definition):
     nodes = {n["id"]: n["table"] for n in definition.get("nodes", [])}
     derived_columns = {n["id"]: set(n["derivation"].get("groupBy", [])) | {out["id"] for out in n["derivation"].get("outputs", [])}
                        for n in definition.get("nodes", []) if n.get("derivation")}
-    relationships = {r["id"] for r in catalog["relationships"]}
+    relationships = {r["id"]: r for r in catalog["relationships"]}
     issues = []
     for node, table in nodes.items():
         if table not in tables:
@@ -304,7 +341,12 @@ def source_issues(catalog, definition):
                     issues.append({"kind": "missing_column", "edgeId": edge["id"], "table": table,
                                    "column": column, "message": f"Logical relationship column {table}.{column} is no longer available."})
             continue
-        if edge["relationshipId"] not in relationships:
+        relation = relationships.get(edge["relationshipId"])
+        if (not relation or nodes.get(edge["source"]) != relation["sourceTable"]
+                or nodes.get(edge["target"]) != relation["targetTable"]
+                or not all(child in tables.get(relation["sourceTable"], set())
+                           and parent in tables.get(relation["targetTable"], set())
+                           for child, parent in column_pairs(relation))):
             issues.append({"kind": "missing_relationship", "edgeId": edge["id"],
                            "message": f"Relationship {edge['id']} is no longer available; rebind or remove it."})
     def check(reference, location, physical=False):

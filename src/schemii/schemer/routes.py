@@ -3,11 +3,24 @@
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
+from pydantic import Field
+
+from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal, get_current_principal
-from schemii.schemoo.routes import api_errors
+from schemii.schemoo.api_errors import api_errors
+from schemii.schemoo.domain import ParameterValuesRequest
+from schemii.schemoo.models import Contract, ScopeSelection
+from .access import owned_report_services, prepare_dashboard
 from .admission import run_native
+from .dashboard_routes import dashboard_errors
 from .models import ReportQuery
 from .service import query_report, report_plan
+from .streaming import viewer_plan
+from .tile_queries import DashboardPlanning, tile_plan
+from .viewer import (
+    check_viewer_parameter, parameter_lookup_errors, project_viewer_dashboard,
+    report_planning, viewer_binding_key, viewer_control, viewer_planning, viewer_scopes,
+)
 
 router = APIRouter(prefix="/api/v1/schemer", tags=["schemer"])
 
@@ -36,17 +49,6 @@ async def run_report(body: ReportQuery, request: Request,
 
 
 # Dashboard queries accept saved tile IDs, not client-authored SQL or models.
-from pydantic import Field
-from schemii.schemoo.models import Contract, ScopeSelection
-from schemii.common.api.errors import ApiProblem
-from .dashboard_routes import dashboard_errors, report_planning
-from .viewer import (check_viewer_parameter, parameter_lookup_errors, project_viewer_dashboard,
-                     viewer_binding_key, viewer_control, viewer_planning, viewer_scopes)
-from .streaming import viewer_plan
-from .tile_queries import DashboardPlanning, tile_plan
-from .access import prepare_dashboard, owned_report_services
-
-
 class TileRequest(Contract):
     expected_revision: int = Field(ge=1)
     selection: dict | None = None
@@ -220,9 +222,6 @@ def dashboard_context(dashboard_id: str, request: Request,
         if include_dashboard:
             context["dashboard"] = dashboard
         return _deliver(services.report_access, context)
-
-
-from schemii.schemoo.routes import ParameterValuesRequest
 
 
 @router.post("/dashboards/{dashboard_id}/parameter-values")

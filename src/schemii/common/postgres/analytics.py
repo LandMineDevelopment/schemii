@@ -11,7 +11,7 @@ from sqlglot.dialects.postgres import Postgres
 
 from schemii.common.backends.results import Statement
 
-from .type_analysis import comparable_types, normalized_type
+from .type_analysis import comparable_types, comparison_group, normalized_type
 
 
 class _Generator(Postgres.Generator):
@@ -39,6 +39,8 @@ def _interval(unit: str) -> exp.Interval:
 class Analytics:
     engine: str
     version: int
+    supports_list_aggregate = True
+    comparison_group = staticmethod(comparison_group)
     comparable_types = staticmethod(comparable_types)
 
     def compile(

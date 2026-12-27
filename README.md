@@ -1,8 +1,8 @@
 # Schemii
 
-Schemii is a local, self-hosted workbench for PostgreSQL design and analytics, with optional read-only access to [managed SQLite snapshots](docs/sqlite-snapshots.md). Three products share the same installation.
+Schemii is a local, self-hosted workbench for PostgreSQL design and analytics. It also supports [read-only SQLite snapshots](docs/sqlite-snapshots.md) and [SQLite working copies](docs/sqlite-writable.md). With the right permissions, both can supply models and dashboards. Three products share the same installation.
 
-- **Schemii** manages saved PostgreSQL connection profiles, editable schema designs, live catalog inspection, Console queries, and migration review. Its SQLite workspaces let readers inspect a schema, save a diagram layout, browse rows, run a bounded `SELECT` and export results as CSV. Readers can also [edit a personal SQLite design](docs/sqlite-snapshots.md#edit-and-export-a-personal-design) and download JSON or creation SQL. The snapshot stays read-only. SQLite migrations, models, dashboards and AI are unavailable.
+- **Schemii** manages saved PostgreSQL connection profiles, editable schema designs, live catalog inspection, Console queries, and migration review. Its SQLite workspaces let readers inspect a schema, save a diagram layout and browse rows. On snapshots they can run a bounded `SELECT`, export results as CSV and [edit a personal SQLite design](docs/sqlite-snapshots.md#edit-and-export-a-personal-design) for download as JSON or creation SQL. On working copies, authorized users can edit eligible rows and review proposed schema changes.
 - **Schemoo** defines durable semantic models over an explicit saved connection and schema, including relationships, derived fields, and required or optional model scopes.
 - **Schemer** turns a Schemoo model into saved dashboards. Dashboard authors select the model scopes they expose; report users can activate those optional filters, explore streamed results, and drill into contributing rows cached in their browser.
 

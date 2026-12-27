@@ -1,12 +1,13 @@
 import { timeAnalysisErrors } from './time-analysis.js';
-import { availableFields, aggregateChoices } from './report-state.js';
+import { availableFields } from './report-state.js';
+import { aggregateChoices } from '#model/model-columns.js';
 
 export const TILE_TYPES = [['detail', 'Detail report'], ['aggregate', 'Aggregation report'], ['bar', 'Bar chart'], ['line', 'Line chart'], ['donut', 'Donut chart'], ['kpi', 'KPI']];
 export const fieldKey = field => JSON.stringify([field.table, field.column]);
 export function newTile() {
   return { id: crypto.randomUUID(), title: '', kind: 'bar', dimensions: [], measures: [], detailFields: [], reportFilters: [], limit: 100 };
 }
-export function tileErrors(tile) {
+export function tileErrors(tile, model, catalog) {
   const errors = [];
   if (!tile.title.trim()) errors.push('Name this tile.');
   if (tile.kind === 'detail' && !tile.detailFields.length) errors.push('Choose at least one detail column.');
@@ -16,7 +17,7 @@ export function tileErrors(tile) {
   if (tile.kind === 'kpi' && tile.dimensions.length) errors.push('A KPI has no grouping dimensions.');
   if (tile.kind !== 'detail' && !tile.detailFields.length) errors.push('Choose the columns to show when drilling into this tile.');
   if (tile.dimensions.length + tile.measures.length > 64 || tile.detailFields.length > 64) errors.push('Choose no more than 64 output columns.');
-  return [...errors, ...timeAnalysisErrors(tile)];
+  return [...errors, ...timeAnalysisErrors(tile, model, catalog)];
 }
 export function dashboardUpdate(dashboard, patch = {}) {
   return { name: dashboard.name, modelId: dashboard.modelId, modelRevision: dashboard.modelRevision,

@@ -21,7 +21,9 @@ from schemii.common.backends.schema import (
 )
 
 from .browse import compile_browse, rowid_key
+from .calendar import temporal_family
 from .catalog import SQLiteCatalog, SQLiteObject, _fold
+from .relationships import with_proven_keys
 from .tokens import definition_spans, identifier
 
 _FAMILIES: dict[str | None, TypeFamily] = {
@@ -103,7 +105,9 @@ def _object(
             family=(
                 "unknown"
                 if not column.declared_type or _fold(column.declared_type) == "ANY"
-                else _FAMILIES.get(column.affinity, "unknown")
+                or column.affinity is None
+                else temporal_family(column.declared_type)
+                or _FAMILIES.get(column.affinity, "unknown")
             ),
             nullable=None
             if item.kind == "view"
@@ -235,9 +239,13 @@ def readable(catalog: SQLiteCatalog) -> ReadableSchema:
         if table.browsable and all(field.name for field in table.columns)
         for column in table.columns
     )
-    # Callers can inspect .schema too. Do not publish unproved relationships,
-    # keys, SQL, defaults, or names of objects outside this visibility mask.
-    return ReadableSchema(ReadableSchema(schema, allowed).visible(), allowed)
+    # Build on the public mask. Only add comparison and key facts proved
+    # against those exact visible columns, never the raw definitions.
+    visible = ReadableSchema(schema, allowed).visible()
+    # Approval compares this identity internally. visible() still returns a
+    # fresh column-only schema without the binding or native evidence.
+    proven = with_proven_keys(catalog, visible)
+    return ReadableSchema(proven.model_copy(update={"identity": schema.identity}), allowed)
 
 
 def native_catalog(schema: SchemaModel) -> SQLiteCatalog:

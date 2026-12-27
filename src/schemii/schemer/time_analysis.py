@@ -1,14 +1,16 @@
 """Calendar comparisons over the complete filtered aggregate, before paging."""
 
+from datetime import date
 from typing import Any
 
 from sqlglot import exp
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.backends.adapter import AnalyticsDialect
 from schemii.schemer.dashboard_models import DashboardTile, TimeAnalysis
 from schemii.schemoo.catalog import ModelCatalog
 from schemii.schemoo.models import ModelDefinition
-from schemii.schemoo.query import GeneratedQuery
+from schemii.schemoo.query import GeneratedQuery, bind
 
 
 def source_type(
@@ -55,7 +57,7 @@ def source_type(
     return family, details.data_type
 
 
-def validate_time_analysis(
+def time_source(
     tile: DashboardTile,
     catalog: ModelCatalog,
     definition: ModelDefinition,
@@ -85,11 +87,19 @@ def validate_time_analysis(
     return kind
 
 
+def validate_time_analysis(tile: DashboardTile, catalog: ModelCatalog, definition: ModelDefinition) -> None:
+    """Reject unsupported calendar settings when saving, before a user runs the tile."""
+    kind = time_source(tile, catalog, definition)
+    if kind is not None and tile.time_analysis is not None:
+        analysis = tile.time_analysis
+        bucket_expression(catalog.dialect, exp.column(analysis.column, quoted=True), analysis, kind)
+
+
 def bucket_expression(
-    plan: GeneratedQuery, expression: exp.Expression, analysis: TimeAnalysis, kind: str
+    dialect: AnalyticsDialect, expression: exp.Expression, analysis: TimeAnalysis, kind: str
 ) -> exp.Expression:
     try:
-        return plan.dialect.bucket_time(
+        return dialect.bucket_time(
             expression,
             analysis.granularity,
             analysis.timezone,
@@ -98,6 +108,24 @@ def bucket_expression(
         )
     except ValueError as error:
         raise ApiProblem(422, "invalid_time_analysis", str(error)) from error
+
+
+def bucket_value(plan: GeneratedQuery, analysis: TimeAnalysis, value: object) -> exp.Expression:
+    """Only bucket starts can come from the chart. The aggregate excludes NULL dates."""
+    try:
+        if not isinstance(value, str):
+            raise ValueError
+        day = date.fromisoformat(value)
+        if (
+            day.isoformat() != value
+            or (analysis.granularity == "week" and day.weekday() != (6 if analysis.week_start == "sunday" else 0))
+            or (analysis.granularity in ("month", "year") and day.day != 1)
+            or (analysis.granularity == "year" and day.month != 1)
+        ):
+            raise ValueError
+    except ValueError:
+        raise ApiProblem(422, "invalid_tile_drill", "Select a valid calendar bucket date.") from None
+    return exp.Cast(this=bind(plan.parameters, value), to=exp.DataType.build("date"))
 
 
 def compile_time_analysis(tile: DashboardTile, plan: GeneratedQuery, kind: str) -> None:
@@ -115,7 +143,7 @@ def compile_time_analysis(tile: DashboardTile, plan: GeneratedQuery, kind: str) 
     outputs = statement.expressions
     labels = [output.alias_or_name for output in outputs]
     source = outputs[time_index].this.copy()
-    bucket = bucket_expression(plan, source, analysis, kind)
+    bucket = bucket_expression(plan.dialect, source, analysis, kind)
     outputs[time_index].set("this", bucket)
     group = statement.args.get("group")
     if group:

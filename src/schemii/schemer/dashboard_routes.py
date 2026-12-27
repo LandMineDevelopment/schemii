@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemoo.models import ExploreState
-from schemii.schemoo.routes import api_errors
+from schemii.schemoo.api_errors import api_errors
 from schemii.schemoo.service import QueryPlanner, load_model, model_catalog
 from .time_analysis import source_type, validate_time_analysis
 from .viewer import viewer_dashboard
@@ -14,26 +14,6 @@ from .dashboard_store import (DashboardNotFoundError, DashboardConflictError,
                               DashboardLimitError, DashboardStorageUnavailableError)
 
 router = APIRouter(prefix="/api/v1/schemer/dashboards", tags=["schemer"])
-
-
-@contextmanager
-def report_planning(permissions):
-    """Keep author diagnostics, including source drift and bindings, out of viewer errors."""
-    try:
-        yield
-    except ValueError as error:
-        if permissions["edit"]:
-            raise
-        raise ApiProblem(422, "invalid_dashboard", "Ask the report owner to review this tile.") from error
-    except ApiProblem as error:
-        if permissions["edit"] or error.code not in {
-            "model_source_drift", "field_not_exposed", "invalid_model_query", "parameter_unbound",
-        }:
-            raise
-        message = ("Check the report filters and try again. If the problem persists, contact the report owner."
-                   if error.code == "invalid_model_query" else
-                   "This report uses unavailable fields. Ask the report owner to review it.")
-        raise ApiProblem(error.status_code, error.code, message) from error
 
 
 @contextmanager

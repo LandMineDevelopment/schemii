@@ -5,6 +5,7 @@ from schemii.common.ai.instance_provider_store import (
     _public_grant,
     _public_role_grant,
 )
+from schemii.common.ai.targets import needs_working_session
 from schemii.common.auth.store import authoring_query
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id
 from schemii.common.connections.operations import TargetOperation, required_grants
@@ -85,6 +86,7 @@ _GRANTS = """
         CROSS JOIN unnest(ARRAY['schemii','schemoo','schemer']) AS products(product)
         WHERE c.owner_id = %(pool)s AND c.allow_authoring AND c.allow_ai
           AND r.capabilities ? (product || ':access')
+          AND (product <> 'schemii' OR c.connection_id !~ '^work_')
           AND (product = 'schemii' OR c.allow_analytics)
           AND (product <> 'schemer' OR r.capabilities ? 'schemer:author')
     ), eligible AS (
@@ -142,7 +144,7 @@ def role_has_instance_scope(role, product, connection_owner_id, connection_id):
         return False
     if connection_id is None:
         return product == "schemii" and connection_owner_id is None
-    if connection_owner_id != SCHEMII_CONNECTION_OWNER_ID:
+    if connection_owner_id != SCHEMII_CONNECTION_OWNER_ID or needs_working_session(product, connection_id):
         return False
     source = next((c for c in role.get("connections", ())
                    if c["owner_id"] == connection_owner_id and c["connection_id"] == connection_id), None)
