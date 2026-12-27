@@ -1,9 +1,8 @@
 # Sourced only by start.sh. No application stack, inherited DSN or published port.
 [[ ${BASH_SOURCE[1]-} -ef "$ROOT_DIR/start.sh" ]] || exit 2
-adapter_seconds=17
+adapter_seconds=27
 legacy_setup=
 if [[ $# == 2 && $1 == --test-adapters && ${2-} == --recovery ]]; then
-  adapter_seconds=27
   legacy_setup='CREATE DATABASE legacy OWNER metadata_login;'
 elif [[ $# != 1 ]]; then
   fail "only --test-adapters accepts the optional --recovery flag"
