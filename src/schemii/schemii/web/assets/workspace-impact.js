@@ -1,6 +1,7 @@
 import { element, errorPanel, replace } from "#common/dom.js";
 import { createIconButton } from "./ui.js";
-import { deleteDesignObject } from "./design.js";
+import { deleteDesignObject } from "./design-objects.js";
+import { allViews } from "./catalog.js";
 
 export function renderDependencyTreeBranch(node) {
   const childrenNodes = node.children || [];
@@ -62,8 +63,9 @@ export function renderDependencyTreeBranch(node) {
 }
 
 export function createDesignImpactController({
-  api, state, elements, tableEditor, navigateToImpactNode, openDialog, askConfirmation,
-  loadActiveDesign, flushLayoutBeforeTransition, replaceActiveDesign,
+  api, state, elements, tableEditor, openDialog, askConfirmation,
+  canvas, setLayer, selectView, designEditors, editConstraint,
+  loadActiveDesign, replaceActiveDesign,
   updateDesignControls, updateHeader, showToast, errorToast, conflictPanel,
 }) {
   const local = {
@@ -74,6 +76,27 @@ export function createDesignImpactController({
   };
   const bindings = new AbortController();
   const listen = (target, type, handler) => target.addEventListener(type, handler, { signal: bindings.signal });
+
+  function navigateToImpactNode(node) {
+    elements.dependencyImpactDialog.close();
+    if (["table", "column", "key", "check", "index", "relationship", "trigger"].includes(node.kind) && node.tableName) {
+      setLayer("tables", { historyMode: "push" });
+      canvas.select(node.tableName, { notify: true });
+      if (node.kind === "trigger") designEditors.openDesignTriggerEditor(node.objectId, node.tableName);
+      else editConstraint(node);
+      return;
+    }
+    if (node.kind === "view") {
+      const view = allViews(state.catalog).find(item => item.designId === node.objectId);
+      if (view) {
+        setLayer("views", { historyMode: null });
+        selectView(view);
+      }
+      return;
+    }
+    if (node.kind === "routine") designEditors.openDesignRoutineEditor(node.objectId);
+    if (node.kind === "type") designEditors.openDesignTypeEditor(node.objectId);
+  }
 
   function deletionLabel(node) {
     const labels = {
@@ -145,10 +168,11 @@ export function createDesignImpactController({
   async function loadDependencyImpact(objectId, { open = true } = {}) {
     if (!state.activeWorkspace || !state.design || local.dependencyImpactLoading) return null;
     const workspaceId = state.activeWorkspace.id;
+    const source = state.design;
     local.dependencyImpactLoading = true;
     try {
       const impact = await api.getDesignDeletionImpact(workspaceId, objectId);
-      if (bindings.signal.aborted || state.activeWorkspace?.id !== workspaceId || !state.design) return null;
+      if (bindings.signal.aborted || state.activeWorkspace?.id !== workspaceId || state.design !== source) return null;
       if (impact.designRevision !== state.design.revision) {
         await loadActiveDesign();
         throw new Error("The design changed while deletion dependencies were being checked. Review the refreshed design and try again.");
@@ -166,12 +190,11 @@ export function createDesignImpactController({
   }
 
   async function persistDesignObjectDeletion(node, { historyGroupId = null } = {}) {
-    if (!await flushLayoutBeforeTransition()) return;
     let resolvedRoot;
-    const result = deleteDesignObject(state.design.content, node.objectId);
     state.designSubmitting = true;
     updateDesignControls();
     try {
+      const result = deleteDesignObject(state.design.content, node.objectId);
       const selectedTableId = result.kind === "table" && state.selectedTableId === result.object.id
         ? null
         : state.selectedTableId;
@@ -215,10 +238,13 @@ export function createDesignImpactController({
     dependencyLeaf = null,
     historyGroupId = local.dependencyHistoryGroupId,
   } = {}) {
-    if (!objectId || state.designSubmitting) return;
+    if (!objectId || state.designSubmitting || state.historySubmitting) return;
+    const source = state.design;
+    const workspaceId = state.activeWorkspace?.id;
+    const current = () => !bindings.signal.aborted && state.design === source && state.activeWorkspace?.id === workspaceId;
     try {
       const impact = await loadDependencyImpact(objectId, { open: !dependencyLeaf });
-      if (!impact) return;
+      if (!impact || !current()) return;
       if (impact.blocked) {
         if (!dependencyLeaf) {
           local.pendingDesignDeletion = {
@@ -236,6 +262,10 @@ export function createDesignImpactController({
       }
       const node = impact.target;
       deletionConfirmation(node, async () => {
+        if (!current() || state.designSubmitting || state.historySubmitting || state.catalogLoading) {
+          showToast("The design changed. Review the current dependencies before deleting.", { error: true });
+          return;
+        }
         if (onConfirmed) await onConfirmed(node);
         else await persistDesignObjectDeletion(node, {
           historyGroupId: historyGroupId || local.dependencyHistoryGroupId,

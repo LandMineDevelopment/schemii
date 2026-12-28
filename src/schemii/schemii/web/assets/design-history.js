@@ -18,40 +18,38 @@ export async function performDesignHistoryMove({
   const action = state.designHistory?.[direction] || null;
   const delta = action?.delta || [];
   const isCurrent = () => operation.isCurrent() && state.activeWorkspace?.id === workspaceId;
-  let previewApplied = false;
   let presentation = null;
+  let mutation;
   try {
     if (delta.length && !deferPreview) {
       const preview = await applyPreview(delta, { isCurrent });
       if (!isCurrent()) return null;
       presentation = preview.presentation;
-      previewApplied = true;
     }
-    const mutation = await requestMove(direction, workspaceId, { expectedDesignRevision }, {
+    mutation = await requestMove(direction, workspaceId, { expectedDesignRevision }, {
       signal: operation.signal,
     });
-    if (!isCurrent()) return null;
-    if (delta.length && deferPreview) {
-      try {
-        const preview = await applyPreview(delta, { isCurrent, mutation });
-        if (!isCurrent()) return null;
-        presentation = preview.presentation;
-        previewApplied = true;
-      } catch (error) {
-        if (!isCurrent()) return null;
-        // The server already committed: recovery must install its confirmed
-        // state, never roll back to the pre-request design.
-        applyMutation(mutation, { cue: false, render: true });
-        return { error };
-      }
-    }
-    const previewMatches = previewApplied && (state.design.content === mutation.design.content
-      || JSON.stringify(state.design.content) === JSON.stringify(mutation.design.content));
-    applyMutation(mutation, { cue: !previewMatches, render: !previewMatches });
-    return { presentation, action };
   } catch (error) {
     if (!isCurrent()) return null;
-    if (previewApplied) restorePreview(rollback);
+    if (delta.length && !deferPreview) restorePreview(rollback);
     return { error };
   }
+  if (!isCurrent()) return null;
+  // A response confirms the server change. No presentation failure from here
+  // on can put the old revision back into the editor.
+  if (delta.length && deferPreview) {
+    try {
+      const preview = await applyPreview(delta, { isCurrent, mutation });
+      if (!isCurrent()) return null;
+      presentation = preview.presentation;
+    } catch (error) {
+      if (!isCurrent()) return null;
+      applyMutation(mutation, { cue: false, render: true });
+      return { error };
+    }
+  }
+  const matches = delta.length && (state.design.content === mutation.design.content
+    || JSON.stringify(state.design.content) === JSON.stringify(mutation.design.content));
+  applyMutation(mutation, { cue: !matches, render: !matches });
+  return { presentation };
 }

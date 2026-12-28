@@ -1,5 +1,5 @@
 import { ApiError } from "#common/http.js";
-import { designLayoutContent, designPositions, restoreDesignPositions } from "./design.js";
+import { designLayoutContent, designPositions, restoreDesignPositions } from "./design-projection.js";
 
 const conflicts = new Map([
   ["design_layout_conflict", "design"],

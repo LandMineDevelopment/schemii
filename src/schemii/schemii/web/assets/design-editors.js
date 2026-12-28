@@ -1,34 +1,15 @@
+import { element, errorPanel, replace } from "#common/dom.js";
 import { createDraftAnalysisLifecycle } from "./draft-analysis.js";
+import { renderContract, routineSignature, triggerIdentity } from "./design-contracts.js";
+import { saveDesignView, saveDesignType, saveDesignRoutine, saveDesignTrigger } from "./design-objects.js";
+import { renderDesignViewStory } from "./view-story.js";
+import { quoteSqlIdentifier } from "./sql-identifier.js";
 
-export function createDesignEditorControllers({ api, state, elements, helpers }) {
-  const {
-    isDesignWorkspace,
-    showToast,
-    quoteSqlIdentifier,
-    renderDesignViewStory,
-    openDialog,
-    replace,
-    element,
-    emptyPanel,
-    errorPanel,
-    createStatePanel,
-    saveDesignView,
-    saveDesignType,
-    saveDesignRoutine,
-    saveDesignTrigger,
-    flushLayoutBeforeTransition,
-    replaceActiveDesign,
-    updateDesignControls,
-    updateHeader,
-    syncWorkspaceNavigation,
-    requestDesignObjectDeletion,
-    conflictPanel,
-    renderTypesBrowser,
-    renderFunctionsBrowser,
-    selectedDesignTable,
-    askConfirmation,
-  } = helpers;
-
+export function createDesignEditorControllers({
+  api, state, elements, isDesignWorkspace, showToast, openDialog, replaceActiveDesign, conflictPanel,
+  updateDesignControls, updateHeader, syncWorkspaceNavigation, requestDesignObjectDeletion,
+  resetViewOutput, renderTypesBrowser, renderFunctionsBrowser, selectedDesignTable, askConfirmation,
+}) {
   const editorIds = { view: null, type: null, routine: null, trigger: null };
   const editors = {
     view: {
@@ -49,6 +30,7 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
 
   function resetEditor(kind) {
     savedDrafts.delete(kind);
+    editors[kind].source = null;
     draftAnalysis[kind].reset();
     editorIds[kind] = null;
   }
@@ -96,6 +78,7 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
     // Edits made during the request belong to the next save.
     if (hasDraft(kind)) {
       editorIds[kind] = objectId;
+      editors[kind].source = state.design;
       const label = kind[0].toUpperCase() + kind.slice(1);
       elements[`saveDesign${label}Button`].textContent = `Save ${kind}`;
       elements[`design${label}Title`].textContent = `Edit ${kind}`;
@@ -117,15 +100,15 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
     }),
     type: createDraftAnalysisLifecycle({
       isActive: () => elements.designTypeDialog.open && Boolean(state.activeWorkspace),
-      onChange: renderDesignTypePreview,
+      onChange: () => renderSource("type"),
     }),
     routine: createDraftAnalysisLifecycle({
       isActive: () => elements.designRoutineDialog.open && Boolean(state.activeWorkspace),
-      onChange: renderDesignRoutinePreview,
+      onChange: () => renderSource("routine"),
     }),
     trigger: createDraftAnalysisLifecycle({
       isActive: () => elements.designTriggerDialog.open && Boolean(state.activeWorkspace),
-      onChange: renderDesignTriggerPreview,
+      onChange: () => renderSource("trigger"),
     }),
   };
 
@@ -187,7 +170,8 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
       showToast("The selected view is no longer in this design.", { error: true });
       return;
     }
-    if (!await requestDiscardDrafts()) return;
+    const source = state.design;
+    if (!await requestDiscardDrafts() || state.design !== source) return;
     editorIds.view = view?.id || null;
     draftAnalysis.view.reset();
     previewOutputOrdinal = null;
@@ -206,6 +190,7 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
       ? `SELECT\n    *\nFROM ${quoteSqlIdentifier(firstTable.name)}`
       : "SELECT\n    1 AS example");
     updateDesignViewPopulation();
+    editors.view.source = source;
     savedDrafts.set("view", draftSnapshot("view"));
     openDialog(elements.designViewDialog);
     renderDesignViewPreview();
@@ -220,7 +205,7 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
     const editing = Boolean(editorIds.view);
     let result;
     try {
-      result = saveDesignView(state.design.content, {
+      result = saveDesignView(editors.view.source.content, {
         viewId: editorIds.view,
         name: elements.designViewName.value,
         kind: elements.designViewKind.value,
@@ -236,13 +221,12 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
     updateDesignControls();
     replace(elements.designViewStatus, element("span", { text: "Validating the query and saving the desired view…" }));
     try {
-      if (!await flushLayoutBeforeTransition()) return;
       const design = await replaceActiveDesign(result.content, {
-        selectedViewId: result.view.id,
+        selectedViewId: result.view.id, source: editors.view.source,
       });
       if (!design) return;
       finishSavedDraft("view", submittedDraft, result.view.id);
-      helpers.resetViewOutput();
+      resetViewOutput();
       syncWorkspaceNavigation("replace");
       showToast(`${editing ? "Updated" : "Created"} ${result.view.name} in design revision ${design.revision}.`);
     } catch (error) {
@@ -258,73 +242,72 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
     requestDesignObjectDeletion(viewId, { statusTarget: elements.designViewStatus });
   }
 
-  function renderDesignTypePreview() {
-    replace(elements.designTypePreview);
-    const definition = elements.designTypeDefinition.value.trim();
-    const analysisState = draftAnalysis.type.snapshot();
-    if (!definition) {
-      elements.designTypePreview.append(emptyPanel("TYPE", "Write the type source", "Its enum values or domain contract will appear here."));
-      return;
-    }
-    if (analysisState.loading) {
-      elements.designTypePreview.append(createStatePanel({ mark: "…", title: "Deriving contract", message: "Parsing the PostgreSQL statement without contacting a database.", surface: true }));
-      return;
-    }
-    if (analysisState.error) {
-      elements.designTypePreview.append(errorPanel(analysisState.error));
-      return;
-    }
-    const contract = analysisState.result?.analysis;
-    if (!contract || analysisState.result.definition !== definition) {
-      elements.designTypePreview.append(createStatePanel({ mark: "SQL", title: "Waiting for valid source", message: "The preview updates after the statement can be parsed.", surface: true }));
-      return;
-    }
+  const sources = {
+    type: {
+      label: "Type", object: "designType", summary: "custom type", save: saveDesignType,
+      analyze: api.analyzeDesignType, describe: analysis => `${analysis.kind} ${analysis.name}`,
+      refresh: renderTypesBrowser, browser: elements.typesDialog,
+    },
+    routine: {
+      label: "Routine", object: "routine", summary: "routine", save: saveDesignRoutine,
+      analyze: api.analyzeDesignRoutine, describe: routineSignature,
+      refresh: renderFunctionsBrowser, browser: elements.functionsDialog,
+    },
+    trigger: {
+      label: "Trigger", object: "trigger", summary: "trigger", save: saveDesignTrigger,
+      analyze: api.analyzeDesignTrigger, describe: triggerIdentity,
+    },
+  };
 
-    const preview = element("article", { className: "routine-contract" });
-    const identity = element("div", { className: "routine-contract-signature" });
-    identity.append(
-      element("small", { text: contract.kind }),
-      element("code", { text: contract.name }),
-    );
-    preview.append(identity);
-    if (contract.kind === "enum") {
-      preview.append(element("div", { className: "type-enum-values" }, contract.enumValues.map(value => (
-        element("code", { text: value, title: value })
-      ))));
-    } else {
-      const details = element("dl");
-      for (const [label, value] of [
-        ["Base type", contract.baseType],
-        ["Default", contract.defaultExpression || "None"],
-        ["Nullability", contract.notNull ? "NOT NULL" : "Nullable"],
-        ["Collation", contract.collation || "Default"],
-      ]) {
-        details.append(element("dt", { text: label }), element("dd", { text: value }));
-      }
-      preview.append(details);
-      if (contract.checks.length) {
-        const checks = element("div", { className: "type-domain-checks" });
-        checks.append(element("strong", { text: `Checks · ${contract.checks.length}` }));
-        for (const check of contract.checks) {
-          checks.append(element("code", { text: `${check.name ? `${check.name}: ` : ""}${check.expression}` }));
-        }
-        preview.append(checks);
-      }
-    }
-    elements.designTypePreview.append(preview);
+  function definitionFor(kind) {
+    return elements[`design${sources[kind].label}Definition`].value.trim();
   }
 
-  async function analyzeDesignTypeDraft() {
-    const definition = elements.designTypeDefinition.value.trim();
-    const analysis = await api.analyzeDesignType(state.activeWorkspace.id, { definition });
-    return { analysis, definition };
+  function renderSource(kind) {
+    const panel = elements[`design${sources[kind].label}Preview`];
+    renderContract(kind, panel, definitionFor(kind), draftAnalysis[kind].snapshot(), state.design);
   }
 
-  function scheduleDesignTypeAnalysis(delay = 280) {
-    draftAnalysis.type.schedule(analyzeDesignTypeDraft, {
-      wait: delay,
-      canAnalyze: () => Boolean(elements.designTypeDefinition.value.trim()),
-    });
+  function scheduleSource(kind, wait = 280) {
+    draftAnalysis[kind].schedule(async () => {
+      const definition = definitionFor(kind);
+      const analysis = await sources[kind].analyze(state.activeWorkspace.id, { definition });
+      return { analysis, definition };
+    }, { wait, canAnalyze: () => Boolean(definitionFor(kind)) });
+  }
+
+  async function submitSource(event, kind) {
+    event.preventDefault();
+    if (state.designSubmitting || !isDesignWorkspace() || !state.design) return;
+    const { label, summary, analyze, save, describe, object, refresh, browser } = sources[kind];
+    const { source } = editors[kind];
+    const id = editorIds[kind];
+    const submitted = draftSnapshot(kind);
+    const definition = definitionFor(kind);
+    const button = elements[`saveDesign${label}Button`];
+    const status = elements[`design${label}Status`];
+    state.designSubmitting = true;
+    button.disabled = true;
+    updateDesignControls();
+    replace(status, element("span", { text: `Deriving the contract and saving the ${summary}…` }));
+    try {
+      if (source !== state.design) throw new Error("The design changed. Reopen the editor before saving.");
+      const analysis = await analyze(state.activeWorkspace.id, { definition });
+      const result = save(source.content, { [`${kind}Id`]: id, definition });
+      const table = kind === "trigger" && source.content.tables.find(item => item.name === analysis.relationName);
+      const design = await replaceActiveDesign(result.content, { source, selectedTableId: table?.id ?? state.selectedTableId });
+      if (!design) return;
+      const closed = finishSavedDraft(kind, submitted, result[object].id);
+      refresh?.();
+      if (browser && closed) openDialog(browser);
+      showToast(`${id ? "Updated" : "Created"} ${describe(analysis)} in design revision ${design.revision}.`);
+    } catch (error) {
+      replace(status, conflictPanel(error));
+    } finally {
+      state.designSubmitting = false;
+      button.disabled = false;
+      updateHeader();
+    }
   }
 
   async function openDesignTypeEditor(typeId = null) {
@@ -334,7 +317,8 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
       showToast("The selected type is no longer in this design.", { error: true });
       return;
     }
-    if (!await requestDiscardDrafts()) return;
+    const source = state.design;
+    if (!await requestDiscardDrafts() || state.design !== source) return;
     editorIds.type = designType?.id || null;
     draftAnalysis.type.reset();
     elements.designTypeForm.reset();
@@ -342,103 +326,16 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
     elements.designTypeTitle.textContent = designType ? `Edit ${designType.name}` : "Create enum or domain";
     elements.saveDesignTypeButton.textContent = designType ? "Save type" : "Create type";
     elements.designTypeDefinition.value = designType?.definition || "CREATE TYPE order_status AS ENUM (\n    'draft',\n    'submitted',\n    'fulfilled',\n    'cancelled'\n);";
+    editors.type.source = source;
     savedDrafts.set("type", draftSnapshot("type"));
     openDialog(elements.designTypeDialog);
-    renderDesignTypePreview();
-    scheduleDesignTypeAnalysis(0);
+    renderSource("type");
+    scheduleSource("type", 0);
     elements.designTypeDefinition.focus();
-  }
-
-  async function submitDesignType(event) {
-    event.preventDefault();
-    if (state.designSubmitting || !isDesignWorkspace() || !state.design) return;
-    const submittedDraft = draftSnapshot("type");
-    const editing = Boolean(editorIds.type);
-    const definition = elements.designTypeDefinition.value.trim();
-    state.designSubmitting = true;
-    elements.saveDesignTypeButton.disabled = true;
-    updateDesignControls();
-    replace(elements.designTypeStatus, element("span", { text: "Deriving the contract and saving the custom type…" }));
-    try {
-      const analysis = await api.analyzeDesignType(state.activeWorkspace.id, { definition });
-      const result = saveDesignType(state.design.content, {
-        typeId: editorIds.type,
-        definition,
-      });
-      if (!await flushLayoutBeforeTransition()) return;
-      const design = await replaceActiveDesign(result.content);
-      if (!design) return;
-      const closed = finishSavedDraft("type", submittedDraft, result.designType.id);
-      renderTypesBrowser();
-      if (closed) openDialog(elements.typesDialog);
-      showToast(`${editing ? "Updated" : "Created"} ${analysis.kind} ${analysis.name} in design revision ${design.revision}.`);
-    } catch (error) {
-      replace(elements.designTypeStatus, conflictPanel(error));
-    } finally {
-      state.designSubmitting = false;
-      elements.saveDesignTypeButton.disabled = false;
-      updateHeader();
-    }
   }
 
   function confirmDeleteDesignType(typeId) {
     requestDesignObjectDeletion(typeId, { statusTarget: elements.designTypeStatus });
-  }
-
-  function routineSignature(contract) {
-    return `${contract.name}(${contract.identityArguments})`;
-  }
-
-  function renderDesignRoutinePreview() {
-    replace(elements.designRoutinePreview);
-    const definition = elements.designRoutineDefinition.value.trim();
-    const analysisState = draftAnalysis.routine.snapshot();
-    if (!definition) {
-      elements.designRoutinePreview.append(emptyPanel("FN", "Write the routine source", "Its callable signature and PostgreSQL contract will appear here."));
-      return;
-    }
-    if (analysisState.loading) {
-      elements.designRoutinePreview.append(createStatePanel({ mark: "…", title: "Deriving contract", message: "Parsing the PostgreSQL statement without contacting a database.", surface: true }));
-      return;
-    }
-    if (analysisState.error) {
-      elements.designRoutinePreview.append(errorPanel(analysisState.error));
-      return;
-    }
-    const contract = analysisState.result?.analysis;
-    if (!contract || analysisState.result.definition !== definition) {
-      elements.designRoutinePreview.append(createStatePanel({ mark: "SQL", title: "Waiting for valid source", message: "The preview updates after the statement can be parsed.", surface: true }));
-      return;
-    }
-    const preview = element("article", { className: "routine-contract" });
-    const signature = element("div", { className: "routine-contract-signature" });
-    signature.append(
-      element("small", { text: contract.kind }),
-      element("code", { text: routineSignature(contract) }),
-    );
-    const details = element("dl");
-    for (const [label, value] of [
-      ["Arguments", contract.arguments || "None"],
-      ["Returns", contract.returnType || "No return value"],
-      ["Language", contract.language],
-    ]) {
-      details.append(element("dt", { text: label }), element("dd", { text: value }));
-    }
-    preview.append(signature, details);
-    elements.designRoutinePreview.append(preview);
-  }
-
-  async function analyzeDesignRoutineDraft() {
-    const definition = elements.designRoutineDefinition.value.trim();
-    const analysis = await api.analyzeDesignRoutine(state.activeWorkspace.id, { definition });
-    return { analysis, definition };
-  }
-
-  function scheduleDesignRoutineAnalysis(delay = 280) {
-    draftAnalysis.routine.schedule(analyzeDesignRoutineDraft, {
-      wait: delay,
-      canAnalyze: () => Boolean(elements.designRoutineDefinition.value.trim()),
-    });
   }
 
   async function openDesignRoutineEditor(routineId = null) {
@@ -448,7 +345,8 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
       showToast("The selected routine is no longer in this design.", { error: true });
       return;
     }
-    if (!await requestDiscardDrafts()) return;
+    const source = state.design;
+    if (!await requestDiscardDrafts() || state.design !== source) return;
     editorIds.routine = routine?.id || null;
     draftAnalysis.routine.reset();
     elements.designRoutineForm.reset();
@@ -456,112 +354,16 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
     elements.designRoutineTitle.textContent = routine ? `Edit ${routine.name}` : "Create function or procedure";
     elements.saveDesignRoutineButton.textContent = routine ? "Save routine" : "Create routine";
     elements.designRoutineDefinition.value = routine?.definition || "";
+    editors.routine.source = source;
     savedDrafts.set("routine", draftSnapshot("routine"));
     openDialog(elements.designRoutineDialog);
-    renderDesignRoutinePreview();
-    if (routine) scheduleDesignRoutineAnalysis(0);
+    renderSource("routine");
+    if (routine) scheduleSource("routine", 0);
     elements.designRoutineDefinition.focus();
-  }
-
-  async function submitDesignRoutine(event) {
-    event.preventDefault();
-    if (state.designSubmitting || !isDesignWorkspace() || !state.design) return;
-    const submittedDraft = draftSnapshot("routine");
-    const editing = Boolean(editorIds.routine);
-    const definition = elements.designRoutineDefinition.value.trim();
-    state.designSubmitting = true;
-    elements.saveDesignRoutineButton.disabled = true;
-    updateDesignControls();
-    replace(elements.designRoutineStatus, element("span", { text: "Deriving the contract and saving the routine…" }));
-    try {
-      const analysis = await api.analyzeDesignRoutine(state.activeWorkspace.id, { definition });
-      const result = saveDesignRoutine(state.design.content, {
-        routineId: editorIds.routine,
-        definition,
-      });
-      if (!await flushLayoutBeforeTransition()) return;
-      const design = await replaceActiveDesign(result.content);
-      if (!design) return;
-      const closed = finishSavedDraft("routine", submittedDraft, result.routine.id);
-      renderFunctionsBrowser();
-      if (closed) openDialog(elements.functionsDialog);
-      showToast(`${editing ? "Updated" : "Created"} ${routineSignature(analysis)} in design revision ${design.revision}.`);
-    } catch (error) {
-      replace(elements.designRoutineStatus, conflictPanel(error));
-    } finally {
-      state.designSubmitting = false;
-      elements.saveDesignRoutineButton.disabled = false;
-      updateHeader();
-    }
   }
 
   function confirmDeleteDesignRoutine(routineId) {
     requestDesignObjectDeletion(routineId, { statusTarget: elements.designRoutineStatus });
-  }
-
-  function triggerIdentity(contract) {
-    return `${contract.relationName}.${contract.name}`;
-  }
-
-  function renderDesignTriggerPreview() {
-    replace(elements.designTriggerPreview);
-    const definition = elements.designTriggerDefinition.value.trim();
-    const analysisState = draftAnalysis.trigger.snapshot();
-    if (!definition) {
-      elements.designTriggerPreview.append(emptyPanel("TRG", "Write the trigger source", "Its target, activation rules, and function call will appear here."));
-      return;
-    }
-    if (analysisState.loading) {
-      elements.designTriggerPreview.append(createStatePanel({ mark: "…", title: "Deriving contract", message: "Parsing the PostgreSQL statement without contacting a database.", surface: true }));
-      return;
-    }
-    if (analysisState.error) {
-      elements.designTriggerPreview.append(errorPanel(analysisState.error));
-      return;
-    }
-    const contract = analysisState.result?.analysis;
-    if (!contract || analysisState.result.definition !== definition) {
-      elements.designTriggerPreview.append(createStatePanel({ mark: "SQL", title: "Waiting for valid source", message: "The preview updates after the statement can be parsed.", surface: true }));
-      return;
-    }
-    const knownRelation = [
-      ...state.design.content.tables.map(table => table.name),
-      ...state.design.content.views.map(view => view.name),
-    ].includes(contract.relationName);
-    const preview = element("article", { className: "routine-contract" });
-    const signature = element("div", { className: "routine-contract-signature" });
-    signature.append(
-      element("small", { text: contract.constraint ? "constraint trigger" : "trigger" }),
-      element("code", { text: triggerIdentity(contract) }),
-    );
-    const details = element("dl");
-    for (const [label, value] of [
-      ["Target", knownRelation ? `${contract.relationName} · in this design` : `${contract.relationName} · not in this design`],
-      ["Activation", `${contract.timing.replaceAll("_", " ")} ${contract.events.join(" or ")}`],
-      ["Scope", `For each ${contract.orientation}`],
-      ["Function", `${contract.functionName}(${contract.functionArguments.join(", ")})`],
-      ["Columns", contract.referencedColumns.join(", ") || "No direct OLD/NEW column references"],
-      ["Condition", contract.whenExpression || "Always"],
-      ["Transition relations", contract.transitionRelations.join(", ") || "None"],
-      ["Deferral", contract.deferrable ? (contract.initiallyDeferred ? "Deferrable · initially deferred" : "Deferrable · initially immediate") : "Not deferrable"],
-    ]) {
-      details.append(element("dt", { text: label }), element("dd", { text: value }));
-    }
-    preview.append(signature, details);
-    elements.designTriggerPreview.append(preview);
-  }
-
-  async function analyzeDesignTriggerDraft() {
-    const definition = elements.designTriggerDefinition.value.trim();
-    const analysis = await api.analyzeDesignTrigger(state.activeWorkspace.id, { definition });
-    return { analysis, definition };
-  }
-
-  function scheduleDesignTriggerAnalysis(delay = 280) {
-    draftAnalysis.trigger.schedule(analyzeDesignTriggerDraft, {
-      wait: delay,
-      canAnalyze: () => Boolean(elements.designTriggerDefinition.value.trim()),
-    });
   }
 
   function defaultTriggerDefinition(relationName) {
@@ -592,7 +394,8 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
       showToast("Create a table or view before adding a trigger.", { error: true });
       return;
     }
-    if (!await requestDiscardDrafts()) return;
+    const source = state.design;
+    if (!await requestDiscardDrafts() || state.design !== source) return;
     editorIds.trigger = trigger?.id || null;
     draftAnalysis.trigger.reset();
     elements.designTriggerForm.reset();
@@ -601,44 +404,12 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
     elements.saveDesignTriggerButton.textContent = trigger ? "Save trigger" : "Create trigger";
     elements.deleteDesignTriggerButton.hidden = !trigger;
     elements.designTriggerDefinition.value = trigger?.definition || defaultTriggerDefinition(fallbackRelation);
+    editors.trigger.source = source;
     savedDrafts.set("trigger", draftSnapshot("trigger"));
     openDialog(elements.designTriggerDialog);
-    renderDesignTriggerPreview();
-    scheduleDesignTriggerAnalysis(0);
+    renderSource("trigger");
+    scheduleSource("trigger", 0);
     elements.designTriggerDefinition.focus();
-  }
-
-  async function submitDesignTrigger(event) {
-    event.preventDefault();
-    if (state.designSubmitting || !isDesignWorkspace() || !state.design) return;
-    const submittedDraft = draftSnapshot("trigger");
-    const editing = Boolean(editorIds.trigger);
-    const definition = elements.designTriggerDefinition.value.trim();
-    state.designSubmitting = true;
-    elements.saveDesignTriggerButton.disabled = true;
-    updateDesignControls();
-    replace(elements.designTriggerStatus, element("span", { text: "Deriving the contract and saving the trigger…" }));
-    try {
-      const analysis = await api.analyzeDesignTrigger(state.activeWorkspace.id, { definition });
-      const result = saveDesignTrigger(state.design.content, {
-        triggerId: editorIds.trigger,
-        definition,
-      });
-      if (!await flushLayoutBeforeTransition()) return;
-      const relationTable = state.design.content.tables.find(table => table.name === analysis.relationName) || null;
-      const design = await replaceActiveDesign(result.content, {
-        selectedTableId: relationTable?.id || state.selectedTableId,
-      });
-      if (!design) return;
-      finishSavedDraft("trigger", submittedDraft, result.trigger.id);
-      showToast(`${editing ? "Updated" : "Created"} ${triggerIdentity(analysis)} in design revision ${design.revision}.`);
-    } catch (error) {
-      replace(elements.designTriggerStatus, conflictPanel(error));
-    } finally {
-      state.designSubmitting = false;
-      elements.saveDesignTriggerButton.disabled = false;
-      updateHeader();
-    }
   }
 
   function confirmDeleteDesignTrigger(trigger) {
@@ -646,44 +417,52 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
     requestDesignObjectDeletion(triggerId, { statusTarget: elements.designTriggerStatus });
   }
 
+  const bindings = new AbortController();
+  const listen = (node, type, action) => node.addEventListener(type, action, { signal: bindings.signal });
+  for (const [kind, { dialog }] of Object.entries(editors)) {
+    listen(dialog, "cancel", event => {
+      event.preventDefault();
+      requestCloseDialog(dialog);
+    });
+    listen(dialog, "close", () => { if (!dialog.open) resetEditor(kind); });
+  }
+  listen(elements.createViewTool, "click", () => openDesignViewEditor());
+  listen(elements.designViewForm, "submit", submitDesignView);
+  listen(elements.designViewName, "input", () => scheduleDesignViewPreview());
+  listen(elements.designViewDefinition, "input", () => scheduleDesignViewPreview());
+  listen(elements.designViewKind, "change", updateDesignViewPopulation);
+  listen(elements.designViewPopulate, "change", renderDesignViewPreview);
+  for (const [kind, { label }] of Object.entries(sources)) {
+    listen(elements[`design${label}Form`], "submit", event => submitSource(event, kind));
+    listen(elements[`design${label}Definition`], "input", () => scheduleSource(kind));
+  }
+  listen(elements.createFunctionButton, "click", () => {
+    elements.functionsDialog.close();
+    openDesignRoutineEditor();
+  });
+  listen(elements.createTypeButton, "click", () => {
+    elements.typesDialog.close();
+    openDesignTypeEditor();
+  });
+  listen(elements.createTriggerButton, "click", () => {
+    elements.objectsDialog.close();
+    openDesignTriggerEditor();
+  });
+  listen(elements.deleteDesignTriggerButton, "click", async () => {
+    const id = editorIds.trigger;
+    if (await requestDiscardDrafts(["trigger"])) confirmDeleteDesignTrigger({ id });
+  });
+
   return {
     get hasDraft() { return Object.keys(editors).some(hasDraft); },
-    requestDiscardDrafts,
-    discardDrafts,
-    requestCloseDialog,
-    openDesignViewEditor,
-    submitDesignView,
-    confirmDeleteDesignView,
-    renderDesignViewPreview,
-    scheduleDesignViewPreview,
-    updateDesignViewPopulation,
-    closeDesignViewEditor() {
-      if (!editors.view.dialog.open) resetEditor("view");
+    requestDiscardDrafts, discardDrafts, requestCloseDialog,
+    openDesignViewEditor, confirmDeleteDesignView,
+    openDesignTypeEditor, confirmDeleteDesignType,
+    openDesignRoutineEditor, confirmDeleteDesignRoutine,
+    openDesignTriggerEditor, confirmDeleteDesignTrigger,
+    destroy() {
+      bindings.abort();
+      for (const kind of Object.keys(editors)) resetEditor(kind);
     },
-    openDesignTypeEditor,
-    submitDesignType,
-    confirmDeleteDesignType,
-    renderDesignTypePreview,
-    scheduleDesignTypeAnalysis,
-    closeDesignTypeEditor() {
-      if (!editors.type.dialog.open) resetEditor("type");
-    },
-    openDesignRoutineEditor,
-    submitDesignRoutine,
-    confirmDeleteDesignRoutine,
-    renderDesignRoutinePreview,
-    scheduleDesignRoutineAnalysis,
-    closeDesignRoutineEditor() {
-      if (!editors.routine.dialog.open) resetEditor("routine");
-    },
-    openDesignTriggerEditor,
-    submitDesignTrigger,
-    confirmDeleteDesignTrigger,
-    renderDesignTriggerPreview,
-    scheduleDesignTriggerAnalysis,
-    closeDesignTriggerEditor() {
-      if (!editors.trigger.dialog.open) resetEditor("trigger");
-    },
-    currentTriggerEditorId: () => editorIds.trigger,
   };
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createDesignTable, designToCatalog } from "../src/schemii/schemii/web/assets/design.js";
+import { designToCatalog } from "../src/schemii/schemii/web/assets/design-projection.js";
+import { createDesignTable } from "../src/schemii/schemii/web/assets/design.js";
 import { migrationCanApply } from "../src/schemii/schemii/web/assets/migration-review.js";
 import {
   comparisonStatus, migrationConfirmation, migrationDestination, migrationReceipt,
