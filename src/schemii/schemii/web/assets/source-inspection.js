@@ -66,13 +66,26 @@ export function pythonSourceExcerpt(object, absoluteLine, radius = 2, absoluteEn
   const first = Math.max(0, relativeLine - radius);
   const last = Math.min(lines.length, relativeEndLine + radius + 1);
   const start = lines.slice(0, first).reduce((length, line) => length + line.length, 0);
-  const end = start + lines.slice(first, last).reduce((length, line) => length + line.length, 0);
+  const excerpt = lines.slice(first, last);
+  const indents = excerpt.filter(line => line.trim()).map(line => line.match(/^[ \t]*/)[0]);
+  let common = indents[0] || "";
+  for (const indent of indents) {
+    while (!indent.startsWith(common)) common = common.slice(0, -1);
+  }
+  // Dedent only the presentation. Copy code keeps the original indentation and line breaks.
+  let cursor = start;
   return {
-    text: source.slice(start, end),
-    tokens: sourceSegmentSlice(object.source.tokens, start, end),
+    text: excerpt.join(""),
+    lines: excerpt.map((line, index) => {
+      const from = cursor + (line.startsWith(common) ? common.length : 0);
+      cursor += line.length;
+      return {
+        number: sourceStartLine + first + index,
+        tokens: sourceSegmentSlice(object.source.tokens, from, cursor - (line.endsWith("\n") ? 1 : 0)),
+      };
+    }),
     startLine: sourceStartLine + first,
     endLine: sourceStartLine + last - 1,
-    focusLine: absoluteLine,
   };
 }
 
@@ -110,7 +123,7 @@ function appendSqlTokens(code, sourceText) {
   code.append(document.createTextNode(sourceText.slice(cursor)));
 }
 
-export function codeBlock({ text: sourceText, tokens, label, language = "python" }) {
+export function codeBlock({ text: sourceText, tokens, lines, label, language = "python" }) {
   const wrapper = element("div", { className: `code-block code-${language}` });
   const toolbar = element("div", { className: "code-toolbar" });
   const toolbarActions = element("div", { className: "code-toolbar-actions ui-action-group" });
@@ -118,7 +131,13 @@ export function codeBlock({ text: sourceText, tokens, label, language = "python"
   toolbar.append(element("span", { text: label }), toolbarActions);
   const pre = element("pre");
   const code = element("code", { attrs: { "data-language": language } });
-  if (language === "python") appendTokenSegments(code, tokens?.length ? tokens : [["plain", sourceText]]);
+  if (lines) {
+    for (const { number, tokens } of lines) {
+      const line = element("span", { className: "source-line", dataset: { line: number } });
+      appendTokenSegments(line, tokens);
+      code.append(line);
+    }
+  } else if (language === "python") appendTokenSegments(code, tokens?.length ? tokens : [["plain", sourceText]]);
   else if (language === "sql") appendSqlTokens(code, sourceText);
   else appendJsonTokens(code, sourceText);
   pre.append(code);

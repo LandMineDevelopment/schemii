@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+from dataclasses import dataclass
 import gzip
 import hashlib
 from io import BytesIO
@@ -51,9 +52,7 @@ def build_developer_inspection_snapshot(application: FastAPI) -> dict[str, Any]:
         ),
         "openapi": application.openapi(),
     }
-    document_digests = {
-        name: _digest(document) for name, document in documents.items()
-    }
+    document_digests = {name: _digest(document) for name, document in documents.items()}
     return {
         "schemaVersion": 1,
         "generation": "application-startup",
@@ -71,44 +70,121 @@ def _identity_chunks(compressed: bytes) -> Generator[bytes, None, None]:
             yield chunk
 
 
+@dataclass(frozen=True)
+class _Document:
+    """Only compressed bytes survive startup. Never retain a request or response."""
+
+    compressed: bytes
+    length: int
+    etag: str
+
+    def read(self, request: Request) -> Response:
+        headers = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
+        encoding = select_encoding(request.headers)
+        if encoding is None:
+            return Response(status_code=406, headers=headers)
+        headers["ETag"] = self.etag
+        if matches_etag(request.headers, self.etag):
+            return Response(status_code=304, headers=headers)
+        if encoding == "gzip":
+            headers["Content-Encoding"] = "gzip"
+            return Response(
+                self.compressed, media_type="application/json", headers=headers
+            )
+        headers["Content-Length"] = str(self.length)
+        return StreamingResponse(
+            _identity_chunks(self.compressed),
+            media_type="application/json",
+            headers=headers,
+        )
+
+
 def install_developer_inspection(application: FastAPI) -> None:
-    """Install one canonical snapshot and compatibility views of its documents."""
+    """Install the original exports and a map index over the same immutable snapshot."""
 
     snapshot = build_developer_inspection_snapshot(application)
+    snapshot_id = snapshot["snapshotId"]
+    documents = snapshot["documents"]
     serializer = TypeAdapter(dict[str, Any])
 
-    def install(path: str, name: str, document: dict[str, Any], digest: str) -> None:
-        # Only immutable, startup-derived data. Retain bytes instead of the much
-        # larger Python graphs. Never share a Response or any request headers.
+    def pack(document: dict[str, Any], digest: str | None = None) -> _Document:
         body = serializer.dump_json(document)
-        length = str(len(body))
-        compressed = gzip.compress(body, compresslevel=3, mtime=0)
-        # A weak validator describes the same JSON across content encodings.
-        etag = f'W/"{digest}"'
+        etag = digest or hashlib.sha256(body).hexdigest()
+        return _Document(
+            gzip.compress(body, compresslevel=3, mtime=0), len(body), f'W/"{etag}"'
+        )
 
+    def install(path: str, name: str, document: _Document) -> None:
         @application.get(path, name=name, include_in_schema=False)
         async def read_document(request: Request) -> Response:
-            # AuthenticationMiddleware authorizes every request before dispatch.
-            headers = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
-            encoding = select_encoding(request.headers)
-            if encoding is None:
-                return Response(status_code=406, headers=headers)
-            headers["ETag"] = etag
-            if matches_etag(request.headers, etag):
-                return Response(status_code=304, headers=headers)
-            if encoding == "gzip":
-                headers["Content-Encoding"] = "gzip"
-                return Response(compressed, media_type="application/json", headers=headers)
-            headers["Content-Length"] = length
-            return StreamingResponse(
-                _identity_chunks(compressed), media_type="application/json", headers=headers,
-            )
+            return document.read(request)
 
-    # Pack the largest component first, before allocating the full envelope.
     for key, path in (
         ("system", system_inspection.DEVELOPER_SYSTEM_PATH),
         ("routes", route_inspection.DEVELOPER_ROUTES_PATH),
         ("database", DEVELOPER_DATABASE_PATH),
     ):
-        install(path, f"developer_{key}", snapshot["documents"][key], snapshot["documentDigests"][key])
-    install(DEVELOPER_INSPECTION_PATH, "developer_inspection", snapshot, snapshot["snapshotId"])
+        install(
+            path,
+            f"developer_{key}",
+            pack(documents[key], snapshot["documentDigests"][key]),
+        )
+    install(
+        DEVELOPER_INSPECTION_PATH, "developer_inspection", pack(snapshot, snapshot_id)
+    )
+
+    # The picker needs contracts, names and call relationships. Journey trees and
+    # tokenized definitions dominate the export but only one is displayed at a time.
+    index = {name: dict(document) for name, document in documents.items()}
+    sources: dict[str, dict[str, Any]] = {}
+    for name in ("system", "routes", "database"):
+        objects = []
+        for item in documents[name]["objects"]:
+            metadata = item.copy()
+            source = metadata.pop("source")
+            previous = sources.get(item["id"])
+            # A definition may also appear in a document with a smaller source budget.
+            if previous is None or len(source["text"] or "") > len(
+                previous["text"] or ""
+            ):
+                sources[item["id"]] = source
+            objects.append(metadata)
+        index[name]["objects"] = objects
+
+    journeys: dict[str, _Document] = {}
+    routes = []
+    for route in documents["system"]["routes"]:
+        metadata = route.copy()
+        journeys[route["id"]] = pack(metadata.pop("journey"))
+        routes.append(metadata)
+    index["system"]["routes"] = routes
+    parts: dict[str, dict[str, _Document]] = {
+        "journey": journeys,
+        "source": {key: pack(source) for key, source in sources.items()},
+    }
+    install(
+        "/_developer/map",
+        "developer_map",
+        pack(
+            {
+                "schemaVersion": 1,
+                "generation": snapshot["generation"],
+                "snapshotId": snapshot_id,
+                "documents": index,
+            },
+            snapshot_id,
+        ),
+    )
+
+    @application.get("/_developer/map/{kind}", include_in_schema=False)
+    async def read_map_detail(
+        request: Request, kind: str, revision: str, item: str
+    ) -> Response:
+        # AuthenticationMiddleware authorizes every read before dispatch. Keep the
+        # detail pinned to the index even if the server restarts between requests.
+        if revision != snapshot_id:
+            return Response(status_code=409, headers={"Cache-Control": "no-store"})
+        detail = parts.get(kind, {}).get(item)
+        if detail is None:
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        return detail.read(request)

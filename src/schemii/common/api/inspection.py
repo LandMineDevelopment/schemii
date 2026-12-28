@@ -26,16 +26,15 @@ from schemii.common.source_inspection import (
     python_object_id,
     source_metadata,
 )
-from schemii.common.route_contexts import public_route_contexts
+from schemii.common.route_contexts import MAX_INSPECTED_OPERATIONS, public_route_contexts
 
 
 DEVELOPER_ROUTES_PATH = "/_developer/routes"
 _MAX_CALLS_PER_ROUTE = 24
 _MAX_DEPENDENCIES_PER_ROUTE = 24
 _MAX_MODELS_PER_ROLE = 32
-# The 237 routes with SQLite workspaces reach the previous 736-object limit.
-_MAX_OBJECTS = 768
-_MAX_ROUTES = 256
+# Allow endpoint, dependency and schema metadata through the shared operation limit.
+_MAX_OBJECTS = 1024
 _MAX_DOCSTRING_CHARACTERS = DEFAULT_DOCSTRING_LIMIT
 _MAX_HIGHLIGHT_SEGMENTS = DEFAULT_HIGHLIGHT_SEGMENT_LIMIT
 _MAX_SOURCE_CHARACTERS = DEFAULT_SOURCE_LIMIT
@@ -200,7 +199,7 @@ def build_developer_route_document(
     routes: list[dict[str, Any]] = []
     routes_truncated = False
     for route in public_route_contexts(application):
-        if len(routes) >= _MAX_ROUTES:
+        if len(routes) >= MAX_INSPECTED_OPERATIONS:
             routes_truncated = True
             break
         endpoint = inspect.unwrap(route.endpoint)
@@ -208,6 +207,7 @@ def build_developer_route_document(
             continue
         endpoint_id = register(endpoint, kind="handler")
         if endpoint_id is None:
+            routes_truncated = True
             continue
         methods = sorted(method.lower() for method in route.methods)
         dependencies, dependencies_truncated = _dependencies(
@@ -252,7 +252,7 @@ def build_developer_route_document(
             digest_material.encode("utf-8")
         ).hexdigest()
         for method in methods:
-            if len(routes) >= _MAX_ROUTES:
+            if len(routes) >= MAX_INSPECTED_OPERATIONS:
                 routes_truncated = True
                 break
             routes.append(
@@ -283,7 +283,7 @@ def build_developer_route_document(
             "kind": "bounded-python-source",
             "generation": "application-startup",
             "callGraph": "direct-first-party-calls",
-            "routeLimit": _MAX_ROUTES,
+            "routeLimit": MAX_INSPECTED_OPERATIONS,
             "dependencyLimitPerRoute": _MAX_DEPENDENCIES_PER_ROUTE,
             "callLimitPerRoute": _MAX_CALLS_PER_ROUTE,
             "modelLimitPerRole": _MAX_MODELS_PER_ROLE,

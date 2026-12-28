@@ -40,7 +40,7 @@ function normalizeSignature(rawSignature, objects) {
   };
 }
 
-function normalizeJourney(rawJourney, objects) {
+export function normalizeJourney(rawJourney, objects) {
   const journey = asRecord(rawJourney);
   const nodes = array(journey.nodes).map(rawNode => {
     const node = asRecord(rawNode);
@@ -167,7 +167,7 @@ function normalizeSystemDocument(document) {
         statusCode: Number.isInteger(route.response?.statusCode) ? route.response.statusCode : null,
         objects: array(route.response?.objectIds).map(value => objects.get(text(value))).filter(Boolean),
       },
-      journey: normalizeJourney(route.journey, objects),
+      journey: route.journey ? normalizeJourney(route.journey, objects) : null,
       implementationDigest: text(route.implementationDigest),
     };
   }).filter(route => route?.id);
@@ -332,47 +332,6 @@ export function buildSystemMapModel(
     routes,
     components: componentEntries(system),
     databaseAttachments: databaseAttachments(database),
-  };
-}
-
-export function createMapController(readSnapshot, display) {
-  let fingerprint;
-  let model;
-  const catalogs = new Map();
-  return {
-    get loaded() { return Boolean(model); },
-
-    entries(lens) {
-      // Journeys and API routes use the same catalog within this snapshot.
-      const key = lens === "e2e" ? "api" : lens;
-      if (!catalogs.has(key)) catalogs.set(key, entriesForLens(model, lens));
-      return catalogs.get(key);
-    },
-
-    async refresh(signal) {
-      const validator = fingerprint && `W/"${fingerprint}"`;
-      let snapshot;
-      try {
-        snapshot = await readSnapshot(validator, signal);
-      } catch (error) {
-        // The shared JSON client reports non-2xx responses, including 304.
-        if (validator && error.status === 304) return;
-        throw error;
-      }
-      if (signal.aborted) return;
-      if (snapshot?.schemaVersion !== 1 || snapshot.generation !== "application-startup" ||
-          typeof snapshot.snapshotId !== "string" || !/^[a-f0-9]{64}$/.test(snapshot.snapshotId)) {
-        throw new Error("The server returned an unsupported inspection snapshot.");
-      }
-      if (snapshot.snapshotId === fingerprint) return;
-      const { system, routes, database, openapi } = snapshot.documents;
-      model = buildSystemMapModel(system, routes, database, openapi);
-      // Never reuse the old validator if rendering a new model fails.
-      fingerprint = undefined;
-      catalogs.clear();
-      display(model);
-      fingerprint = snapshot.snapshotId;
-    },
   };
 }
 
@@ -785,7 +744,7 @@ function journeyStageCopy(id, nodes, entry, responses) {
     };
   }
   const success = responses.success.map(responseLabel);
-  const errors = responses.sourceErrors.map(outcome => outcome.label);
+  const errors = responses.mappedLabels;
   return {
     label: "Response",
     eyebrow: "Return boundary",
@@ -842,7 +801,10 @@ export function buildJourneyOverview(model, entry) {
   const mappedResponseNodes = responseNodes.filter(node => node.call?.statusCode || node.call?.code);
   const responseCandidates = mappedResponseNodes.length ? mappedResponseNodes : responseNodes;
   const sourceErrors = responseCandidates.map(sourceOutcome);
+  const frequencies = new Map();
+  for (const { label } of sourceErrors) frequencies.set(label, (frequencies.get(label) || 0) + 1);
   const responses = {
+    mappedLabels: [...frequencies].map(([label, count]) => `${label} × ${count}`),
     success: contractResponses.filter(response => /^[23]/.test(response.status)),
     sourceErrors,
     documentedErrors: contractResponses.filter(response => !/^[23]/.test(response.status)),
@@ -881,15 +843,12 @@ function focusedStageCopy(entry, lens, flow) {
     };
   }
   const operation = entry.operation;
-  const parameters = operation.parameters
-    .map(parameter => `${parameter.name}: ${parameter.annotation}`)
-    .join(", ") || "∅";
   return {
     id: "database",
     label: "DB interface",
     eyebrow: "Gateway operation",
     title: entry.title,
-    summary: `${operation.contract.qualname} → ${operation.implementation.qualname}; ${parameters} → ${operation.returnAnnotation}`,
+    summary: `${operation.contract.qualname} → ${operation.implementation.qualname}; ${signatureFlow(operation)}`,
     nodes: flow.nodes,
   };
 }
@@ -1375,7 +1334,11 @@ function queryResultObjects(query) {
 
 function nodeSignature(model, node) {
   if (node?.call?.targetSignature?.available) return node.call.targetSignature;
-  return node?.object ? model.system.callables.get(node.object.id)?.signature || null : null;
+  if (!node?.object) return null;
+  const signature = model.system.callables.get(node.object.id)?.signature;
+  if (signature?.available) return signature;
+  // Some provider methods appear only in the diagnostics document.
+  return model.database.operations.find(operation => operation.implementation.id === node.object.id) || signature || null;
 }
 
 export function mapLocation({ pathname, search }, compact = false) {

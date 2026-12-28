@@ -1,15 +1,15 @@
 import { currentAccount, canAccessProduct } from "#common/accounts-session.js";
 import { element } from "#common/dom.js";
-import { requestJson } from "#common/http.js";
+import { createMapController } from "./map-snapshot.js";
 import { installProductNavigation } from "#common/product-navigation.js";
 import {
-  createIconElement as icon, initializeUi, renderStatePanel, setControlLoading,
+  createIconElement as icon, initializeUi, renderStatePanel,
 } from "#common/ui.js";
 import { renderDataFlow } from "./detail-map.js";
 import { sourceLocation } from "./inspection-map.js";
 import { codeBlock, sourceDefinitionContent } from "./source-inspection.js";
 import {
-  buildEntryCatalog, buildJourneyStageSteps, buildSelectedJourneyOverview, createMapController,
+  buildEntryCatalog, buildJourneyStageSteps, buildSelectedJourneyOverview,
   buildVisibleFlow, filterSteps, mapLocation, routeFeatureGroups, sourceNarrativeStep,
 } from "./system-graph.js";
 
@@ -90,6 +90,7 @@ function entryButton(item) {
     byId("entry-list").querySelector('[aria-current="true"]')?.setAttribute("aria-current", "false");
     button.setAttribute("aria-current", "true");
     if (dialog.open) dialog.close();
+    byId("selection-note").hidden = true;
     selectEntry(item);
     syncUrl();
   };
@@ -121,6 +122,7 @@ function renderEntries({ refreshGroups = false } = {}) {
     if (group && catalog.availableGroups.some(item => item.id === group)) groupPicker.value = group;
     else if (group && group !== "all") return renderEntries();
   }
+  byId("selection-note").hidden = !entry || catalog.groups.some(group => group.entries.includes(entry));
   const count = catalog.visibleCount === entries.length ? entries.length : `${catalog.visibleCount} of ${entries.length}`;
   byId("entry-count").textContent = count;
   byId("entry-dialog-count").textContent = `${count} entries`;
@@ -158,6 +160,23 @@ function moveBrowser(parent) {
   list.scrollTop = scroll;
 }
 
+function showInventoryNote(lens) {
+  const note = byId("inventory-note");
+  note.replaceChildren();
+  if (lens === "database") {
+    const engines = [...new Set(entries.map(item => item.groupLabel))];
+    if (engines.length === 1) note.textContent = `This snapshot includes diagnostics for ${engines[0]} only.`;
+  } else if (lens === "api" || lens === "e2e") {
+    const mapped = new Set(entries.map(item => item.id));
+    const missing = model.api.operations.filter(item => !mapped.has(item.id)).length;
+    if (missing || model.system.analysis.truncated?.routes) {
+      const message = missing ? `${missing} API operation${missing === 1 ? " is" : "s are"} missing from this map.` : "Route limit reached.";
+      note.append(message + " ", element("a", { text: "Browse all operations", attrs: { href: "/docs" } }));
+    }
+  }
+  note.hidden = !note.hasChildNodes();
+}
+
 function showLens(lens, { refresh = false } = {}) {
   const [title, prompt, placeholder] = lensLabels[lens];
   if (!refresh && lens !== locationState.lens) {
@@ -177,6 +196,7 @@ function showLens(lens, { refresh = false } = {}) {
   railSearch.disabled = false;
   railSearch.placeholder = dialogSearch.placeholder = placeholder;
   entries = snapshots.entries(lens);
+  showInventoryNote(lens);
   const match = entries.find(item => item.id === locationState.entryId);
   selectEntry(match || entries[0], { preserve: refresh && Boolean(match || !locationState.entryId) });
   renderEntries({ refreshGroups: true });
@@ -188,19 +208,26 @@ function selectEntry(item, { preserve = false } = {}) {
   locationState.entryId = item?.id;
   if (!preserve) locationState.rootObjectId = locationState.stage = null;
   byId("entry-picker-trigger").disabled = !entries.length;
-  byId("entry-picker-trigger").setAttribute("aria-label", `${lensLabels[locationState.lens][1]} · ${item?.title || "No entries"}`);
+  byId("entry-picker-trigger").setAttribute("aria-label", `Find entry · ${item?.title || "No entries"}`);
+  byId("inspector-entry").textContent = item?.method ? item.subtitle : item?.title || "";
   byId("flow-title").textContent = item?.title || "No entries";
-  byId("system-state").hidden = Boolean(entry);
-  byId("journey").hidden = !entry;
+  const state = byId("system-state");
+  byId("journey").hidden = true;
+  state.hidden = false;
   if (!entry) {
-    renderStatePanel(byId("system-state"), {
+    snapshots.cancelDetail();
+    renderStatePanel(state, {
       mark: "0", title: "No entries in this view", message: "Choose another view to explore this snapshot.",
     });
     return;
   }
   if (!model.objects.has(locationState.rootObjectId)) locationState.rootObjectId = null;
   if (!preserve) document.querySelector(".flow-surface").scrollTop = 0;
-  renderJourney(preserve);
+  snapshots.journey(entry.route, state, () => {
+    state.hidden = true;
+    byId("journey").hidden = false;
+    renderJourney(preserve);
+  });
 }
 
 function focusObject(object) {
@@ -248,7 +275,7 @@ function renderJourney(preserve = false) {
         syncUrl();
       }, lensIcons[stage.id], "journey-stage-toggle");
       button.dataset.journeyStage = stage.id;
-      button.title = [stage.eyebrow, stage.title, stage.summary].join(" · ");
+      button.title = stage.id === "response" ? stage.summary : [stage.eyebrow, stage.title, stage.summary].join(" · ");
       button.setAttribute("aria-label", `Jump to ${stage.label}`);
       button.append(element("span", {}, [
         element("strong", { text: stage.label }),
@@ -304,7 +331,7 @@ function renderFacts(stage) {
     fact("Request", body.join(", ") || route.contract?.request.schemas.join(", ") || "No JSON body");
     fact("Success", responses.success.map(item => [item.status, ...item.schemas].join(" · ")).join(", ")
       || route.response.objects.map(object => object.name).join(", ") || route.response.statusCode);
-    fact("Mapped errors", responses.sourceErrors.map(item => item.label).join(", ") || "None in source");
+    fact("Mapped errors", responses.mappedLabels.join(", ") || "None in source");
     const documented = new Map();
     for (const { status, schemas } of responses.documentedErrors) {
       const shape = schemas.join(", ");
@@ -314,7 +341,7 @@ function renderFacts(stage) {
     for (const [shape, statuses] of documented) {
       fact("Documented errors", [statuses.join(", "), shape].filter(Boolean).join(" · "));
     }
-    if (stage.nodes.length && stage.id !== "api") fact(stage.label, stage.summary);
+    if (stage.nodes.length && stage.id !== "api" && stage.id !== "response") fact(stage.label, stage.summary);
   } else if (entry.operation) {
     fact("Contract", entry.operation.contract.qualname);
     fact("Parameters", entry.operation.parameters.map(item => `${item.name}: ${item.annotation}`).join(", ") || "None");
@@ -414,6 +441,7 @@ function inspectorCloseLabel(label) {
 }
 
 function closeDetail() {
+  snapshots.cancelDetail();
   selected?.button.setAttribute("aria-expanded", "false");
   selected = sourceTrigger = null;
   inspector.hidden = true;
@@ -421,6 +449,7 @@ function closeDetail() {
 }
 
 function selectStep(step, button) {
+  snapshots.cancelDetail();
   selected?.button.setAttribute("aria-expanded", "false");
   selected = { step, button };
   button.setAttribute("aria-expanded", "true");
@@ -448,7 +477,7 @@ function selectStep(step, button) {
     element("code", { text: step.summary }),
     actions,
   ]);
-  body.replaceChildren(summary, renderDataFlow(step.dataFlow));
+  body.replaceChildren(summary, renderDataFlow(step.dataFlow, snapshots.source));
   const call = step.evidence[0]?.call;
   if (call && step.key) {
     body.append(element("code", { className: "call-site", text: [call.expression, call.line && `line ${call.line}`,
@@ -466,6 +495,7 @@ function selectStep(step, button) {
 }
 
 function openSource(node, trigger) {
+  snapshots.cancelDetail();
   sourceTrigger = trigger;
   const title = byId("source-inspector-title");
   const body = byId("source-inspector-body");
@@ -492,7 +522,7 @@ function openSource(node, trigger) {
     for (const caller of callers) links.append(action(`Caller · ${caller.object.qualname}`, () => focusObject(caller.object), "earlier"));
     for (const target of targets) links.append(action(`Calls · ${target.qualname}`, () => focusObject(target), "later"));
     if (!callers.length && !targets.size) links.append(element("p", { text: "No first-party relationships found." }));
-    body.append(sourceDefinitionContent(object), links);
+    body.append(snapshots.source(object, sourceDefinitionContent), links);
   }
   body.scrollTop = 0;
   title.focus();
@@ -532,7 +562,6 @@ function bindControls() {
   browse.onchange = () => showLens(browse.value);
   document.querySelectorAll(".ui-search").forEach(label => label.prepend(icon("search")));
   const picker = byId("entry-picker-trigger");
-  picker.prepend(icon("search"));
   picker.onclick = () => {
     dialog.showModal();
     moveBrowser(dialog.querySelector(".ui-dialog__shell"));
@@ -591,83 +620,16 @@ function bindControls() {
     if (event.key === "Escape" && event.target !== stepSearch) dismissInspector();
     if (event.key === "ArrowLeft" && event.target === byId("source-inspector-title")) selected?.button.focus();
   };
-  inlineDetail.addEventListener("change", placeInspector);
-  byId("refresh-system").onclick = loadSystem;
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") loadSystem();
-    else {
-      clearTimeout(refreshTimer);
-      activeRequest?.abort();
-    }
+  inlineDetail.addEventListener("change", () => {
+    placeInspector();
+    if (selected && inlineDetail.matches) byId("source-inspector-title").scrollIntoView({ block: "nearest" });
   });
 }
 
-let refreshTimer;
-let activeRequest;
-
-const snapshots = createMapController(readSnapshot, next => {
+const snapshots = createMapController(next => {
   model = next;
   showLens(locationState.lens, { refresh: true });
 });
-
-function readSnapshot(validator, signal) {
-  // Keep the shared no-store, same-origin, timeout and sign-in handling.
-  return requestJson("/_developer/inspection", {
-    signal,
-    fetcher: (path, options) => {
-      if (validator) options.headers["If-None-Match"] = validator;
-      return fetch(path, options);
-    },
-  });
-}
-
-async function loadSystem() {
-  if (document.hidden || (activeRequest && !activeRequest.signal.aborted)) return;
-  const controller = new AbortController();
-  activeRequest = controller;
-  const refresh = byId("refresh-system");
-  const status = byId("inspection-status");
-  setControlLoading(refresh, true, { loadingLabel: "Refreshing system map" });
-  try {
-    await snapshots.refresh(controller.signal);
-    if (controller.signal.aborted) return;
-    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    status.classList.remove("error");
-    status.textContent = `${model.system.analysis.generation === "application-startup" ? "Startup snapshot" : "Source-derived"} · ${time}`;
-  } catch (error) {
-    if (controller.signal.aborted) return;
-    status.classList.add("error");
-    if (snapshots.loaded && ![401, 403, 404].includes(error.status)) {
-      status.textContent = "Refresh failed · showing last snapshot";
-    } else {
-      if (snapshots.loaded) {
-        // A revoked session must not retain the previous source tree or search results.
-        document.body.replaceChildren();
-        if (error.status !== 401) location.reload();
-        return;
-      }
-      status.textContent = "Snapshot unavailable";
-      const retry = action("Try again", () => {
-        retry.disabled = true;
-        refresh.focus();
-        loadSystem();
-      }, "refresh");
-      byId("journey").hidden = true;
-      byId("system-state").hidden = false;
-      renderStatePanel(byId("system-state"), {
-        variant: "error", mark: "!", title: "System map unavailable", action: retry,
-        message: error.status === 404 ? "Developer inspection is disabled in this Schemii process." : error.message,
-      });
-    }
-  } finally {
-    if (activeRequest === controller) {
-      activeRequest = null;
-      setControlLoading(refresh, false);
-      clearTimeout(refreshTimer);
-      if (!document.hidden && refresh.isConnected) refreshTimer = setTimeout(loadSystem, 30_000);
-    }
-  }
-}
 
 async function setupNavigation() {
   const host = byId("product-navigation");
@@ -686,4 +648,4 @@ async function setupNavigation() {
 
 bindControls();
 setupNavigation();
-loadSystem();
+snapshots.load();
