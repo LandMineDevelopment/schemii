@@ -3,9 +3,16 @@
 set +x
 umask 077
 cd "$ROOT_DIR"
-[[ $port_option == auto && -n $instance_name && $# == 4 && ${#ORIGINAL_ARGUMENTS[@]} == 8 &&
+[[ $port_option == auto && -n $instance_name && ${#ORIGINAL_ARGUMENTS[@]} == $(($# + 4)) &&
+   ( $# == 4 || ( $# == 5 && $5 == --resize ) ) &&
    $2 =~ ^[1-9][0-9]*$ && $3 =~ ^[1-9][0-9]*$ && $4 =~ ^[1-9][0-9]*$ ]] ||
-  fail "use --name LABEL --port auto --rehearse APPS RUNTIMES INGRESS with three positive counts"
+  fail "use --name LABEL --port auto --rehearse APPS RUNTIMES INGRESS [--resize]"
+resize=0
+if [[ $# == 5 ]]; then
+  (( $2 >= 3 )) || fail "the resize exercise needs three distinct fleet sizes"
+  resize=1
+  source testing/fleet/resize.sh
+fi
 for variable in ${!SCHEMII_@} ${!COMPOSE_@} ${!DOCKER_@}; do
   [[ $variable == SCHEMII_CI_PYTHON || $variable == SCHEMII_STACK_PROJECT ]] || fail "unset rehearsal override $variable"
 done
@@ -41,7 +48,7 @@ retire() {
   fi
   ids=$(timeout 4 docker network ls --no-trunc -q --filter "label=$label")
   if [[ -n $ids ]]; then timeout -k 1 6 docker network rm $ids >/dev/null; fi
-  for tag in "$project-application" "$project-runtime"; do
+  for tag in "$project-application" "$project-runtime" "$project-wave"; do
     image=$(timeout 3 docker image ls --no-trunc -q --filter "reference=$tag:latest")
     [[ -n $image ]] || continue
     [[ $image =~ ^sha256:[a-f0-9]{64}$ &&
@@ -114,6 +121,7 @@ prepare() {
     "$project-application" python -m schemii.common.duckdb.preflight)
   [[ $binding =~ ^resource_[a-f0-9]{32}:[1-9][0-9]*$ ]] || fail "invalid managed publication"
   plan create "$@" "$binding"
+  if (( resize )); then resize_plan configure; fi
   for kind in snapshots writable; do
     fleet run --rm --no-deps -T "app-$(($1-1))" python -m schemii.common.sqlite.preflight "$kind" >/dev/null
   done
@@ -173,8 +181,8 @@ shutdown_members() {
 }
 
 exercise() {
-  local old service i pid
-  local -a apps=() listeners=() runtimes=() boot=() replace=()
+  local old service i
+  local -a apps=() listeners=() runtimes=() boot=()
   SECONDS=0
   for old in "$area"/*.owner; do [[ ! -e $old ]] || retire "$old"; done
   token=$(openssl rand -hex 16)
@@ -199,10 +207,20 @@ exercise() {
   record bootstrap fleet run --rm --no-deps -T bootstrap python -B /fleet/bootstrap.py
   mark membership
   fleet up --no-deps --wait --wait-timeout 25 "${runtimes[@]}" "${listeners[@]}" >&2
+  if (( resize )); then resize_rehearsal; else restart_rehearsal; fi
+  mark shutdown
+  shutdown_members "${apps[@]}"
+  shutdown_members "${listeners[@]}" "${runtimes[@]}"
+  mark verified
+}
+
+restart_rehearsal() {
+  local pid
+  local -a replace=()
   fleet up --no-deps --wait --wait-timeout 35 "${apps[@]}" >&2
   verify ready
 
-  if (( $2 > 1 )); then
+  if (( ${#runtimes[@]} > 1 )); then
     pid=$(fleet ps --no-trunc -q pi-0)
     [[ $pid =~ ^[a-f0-9]{64}$ ]] || fail "missing Pi runtime"
     docker kill --signal=USR2 "$pid" >/dev/null
@@ -210,8 +228,8 @@ exercise() {
     plan churn
     replace+=(pi-0)
   fi
-  if (( $1 > 1 )); then replace+=(app-0); fi
-  if (( $3 > 1 )); then replace+=(ingress-0); fi
+  if (( ${#apps[@]} > 1 )); then replace+=(app-0); fi
+  if (( ${#listeners[@]} > 1 )); then replace+=(ingress-0); fi
   if (( ${#replace[@]} )); then
     mark drain
     shutdown_members "${replace[@]}"
@@ -221,14 +239,10 @@ exercise() {
   verify churn
   if (( ${#replace[@]} )); then
     fleet up --no-deps --wait --wait-timeout 35 "${replace[@]}" >&2
-    if (( $2 > 1 )); then plan restored; fi
+    if (( ${#runtimes[@]} > 1 )); then plan restored; fi
   fi
   verify restored
-  mark shutdown
-  shutdown_members "${apps[@]}"
-  shutdown_members "${listeners[@]}" "${runtimes[@]}"
-  mark verified
 }
 
 receipt=
-supervise 135 "${@:2}"
+supervise 135 "${@:2:3}"
