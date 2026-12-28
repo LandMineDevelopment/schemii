@@ -93,7 +93,9 @@ export function createTransactionControl({ api, workspace, sessionId, onChange }
 
 function transactionButton(label, icon) {
   const button = element("button", { type: "button", className: "ui-button", text: label });
-  button.prepend(createIconElement(icon));
+  const glyph = createIconElement(icon);
+  glyph.classList.add("ui-leading-icon");
+  button.prepend(glyph);
   return button;
 }
 
