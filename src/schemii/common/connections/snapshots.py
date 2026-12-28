@@ -149,6 +149,7 @@ class ManagedFileService:
     def register(
         self, actor_id: str, resource: str, generation: int | None = None,
         *, deadline: float | None = None, cancel: ReadCancellation | None = None,
+        pin: Callable[[Any, FileRegistration], None] | None = None,
     ) -> ManagedProfile:
         budget = ReadBudget.start(deadline, cancel)
         self.require_admin(actor_id)
@@ -189,6 +190,11 @@ class ManagedFileService:
         ):
             raise BackendUnavailableError()
         with self._writer(actor_id, budget) as authorize:
+            def guard(cursor: Any) -> None:
+                authorize(cursor)
+                if pin is not None:
+                    pin(cursor, result)
+
             return self.repository.create_file(
-                metadata, sha256=result.sha256, check=budget.check, authorize=authorize,
+                metadata, sha256=result.sha256, check=budget.check, authorize=guard,
             )

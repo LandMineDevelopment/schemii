@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import partial
+from hashlib import sha256
 import logging
 from typing import TYPE_CHECKING
 
@@ -49,6 +50,14 @@ def _open(
     adapter.confirm()
 
 
+def _proof(target: BaseModel) -> bytes:
+    # These two fields already bind physical stamp and complete bytes. A
+    # different copy of the same file cannot attest this publication.
+    if type(target) is not ResolvedManagedFile:
+        raise BackendUnavailableError()
+    return sha256(f"{target.resource_id}:{target.generation}".encode()).digest()
+
+
 def register(config: AdminConfig, *, serving: bool) -> tuple[Registration, ...]:
     # Keep saved profiles identifiable after retirement. Only a verified
     # launcher mount can enable the runtime or trigger a native driver import.
@@ -79,6 +88,7 @@ def register(config: AdminConfig, *, serving: bool) -> tuple[Registration, ...]:
                 frozenset({SessionTrait.RETAINED, SessionTrait.PINNED_REPORT}),
             ),
             identity_for=identity_for,
+            immutable_proof=_proof,
             open=partial(_open, files) if files is not None else None,
             files=files,
         ),

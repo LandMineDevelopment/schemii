@@ -396,7 +396,9 @@ class PostgresConnectionRepository:
             )
             return [profile_type.model_validate(self._file_from_row(row).public_profile()) for row in cursor.fetchall()]
 
-    def resolve_file(self, connection_id: str) -> ResolvedFile:
+    def resolve_file(self, connection_id: str, *, cursor: Any = None) -> ResolvedFile:
+        if cursor is not None:
+            return self._select_file(cursor, connection_id, lock=" FOR SHARE")
         with self._transaction() as connection, connection.cursor() as cursor:
             return self._select_file(cursor, connection_id)
 
@@ -417,10 +419,8 @@ class PostgresConnectionRepository:
     ) -> None:
         with self._transaction(check=check) as connection, connection.cursor() as cursor:
             current = self._select_file(cursor, connection_id, lock=" FOR UPDATE")
-            self._delete_locked(
-                cursor, current.owner_id, connection_id, current.revision, expected_revision,
-                check=check, authorize=authorize,
-            )
+            self._delete_locked(cursor, current.owner_id, connection_id, current.revision,
+                                expected_revision, check=check, authorize=authorize)
 
     def _select_file(self, cursor: Any, connection_id: str, *, lock: str = "") -> ResolvedFile:
         cursor.execute(

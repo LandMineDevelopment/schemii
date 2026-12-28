@@ -56,6 +56,9 @@ relevant check and record its result and elapsed time.
   expiry. The membership stage refuses stale claims and drains to one member.
   The metadata-capacity stage saturates a three-session ordinary role and
   exercises independent control, readiness, migration and recovery access.
+  Run `./start.sh --test-adapters --owners 3 --files` separately for
+  registration and reads with the file mounted on the destination only.
+  Check the immutable stage, both providers and worker cleanup.
   Use the dedicated fixture for this internal rehearsal. Production still
   admits only a single server.
   Require exit zero, one passed `owner-processes` report with the requested

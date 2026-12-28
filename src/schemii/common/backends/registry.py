@@ -180,6 +180,7 @@ class Registration:
         | None
     )
     local_operations: frozenset[TargetOperation] | None = None
+    immutable_proof: Callable[[BaseModel], bytes] | None = None
     files: ManagedFiles | None = None
     close: Callable[[], None] | None = None
     diagnostics: Callable[..., dict] | None = None
@@ -194,11 +195,7 @@ class Registration:
 
     def offer(self, resource: TargetResource) -> ResourceOffer:
         """Describe local support. Live publication also needs owner and storage proof."""
-        if (
-            self.open is None
-            or type(resource) is not TargetResource
-            or resource.backend != self.backend
-        ):
+        if self.open is None or type(resource) is not TargetResource or resource.backend != self.backend:
             raise BackendUnavailableError()
         return self.placement.offer(resource, self.profile_version, self.operations)
 
@@ -224,6 +221,7 @@ class Registration:
                 )
             )
             or type(self.placement) is not PlacementPolicy
+            or (self.mode == "read_only") != callable(self.immutable_proof)
             or (self.mode == "server" and self.placement.locality is not Locality.NETWORK)
             or type(self.operations) is not frozenset
             or not self.operations <= self.placement.operations
@@ -324,11 +322,14 @@ class BackendRegistry:
     def registered(
         self, backend: str, profile_type: type[BaseModel], profile_version: int
     ) -> bool:
-        return (
-            type(backend) is str
-            and _version(profile_version)
-            and (backend, profile_type, profile_version) in self._profiles
-        )
+        key = (backend, profile_type, profile_version)
+        return type(backend) is str and _version(profile_version) and key in self._profiles
+
+    def immutable(self) -> tuple[Registration, ...]:
+        """Saved descriptors, including an unmounted caller's providers."""
+        if self._closed:
+            raise BackendUnavailableError()
+        return tuple(item for item in self._profiles.values() if item.mode == "read_only")
 
     def _matches(
         self, profile_type: type[BaseModel], backend: str | None

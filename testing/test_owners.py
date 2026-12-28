@@ -1,17 +1,15 @@
 """Dedicated --test-adapters --owners N. No listening sockets or inherited clients."""
 
 import asyncio
-import json
 import sys
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
 
-from owner_processes import Owners, WorkerFailure
+from owner_processes import Owners, run_scenario
 
 
 @contextmanager
@@ -380,6 +378,15 @@ def exercise(report, stage, deadline):
                 initial[0]
             ]
             report["grant_owners"] = exercise_grants(owners, members, profile, managed)
+        if report["suite"] == "owner-files":
+            with stage("immutable-placement"):
+                from owner_files import exercise_files
+
+                report["immutable"] = exercise_files(owners, members)
+            with stage("reap"):
+                stack.close()
+                assert report["workers_reaped"]
+            return
         with stage("metadata-capacity"):
             from owner_capacity import exercise_capacity
 
@@ -444,51 +451,12 @@ def exercise(report, stage, deadline):
             assert report["workers_reaped"]
 
 
-def run(count):
-    started = monotonic()
-    report = dict(
-        suite="owner-processes",
-        requested=count,
-        status="failed",
-        stage="setup",
-        timings_ms={},
-        cohorts={},
-        workers_reaped=False,
-    )
-
-    @contextmanager
-    def stage(name):
-        report["stage"] = name
-        begin = monotonic()
-        print(
-            json.dumps(dict(stage=name, elapsed_ms=round((begin - started) * 1000))),
-            file=sys.stderr,
-            flush=True,
-        )
-        try:
-            yield
-            report["last_completed"] = name
-        finally:
-            report["timings_ms"][name] = round((monotonic() - begin) * 1000, 3)
-
-    try:
-        if not __debug__ or count < 1:
-            raise RuntimeError("requires assertions and a positive process count")
-        exercise(report, stage, started + 22)
-        report.update(status="passed", stage="complete")
-    except Exception as error:
-        report["error"] = type(error).__name__
-        if isinstance(error, WorkerFailure):
-            report["worker_error"] = str(error)
-        print(
-            json.dumps(dict(stage=report["stage"], error=report["error"])),
-            file=sys.stderr,
-            flush=True,
-        )
-    report["elapsed_ms"] = round((monotonic() - started) * 1000, 3)
-    print(json.dumps(report), flush=True)
-    return int(report["status"] != "passed")
+def run(count, *, mode=None):
+    suite = {None: "owner-processes", "--files": "owner-files"}[mode]
+    return run_scenario(count, suite, exercise)
 
 
 if __name__ == "__main__":
-    raise SystemExit(run(int(sys.argv[1])))
+    if sys.argv[2:] not in ([], ["--files"]):
+        raise SystemExit(2)
+    raise SystemExit(run(int(sys.argv[1]), mode=sys.argv[2] if len(sys.argv) == 3 else None))
