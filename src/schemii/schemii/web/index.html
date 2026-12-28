@@ -161,13 +161,12 @@
             <section class="inspector-rows-pane">
               <header class="inspector-data-header" id="inspector-rows-header">
                 <button class="inspector-pane-heading" id="show-inspector-rows" type="button" aria-expanded="true">
-                  <small>Bounded live snapshot</small>
+                  <small>Live snapshot</small>
                   <strong id="inspector-rows-title">Table rows</strong>
                 </button>
                 <div class="inspector-data-actions" id="inspector-data-actions">
-                  <span id="inspector-rows-status">Up to 100 rows</span>
                   <button class="ui-icon-button compact" id="refresh-inspector-rows" type="button" data-ui-icon="refresh" aria-label="Refresh table rows"></button>
-                  <button class="ui-icon-button compact" id="open-full-row-preview" type="button" data-ui-icon="rows" aria-label="Open full row preview"></button>
+                  <button class="ui-icon-button compact" id="open-full-row-preview" type="button" data-ui-icon="zoom-in" aria-label="Open full row preview"></button>
                   <button class="ui-icon-button compact" id="maximize-inspector-data" type="button" data-ui-icon="fit" aria-label="Maximize data tools" aria-pressed="false"></button>
                   <button class="ui-icon-button compact" id="minimize-inspector-data" type="button" data-ui-icon="minimize" aria-label="Minimize data tools"></button>
                 </div>
@@ -175,7 +174,7 @@
               <div class="inspector-rows-content" id="inspector-rows-content">
                 <div class="inspector-rows-body" id="inspector-rows-body" aria-live="polite"></div>
                 <div class="inspector-sql-results" id="inspector-sql-results" aria-live="polite" hidden></div>
-                <footer><span>Rows are read directly from the selected PostgreSQL relation.</span></footer>
+                <footer><span id="inspector-rows-status" class="relation-rows-status" role="status"></span></footer>
               </div>
             </section>
             <section class="inspector-console-pane">
@@ -826,7 +825,7 @@ CASE WHEN quantity &gt; 0 THEN subtotal / quantity END</code></pre></section>
       <div class="ui-dialog__shell">
         <header class="ui-dialog__head"><div><small>Bounded live PostgreSQL snapshot</small><h2 id="relation-preview-title">Preview rows</h2><p id="relation-preview-copy">Read-only data preview. Values may change between pages as PostgreSQL changes.</p></div><button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close row preview"></button></header>
         <div class="relation-preview-body" id="relation-preview-body" aria-live="polite"></div>
-        <footer class="ui-dialog__actions"><span id="relation-preview-status">Up to 100 rows</span><button class="ui-button compact primary" type="button" data-close-dialog>Close</button></footer>
+        <footer class="ui-dialog__actions"><span id="relation-preview-status" class="relation-rows-status" role="status"></span><button class="ui-button compact primary" type="button" data-close-dialog>Close</button></footer>
       </div>
     </dialog>
 

@@ -11,6 +11,7 @@ from schemii.common.backends.analysis import (
 from schemii.common.backends.design import DefinitionError, DesignValidationError
 from schemii.common.backends.registry import analysis_dialect
 from schemii.common.metadata.models import Principal, get_current_principal
+from schemii.schemii.workspaces.models import SchemiiWorkspace
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError, WorkspaceRepository
 from schemii.schemii.migrations.service import MigrationService, MigrationServiceError
 from schemii.schemii.migrations.models import ColumnTypeAnalysis, ColumnTypeAnalysisRequest
@@ -54,7 +55,6 @@ from .store import (
 )
 from .view_analysis import analyze_design_view
 
-
 router = APIRouter(tags=["schemii-schema-design"])
 workspace = APIRouter(prefix="/workspaces/{workspace_id}")
 snapshot = APIRouter(prefix="/snapshot-workspaces/{workspace_id}/design", route_class=DesignRoute)
@@ -72,9 +72,9 @@ def _migrations(request: Request) -> MigrationService:
     return request.app.state.services.migrations
 
 
-def _require_workspace(request: Request, owner_id: str, workspace_id: str) -> None:
+def _require_workspace(request: Request, owner_id: str, workspace_id: str) -> SchemiiWorkspace:
     try:
-        _workspaces(request).get(owner_id, workspace_id)
+        return _workspaces(request).get(owner_id, workspace_id)
     except WorkspaceNotFoundError as error:
         raise ApiProblem(404, "workspace_not_found", str(error)) from error
 
@@ -313,13 +313,13 @@ def analyze_workspace_view(
 ) -> DesignViewAnalysis:
     """Derive a draft view story from SQL without saving or contacting PostgreSQL."""
 
-    _require_workspace(request, principal.user_id, workspace_id)
+    current = _require_workspace(request, principal.user_id, workspace_id)
     try:
         design = _designs(request).get(principal.user_id, workspace_id)
     except DesignWorkspaceNotFoundError as error:
         raise _design_not_found(error) from error
     try:
-        return analyze_design_view(design.content, body)
+        return analyze_design_view(design.content, body, namespace=current.namespace or "desired")
     except QueryDefinitionError as error:
         raise ApiProblem(
             422,

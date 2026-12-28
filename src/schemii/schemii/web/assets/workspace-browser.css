@@ -99,7 +99,9 @@
 .catalog-object summary small { overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
 .object-kind { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
 .catalog-object-body { display: grid; gap: 10px; padding: 11px; border-top: 1px solid var(--line); background: #0e141a; }
-.catalog-object-body dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 9px; margin: 0; }
+.catalog-object-body dl:not(.metadata-grid) { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 9px; margin: 0; }
+.catalog-object-body .metadata-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+.catalog-object-body .metadata-grid > :last-child:nth-child(odd) { grid-column: 1 / -1; }
 .catalog-object-body dt { color: var(--muted); font-size: 12px; }
 .catalog-object-body dd { margin: 0; overflow-wrap: anywhere; color: var(--muted); font: 12px/1.45 var(--font-mono); }
 .catalog-object-body .ui-button { justify-self: start; }
@@ -124,7 +126,11 @@
 .relation-preview-dialog > .ui-dialog__shell { grid-template-rows: auto minmax(0, 1fr) auto; }
 .relation-preview-body { min-height: 0; overflow: auto; padding: 12px; background: var(--canvas); }
 .data-grid-viewport { max-width: 100%; overflow: auto; }
-.relation-preview-viewport { border: 1px solid var(--line); border-radius: 7px; }
+/* The body owns scroll and paging. Keep it the sticky header’s nearest scrollport. */
+.relation-preview-viewport { width: max-content; min-width: 100%; max-width: none; overflow: visible; }
+:is(.relation-preview-body, .inspector-rows-body):has(> .relation-preview-viewport) { padding: 0; }
+.relation-rows-status { display: flex; min-width: 0; flex: 1; align-items: center; justify-content: space-between; gap: 8px; line-height: 1.4; }
+.relation-rows-status.incomplete[role="status"] { color: var(--warning); }
 .data-grid { width: max-content; min-width: 100%; border-collapse: collapse; font: 12px/1.4 var(--font-mono); }
 .data-grid th, .data-grid td { min-width: 120px; max-width: 360px; padding: 7px 9px; overflow: hidden; border-right: 1px solid #25313c; border-bottom: 1px solid #25313c; color: #b7c3cf; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
 .data-grid tr > :first-child { min-width: 38px; width: 38px; color: var(--muted); text-align: right; }
@@ -135,7 +141,7 @@
 .data-grid td.is-null { color: var(--muted); font-style: italic; }
 .data-grid td { white-space: pre; }
 .data-grid td.is-number { text-align: right; font-variant-numeric: tabular-nums; }
-.relation-preview-dialog .ui-dialog__actions > span { margin-right: auto; color: var(--muted); font-size: 12px; }
+.relation-preview-dialog .ui-dialog__actions { color: var(--muted); font-size: 12px; }
 .type-dialog-toolbar { display: grid; grid-template-columns: minmax(190px, 1fr) auto auto auto; }
 .type-dialog-toolbar > span { margin-right: 0; white-space: nowrap; }
 .catalog-object-group { display: grid; gap: 7px; }

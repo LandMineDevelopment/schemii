@@ -5,7 +5,7 @@ import { browserIdentifier, createQuery, createTabStrip, restoreQueries, selecte
 import { createResultView, statePanel } from "./console-results.js";
 import { createResultPreferences } from "./console-preferences.js";
 import { createEditorGuide } from "./console-editor.js";
-import { createConsolePaging, isPageCancelled } from "./console-paging.js";
+import { createConsolePaging, pageErrorPhase } from "./console-paging.js";
 import { serializeCsv } from "#common/csv.js";
 import { createElapsedTimer, formatElapsed, timeoutText } from "#common/elapsed-time.js";
 import { ApiError } from "#common/http.js";
@@ -31,18 +31,15 @@ export function formatConsoleActivitySummary(activity, execution = null, running
   const phase = terminal || execution?.sessionId ? execution.status : activity.phase ?? execution?.status ?? activity.status;
   const elapsedMs = terminal ? execution.elapsedMs ?? activity.elapsedMs
     : execution?.sessionId ? runningElapsedMs : activity.elapsedMs;
-  return [
-    phase,
-    typeof elapsedMs === "number" && Number.isFinite(elapsedMs) && elapsedMs >= 0
-      ? formatElapsed(elapsedMs) : null,
-    "Query activity",
-  ].filter(Boolean).join(" · ");
+  const duration = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? formatElapsed(elapsedMs) : null;
+  return [phase, duration, "Query activity"].filter(Boolean).join(" · ");
 }
 
 export function executionFailure({ status, errorCode, errorStatementIndex, errorMessage }) {
   const prefix = Number.isInteger(errorStatementIndex) ? `Statement ${errorStatementIndex + 1}. ` : "";
-  const message = prefix + (errorMessage || "The query did not produce a retained result.");
-  if (status === "cancelled") return { cancelled: true, meta: "Cancelled", mark: "CANCELLED", title: "Execution cancelled", message };
+  const message = status === "cancelled" ? "Your draft is still in the editor. Review it before running again."
+    : prefix + (errorMessage || "The query did not produce a retained result.");
+  if (status === "cancelled") return { cancelled: true, meta: "Cancelled", mark: null, title: "Query cancelled", message };
   if (status === "uncertain" || status === "partial_committed") {
     return { meta: "Review outcome", mark: "CHECK TRANSACTION", title: "Verify the outcome before retrying", message };
   }
@@ -204,10 +201,11 @@ export function createSqlConsole({
       elapsedDisplay.hidden = !info?.duration;
       elapsedDisplay.textContent = info?.duration || "";
     }
-    const phase = pageError ? (isPageCancelled(pageError) ? "cancelled" : "failed") : info?.phase;
+    const phase = pageError ? pageErrorPhase(pageError) : info?.phase;
     setDiagnosticVisible(activityPanel, Boolean(phase));
     activityPanel.dataset.phase = phase || "";
-    activitySummary.textContent = formatConsoleActivitySummary({ phase, elapsedMs: pageError ? null : info?.serverMs });
+    activitySummary.textContent = ["cancelled", "released"].includes(phase) ? "Query activity"
+      : formatConsoleActivitySummary({ phase, elapsedMs: pageError ? null : info?.serverMs });
     activityBody.textContent = pageError?.message || info?.details || "";
     noticesBody.textContent = info?.notices || "";
     setDiagnosticVisible(noticesPanel, Boolean(noticesBody.textContent));
@@ -1234,8 +1232,7 @@ export function createSqlConsole({
         return;
       }
 
-      // Only the poll consumes a terminal receipt. A Stop response is an
-      // acknowledgement, and a late activity sample may still say reserved.
+      // Only the poll consumes a terminal receipt. Stop can also release retained pages.
       busy = true;
       if (receipt.sessionId) void refreshOpenTransactions();
       const count = receipt.completedStatements ?? receipt.completedStatementIndexes?.length;
@@ -1252,7 +1249,7 @@ export function createSqlConsole({
         if (runGeneration !== generation) return;
       }
       if (receipt.status !== "succeeded") {
-        finishElapsed(receipt.status === "cancelled" ? "Cancelled after" : "Failed after");
+        finishElapsed(receipt.status === "cancelled" ? "Elapsed" : "Failed after");
         showFailureTab(executionFailure(receipt));
       }
       if (queryDrawer && !queryDrawer.hidden) void refreshLibrary(current.id, runGeneration);
@@ -1385,7 +1382,11 @@ export function createSqlConsole({
     updateControls();
     try {
       if (execution?.sessionId && execution.id === id) await api.cancelRawSession(current.id, execution.sessionId);
-      else await api.cancelConsoleExecution(current.id, id);
+      else {
+        const stop = api.cancelConsoleExecution(current.id, id);
+        if (execution?.id === id && runInfo) runInfo.stopped = stop.then(() => true, () => false);
+        await stop;
+      }
       if (requestGeneration === generation && operationActive()) {
         showToast("Console cancellation requested.");
         if (cancelPoll && execution?.id === id) {
@@ -1574,9 +1575,7 @@ export function createSqlConsole({
           renderQueryDrawer();
         }
       } else {
-        queries = nextId
-          ? [createQuery("Query", draft.value)]
-          : [];
+        queries = nextId ? [createQuery("Query", draft.value)] : [];
         activeQueryId = queries[0]?.id || null;
       }
       execution = null;

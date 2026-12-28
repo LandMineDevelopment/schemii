@@ -68,18 +68,27 @@ export function renderRelationRows(container, { page = null, loading = false, er
     return;
   }
   if (!page) return;
-  if (!page.rows.length) {
-    container.append(emptyPanel("0", "No rows", "PostgreSQL returned an empty relation."));
-    return;
-  }
   container.append(createDataGrid({ columns: page.columns, rows: page.rows, className: "relation-preview-viewport" }));
+  if (!page.rows.length) container.append(emptyPanel("0", "No rows", "This relation is empty."));
 }
 
-export function pagedRowsStatus(page, { loading = false, pagingError = null } = {}) {
-  if (!page) return loading ? "Loading rows…" : "Up to 100 rows";
-  const count = `${page.rows.length} rows · ${page.columns.length} columns`;
-  if (loading) return `${count} · loading more…`;
-  if (pagingError) return `${count} · more rows could not load · refresh to retry`;
-  if (page.nextCursor) return `${count} · scroll for more`;
-  return count;
+export function renderRowsStatus(status, page, { loading = false, error = null, onRetry } = {}) {
+  const rows = page?.rows.length ?? 0;
+  const count = `${rows} ${rows === 1 ? "row" : "rows"}`;
+  status.classList.toggle("incomplete", Boolean(error));
+  if (error) {
+    const retry = element("button", { className: "ui-button compact", type: "button", text: "Retry" });
+    retry.addEventListener("click", onRetry);
+    status.replaceChildren(element("span", {
+      text: page ? `${count} loaded. Couldn’t load more rows.` : "Couldn’t load rows.",
+    }), retry);
+    return;
+  }
+  if (!page) {
+    status.textContent = loading ? "Loading rows…" : "";
+    return;
+  }
+  const columns = page.columns.length;
+  const next = loading ? " · Loading more…" : page.nextCursor ? " · Scroll for more" : "";
+  status.textContent = `${count} · ${columns} ${columns === 1 ? "column" : "columns"}${next}`;
 }

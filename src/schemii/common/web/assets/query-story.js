@@ -37,20 +37,13 @@ function plural(value, singular, pluralForm = `${singular}s`) {
   return `${value} ${value === 1 ? singular : pluralForm}`;
 }
 
-function compactList(values, maximum = 3) {
-  if (values.length <= maximum) return values.join(" + ");
-  return `${values.slice(0, maximum).join(" + ")} + ${values.length - maximum} more`;
-}
-
 export function transformationLabel(kind) {
   return TRANSFORMATION_LABELS[kind] || kind.replaceAll("_", " ");
 }
 
 export function resultGrain(analysis) {
   const grouping = (analysis?.grouping || []).filter(item => !item.scope);
-  if (grouping.length) {
-    return `One row per ${compactList(grouping.map(item => item.expression))}`;
-  }
+  if (grouping.length) return `One row per ${grouping.map(item => item.expression).join(" + ")}`;
   if (analysis?.outputs?.some(output => output.derivation === "aggregate")) {
     return "One aggregate row";
   }
@@ -113,7 +106,7 @@ function selectedInputKeys(output) {
 
 function stepGrain(step) {
   if (step.grouping?.length) {
-    return `One row per ${compactList(step.grouping.map(item => item.expression))}`;
+    return `One row per ${step.grouping.map(item => item.expression).join(" + ")}`;
   }
   if (step.outputs?.some(output => output.derivation === "aggregate")) return "One aggregate row";
   if (step.distinct) return "Distinct rows";
@@ -156,6 +149,22 @@ export function expressionSegments(expression, step) {
   }
   if (cursor < value.length) segments.push({ text: value.slice(cursor), className: "" });
   return segments;
+}
+
+// Compare compact and formatted SQL without matching inside a name or quoted value.
+export function expressionRange(sql, expression) {
+  if (!expression) return null;
+  const tokens = /'(?:''|[^'])*'|"(?:""|[^"])*"|[\p{L}\p{N}_$]+|\S/gu;
+  const value = text => /^['"]/.test(text) ? text : text.toLowerCase();
+  const target = (expression.match(tokens) || []).map(value);
+  if (!target.length) return null;
+  const parts = [...sql.matchAll(tokens)];
+  const normalized = "\0" + parts.map(([text]) => value(text)).join("\0") + "\0";
+  const offset = normalized.indexOf("\0" + target.join("\0") + "\0");
+  if (offset < 0) return null;
+  const index = normalized.slice(0, offset).split("\0").length - 1;
+  const last = parts[index + target.length - 1];
+  return [parts[index].index, last.index + last[0].length];
 }
 
 export function createQueryStoryRenderer({
@@ -490,23 +499,6 @@ function chronologicalStory(analysis, subject, selected, onSelectOutput) {
   return section;
 }
 
-function appendHighlightedSql(pre, sql, expression) {
-  if (!expression) {
-    pre.textContent = sql;
-    return;
-  }
-  const index = sql.toLocaleLowerCase().indexOf(expression.toLocaleLowerCase());
-  if (index < 0) {
-    pre.textContent = sql;
-    return;
-  }
-  pre.append(
-    document.createTextNode(sql.slice(0, index)),
-    element("mark", { text: sql.slice(index, index + expression.length) }),
-    document.createTextNode(sql.slice(index + expression.length)),
-  );
-}
-
 function sqlPanel(analysis, subject, selected) {
   const details = element("details", { className: "query-sql-panel", attrs: { open: "" } });
   const summary = element("summary");
@@ -515,7 +507,13 @@ function sqlPanel(analysis, subject, selected) {
     element("code", { text: "formatted PostgreSQL" }),
   );
   const pre = element("pre");
-  appendHighlightedSql(pre, analysis.formattedSql || subject.definition, selected?.expression);
+  const sql = analysis.formattedSql || subject.definition;
+  const range = expressionRange(sql, selected?.expression);
+  if (!range) pre.textContent = sql;
+  else {
+    const [start, end] = range;
+    pre.append(sql.slice(0, start), element("mark", { text: sql.slice(start, end) }), sql.slice(end));
+  }
   details.append(summary, pre);
   return details;
 }
@@ -544,6 +542,7 @@ function renderQueryStory(container, {
   emptyMessage = "Select a query to see its source-derived relational meaning.",
   warningCopy = {},
 } = {}) {
+  const focusedOutput = container.querySelector("button.query-step-output:focus");
   replace(container);
   if (!subject) {
     container.append(emptyPanel(emptyLabel, emptyTitle, emptyMessage));
@@ -625,6 +624,7 @@ function renderQueryStory(container, {
     story.append(warnings);
   }
   container.append(story);
+  if (focusedOutput) story.querySelector('.query-step-output[aria-pressed="true"]')?.focus({ preventScroll: true });
 }
 
 return { renderQueryStory };

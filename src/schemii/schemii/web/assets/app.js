@@ -58,7 +58,7 @@ import {
   workspaceNavigationHref,
 } from "./workspace-navigation.js";
 import { renderDesignViewStory } from "./view-story.js";
-import { renderRelationBrowser, renderRelationRows, pagedRowsStatus } from "./relation-browser.js";
+import { renderRelationBrowser, renderRelationRows, renderRowsStatus } from "./relation-browser.js";
 import { createRelationDataSource } from "./relation-data-source.js";
 import { quoteSqlIdentifier } from "./sql-identifier.js";
 import { appendDataGridPage, installAutoPageLoader } from "#common/data-grid.js";
@@ -2031,8 +2031,9 @@ function renderFunctionsBrowser() {
 
 function renderObjectsBrowser() {
   const desired = state.catalog?.source === "design";
-  elements.objectsSource.textContent = desired ? "Desired schema" : "Live PostgreSQL catalog";
-  elements.objectsCopy.textContent = desired
+  elements.objectsSearch.disabled = !state.catalog;
+  elements.objectsSource.textContent = !state.catalog ? "Workspace catalog" : desired ? "Desired schema" : "Live PostgreSQL catalog";
+  elements.objectsCopy.textContent = !state.catalog ? "Browse tables, views, constraints and routines." : desired
     ? "Search types, relations, constraints, routines, and source-derived triggers from the same desired schema used by the canvas."
     : "Search live tables and views, open their existing inspector or query story, or preview a bounded page of rows.";
   elements.createTriggerButton.hidden = !desired;
@@ -2041,7 +2042,7 @@ function renderObjectsBrowser() {
     || state.designSubmitting
     || state.historySubmitting
     || tableEditor.hasDraft;
-  if (!desired) {
+  if (state.catalog && !desired) {
     updateObjectViewAnalysis = () => {};
     const result = renderRelationBrowser(elements.objectsList, {
       response: state.liveRelations,
@@ -2050,7 +2051,7 @@ function renderObjectsBrowser() {
       onOpen: openLiveRelation,
       onPreview: openRelationPreview,
     });
-    elements.objectsCount.textContent = state.catalog ? `${result.shown} live relations` : "No catalog loaded";
+    elements.objectsCount.textContent = `${result.shown} live relations`;
     return;
   }
   const result = renderObjects(elements.objectsList, state.catalog, elements.objectsSearch.value, object => {
@@ -2132,7 +2133,7 @@ async function openRelationPreview(relation, { page: initialPage = null } = {}) 
   elements.relationPreviewTitle.textContent = `${relation.name} rows`;
   elements.relationPreviewCopy.textContent = "Read-only, bounded live PostgreSQL data. Values can change between pages.";
   renderRelationRows(elements.relationPreviewBody, initialPage ? { page: initialPage } : { loading: true });
-  elements.relationPreviewStatus.textContent = pagedRowsStatus(initialPage);
+  renderRowsStatus(elements.relationPreviewStatus, initialPage, { loading: !initialPage });
   openDialog(elements.relationPreviewDialog);
   if (!initialPage) await loadRelationPreviewRows();
 }
@@ -2147,7 +2148,7 @@ async function loadRelationPreviewRows() {
   state.relationPreviewLoading = true;
   if (!paging) state.relationPreviewError = null;
   state.relationPreviewPagingError = null;
-  elements.relationPreviewStatus.textContent = pagedRowsStatus(previousPage, { loading: paging });
+  renderRowsStatus(elements.relationPreviewStatus, previousPage, { loading: true });
   if (!paging) renderRelationRows(elements.relationPreviewBody, { loading: true });
   let appended = false;
   try {
@@ -2164,10 +2165,8 @@ async function loadRelationPreviewRows() {
     } else state.relationPreview.page = page;
   } catch (error) {
     if (generation === state.relationPreviewGeneration) {
-      if (paging) {
-        state.relationPreviewPagingError = error;
-        errorToast(error);
-      } else state.relationPreviewError = error;
+      if (paging) state.relationPreviewPagingError = error;
+      else state.relationPreviewError = error;
     }
   } finally {
     if (generation === state.relationPreviewGeneration) {
@@ -2178,8 +2177,8 @@ async function loadRelationPreviewRows() {
           error: state.relationPreviewError,
         });
       }
-      elements.relationPreviewStatus.textContent = pagedRowsStatus(state.relationPreview?.page, {
-        pagingError: state.relationPreviewPagingError,
+      renderRowsStatus(elements.relationPreviewStatus, current.page, {
+        error: state.relationPreviewPagingError || state.relationPreviewError, onRetry: loadRelationPreviewRows,
       });
     }
   }
