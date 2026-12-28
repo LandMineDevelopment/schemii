@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack, asynccontextmanager, closing
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
+from threading import local
 from time import monotonic
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable, Iterator
 
 from .config import MetadataConfig
 from .database import MetadataConnectionFactory, MetadataMigrator, packaged_migrations
@@ -20,14 +21,45 @@ class AlreadyServing(RuntimeError):
     """A competing server owns this metadata database."""
 
 
+class ApplicationConnections(MetadataConnectionFactory):
+    """Pin synchronous startup recovery to the session holding the lock."""
+
+    def __init__(self, config: MetadataConfig):
+        super().__init__(config)
+        self._startup = local()
+
+    def recover(self, owner: ServingOwner, work: Callable[[], None]) -> None:
+        self._startup.owner = owner
+        try:
+            work()
+        finally:
+            del self._startup.owner
+
+    def __call__(self) -> Any:
+        owner = getattr(self._startup, "owner", None)
+        return super().__call__() if owner is None else owner.transaction()
+
+
 class ServingOwner:
     def __init__(self, config: MetadataConfig | None = None):
         self.config = config
+        self._session: Any = None
         self._deadline = 0.0
 
     @property
     def live(self) -> bool:
         return monotonic() < self._deadline
+
+    @contextmanager
+    def transaction(self) -> Iterator[Any]:
+        # Never reopen a lost connection. The same backend that owns the lock
+        # must execute each recovery statement, including delayed callbacks.
+        session = self._session
+        if session is None or not self.live:
+            raise RuntimeError("No serving owner for recovery")
+        with session.transaction():
+            self._probe(session)
+            yield session
 
     @staticmethod
     def _probe(connection: Any) -> None:
@@ -108,6 +140,7 @@ class ServingOwner:
             connection.execute("SET statement_timeout = 2000")
             self._probe(connection)
             self._deadline = monotonic() + _MAX_AGE
+            self._session = connection
             stop = asyncio.Event()
             task = asyncio.current_task()
             assert task is not None
@@ -117,6 +150,7 @@ class ServingOwner:
             try:
                 yield
             finally:
+                self._session = None
                 stop.set()
                 try:
                     await monitor

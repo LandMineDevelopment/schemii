@@ -6,11 +6,15 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import FastAPI
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from schemii.common.ai.credential_lifecycle import CredentialExpiryWorker
 from schemii.common.ai.model_catalog import ModelCatalogWorker
+from schemii.common.api.errors import not_serving_response
+from schemii.common.api.routes import ReadinessResponse
+from schemii.common.metadata.serving import ApplicationConnections
 from schemii.common.tasks import join
 
 
@@ -25,7 +29,20 @@ class ServingMiddleware:
                 not getattr(state, "accepting", False)
                 or not state.services.metadata.serving.live
             ):
-                response = JSONResponse({"ready": False}, status_code=503)
+                if scope["path"] == "/api/v1/readiness":
+                    metadata = getattr(
+                        getattr(state, "services", None), "metadata", None
+                    )
+                    status = ReadinessResponse(
+                        ready=False,
+                        metadata=metadata.storage if metadata else "unavailable",
+                        persistence=("durable" if metadata.durable else "memory")
+                        if metadata
+                        else "unavailable",
+                    )
+                    response = JSONResponse(status.model_dump(), status_code=503)
+                else:
+                    response = not_serving_response(Request(scope))
                 return await response(scope, receive, send)
         await self.app(scope, receive, send)
 
@@ -60,23 +77,33 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
     for close in (
         state.raw_console.close,
         state.snapshot_reads.close,
-        state.bulk_jobs.close,
     ):
         cleanup.push_async_callback(asyncio.to_thread, close)
     try:
-        # Recovery is privileged serving work. Constructing services for a CLI
-        # or importing the application must never interrupt another process.
-        for recover, args in (
-            (services.console.recover, ()),
-            (state.bulk_jobs.repository.recover, ()),
-            (state.ai_service.recover_interrupted, ()),
-            (state.schemoo_ai.store.prune, (True,)),
-            (state.schemer_ai.store.prune, (True,)),
-        ):
-            if not services.metadata.serving.live:
-                raise RuntimeError("Lost ownership during startup")
-            await join(asyncio.create_task(asyncio.to_thread(recover, *args)))
 
+        def recover():
+            services.console.recover()
+            state.bulk_jobs.repository.recover()
+            state.ai_service.recover_interrupted()
+            state.schemoo_ai.store.prune(True)
+            state.schemer_ai.store.prune(True)
+
+        metadata = services.metadata
+        if metadata.durable:
+            factory = metadata.connection_factory
+            if not isinstance(factory, ApplicationConnections):
+                raise RuntimeError(
+                    "Startup recovery requires an owned metadata session"
+                )
+            await join(
+                asyncio.create_task(
+                    asyncio.to_thread(factory.recover, metadata.serving, recover)
+                )
+            )
+        else:
+            await join(asyncio.create_task(asyncio.to_thread(recover)))
+        if not metadata.serving.live:
+            raise RuntimeError("Lost ownership during startup")
         services.migrations.set_execution_waker(worker.notify)
         cleanup.callback(services.migrations.set_execution_waker, None)
         workers = [
@@ -90,7 +117,7 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
             workers.append(ModelCatalogWorker(state.ai_model_catalog))
         for background in workers:
             cleanup.push_async_callback(background.stop)
-            await background.start()
+            await join(asyncio.create_task(background.start()))
         for work, name in (
             (_maintain(application, stop), "product-chat-maintenance"),
             (state.raw_console.maintain(stop), "raw-console-maintenance"),
@@ -102,6 +129,9 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
     finally:
         state.accepting = False
         stop.set()
+        worker.stop_claiming()
+        state.bulk_jobs.stop_admission()
+        cleanup.push_async_callback(asyncio.to_thread, state.bulk_jobs.close)
         # Cancelling a thread await does not stop its native work. Retain
         # ownership through the entire drain, including repeated cancellation.
         await join(asyncio.create_task(cleanup.aclose(), name="schemii-shutdown"))

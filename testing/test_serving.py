@@ -1,22 +1,72 @@
 """Serving lifetime controls. Run with PYTHONPATH=src python testing/test_serving.py."""
 
 import asyncio
+import os
 from contextlib import closing
 from unittest import IsolatedAsyncioTestCase, main
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from schemii.common.api.models import ApiErrorResponse
+from schemii.common.api.routes import ReadinessResponse
 from schemii.common.metadata import serving
 from schemii.common.metadata.config import MetadataConfig
 from schemii.main import create_app
+from schemii.schemer.admission import ReportAdmission
 from schemii.common.tasks import join
 
 
 class ServingTest(IsolatedAsyncioTestCase):
     async def test_not_ready_outside_lifespan(self):
         with closing(TestClient(create_app(), base_url="https://localhost")) as client:
-            self.assertEqual(client.get("/api/v1/readiness").status_code, 503)
+            probe = client.get("/api/v1/readiness")
+            self.assertEqual(probe.status_code, 503)
+            self.assertFalse(ReadinessResponse.model_validate(probe.json()).ready)
+            response = client.get("/api/v1/session")
+            self.assertEqual(response.status_code, 503)
+            error = ApiErrorResponse.model_validate(response.json()).error
+            self.assertEqual(error.code, "not_serving")
+            self.assertTrue(error.retryable)
+            self.assertEqual(error.request_id, response.headers["x-request-id"])
+
+    async def test_no_claims_during_slow_report_drain(self):
+        env = dict(
+            SCHEMII_STORAGE_MODE="memory",
+            SCHEMII_DEPLOYMENT_MODE="local-development",
+            SCHEMII_TARGET_EGRESS_MODE="internal-only",
+            SCHEMII_ALLOWED_TARGET_HOSTS="localhost",
+        )
+        waiting, release = asyncio.Event(), asyncio.Event()
+
+        async def drain(admission):
+            waiting.set()
+            await release.wait()
+
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(ReportAdmission, "close", drain),
+        ):
+            app = create_app()
+            scope = app.router.lifespan_context(app)
+            await scope.__aenter__()
+            state = app.state
+            worker = state.migration_worker
+            closing_task = asyncio.create_task(scope.__aexit__(None, None, None))
+            try:
+                await asyncio.wait_for(waiting.wait(), 2)
+                self.assertTrue(state.bulk_jobs.closed)
+                with patch.object(
+                    state.services.migrations.execution_coordinator,
+                    "claim_next",
+                    return_value=None,
+                ) as claim:
+                    worker.notify()
+                    await asyncio.sleep(0.04)
+                    claim.assert_not_called()
+            finally:
+                release.set()
+                await closing_task
 
     async def test_lost_owner_stops_lifetime_before_releasing_session(self):
         owner = serving.ServingOwner(MetadataConfig("unused", "/unused", "/unused"))

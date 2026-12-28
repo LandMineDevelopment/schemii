@@ -52,12 +52,15 @@ class MigrationExecutionWorker:
             self._run(), name="schemii-migration-worker"
         )
 
+    def stop_claiming(self) -> None:
+        self._stop.set()
+        self.notify()
+
     async def stop(self) -> None:
         task = self._task
         if task is None:
             return
-        self._stop.set()
-        self.notify()
+        self.stop_claiming()
         await task
         self._task = None
         self._loop = None

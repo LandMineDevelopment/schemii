@@ -24,7 +24,7 @@ from .database import (
     MetadataConnectionFactory,
     MetadataReadinessProbe,
 )
-from .serving import ServingOwner
+from .serving import ApplicationConnections, ServingOwner
 from .limit_events import (
     InMemoryLimitEventRecorder,
     LimitEventRecorder,
@@ -132,7 +132,7 @@ def create_metadata_repositories(
     from schemii.common.ai.credential_store import PostgresAiCredentialStore
     from schemii.common.ai.instance_provider_store import PostgresInstanceAiProviderStore
 
-    connection_factory = MetadataConnectionFactory(config)
+    connection_factory = ApplicationConnections(config)
     cipher = CredentialCipher(read_encryption_key(config.encryption_key_file))
     readiness_factory = MetadataConnectionFactory(
         config,
