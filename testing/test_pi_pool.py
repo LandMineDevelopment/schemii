@@ -100,9 +100,12 @@ class PiPoolTests(unittest.TestCase):
             with self.assertRaises(ApiProblem):
                 self.pool.select("turn", "openai-codex", f"model-{i}")
             self.requests.clear()
-            self.pool.resolve(ref).call("/turns/cancel", {"attempt": i})
+            self.pool.resolve(ref).call(
+                "/claims/stop",
+                {"operation": "turn", "owner": "one", "id": str(uuid4())},
+            )
             self.assertEqual(
-                [r.selector for r in self.requests], ["/runtime", "/turns/cancel"]
+                [r.selector for r in self.requests], ["/runtime", "/claims/stop"]
             )
             self.assertEqual(self.requests[-1].get_header("X-schemii-pi"), ref.identity)
             offer["bootId"] = str(uuid4())

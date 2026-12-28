@@ -9,10 +9,9 @@ const validIdentity = value => typeof value === 'string' && value.length > 0 && 
 export function createLoginService({ oauth = openaiCodexProvider().auth.oauth,
   now = Date.now, ttlMs = 600_000, maxTotal = 32, maxPerOwner = 4 } = {}) {
   const entries = new Map();
-  // A removed login may still be waiting for native cancellation to settle.
-  const pending = new Set();
   const remove = entry => {
-    entries.delete(entry.id);
+    // Hide the login immediately, but keep its slot until native work settles.
+    if (!entry.running) entries.delete(entry.id);
     clearTimeout(entry.timer);
     entry.controller.abort();
     delete entry.credential;
@@ -31,15 +30,13 @@ export function createLoginService({ oauth = openaiCodexProvider().auth.oauth,
     prune();
     if (!validIdentity(owner) || !validIdentity(id)) throw new LoginError('invalid_request');
     const entry = entries.get(id);
-    if (!entry || entry.owner !== owner) throw new LoginError('not_found');
+    if (!entry || entry.owner !== owner || entry.controller.signal.aborted) throw new LoginError('not_found');
     return entry;
   };
   return {
     get capacity() {
       prune();
-      let active = entries.size;
-      for (const id of pending) if (!entries.has(id)) active++;
-      return { limit: maxTotal, active };
+      return { limit: maxTotal, active: entries.size };
     },
     start(input = {}, id = randomUUID()) {
       prune();
@@ -55,10 +52,10 @@ export function createLoginService({ oauth = openaiCodexProvider().auth.oauth,
       entry.timer = setTimeout(() => remove(entry), ttlMs);
       entry.timer.unref?.();
       entries.set(entry.id, entry);
-      pending.add(entry.id);
       const active = () => entries.get(entry.id) === entry && !entry.controller.signal.aborted && entry.expiresAt > now();
       Promise.resolve().then(() => {
         if (!active()) throw new LoginError('not_found');
+        entry.running = true;
         return oauth.login({
         signal: entry.controller.signal,
         prompt: async prompt => {
@@ -92,10 +89,20 @@ export function createLoginService({ oauth = openaiCodexProvider().auth.oauth,
         entry.status = 'succeeded';
       }).catch(() => {
         if (active()) entry.status = 'failed';
-      }).finally(() => pending.delete(entry.id));
+      }).finally(() => {
+        entry.running = false;
+        if (entry.controller.signal.aborted) entries.delete(entry.id);
+      });
       return snapshot(entry);
     },
     status(input) { return snapshot(lookup(input)); },
+    stop({ id, owner }) {
+      const entry = entries.get(id);
+      if (!entry) return { status: 'joined' };
+      if (entry.owner !== owner) throw new LoginError('not_found');
+      remove(entry);
+      return { status: entry.running ? 'requested' : 'joined' };
+    },
     cancel(input) { remove(lookup(input)); return { status: 'cancelled' }; },
     close() { for (const entry of entries.values()) remove(entry); },
   };

@@ -81,9 +81,11 @@ def poll(login_id: str, request: Request, principal: Principal = Depends(get_cur
 @router.delete("/api/v1/ai/prototype/logins/{login_id}")
 def cancel(login_id: str, request: Request, principal: Principal = Depends(get_current_principal)):
     client, store = _services(request)
-    current = client.call("/logins/status", {"owner": principal.user_id, "id": login_id})
-    store.fence_login(principal.user_id, current["credentialId"], current["generation"])
-    client.call("/logins/cancel", {"owner": principal.user_id, "id": login_id})
+    body = {"owner": principal.user_id, "id": login_id}
+    if not isinstance(client, PiBindings):
+        current = client.call("/logins/status", body)
+        store.fence_login(principal.user_id, current["credentialId"], current["generation"])
+    client.call("/logins/cancel", body)
     return {"status": "cancelled"}
 
 

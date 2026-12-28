@@ -220,6 +220,15 @@ class CredentialLease:
                 slot.until, slot.pending = slot.now + self._duration, True
         self._started = True
 
+    def withdraw_unsent(self):
+        """End a bound attempt that never entered the transport."""
+        if not self._started or self._finished:
+            raise CredentialChanged()
+        if self._mutable:
+            with self._locked() as slot:
+                slot.pending = False
+        self._finished = True
+
     def publish(self, event, *, finish=None):
         # Cancellation and provider errors may also return rotated credentials.
         if not self._started or self._finished:

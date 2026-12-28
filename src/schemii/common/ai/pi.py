@@ -472,6 +472,7 @@ class PiRuntime:
 
         timer = threading.Timer(self.policy.provider_timeout_seconds, stop)
         timer.daemon = True
+        attempted = False
         try:
             authority()
             client = self.client
@@ -493,6 +494,7 @@ class PiRuntime:
             next_authority_check = time.monotonic() + 1
             if not self.bindings:
                 lease.dispatch(self.policy.provider_timeout_seconds + 10)
+            attempted = True
             with (self._open or client.open)(request, timeout=self.policy.provider_timeout_seconds + 10) as response:
                 while True:
                     if time.monotonic() >= deadline:
@@ -544,3 +546,5 @@ class PiRuntime:
         finally:
             timer.cancel()
             body.pop("credential", None)
+            if ticket is not None and not attempted:
+                lease.withdraw_unsent()

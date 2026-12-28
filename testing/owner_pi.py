@@ -1,13 +1,16 @@
 """Independent app processes and real metadata, with scripted Pi wire responses."""
 
 from time import time
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from owner_permits import permits, refused
 from schemii.common.admin_config import AiPolicy
 from schemii.common.ai.credential_lease import CredentialChanged
+from schemii.common.ai.pi import PiError, PiRuntime
 from schemii.common.ai.pi_bindings import PiBindings
 from schemii.common.ai.pi_pool import RuntimeRef
+from schemii.common.ai.prototype import cancel
 from schemii.common.ai.turns import Attempt, LANE, TurnOwners
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.permits import Limits
@@ -43,7 +46,7 @@ class Peer:
         if path == "/claims/stop":
             return {"status": "joined"}
         if path == "/models":
-            return {"models": [{"id": "fixture"}]}
+            return {"models": [{"id": "fixture", "providerId": PROVIDER}]}
         if path == "/logins":
             return {
                 **body,
@@ -107,8 +110,60 @@ def expire(state, ticket):
 
 def add(state, new):
     state.pi.pool.refs.append(new)
-    assert state.pi.models(ACTOR) == [{"id": "fixture"}]
+    assert state.pi.models(ACTOR) == [{"id": "fixture", "providerId": PROVIDER}]
     assert state.pi.pool.sent[-1][0] == new
+
+
+def cancel_unavailable(state, issued):
+    ticket, generation, ref = issued
+    pool = state.pi.pool
+    app_state = SimpleNamespace(pi_client=state.pi, services=state)
+    request = SimpleNamespace(app=SimpleNamespace(state=app_state))
+    actor = SimpleNamespace(user_id=ACTOR)
+    body = dict(owner=ACTOR, id=ticket)
+    pool.generation = generation
+    reply = state.pi.call("/logins/status", body)
+    pool.refs.remove(ref)
+    assert refused(ApiProblem, cancel, ticket, request, actor).code == "pi_stop_pending"
+    pool.refs.append(ref)
+    refused(ApiProblem, state.pi.call, "/logins/status", body)
+    assert not state.pi.install(ACTOR, ticket, state.metadata.ai_credentials, reply)
+    expire(state, ticket)
+    for _ in range(3):
+        login(state)
+    assert refused(ApiProblem, login, state).code == "pi_login_capacity"
+    assert cancel(ticket, request, actor) == {"status": "cancelled"}
+    state.pi.reap()
+
+
+def withdraw_before_send(state):
+    key = Attempt("schemii", ACTOR, "test", "withdraw")
+    with state.metadata.connection_factory() as db, db.cursor() as cursor:
+        state.pi.turns.reserve(cursor, key, PROVIDER)
+    store = state.metadata.ai_credentials
+    sent = state.pi.pool.sent
+    before = len(sent)
+    with state.pi.turns.run(key, lambda *_: None):
+        error = refused(
+            PiError,
+            PiRuntime(state.pi, store, None).run,
+            ACTOR,
+            "withdraw",
+            PROVIDER,
+            "fixture",
+            "system",
+            "prompt",
+            [],
+            is_authorized=lambda: sent[-1][1] != "/claims",
+        )
+        assert error.code == "permission_changed"
+    assert [path for _, path, _ in sent[before:]] == [
+        "/models",
+        "/claims",
+        "/claims/stop",
+    ]
+    with store.lease(ACTOR, KEY, PROVIDER) as current:
+        assert current.credential == {"type": "oauth", "n": 1}
 
 
 def configure(state):
@@ -219,7 +274,10 @@ def exercise_pi(report, stage, owners, members, joined, profile, contract, enrol
         call(sender, configure)
         issued = call(sender, login)
         owners.call(members, add, refs[2])
+        call(controller, cancel_unavailable, issued)
+        issued = call(sender, login)
         call(reader, poll, issued)
+        call(sender, withdraw_before_send)
     with stage("pi-stop"):
         dispatch = call(sender, start, "turn-1")
         call(controller, stop, "turn-1", *dispatch)

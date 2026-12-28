@@ -88,8 +88,7 @@ export class PiMember {
       claim.release();
     } else if (operation === 'login') {
       // A started login outlives its admission call and is held by the service.
-      try { login.cancel({ owner, id }); }
-      catch (error) { if (error.code !== 'not_found') throw error; }
+      return login.stop({ owner, id });
     }
     return { status: 'joined' };
   }

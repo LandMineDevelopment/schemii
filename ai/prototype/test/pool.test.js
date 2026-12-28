@@ -113,9 +113,13 @@ test('one private caller can probe three members and complete bound controls dur
     assert.equal((await stop()).data.status, 'joined');
     assert.equal((await send('/turns', { ...turn, operationId: ticket })).status, 409);
     assert.equal((await send('/models')).status, 429);
-    assert.equal((await send('/claims/stop', { operation: 'login', owner: login.owner, id })).status, 200);
+    const stopLogin = async () => (await send('/claims/stop', { operation: 'login', owner: login.owner, id })).data.status;
+    assert.equal(await stopLogin(), 'requested');
+    assert.equal(await stopLogin(), 'requested');
+    assert.equal((await offer()).available.login, 0);
     assert.equal((await offer()).quiescent, false);
     oauth.reject(new Error('scripted cancellation'));
+    assert.equal(await stopLogin(), 'joined');
     assert.equal((await offer()).quiescent, true);
     assert.equal((await send('/claims', { operation: 'login', owner: login.owner })).status, 429);
     for (const peer of others) assert.equal((await peer.offer()).draining, false);

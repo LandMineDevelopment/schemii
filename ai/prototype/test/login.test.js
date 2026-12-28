@@ -49,11 +49,13 @@ test('expiry and cancellation abort polling and discard late successes', async t
   time = 100;
   assert.throws(() => service.status(a), { code: 'not_found' });
   assert.equal(gates[0].signal.aborted, true);
+  assert.equal(service.stop(a).status, 'requested');
   const b = await start('b');
   service.cancel(b);
   assert.equal(gates[1].signal.aborted, true);
   gates.forEach(gate => gate.resolve(credential));
   await tick();
+  assert.equal(service.stop(a).status, 'joined');
   assert.throws(() => service.status(b), { code: 'not_found' });
 });
 

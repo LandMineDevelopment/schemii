@@ -67,14 +67,14 @@ class PiBindings:
             # The caller has pinned this actor's one sign-in generation.
             cursor.execute(
                 """SELECT count(*) AS active FROM metadata.pi_calls
-                WHERE actor=%s AND operation='login' AND deadline>clock_timestamp() AND NOT joined""",
+                WHERE actor=%s AND operation='login' AND NOT joined""",
                 (actor,),
             )
             if cursor.fetchone()["active"] >= 4:
                 raise ApiProblem(
                     429,
                     "pi_login_capacity",
-                    "Too many sign-ins are pending. Wait for them to expire.",
+                    "Too many sign-ins are pending. Wait for cleanup to finish.",
                 )
             storage = (actor, "codex-prototype", "openai-codex", generation, None)
         else:
@@ -181,7 +181,7 @@ class PiBindings:
         cursor.execute(
             """
             SELECT * FROM metadata.pi_calls WHERE id=%s AND operation='login' AND actor=%s
-              AND deployment_id=%s AND epoch=%s AND deadline>clock_timestamp() AND (%s OR NOT stopping)
+              AND deployment_id=%s AND epoch=%s AND (%s OR (deadline>clock_timestamp() AND NOT stopping))
              FOR UPDATE
         """,
             (
@@ -195,6 +195,13 @@ class PiBindings:
         row = cursor.fetchone()
         if not row:
             raise _expired()
+        if closing:
+            # Installation locks the same ticket. Fence it before contacting Pi,
+            # even if the provider deadline passed or the runtime disappeared.
+            cursor.execute(
+                "UPDATE metadata.pi_calls SET stopping=true,next_probe=clock_timestamp() WHERE id=%s",
+                (request,),
+            )
         return row
 
     def install(self, actor, handle, store, reply):
@@ -248,7 +255,7 @@ class PiBindings:
             with self._cursor() as c:
                 row = self._login(c, actor, ticket, closing=path == "/logins/cancel")
             if path == "/logins/cancel":
-                if not self.stop(row["id"]):
+                if not self._signal(row):
                     raise ApiProblem(
                         503,
                         "pi_stop_pending",
@@ -272,10 +279,11 @@ class PiBindings:
             ) != (str(row["id"]), row["generation"], "codex-prototype"):
                 raise _expired()
             c.execute(
-                """UPDATE metadata.pi_calls SET deadline=LEAST(deadline,to_timestamp(%s / 1000.0))
+                """UPDATE metadata.pi_calls SET deadline=LEAST(deadline,to_timestamp(%s / 1000.0)),
+                     next_probe=LEAST(next_probe,to_timestamp(%s / 1000.0))
                      WHERE id=%s AND to_timestamp(%s / 1000.0)>clock_timestamp()
                      RETURNING deadline""",
-                (reply["expiresAt"], row["id"], reply["expiresAt"]),
+                (reply["expiresAt"], reply["expiresAt"], row["id"], reply["expiresAt"]),
             )
             if not c.fetchone():
                 raise _expired()
