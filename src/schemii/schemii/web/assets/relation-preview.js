@@ -3,7 +3,7 @@ import { renderRelationRows, renderRowsStatus } from "./relation-browser.js";
 
 // The inspector and full preview share behavior, never an in-flight request.
 // A preview can start from the inspector's immutable, already loaded page.
-export function createRelationPages({ source, body, status, visible, onChange }) {
+export function createRelationPages({ signal, source, body, status, visible, onChange }) {
   const publish = onChange || render;
   let selection = null;
   let relation = null;
@@ -62,11 +62,15 @@ export function createRelationPages({ source, body, status, visible, onChange })
     }
   }
 
-  installAutoPageLoader({
+  const paging = installAutoPageLoader({
     container: body,
     canLoad: () => Boolean(visible() && page?.nextCursor && !pending && !error),
     loadNext: load,
   });
+  signal?.addEventListener("abort", () => {
+    cancel();
+    paging.destroy();
+  }, { once: true });
   return {
     load, render, reset, cancel,
     refresh() { reset(selection); return load(); },
@@ -77,9 +81,9 @@ export function createRelationPages({ source, body, status, visible, onChange })
   };
 }
 
-export function createRelationPreview({ elements, source, openDialog }) {
+export function createRelationPreview({ signal, elements, source, openDialog }) {
   const { relationPreviewDialog: dialog, relationPreviewBody: body, relationPreviewStatus: status } = elements;
-  const rows = createRelationPages({ source, body, status, visible: () => dialog.open });
+  const rows = createRelationPages({ signal, source, body, status, visible: () => dialog.open });
 
   function clear() {
     rows.reset(null);
@@ -89,7 +93,7 @@ export function createRelationPreview({ elements, source, openDialog }) {
 
   dialog.addEventListener("close", () => {
     if (!dialog.open) clear();
-  });
+  }, { signal });
   return {
     open(relation, page) {
       if (elements.objectsDialog.open) elements.objectsDialog.close();

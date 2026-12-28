@@ -23,8 +23,8 @@ function importNotes(issues) {
 }
 
 export function createWorkspacePicker({
-  api, state, openDialog, askConfirmation, showToast, errorToast, openConnections,
-  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, onRename, snapshots, working, loadConnections,
+  api, state, signal, openDialog, askConfirmation, showToast, errorToast, openConnections,
+  openWorkspace, flushLayoutBeforeTransition, navigationIssue, clearActiveWorkspace, onRename, snapshots, working, loadConnections,
 }) {
   const dialog = byId("workspaces-dialog");
   const filter = byId("workspace-filter");
@@ -240,7 +240,10 @@ export function createWorkspacePicker({
   async function enter(workspace) {
     const current = generation;
     const opened = await openWorkspace(workspace);
-    if (opened && current === generation) dialog.close();
+    if (current === generation) {
+      if (opened) dialog.close();
+      else status.textContent = navigationIssue() || "Could not open the workspace. Select it from the list to try again.";
+    }
     return opened;
   }
 
@@ -359,10 +362,12 @@ export function createWorkspacePicker({
     replace(status);
     syncSubmit();
     try {
-      const ready = await flushLayoutBeforeTransition();
+      // A table edit or save can begin while the previous layout is flushing.
+      const issue = navigationIssue() || (await flushLayoutBeforeTransition()
+        ? navigationIssue() : "Save or reload the current layout first.");
       if (current !== generation) return;
-      if (!ready) {
-        status.textContent = "Save or reload the current layout first.";
+      if (issue) {
+        status.textContent = issue;
         return;
       }
       if (!local && (!chosen?.canInspect || chosen !== profile(connectionId) || sources.loading || sources.error)) {
@@ -408,21 +413,29 @@ export function createWorkspacePicker({
     generation++;
     schemas.cancel();
     schema.close();
-  });
-  reload.addEventListener("click", loadWorkspaces);
-  reload.addEventListener("click", refreshSources);
+  }, { signal });
+  reload.addEventListener("click", loadWorkspaces, { signal });
+  reload.addEventListener("click", refreshSources, { signal });
   function resume() {
     if (!document.hidden && dialog.open && !snapshots.isOpen && !working.isOpen) refreshSources();
   }
-  document.addEventListener("visibilitychange", resume);
-  window.addEventListener("pageshow", event => { if (event.persisted) resume(); });
-  filter.addEventListener("input", filterWorkspaces);
-  manage.addEventListener("click", openConnections);
-  byId("workspace-mode").addEventListener("change", chooseSource);
-  nameInput.addEventListener("input", () => nameInput.setCustomValidity(""));
-  connection.addEventListener("change", loadSchemas);
-  schema.input.addEventListener("change", syncSubmit);
-  form.addEventListener("submit", createWorkspace);
+  document.addEventListener("visibilitychange", resume, { signal });
+  window.addEventListener("pageshow", event => { if (event.persisted) resume(); }, { signal });
+  filter.addEventListener("input", filterWorkspaces, { signal });
+  manage.addEventListener("click", openConnections, { signal });
+  byId("workspace-mode").addEventListener("change", chooseSource, { signal });
+  nameInput.addEventListener("input", () => nameInput.setCustomValidity(""), { signal });
+  connection.addEventListener("change", loadSchemas, { signal });
+  schema.input.addEventListener("change", syncSubmit, { signal });
+  form.addEventListener("submit", createWorkspace, { signal });
+  byId("new-workspace-button").addEventListener("click", () => openWorkspaces({ create: true }), { signal });
+  byId("workspaces-button").addEventListener("click", openWorkspaces, { signal });
+  signal?.addEventListener("abort", () => {
+    generation++;
+    lists.cancel();
+    schemas.cancel();
+    schema.destroy();
+  }, { once: true });
 
   return { loadWorkspaces, openWorkspaces, deleteWorkspaceRecord, renderWorkspaceConnectionOptions };
 }

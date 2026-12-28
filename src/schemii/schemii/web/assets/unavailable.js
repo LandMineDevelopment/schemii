@@ -30,7 +30,7 @@ export function assertUnavailableControls(root = document) {
   for (const control of root.querySelectorAll("[data-unavailable]")) capability(control.dataset.unavailable);
 }
 
-export function bindUnavailableControls({ dialog, title, description, identifier }) {
+export function bindUnavailableControls({ dialog, title, description, identifier, signal }) {
   assertUnavailableControls();
   document.addEventListener("click", event => {
     const control = event.target.closest("[data-unavailable]");
@@ -43,5 +43,5 @@ export function bindUnavailableControls({ dialog, title, description, identifier
     description.textContent = entry.description;
     identifier.textContent = id;
     dialog.showModal();
-  });
+  }, { signal });
 }

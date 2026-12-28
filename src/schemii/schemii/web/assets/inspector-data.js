@@ -8,7 +8,7 @@ import { createIconElement, decorateIconControl } from "/assets/common/ui.js";
  * SQL execution and grid paging still use their existing implementations.
  */
 export function createInspectorDataController({
-  api,
+  api, signal,
   elements,
   inspectorPane,
   getContext,
@@ -23,6 +23,7 @@ export function createInspectorDataController({
     inspectorRowsView: "table",
     inspectorDataKey: null,
   };
+  let focusFrame;
   let inspectorDataVisibilityTimer = null;
   let inspectorDataPaneTransitionTimer = null;
 
@@ -38,6 +39,7 @@ export function createInspectorDataController({
   }
 
   const rows = createRelationPages({
+    signal,
     source: relationDataSource,
     body: elements.inspectorRowsBody,
     status: elements.inspectorRowsStatus,
@@ -209,7 +211,8 @@ export function createInspectorDataController({
     state.inspectorMode = mode;
     if (mode === "structure") state.inspectorDataMaximized = false;
     renderInspectorMode(table);
-    if (mode === "console") window.requestAnimationFrame(() => {
+    window.cancelAnimationFrame(focusFrame);
+    if (mode === "console") focusFrame = window.requestAnimationFrame(() => {
       if (state.inspectorMode === "console") elements.inspectorSqlDraft.focus();
     });
   }
@@ -263,39 +266,39 @@ export function createInspectorDataController({
   });
   elements.inspectorDataToolsButton.addEventListener("click", () => {
     setInspectorMode(state.inspectorMode === "structure" ? "rows" : "structure");
-  });
+  }, { signal });
   elements.inspectorToggle.addEventListener("contextmenu", event => {
     event.preventDefault();
     handleInspectorHeaderGesture("right");
-  });
+  }, { signal });
   elements.inspectorRowsHeader.addEventListener("click", event => {
     if (event.composedPath().includes(elements.inspectorDataActions)) return;
     toggleInspectorDataPane("rows");
-  });
-  elements.showInspectorConsole.addEventListener("click", () => toggleInspectorDataPane("console"));
+  }, { signal });
+  elements.showInspectorConsole.addEventListener("click", () => toggleInspectorDataPane("console"), { signal });
   for (const header of [elements.inspectorRowsHeader, elements.showInspectorConsole]) {
     header.addEventListener("contextmenu", event => {
       if (event.composedPath().includes(elements.inspectorDataActions)) return;
       event.preventDefault();
       setInspectorDataMaximized(!state.inspectorDataMaximized);
-    });
+    }, { signal });
   }
   elements.maximizeInspectorData.addEventListener("click", () => {
     setInspectorDataMaximized(!state.inspectorDataMaximized);
-  });
+  }, { signal });
   elements.minimizeInspectorData.addEventListener("click", () => {
     if (state.inspectorDataMaximized) {
       setInspectorDataMaximized(false);
       inspectorPane.expand();
     } else closeInspectorDataWorkspace();
-  });
+  }, { signal });
   elements.refreshInspectorRows.addEventListener("click", () => {
     if (state.inspectorRowsView === "results") {
       void inspectorSqlConsole.run();
       return;
     }
     void rows.refresh();
-  });
+  }, { signal });
   elements.openFullRowPreview.addEventListener("click", () => {
     if (state.inspectorRowsView === "results") {
       state.inspectorRowsView = "table";
@@ -303,11 +306,17 @@ export function createInspectorDataController({
       return;
     }
     if (rows.page) openRelationPreview(rows.relation, rows.page);
-  });
+  }, { signal });
   elements.clearInspectorSql.addEventListener("click", async () => {
     if (!elements.inspectorSqlDraft.value) return notify("The inspector query is already empty.");
     if (await inspectorSqlConsole.clearDraft()) elements.inspectorSqlDraft.focus();
-  });
+  }, { signal });
+
+  signal?.addEventListener("abort", () => {
+    window.cancelAnimationFrame(focusFrame);
+    window.clearTimeout(inspectorDataVisibilityTimer);
+    window.clearTimeout(inspectorDataPaneTransitionTimer);
+  }, { once: true });
 
   return {
     syncContext: syncInspectorDataContext,
