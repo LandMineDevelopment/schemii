@@ -48,15 +48,19 @@ export function bindAssistantHistory({
     const save = createIconButton({ icon: "check", label: "Save conversation name", className: "compact primary" }); save.type = "submit";
     const cancel = createIconButton({ icon: "close", label: "Cancel rename", className: "compact" });
     form.append(input, save, cancel); row.replaceChildren(form); input.focus(); input.select();
+    input.addEventListener("input", () => input.setCustomValidity(""));
     cancel.addEventListener("click", renderHistory);
     form.addEventListener("submit", async event => {
       event.preventDefault(); const title = input.value.trim(); if (!title || title === item.title) { renderHistory(); return; }
-      save.disabled = true;
+      input.readOnly = save.disabled = true;
       let updated;
       try {
         updated = await requestJson(`/api/v1/schemii/ai/chats/${item.id}`, { method: "PATCH", body: { expectedRevision: item.revision, title } });
       } catch (error) {
-        save.disabled = false; input.setCustomValidity(error.message); input.reportValidity(); return;
+        input.readOnly = save.disabled = false;
+        input.setCustomValidity(error.message);
+        input.reportValidity();
+        return;
       }
       if (signal.aborted || !panel.open) return;
       chats = chats.map(value => value.id === item.id ? updated : value);

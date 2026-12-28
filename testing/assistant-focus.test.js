@@ -182,10 +182,15 @@ test("Schemii retires late polls, revoked approvals and a closed device login", 
     });
     const state = window.fixture = { reads: [], logins: [] };
     api.setAssistantDesignSavedHandler(() => new Promise(resolve => { state.resumeDesign = resolve; }));
-    window.fetch = async (path, { method }) => {
+    window.fetch = async (path, { method, body }) => {
       const { pathname, searchParams } = new URL(path, location.href);
       if (pathname.endsWith("/status")) return Response.json({ providers: [{ id: "openai-codex", name: "Codex" }] });
       if (pathname.endsWith("/chats")) return Response.json({ chats });
+      if (pathname.endsWith("/chats/second") && method === "PATCH") {
+        const { title } = JSON.parse(body);
+        if (title === "Rejected") return Response.json({ error: { message: "Choose another title." } }, { status: 422 });
+        return Response.json({ ...chats[1], title, revision: 2 });
+      }
       if (pathname.endsWith("/login")) return new Promise(resolve => { state.login = () => resolve(Response.json({ id: "device" })); });
       if (pathname.endsWith("/logins/device")) state.logins.push(method);
       if (!pathname.endsWith("/activity")) return Response.json({});
@@ -207,6 +212,14 @@ test("Schemii retires late polls, revoked approvals and a closed device login", 
   await click("#ai-assistant-button");
   await page.waitForFunction(() => !!fixture.late);
   await click("#ai-assistant-history");
+  await click('[data-chat-id="second"] [data-rename]');
+  const name = page.getByLabel("Conversation name", { exact: true });
+  await name.fill("Rejected");
+  await name.press("Enter");
+  await expect(name).toHaveJSProperty("validationMessage", "Choose another title.");
+  await name.fill("Corrected");
+  await name.press("Enter");
+  await expect(page.locator('[data-chat-id="second"] strong')).toHaveText("Corrected");
   await click('[data-chat-id="second"] .ai-history-open');
   await page.waitForFunction(() => !!document.querySelector("[data-apply]"));
   await page.evaluate(() => {
