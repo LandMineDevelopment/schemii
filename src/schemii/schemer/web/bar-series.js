@@ -32,27 +32,11 @@ export function barDimensionValue(tile, index, value) {
   if (typeof value === 'string' && (['NULL', '', 'true', 'false'].includes(value) || /^[-+]?\d+(\.\d+)?$/.test(value) || /[·"\n\r]/.test(value))) return JSON.stringify(value);
   return String(value);
 }
-export function barMeasureName(tile, column) {
-  const offset = tile.dimensions.length, count = tile.measures.length;
-  const comparison = tile.timeAnalysis && tile.timeAnalysis.comparison !== 'none';
-  const width = (comparison ? 3 : 0) + (tile.timeAnalysis?.runningTotal ? 1 : 0);
-  const computed = column >= offset + count;
-  const index = computed ? Math.floor((column - offset - count) / width) : column - offset;
-  const measure = tile.measures[index];
-  const operation = { count: 'Count', count_distinct: 'Distinct count', sum: 'Sum', avg: 'Average', min: 'Minimum', max: 'Maximum', none: 'Value' }[measure.aggregate] || humanize(measure.aggregate);
-  const qualified = tile.measures.some(other => other.column === measure.column && other.aggregate === measure.aggregate && other.table !== measure.table);
-  const name = `${operation} · ${qualified ? `${humanize(measure.table)} · ` : ''}${humanize(measure.column)}`;
-  if (!computed) return name;
-  const part = (column - offset - count) % width;
-  const label = comparison ? [tile.timeAnalysis.comparison === 'prior_year' ? 'Prior year' : 'Previous period', 'Change', 'Change (%)', 'Running total'][part] : 'Running total';
-  return `${name} · ${label}`;
-}
 
 /** Group without aggregating again; every mark retains its original query row. */
 export function barGroups(tile, result, measures, groupIndex = 0) {
   const seriesDimensions = tile.dimensions.map((_, index) => index).filter(index => index !== groupIndex);
   const groups = new Map(), series = new Map();
-  const names = new Map(measures.map(({ column }) => [column, barMeasureName(tile, column)]));
   for (const row of result.rows) {
     const key = dimensionKey([row[groupIndex]]);
     if (!groups.has(key)) groups.set(key, { key, label: barDimensionValue(tile, groupIndex, row[groupIndex]), bars: [] });
@@ -62,7 +46,7 @@ export function barGroups(tile, result, measures, groupIndex = 0) {
       const seriesKey = dimensionKey([tuple, measure.column]);
       if (!series.has(seriesKey)) {
         tupleLabel ??= seriesDimensions.map(index => barDimensionValue(tile, index, row[index])).join(' · ');
-        const name = names.get(measure.column);
+        const name = result.columns[measure.column].name;
         series.set(seriesKey, { key: seriesKey, color: barColor(series.size), name, label: tupleLabel ? `${tupleLabel}${measures.length > 1 ? ` · ${name}` : ''}` : name, ...measure });
       }
       groups.get(key).bars.push({ row, series: series.get(seriesKey) });

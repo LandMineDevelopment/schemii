@@ -2,6 +2,18 @@
 export const dimensionKey = values => JSON.stringify(values);
 const valueLabel = value => value === null ? 'NULL' : String(value);
 
+/** Only count-based axes are discrete. A percentage of two counts can still be fractional. */
+export function measureTicks(tile, metric, low, high, intervals = 4) {
+  if (low === high) return [low];
+  const counts = metric !== 'percent' && tile.measures.every(field => ['count', 'count_distinct'].includes(field.aggregate));
+  if (!counts) return Array.from({ length: intervals + 1 }, (_, i) => low + (high - low) * i / intervals);
+  // Keep exact endpoints while preferring evenly divisible intervals for counts.
+  const span = high - low;
+  if (intervals === 2) return span % 2 ? [low, high] : [low, low + span / 2, high];
+  const steps = [4, 5, 3].find(n => span % n === 0) || Math.min(span, intervals);
+  return Array.from({ length: steps + 1 }, (_, i) => low + Math.round(span * i / steps));
+}
+
 export function dimensionLabel(tile, row, start = 0) {
   const fields = tile.dimensions.slice(start);
   if (tile.dimensions.length === 1) return valueLabel(row[start]);

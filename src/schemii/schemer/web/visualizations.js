@@ -1,7 +1,7 @@
 import { element } from '#common/dom.js';
 import { createResultGrid } from './scroll-results.js';
-import { dimensionLabel, lineSeries, linePath, lineTicks } from './chart-dimensions.js';
-import { barColor, barGroups, dimensionName, barMeasureName } from './bar-series.js';
+import { dimensionLabel, lineSeries, linePath, lineTicks, measureTicks } from './chart-dimensions.js';
+import { barColor, barGroups, dimensionName } from './bar-series.js';
 import { chartPreview } from './chart-preview.js';
 import { timeSeries } from './time-analysis.js';
 import { markSelection } from './dashboard-state.js';
@@ -142,7 +142,7 @@ function drawPlot(host, tile, result, view, options, series) {
         if (columnIndex >= tile.dimensions.length && columnIndex < tile.dimensions.length + tile.measures.length) actionable(td, `View records for ${td.textContent}`, drill(result.rows[rowIndex], columnIndex - tile.dimensions.length));
       });
     });
-    if (tile.timeAnalysis) host.append(element('p', { className: 'hint', text: 'Select a period’s base measure to see its contributing records. Comparison and running-total columns combine periods and do not drill through.' }));
+    if (tile.timeAnalysis && onDrill) host.append(element('p', { className: 'hint', text: 'Select a period’s base measure to see its contributing records. Comparison and running-total columns combine periods and do not drill through.' }));
     host.append(grid); return;
   }
   const chartMark = chartNavigation(compact ? null : host);
@@ -157,17 +157,13 @@ function drawPlot(host, tile, result, view, options, series) {
     select.onclick = event => event.stopPropagation();
     select.onchange = () => { host.dataset.timeMetric = select.value; redraw('Displayed time measure'); };
     host.append(element('label', { className: 'time-chart-control' }, ['Show', select]));
-    if (!compact) host.append(element('p', { className: 'hint', text: 'Only current-period values drill into records. Missing comparisons have no chart mark. Partial periods use the available filtered data.' }));
+    if (!compact) host.append(element('p', { className: 'hint', text: 'Missing comparisons have no chart mark. Partial periods use the available filtered data.' }));
   }
   if (result.rows.some(row => series.some(({ column }) => row[column] !== null && !numeric(row[column])))) {
     host.append(element('p', { className: 'empty-state error', text: 'This chart needs numeric measures. Edit the tile to choose a numeric measure.' })); return;
   }
-  const legend = element('div', { className: 'chart-legend' });
-  const lines = tile.kind === 'line' ? lineSeries(tile, result, series) : null;
-  if (lines) lines.series.forEach(({ column, label: name }, index) => {
-    const item = element('span', { text: name || result.columns[column]?.name || `Measure ${index + 1}` });
-    item.style.setProperty('--series-color', barColor(index)); legend.append(item);
-  });
+  const comparing = metric === 'values' && series.some(item => item.drill === null);
+  const drillable = onDrill && series.some(item => item.drill !== null);
   if (tile.kind === 'bar') {
     const groupIndex = Math.min(Math.max(0, Number(host.dataset.barGroupIndex) || 0), tile.dimensions.length - 1);
     const grouped = barGroups(tile, result, series, groupIndex);
@@ -182,17 +178,11 @@ function drawPlot(host, tile, result, view, options, series) {
       select.onchange = () => { host.dataset.barGroupIndex = select.value; redraw('Group bars by'); };
       toolbar.append(element('label', { className: 'bar-group-control' }, ['Group by', select]));
     }
-    if (series.length === 1) toolbar.append(element('span', { className: 'bar-measure-caption', text: barMeasureName(tile, series[0].column) }));
-    legend.classList.add('bar-series-legend');
-    legend.setAttribute('aria-label', 'Bar series');
-    grouped.series.forEach(item => {
-      const entry = element('span', { text: item.label, title: item.label, dataset: { seriesKey: item.key } });
-      entry.style.setProperty('--series-color', item.color); legend.append(entry);
-    });
+    if (multidimensional) toolbar.append(element('span', { text: grouped.seriesDimensions.map(index => dimensionName(tile, index)).join(' · ') }));
+    if (series.length === 1) toolbar.append(element('span', { className: 'bar-measure-caption', text: result.columns[series[0].column].name }));
     const header = element('div', { className: 'bar-chart-header' }, [toolbar]);
-    if (multidimensional || series.length > 1) {
-      header.append(element('span', { className: 'bar-color-caption', text: grouped.seriesDimensions.map(index => dimensionName(tile, index)).join(' · ') || 'Measures' }), legend);
-    }
+    if (drillable) header.append(element('p', { className: 'drill-hint',
+      text: comparing ? 'Select a current-period bar to view records.' : 'Select a bar to view records.' }));
     const chart = element('div', { className: `bar-chart${multidimensional ? ' grouped-bars' : ''}` });
     const values = result.rows.flatMap(row => series.map(({ column }) => Number(row[column] ?? 0)));
     const min = values.reduce((a, b) => Math.min(a, b), 0), max = values.reduce((a, b) => Math.max(a, b), 0), span = max - min || 1;
@@ -211,7 +201,8 @@ function drawPlot(host, tile, result, view, options, series) {
         if (multidimensional || series.length > 1) rowNode.append(element('span', { className: 'bar-series-label', text: item.label, title: item.label }));
         rowNode.append(track, element('span', { className: 'bar-number', text: value }));
         rowNode.style.setProperty('--series-color', item.color);
-        chartMark(rowNode, `${text}${series.length > 1 ? ` · ${item.name}` : ''}. View records`, drill(row, measureIndex)); group.append(rowNode);
+        chartMark(bars.length === 1 ? group : rowNode, `${text}${series.length > 1 ? ` · ${item.name}` : ''}. View records`, drill(row, measureIndex));
+        group.append(rowNode);
       }
       chart.append(group);
     }
@@ -220,13 +211,22 @@ function drawPlot(host, tile, result, view, options, series) {
     }
     if (!multidimensional && series.length === 1) {
       const axis = element('div', { className: 'bar-axis', attrs: { 'aria-hidden': 'true' } });
-      const ticks = min === max ? [0] : [min, (min + max) / 2, max];
+      const ticks = measureTicks(tile, metric, min, max, 2);
       axis.append(...ticks.map(value => element('span', { text: format(value) })));
       chart.append(axis);
     }
     host.append(header, chart); return;
   }
   if (tile.kind === 'line') {
+    const lines = lineSeries(tile, result, series);
+    const legend = element('div', { className: 'chart-legend' });
+    lines.series.forEach(({ label: name, drill }, index) => {
+      const text = comparing && drill !== null ? `${name} · Current` : name;
+      const item = element('span', { text });
+      item.classList.toggle('comparison-key', comparing && drill === null);
+      item.style.setProperty('--series-color', barColor(index)); legend.append(item);
+    });
+    if (drillable && comparing) host.append(element('p', { className: 'drill-hint', text: 'Select a filled point to view current-period records.' }));
     const values = result.rows.flatMap(row => series.map(({ column }) => row[column])).filter(numeric).map(Number);
     const low = values.reduce((a, b) => Math.min(a, b), 0), high = values.reduce((a, b) => Math.max(a, b), 1), span = high - low || 1;
     const chart = svg('svg', { class: 'line-chart', role: onDrill ? 'group' : 'img', 'aria-label': tile.title });
@@ -238,8 +238,8 @@ function drawPlot(host, tile, result, view, options, series) {
     plot.style.minWidth = `${(lines.axis.length - 1) * (compact ? 12 : 16)}px`;
     const x = index => intervals ? index / intervals * 100 : 50;
     const y = n => (high - n) / span * 100;
-    for (let i = 0; i <= 4; i++) {
-      const value = low + span * i / 4, top = `${y(value)}%`;
+    for (const value of measureTicks(tile, metric, low, high)) {
+      const top = `${y(value)}%`;
       chart.append(svg('line', { x1: 0, x2: '100%', y1: top, y2: top, class: 'chart-gridline' }));
       const text = svg('text', { x: -6, y: top, dy: 4, 'text-anchor': 'end' });
       text.textContent = format(value).length > 6 ? value.toExponential(1) : format(value);
@@ -259,14 +259,23 @@ function drawPlot(host, tile, result, view, options, series) {
     // use percentages in the outer SVG, retaining their size at any aspect ratio.
     const paths = svg('svg', { viewBox: '0 0 100 100', preserveAspectRatio: 'none', overflow: 'visible' });
     chart.append(paths);
+    // Draw comparisons behind current points so a coincident mark cannot swallow a click.
+    const comparisons = svg('g', { class: 'comparison-points' });
+    if (comparing) chart.append(comparisons);
     lines.series.forEach(({ column, drill: measureIndex, points, label: name }, seriesIndex) => {
       const path = linePath(points, column, x, y);
-      paths.append(svg('path', { d: path, fill: 'none', stroke: barColor(seriesIndex), 'stroke-width': 2.5, 'vector-effect': 'non-scaling-stroke' }));
+      const comparison = comparing && measureIndex === null;
+      const color = barColor(seriesIndex);
+      const line = svg('path', { d: path, fill: 'none', stroke: color, 'stroke-width': 2.5, 'vector-effect': 'non-scaling-stroke' });
+      if (comparison) line.setAttribute('stroke-dasharray', '6 5');
+      paths.append(line);
       points.forEach(({ row, index }) => {
         if (!numeric(row[column])) return;
-        const point = svg('circle', { cx: `${x(index)}%`, cy: `${y(Number(row[column]))}%`, r: compact ? 4 : 6, fill: barColor(seriesIndex) });
+        const point = svg('circle', { cx: `${x(index)}%`, cy: `${y(Number(row[column]))}%`, r: compact ? 4 : 6, fill: color });
+        if (comparison) point.setAttribute('stroke', color);
         const title = svg('title'); title.textContent = `${dimensionLabel(tile, row)} · ${name}: ${format(row[column])}`; point.append(title);
-        chartMark(point, title.textContent, drill(row, measureIndex)); chart.append(point);
+        chartMark(point, title.textContent, drill(row, measureIndex));
+        (comparison ? comparisons : chart).append(point);
       });
     });
     const hint = element('span', { className: 'chart-overflow', text: 'Scroll chart sideways ↔', hidden: true });

@@ -1,0 +1,154 @@
+// Offline regression for the report viewer. Run with node testing/schemer-viewer.mjs.
+import assert from 'node:assert/strict';
+import { expect } from '@playwright/test';
+import { offlineReport } from './schemer-fixture.mjs';
+
+const api = '/api/v1/schemer/dashboards';
+const field = column => ({ table: 'o', column });
+const date = field('ordered_at'), status = field('status');
+const measures = [{ ...field('id'), aggregate: 'count' }];
+const count = 'count(Orders.id)';
+const distinct = 'count_distinct(Orders.customer_id)';
+const timeAnalysis = { ...date, granularity: 'month', comparison: 'previous_period' };
+const tiles = [
+  { id: 'monthly', title: 'Monthly', kind: 'line', dimensions: [date], measures, timeAnalysis },
+  { id: 'grouped', title: 'By year', kind: 'bar', dimensions: [status, date],
+    measures: [...measures, { ...field('customer_id'), aggregate: 'count_distinct' }],
+    timeAnalysis: { ...timeAnalysis, granularity: 'year', comparison: 'none' } },
+  { id: 'status', title: 'Order status', kind: 'bar', dimensions: [status], measures },
+  { id: 'report', title: 'Orders', kind: 'detail', dimensions: [field('id'), date, field('updated_at')], measures: [] },
+  { id: 'total', title: 'Total', kind: 'kpi', dimensions: [], measures },
+  { id: 'share', title: 'Share', kind: 'donut', dimensions: [status], measures },
+];
+const dashboard = { id: 'orders', name: 'Orders', modelId: 'm', modelRevision: 1, revision: 1, selections: {}, tiles };
+const model = { id: 'm', revision: 1, name: 'Shop', connectionId: 'test', database: 'orders',
+  namespace: 'public', definition: { scopes: [], nodes: [{ id: 'o', table: 'orders', label: 'Orders' }] } };
+const catalog = { connectionId: 'test', connectionRevision: 1, tables: [] };
+const permissions = { edit: true, drill: true, export: true };
+const sql = 'SELECT ' + 'Orders.id, Orders.ordered_at, Orders.updated_at, '.repeat(6) + 'Orders.status FROM Orders';
+const timestamp = '2026-06-01 00:00:00.000+00:00';
+const data = {
+  monthly: [['ordered_at', count, count + ' · Previous period'], [['2026-05-01', 50, null], ['2026-06-01', 50, 50]]],
+  grouped: [['status', 'ordered_at', count, distinct], ['cancelled', 'shipped', 'paid', 'placed', 'returned'].flatMap(value =>
+    [[value, '2025-01-01', 68, 30], [value, '2026-01-01', 32, 30]])],
+  status: [['status', count], [['cancelled', 5], ['shipped', 5]]],
+  report: [['id', 'ordered_at', 'updated_at'], [[1, timestamp, timestamp], [2, timestamp, timestamp]]],
+  total: [[count], [[10]]],
+};
+data.share = data.status;
+const drills = [];
+async function response(route, path) {
+  const ok = json => route.fulfill({ json });
+  if (path === '/api/v1/auth/me') return ok({ user: { username: 'test' },
+    capabilities: permissions.edit ? ['schemer:access', 'schemer:author', 'schemoo:access'] : ['schemer:access'] });
+  if (path === api) return ok({ dashboards: [{ ...dashboard, tileCount: tiles.length }] });
+  if (path.endsWith('/context')) {
+    const shared = { id: model.id, name: model.name, revision: model.revision, bindingKey: 'a'.repeat(64), definition: { scopes: [] } };
+    return ok({ dashboard, model: permissions.edit ? model : shared, catalog: permissions.edit ? catalog : {}, permissions });
+  }
+  if (!path.endsWith('/executions/stream')) return route.abort();
+  const { selection } = route.request().postDataJSON();
+  if (selection) drills.push(selection);
+  const batch = selection ? [path.split('/').at(-3)] : tiles.map(tile => tile.id);
+  const frames = [{ type: 'start', tiles: batch.map(tileId => ({ tileId, plan: permissions.edit ? { sql } : {} })) }];
+  for (const tileId of batch) {
+    const [names, rows] = data[selection ? 'report' : tileId];
+    frames.push({ type: 'rows', tileId, columns: names.map(name => ({ name })), rows }, { type: 'complete', tileId });
+  }
+  frames.push({ type: 'end' });
+  return route.fulfill({ body: frames.map(frame => JSON.stringify(frame)).join('\n'), contentType: 'application/x-ndjson' });
+}
+
+await offlineReport(response, async page => {
+  const card = id => page.locator('[data-tile-id=' + id + ']');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const viewer = page.locator('.expanded-dialog');
+  const open = id => card(id).locator('h2').click();
+  const close = () => button('Close expanded tile').click();
+  const showSql = async (kind, name) => {
+    await button('Show ' + kind + ' SQL').click();
+    const code = page.getByRole('dialog', { name: name + ' · executed SQL' }).locator('pre');
+    assert.equal(await code.textContent(), sql);
+    assert.ok(await code.evaluate(pre => pre.scrollWidth <= pre.clientWidth));
+    await button('Close SQL').click();
+  };
+
+  await expect(card('total').locator('.kpi-value span')).toHaveText(count);
+  await expect(card('status').locator('.bar-measure-caption')).toHaveText(count);
+  await expect(card('monthly').locator('.chart-legend')).toContainText(count + ' · Current');
+  const firstGroup = card('grouped').locator('.bar-group').first();
+  await expect(firstGroup.locator('.bar-series-label')).toHaveText([
+    '2025 · ' + count, '2025 · ' + distinct, '2026 · ' + count, '2026 · ' + distinct,
+  ]);
+  await expect(card('grouped').locator('.chart-legend')).toHaveCount(0);
+  assert.equal((await card('status').boundingBox()).width, (await card('report').boundingBox()).width);
+  assert.ok(await firstGroup.evaluate(group =>
+    group.getBoundingClientRect().bottom <= group.closest('.tile-body').getBoundingClientRect().bottom));
+  await expect(card('report').locator('.grid-overflow')).toBeHidden();
+
+  await open('monthly');
+  await expect(viewer.locator('.line-chart text')).toHaveText(['0', '10', '20', '30', '40', '50']);
+  await expect(viewer.locator('.comparison-points circle')).toHaveCount(1);
+  await expect(viewer.locator('path[stroke-dasharray]')).toHaveCount(1);
+  await viewer.locator('circle[role=button]').last().click();
+  await expect(viewer.locator('.drill-body table')).toBeVisible();
+  assert.equal(drills[0].dimensions[0].value, '2026-06-01');
+  await close();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(card('report').locator('.grid-overflow')).toBeVisible();
+  await open('status');
+  await expect(viewer.locator('.drill-hint')).toBeVisible();
+  await expect(button('Download full results')).toBeVisible();
+  await showSql('tile', 'Order status');
+  await viewer.locator('.bar-label').first().click();
+  await expect(viewer.locator('.filter-chips')).toContainText('Filtered to');
+  await expect(viewer.locator('.filter-chips span')).toHaveText('status = "cancelled"');
+  await expect(viewer.locator('.grid-overflow')).toBeVisible();
+  const lastCell = viewer.locator('tbody tr').first().locator('td').last();
+  await viewer.locator('tbody tr').first().locator('td').first().press('End');
+  await expect(lastCell).toBeFocused();
+  await expect(lastCell).toBeInViewport({ ratio: .95 });
+  await expect(viewer.locator('.drill-body .stream-progress')).toBeInViewport({ ratio: .95 });
+  await expect(button('Cached CSV')).toBeVisible();
+  await showSql('detail', 'Detail rows');
+  const submitted = await button('Download selected records').evaluate(button => {
+    let payload;
+    const original = HTMLFormElement.prototype.submit;
+    HTMLFormElement.prototype.submit = function () { payload = JSON.parse(new FormData(this).get('payload')); };
+    try { button.click(); }
+    finally { HTMLFormElement.prototype.submit = original; }
+    return payload;
+  });
+  assert.deepEqual(submitted.selection, drills[1]);
+  assert.equal(submitted.selection.dimensions[0].value, 'cancelled');
+
+  await viewer.getByText('Show chart').click();
+  await expect(viewer.locator('.bar-group').first()).toBeFocused();
+  await viewer.getByText('Show details').click();
+  await expect(viewer.locator('.drill-body table')).toBeVisible();
+  assert.equal(drills.length, 2);
+  await button('Close details').click();
+  await expect(viewer.locator('.drill-pane')).toBeHidden();
+  await expect(viewer.locator('.bar-group').first()).toBeFocused();
+  await close();
+
+  permissions.edit = false;
+  await page.reload();
+  await open('status');
+  await viewer.locator('.bar-label').first().click();
+  await expect(viewer.locator('.drill-body table')).toBeVisible();
+  await expect(button('Download selected records')).toBeVisible();
+  await expect(button('Cached CSV')).toHaveCount(0);
+  await viewer.getByText('Show chart').click();
+  await expect(viewer.locator('.drill-pane')).toBeHidden();
+  await close();
+
+  Object.assign(permissions, { export: false, drill: false });
+  await page.reload();
+  await open('status');
+  await expect(viewer.locator('.bar-group')).toHaveCount(2);
+  await expect(viewer.locator('.drill-hint, .drill-mark, .viewer-footer button')).toHaveCount(0);
+  await expect(button('Show tile SQL')).toHaveCount(0);
+  console.log('Measure names, row sizing, overlap, scroll cues, SQL, selection scope, pane retention and grants passed.');
+});
