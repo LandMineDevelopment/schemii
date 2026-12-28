@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.backends.files import SnapshotError, WorkingError
+from schemii.common.backends.placement import Locality, PlacementPolicy, SessionTrait
 from schemii.common.backends.registry import Registration
 
 from . import writable
@@ -57,6 +58,7 @@ def _registration(
     policy: type[SnapshotFiles] | type[WorkingFiles],
     files: SnapshotFiles | WorkingFiles | None,
 ) -> Registration:
+    reads = frozenset({SessionTrait.RETAINED, SessionTrait.PINNED_REPORT})
     return Registration(
         backend="sqlite",
         profile_type=policy.profile_type,
@@ -64,7 +66,22 @@ def _registration(
         profile_version=1,
         namespace=SQLiteDialect.namespace,
         mode=policy.mode,
-        operations=files.operations if files is not None else policy.operations,
+        placement=(
+            PlacementPolicy(Locality.IMMUTABLE, policy.operations, reads)
+            if policy is SnapshotFiles
+            else PlacementPolicy(
+                Locality.EXCLUSIVE,
+                WorkingFiles.possible_operations,
+                reads
+                | {
+                    SessionTrait.REBUILD,
+                    SessionTrait.BACKUP,
+                    SessionTrait.TYPED_IMPORT,
+                },
+                backup_for=WorkingFiles.backup_operations,
+            )
+        ),
+        local_operations=files.operations if files is not None else policy.operations,
         identity_for=policy.identity_for,
         open=partial(_open, files) if files is not None else None,
         files=files,

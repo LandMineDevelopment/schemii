@@ -9,6 +9,7 @@ from threading import Event
 from typing import TYPE_CHECKING
 
 from schemii.common.backends import TargetIdentity, TargetOperation
+from schemii.common.backends.placement import PlacementRequirement, SessionTrait
 
 from .models import SCHEMII_CONNECTION_OWNER_ID, is_working_id
 from .policy import ConnectionTargetForbiddenError
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from schemii.common.metadata.permits import PermitLedger
     from schemii.common.backends.adapter import DatabaseAdapter
     from schemii.common.backends.budgets import ReadCancellation
+    from schemii.common.backends.registry import Registration
     from schemii.common.backends.working import WorkingWrite
 
 
@@ -324,23 +326,37 @@ def product_permitted(product: str, operation: TargetOperation, *, managed: bool
     )
 
 
-def supported_operation(
-    product: str, operation: TargetOperation, supported: frozenset[TargetOperation], *, managed: bool,
-) -> bool:
-    """An export or plan needs the product's own read path, even on a shared adapter."""
-    if type(operation) is not TargetOperation or operation not in supported:
-        return False
+def _dependencies(
+    product: str, operation: TargetOperation, managed: bool,
+) -> frozenset[TargetOperation]:
+    """The executing provider must offer the product's own read path too."""
+    needed = {operation}
     if operation is TargetOperation.EXPLAIN and product in _PLAN_ORIGINS:
-        if _PLAN_ORIGINS[product] not in supported:
-            return False
+        needed.add(_PLAN_ORIGINS[product])
     if (
         product in {"schemoo", "schemer"} and operation not in _DISCOVERY
         and operation in _PRODUCT_OPERATIONS[product]
     ):
-        read = TargetOperation.MODEL_READ if product == "schemoo" else TargetOperation.REPORT_READ
-        if read not in supported or (managed and TargetOperation.INSPECT_READABLE not in supported):
-            return False
-    return True
+        needed.add(TargetOperation.MODEL_READ if product == "schemoo" else TargetOperation.REPORT_READ)
+        if managed:
+            needed.add(TargetOperation.INSPECT_READABLE)
+    return frozenset(needed)
+
+
+def supported_operation(
+    product: str, operation: TargetOperation, supported: frozenset[TargetOperation], *, managed: bool,
+) -> bool:
+    return (
+        type(operation) is TargetOperation
+        and _dependencies(product, operation, managed) <= supported
+    )
+
+
+def _unsupported() -> ConnectionTargetForbiddenError:
+    return ConnectionTargetForbiddenError(
+        "The requested operation is not supported by this database.",
+        code="target_operation_unsupported",
+    )
 
 
 def require_operation(
@@ -351,12 +367,55 @@ def require_operation(
     managed: bool,
 ) -> None:
     if not supported_operation(product, operation, supported, managed=managed):
-        raise ConnectionTargetForbiddenError(
-            "The requested operation is not supported by this database.",
-            code="target_operation_unsupported",
-        )
+        raise _unsupported()
     if not product_permitted(product, operation, managed=managed):
         raise ConnectionTargetForbiddenError(
             "The requested operation is not allowed for this database.",
             code="target_operation_forbidden",
         )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class OperationPlacement:
+    """Short-lived routing evidence. Reauthorize before use on the selected member."""
+
+    binding: TargetBinding
+    primary: TargetOperation
+    role_id: str | None
+    grant_revision: int
+    require_schema: bool
+    requirement: PlacementRequirement
+    # Keep the local revocation signal alive during selection. Different members
+    # compare the durable revision above, never their process-specific Events.
+    _observed: TargetPermissions = field(compare=False)
+
+    @property
+    def revoked(self) -> bool:
+        return self._observed.revoked
+
+    @classmethod
+    def describe(
+        cls, provider: Registration, binding: TargetBinding, permissions: TargetPermissions,
+        operations: tuple[TargetOperation, ...], traits: frozenset[SessionTrait],
+        require_schema: bool,
+    ) -> OperationPlacement:
+        managed = binding.identity.owner_id == SCHEMII_CONNECTION_OWNER_ID
+        needed = frozenset(
+            item for op in operations for item in _dependencies(binding.product, op, managed)
+        )
+        required = provider.placement.required(needed, traits)
+        if required is None:
+            raise _unsupported()
+        return cls(
+            binding, operations[0], permissions.role_id, permissions.grant_revision, require_schema,
+            PlacementRequirement(
+                binding.identity.resource, provider.profile_version, provider.placement.locality,
+                needed, required,
+            ),
+            permissions,
+        )
+
+    def admit(self, current: OperationPlacement, provider: Registration) -> None:
+        if self.revoked or current.revoked or current != self:
+            raise TargetChangedError()
+        self.requirement.require(provider.offer(current.binding.identity.resource))

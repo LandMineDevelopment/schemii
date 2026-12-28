@@ -252,18 +252,16 @@ class WorkingFiles:
     resolved_type = ResolvedWorkingCopy
     mode: Literal["read_write"] = "read_write"
     operations = _SHARED | {TargetOperation.UPDATE_ROW}
+    backup_operations = frozenset({
+        TargetOperation.MIGRATION_REVIEW, TargetOperation.MIGRATION_APPLY, TargetOperation.AI_WRITE,
+    })
+    possible_operations = operations | {TargetOperation.BULK_IMPORT} | backup_operations
 
     def __init__(self, backups: SnapshotRegistry | None = None) -> None:
         self._backups = backups
-        self.operations = self.operations | {TargetOperation.BULK_IMPORT}
-        # The registry and adapter share the live mode's capabilities. Exact
-        # image matching and restore rehearsal belong to review and apply.
-        if backups is not None:
-            self.operations |= {
-                TargetOperation.MIGRATION_REVIEW,
-                TargetOperation.MIGRATION_APPLY,
-                TargetOperation.AI_WRITE,
-            }
+        self.operations = self.possible_operations
+        if backups is None:
+            self.operations -= self.backup_operations
         self._owner = os.getpid()
         self._lease = ExitStack()
         self._gate = Lock()

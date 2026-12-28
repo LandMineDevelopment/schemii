@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.backends.files import SnapshotReadError
+from schemii.common.backends.placement import Locality, PlacementPolicy, SessionTrait
 from schemii.common.backends.registry import Registration
 from schemii.common.connections.models import ManagedFileProfile, ResolvedManagedFile
 
@@ -72,7 +73,11 @@ def register(config: AdminConfig, *, serving: bool) -> tuple[Registration, ...]:
             profile_version=1,
             namespace=DuckDBDialect.namespace,
             mode="read_only",
-            operations=OPERATIONS,
+            placement=PlacementPolicy(
+                Locality.IMMUTABLE,
+                OPERATIONS,
+                frozenset({SessionTrait.RETAINED, SessionTrait.PINNED_REPORT}),
+            ),
             identity_for=identity_for,
             open=partial(_open, files) if files is not None else None,
             files=files,

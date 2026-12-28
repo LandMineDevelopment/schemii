@@ -12,6 +12,7 @@ from schemii.common.backends import BackendUnavailableError, TargetOperation
 from schemii.common.backends.adapter import AnalyticsDialect
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
 from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
+from schemii.common.backends.placement import SessionTrait
 from schemii.common.backends.registry import dialect
 from schemii.common.query_executions.cancellation import cancellable_query, check_query_stop
 
@@ -28,6 +29,7 @@ from .models import (
 from .operations import (
     FILE_WRITES,
     AuthorizedTarget,
+    OperationPlacement,
     TargetBinding,
     TargetChangedError,
     TargetPermissions,
@@ -174,6 +176,7 @@ class ProductConnectionAccess:
         expected_permissions: TargetPermissions | None, write_session: WriteSession | None,
         check_access: Callable[[], None] | None = None, locked: LockedConnection | None = None,
         require_schema: bool = False, outcome: bool = False,
+        traits: frozenset[SessionTrait] | None = None, placement: OperationPlacement | None = None,
     ) -> Decision:
         auth = self._connections._auth
         observe = (auth.store.observe_grants(actor, self.product, key)
@@ -202,6 +205,9 @@ class ProductConnectionAccess:
 
         registry = self._connections.backends
         provider = registry.saved_registration(profile)
+        if placement is not None:
+            traits = placement.requirement.traits
+        supported = provider.placement.operations if traits is not None else provider.operations
         required: tuple[str, ...] = ()
         session = None
         if self.product == "schemii" and is_working_id(key):
@@ -211,22 +217,23 @@ class ProductConnectionAccess:
         # Unsupported methods have no grant to select. Check basic visibility
         # first, then report the provider refusal without leaking other targets.
         if files and all(
-            supported_operation(self.product, item, provider.operations, managed=True)
+            supported_operation(self.product, item, supported, managed=True)
             and product_permitted(self.product, item, managed=True) for item in operations
         ):
             required = required_grants(self.product, operations, require_schema=require_schema)
+        evidence = placement or expected_permissions
         permissions = self._authorize(
             actor, profile, required=required, session=session, locked=locked,
-            role_id=expected_permissions.role_id if expected_permissions else None,
+            role_id=evidence.role_id if evidence else None,
         )
-        if not outcome:
+        if not outcome and (traits is None or placement is not None):
             if target is not None:
                 registry.for_target(target)
             else:
                 registry.for_profile(profile)
         for operation in operations:
             require_operation(
-                self.product, operation, provider.operations, managed=profile.ownership == "schemii",
+                self.product, operation, supported, managed=profile.ownership == "schemii",
             )
         if files and not file_permitted(
             self.product, key, operations, permissions, require_schema=require_schema,
@@ -244,7 +251,27 @@ class ProductConnectionAccess:
             permissions = observe(permissions)
         if expected_permissions is not None and expected_permissions != permissions:
             raise _missing()
-        return Decision(binding, permissions, target, required)
+        planned = None
+        if traits is not None:
+            planned = OperationPlacement.describe(provider, binding, permissions, operations, traits, require_schema)
+            if placement is not None:
+                placement.admit(planned, provider)
+        return Decision(binding, permissions, target, required, planned)
+
+    def plan_operation(
+        self, actor_id: str, connection_id: str, operation: TargetOperation, *,
+        also: tuple[TargetOperation, ...] = (), traits: frozenset[SessionTrait] = frozenset(),
+        expected: TargetBinding | None = None, expected_permissions: TargetPermissions | None = None,
+        expected_revision: int | None = None, write_session: WriteSession | None = None,
+        locked: LockedConnection | None = None, require_schema: bool = False,
+        check_access: Callable[[], None] | None = None,
+    ) -> OperationPlacement:
+        """Check saved evidence and grants without resolving credentials or opening storage."""
+        return self._decide(
+            actor_id, connection_id, (operation, *also), expected=expected, locked=locked,
+            expected_revision=expected_revision, expected_permissions=expected_permissions,
+            write_session=write_session, check_access=check_access, require_schema=require_schema, traits=traits,
+        ).require_placement()
 
     def check_operation(
         self, actor_id: str, connection_id: str, operation: TargetOperation, **options: Any,
@@ -316,7 +343,7 @@ class ProductConnectionAccess:
         self, actor_id: str, connection_id: str, operation: TargetOperation,
         *, expected: TargetBinding | None = None,
         expected_password: SecretStr | None = None,
-        write: WorkingWrite | None = None,
+        write: WorkingWrite | None = None, placement: OperationPlacement | None = None,
         write_session: WriteSession | None = None, expected_revision: int | None = None,
         expected_permissions: TargetPermissions | None = None,
         deadline: float | None = None, cancel: ReadCancellation | None = None,
@@ -334,6 +361,7 @@ class ProductConnectionAccess:
                 actor_id, connection_id, (operation, *also, *additional), expected=expected,
                 expected_revision=expected_revision, expected_permissions=permissions or expected_permissions,
                 write_session=write_session, check_access=check_access, require_schema=require_schema,
+                placement=placement,
             )
 
         if is_file_id(connection_id):
