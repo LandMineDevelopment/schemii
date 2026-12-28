@@ -27,6 +27,10 @@ export function modelSelect(label, choices, value, onChange) {
   return control.root;
 }
 
+export function modelPickerFor(input) {
+  return controls.get(input.closest(".ui-searchable-select"));
+}
+
 // Menus are portaled outside their editor. Destroy them before replacing an editor.
 export function disposeSelects(host) {
   for (const root of [host, ...host.querySelectorAll(".ui-searchable-select, [data-model-value-select]")]) {

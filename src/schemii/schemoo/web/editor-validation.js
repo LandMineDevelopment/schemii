@@ -1,4 +1,33 @@
+import { modelPickerFor } from "./select.js";
+
 let nextErrorId = 0;
+const pendingFocus = new WeakMap();
+
+function revealInvalid(first, scrollBody) {
+  first.focus({ preventScroll: true });
+  // Validation focuses the input, but leave the message visible until the
+  // author explicitly opens its choices by click, typing or arrow key.
+  modelPickerFor(first)?.close();
+  const reveal = () => {
+    const area = scrollBody.getBoundingClientRect(), rect = first.getBoundingClientRect();
+    const bottom = document.getElementById(first.dataset.validationErrorId)?.getBoundingClientRect().bottom || rect.bottom;
+    const offset = Math.min(rect.top - area.top - 16, Math.max(0, bottom - area.bottom + 16));
+    if (offset) scrollBody.scrollTop += offset;
+  };
+  reveal();
+  const observer = new ResizeObserver(() => {
+    if (document.activeElement === first) reveal();
+    else observer.disconnect();
+  });
+  observer.observe(scrollBody);
+  const cleanup = () => {
+    observer.disconnect();
+    first.removeEventListener("blur", cleanup);
+    pendingFocus.delete(first);
+  };
+  pendingFocus.set(first, cleanup);
+  first.addEventListener("blur", cleanup);
+}
 
 export function validationKey(control, key) {
   control.dataset.validationKey = key;
@@ -8,6 +37,7 @@ export function validationKey(control, key) {
 export function clearEditorValidation(body, summary) {
   summary.textContent = "";
   for (const control of body.querySelectorAll("[data-validation-error-id]")) {
+    pendingFocus.get(control)?.();
     const id = control.dataset.validationErrorId;
     const describedBy = (control.getAttribute("aria-describedby") || "").split(/\s+/).filter(value => value && value !== id);
     if (describedBy.length) control.setAttribute("aria-describedby", describedBy.join(" "));
@@ -49,11 +79,7 @@ export function showEditorValidation(body, summary, issues, scrollBody = body) {
   }
   if (first) {
     for (let ancestor = first.closest("details"); ancestor && body.contains(ancestor); ancestor = ancestor.parentElement.closest("details")) ancestor.open = true;
-    first.focus({ preventScroll: true });
-    const area = scrollBody.getBoundingClientRect(), rect = first.getBoundingClientRect();
-    const errorBottom = document.getElementById(first.dataset.validationErrorId)?.getBoundingClientRect().bottom || rect.bottom;
-    if (rect.top < area.top + 16) scrollBody.scrollTop += rect.top - area.top - 16;
-    else if (errorBottom > area.bottom - 16) scrollBody.scrollTop += errorBottom - area.bottom + 16;
+    revealInvalid(first, scrollBody);
   }
   return true;
 }

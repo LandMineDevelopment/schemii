@@ -90,10 +90,12 @@
           <section id="model-filters"></section>
         </div>
         <div id="explore-pane" class="pane-body" hidden>
-          <section id="saved-previews" class="saved-previews" aria-label="Saved previews"></section>
-          <div class="preview-start"><span>Start from</span><div id="preview-root"></div></div>
-          <div id="plan-status" role="status"></div>
-          <div id="warnings"></div>
+          <div id="preview-feedback">
+            <section id="saved-previews" class="saved-previews" aria-label="Saved previews"></section>
+            <div class="preview-start"><span>Start from</span><div id="preview-root"></div></div>
+            <div id="plan-status" tabindex="-1" role="status"></div>
+            <div id="warnings"></div>
+          </div>
           <div class="section-heading"><h3>Preview outputs <span id="field-count"></span></h3></div>
           <div id="fields"></div>
           <section id="parameter-values"></section>

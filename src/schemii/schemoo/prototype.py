@@ -934,15 +934,13 @@ class _PreviewCompiler:
         if self.bounded:
             warnings.append(f"Preview is limited to {self.validated.limit} rows; row order is not guaranteed.")
         fields = self.validated.fields
-        grain = "One summary row" if output.aggregated and not output.grouping else (
-            "Grouped by " + ", ".join(
-                f"{field['table']}.{field['column']}"
-                for field in fields
-                if field.get("aggregate", "none") == "none"
-            )
-            if output.aggregated
-            else "Joined detail rows (related records can repeat root rows)"
-        )
+        if output.aggregated:
+            groups = [f"{f['table']}.{f['column']}" for f in fields if f.get("aggregate", "none") == "none"]
+            grain = "Grouped by " + ", ".join(groups) if output.grouping else "One summary row"
+        elif query.args.get("joins"):
+            grain = "Joined detail rows" + (" (related records can repeat root rows)" if join_warnings else "")
+        else:
+            grain = f"Detail rows from {self.model.nodes[self.validated.root]['label']}"
         used_nodes = self.plan.participating | self.plan.outer
         used_relationships = [
             self.plan.parents[node][1]
