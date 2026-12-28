@@ -67,10 +67,15 @@ test('discovery and turns share credential overlap guard; disconnect cancels dis
   const { started } = stalled({ mockFetch: t.mock, error: new Error('private cancellation') });
   const pending = service.refreshModels(input());
   const signal = await started;
-  await assert.rejects(service.refreshModels(input()), { code: 'busy' });
+  const replacement = { ...codex(0), generation: 4 };
+  const refused = { type: 'error', code: 'busy', generation: 4, credential: replacement.credential };
+  assertFields(await service.refreshModels(replacement), refused);
   const context = { messages: [{ role: 'user', content: 'hello' }] };
-  const turn = { ...input(), turnId: 'turn', modelId: 'gpt-4o-mini', context };
-  await assert.rejects(service.run(turn, { emit() {} }), { code: 'busy' });
+  const turn = { ...replacement, turnId: 'turn', modelId: 'fixture', context };
+  const events = [];
+  await service.run(turn, { emit: event => events.push(event) });
+  assert.equal(events.length, 1);
+  assertFields(events[0], refused);
   await assertRevocation(service, pending, signal, 3);
 });
 

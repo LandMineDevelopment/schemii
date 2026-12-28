@@ -126,6 +126,24 @@ class CredentialExchanges(TestCase):
         self.assertFalse(self.personal.list("a"))
         self.assertFalse(self.shared.status(CODEX)["connected"])
 
+    def test_overlap_preserves_only_a_confirmed_credential(self):
+        def busy(body):
+            return dict(
+                type="error", code="busy", generation=body["generation"],
+                credential=dict(body["credential"]),
+            )
+
+        runtime = self.runtime(busy)
+        for request in (runtime.test_instance_codex, lambda: self.ask(runtime)):
+            with self.assertRaises(PiError) as rejected:
+                request()
+            self.assertEqual(rejected.exception.code, "busy")
+            with self.shared.lease(CODEX) as lease:
+                self.assertEqual(lease.credential, ORIGINAL)
+        with self.assertRaises(PiError):
+            self.ask(self.runtime(lambda _: dict(type="error", code="busy")))
+        self.assertFalse(self.shared.status(CODEX)["connected"])
+
     def test_revocation_during_supported_inventory(self):
         runtime = self.runtime(
             lambda body: dict(

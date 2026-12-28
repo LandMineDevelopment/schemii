@@ -8,6 +8,13 @@ const supported = ['openai-codex', 'openai', 'opencode'];
 const maxima = { maxConcurrent: 1000, maxPerOwner: 1000, timeoutMs: 3600000,
   contextBytes: 8 * 1024 * 1024, responseBytes: 8 * 1024 * 1024 };
 
+// The previous generation is still finishing. This request never entered
+// the vault, so its private terminal can prove the submitted value is intact.
+function overlap({ generation, credential }) {
+  const limit = { name: 'credential_overlap_guard', configured: 1, observed: 1 };
+  return { type: 'error', code: 'busy', message: new TurnError('busy').message, limit, generation, credential };
+}
+
 export function supportedModels() {
   return { models: supported.flatMap(providerId => providers[providerId]().getModels().map(model => ({
     providerId, id: model.id, name: model.name, contextWindow: model.contextWindow,
@@ -43,7 +50,7 @@ export class TurnService {
     const key = identity(owner, credentialId);
     const cancelled = this.#earlyCancellation(key, generation);
     if (cancelled) return cancelled;
-    if (this.#identities.has(key)) throw new TurnError('busy');
+    if (this.#identities.has(key)) return overlap(input);
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
@@ -93,9 +100,7 @@ export class TurnService {
     const credentialKey = identity(owner, credentialId);
     const cancelled = this.#earlyCancellation(credentialKey, generation);
     if (cancelled) return emit(cancelled);
-    if (this.#turns.has(key) || this.#identities.has(credentialKey)) {
-      throw new TurnError('busy', { name: 'credential_overlap_guard', configured: 1, observed: 1 });
-    }
+    if (this.#turns.has(key) || this.#identities.has(credentialKey)) return emit(overlap(input));
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
