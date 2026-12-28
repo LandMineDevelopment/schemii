@@ -80,6 +80,25 @@ class WriteSession:
         if not user or user["id"] != actor:
             raise SessionEndedError()
 
+    def actor_on_cursor(self, cursor, *, pin: bool) -> str:
+        """Use the caller's control connection for a private handoff."""
+        if not self._auth.enabled or self._auth.store.factory is None or not self._token_hash:
+            raise SessionEndedError()
+        lock = " FOR SHARE OF a NOWAIT" if pin else ""
+        cursor.execute(
+            """
+            SELECT s.user_id FROM metadata.auth_sessions s
+            JOIN metadata.auth_accounts a ON a.user_id = s.user_id
+            WHERE s.token_hash = %s AND NOT a.disabled
+              AND s.expires_at > extract(epoch FROM clock_timestamp())
+            """ + lock,
+            (self._token_hash,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise SessionEndedError()
+        return row["user_id"]
+
     def require_on_cursor(self, cursor, actor: str, *, pin: bool) -> None:
         # The writer already holds the account and grant locks. Do not block
         # logout while the data UPDATE waits. At commit, pin the exact session

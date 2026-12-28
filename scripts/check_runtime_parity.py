@@ -94,6 +94,15 @@ def check_ingress(service: str, nginx: str, budget: dict) -> None:
         "ingress authority map or readiness Host drift",
     )
     lines = [line.strip() for line in nginx.splitlines()]
+    resolution, _, public = nginx.partition("        location / {")
+    require(
+        "location = /_schemii/resolve {\n            internal;" in resolution
+        and all(
+            text.count("proxy_set_header Host $public_authority;") == 1
+            for text in (resolution, public)
+        ),
+        "private or public ingress authority drift",
+    )
     for directive in (
         "worker_processes 1;",
         f"worker_connections {slots};",
@@ -104,7 +113,18 @@ def check_ingress(service: str, nginx: str, budget: dict) -> None:
         'map "https://$http_host" $public_authority {',
         "include /tmp/authorities.conf;",
         'if ($public_authority = "") { return 400; }',
-        "proxy_set_header Host $public_authority;",
+        "auth_request /_schemii/resolve;",
+        "auth_request_set $owner_route $upstream_http_x_schemii_owner;",
+        'proxy_set_header X-Schemii-Reservation "";',
+        'proxy_set_header X-Schemii-Owner "";',
+        "proxy_set_header X-Schemii-Hop $owner_action;",
+        "proxy_set_header X-Schemii-Hop resolve;",
+        "proxy_set_header X-Schemii-Reservation $owner_reservation;",
+        "proxy_hide_header X-Schemii-Owner;",
+        "proxy_pass_request_body off;",
+        "proxy_pass_request_headers off;",
+        "proxy_pass http://$owner_backend;",
+        '"~^[a-f0-9]{32}$" "schemii-route-$owner_route:8000";',
         "proxy_set_header X-Forwarded-Host $public_authority;",
         "proxy_set_header X-Forwarded-Proto $scheme;",
         "proxy_set_header X-Forwarded-For $remote_addr;",
@@ -202,6 +222,10 @@ def check(root: Path = ROOT) -> dict:
     require(
         set(compose) == set(contract["services"]["docker"]),
         "Docker service inventory drift",
+    )
+    require(
+        '"--no-proxy-headers"' in (root / "Dockerfile").read_text(),
+        "ASGI must verify the immediate private peer",
     )
     check_ingress(
         compose["ingress"],

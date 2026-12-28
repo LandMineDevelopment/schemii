@@ -196,6 +196,8 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/owner_grants.py,dst=/testing/owner_grants.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_capacity.py,dst=/testing/owner_capacity.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_permits.py,dst=/testing/owner_permits.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/owner_routes.py,dst=/testing/owner_routes.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/owner_ingress.py,dst=/testing/owner_ingress.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \

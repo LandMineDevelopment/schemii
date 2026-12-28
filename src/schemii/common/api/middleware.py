@@ -24,6 +24,8 @@ LOGGER = logging.getLogger("schemii.http")
 
 
 def install_api_middleware(application: FastAPI, *, import_maps: tuple[str, ...]) -> None:
+    from .owner_ingress import OwnerIngressMiddleware
+
     script_sources = ["'self'"]
     for import_map in import_maps:
         digest = base64.b64encode(hashlib.sha256(import_map.encode()).digest()).decode()
@@ -40,6 +42,7 @@ def install_api_middleware(application: FastAPI, *, import_maps: tuple[str, ...]
         f"script-src {' '.join(script_sources)}; "
         "style-src 'self' 'unsafe-inline'"
     )
+    application.add_middleware(OwnerIngressMiddleware)
     application.add_middleware(RequestContextMiddleware, content_security_policy=policy)
     application.add_middleware(PublicOriginMiddleware, authorities=public_authorities())
 
