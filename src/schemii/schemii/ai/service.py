@@ -728,6 +728,9 @@ class AiService:
         key = (owner, chat_id, turn_id)
         with self._transient_lock:
             stream = self._streams.get(key)
+            if stream and stream.admission != current_attempt.get():
+                self._discard_stream(key, stream)
+                stream = None
         rerun = False
         def record_stage(stage: str, state: str, label: str) -> None:
             self.repository.add_event(owner, chat_id, "status", {
@@ -759,8 +762,7 @@ class AiService:
             turn = self.repository.get_turn(owner, chat_id, turn_id)
             request_message = next(message for message in messages if message.turn_id == turn_id and message.role == "user")
             result_context = None
-            stream = stream or TurnStream(turn_id, chat.revision, binding=binding)
-            stream.admission = current_attempt.get()
+            stream = stream or TurnStream(turn_id, chat.revision, current_attempt.get(), binding=binding)
             if turn.result_context_operation_id:
                 if file_target(binding):
                     raise AiServiceError(403, "ai_action_forbidden", "Only catalog inspection is available for this source.")
@@ -1136,7 +1138,10 @@ class AiService:
             pending = [self.repository.get_proposal(owner, chat_id, pid) for pid in state.get("pendingProposalIds", [])]
             if any(p.status in {"pending", "executing"} for p in pending):
                 return None
-            return self.repository.resume_turn(owner, chat_id, proposal.turn_id)
+            resumed = self.repository.resume_turn(owner, chat_id, proposal.turn_id)
+            if resumed:
+                self._discard_stream((owner, chat_id, proposal.turn_id))
+            return resumed
         return None
 
     def _read_tool_result(self, owner, chat_id, name, arguments, turn_id, *, expected=None, sources=None):

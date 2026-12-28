@@ -143,3 +143,46 @@ class AssistantTurns(TestCase):
             with self.assertRaises(MetadataCapacityError):
                 run()
             self.assertFalse(slots)
+
+    def test_resume_overlaps_previous_cleanup(self):
+        policy = AiPolicy(maximum_concurrent_turns_per_user=2)
+        repo = InMemoryAiRepository(policy)
+        ai = AiService(
+            repo,
+            None,
+            SimpleNamespace(admin_config=SimpleNamespace(ai=policy)),
+            connection_access=SimpleNamespace(),
+        )
+        chat = repo.create_chat(
+            "owner", "ws_" + "a" * 32, "Chat", "fixture", "model", AiCapabilities()
+        )
+        turn, _ = repo.create_turn("owner", chat.id, "Read", None, 20)
+        identity = "owner", chat.id, turn.id
+        old = TurnStream(
+            turn.id, 1, turn.admission, data=bytearray(b"old"), truncated=True
+        )
+        ai._streams[identity] = old
+        ai._stream_bytes = len(old.data)
+        with repo.turns.run(turn.admission, repo.interrupt):
+            repo.claim_turn(*identity)
+            repo.create_proposal(
+                *identity,
+                "design_changes",
+                "design_change",
+                "Test",
+                {"fixture": True},
+                "a" * 64,
+                1,
+                1,
+                False,
+                datetime(2099, 1, 1, tzinfo=timezone.utc),
+            )
+            repo.save_continuation(*identity, {"pendingProposalIds": []})
+            repo.pause_turn(*identity)
+            resumed = Context().run(ai.ready_continuation, "owner", chat.id)
+            self.assertNotIn(identity, ai._streams)
+            self.assertFalse(old.data)
+            self.assertEqual(ai._stream_bytes, 0)
+        with repo.turns.run(resumed.admission, repo.interrupt):
+            self.assertTrue(repo.claim_turn(*identity))
+            repo.finish_turn(*identity, "Fresh")

@@ -377,7 +377,7 @@ class InMemoryAiRepository:
             sequence = self._messages[chat_id][-1].sequence + 1 if self._messages[chat_id] else 1
             message = SchemiiMessage(id=f"msg_{secrets.token_hex(16)}", chat_id=chat_id, turn_id=turn.id, sequence=sequence, role="user", text=text, created_at=now)
             queued = _queue(self.turns, None, owner_id, chat_id, turn, chat.provider_id)
-            self._turns[turn.id] = (owner_id, turn); self._messages[chat_id].append(message)
+            self._turns[turn.id] = (owner_id, queued.model_copy(deep=True)); self._messages[chat_id].append(message)
             self._prune_history_locked(chat_id, history_limit)
             self._replace_chat(owner_id, chat_id, chat.model_copy(update={"status": "working", "updated_at": now}))
             return queued, message.model_copy(deep=True)
@@ -422,14 +422,14 @@ class InMemoryAiRepository:
                 return None
             turn = turn.model_copy(update={"status": "queued"})
             queued = _queue(self.turns, None, owner_id, chat_id, turn, self.get_chat(owner_id,chat_id).provider_id)
-            self._turns[turn_id] = (owner_id, turn)
+            self._turns[turn_id] = (owner_id, queued.model_copy(deep=True))
             self.set_chat_runtime(owner_id, chat_id, status="working")
             return queued
 
     def interrupt(self, cursor, key):
         with self._lock:
             item = self._turns.get(key.turn)
-            if not key.approval and item and item[1].status in {"queued","running"}:
+            if item and isinstance(item[1], QueuedTurn) and item[1].admission == key and item[1].status in {"queued","running"}:
                 self.fail_turn(key.actor,key.chat,key.turn,"ai_server_restarted","This assistant turn was interrupted.")
 
     def save_continuation(self, owner_id, chat_id, turn_id, state):
