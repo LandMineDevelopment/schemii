@@ -27,6 +27,7 @@ class Control extends EventTarget {
   remove() { this.isConnected = false; }
   focus() { document.activeElement = this; }
   select() {}
+  setSelectionRange() {}
   showModal() { this.open = true; }
   close() { this.open = false; this.emit("close"); }
   reportValidity() { return true; }
@@ -435,4 +436,57 @@ test("an unresolved COPY state exposes a session check that never executes the d
   await ui.editor.run();
   assert.equal(checks, 1);
   assert.equal(ui.runButton["aria-label"], "Run current statement");
+});
+
+test("Clear and Close review the actual unsaved draft and never discard an edit made after review", async t => {
+  const ui = library(t);
+  const choose = async text => {
+    await ui.modal().find(node => node.textContent === text).onclick();
+    await settle();
+  };
+  const cancelled = ui.editor.clearDraft();
+  await choose("Cancel");
+  assert.equal(await cancelled, false);
+  assert.equal(ui.draft.value, "SELECT 1");
+  const stale = ui.editor.clearDraft();
+  ui.editor.setDraft("SELECT 2");
+  await choose("Clear query");
+  await choose("Close");
+  assert.equal(await stale, false);
+  assert.equal(ui.draft.value, "SELECT 2");
+  ui.editor.addQuery();
+  ui.editor.setDraft("SELECT 3");
+  const close = ui.queryTabs.find(node => node["aria-label"] === "Close Query 2");
+  close.emit("click");
+  await choose("Cancel");
+  assert.equal(ui.draft.value, "SELECT 3");
+  close.emit("click");
+  await choose("Close query");
+  assert.equal(ui.draft.value, "SELECT 2");
+  const cleared = ui.editor.clearDraft();
+  await choose("Clear query");
+  assert.equal(await cleared, true);
+  assert.equal(ui.draft.value, "");
+});
+
+test("Run hands keyboard focus to Stop and back unless the user leaves, and the failure leads with recovery", async t => {
+  const cause = "All sessions are in use. Wait and try again.";
+  let poll;
+  install(t, "setTimeout", callback => { poll = callback; });
+  const ui = library(t, {
+    getConsoleSettings: async () => ({ revision: 1 }),
+    createConsoleExecution: async () => ({ id: "run", status: "reserved" }),
+    getConsoleExecution: async () => ({ status: "failed", errorStatementIndex: 0, errorMessage: cause }),
+  });
+  for (const move of [false, true]) {
+    ui.runButton.focus();
+    ui.runButton.emit("click");
+    assert.equal(ui.runButton["aria-disabled"], "true");
+    await settle();
+    assert.equal(document.activeElement, ui.cancelButton);
+    if (move) ui.draft.focus();
+    await poll();
+    assert.equal(document.activeElement, move ? ui.draft : ui.runButton);
+    assert.equal(ui.results.find(node => node.tag === "strong").textContent, cause);
+  }
 });

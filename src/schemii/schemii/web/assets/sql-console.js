@@ -1,10 +1,10 @@
 import { confirmAction } from "#common/confirmation.js";
 import { scheduleExecutionPoll } from "#common/query-execution.js";
 import { downloadArtifact } from "#common/query-plan.js";
-import { browserIdentifier, createQuery, createTabStrip, restoreQueries, selectedTab, tabName } from "./console-tabs.js";
+import { browserIdentifier, createQuery, createTabStrip, restoreQueries, selectedTab, tabName, failureTab } from "./console-tabs.js";
 import { createResultView, statePanel } from "./console-results.js";
 import { createResultPreferences } from "./console-preferences.js";
-import { createEditorGuide } from "./console-editor.js";
+import { consoleProgress, createEditorGuide, createRunControls } from "./console-editor.js";
 import { createConsolePaging, pageErrorPhase } from "./console-paging.js";
 import { serializeCsv } from "#common/csv.js";
 import { createElapsedTimer, formatElapsed, timeoutText } from "#common/elapsed-time.js";
@@ -12,7 +12,7 @@ import { ApiError } from "#common/http.js";
 import { element, replace } from "#common/dom.js";
 import { formatDataCell } from "#common/data-grid.js";
 import { createStatementIndex, sqlForRun } from "./sql-statements.js";
-import { createIconButton, createIconElement } from "./ui.js";
+import { createIconButton } from "./ui.js";
 import { canStartCopy, copyUploadTab, openConsoleCopy, sessionSettled } from "./console-copy.js";
 import { openBulkJobs } from "./bulk-jobs.js";
 import { createTransactionBar, createTransactionControl } from "./console-transactions.js";
@@ -36,18 +36,19 @@ export function formatConsoleActivitySummary(activity, execution = null, running
   return [phase, duration, "Query activity"].filter(Boolean).join(" · ");
 }
 
-export function executionFailure({ status, errorCode, errorStatementIndex, errorMessage }) {
+export function executionFailure(receipt, tabs = [], info = null) {
+  const tab = failureTab(tabs, receipt, info);
+  if (tab.cancelled) {
+    return { ...tab, mark: null, title: "Query cancelled", message: "Your draft is still in the editor. Review it before running again." };
+  }
+  const { status, errorCode, errorStatementIndex, errorMessage } = receipt;
   const prefix = Number.isInteger(errorStatementIndex) ? `Statement ${errorStatementIndex + 1}. ` : "";
-  const message = status === "cancelled" ? "Your draft is still in the editor. Review it before running again."
-    : prefix + (errorMessage || "The query did not produce a retained result.");
-  if (status === "cancelled") return { cancelled: true, meta: "Cancelled", mark: null, title: "Query cancelled", message };
-  if (status === "uncertain" || status === "partial_committed") {
-    return { meta: "Review outcome", mark: "CHECK TRANSACTION", title: "Verify the outcome before retrying", message };
-  }
+  const message = prefix + (errorMessage || "The query did not produce a retained result.");
+  if (status === "uncertain" || status === "partial_committed") return { ...tab, message };
   if (errorCode === "postgres_connection_capacity_reached" || errorCode === "metadata_capacity_exceeded") {
-    return { meta: "At capacity", mark: "CAPACITY", title: "Schemii is busy", message };
+    return { ...tab, meta: "At capacity", mark: "CAPACITY", title: "Schemii is busy", message };
   }
-  return { meta: "Query failed", mark: "QUERY ERROR", title: "Query failed", message };
+  return errorMessage ? tab : { ...tab, title: "Query failed", message };
 }
 
 function newConsoleId() {
@@ -142,9 +143,8 @@ export function createSqlConsole({
   initialDraft = null,
   getRequestedWorkspaceId = () => null,
 }) {
-  const supportsWrite = Boolean(
-    writeModeToggleButton && transactionStatus && commitButton && rollbackButton,
-  );
+  const supportsWrite = Boolean(writeModeToggleButton && transactionStatus && commitButton && rollbackButton);
+  const runControls = createRunControls(runButton, runAllButton, cancelButton, modeRoot?.querySelector(".sql-run-keys"));
   const updateGuide = createEditorGuide(modeRoot, draft, results, onPaneRequest);
   const index = createStatementIndex();
   const selectedSource = (all = false) => sqlForRun(draft.value, draft.selectionStart, draft.selectionEnd, { all, index });
@@ -350,11 +350,7 @@ export function createSqlConsole({
       activitySummary.textContent = formatConsoleActivitySummary(activity, currentExecution, elapsedTimer.value());
       const parts = [
         activity.statementIndex == null ? null : `Statement ${activity.statementIndex + 1}`,
-        Array.isArray(activity.completedStatementIndexes)
-          ? `${activity.completedStatementIndexes.length} statements completed`
-          : Number.isInteger(currentExecution?.completedStatements)
-            ? `${currentExecution.completedStatements} statements completed` : null,
-        activity.fetchedRows == null ? null : `${activity.fetchedRows} rows ${activity.phase === "exporting" ? "exported" : "fetched"}`,
+        ...consoleProgress(activity, currentExecution),
         activity.transactionStatus ? `Transaction: ${activity.transactionStatus}` : null,
         activity.databaseState,
         activity.waitEvent ? `Waiting: ${activity.waitEventType || "database"} / ${activity.waitEvent}` : null,
@@ -733,21 +729,10 @@ export function createSqlConsole({
     const runnable = selection ? Boolean(selectedSource()) : count > 0;
     const check = mode === "explicit" && sessionUncertain(transaction);
     const runDisabled = busy || active || !available(current) || (!check && !runnable);
-    const runLabel = check ? "Check session" : selection ? "Run selection" : "Run current statement";
-    const icon = check ? "refresh" : "run";
-    if (supportsWrite && runButton.dataset.uiIcon !== icon) {
-      runButton.dataset.uiIcon = icon;
-      runButton.dataset.label = check ? "Check session" : "Run";
-      runButton.replaceChildren(createIconElement(icon));
-    }
-    runButton.hidden = active;
-    runButton.disabled = runDisabled;
-    runButton.setAttribute("aria-label", runLabel);
-    runButton.dataset.uiTooltip = runLabel;
-    if (runAllButton) {
-      runAllButton.hidden = active || check;
-      runAllButton.disabled = check || busy || active || !available(current) || !hasText;
-    }
+    runControls({
+      active, busy, cancelling, check, runDisabled, selection,
+      allDisabled: check || busy || active || !available(current) || !hasText,
+    });
     explainButton.disabled = check || runDisabled;
     analyzeButton.disabled = explainButton.disabled;
     copyButton.disabled = check || !available() || active || busy || mode !== "explicit" || !runnable;
@@ -786,8 +771,6 @@ export function createSqlConsole({
     updateEditor();
     const current = workspace();
     const active = operationActive();
-    cancelButton.hidden = !active;
-    cancelButton.disabled = cancelling;
     transactionsButton.disabled = !available();
     draft.readOnly = active || busy;
     if (queryTabs) queryTabs.inert = active || busy;
@@ -802,7 +785,7 @@ export function createSqlConsole({
 
   const queryStrip = createTabStrip(queryTabs, {
     select: query => switchQuery(query.id),
-    close: query => closeQuery(query.id),
+    close: closeQuery,
     rename(query, value) {
       query.name = tabName(queries, value, query);
       persistQueries();
@@ -879,15 +862,16 @@ export function createSqlConsole({
     openQueryInEditor(query);
   }
 
-  function closeQuery(queryId) {
-    if (busy || operationActive()) return;
-    const index = queries.findIndex(item => item.id === queryId);
-    if (index < 0) return;
-    const [removed] = queries.splice(index, 1);
-    void releaseResultTabs(workspaceId, removed.resultTabs);
-    if (!queries.length) queries.push(createQuery("Query 1"));
-    if (activeQueryId === queryId) activateQuery(queries[Math.min(index, queries.length - 1)]);
-    else { persistQueries(); renderQueryTabs(); }
+  function closeQuery(query) {
+    if (busy || operationActive() || !queries.includes(query)) return false;
+    return reviewDraft(query, "Close", () => {
+      const index = queries.indexOf(query);
+      queries.splice(index, 1);
+      void releaseResultTabs(workspaceId, query.resultTabs);
+      if (!queries.length) queries.push(createQuery("Query 1"));
+      if (activeQueryId === query.id) activateQuery(queries[Math.min(index, queries.length - 1)]);
+      else { persistQueries(); renderQueryTabs(); }
+    });
   }
 
   function historyLabel(source) {
@@ -1056,13 +1040,9 @@ export function createSqlConsole({
       "Stop cancels the active statement and keeps your draft."));
   }
 
-  function showFailureTab({ meta, title, message, mark = "QUERY ERROR", cancelled = false }) {
+  function renderFailure(receipt) {
     const query = activeQuery();
-    const tab = {
-      id: browserIdentifier("rtab"),
-      label: tabName(query.resultTabs, cancelled ? "Cancelled" : "Error", null, true),
-      kind: "error", info: runInfo, cancelled, meta, mark, title, message,
-    };
+    const tab = executionFailure(receipt, query.resultTabs, runInfo);
     query.resultTabs.push(tab);
     query.activeResultTabId = tab.id;
     renderResults();
@@ -1076,7 +1056,7 @@ export function createSqlConsole({
     }
     const columns = tab.page?.columns?.length;
     const shape = columns ? ` · ${columns} column${columns === 1 ? "" : "s"}` : "";
-    setResultsSummary(tab.kind === "error" ? tab.meta : `Statement ${tab.summary.statementIndex + 1}${shape}`);
+    setResultsSummary(tab.kind === "error" ? tab.label : `Statement ${tab.summary.statementIndex + 1}${shape}`);
     if (!operationActive() || !showsActivity(activityMonitor, tab)) displayTabInfo(tab);
     else if (activityMonitor?.exportWatch) displayInfo({ ...tab.info, phase: "exporting", serverMs: null, details: "" });
     view.render(tab, comparisonPlan);
@@ -1221,9 +1201,8 @@ export function createSqlConsole({
       // Only the poll consumes a terminal receipt. Stop can also release retained pages.
       busy = true;
       if (receipt.sessionId) void refreshOpenTransactions();
-      const count = receipt.completedStatements ?? receipt.completedStatementIndexes?.length;
       const outcome = [
-        count == null ? null : `${count} statement${count === 1 ? "" : "s"} completed`,
+        ...consoleProgress(receipt),
         receipt.transactionStatus ? `Transaction: ${receipt.transactionStatus}` : null,
         receipt.errorMessage,
       ].filter(Boolean).join(" · ") || receipt.status;
@@ -1236,7 +1215,7 @@ export function createSqlConsole({
       }
       if (receipt.status !== "succeeded") {
         finishElapsed(receipt.status === "cancelled" ? "Elapsed" : "Failed after");
-        showFailureTab(executionFailure(receipt));
+        renderFailure(receipt);
       }
       if (queryDrawer && !queryDrawer.hidden) void refreshLibrary(current.id, runGeneration);
     } catch (error) {
@@ -1354,7 +1333,7 @@ export function createSqlConsole({
       execution = null;
       finishElapsed("Could not start after");
       finishActivity("failed", error.message);
-      showFailureTab({ meta: "Could not start", title: "Query could not start", message: error.message });
+      renderFailure({ status: "not_started", errorCode: error.code, errorMessage: error.message });
       updateControls();
       onError(error);
     }
@@ -1582,15 +1561,33 @@ export function createSqlConsole({
     updateControls();
   }
 
+  function reviewDraft(query, action, discard) {
+    const reviewed = generation;
+    const text = () => query === activeQuery() ? draft.value : query?.sql;
+    const sql = text();
+    if (!sql.trim()) { discard(); return true; }
+    return confirmAction({
+      title: `${action} ${query ? `“${query.name}”` : "this query"}?`,
+      message: "Any unsaved SQL in this draft will be lost.",
+      details: "Saved queries and recent history will stay unchanged.",
+      confirmLabel: `${action} query`, busyLabel: "Discarding…",
+      onConfirm() {
+        if (generation !== reviewed || busy || operationActive() || text() !== sql ||
+            (query && !queries.includes(query)) || (action === "Clear" && query !== activeQuery())) {
+          throw new Error("The draft changed. Review it again before discarding.");
+        }
+        discard();
+      },
+    });
+  }
+
   function clearDraft() {
     if (!draft.value) {
       if (starterHydrationPending) persistQueries();
       return false;
     }
-    draft.value = "";
-    persistDraft();
-    updateControls();
-    return true;
+    if (busy || operationActive()) return null;
+    return reviewDraft(activeQuery(), "Clear", () => setDraft(""));
   }
 
   function setDraft(value) {

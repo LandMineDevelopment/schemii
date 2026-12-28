@@ -366,8 +366,9 @@ export function createInspectorDataController({
       void openRelationPreview(state.inspectorRelation, { page: state.inspectorRows });
     }
   });
-  elements.clearInspectorSql.addEventListener("click", () => {
-    if (!inspectorSqlConsole.clearDraft()) notify("The inspector query is already empty.");
+  elements.clearInspectorSql.addEventListener("click", async () => {
+    if (!elements.inspectorSqlDraft.value) return notify("The inspector query is already empty.");
+    if (await inspectorSqlConsole.clearDraft()) elements.inspectorSqlDraft.focus();
   });
 
   return {
