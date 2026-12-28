@@ -1,6 +1,7 @@
 // One same-origin dispatch for a complete report, preview or inspection.
 // A selector has only the public IDs needed before accepting a live body.
 let enabled = false;
+export function usesOwnerRouting() { return enabled; }
 export function observeRouting(response) {
   if (response.headers?.get?.('X-Schemii-Placement') === '1') enabled = true;
 }
@@ -73,7 +74,8 @@ function selector(path, method, body) {
       if (proposal) return intent('assistant.schemii.execute', id, proposal);
       if (action === 'continue') return intent('assistant.schemii.continue', id);
       if (action === 'messages' && body?.workingSource) {
-        return intent('assistant.schemii.messages', id, body.workingSource.connectionId);
+        const purpose = body.workingSource.review ? 'assistant.schemii.review' : 'assistant.schemii.messages';
+        return intent(purpose, id, body.workingSource.connectionId);
       }
       return;
     }

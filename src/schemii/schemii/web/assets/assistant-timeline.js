@@ -5,6 +5,13 @@ import { element } from "#common/dom.js";
 import { createMessageNode, formatDate } from "#common/ai-presentation.js";
 import { renderAiActivity, updateElapsed } from "#common/ai-activity.js";
 import { nearBottom, placeTurnActivity } from "#common/ai-timeline.js";
+import { usesOwnerRouting } from "#common/placement.js";
+
+export function canBatchProposals(pending) {
+  return pending.length > 1 && pending.every(item => hasProposalDetails(item)
+    && item.details.operation !== "working_apply"
+    && !(usesOwnerRouting() && item.details.operation === "working_catalog"));
+}
 
 export function hasProposalDetails({ actionType, details }) {
   const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -241,7 +248,7 @@ export function createAssistantTimeline({
       section.append(...userMessages.map(messageNode));
       const activitySlot = document.createElement("div"); activitySlot.className = "ai-turn__activity";
       const pending = approval === "executing" ? [] : group.proposals.filter(item => item.status === "pending");
-      if (pending.length > 1 && pending.every(item => hasProposalDetails(item) && item.details.operation !== "working_apply")) {
+      if (canBatchProposals(pending)) {
         const batch = document.createElement("button"); batch.type = "button"; batch.className = "ui-button compact primary";
         batch.dataset.reviewBatch = group.key; batch.textContent = `Review pending batch (${pending.length})`;
         section.append(batch);

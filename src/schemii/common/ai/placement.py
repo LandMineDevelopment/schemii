@@ -28,7 +28,7 @@ def check_delivery(connections, product, owner, scoped, targets):
 
 
 def require_source(
-    connections, actor, product, chat, targets, *, revision=None, decision=None
+    connections, actor, product, chat, targets, *, revision=None, decision=None, operations=()
 ):
     """Check before queueing, consuming an approval, or executing a tool.
 
@@ -55,6 +55,7 @@ def require_source(
             and (revision is None or revision == route[1])
             and (decision is None or route[2:3] == (decision,))
             and Op.AI_READ in plan.requirement.operations
+            and all(op in plan.requirement.operations for op in operations)
             and (plan.binding.actor_id, plan.binding.product) == (actor, product)
         ):
             expected = plan.binding.for_operation(Op.AI_READ, plan.grant_revision, None)

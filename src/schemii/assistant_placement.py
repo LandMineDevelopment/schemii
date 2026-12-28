@@ -30,13 +30,18 @@ def _workspace(cursor, actor, chat, verb, item):
         raise PermissionError
     versions: tuple[str | int, ...] = (chat, row["revision"])
     actions: tuple[Op, ...] = (Op.AI_READ, *CATALOG_OPERATIONS)
-    if verb == "messages" and item:
-        profile = item
+    if verb in {"messages", "review"} and item:
+        if verb == "review":
+            actions = AssistantApproval.operations
+        profile, verb = item, "messages"
     elif verb == "execute" and item:
         cursor.execute(
             """
-            SELECT action,digest,revision,action_type FROM schemii.ai_proposals
-             WHERE id=%s AND chat_id=%s AND owner_id=%s FOR SHARE
+            SELECT p.action,p.digest,p.revision,p.action_type,
+                   s.state->'workingSource'->'review' AS review
+              FROM schemii.ai_proposals p
+              LEFT JOIN schemii.ai_turn_continuations s ON s.turn_id=p.turn_id
+             WHERE p.id=%s AND p.chat_id=%s AND p.owner_id=%s FOR SHARE OF p
         """,
             (item, chat, actor),
         )
@@ -48,7 +53,7 @@ def _workspace(cursor, actor, chat, verb, item):
         payload = _action_payload(proposal["action"])
         if payload.get("operation") not in {"working_catalog", "working_apply"}:
             return None
-        if payload["operation"] == "working_apply":
+        if payload["operation"] == "working_apply" or proposal["review"]:
             actions = AssistantApproval.operations
         profile = payload["args"]["connectionId"]
         versions += (item, proposal["revision"], proposal["digest"])
@@ -56,7 +61,8 @@ def _workspace(cursor, actor, chat, verb, item):
     elif verb == "continue" and item is None:
         cursor.execute(
             """
-            SELECT t.id,s.state->'workingSource'->>'connectionId' AS profile
+            SELECT t.id,s.state->'workingSource'->>'connectionId' AS profile,
+                   s.state->'workingSource'->'review' AS review
               FROM schemii.ai_turns t JOIN schemii.ai_turn_continuations s ON s.turn_id=t.id
              WHERE t.owner_id=%s AND t.chat_id=%s AND t.status='waiting_approval'
              FOR SHARE OF t,s
@@ -66,6 +72,8 @@ def _workspace(cursor, actor, chat, verb, item):
         saved = cursor.fetchone()
         if not saved or not saved["profile"]:
             return None
+        if saved["review"]:
+            actions = AssistantApproval.operations
         profile = saved["profile"]
         versions += (saved["id"],)
     else:

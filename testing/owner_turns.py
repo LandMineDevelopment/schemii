@@ -222,8 +222,6 @@ def checkout_failure(state):
     finish(state, message(state, store.product, "checkout"))
 
 
-
-
 def actor(state):
     from schemii.common.auth.store import AuthStore
 
@@ -238,13 +236,13 @@ def actor(state):
         )
 
 
-def allow(state, ai):
+def allow(state, ai, reviewed=False):
     with state.file_auth.store.transaction(write=True) as tx:
         for grant in tx["roles"]["file_admin"]["connections"]:
-            grant.update(allow_ai=ai)
+            grant.update(allow_ai=ai, allow_ai_write=reviewed)
 
 
-def attachment(state, chat, profile, key=None, alias=None):
+def attachment(state, chat, profile, key=None, alias=None, reviewed=False):
     from functools import partial
     from schemii.common.ai.targets import assistant_session
     from schemii.common.ai.placement import require_source
@@ -265,9 +263,10 @@ def attachment(state, chat, profile, key=None, alias=None):
         return api.place(cursor, ACTOR, operation, locked=locked, session=session)
 
     if key is None:
-        op = api.issue(
-            ACTOR, session, Intent("assistant.schemii.messages", chat, profile)
+        purpose = (
+            "assistant.schemii.review" if reviewed else "assistant.schemii.messages"
         )
+        op = api.issue(ACTOR, session, Intent(purpose, chat, profile))
         handoff = lane.routes.reserve(op, authorized)
         return handoff, lane.routes.resolve(handoff, authorized)
     if alias is None:
@@ -292,10 +291,42 @@ def attachment(state, chat, profile, key=None, alias=None):
                     sources, ACTOR, "schemii", chat, [bound], revision=target.revision
                 )
 
-            read(profile)
+                return bound
+
+            binding = read(profile)
+            if reviewed:
+                preview(sources.for_product("schemii"), profile, session, binding)
             assert refused(ApiProblem, read, alias).code == "ai_source_changed"
     finally:
         assistant_session.reset(token)
+
+
+def preview(access, profile, session, binding):
+    from schemii.common.backends import TargetOperation as Op
+    from schemii.common.backends.design import DefinitionEdit
+    from schemii.schemii.migrations.working_service import AssistantApproval
+
+    with (
+        access.use_operation(
+            ACTOR,
+            profile,
+            Op.MIGRATION_REVIEW,
+            also=AssistantApproval.operations,
+            expected=binding,
+            write_session=session,
+        ) as target,
+        target.adapter.session("main") as db,
+    ):
+        dialect = target.adapter.dialect
+        schema = db.inspect_catalog()
+        edit = DefinitionEdit(
+            kind="table",
+            name="parts",
+            sql="CREATE TABLE parts(id INTEGER PRIMARY KEY, title TEXT NOT NULL, memo TEXT)",
+        )
+        design = dialect.edit_design(dialect.import_design(schema).document, (edit,))
+        plan = db.plan_rebuild(design, source_fingerprint=schema.fingerprint)
+        assert plan.table == "parts" and plan.rows == 2
 
 
 def exercise_attachment(owners, call, caller, remote, chat):
@@ -318,6 +349,10 @@ def exercise_attachment(owners, call, caller, remote, chat):
         new, destination = call(caller, attachment, chat, profile)
         assert destination == stamp.owner
         call(remote, attachment, chat, profile, new, alias)
+        call(remote, allow, True, True)
+        routed, destination = call(caller, attachment, chat, profile, None, None, True)
+        assert destination == stamp.owner
+        call(remote, attachment, chat, profile, routed, alias, True)
         call(remote, detach)
     finally:
         owners.call(nodes, owner_custody.close)

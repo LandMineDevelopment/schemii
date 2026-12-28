@@ -8,6 +8,7 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.backends.errors import ConsoleCancelledError
 from schemii.common.backends.files import WorkingError
 from schemii.common.query_executions.cancellation import check_query_stop
+from schemii.schemii.migrations.working_service import AssistantApproval
 from .repository import stored_action
 from .models import WorkingSource
 from .action_policy import action_modes
@@ -30,6 +31,7 @@ def select_input(service, owner, chat, workspace, attachment):
         chat.id,
         [binding],
         revision=chat.revision,
+        operations=AssistantApproval.operations if attachment and attachment.review else (),
     )
     return binding
 
