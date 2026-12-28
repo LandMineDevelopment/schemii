@@ -1,9 +1,9 @@
 import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button as btn, dangerButton, field, label } from './accounts-controls.js';
-import { paragraph, section } from './admin-components.js';
+import { count, paragraph, section } from './admin-components.js';
 import { POOL, rolesByUser } from './admin-data.js';
-import { directAccess, roleAiScopes } from './admin-access.js';
+import { directAccess, roleAiScopes, wrappingChoice } from './admin-access.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
 import { confirmAction } from './confirmation.js';
@@ -88,14 +88,14 @@ export function databaseWorkspace({
             el('small', {
               text:
                 kind === 'role'
-                  ? `Role · ${subject.user_ids.length} members${
+                  ? `Role · ${count(subject.user_ids.length, 'member')}${
                       subject.connections.length > 1 ? ` · ${subject.connections.length} databases` : ''
                     } · ${
                       subject.user_ids
                         .map(id => userNames.get(id) || 'Unavailable user')
                         .join(', ') || 'No members'
                     }`
-                  : 'Direct user access',
+                  : `Direct user access · ${subject.username}`,
             }),
           ]),
           el('div', {}, [
@@ -138,7 +138,7 @@ export function databaseWorkspace({
           el('div', { className: 'account-actions' }, [
             btn('Create role for this database', () => go(`roles/new/${encodeURIComponent(connection.id)}`), true),
             btn('Assign a role to users', () => assignRole(connection, scopedRoles)),
-            btn('Grant direct user access', () => chooseUser(connection)),
+            btn('Grant direct user access', () => chooseUser(connection, directUsers)),
           ]),
         ],
       ),
@@ -195,31 +195,34 @@ export function databaseWorkspace({
       }
     }
   }
-  function chooseUser(connection) {
+  function chooseUser(connection, directUsers) {
     const d = el('dialog', { className: 'account-dialog admin-small-dialog', attrs: { 'aria-label': 'Choose user' } }, [
       el('h2', { text: 'Choose user' }),
-      paragraph(
-        `${connection.name} will be selected as pending direct database access. Review app and tool permissions, then save the user.`,
-      ),
+      el('p', { text: connection.name }),
     ]);
     const select = el('select', { attrs: { 'aria-label': 'User' } });
     users
       .filter((u) => !u.disabled)
-      .forEach((u) => select.append(el('option', { text: u.display_name || u.username, attrs: { value: u.id } })));
-    d.append(
-      label('User', select),
-      el('div', { className: 'account-actions' }, [
-        btn('Cancel', () => d.close()),
-        btn(
-          'Continue',
-          () => {
-            d.close();
-            go(`users/${encodeURIComponent(select.value)}/${encodeURIComponent(connection.id)}`);
-          },
-          true,
-        ),
-      ]),
-    );
+      .forEach(user => select.append(el('option', {
+        text: user.display_name ? `${user.display_name} (${user.username})` : user.username, attrs: { value: user.id },
+      })));
+    const choice = wrappingChoice('User', select);
+    const guidance = el('p', { attrs: { role: 'status' } });
+    const next = btn('Continue', () => {
+      d.close();
+      go(`users/${encodeURIComponent(select.value)}/${encodeURIComponent(connection.id)}`);
+    }, true);
+    next.disabled = select.disabled = !select.length;
+    select.onchange = () => {
+      guidance.textContent = !select.value ? 'No active users available.'
+        : directUsers.some(user => user.id === select.value)
+          ? 'This user already has direct access. Continue to review the saved grant.'
+          : 'Direct access will be selected. Review app and tool permissions, then save the user.';
+    };
+    choice.sync();
+    select.onchange();
+    d.append(choice.node, guidance,
+      el('div', { className: 'account-actions' }, [btn('Cancel', () => d.close()), next]));
     d.onclose = () => d.remove();
     document.body.append(d);
     d.showModal();
@@ -244,10 +247,11 @@ export function databaseWorkspace({
           }),
         ),
       );
-    const summary = paragraph('');
+    const summary = el('div', { attrs: { role: 'status' } });
     const update = () => {
       const role = roles.find((r) => r.id === select.value);
-      summary.textContent = role ? `All members receive: ${roleSummary(role)}` : 'Create a role for this database first.';
+      if (role) summary.replaceChildren(el('h3', { text: 'All members receive' }), roleSummary(role));
+      else summary.textContent = 'Create a role for this database first.';
     };
     select.onchange = update;
     update();

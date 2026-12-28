@@ -31,6 +31,10 @@ export function grantSummary(grant) {
   return rights.join(' · ');
 }
 
+export function missingProfileLabel(id, sources) {
+  return `${sources ? 'Unavailable profile' : 'Profile status unknown'} · …${id.slice(-8)}`;
+}
+
 export function sourceLabel({ profile, mode, generation }) {
   const type = mode === 'server' ? profile.username : mode === 'read_write' ? 'Working copy'
     : generation ? `Read-only · generation ${generation}` : 'Read-only';
@@ -86,12 +90,14 @@ export function accountPatch(expected, next) {
   return patch;
 }
 
-export function checkSavedGrants(records, id, expected, kind) {
+export function checkSavedSubject(records, id, expected, kind) {
   const record = records.find(item => item.id === id);
-  const saved = kind === 'role' ? record : record?.direct_access;
-  if (!saved || !sameAccess(editableAccess(saved), expected)) {
-    throw new Error('Saved permissions changed. Reopen the record and review access.');
-  }
+  const saved = record && editableSubject(kind, record);
+  // accountPatch always carries expected. Any additional field is a change.
+  const matches = saved && (kind === 'role'
+    ? saved.name === expected.name && sameSet(saved.user_ids, expected.user_ids) && sameAccess(saved, expected)
+    : Object.keys(accountPatch(expected, saved)).length === 1);
+  if (!matches) throw new Error(`The saved ${kind} changed. Reopen the record to review its current details and permissions.`);
 }
 
 const safeNumber = value => Number.isSafeInteger(value) && value > 0;

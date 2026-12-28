@@ -20,7 +20,7 @@ function destination(icon, href, name, description, current) {
   return link;
 }
 
-function accountActions(account, activeProduct) {
+function accountActions(account, activeProduct, beforeSignOut) {
   const user = account.user.display_name || account.user.username;
   const name = activeProduct ? user : "Account";
   const description = activeProduct ? "Account settings" : user;
@@ -38,6 +38,10 @@ function accountActions(account, activeProduct) {
   logout.onclick = async event => {
     // Keep the menu open so a failed sign-out is visible and recoverable.
     event.preventDefault();
+    if (beforeSignOut && !await beforeSignOut()) {
+      logout.closest("details")?.querySelector("summary")?.focus();
+      return;
+    }
     error.textContent = "";
     label.textContent = "Signing out…";
     try {
@@ -52,7 +56,7 @@ function accountActions(account, activeProduct) {
   return group;
 }
 
-async function populate(surface, activeProduct, providedAccount) {
+async function populate(surface, activeProduct, providedAccount, beforeSignOut) {
   let account;
   try {
     account = providedAccount ?? await currentAccount();
@@ -75,10 +79,10 @@ async function populate(surface, activeProduct, providedAccount) {
       surface.append(destination(id, href, name, description, id === activeProduct));
     }
   }
-  surface.append(accountActions(account, activeProduct));
+  surface.append(accountActions(account, activeProduct, beforeSignOut));
 }
 
-export function installProductNavigation(host, { activeProduct = null, account = null } = {}) {
+export function installProductNavigation(host, { activeProduct = null, account = null, beforeSignOut } = {}) {
   if (!(host instanceof HTMLElement)) throw new TypeError("A product navigation host is required");
   if (activeProduct !== null && !PRODUCTS.some(product => product.id === activeProduct)) {
     throw new TypeError(`Unknown active product: ${activeProduct}`);
@@ -99,6 +103,6 @@ export function installProductNavigation(host, { activeProduct = null, account =
   if (previous) installDetailsMenu(previous).destroy();
   host.replaceChildren(menu);
   installDetailsMenu(menu);
-  void populate(surface, activeProduct, account);
+  void populate(surface, activeProduct, account, beforeSignOut);
   return menu;
 }
