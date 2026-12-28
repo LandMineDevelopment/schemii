@@ -117,7 +117,7 @@ class ConnectionService:
         return dict(
             repository=self._repository, backends=self.backends, grants=self._grants,
             authority=lambda: self._auth, require_admin=self._require_admin,
-            lock_for=lambda owner, key: self._lock_for(owner, key).lock, require_unused=self._require_unused,
+            lock_for=self._lock_for, require_unused=self._require_unused,
         )
 
     def managed_files(self, backend: str) -> ManagedFileService:

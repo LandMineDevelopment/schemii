@@ -39,6 +39,19 @@ export function formatConsoleActivitySummary(activity, execution = null, running
   ].filter(Boolean).join(" · ");
 }
 
+export function executionFailure({ status, errorCode, errorStatementIndex, errorMessage }) {
+  const prefix = Number.isInteger(errorStatementIndex) ? `Statement ${errorStatementIndex + 1}. ` : "";
+  const message = prefix + (errorMessage || "The query did not produce a retained result.");
+  if (status === "cancelled") return { cancelled: true, meta: "Cancelled", mark: "CANCELLED", title: "Execution cancelled", message };
+  if (status === "uncertain" || status === "partial_committed") {
+    return { meta: "Review outcome", mark: "CHECK TRANSACTION", title: "Verify the outcome before retrying", message };
+  }
+  if (errorCode === "postgres_connection_capacity_reached" || errorCode === "metadata_capacity_exceeded") {
+    return { meta: "At capacity", mark: "CAPACITY", title: "Schemii is busy", message };
+  }
+  return { meta: "Query failed", mark: "QUERY ERROR", title: "Query failed", message };
+}
+
 function newConsoleId() {
   const bytes = new Uint8Array(16);
   globalThis.crypto.getRandomValues(bytes);
@@ -1077,19 +1090,6 @@ export function createSqlConsole({
     renderResults();
   }
 
-  function renderFailure({ status, errorStatementIndex, errorMessage }) {
-    const cancelled = status === "cancelled";
-    const uncertain = status === "uncertain" || status === "partial_committed";
-    const statement = Number.isInteger(errorStatementIndex) ? `Statement ${errorStatementIndex + 1}. ` : "";
-    showFailureTab({
-      cancelled,
-      meta: cancelled ? "Cancelled" : uncertain ? "Review outcome" : "Query failed",
-      mark: cancelled ? "CANCELLED" : uncertain ? "CHECK TRANSACTION" : "QUERY ERROR",
-      title: cancelled ? "Execution cancelled" : uncertain ? "Verify the outcome before retrying" : "PostgreSQL rejected the query",
-      message: `${statement}${errorMessage || "The query did not produce a retained result."}`,
-    });
-  }
-
   function displayResult(tab) {
     const columns = tab.page?.columns?.length;
     const shape = columns ? ` · ${columns} column${columns === 1 ? "" : "s"}` : "";
@@ -1253,7 +1253,7 @@ export function createSqlConsole({
       }
       if (receipt.status !== "succeeded") {
         finishElapsed(receipt.status === "cancelled" ? "Cancelled after" : "Failed after");
-        renderFailure(receipt);
+        showFailureTab(executionFailure(receipt));
       }
       if (queryDrawer && !queryDrawer.hidden) void refreshLibrary(current.id, runGeneration);
     } catch (error) {
