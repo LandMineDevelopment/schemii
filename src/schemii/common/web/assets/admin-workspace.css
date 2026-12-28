@@ -187,6 +187,8 @@
 @media (max-width: 980px) {
   .admin-workspace { display: block; padding: 0 20px 24px; }
   .admin-sidebar { z-index: 3; top: 0; margin: 0 -20px 22px; padding: 8px 20px; background: var(--canvas); border-bottom: 1px solid var(--line); }
+  /* In narrow editors reserve the fixed edge for the save bar. */
+  .admin-workspace:has(.admin-detail-form) .admin-sidebar { position: static; }
   .admin-sidebar h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .admin-nav { display: flex; justify-content: space-between; }
   .admin-nav a { flex: 1; gap: 8px; justify-content: center; font-size: 13px; padding-inline: 6px; }

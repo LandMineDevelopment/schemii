@@ -221,6 +221,9 @@ test('role writes share prerequisites and new access warnings', async t => {
   await expect(hint).toContainText('Update existing rows');
   await expect(hint).toContainText('Insert rows');
   await expect(page.locator('.admin-savebar')).toContainText('Auditors');
+  await edit.evaluate(input => input.scrollIntoView({ block: 'center' }));
+  const nav = await page.locator('.admin-sidebar').boundingBox();
+  assert.ok(nav.y + nav.height <= 0, 'only the save actions should stay pinned over a phone editor');
   await checkbox(/^Schemii —/).uncheck();
   await button('Save role').click();
   await expect(page.locator('.account-error')).toContainText('require both Schemii and App tools');
