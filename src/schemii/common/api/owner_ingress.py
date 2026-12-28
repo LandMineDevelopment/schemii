@@ -124,6 +124,9 @@ class Ingress:
             raise MetadataStorageUnavailableError("Lost operation owner")
         # Only the exact receiver gets a readable Request. Product admission and
         # write/outcome guards still apply before touching or committing a target.
+        # Set only after the exact owner, ticket, actor and reservation pass.
+        if result.selection.lane is not None:
+            request.scope["schemii.retained"] = True
         response = await self.dispatch(request, result)
         if 300 <= response.status_code < 400:
             raise ApiProblem(503, "owner_unavailable", "Check the operation status.")

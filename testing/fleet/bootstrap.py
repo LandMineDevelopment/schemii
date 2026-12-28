@@ -42,7 +42,7 @@ def install_privileges(db):
         "GRANT USAGE ON SCHEMA {0} TO {1}",
         "GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA {0} TO {1}",
         "GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA {0} TO {1}",
-        "REVOKE INSERT,UPDATE,DELETE ON metadata.schema_migrations,metadata.deployment FROM {1}",
+        "REVOKE INSERT,UPDATE,DELETE ON metadata.schema_migrations,metadata.deployment,metadata.deployment_changes,metadata.unconfirmed_members FROM {1}",
         # Membership must be able to pin the singleton with SELECT FOR SHARE.
         "GRANT UPDATE(singleton) ON metadata.deployment TO {1}",
         "REVOKE INSERT,UPDATE,DELETE ON metadata.permit_policy FROM {1}",

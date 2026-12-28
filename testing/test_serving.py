@@ -105,7 +105,7 @@ class ServingTest(IsolatedAsyncioTestCase):
             session = factory.return_value.return_value
             session.execute.return_value.fetchone.side_effect = [
                 {"admitted": True},
-                {"installed": False},
+                {"installed": False, "login": "metadata_login"},
                 {"owned": True},
                 {"owned": False},
             ]

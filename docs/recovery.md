@@ -114,3 +114,47 @@ All stack services use rotating logs: `SCHEMII_LOG_MAX_SIZE` defaults to `10m`,
 `SCHEMII_LOG_MAX_FILES` to `3` per container. Apply changes with `./start.sh`.
 Watch disk space separately: database volumes and backup retention are not
 bounded by container memory or log limits.
+
+## Cluster withdrawal and upgrade recovery
+
+Use trusted launch control and the reserved direct migration login. Keep this
+credential off application servers. Back up metadata and each managed store,
+record the expected deployment, serving profile, epoch, package history, policy
+and key versions, then verify that the destination supports the pinned API,
+adapter, asset, control and Pi protocols. A compatible rolling replacement
+keeps the same epoch and old assets until the last dependent user has drained.
+
+For each replacement, first remove the exact member from new ingress selection.
+Retain its private callback route, withdraw its current incarnation, wait for
+drain acknowledgement and finish or explicitly stop existing work. Confirm
+the old process exited and storage custody detached before reusing its
+address. A live cursor remains attached to its original process. If an owner
+disappears, keep its admission charges and record independently verified
+termination against that incarnation. Neither a missed heartbeat nor a new
+process at the old address proves termination.
+
+For incompatible builds or a profile change, use one recorded transition.
+
+1. Withdraw ordinary ingress and stop a serving singleton before acquiring
+   the migration session. Begin the change against the recorded source epoch.
+   The durable draining gate blocks new joins and claims. Retire every member,
+   settle all work, preserve uncertain outcomes and verify actual process
+   termination. Return to single only on an identical release with all required
+   stores available there. Keep policy and credential-key versions unchanged.
+2. Apply using the change ID and the verified shutdown record. The controller
+   holds the serving lock through migration commits. Successful verification
+   publishes the destination at the next epoch. Supply the new epoch and
+   release configuration even when returning to one server. Rejoining an
+   older epoch or changing a node count cannot switch profiles.
+3. After interruption inspect the durable deployment and change receipt.
+   An applied receipt plus the matching open epoch means success. A draining
+   change may be abandoned before migration, leaving withdrawn owners retired
+   or still draining. An upgrading gate stays closed. Correct the diagnosed
+   failure, then explicitly resume the same request with the same release and
+   shutdown proof. If that is unsafe, restore a verified compatible snapshot
+   under full maintenance. Never clear the gate or delete a claim by hand.
+
+Use `./start.sh --test-adapters --owners 3 --upgrades` for the disposable
+metadata barrier. The isolated HTTPS rehearsal
+`./start.sh --name resize-check --port auto --rehearse 4 1 2 --resize`
+checks live withdrawal, replacement and capacity changes.

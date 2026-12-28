@@ -33,11 +33,9 @@ from schemii.common.tasks import join
 from schemii.rehearsal_ingress import serve
 from schemii.schemii.working_claims import require_clear
 from schemii.services import ApplicationServices, build_metadata
+from schemii.upgrades import REQUIRED_LANES
 
 _MANIFEST = "/run/schemii/fleet.json"
-_POLICIES = frozenset(
-    {"target", "monitor", "retained", "report", "report-export", "bulk", "ai-turn"}
-)
 
 
 class Edition(BaseModel):
@@ -209,9 +207,9 @@ def _preflight(metadata: MetadataRepositories) -> None:
     with metadata.lanes.ordinary() as db, db.cursor() as cursor:
         cursor.execute(
             "SELECT lane FROM metadata.permit_policy WHERE lane=ANY(%s)",
-            (list(_POLICIES),),
+            (list(REQUIRED_LANES),),
         )
-        if {row["lane"] for row in cursor.fetchall()} != _POLICIES:
+        if {row["lane"] for row in cursor.fetchall()} != REQUIRED_LANES:
             raise RuntimeError("Missing shared capacity policy")
         cursor.execute("SELECT 1 FROM metadata.auth_accounts LIMIT 1")
         if not cursor.fetchone():

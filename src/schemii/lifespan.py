@@ -23,14 +23,19 @@ class ServingMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             state = scope["app"].state
+            metadata = getattr(getattr(state, "services", None), "metadata", None)
+            member = getattr(metadata, "member", None)
+            continuing = scope.get("schemii.retained") or (
+                scope["method"] in ("GET", "DELETE")
+                and scope["path"].startswith("/api/v1/common/query-controls/")
+            )
             if (
                 not getattr(state, "accepting", False)
-                or not state.services.metadata.serving.live
+                or not metadata
+                or not metadata.serving.live
+                or (member and not member.accepting and not continuing)
             ):
                 if scope["path"] == "/api/v1/readiness":
-                    metadata = getattr(
-                        getattr(state, "services", None), "metadata", None
-                    )
                     status = ReadinessResponse(
                         ready=False,
                         reason=(
@@ -67,6 +72,11 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
         state.snapshot_reads.close,
     ):
         cleanup.push_async_callback(asyncio.to_thread, close)
+
+    def withdraw():
+        state.migration_worker.stop_claiming()
+        state.bulk_jobs.stop_admission()
+
     try:
 
         def recover():
@@ -99,13 +109,16 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
             raise RuntimeError("Lost ownership during startup")
         await cleanup.enter_async_context(maintain(application))
         cleanup.push_async_callback(state.report_admission.close)
+        if metadata.member:
+            metadata.member.on_withdraw = withdraw
+            if not metadata.member.accepting:
+                raise RuntimeError("App withdrawn during startup")
         state.bulk_jobs.start()
         state.accepting = True
         yield
     finally:
         state.accepting = False
-        state.migration_worker.stop_claiming()
-        state.bulk_jobs.stop_admission()
+        withdraw()
         cleanup.push_async_callback(asyncio.to_thread, state.bulk_jobs.close)
         # First withdraw routing and new claims. Remaining callbacks still own
         # their leases, permits and open metadata until all native work joins.

@@ -26,6 +26,7 @@ class MemberLease:
         self.identity = identity
         self.ref: MemberRef | None = None
         self.lost = asyncio.Event()
+        self.on_withdraw: Callable[[], None] | None = None
         self._stop = asyncio.Event()
         self._lock = asyncio.Lock()
         self._state = "new"
@@ -77,7 +78,7 @@ class MemberLease:
         self._alarm = self._loop.call_at(self._deadline, self._lose)
 
     async def _change(
-        self, action: Callable[[MemberRef], None], state: str | None = None
+        self, action: Callable[[MemberRef], str | None], state: str | None = None
     ) -> None:
         async with self._lock:
             if not self.live or self.ref is None:
@@ -85,11 +86,24 @@ class MemberLease:
                 raise MembershipLost("Member no longer admitted")
             started = asyncio.get_running_loop().time()
             try:
-                await join(asyncio.create_task(asyncio.to_thread(action, self.ref)))
+                observed = await join(
+                    asyncio.create_task(asyncio.to_thread(action, self.ref))
+                )
                 if not self.live:
                     raise MembershipLost("Lost membership during transition")
                 self._arm(started)
-                if state:
+                if observed == "draining" and self._state == "ready":
+                    self._state = "draining"
+                    if self.on_withdraw:
+                        self.on_withdraw()
+                    await join(
+                        asyncio.create_task(
+                            asyncio.to_thread(
+                                self.membership.acknowledge_drain, self.ref
+                            )
+                        )
+                    )
+                elif state:
                     self._state = state
             except BaseException:
                 self._lose()
@@ -108,7 +122,7 @@ class MemberLease:
         while not self._stop.is_set():
             try:
                 await asyncio.wait_for(
-                    self._stop.wait(), uniform(0.2, 0.33) * LEASE_SECONDS
+                    self._stop.wait(), uniform(0.2, 0.30) * LEASE_SECONDS
                 )
             except asyncio.TimeoutError:
                 await self._change(self.membership.renew)

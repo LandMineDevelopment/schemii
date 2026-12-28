@@ -1,6 +1,7 @@
 """The asynchronous owner must fail closed even with a blocked metadata driver."""
 
 import asyncio
+from dataclasses import replace
 from threading import Event
 from unittest import IsolatedAsyncioTestCase, main
 from unittest.mock import Mock, patch
@@ -8,11 +9,13 @@ from uuid import uuid4
 
 from schemii.common.metadata import member_lease
 from schemii.common.metadata.membership import (
+    ClusterContract,
     MemberIdentity,
     MemberRef,
     Membership,
     MembershipLost,
 )
+from schemii.upgrades import Change, UpgradeHold
 
 
 class LeaseTests(IsolatedAsyncioTestCase):
@@ -22,6 +25,48 @@ class LeaseTests(IsolatedAsyncioTestCase):
         self.ledger = Mock(spec=Membership)
         self.ledger.join.return_value = self.ref
         self.lease = member_lease.MemberLease(self.ledger, self.identity)
+
+    def test_reversal_keeps_build_and_deployment(self):
+        current = ClusterContract(uuid4(), 4, 1, "a" * 64, "policy", "key")
+        change = Change(
+            uuid4(), "cluster", "single", current, replace(current, epoch=5)
+        )
+        for invalid in (
+            dict(deployment_id=uuid4()),
+            dict(epoch=4),
+            dict(epoch=6),
+            dict(protocol=2),
+            dict(schema_digest="b" * 64),
+            dict(policy_version="next"),
+            dict(key_version="old"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(UpgradeHold):
+                replace(change, after=replace(change.after, **invalid))
+
+    async def test_observes_operator_drain_before_confirmation(self):
+        loop = asyncio.get_running_loop()
+        drained = asyncio.Event()
+        events = []
+        self.ledger.renew.return_value = "draining"
+
+        def confirm(ref):
+            events.append(("confirmed", ref))
+            loop.call_soon_threadsafe(drained.set)
+
+        self.ledger.acknowledge_drain.side_effect = confirm
+        with patch.object(member_lease, "uniform", return_value=0.001):
+            async with self.lease.admit() as owner:
+                owner.on_withdraw = lambda: events.append(
+                    ("withdrawn", owner.accepting)
+                )
+                await owner.activate()
+                await asyncio.wait_for(drained.wait(), 1)
+                self.assertTrue(owner.live)
+                with self.assertRaises(MembershipLost):
+                    owner.guard(None)
+                owner.guard(None, existing=True)
+        self.assertEqual(events, [("withdrawn", False), ("confirmed", self.ref)])
+        self.ledger.retire.assert_called_once_with(self.ref)
 
     async def test_drain_retains_only_existing_controls(self):
         async with self.lease.admit() as owner:

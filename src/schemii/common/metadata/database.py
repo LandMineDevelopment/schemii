@@ -576,14 +576,7 @@ class MetadataMigrator:
                         """
                     )
                     connection.commit()
-                    cursor.execute(
-                        """
-                        SELECT version, name, checksum
-                        FROM metadata.schema_migrations
-                        ORDER BY version
-                        """
-                    )
-                    for migration in self._pending_migrations(cursor.fetchall()):
+                    for migration in self.pending(connection):
                         cursor.execute(migration.sql)
                         cursor.execute(
                             """
@@ -613,8 +606,11 @@ class MetadataMigrator:
             raise MetadataMigrationError("metadata migration failed") from error
         return len(self._migrations)
 
-    def _pending_migrations(self, rows: list[dict[str, Any]]) -> tuple[Migration, ...]:
+    def pending(self, connection: Any) -> tuple[Migration, ...]:
         """Validate the entire locked prefix before returning any SQL to run."""
+        rows = connection.execute(
+            "SELECT version, name, checksum FROM metadata.schema_migrations ORDER BY version"
+        ).fetchall()
         plan = self._migrations
         if len(rows) > len(plan):
             raise MetadataMigrationError(

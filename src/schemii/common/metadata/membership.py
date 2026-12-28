@@ -54,12 +54,32 @@ class ClusterContract:
 
 
 @dataclass(frozen=True)
+class BuildProtocols:
+    """Versions this build implements, independent of its release label.
+
+    The deployment pins a single overlapping protocol suite. Rolling updates
+    must retain the pinned behavior and assets until every old owner retires.
+    """
+
+    api: tuple[int, ...] = (1,)
+    adapters: tuple[int, ...] = (1,)
+    assets: tuple[int, ...] = (1,)
+    controls: tuple[int, ...] = (1,)
+    pi: tuple[int, ...] = (1,)
+
+    def require(self, suite: int) -> None:
+        if any(suite not in values for values in vars(self).values()):
+            raise MembershipLost("Build does not implement the deployment suite")
+
+
+@dataclass(frozen=True)
 class MemberIdentity:
     """Authenticated service and route supplied by discovery, never an HTTP header."""
 
     service_id: UUID
     route_id: UUID
     roles: tuple[str, ...]
+    protocols: BuildProtocols = BuildProtocols()
 
     def __post_init__(self) -> None:
         if (
@@ -97,17 +117,18 @@ class Membership:
         self._lifecycle = lifecycle or connections
         self.contract = contract
 
-    def _gate(self, cursor: Any) -> None:
+    def _gate(self, cursor: Any, *, existing: bool = False) -> None:
         c = self.contract
         cursor.execute(
             """
             SELECT 1 FROM metadata.deployment
-             WHERE profile = 'cluster' AND phase = 'open'
+             WHERE profile = 'cluster' AND (phase = 'open' OR (%s AND phase = 'draining'))
                AND deployment_id = %s AND epoch = %s AND protocol = %s
                AND schema_digest = %s AND policy_version = %s AND key_version = %s
              FOR SHARE
             """,
             (
+                existing,
                 c.deployment_id,
                 c.epoch,
                 c.protocol,
@@ -121,6 +142,7 @@ class Membership:
 
     def join(self, identity: MemberIdentity) -> MemberRef:
         c = self.contract
+        identity.protocols.require(c.protocol)
         ref = MemberRef(c.deployment_id, c.epoch, identity.route_id, uuid4())
         with self._lifecycle() as db, db.cursor() as cursor:
             cursor.execute(
@@ -167,10 +189,10 @@ class Membership:
 
     def _change(
         self, ref: MemberRef, states: tuple[str, ...], target: str | None
-    ) -> None:
+    ) -> str:
         self._check_ref(ref)
         with self._lifecycle() as db, db.cursor() as cursor:
-            self._gate(cursor)
+            self._gate(cursor, existing=target != "ready")
             # Check database time *after* we hold the row. A waiter must not
             # revive a lease that expired while another transaction held it.
             cursor.execute(
@@ -189,25 +211,41 @@ class Membership:
                 UPDATE metadata.app_members
                    SET state = COALESCE(%s, state),
                        drain_started_at = CASE WHEN %s = 'draining'
-                           THEN statement_timestamp() ELSE drain_started_at END,
+                           THEN COALESCE(drain_started_at,statement_timestamp()) ELSE drain_started_at END,
                        retired_at = CASE WHEN %s = 'retired'
                            THEN statement_timestamp() ELSE retired_at END,
                        expires_at = clock_timestamp() + make_interval(secs => %s)
                  WHERE route_id = %s AND expires_at > clock_timestamp()
+                 RETURNING state
                 """,
                 (target, target, target, LEASE_SECONDS, ref.route_id),
             )
-            if cursor.rowcount != 1:
+            row = cursor.fetchone()
+            if row is None:
                 raise MembershipLost("Member lease expired")
+            return row["state"]
 
     def activate(self, ref: MemberRef) -> None:
         self._change(ref, ("joining",), "ready")
 
-    def renew(self, ref: MemberRef) -> None:
-        self._change(ref, ("joining", "ready", "draining"), None)
+    def renew(self, ref: MemberRef) -> str:
+        return self._change(ref, ("joining", "ready", "draining"), None)
 
     def drain(self, ref: MemberRef) -> None:
-        self._change(ref, ("ready",), "draining")
+        self._change(ref, ("ready", "draining"), "draining")
+
+    def acknowledge_drain(self, ref: MemberRef) -> None:
+        with self._lifecycle() as db, db.cursor() as cursor:
+            self.guard(cursor, ref, existing=True)
+            cursor.execute(
+                """
+                UPDATE metadata.app_members SET drain_observed_at=clock_timestamp()
+                 WHERE incarnation=%s AND state='draining' AND expires_at>clock_timestamp()
+                """,
+                (ref.incarnation,),
+            )
+            if cursor.rowcount != 1:
+                raise MembershipLost("Drain no longer belongs to this member")
 
     def retire(self, ref: MemberRef) -> None:
         self._change(ref, ("joining", "draining"), "retired")
@@ -226,7 +264,7 @@ class Membership:
         the actor, grants, binding and operation generation under its own locks.
         """
         self._check_ref(ref)
-        self._gate(cursor)
+        self._gate(cursor, existing=existing)
         if not transaction_active(cursor):
             raise MembershipLost("A fenced action requires a transaction")
         cursor.execute(
