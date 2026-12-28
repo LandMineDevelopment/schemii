@@ -1,5 +1,6 @@
 import { element, replace } from "#common/dom.js";
 import { GraphViewport } from "#common/graph-viewport.js";
+import { createRelationshipRouter } from "./relationship-path.js";
 import { catalogTableId } from "./workspace-state.js";
 
 const CARD_WIDTH = 302;
@@ -204,6 +205,12 @@ export class CatalogCanvas {
     cancelFrame = frame => window.cancelAnimationFrame(frame),
   }) {
     this.canvas = canvas;
+    const legend = canvas.parentElement?.querySelector(".table-legend");
+    if (legend) replace(legend, ...[
+      ["primary", "Primary key"], ["foreign", "Foreign key"],
+      ["unique", "Single-column unique key"], ["composite-unique", "Composite unique key"],
+      ["composite-foreign", "Composite foreign key"],
+    ].map(([kind, label]) => element("span", {}, [badgeSymbol({ kind, label }), label])));
     this.stage = stage;
     this.layer = layer;
     this.lines = lines;
@@ -240,7 +247,7 @@ export class CatalogCanvas {
       zoomOutput,
       initialView: { x: 75, y: 70, zoom: 1 },
       canStartPan: event => !event.target?.closest?.(
-        ".table-card, .catalog-state, .conflict-banner, .relationship-authoring-banner",
+        ".table-card, .catalog-state",
       ),
       scheduleFrame,
       cancelFrame,
@@ -309,7 +316,7 @@ export class CatalogCanvas {
   setPositions(serverPositions = []) {
     if (!this.catalog) return;
     const saved = new Map(serverPositions.map(position => [position.name, { x: position.x, y: position.y }]));
-    const changed = new Set();
+    let changed = false;
     for (const table of this.catalog.tables) {
       const position = saved.get(table.name);
       if (!position) continue;
@@ -317,14 +324,14 @@ export class CatalogCanvas {
       const previous = this.positions.get(tableId);
       if (previous?.x === position.x && previous.y === position.y) continue;
       this.positions.set(tableId, position);
-      for (const edge of this.relationshipsByTable.get(table.name) || []) changed.add(edge);
+      changed = true;
       const card = this.cards.get(tableId);
       if (card) {
         card.style.left = `${position.x}px`;
         card.style.top = `${position.y}px`;
       }
     }
-    if (changed.size) this.drawRelationships(null, { edges: changed });
+    if (changed) this.drawRelationships({ geometryOnly: true });
   }
 
   keysFor(table) {
@@ -627,7 +634,7 @@ export class CatalogCanvas {
     this.diagramRelationships = [...visible];
     this.relationshipsByTable = indexRelationships(visible);
     // Selection already toggled existing highlights. Only new lines need routing.
-    if (draw) this.drawRelationships(null, { selectionOnly: true });
+    if (draw) this.drawRelationships({ selectionOnly: true });
   }
 
   // Keyboard navigation must pan the stage, never the clipped host. Only read
@@ -690,10 +697,12 @@ export class CatalogCanvas {
         y: clamp(candidate.y, -MAX_COORDINATE, MAX_COORDINATE),
       }),
       onStart: () => this.select(tableId),
-      onFrame: () => this.drawRelationships(table.name),
-      onCancel: () => this.drawRelationships(table.name),
+      onFrame: () => this.drawRelationships({ dragging: table.name }),
+      onCancel: () => this.drawRelationships({ dragging: table.name }),
       onCommit: next => {
         this.positions.set(tableId, next);
+        // A moved card can block an unrelated link. Keep drag frames incremental.
+        this.drawRelationships({ geometryOnly: true });
         this.onPositionsChanged();
       },
     });
@@ -746,7 +755,7 @@ export class CatalogCanvas {
     const card = this.cards.get(tableId);
     card.style.left = `${next.x}px`;
     card.style.top = `${next.y}px`;
-    this.drawRelationships(name);
+    this.drawRelationships({ geometryOnly: true });
     this.onPositionsChanged();
   }
 
@@ -774,16 +783,17 @@ export class CatalogCanvas {
     return tableId ? this.viewport.dragPosition(tableId) || this.positions.get(tableId) : null;
   }
 
-  drawRelationships(changedTable = null, { edges = null, selectionOnly = false } = {}) {
+  drawRelationships({ dragging = null, geometryOnly = false, selectionOnly = false } = {}) {
     if (!this.catalog) {
       replace(this.lines);
       this.relationshipElements.clear();
       return;
     }
-    const relationships = edges || (changedTable
-      ? (this.relationshipsByTable.get(changedTable) || [])
-      : this.diagramRelationships);
-    const activeKeys = changedTable || edges ? null : new Set();
+    const relationships = dragging ? this.relationshipsByTable.get(dragging) || [] : this.diagramRelationships;
+    const activeKeys = dragging || geometryOnly ? null : new Set();
+    const route = createRelationshipRouter(this.measuredCardWidth, () => this.catalog.tables.map(table => ({
+      ...this.positionFor(catalogTableId(table)), height: cardHeight(table),
+    })));
     for (const relationship of relationships) {
       const key = relationshipKey(relationship);
       activeKeys?.add(key);
@@ -798,32 +808,16 @@ export class CatalogCanvas {
       }
       const sourceIndex = this.columnIndexes.get(relationship.sourceTable)?.get(relationship.sourceColumns[0]) ?? 0;
       const targetIndex = this.columnIndexes.get(relationship.targetTable)?.get(relationship.targetColumns[0]) ?? 0;
-      // Stacked tables and self references need a route outside the cards.
-      const stacked = Math.abs(source.x - target.x) < this.measuredCardWidth;
-      const direction = stacked || source.x < target.x ? 1 : -1;
-      const x1 = source.x + (direction === 1 ? this.measuredCardWidth : 0);
-      const x2 = target.x + (stacked || direction === -1 ? this.measuredCardWidth : 0);
       const y1 = source.y + 1 + HEADER_HEIGHT + (sourceIndex + .5) * COLUMN_HEIGHT;
       const y2 = target.y + 1 + HEADER_HEIGHT + (targetIndex + .5) * COLUMN_HEIGHT;
-      const bend = Math.max(20, Math.abs(x2 - x1) * .48);
-      const outside = Math.max(x1, x2) + 46;
-      const c1 = stacked ? outside : x1 + bend * direction;
-      const c2 = stacked ? outside : x2 - bend * direction;
-      const loop = stacked && y1 === y2 ? 32 : 0;
-      const data = `M ${x1} ${y1} C ${c1} ${y1 - loop}, ${c2} ${y2 + loop}, ${x2} ${y2}`;
+      const { x1, x2, data } = route(source.x, y1, target.x, y2);
       let entry = this.relationshipElements.get(key);
       if (!entry) {
-        const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
-        const shadow = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        shadow.setAttribute("class", "relationship-shadow");
-        const line = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        line.setAttribute("class", "relationship-line");
-        const sourceEnd = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-        sourceEnd.setAttribute("class", "relationship-end");
-        sourceEnd.setAttribute("r", "4");
-        const targetEnd = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-        targetEnd.setAttribute("class", "relationship-end target");
-        targetEnd.setAttribute("r", "4");
+        const group = svgElement("g");
+        const shadow = svgElement("path", { class: "relationship-shadow" });
+        const line = svgElement("path", { class: "relationship-line" });
+        const sourceEnd = svgElement("circle", { class: "relationship-end", r: 4 });
+        const targetEnd = svgElement("circle", { class: "relationship-end target", r: 4 });
         group.append(shadow, line, sourceEnd, targetEnd);
         this.lines.append(group);
         entry = { group, shadow, line, sourceEnd, targetEnd };
