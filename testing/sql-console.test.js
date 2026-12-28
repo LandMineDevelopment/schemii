@@ -52,6 +52,7 @@ function install(t, name, value) {
 function controls(t) {
   const body = new Control();
   install(t, "Node", Control);
+  install(t, "ResizeObserver", class { observe() {} });
   install(t, "document", {
     body, createElement: tag => Object.assign(new Control(), { tag, content: { firstElementChild: new Control() } }),
     createTextNode: text => Object.assign(new Control(), { textContent: text }),
