@@ -3,90 +3,11 @@ import { test } from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
 
 import { ApiError } from "#common/http.js";
-import { createSqlConsole } from "../src/schemii/schemii/web/assets/sql-console.js";
+import { Control, controls, install, library } from "./console-fixture.js";
 import { createResultPreferences } from "../src/schemii/schemii/web/assets/console-preferences.js";
 import { copyDirection } from "../src/schemii/schemii/web/assets/sql-statements.js";
 import { openConsoleTransactions } from "../src/schemii/schemii/web/assets/console-transactions.js";
 import { openConsoleCopy } from "../src/schemii/schemii/web/assets/console-copy.js";
-
-// Exercise the actual click, input, submit and stream handlers without an app instance.
-class Control extends EventTarget {
-  children = [];
-  style = {};
-  dataset = {};
-  classList = { add() {}, toggle() {} };
-  value = "";
-  textContent = "";
-  append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = nodes; }
-  prepend(...nodes) { this.children.unshift(...nodes); }
-  before(node) { this.previous = node; }
-  closest() { return null; }
-  contains(node) { return !!this.find(child => child === node); }
-  querySelectorAll() { return []; }
-  remove() { this.isConnected = false; }
-  focus() { document.activeElement = this; }
-  select() {}
-  setSelectionRange() {}
-  showModal() { this.open = true; }
-  close() { this.open = false; this.emit("close"); }
-  reportValidity() { return true; }
-  setAttribute(key, value) { this[key] = value; }
-  removeAttribute(key) { delete this[key]; }
-  emit(name) { this.dispatchEvent(new Event(name, { cancelable: true })); }
-  find(predicate) {
-    if (predicate(this)) return this;
-    for (const child of this.children) {
-      const match = child?.find?.(predicate);
-      if (match) return match;
-    }
-  }
-}
-
-function install(t, name, value) {
-  const original = Object.getOwnPropertyDescriptor(globalThis, name);
-  Object.defineProperty(globalThis, name, { configurable: true, value });
-  t.after(() => original ? Object.defineProperty(globalThis, name, original) : delete globalThis[name]);
-}
-
-function controls(t) {
-  const body = new Control();
-  install(t, "Node", Control);
-  install(t, "ResizeObserver", class { observe() {} });
-  install(t, "document", {
-    body, createElement: tag => Object.assign(new Control(), { tag, content: { firstElementChild: new Control() } }),
-    createTextNode: text => Object.assign(new Control(), { textContent: text }),
-    createDocumentFragment: () => new Control(),
-  });
-  install(t, "requestAnimationFrame", callback => callback());
-  return body;
-}
-
-function library(t, api, optionsOverride = {}) {
-  const body = controls(t);
-  const bulk = new Control();
-  document.getElementById = id => id === "bulk-jobs-tool" ? bulk : null;
-  install(t, "addEventListener", () => {});
-  const workspace = { id: "work", database: "example", namespace: "main", connectionId: "db" };
-  const saved = { id: "copy", name: "Draft only", sql: "SELECT 1", revision: 7 };
-  const filter = new Control(), nameError = new Control(), notices = [];
-  const options = {
-    api: { listConsoleSavedQueries: async () => [saved], listConsoleHistory: async () => [], ...api },
-    getWorkspace: () => workspace, showToast: message => notices.push(message), onError: assert.fail,
-    draft: new Control(), runButton: new Control(), cancelButton: new Control(),
-    editorStatus: new Control(), results: new Control(), queryTabs: new Control(),
-    queryDrawer: new Control(), queryDrawerClose: new Control(), queryDrawerToggle: new Control(),
-    savedQueries: new Control(), queryHistory: new Control(), saveQueryButton: new Control(),
-    saveDialog: new Control(), saveForm: new Control(), saveName: new Control(), ...optionsOverride,
-  };
-  options.queryDrawer.querySelector = () => filter;
-  options.saveForm.querySelector = () => nameError;
-  const editor = createSqlConsole(options);
-  editor.syncWorkspace(workspace);
-  editor.setDraft(saved.sql);
-  const remove = () => options.savedQueries.find(node => node.dataset.uiIcon === "delete");
-  return { ...options, bulk, nameError, notices, workspace, editor, remove, modal: () => body.children.at(-1) };
-}
 
 test("saved query review names the copy, allows cancellation and keeps the trigger behind the modal until deletion", async t => {
   const calls = [];
