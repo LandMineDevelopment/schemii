@@ -245,7 +245,11 @@ export function createConsoleSession({
         transaction = null;
         if (rawSessionId(id) === reviewed?.id) storeRawSessionId(id, null);
         isWrite = false;
-        if (detach) showToast("Tab detached. Check the previous transaction outcome before repeating any work.");
+        if (detach) {
+          // The unreachable session still owns its original console reservation.
+          runner.identify(id, { renew: true });
+          showToast("Tab detached. Check the previous transaction outcome before repeating any work.");
+        }
         void refreshBadge();
       });
     };

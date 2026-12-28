@@ -268,11 +268,16 @@ test("teardown dismisses an open library review and disables its stale confirmat
 
 for (const lost of [false, true]) test(`saved raw session is ${lost ? "unreachable" : "expired"}`, async t => {
   const key = "schemii.sql.raw-session-id.work";
-  const data = new Map([[key, "raw_" + "1".repeat(32)]]);
+  const consoleKey = "schemii.sql.console-id.work", original = "con_" + "2".repeat(32);
+  const data = new Map([[key, "raw_" + "1".repeat(32)], [consoleKey, original]]);
   install(t, "sessionStorage", { getItem: k => data.get(k), setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) });
   let review;
   const calls = [];
   const ui = consoleUI(t, {
+    createRawSession: async (_, { consoleId }) => {
+      calls.push(consoleId);
+      throw new ApiError("unavailable", { status: 503, code: "owner_unavailable" });
+    },
     getRawSession: async () => {
       calls.push("status");
       throw new ApiError("unavailable", lost ? { status: 503, code: "owner_unavailable" } : { status: 410 });
@@ -290,10 +295,24 @@ for (const lost of [false, true]) test(`saved raw session is ${lost ? "unreachab
     await settle();
     assert.match(review.message, /may still be open/);
     assert.ok(data.has(key));
+    assert.equal(data.get(consoleKey), original);
     await review.callback();
     await review.callback();
   }
   assert.equal(data.has(key), false);
   assert.equal(ui.writeModeToggleButton["aria-pressed"], "false");
-  assert.deepEqual(calls, lost ? ["status", "status"] : ["status"]);
+  assert.deepEqual(calls.splice(0), lost ? ["status", "status"] : ["status"]);
+  const next = data.get(consoleKey);
+  assert.match(next, /^con_[0-9a-f]{32}$/);
+  assert.equal(next !== original, lost);
+  for (const reload of [false, true]) {
+    if (reload) {
+      ui.editor.syncWorkspace(null);
+      ui.editor.syncWorkspace(ui.workspace);
+      await settle();
+    }
+    ui.writeModeToggleButton.emit("click");
+    await ui.editor.run();
+    assert.deepEqual(calls.splice(0), [next]);
+  }
 });

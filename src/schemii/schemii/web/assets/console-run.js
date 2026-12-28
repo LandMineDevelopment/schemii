@@ -391,7 +391,7 @@ export function createConsoleRun({
   return {
     locked, getGeneration, exclusive, submit, cancel, select, duringOperation, watchExport,
     reset, pause, resume,
-    identify(id) { consoleId = consoleIdForWorkspace(id); },
+    identify(id, options) { consoleId = consoleIdForWorkspace(id, options); },
     get consoleId() { return consoleId; },
     get busy() { return busy; },
     get active() { return operationActive(); },
