@@ -87,8 +87,7 @@ def close_result(
     """Release this result's retained database resources and transient rows."""
     service = _service(request)
     try:
-        receipt = service.get_owned(principal.user_id, execution_id)
-        service.close_result(principal.user_id, receipt.workspace_id, execution_id, result_id)
+        service.close_owned_result(principal.user_id, execution_id, result_id)
     except ConsoleServiceError as error:
         raise error.as_problem() from error
     return Response(status_code=204)

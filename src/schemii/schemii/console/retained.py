@@ -11,6 +11,7 @@ import logging
 import secrets
 import threading
 from typing import TYPE_CHECKING, NamedTuple
+from uuid import UUID
 
 from schemii.common.backends import TargetOperation
 from schemii.common.backends.adapter import RetainedRead
@@ -22,6 +23,7 @@ from schemii.common.connections.models import is_file_id
 from schemii.common.connections.operations import TargetBinding, TargetPermissions
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.query_executions.errors import ConsoleServiceError
+from schemii.common.query_executions.watcher import Handle, Intent, Observation
 
 from .repository import ConsoleExecutionRecord, ConsoleTarget
 
@@ -67,6 +69,8 @@ class _Execution:
     running: ConsoleExecution | None = None
     published: bool = False
     interrupted: bool = False
+    generation: UUID | None = None
+    outstanding: int = 0
 
 
 @dataclass(slots=True)
@@ -96,18 +100,19 @@ class RetainedResults:
         self._record_limit = record_limit
         self._lock = threading.Lock()
         self._closed = False
+        self._releasing: set[str] = set()
         self._executions: OrderedDict[str, _Execution] = OrderedDict()
         self._results: dict[str, Result] = {}
         self._cursors: dict[str, tuple[str, int]] = {}
 
-    def remember(self, execution: ConsoleExecution, scope: ExecutionScope, *, protect=False) -> None:
+    def remember(self, execution: ConsoleExecution, scope: ExecutionScope, *, protect=False, generation: UUID | None = None) -> None:
         with ExitStack() as cleanup, self._lock:
             now = self._clock()
             self._purge(now, cleanup)
             if self._closed or execution.id in self._executions:
                 raise ConsoleServiceError(409, "console_execution_changed", "Execution unavailable.")
             self._executions[execution.id] = _Execution(
-                scope, execution.workspace_id, now + self._ttl, protect,
+                scope, execution.workspace_id, now + self._ttl, protect, generation=generation,
             )
 
     def _current(self, key: str, cleanup: ExitStack) -> _Execution:
@@ -142,7 +147,8 @@ class RetainedResults:
             scope = entry.scope
             if entry.interrupted:
                 raise ConsoleCancelledError()
-            if (entry.expires is None or not scope.statements or entry.workspace_id != record.execution.workspace_id
+            if (entry.generation is not None and entry.generation != record.generation
+                    or entry.expires is None or not scope.statements or entry.workspace_id != record.execution.workspace_id
                     or scope.binding.actor_id != record.owner_id or scope.target != record.target
                     or tuple(item.sql for item in scope.statements) != record.statements):
                 raise ConsoleServiceError(409, "console_target_changed", "The reserved execution changed.")
@@ -177,6 +183,7 @@ class RetainedResults:
             if read is not None:
                 self._make_capacity(record.target, cleanup)
             self._results.update(published)
+            entry.outstanding = len(published)
             entry.expires = expires_at
             entry.lease = read
             entry.published = True
@@ -287,10 +294,31 @@ class RetainedResults:
             entry = self._executions.get(key)
             return entry.lease if entry else None
 
-    def interrupt(self, owner_id, key, *, protected_only=False) -> None:
+    def observe(self, handle: Handle, intent: Intent) -> Observation:
+        """Only a finished publication can retire its exact result IDs."""
+        with ExitStack() as cleanup, self._lock:
+            key = handle.id
+            entry = self._executions.get(key)
+            if entry is None or entry.generation != handle.generation:
+                return Observation(finished=key not in self._releasing)
+            closed = intent.closed if entry.published else ()
+            for result_id in closed:
+                result = self._results.get(result_id)
+                if result is not None and result.execution_id == key:
+                    result.pending_close = True
+            now = self._clock()
+            if closed or (entry.expires is not None and entry.expires <= now):
+                self._purge(now, cleanup)
+            pending = not entry.invalid and bool(entry.scope.statements)
+            finished = (not pending and entry.running is None and key not in self._releasing
+                        and not entry.outstanding)
+            return Observation(intent.stop and entry.interrupted, closed, finished)
+
+    def interrupt(self, owner_id, key, *, protected_only=False, handle: Handle | None = None) -> None:
         with self._lock:
             entry = self._executions.get(key)
             if (entry is None or entry.interrupted or entry.scope.binding.actor_id != owner_id
+                    or handle is not None and entry.generation != handle.generation
                     or protected_only and (not entry.protected or entry.workspace_id is not None)):
                 return
             entry.interrupted = True
@@ -314,26 +342,29 @@ class RetainedResults:
             if self._executions[result.execution_id].invalid:
                 result.pending_close = True
             if result.pending_close and not result.users:
+                self._executions[result.execution_id].outstanding -= 1
                 del self._results[key]
         self._cursors = {key: value for key, value in self._cursors.items() if value[0] in self._results}
-        referenced = {result.execution_id for result in self._results.values()}
         for key, entry in list(self._executions.items()):
-            if key in referenced:
+            if entry.outstanding:
                 continue
             if entry.invalid and entry.running is None:
                 del self._executions[key]
             if entry.lease is not None:
                 lease, entry.lease = entry.lease, None
                 entry.protected = False
-                cleanup.callback(self._close_lease, lease)
+                self._releasing.add(key)
+                cleanup.callback(self._close_lease, key, lease)
 
-    @staticmethod
-    def _close_lease(lease: RetainedRead) -> None:
+    def _close_lease(self, key: str, lease: RetainedRead) -> None:
         # Detached under the lock. A close failure cannot undo another transfer.
         try:
             lease.close()
         except Exception:
             logging.getLogger(__name__).error("Failed to close a retired Console read")
+        finally:
+            with self._lock:
+                self._releasing.discard(key)
 
     def _evict(self, connection_id, revision, cleanup: ExitStack, *, global_capacity: bool, limit: int,
                name: str, reclaim=False) -> bool:

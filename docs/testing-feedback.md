@@ -69,6 +69,13 @@ relevant check and record its result and elapsed time.
   replacement evidence and `workers_reaped: true`, then the separate cleanup
   record. Progress and failure stages go to standard error. For the offline
   process and timeout controls run `python testing/test_owner_processes.py`.
+- For managed query Stop and per-result Close, use the same preparation
+  and run `./start.sh --test-adapters --owners 5 --controls` separately.
+  Choose at least three processes to separate query, polling and Stop.
+  This reuses admission and process replacement, with a dedicated workload.
+  Require exit zero, a passed `owner-controls` report with the selected
+  cohorts, a replaced owner, joined workers and a separate cleanup record.
+  The ordinary owner suite and its deadlines are unchanged.
 - For the offline viewer drill, run
   `node --test --test-reporter=tap testing/schemer-drill.test.js`.
 - For query plan normalization, run `node --test testing/query-plan.test.js`.
