@@ -168,20 +168,51 @@ def bind(state, enabled):
     state.connections.permits = permits(state) if enabled else None
 
 
-def open_result(state, profile):
-    from schemii.common.backends import TargetOperation
-    from schemii.common.backends.results import Statement
+def open_idle(state, profile, kind):
+    from datetime import datetime, timezone
 
-    access = state.connections.for_product("schemii")
-    with (
-        access.use_operation(
-            "owner_fixture", profile, TargetOperation.CONSOLE_READ
-        ) as target,
-        target.adapter.session("public") as session,
-    ):
-        state.result = session.open_read(
-            (Statement("SELECT id FROM notes ORDER BY id"),), page_memory_bytes=4096
+    from owner_grants import ACTOR, open_page
+    from schemii.common.backends.console import ConsoleTransactionCreate
+    from schemii.schemii.console.repository import InMemoryConsoleRepository
+    from schemii.schemii.console.service import ConsoleService
+    from schemii.schemii.workspaces.models import WorkspaceCreateRecord
+    from schemii.schemii.workspaces.store import InMemoryWorkspaceRepository
+
+    state.now = datetime.now(timezone.utc)
+    workspaces = InMemoryWorkspaceRepository()
+    state.console = ConsoleService(
+        repository=InMemoryConsoleRepository(),
+        workspaces=workspaces,
+        backends=state.connections.backends,
+        connection_access=state.connections.for_product("schemii"),
+        clock=lambda: state.now,
+    )
+    if kind == "page":
+        open_page(state.console, profile)
+    else:
+        workspace = workspaces.create(
+            ACTOR,
+            WorkspaceCreateRecord(
+                connection_id=profile, database="conformance", namespace="public"
+            ),
         )
+        state.console.create_transaction(
+            ACTOR,
+            workspace.id,
+            ConsoleTransactionCreate(
+                console_id="con_" + uuid4().hex,
+                expected_workspace_revision=workspace.revision,
+                expected_settings_revision=state.console.settings(ACTOR).revision,
+            ),
+        )
+    state.console.prune()
+
+
+def expire_idle(state):
+    from datetime import timedelta
+
+    state.now += timedelta(days=1)
+    state.console.prune()
 
 
 def pressure(state, profile, held):
@@ -198,11 +229,6 @@ def pressure(state, profile, held):
         else:
             Claims(ledger, binding, lane).close()
     Claims(ledger, binding, "monitor").close()
-
-
-def close_result(state):
-    state.result.close()
-    state.result.close()
 
 
 def report(state, profile):
@@ -286,12 +312,11 @@ def exercise_permits(owners, members, profile):
     call(first, provision)
     owners.call(members, bind, True)
     try:
-        call(first, open_result, profile)
-        try:
+        for kind in ("page", "transaction"):
+            call(first, open_idle, profile, kind)
             call(last, pressure, profile, True)
-        finally:
-            call(first, close_result)
-        call(last, pressure, profile, False)
+            call(first, expire_idle)
+            call(last, pressure, profile, False)
         call(last, report, profile)
     finally:
         owners.call(members, bind, False)
