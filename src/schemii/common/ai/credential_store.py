@@ -329,8 +329,8 @@ class PostgresAiCredentialStore(_Encryption):
         with self._transaction() as cursor:
             if self._owner_activity(cursor, owner):
                 return False
-            if guard:
-                guard(cursor)
+            if guard and not guard(cursor):
+                return False
             cursor.execute("""
                 UPDATE metadata.ai_credentials SET ciphertext = %s, nonce = %s,
                     key_version = %s, generation = generation + 1, updated_at = clock_timestamp()

@@ -14,7 +14,7 @@ from uuid import uuid4
 from bulk_cancellation import SLEEP, wait_for_sleep
 from owner_capacity import lanes
 from owner_permits import FixtureOwner, refused, provision, bind, verify_handle
-from owner_maintenance import hold_maintenance, independent, takeover
+from owner_maintenance import hold_maintenance, independent, renewal, takeover
 from schemii.common.backends import TargetOperation
 from schemii.common.backends.console import (
     ConsoleTransactionCommand,
@@ -451,6 +451,8 @@ def exercise_controls(
         call(remote, verify_handle, key, second, None)
         call(issuer, bind, False)
     ws = call(issuer, create_workspace)
+    with stage("migration-renewal"):
+        call(issuer, renewal, ws.id)
     with stage("request-fetch"):
         key, request = call(issuer, start_blocked, False, ws, True)
         call(observer, blocked, False)

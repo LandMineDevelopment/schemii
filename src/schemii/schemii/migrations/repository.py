@@ -31,7 +31,7 @@ from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import ConnectionNotFoundError, WriteCancelledError, WriteCheck
 from schemii.common.metadata.permits import Owner
 from schemii.schemii.ai.source_decision import ApprovedSource
-from .claims import claim
+from .claims import claim, renew
 from schemii.schemii.designs.history_retention import prune_postgres_history
 from schemii.schemii.designs.models import SchemiiDesignReplace
 from schemii.schemii.designs.store import (
@@ -1400,20 +1400,10 @@ class PostgresMigrationRepository:
     ) -> bool:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    UPDATE schemii.migration_executions
-                    SET lease_expires_at = CASE WHEN %s THEN clock_timestamp() + %s ELSE %s END
-                    WHERE owner_id = %s
-                      AND id = %s
-                      AND lease_owner = %s
-                      AND status IN ('reserved', 'applying', 'succeeded')
-                      AND (%s OR lease_expires_at > clock_timestamp())
-                    """,
-                    (self._member is not None, self._lease_ttl, lease_expires_at,
-                     owner_id, execution_id, lease_owner, self._member is None),
+                return renew(
+                    cursor, owner_id, execution_id, lease_owner, lease_expires_at,
+                    self._lease_ttl if self._member else None,
                 )
-                return cursor.rowcount == 1
 
     def get_execution(self, owner_id: str, execution_id: str) -> ExecutionRecord:
         with self._transaction() as connection:

@@ -71,3 +71,24 @@ def claim(cursor, claimed_at, lease_owner, lease_expires_at):
         ),
     )
     return cursor.fetchone(), work_kind
+
+
+def renew(cursor, actor, execution, owner, deadline, ttl):
+    # Eligibility can change while waiting even if the blocking transaction
+    # rolls back. Read the fleet clock only after the row is locked.
+    cursor.execute(
+        """
+        WITH held AS MATERIALIZED (
+            SELECT id, lease_expires_at FROM schemii.migration_executions
+            WHERE owner_id = %s AND id = %s AND lease_owner = %s
+              AND status IN ('reserved','applying','succeeded')
+            FOR UPDATE
+        )
+        UPDATE schemii.migration_executions AS receipt
+        SET lease_expires_at = COALESCE(clock_timestamp() + %s::interval, %s)
+        FROM held
+        WHERE receipt.id = held.id AND (%s OR held.lease_expires_at > clock_timestamp())
+        """,
+        (actor, execution, owner, ttl, deadline, ttl is None),
+    )
+    return cursor.rowcount == 1
