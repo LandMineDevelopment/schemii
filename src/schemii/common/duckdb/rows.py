@@ -92,7 +92,9 @@ class Allowance:
         if self.memory < 0 or self.payload < 0:
             raise SnapshotReadError("snapshot_limit")
         if self.encoded is not None:
-            self.encoded -= max(_encoded(labels), _encoded(tuple(map(csv_header, labels))))
+            self.encoded -= max(
+                _encoded(labels), _encoded(tuple(map(csv_header, labels)))
+            )
             if self.encoded < 0:
                 raise SnapshotReadError("snapshot_limit")
 
@@ -153,4 +155,6 @@ def fetch(
             break
         rows.append(row)
     budget.check()
-    return QueryResult(index, "SELECT", columns, tuple(rows), raw is not None, len(rows))
+    return QueryResult(
+        index, "SELECT", columns, tuple(rows), raw is not None, len(rows)
+    )

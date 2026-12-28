@@ -28,8 +28,11 @@ if TYPE_CHECKING:
 
 def quote_identifier(name: str) -> str:
     if (
-        type(name) is not str or not name or "\0" in name
-        or len(name) > MAX_VALUE or len(name.encode()) > MAX_VALUE
+        type(name) is not str
+        or not name
+        or "\0" in name
+        or len(name) > MAX_VALUE
+        or len(name.encode()) > MAX_VALUE
     ):
         raise ValueError("Invalid DuckDB identifier")
     return '"' + name.replace('"', '""') + '"'
@@ -76,8 +79,11 @@ def _inspect(
         # DuckDB's column_default also contains virtual expressions. Only the
         # canonical CREATE text distinguishes those and non-binary collations.
         if (
-            namespace != "main" or not sql or " GENERATED ALWAYS AS(" in sql
-            or " COLLATE " in sql or name in definitions
+            namespace != "main"
+            or not sql
+            or " GENERATED ALWAYS AS(" in sql
+            or " COLLATE " in sql
+            or name in definitions
         ):
             raise SnapshotReadError("snapshot_denied")
         if count > MAX_COLUMNS:
@@ -94,10 +100,15 @@ def _inspect(
     ):
         if family(kind) == "unknown":
             raise SnapshotReadError("snapshot_denied")
-        columns[table].append(Column(
-            name=name, ordinal=ordinal, nullable=nullable, data_type=kind,
-            default_expression=default,
-        ))
+        columns[table].append(
+            Column(
+                name=name,
+                ordinal=ordinal,
+                nullable=nullable,
+                data_type=kind,
+                default_expression=default,
+            )
+        )
 
     for table, name, kind, source, parent, target, text in query(
         "SELECT table_name, constraint_name, constraint_type, constraint_column_names, "
@@ -106,22 +117,36 @@ def _inspect(
         "WHERE database_name = current_database() AND schema_name = 'main' "
         "AND constraint_type <> 'NOT NULL' ORDER BY table_name, constraint_index"
     ):
-        constraints[table].append(Constraint(
-            name=name, kind=kind, columns=tuple(source), referenced_table=parent,
-            referenced_columns=tuple(target), definition=text,
-        ))
+        constraints[table].append(
+            Constraint(
+                name=name,
+                kind=kind,
+                columns=tuple(source),
+                referenced_table=parent,
+                referenced_columns=tuple(target),
+                definition=text,
+            )
+        )
 
     tables = []
     for name, (count, sql) in definitions.items():
         budget.check()
         if count != len(columns[name]):
             raise SnapshotReadError("snapshot_invalid")
-        tables.append(Table(
-            name=name, sql=sql, columns=tuple(columns[name]),
-            constraints=tuple(constraints[name]),
-        ))
+        tables.append(
+            Table(
+                name=name,
+                sql=sql,
+                columns=tuple(columns[name]),
+                constraints=tuple(constraints[name]),
+            )
+        )
     catalog = Catalog(
-        version=1, namespace="main", identity=identity, objects=tuple(tables), warnings=()
+        version=1,
+        namespace="main",
+        identity=identity,
+        objects=tuple(tables),
+        warnings=(),
     )
     return normalize(catalog)
 
@@ -149,8 +174,10 @@ def browse(
     if request.schema != schema:
         raise SnapshotReadError("snapshot_stale")
     if (
-        type(request.limit) is not int or not 1 <= request.limit <= MAX_ROWS
-        or type(request.offset) is not int or not 0 <= request.offset <= 2**31 - 1
+        type(request.limit) is not int
+        or not 1 <= request.limit <= MAX_ROWS
+        or type(request.offset) is not int
+        or not 0 <= request.offset <= 2**31 - 1
         or type(request.table) is not str
     ):
         raise SnapshotReadError("snapshot_invalid")
@@ -159,10 +186,14 @@ def browse(
     if not table or not table.browsable or table.namespace != "main":
         raise SnapshotReadError("snapshot_denied")
     required = {c.name for c in table.columns if c.nullable is False}
-    key = next((
-        k.columns for k in (table.primary_key, *table.unique_constraints)
-        if k and k.validated and required.issuperset(k.columns)
-    ), ())
+    key = next(
+        (
+            k.columns
+            for k in (table.primary_key, *table.unique_constraints)
+            if k and k.validated and required.issuperset(k.columns)
+        ),
+        (),
+    )
     order = ", ".join(quote_identifier(name) for name in key) if key else "ALL"
     connection.execute(
         f'SELECT * FROM "main".{quote_identifier(table.name)} '

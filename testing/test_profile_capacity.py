@@ -12,7 +12,10 @@ from schemii.common.connections.access import Decision, open_operation
 from schemii.common.connections.models import ManagedSnapshotMetadata
 from schemii.common.connections.operations import TargetBinding
 from schemii.common.connections.service import ConnectionService
-from schemii.common.connections.store import ConnectionNotFoundError, InMemoryConnectionRepository
+from schemii.common.connections.store import (
+    ConnectionNotFoundError,
+    InMemoryConnectionRepository,
+)
 
 
 class SnapshotAdmission(unittest.TestCase):
@@ -20,19 +23,31 @@ class SnapshotAdmission(unittest.TestCase):
         store = InMemoryConnectionRepository()
         profile = store.create_file(
             ManagedSnapshotMetadata(
-                backend="sqlite", profile_version=1, name="Archive",
-                snapshot_id="snapshot_" + "a" * 32, generation=1,
+                backend="sqlite",
+                profile_version=1,
+                name="Archive",
+                snapshot_id="snapshot_" + "a" * 32,
+                generation=1,
             ),
             sha256="1" * 64,
         )
         # Exercise operation lifetime and real in-memory deletion. No database I/O.
-        service = ConnectionService(store, (), backends=SimpleNamespace(open=lambda *_: nullcontext()))
-        service.set_authority(SimpleNamespace(
-            enabled=True, is_admin=lambda _: True, store=SimpleNamespace(factory=None, lock=RLock()),
-        ))
+        service = ConnectionService(
+            store, (), backends=SimpleNamespace(open=lambda *_: nullcontext())
+        )
+        service.set_authority(
+            SimpleNamespace(
+                enabled=True,
+                is_admin=lambda _: True,
+                store=SimpleNamespace(factory=None, lock=RLock()),
+            )
+        )
         identity = TargetIdentity(
-            TargetResource("sqlite", (profile.snapshot_id,), 1), profile.owner_id,
-            profile.id, profile.revision, "reader",
+            TargetResource("sqlite", (profile.snapshot_id,), 1),
+            profile.owner_id,
+            profile.id,
+            profile.revision,
+            "reader",
         )
 
         def operation(actor):

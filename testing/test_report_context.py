@@ -8,7 +8,9 @@ from schemii.schemoo import service
 
 
 class ReportContextTest(unittest.TestCase):
-    def test_file_label_uses_the_authorized_profile_without_exposing_it_to_viewers(self):
+    def test_file_label_uses_the_authorized_profile_without_exposing_it_to_viewers(
+        self,
+    ):
         services, principal = Mock(), Mock(user_id="author")
         profile = services.connections.get.return_value
         profile.id = "sqlite_" + "1" * 32

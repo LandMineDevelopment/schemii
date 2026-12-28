@@ -62,7 +62,9 @@ def _unapproved(cursor):
     raise WorkingError("working_denied")
 
 
-def _review(service, binding, source, *, pin=_unapproved, budget=None, historical=False):
+def _review(
+    service, binding, source, *, pin=_unapproved, budget=None, historical=False
+):
     ref = source.review
     if ref is None or binding.identity.profile_id != source.connection_id:
         raise _denied()
@@ -147,7 +149,10 @@ def validate_calls(calls, offered):
 
 
 def approval_attempt(proposal):
-    if proposal.action_type == "app_action" and proposal.details.get("operation") == "working_apply":
+    if (
+        proposal.action_type == "app_action"
+        and proposal.details.get("operation") == "working_apply"
+    ):
         return WorkingAttempt(UUID(proposal.details["args"]["review"]["reviewId"]))
 
 
@@ -199,13 +204,15 @@ def _decision(row, review):
     if row["result_summary"] == _rejection(review.id):
         return "not_applied"
     # Preserve decisions for older failures recorded without reservation evidence.
-    if (
-        row["result_summary"] is None
-        and row["error_code"] in {
-            "working_denied", "working_stale", "working_invalid", "working_limit",
-            "working_backup_required", "working_busy", "ai_request_cancelled",
-        }
-    ):
+    if row["result_summary"] is None and row["error_code"] in {
+        "working_denied",
+        "working_stale",
+        "working_invalid",
+        "working_limit",
+        "working_backup_required",
+        "working_busy",
+        "ai_request_cancelled",
+    }:
         return "not_applied"
 
 
@@ -218,9 +225,10 @@ def approval_result(changes, review, attempt):
         or attempt.workspace_id != review.workspace_id
     ):
         return result
-    with changes.reviews.approval_reader(review, AssistantApproval.operations) as cursor:
-        # Distinguish absent from reserved, including a claim that appeared
-        # after the ordinary lookup. Never infer rejection from a missing row.
+    with changes.reviews.approval_reader(
+        review, AssistantApproval.operations
+    ) as cursor:
+        # Recheck for racing reservations. Absence alone never proves rejection.
         cursor.execute(
             """
             SELECT p.action, p.status, p.expires_at <= statement_timestamp() AS expired,
@@ -243,8 +251,7 @@ def approval_result(changes, review, attempt):
 
 
 def resolution(service, owner, chat, turn, state, source, binding):
-    # Rebuilding invalidates every previous schema observation in this turn.
-    # Deliver the owner's status locally without replaying evidence or invoking Pi.
+    # A rebuild invalidates prior evidence. Return status locally without Pi.
     for call in state.get("pendingCalls", ()):
         if call.get("name") != APPLY or not call.get("proposalId"):
             continue
@@ -411,7 +418,9 @@ def _pin(cursor, owner, chat, proposal, operation):
     _check_stop()
 
 
-def dispatch(service, owner, chat, proposal, operation, action, binding, body, budget, attempt):
+def dispatch(
+    service, owner, chat, proposal, operation, action, binding, body, budget, attempt
+):
     if proposal.details != action or binding.actor_id != owner:
         raise _denied()
     source = WorkingSource.model_validate(action["args"])
@@ -446,8 +455,7 @@ def dispatch(service, owner, chat, proposal, operation, action, binding, body, b
         pin=lambda cursor: _pin(cursor, owner, chat, proposal, operation),
     )
     with _errors():
-        # Handing off to the writer ends our proof of non-submission. The claim
-        # can restore it only if the operation stopped before reservation.
+        # After handoff, only the claim can prove a stop before reservation.
         attempt.unreserved = False
         result = changes.outcome(
             review,
@@ -459,7 +467,9 @@ def dispatch(service, owner, chat, proposal, operation, action, binding, body, b
 
 def context(service, binding):
     return {
-        **file_dialect_context(service.services.connections, binding, access=service.connection_access),
+        **file_dialect_context(
+            service.services.connections, binding, access=service.connection_access
+        ),
         "scope": "One attached working copy. Use only the offered actions. Do not request SQL, credentials, or row data.",
     }
 
@@ -472,8 +482,7 @@ def authorized(service, owner, chat, action, binding, approved, delivery):
         check_approved_sources(service.connection_access, owner, approved)
         if delivery:
             if action["operation"] == "working_apply":
-                # A committed migration invalidates its own schema fingerprint.
-                # Only the immutable operation status can pass this branch.
+                # A commit invalidates its fingerprint. Only status survives.
                 _review(service, binding, WorkingSource.model_validate(action["args"]))
             else:
                 target(service, owner, chat, action, binding)

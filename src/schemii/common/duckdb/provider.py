@@ -36,7 +36,9 @@ def dialect(version: int) -> DuckDBDialect:
 
 @contextmanager
 def _open(
-    files: DuckFiles, target: BaseModel, scope: OperationScope,
+    files: DuckFiles,
+    target: BaseModel,
+    scope: OperationScope,
 ) -> Iterator[DuckDBAdapter]:
     if type(target) is not ResolvedManagedFile:
         raise BackendUnavailableError()
@@ -56,17 +58,23 @@ def register(config: AdminConfig) -> tuple[Registration, ...]:
     except FileNotFoundError:
         pass
     except (SnapshotReadError, OSError) as error:
-        code = error.code if isinstance(error, SnapshotReadError) else "snapshot_unavailable"
+        code = (
+            error.code
+            if isinstance(error, SnapshotReadError)
+            else "snapshot_unavailable"
+        )
         logging.getLogger(__name__).warning("DuckDB mount disabled (%s)", code)
-    return (Registration(
-        backend="duckdb",
-        profile_type=ManagedFileProfile,
-        resolved_type=ResolvedManagedFile,
-        profile_version=1,
-        namespace=DuckDBDialect.namespace,
-        mode="read_only",
-        operations=OPERATIONS,
-        identity_for=identity_for,
-        open=partial(_open, files) if files is not None else None,
-        files=files,
-    ),)
+    return (
+        Registration(
+            backend="duckdb",
+            profile_type=ManagedFileProfile,
+            resolved_type=ResolvedManagedFile,
+            profile_version=1,
+            namespace=DuckDBDialect.namespace,
+            mode="read_only",
+            operations=OPERATIONS,
+            identity_for=identity_for,
+            open=partial(_open, files) if files is not None else None,
+            files=files,
+        ),
+    )

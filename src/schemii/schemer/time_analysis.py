@@ -87,16 +87,23 @@ def time_source(
     return kind
 
 
-def validate_time_analysis(tile: DashboardTile, catalog: ModelCatalog, definition: ModelDefinition) -> None:
+def validate_time_analysis(
+    tile: DashboardTile, catalog: ModelCatalog, definition: ModelDefinition
+) -> None:
     """Reject unsupported calendar settings when saving, before a user runs the tile."""
     kind = time_source(tile, catalog, definition)
     if kind is not None and tile.time_analysis is not None:
         analysis = tile.time_analysis
-        bucket_expression(catalog.dialect, exp.column(analysis.column, quoted=True), analysis, kind)
+        bucket_expression(
+            catalog.dialect, exp.column(analysis.column, quoted=True), analysis, kind
+        )
 
 
 def bucket_expression(
-    dialect: AnalyticsDialect, expression: exp.Expression, analysis: TimeAnalysis, kind: str
+    dialect: AnalyticsDialect,
+    expression: exp.Expression,
+    analysis: TimeAnalysis,
+    kind: str,
 ) -> exp.Expression:
     try:
         return dialect.bucket_time(
@@ -110,7 +117,9 @@ def bucket_expression(
         raise ApiProblem(422, "invalid_time_analysis", str(error)) from error
 
 
-def bucket_value(plan: GeneratedQuery, analysis: TimeAnalysis, value: object) -> exp.Expression:
+def bucket_value(
+    plan: GeneratedQuery, analysis: TimeAnalysis, value: object
+) -> exp.Expression:
     """Only bucket starts can come from the chart. The aggregate excludes NULL dates."""
     try:
         if not isinstance(value, str):
@@ -118,13 +127,18 @@ def bucket_value(plan: GeneratedQuery, analysis: TimeAnalysis, value: object) ->
         day = date.fromisoformat(value)
         if (
             day.isoformat() != value
-            or (analysis.granularity == "week" and day.weekday() != (6 if analysis.week_start == "sunday" else 0))
+            or (
+                analysis.granularity == "week"
+                and day.weekday() != (6 if analysis.week_start == "sunday" else 0)
+            )
             or (analysis.granularity in ("month", "year") and day.day != 1)
             or (analysis.granularity == "year" and day.month != 1)
         ):
             raise ValueError
     except ValueError:
-        raise ApiProblem(422, "invalid_tile_drill", "Select a valid calendar bucket date.") from None
+        raise ApiProblem(
+            422, "invalid_tile_drill", "Select a valid calendar bucket date."
+        ) from None
     return exp.Cast(this=bind(plan.parameters, value), to=exp.DataType.build("date"))
 
 

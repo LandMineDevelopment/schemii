@@ -41,8 +41,14 @@ if TYPE_CHECKING:
 
 _READS = frozenset({Op.CONSOLE_READ, Op.MODEL_READ, Op.REPORT_READ, Op.REPORT_EXPORT})
 OPERATIONS = _READS | {
-    Op.ASSIGN_ROLE, Op.TEST_CONNECTION, Op.LIST_NAMESPACES, Op.INSPECT_CATALOG,
-    Op.INSPECT_READABLE, Op.BROWSE_ROWS, Op.CSV_EXPORT, Op.AI_READ,
+    Op.ASSIGN_ROLE,
+    Op.TEST_CONNECTION,
+    Op.LIST_NAMESPACES,
+    Op.INSPECT_CATALOG,
+    Op.INSPECT_READABLE,
+    Op.BROWSE_ROWS,
+    Op.CSV_EXPORT,
+    Op.AI_READ,
 }
 
 
@@ -64,7 +70,9 @@ class DuckDBAdapter:
         self._scope = scope
         self._budget = ReadBudget.start(scope.deadline, scope.cancel)
         self.dialect = DuckDBDialect()
-        require_operation(scope.binding.product, scope.operation, OPERATIONS, managed=True)
+        require_operation(
+            scope.binding.product, scope.operation, OPERATIONS, managed=True
+        )
         if not scope.binding.actor_id or scope.binding.identity != identity_for(target):
             raise TargetChangedError()
 
@@ -176,8 +184,10 @@ class DuckDBSession:
         if scope.operation not in _READS:
             scope.require(*_READS)
         if (
-            scope.operation is Op.MODEL_READ and not scope.permissions.allow_analytics
-            or scope.operation is Op.REPORT_EXPORT and not retained
+            scope.operation is Op.MODEL_READ
+            and not scope.permissions.allow_analytics
+            or scope.operation is Op.REPORT_EXPORT
+            and not retained
         ):
             _unsupported()
         execution.validate(statements, scope.operation)
@@ -192,7 +202,9 @@ class DuckDBSession:
 
     def execute(self, statements: tuple[Statement, ...]) -> tuple[QueryResult, ...]:
         operation = self._authorize(statements, retained=False)
-        return self._read(statements, operation, Allowance(preview=operation is Op.REPORT_READ))
+        return self._read(
+            statements, operation, Allowance(preview=operation is Op.REPORT_READ)
+        )
 
     def open_read(
         self,
