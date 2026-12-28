@@ -152,6 +152,17 @@ def check_target(access, owner_id: str, target: ConsoleTarget, operation: Target
         return binding
 
 
+def _limit_notice(error: Exception) -> LimitEventNotice | None:
+    if not isinstance(error, (ConsoleLimitError, ConnectionCapacityError)) or error.limit is None:
+        return None
+    return LimitEventNotice(
+        resource=error.resource if isinstance(error, ConsoleLimitError) else "postgres_connections",
+        limit_name=error.limit_name,
+        configured_limit=error.limit,
+        observed_value=error.observed,
+    )
+
+
 class _StatementAccessError(ConsoleQueryError):
     """Carry an access denial through the gateway's statement cleanup path."""
 
@@ -265,6 +276,7 @@ class ConsoleService:
         self._watcher = ControlWatcher(self._controls.poll, self._controls.publish) if self._controls else None
         self._active_targets: dict[str, _ActiveConsoleExecution] = {}
         self._active_targets_lock = threading.RLock()
+        self._publishing: set[tuple[str, str]] = set()
         self._activity: dict[str, dict] = {}
         self._active_transactions: dict[str, _ActiveConsoleTransaction] = {}
         self._active_transactions_lock = threading.RLock()
@@ -708,7 +720,12 @@ class ConsoleService:
             def observe(intent: Intent) -> Observation:
                 if intent.stop:
                     self._interrupt(actor, key, handle)
-                return self._reads.observe(handle, intent)
+                observed = self._reads.observe(handle, intent)
+                if observed.finished:
+                    with self._active_targets_lock:
+                        if (actor, key) in self._publishing:
+                            return Observation(observed.stopped, observed.closed)
+                return observed
 
             self._watcher.track(handle, observe)
 
@@ -763,11 +780,35 @@ class ConsoleService:
             check()
             yield session
 
+    @contextmanager
+    def _claim(self, owner_id: str, execution_id: str):
+        """Keep terminal publication ahead of watcher reconciliation, even on failure."""
+        key = owner_id, execution_id
+        with self._active_targets_lock:
+            pending = key in self._publishing
+            self._publishing.add(key)
+        if pending:
+            yield None
+            return
+        try:
+            try:
+                record = self._repository.claim(owner_id, execution_id, self._clock())
+            except ConsoleRepositoryError as error:
+                self._record_run_failure(owner_id, execution_id, error)
+                record = None
+            try:
+                yield record
+            except Exception as error:
+                if record is not None:
+                    self._reads.retire(owner_id, record.execution.workspace_id, execution_id)
+                self._record_run_failure(owner_id, execution_id, error)
+        finally:
+            with self._active_targets_lock:
+                self._publishing.remove(key)
+
     def run(self, owner_id: str, execution_id: str, *, connection_access=None, check_session=None) -> None:
         """Transfer the read lease to the bounded registry before releasing authority."""
-        record = None
-        try:
-            record = self._repository.claim(owner_id, execution_id, self._clock())
+        with self._claim(owner_id, execution_id) as record:
             if record is None:
                 return
             if record.execution.transaction_id is not None:
@@ -808,10 +849,6 @@ class ConsoleService:
                 self._reads.publish(record, completed.execution, read.results, expires_at,
                                     read=read, cancel=active.cancel)
                 release.pop_all()
-        except Exception as error:
-            if record is not None:
-                self._reads.retire(owner_id, record.execution.workspace_id, execution_id)
-            self._record_run_failure(owner_id, execution_id, error)
 
     def create_transaction(
         self,
@@ -1045,8 +1082,7 @@ class ConsoleService:
     def run_transaction(self, owner_id: str, execution_id: str, *, check_session=None) -> None:
         """Run a reserved execution on its already-open PostgreSQL connection."""
 
-        try:
-            record = self._repository.claim(owner_id, execution_id, self._clock())
+        with self._claim(owner_id, execution_id) as record:
             if record is None:
                 return
             transaction_id = record.execution.transaction_id
@@ -1103,8 +1139,6 @@ class ConsoleService:
                     if self._reads.scope(execution_id).approved_sources is not None:
                         self._authorize_record(record, self._connections)
                     self._reads.publish(record, completed.execution, results, expires_at)
-        except Exception as error:
-            self._record_run_failure(owner_id, execution_id, error)
 
     def commit_transaction(
         self, owner_id: str, workspace_id: str, transaction_id: str,
@@ -1869,43 +1903,20 @@ class ConsoleService:
 
     @staticmethod
     def _gateway_error(error: GatewayError) -> ConsoleServiceError:
-        if isinstance(error, ConsoleLimitError) and error.limit is not None:
+        notice = _limit_notice(error)
+        if notice is not None:
+            capacity = isinstance(error, ConnectionCapacityError)
+            details: dict[str, object] = {
+                "resource": notice.resource,
+                "limitName": notice.limit_name,
+                "limit": notice.configured_limit,
+                "observed": notice.observed_value,
+            }
+            if isinstance(error, ConsoleLimitError):
+                details["statementIndex"] = error.statement_index
             return ConsoleServiceError(
-                422,
-                error.code,
-                str(error),
-                details={
-                    "resource": error.resource,
-                    "limitName": error.limit_name,
-                    "limit": error.limit,
-                    "observed": error.observed,
-                    "statementIndex": error.statement_index,
-                },
-                limit_event=LimitEventNotice(
-                    resource=error.resource,
-                    limit_name=error.limit_name,
-                    configured_limit=error.limit,
-                    observed_value=error.observed,
-                ),
-            )
-        if isinstance(error, ConnectionCapacityError):
-            return ConsoleServiceError(
-                503,
-                error.code,
-                str(error),
-                retryable=True,
-                details={
-                    "resource": "postgres_connections",
-                    "limitName": error.limit_name,
-                    "limit": error.limit,
-                    "observed": error.observed,
-                },
-                limit_event=LimitEventNotice(
-                    resource="postgres_connections",
-                    limit_name=error.limit_name,
-                    configured_limit=error.limit,
-                    observed_value=error.observed,
-                ),
+                503 if capacity else 422, error.code, str(error),
+                retryable=capacity, details=details, limit_event=notice,
             )
         if isinstance(error, ConsoleQueryError):
             return ConsoleServiceError(502, error.code, str(error), details={
@@ -1927,40 +1938,19 @@ class ConsoleService:
             cancelled = current.cancel_requested or isinstance(
                 error, ConsoleCancelledError
             ) or getattr(error, "code", None) in {"snapshot_cancelled", "working_cancelled"}
-            if isinstance(error, (ConsoleQueryError, ConsoleLimitError)):
-                statement_index = error.statement_index
-                code = error.code
-                message = str(error)
-                if isinstance(error, ConsoleLimitError) and error.limit is not None:
-                    self._record_limit_event(
-                        LimitEventNotice(
-                            resource=error.resource,
-                            limit_name=error.limit_name,
-                            configured_limit=error.limit,
-                            observed_value=error.observed,
-                        ),
-                        error_code=error.code,
-                        owner_id=owner_id,
-                        workspace_id=current.execution.workspace_id,
-                    )
-            elif isinstance(error, ConnectionNotFoundError):
-                statement_index = None
+            statement_index = (
+                error.statement_index if isinstance(error, (ConsoleQueryError, ConsoleLimitError)) else None
+            )
+            if isinstance(error, ConnectionNotFoundError):
                 code = "console_connection_revoked"
                 message = "Access to the database connection was revoked"
             elif isinstance(error, (GatewayError, ConsoleServiceError, ApiProblem)):
-                statement_index = None
                 code = error.code
                 message = str(error)
-                if isinstance(error, ConnectionCapacityError):
+                notice = _limit_notice(error)
+                if notice is not None:
                     self._record_limit_event(
-                        LimitEventNotice(
-                            resource="postgres_connections",
-                            limit_name=error.limit_name,
-                            configured_limit=error.limit,
-                            observed_value=error.observed,
-                        ),
-                        error_code=error.code,
-                        owner_id=owner_id,
+                        notice, error_code=error.code, owner_id=owner_id,
                         workspace_id=current.execution.workspace_id,
                     )
             else:

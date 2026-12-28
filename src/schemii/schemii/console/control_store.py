@@ -84,7 +84,7 @@ class ManagedControls:
         with self._open(self.control) as cursor:
             cursor.execute(
                 """
-                SELECT workspace_id, status, cancel_requested, stop_requested_at,
+                SELECT workspace_id, status, error_code, cancel_requested, stop_requested_at,
                        stop_observed_at, coalesce(delivery_finished_at,
                            CASE WHEN runtime_id IS NULL AND status IN ('succeeded','failed','cancelled')
                                 THEN updated_at END) AS delivery_finished_at,
@@ -108,7 +108,7 @@ class ManagedControls:
                 404, "console_execution_not_found", "Console execution was not found"
             )
         outcome: StopStatus
-        if row["lost"]:
+        if row["lost"] or row["error_code"] == "console_execution_interrupted":
             outcome = "unconfirmed"
         elif row["status"] == "cancelled" and row["delivery_finished_at"] is not None:
             outcome = "confirmed"
@@ -157,15 +157,17 @@ class ManagedControls:
             cursor.execute(
                 """
                 UPDATE schemii.console_executions e
-                   SET -- An expired, unclaimed reservation must release its editor.
-                       status = CASE WHEN v.finished AND e.status = 'reserved'
+                   SET -- Only reconcile after native work and its receipt writer have joined.
+                       status = CASE WHEN v.finished AND e.status IN ('reserved','running')
                                      THEN 'failed' ELSE e.status END,
-                       error_code = CASE WHEN v.finished AND e.status = 'reserved'
+                       error_code = CASE WHEN v.finished AND e.status IN ('reserved','running')
                                      THEN 'console_execution_interrupted' ELSE e.error_code END,
-                       error_message = CASE WHEN v.finished AND e.status = 'reserved'
-                                     THEN 'The query was not dispatched.' ELSE e.error_message END,
-                       revision = e.revision + (v.finished AND e.status = 'reserved')::int,
-                       updated_at = CASE WHEN v.finished AND e.status = 'reserved'
+                       error_message = CASE WHEN v.finished AND e.status IN ('reserved','running')
+                                     THEN CASE WHEN e.status = 'reserved' THEN 'The query was not dispatched.'
+                                               ELSE 'Execution ended without a confirmed result.' END
+                                     ELSE e.error_message END,
+                       revision = e.revision + (v.finished AND e.status IN ('reserved','running'))::int,
+                       updated_at = CASE WHEN v.finished AND e.status IN ('reserved','running')
                                      THEN clock_timestamp() ELSE e.updated_at END,
                        stop_observed_at = CASE WHEN v.stopped AND e.cancel_requested
                           THEN coalesce(e.stop_observed_at,clock_timestamp()) ELSE e.stop_observed_at END,

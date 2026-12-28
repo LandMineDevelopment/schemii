@@ -279,7 +279,13 @@ _ABANDONED = """
                 NOT EXISTS (
                     SELECT 1 FROM metadata.app_members m
                      WHERE m.incarnation = runtime_id AND m.epoch = d.epoch
-                       AND m.state IN ('ready','draining') AND m.expires_at > clock_timestamp()
+                ) OR EXISTS (
+                    -- A pending renewal can still commit after the old expiry.
+                    -- Only a locked stale incarnation is positive evidence of loss.
+                    SELECT 1 FROM metadata.app_members m
+                     WHERE m.incarnation = runtime_id AND m.epoch = d.epoch
+                       AND (m.state NOT IN ('ready','draining') OR m.expires_at <= clock_timestamp())
+                       FOR SHARE SKIP LOCKED
                 )
            ))
     )

@@ -1,6 +1,7 @@
 """Dedicated --owners N --controls. Keep the real Stop path out of the fast lane."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep
 from uuid import uuid4
@@ -101,6 +102,25 @@ def busy_stop(state, key):
         refused(MetadataCapacityError, ordinary)
         assert stop(state, key) == "cancelled"
         assert state.controls.status(ACTOR, key) == (None, "confirmed")
+
+
+def lose_publication(state, key):
+    ordinary = state.lanes.ordinary
+    with ExitStack() as held:
+        def exhaust():
+            held.enter_context(ordinary())
+            held.enter_context(ordinary())
+            refused(MetadataCapacityError, ordinary)
+            raise ConsoleServiceError(503, "fixture_unavailable", "Session check failed.")
+
+        state.console.run(ACTOR, key, check_session=exhaust)
+        refused(MetadataCapacityError, ordinary)
+        deadline = monotonic() + 2
+        while state.controls.status(ACTOR, key) != (None, "unconfirmed"):
+            assert monotonic() < deadline, "control lane failed to retire joined work"
+            sleep(0.03)
+    assert read(state, key) == "failed"
+    assert not execute(state, key)
 
 
 def stale(state, key):
@@ -254,6 +274,24 @@ def prepare_loss(state, ws):
     return claim, reserve(state)
 
 
+def recover_during_renewal(state, member):
+    # The peer still sees the old deadline while a live heartbeat is committing.
+    connect = state.metadata.connection_factory
+    with connect() as db:
+        db.execute(
+            "UPDATE metadata.app_members SET expires_at=clock_timestamp()+interval '60 ms' "
+            "WHERE incarnation=%s", (member.incarnation,),
+        )
+    with connect() as db:
+        changed = db.execute(
+            "UPDATE metadata.app_members SET expires_at=clock_timestamp()+interval '30 s' "
+            "WHERE incarnation=%s AND expires_at>clock_timestamp()", (member.incarnation,),
+        )
+        assert changed.rowcount == 1
+        db.execute("SELECT pg_sleep(0.07)")
+        state.console.recover()
+
+
 def inspect_loss(state, claim, key, recovered):
     state.console.recover()
     workspace, tx, revision = claim
@@ -297,6 +335,8 @@ def exercise_controls(
         assert call(remote, stop, key) == "cancelled"
         assert not call(issuer, execute, key)
         call(observer, confirmed, key)
+    with stage("lost-publication"):
+        call(issuer, lose_publication, call(issuer, reserve))
     with stage("expire-reservation"):
         call(issuer, expire_reservation)
     with stage("close-and-export"):
@@ -322,6 +362,8 @@ def exercise_controls(
             call(issuer, capacity)
     with stage("commit-pending"):
         claim, key = call(issuer, prepare_loss, ws)
+        if observer != issuer:
+            call(observer, recover_during_renewal, joined[issuer])
         call(observer, inspect_loss, claim, key, False)
     with stage("replace-query-owner"):
         peers = owners.lose(issuer)
