@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import re
 import secrets
 from threading import Lock
@@ -295,7 +295,7 @@ class SnapshotReads:
                     if (actor, profile) in files:
                         # Pending reservations know the file before role selection.
                         evidence.add((actor, profile, None))
-                        evidence.add((actor, profile, TargetPermissions.from_grant(profile, grant)))
+                        evidence.add((actor, profile, TargetPermissions.from_grant(profile, grant).role_rights()))
             return evidence
 
         previous, current = granted(before), granted(after)
@@ -306,7 +306,7 @@ class SnapshotReads:
                 handle = self._handles.get(key)
                 if handle is None or handle.retired:
                     continue
-                role = replace(handle.scope.permissions, lifetime=None) if handle.scope else None
+                role = handle.scope.permissions.role_rights() if handle.scope else None
                 grant = binding.actor_id, binding.identity.profile_id, role
                 if grant not in previous:
                     signals.extend(self._retire(handle))

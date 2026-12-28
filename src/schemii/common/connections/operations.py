@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 from threading import Event
 from typing import TYPE_CHECKING
 
@@ -64,6 +64,12 @@ class TargetPermissions:
     role_id: str | None = None
     grant_revision: int = 0
     lifetime: GrantLifetime | TargetPermissions | None = field(default=None, repr=False)
+
+    def role_rights(self) -> TargetPermissions:
+        """Compare local role snapshots only. Delivery checks the full evidence."""
+        if self.grant_revision or self.lifetime is not None:
+            return replace(self, grant_revision=0, lifetime=None)
+        return self
 
     @property
     def revoked(self) -> bool:

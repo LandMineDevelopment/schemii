@@ -116,10 +116,7 @@ def _report_grants(roles, dashboard_id):
 
 
 def _grant_key(permissions, report=None):
-    # The process-local signal tracks rights. Cross-process generations
-    # belong to the captured decision, never to the local event key.
-    if permissions.grant_revision:
-        permissions = replace(permissions, grant_revision=0)
+    permissions = permissions.role_rights()
     return permissions if report is None else (
         permissions, report['owner_id'], report['can_export'], report['can_drill'])
 
@@ -135,7 +132,7 @@ def _grants(state, actor, product, key, dashboard_id):
             for row in _report_grants(roles, dashboard_id)
             if row['connection_id'] == key and row['has_access'] and row['connected']
         }
-    grants = {TargetPermissions.from_grant(key, row)
+    grants = {TargetPermissions.from_grant(key, row).role_rights()
               for row in memory_authoring_grants(roles, product, connection_id=key)}
     required = set(_authoring_capabilities(product, key, ()))
     if any(required.issubset(role['capabilities']) for role in roles):
