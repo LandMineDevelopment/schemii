@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
 
+import { ApiError } from "#common/http.js";
 import { createSqlConsole } from "../src/schemii/schemii/web/assets/sql-console.js";
 import { api } from "../src/schemii/schemii/web/assets/api.js";
 import { Control, install, library } from "./console-fixture.js";
@@ -263,4 +264,36 @@ test("teardown dismisses an open library review and disables its stale confirmat
   assert.equal(modal.open, false);
   await approve.onclick();
   assert.equal(ui.savedQueries.children.length, 0);
+});
+
+for (const lost of [false, true]) test(`saved raw session is ${lost ? "unreachable" : "expired"}`, async t => {
+  const key = "schemii.sql.raw-session-id.work";
+  const data = new Map([[key, "raw_" + "1".repeat(32)]]);
+  install(t, "sessionStorage", { getItem: k => data.get(k), setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) });
+  let review;
+  const calls = [];
+  const ui = consoleUI(t, {
+    getRawSession: async () => {
+      calls.push("status");
+      throw new ApiError("unavailable", lost ? { status: 503, code: "owner_unavailable" } : { status: 410 });
+    },
+    closeRawSession: async () => calls.push("disconnect"), runRawSql: async () => calls.push("sql"),
+  }, {
+    confirm: decision => { review = decision; }, onError: failure => assert.equal(failure.code, "owner_unavailable"),
+    writeModeToggleButton: new Control(), transactionStatus: new Control(), commitButton: new Control(), rollbackButton: new Control(),
+  });
+  await settle();
+  assert.equal(data.has(key), lost);
+  if (lost) {
+    assert.equal(ui.runButton["aria-label"], "Check session");
+    ui.writeModeToggleButton.emit("click");
+    await settle();
+    assert.match(review.message, /may still be open/);
+    assert.ok(data.has(key));
+    await review.callback();
+    await review.callback();
+  }
+  assert.equal(data.has(key), false);
+  assert.equal(ui.writeModeToggleButton["aria-pressed"], "false");
+  assert.deepEqual(calls, lost ? ["status", "status"] : ["status"]);
 });

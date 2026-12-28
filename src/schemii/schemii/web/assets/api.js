@@ -190,10 +190,17 @@ export async function discoverConnections(options) {
 export const api = Object.freeze({
   async listRawSessions(workspaceId, options) {
     const root = `${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions`;
-    const list = await consoleRequest(root, options);
+    const list = await requestJson(root, options);
     if (!list.sessionIds) return list;
-    const sessions = await Promise.all(list.sessionIds.map(id => consoleRequest(`${root}/${encodeURIComponent(id)}`, options)));
-    return { sessions };
+    const rows = await Promise.all(list.sessionIds.map(async id => {
+      try { return await requestJson(`${root}/${encodeURIComponent(id)}`, options); }
+      catch (error) {
+        if (options?.signal?.aborted || !(error instanceof ApiError) || [401, 403].includes(error.status)) throw error;
+        return null;
+      }
+    }));
+    const sessions = rows.filter(Boolean);
+    return { sessions, unavailable: rows.length - sessions.length };
   },
   createRawSession: (workspaceId, body) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions`, { method: "POST", body }),
   getRawSession: (workspaceId, id, options) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(id)}`, options),

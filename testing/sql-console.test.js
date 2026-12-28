@@ -272,6 +272,32 @@ test("transactions require a fresh eligible list, recover automatically and reta
   await completion;
 });
 
+test("unavailable owner leaves healthy transactions usable without permitting group actions", async t => {
+  const body = controls(t), counts = [];
+  let offline = true;
+  install(t, "fetch", async url => {
+    const id = url.split("/").at(-1);
+    if (id === "sessions") return Response.json({ sessionIds: ["first", "second"] });
+    if (offline && id === "first") return Response.json({ error: { code: "owner_unavailable" } }, { status: 503 });
+    return Response.json({ ...session, id, transactionStatus: "intrans", revision: 1 });
+  });
+  const closed = openConsoleTransactions({ workspaceId: "work", onCount: count => counts.push(count) });
+  const lookup = label => body.find(node => node.textContent === label);
+  await settle();
+  assert.ok(lookup("1 confirmed open · 1 session unavailable"));
+  assert.equal(lookup("Commit").disabled, false);
+  assert.ok(lookup("Commit all").disabled && lookup("Roll back all").disabled);
+  lookup("Commit all").onclick();
+  assert.equal(body.children.length, 1);
+  offline = false;
+  await lookup("Refresh").onclick();
+  assert.ok(lookup("2 open transactions"));
+  assert.ok(!lookup("Commit all").disabled && !lookup("Roll back all").disabled);
+  assert.deepEqual(counts, [null, 2]);
+  lookup("Close").onclick();
+  await closed;
+});
+
 function writeConsole(t, api, confirm = null) {
   const ui = library(t, {
     getConsoleSettings: async () => ({ revision: 1 }), createRawSession: async () => session,

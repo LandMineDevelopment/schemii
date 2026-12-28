@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.handoff import Pinned
 from schemii.common.metadata.membership import MemberRef, MembershipLost
 from schemii.common.metadata.permits import Ticket
@@ -130,11 +131,16 @@ def retained(sources, cursor, actor, intent):
         FROM metadata.retained_handles h JOIN metadata.permit_grants g USING (generation)
         WHERE h.actor=%s AND h.kind=%s AND h.resource_id=%s
           AND h.workspace_id IS NOT DISTINCT FROM %s
-          AND g.lane='retained' AND NOT g.blocked FOR SHARE OF h,g
+          AND g.lane='retained' FOR SHARE OF h,g
     """,
         (actor, kind, key, workspace),
     )
     row = cursor.fetchone()
+    if not row and intent.purpose in ("retained.session.view", "retained.session.close"):
+        raise ApiProblem(410, "console_session_gone", "This session is no longer registered.")
+    # Loss of contact does not prove termination. Blocked handles stay fenced.
+    if row and row["blocked"]:
+        row = None
     if (
         row
         and kind == "transaction"

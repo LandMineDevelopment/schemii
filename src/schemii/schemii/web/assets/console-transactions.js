@@ -76,7 +76,7 @@ export function createTransactionControl({ api, workspace, sessionId, onChange, 
     if (!id || !api.listRawSessions) return display(0);
     try {
       const result = await api.listRawSessions(id, { signal: getSignal() });
-      if (request === pending && workspace()?.id === id) display(result.sessions.filter(isOpen).length);
+      if (request === pending && workspace()?.id === id) display(result.unavailable ? null : result.sessions.filter(isOpen).length);
     } catch {
       if (request === pending && workspace()?.id === id) display(null);
     }
@@ -127,13 +127,14 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
     ]), element("footer", { className: "ui-dialog__actions" }, [
       element("div", {}, [rollbackAll, commitAll]), element("div", {}, [refresh, close]),
     ]));
-  let sessions = [], busy = false, disposed = false, timer, requestGeneration = 0, renderKey = null;
+  let sessions = [], unavailable = 0, busy = false, disposed = false, timer, requestGeneration = 0, renderKey = null;
   let resolveClosed;
   const closed = new Promise(resolve => { resolveClosed = resolve; });
   function controls() {
     const focused = document.activeElement;
-    commitAll.disabled = busy || !sessions.length || !sessions.every(item => eligible(item, "COMMIT"));
-    rollbackAll.disabled = busy || !sessions.length || !sessions.every(item => eligible(item, "ROLLBACK"));
+    const blocked = busy || unavailable > 0 || !sessions.length;
+    commitAll.disabled = blocked || !sessions.every(item => eligible(item, "COMMIT"));
+    rollbackAll.disabled = blocked || !sessions.every(item => eligible(item, "ROLLBACK"));
     refresh.disabled = close.disabled = busy;
     if (!busy && (focused === commitAll || focused === rollbackAll) && focused.disabled) refresh.focus();
   }
@@ -176,7 +177,8 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
     }
   }
   function render(key) {
-    status.textContent = sessions.length ? `${sessions.length} open transaction${sessions.length === 1 ? "" : "s"}` : "No open transactions.";
+    status.textContent = unavailable ? `${sessions.length} confirmed open · ${unavailable} session${unavailable === 1 ? "" : "s"} unavailable`
+      : sessions.length ? `${sessions.length} open transaction${sessions.length === 1 ? "" : "s"}` : "No open transactions.";
     if (key !== renderKey) {
       if (list.contains(document.activeElement)) refresh.focus();
       renderKey = key; list.replaceChildren();
@@ -220,11 +222,12 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
     try {
       const result = await api.listRawSessions(workspaceId, { signal });
       if (disposed || busy || generation !== requestGeneration) return;
-      connectionError.textContent = "";
+      unavailable = result.unavailable ?? 0;
+      connectionError.textContent = unavailable ? "Showing verified transactions only. Refresh to check the other sessions." : "";
       const next = result.sessions.filter(isOpen);
       const key = JSON.stringify(next.map(session => [session.id, session.revision, session.status, session.transactionStatus, session.expiresAt]));
       if (key !== renderKey) sessions = next;
-      onCount(next.length);
+      onCount(unavailable ? null : next.length);
       render(key);
     } catch (failure) {
       if (disposed || busy || generation !== requestGeneration) return;
@@ -238,8 +241,8 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
       controls();
     } finally { if (!disposed && !busy && generation === requestGeneration) timer = setTimeout(load, 1500); }
   }
-  commitAll.onclick = () => void runAction("COMMIT", [...sessions]);
-  rollbackAll.onclick = () => void runAction("ROLLBACK", [...sessions]);
+  commitAll.onclick = () => { if (!commitAll.disabled) void runAction("COMMIT", [...sessions]); };
+  rollbackAll.onclick = () => { if (!rollbackAll.disabled) void runAction("ROLLBACK", [...sessions]); };
   refresh.onclick = load;
   close.onclick = () => dialog.close();
   signal?.addEventListener("abort", close.onclick, { once: true });

@@ -10,13 +10,30 @@ import anyio
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends.errors import ConsoleCancelledError, CommitUncertainError
+from schemii.common.connections.handoff import Intent
+from schemii.common.metadata.membership import MembershipLost
 from schemii.common.query_executions.commands import Commands
+from schemii.product_placement import resolve
 from schemii.schemii.console.copy_upload import transfer
 from schemii.schemii.console.raw_session import (
     RawSessionService,
     SqlCreate,
     download_copy_direct,
 )
+
+
+class SessionPlacementTest(unittest.TestCase):
+    def test_retired_and_blocked_sessions_are_distinct(self):
+        cursor = Mock()
+        for action in ("view", "close"):
+            request = Intent("retained.session." + action, "raw_session", "workspace")
+            cursor.fetchone.return_value = None
+            with self.assertRaises(ApiProblem) as expired:
+                resolve(Mock(), cursor, "actor", None, request)
+            self.assertEqual(expired.exception.status_code, 410)
+            cursor.fetchone.return_value = {"blocked": True}
+            with self.assertRaises(MembershipLost):
+                resolve(Mock(), cursor, "actor", None, request)
 
 
 class CopyDownloadTest(unittest.IsolatedAsyncioTestCase):
