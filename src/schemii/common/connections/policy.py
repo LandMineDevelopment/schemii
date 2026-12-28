@@ -107,6 +107,7 @@ class MetadataControlPlaneTargetPolicy:
     hosts: frozenset[str]
     ports: frozenset[int]
     database: str
+    endpoint_aliases: frozenset[tuple[str, int]] = frozenset()
 
     @classmethod
     def from_dsn(
@@ -114,6 +115,7 @@ class MetadataControlPlaneTargetPolicy:
         dsn: str,
         *,
         host_aliases: tuple[str, ...] = (),
+        endpoint_aliases: tuple[tuple[str, int], ...] = (),
     ) -> "MetadataControlPlaneTargetPolicy":
         # Without keyword overrides, libpq's parsed values are decoded strings.
         values = cast(dict[str, str], conninfo_to_dict(dsn))
@@ -140,16 +142,21 @@ class MetadataControlPlaneTargetPolicy:
             raise ValueError("metadata DSN contains an invalid port") from error
         if not ports or any(port < 1 or port > 65535 for port in ports):
             raise ValueError("metadata DSN contains an invalid port")
-        return cls(hosts=hosts, ports=ports, database=database)
+        aliases = set()
+        for host, port in endpoint_aliases:
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError("metadata alias contains an invalid port")
+            aliases.add((_normalize_configured_host(host), port))
+        return cls(hosts=hosts, ports=ports, database=database, endpoint_aliases=frozenset(aliases))
 
     def validate(
         self,
         target: PostgresConnectionMetadata | ResolvedPostgresConnection,
     ) -> None:
-        if (
-            _normalize_host(target.host) in self.hosts
-            and target.port in self.ports
-        ):
+        host = _normalize_host(target.host)
+        if (host in self.hosts and target.port in self.ports) or (
+            host, target.port
+        ) in self.endpoint_aliases:
             raise ConnectionTargetForbiddenError(
                 "The application metadata server cannot be used as a PostgreSQL target",
                 code="metadata_control_plane_target_forbidden",

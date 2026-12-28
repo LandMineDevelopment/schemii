@@ -1,12 +1,12 @@
 # Sourced only by start.sh. No application stack, inherited DSN or published port.
 [[ ${BASH_SOURCE[1]-} -ef "$ROOT_DIR/start.sh" ]] || exit 2
 adapter_seconds=27
-legacy_setup=
+extra_setup=
 if [[ $# != 1 ]]; then
   [[ $1 == --test-adapters ]] || fail "$1 takes no options"
   case "${2-}:$#" in
     --managed:2|--assistant:2) ;;
-    --recovery:2) legacy_setup='CREATE DATABASE legacy OWNER metadata_login;' ;;
+    --recovery:2) extra_setup='CREATE DATABASE legacy OWNER metadata_login;' ;;
     --owners:3) [[ $3 =~ ^[1-9][0-9]*$ ]] || fail "--owners needs a positive process count" ;;
     *) fail "use --test-adapters with --managed, --recovery, --assistant or --owners N" ;;
   esac
@@ -124,6 +124,16 @@ exercise() {
   writer=$(openssl rand -hex 24)
   reader=$(openssl rand -hex 24)
   metadata=$(openssl rand -hex 24)
+  if [[ ${1-} == --owners ]]; then
+    # Shared, unprivileged LOGIN roles. The credentials and server exist only in this fixture.
+    extra_setup="CREATE ROLE schemii_metadata_ordinary LOGIN NOINHERIT CONNECTION LIMIT 3 PASSWORD '$metadata';
+CREATE ROLE schemii_metadata_control LOGIN NOINHERIT CONNECTION LIMIT 2 PASSWORD '$metadata';
+CREATE ROLE schemii_metadata_readiness LOGIN NOINHERIT CONNECTION LIMIT 1 PASSWORD '$metadata';
+CREATE ROLE schemii_metadata_migration LOGIN NOINHERIT CONNECTION LIMIT 1 PASSWORD '$metadata';
+CREATE ROLE schemii_metadata_recovery LOGIN NOINHERIT CONNECTION LIMIT 8 PASSWORD '$metadata';
+GRANT metadata_login TO schemii_metadata_ordinary, schemii_metadata_control,
+  schemii_metadata_migration, schemii_metadata_recovery WITH INHERIT TRUE, SET FALSE;"
+  fi
   printf '%s\n' "$writer" "$reader" > "$root/logins"
   printf '%s\n' "$metadata" > "$root/metadata"
   chgrp "$SCHEMII_WRITABLE_GID" "$root/logins" "$root/metadata" "$root/managed" "$root/managed/"*
@@ -159,7 +169,7 @@ GRANT SELECT ON notes, pages, links TO reader;
 \connect postgres postgres /tmp 55432
 CREATE ROLE metadata_login LOGIN PASSWORD '$metadata';
 CREATE DATABASE claims OWNER metadata_login;
-$legacy_setup
+$extra_setup
 SQL
   then fail "PostgreSQL fixture failed to initialize or authenticate"; fi
   snapshot_check_identity
@@ -184,6 +194,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/working_claims.py,dst=/testing/working_claims.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/working_reviews.py,dst=/testing/working_reviews.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_grants.py,dst=/testing/owner_grants.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/owner_capacity.py,dst=/testing/owner_capacity.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \

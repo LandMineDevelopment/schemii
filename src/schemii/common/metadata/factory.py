@@ -18,12 +18,10 @@ from schemii.common.connections.policy import (
     MetadataControlPlaneTargetPolicy,
 )
 
+from .capacity import control_factory
 from .config import MetadataConfig
 from .crypto import CredentialCipher
-from .database import (
-    MetadataConnectionFactory,
-    MetadataReadinessProbe,
-)
+from .database import MetadataReadinessProbe
 from .serving import ApplicationConnections, ServingOwner
 from .limit_events import (
     InMemoryLimitEventRecorder,
@@ -134,15 +132,7 @@ def create_metadata_repositories(
 
     connection_factory = ApplicationConnections(config)
     cipher = CredentialCipher(read_encryption_key(config.encryption_key_file))
-    readiness_factory = MetadataConnectionFactory(
-        config,
-        statement_timeout_ms=2_000,
-        lock_timeout_ms=1_000,
-        idle_transaction_timeout_ms=2_000,
-        maximum_connections=2,
-        connect_timeout=min(config.connect_timeout, 2),
-        application_name="schemii-metadata-readiness",
-    )
+    readiness_factory = control_factory(config, "readiness")
 
     def close_runtime() -> None:
         try:

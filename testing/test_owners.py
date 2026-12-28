@@ -380,6 +380,10 @@ def exercise(report, stage, deadline):
                 initial[0]
             ]
             report["grant_owners"] = exercise_grants(owners, members, profile, managed)
+        with stage("metadata-capacity"):
+            from owner_capacity import exercise_capacity
+
+            report["metadata_lanes"] = exercise_capacity(owners, members)
         with stage("forced-loss"):
             victim = initial[0]
             owners.call(initial, interruptible)

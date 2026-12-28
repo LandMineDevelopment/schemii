@@ -47,6 +47,14 @@
       },
       "postgres_max_connections": 100,
       "metadata_reserve": 8,
+      "metadata_role_budget": {
+        "ordinary": 64,
+        "control": 8,
+        "readiness": 4,
+        "migration": 1,
+        "recovery": 8,
+        "administrative": 8
+      },
       "python": "3.12",
       "reason": "Digest-pinned Python image with container networking, UID, cgroup and read-only isolation.",
       "configuration": {

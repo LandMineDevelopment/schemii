@@ -28,8 +28,10 @@ Use this check when changing runtime inputs. A passing source check reports
 - **Database access.** Bootstrap scripts create and update restricted login roles.
   The application connects with its metadata role and excludes the metadata
   endpoint from query targets. Each PostgreSQL server allows 100 connections.
-  The metadata pool uses at most 16, with at least eight connections reserved
-  for recovery in the contract. Target admission is separate.
+  Single mode allows 16 ordinary connections, two readiness probes and one
+  dedicated serving session. Migration and startup recovery stay on that
+  exact session. The server budget preserves at least eight further slots
+  for recovery. Target admission is separate.
 - **Build.** The Python 3.12 image builds a wheel with the SQL migrations and
   web assets for all three products and their common package. The checker
   compares the Python constraints, Node and Pi package lock, dependency input
@@ -48,6 +50,37 @@ separately.
 | Tile preview | 10,000 rows, 8 MiB |
 | Dashboard preview | 50,000 rows, 32 MiB |
 | Preview stream and export deadlines | 120 and 900 seconds respectively |
+
+## Internal metadata capacity rehearsal
+
+Only the disposable owners fixture uses the cluster connection factory.
+Every process uses the same five restricted PostgreSQL LOGIN roles on a
+dedicated metadata server. The server enforces CONNECTION LIMIT across all
+processes and databases, including idle and draining connections. A new app
+allocates no slots until it works. Local ceilings can vary and never increase
+the shared cap. Cluster authentication reads close instead of parking sockets.
+
+| Role suffix after `schemii_metadata_` | Shared reference limit |
+| --- | ---: |
+| ordinary | 64 |
+| control (membership, Stop) | 8 |
+| readiness | 4 |
+| migration (pinned session) | 1 |
+| recovery | 8 |
+
+The reference limits total 85. Keep eight additional administrative slots
+and account separately for PostgreSQL's own reserved slots, three by default.
+Check every login against the actual role and database limits. A lower limit
+requires draining excess sessions before changing the contract together.
+Do not share the endpoint with unrelated login traffic. The fixture uses
+smaller ordinary and control limits to reach saturation quickly.
+
+This contract requires a trusted direct endpoint, an explicit database and
+credentials scoped to each lane. A transaction or statement pool cannot keep
+a session pin across commits. Other pools and multi-host fallback are not
+admitted either. Supply each service name, address and pool alias with its
+listening port to the target policy, including aliases not used for login.
+An unlisted DNS alias cannot be inferred from a connection string.
 
 ## HTTPS origins
 

@@ -37,6 +37,14 @@ _CONNECTION_FAILURES = (
 )
 
 
+def open_metadata_role(dsn: str, login: str, **options: Any) -> Any:
+    """Open in autocommit for the capacity check before lending a session."""
+    try:
+        return psycopg.connect(dsn, user=login, autocommit=True, **options)
+    except psycopg.errors.TooManyConnections as error:
+        raise MetadataCapacityError("Metadata is busy. Try again shortly.") from error
+
+
 def transaction_active(cursor: Any) -> bool:
     return (
         cursor.connection.info.transaction_status
@@ -196,40 +204,27 @@ class MetadataConnectionFactory:
         maximum_connections: int | None = None,
         connect_timeout: int | None = None,
         application_name: str | None = None,
+        idle_reads: bool = True,
     ) -> None:
         self._config = config
         self._connect = connect
-        self._statement_timeout_ms = (
-            config.statement_timeout_ms
-            if statement_timeout_ms is None
-            else statement_timeout_ms
-        )
-        self._lock_timeout_ms = (
-            config.lock_timeout_ms if lock_timeout_ms is None else lock_timeout_ms
-        )
-        self._idle_transaction_timeout_ms = (
-            config.idle_transaction_timeout_ms
-            if idle_transaction_timeout_ms is None
-            else idle_transaction_timeout_ms
-        )
-        self._maximum_connections = (
-            config.maximum_connections
-            if maximum_connections is None
-            else maximum_connections
-        )
-        self._connect_timeout = (
-            config.connect_timeout if connect_timeout is None else connect_timeout
-        )
-        self._application_name = application_name or config.application_name
-        for name, value in (
-            ("statement_timeout_ms", self._statement_timeout_ms),
-            ("lock_timeout_ms", self._lock_timeout_ms),
-            ("idle_transaction_timeout_ms", self._idle_transaction_timeout_ms),
-            ("maximum_connections", self._maximum_connections),
-            ("connect_timeout", self._connect_timeout),
-        ):
+        self._idle_reads = idle_reads
+
+        def limit(name: str, value: int | None) -> int:
+            if value is None:
+                value = getattr(config, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"metadata {name} must be a positive integer")
+            return value
+
+        self._statement_timeout_ms = limit("statement_timeout_ms", statement_timeout_ms)
+        self._lock_timeout_ms = limit("lock_timeout_ms", lock_timeout_ms)
+        self._idle_transaction_timeout_ms = limit(
+            "idle_transaction_timeout_ms", idle_transaction_timeout_ms
+        )
+        self._maximum_connections = limit("maximum_connections", maximum_connections)
+        self._connect_timeout = limit("connect_timeout", connect_timeout)
+        self._application_name = application_name or config.application_name
         self._condition = Condition()
         self._active = self._peak_active = self._admitted = self._rejected = 0
         self._connection_failures = 0
@@ -376,10 +371,11 @@ class MetadataConnectionFactory:
             with connection.transaction(), connection.cursor() as cursor:
                 cursor.execute(sql, parameters)
                 rows = cursor.fetchall()
-            self._reset_read(connection)
-            _, current = self._credentials()
-            if generation == current:
-                parked = self._park(connection, generation)
+            if self._idle_reads:
+                self._reset_read(connection)
+                _, current = self._credentials()
+                if generation == current:
+                    parked = self._park(connection, generation)
             return rows
         except _CONNECTION_FAILURES as error:
             raise MetadataStorageUnavailableError(_UNAVAILABLE) from error
@@ -547,6 +543,8 @@ class MetadataReadinessProbe:
                 row = cursor.fetchone()
                 if row is None or int(row["ready"]) != 1:
                     raise RuntimeError("metadata readiness query returned no row")
+        except MetadataStorageUnavailableError:
+            raise
         except Exception as error:
             raise MetadataStorageUnavailableError(_UNAVAILABLE) from error
         finally:
