@@ -1,4 +1,5 @@
 import { ApiError, DEFAULT_REQUEST_TIMEOUT_MS, requestJson } from "#common/http.js";
+import { QueryControl, transferRequest } from "#common/query-control.js";
 import { validDiagramProfile } from "./workspace-state.js";
 
 const API_ROOT = "/api/v1";
@@ -79,43 +80,53 @@ const readsRoot = id => `${SNAPSHOT_ROOT}/${encodeURIComponent(id)}/reads`;
 const readPath = (id, readId) => `${readsRoot(id)}/${encodeURIComponent(readId)}`;
 export const SNAPSHOT_PAGE_SIZE = 50;
 
+const readControl = new WeakMap();
+async function withRead(signal, run) {
+  const control = new QueryControl();
+  readControl.set(signal, control);
+  const detach = control.listen(signal);
+  try { return await run(control); }
+  catch (error) {
+    if (error.code === "request_timeout" || error.name === "TimeoutError") void control.stop();
+    throw error;
+  } finally { detach(); }
+}
+
 export const snapshotReadApi = Object.freeze({
-  reserve: (id, operation, fingerprint, signal) => requestJson(readsRoot(id), {
-    method: "POST", body: { operation, fingerprint }, signal,
-  }),
-  run: (id, readId, body, signal) => requestJson(`${readPath(id, readId)}/run`, { method: "POST", body, signal }),
-  page: (id, readId, offset, signal) => requestJson(
-    `${readPath(id, readId)}?offset=${offset}&limit=${SNAPSHOT_PAGE_SIZE}`, { signal },
-  ),
+  stop: signal => readControl.get(signal)?.stop(),
+  reserve: (id, operation, fingerprint, signal) => withRead(signal, control => requestJson(readsRoot(id), {
+    method: "POST", body: { operation, fingerprint }, signal, control,
+  })),
+  run: (id, readId, body, signal) => withRead(signal, control => requestJson(`${readPath(id, readId)}/run`, { method: "POST", body, signal, control })),
+  page: (id, readId, offset, signal) => withRead(signal, control => requestJson(
+    `${readPath(id, readId)}?offset=${offset}&limit=${SNAPSHOT_PAGE_SIZE}`, { signal, control },
+  )),
   async csv(id, readId, signal) {
-    const response = await fetch(`${readPath(id, readId)}/export.csv`, {
-      credentials: "same-origin", cache: "no-store", headers: { Accept: "text/csv" },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS)]),
+    return withRead(signal, async control => {
+      const { url, method, headers } = await transferRequest(`${readPath(id, readId)}/export.csv`, "GET", control, signal);
+      const response = await fetch(url, {
+        method, credentials: "same-origin", cache: "no-store", headers: { ...headers, Accept: "text/csv" },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS)]),
+      });
+      const type = response.headers.get("Content-Type") || "";
+      if (response.status !== 200 || !response.body || !/^text\/csv(?:;|$)/i.test(type)) {
+        const error = !response.ok && type.startsWith("application/json")
+          ? await response.json().catch(() => null) : null;
+        throw new ApiError("Could not export snapshot rows", { status: response.status, code: error?.error?.code });
+      }
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of response.body) {
+        size += chunk.byteLength;
+        if (size > 4 * 1024 * 1024) throw new ApiError("CSV exceeds the export limit", { status: 422 });
+        chunks.push(chunk);
+      }
+      if (!size) throw new ApiError("Empty CSV response");
+      return new Blob(chunks, { type });
     });
-    const type = response.headers.get("Content-Type") || "";
-    if (response.status !== 200 || !response.body || !/^text\/csv(?:;|$)/i.test(type)) {
-      const error = !response.ok && type.startsWith("application/json")
-        ? await response.json().catch(() => null) : null;
-      throw new ApiError("Could not export snapshot rows", { status: response.status, code: error?.error?.code });
-    }
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of response.body) {
-      size += chunk.byteLength;
-      if (size > 4 * 1024 * 1024) throw new ApiError("CSV exceeds the export limit", { status: 422 });
-      chunks.push(chunk);
-    }
-    if (!size) throw new ApiError("Empty CSV response");
-    return new Blob(chunks, { type });
   },
-  async retire(id, readId) {
-    // Independent of the aborted read. Allow cancellation to outlive pagehide.
-    const response = await fetch(readPath(id, readId), {
-      method: "DELETE", credentials: "same-origin", cache: "no-store", keepalive: true,
-      signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) throw new ApiError("Could not release snapshot rows", { status: response.status });
-  },
+  // Retirement releases the handle. Only a control receipt proves Stop.
+  retire: (id, readId) => requestJson(readPath(id, readId), { method: "DELETE", keepalive: true }),
 });
 
 const consoleRequest = (path, options = {}) => (
@@ -177,15 +188,21 @@ export async function discoverConnections(options) {
 }
 
 export const api = Object.freeze({
-  listRawSessions: (workspaceId, options) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions`, options),
+  async listRawSessions(workspaceId, options) {
+    const root = `${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions`;
+    const list = await consoleRequest(root, options);
+    if (!list.sessionIds) return list;
+    const sessions = await Promise.all(list.sessionIds.map(id => consoleRequest(`${root}/${encodeURIComponent(id)}`, options)));
+    return { sessions };
+  },
   createRawSession: (workspaceId, body) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions`, { method: "POST", body }),
   getRawSession: (workspaceId, id, options) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(id)}`, options),
   closeRawSession: (workspaceId, id) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  runRawSql: (workspaceId, id, sql, commitMode = "manual", expectedRevision) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(id)}/executions`, { method: "POST", body: { sql, commitMode, expectedRevision } }),
-  explainRawSql: (workspaceId, id, sql, analyze, commitMode = "manual") => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(id)}/explain`, { method: "POST", body: { sql, analyze, commitMode } }),
+  runRawSql: (workspaceId, id, sql, commitMode = "manual", expectedRevision, control) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(id)}/executions`, { method: "POST", control, body: { sql, commitMode, expectedRevision } }),
+  explainRawSql: (workspaceId, id, sql, analyze, commitMode = "manual", control) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(id)}/explain`, { method: "POST", control, body: { sql, analyze, commitMode } }),
   getRawExecution: (workspaceId, sessionId, id, options) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(sessionId)}/executions/${encodeURIComponent(id)}`, options),
   getRawActivity: (workspaceId, id, options) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(id)}/activity`, { ...options, timeoutMs: 10000 }),
-  cancelRawSession: (workspaceId, id) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(id)}/cancel`, { method: "POST", body: {} }),
+  cancelRawSession: (workspaceId, id, executionId) => consoleRequest(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(id)}/cancel`, { method: "POST", body: { executionId } }),
   session: options => requestJson(`${API_ROOT}/session`, options),
   readiness: options => requestJson(`${API_ROOT}/readiness`, options),
   discoverConnections,

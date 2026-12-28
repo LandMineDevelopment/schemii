@@ -31,7 +31,7 @@ from .errors import ApiProblem, _response
 from .origins import same_origin
 
 _CONTROL = "/_schemii/resolve"
-_ACTION = re.compile(r"/api/v1/common/operations/([a-f0-9]{32})/(reserve|dispatch)")
+_ACTION = re.compile(r"/api/v1/common/operations/([a-f0-9]{32})/(reserve|dispatch(?:/upload)?)")
 
 
 class Placement(Protocol):
@@ -126,14 +126,21 @@ class Forward(Response):
 
     def __init__(self, path: str, method: str, query: bytes, guard: AbstractContextManager):
         super().__init__()
-        if not path.startswith("/api/v1/") or method not in {"POST", "GET", "PUT", "PATCH"}:
+        if not path.startswith("/api/v1/") or method not in {"POST", "GET", "PUT", "PATCH", "DELETE"}:
             raise PermissionError
         self.path, self.method, self.query, self.guard = path, method, query, guard
 
     async def deliver(self, app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:
-        routed = dict(scope, path=self.path, raw_path=quote(self.path).encode(), method=self.method,
-                      query_string=self.query, headers=[(k, v) for k, v in scope["headers"]
-                                                       if not k.lower().startswith(b"x-schemii-")])
+        headers = [
+            (name, value)
+            for name, value in scope["headers"]
+            if not name.lower().startswith(b"x-schemii-")
+            or (name.lower() == b"x-schemii-copy-receipt" and value == b"required")
+        ]
+        routed = dict(
+            scope, path=self.path, raw_path=quote(self.path).encode(), method=self.method,
+            query_string=self.query, headers=headers,
+        )
         with self.guard:
             await app(routed, receive, send)
 
@@ -155,6 +162,9 @@ class OwnerIngressMiddleware:
             return await Response(status_code=404)(scope, receive, send)
         if match:
             key, action = match.groups()
+            scope["copy_upload"] = action == "dispatch/upload"
+            if scope["copy_upload"]:
+                action = "dispatch"
         else:
             keys = request.headers.getlist("x-schemii-reservation")
             key, action = keys[0] if len(keys) == 1 else "", "resolve"

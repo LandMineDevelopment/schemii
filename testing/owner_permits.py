@@ -163,6 +163,24 @@ def provision(state):
     ledger.configure("retained", Limits(actor=1), expected_revision=0)
 
 
+def verify_handle(state, key, result, member):
+    from schemii.common.connections.handoff import Intent
+    from owner_grants import ACTOR
+    from schemii.retained_placement import retained
+
+    intent = Intent("retained.common.page", key, result)
+    with state.lanes.control() as db, db.cursor() as cursor:
+        refused(MembershipLost, retained, state.connections, cursor, "other", intent)
+        chosen = retained(state.connections, cursor, ACTOR, intent)
+        assert chosen.path == f"/api/v1/common/query-executions/{key}/results/{result}"
+        if member:
+            assert chosen.selection.ticket.owner == member
+            assert chosen.selection.lane == "retained"
+            require_ticket(cursor, chosen.selection.ticket, lane="retained")
+        else:
+            assert chosen.selection.lane is None
+
+
 def bind(state, enabled):
     state.ledger.renew(state.member)
     state.connections.permits = permits(state) if enabled else None

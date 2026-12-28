@@ -1,6 +1,7 @@
 import { browserIdentifier, tabName } from "./console-tabs.js";
 import { copyDirection } from "./sql-statements.js";
 import { element } from "#common/dom.js";
+import { QueryControl, controlledDownload, stopText, transferRequest } from "#common/query-control.js";
 import { ApiError, requestJson } from "#common/http.js";
 import { createElapsedTimer, formatElapsed } from "#common/elapsed-time.js";
 
@@ -75,7 +76,6 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, signal, commitMod
   const stop = element("button", { type: "button", className: "ui-button", text: "Stop", hidden: true });
   const close = element("button", { type: "button", className: "ui-button", text: "Close" });
   const status = element("p", { attrs: { role: "status", "aria-live": "polite", tabindex: "-1" } });
-  const browserLink = element("a", { text: "Open browser download", hidden: true, attrs: { download: "copy-data" } });
   const elapsed = element("span", { attrs: { "aria-label": "COPY elapsed time" } });
   const error = element("p", { attrs: { role: "alert" } });
   if (!direction) error.textContent = "Select one COPY statement with FROM STDIN or TO STDOUT in the editor.";
@@ -86,11 +86,11 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, signal, commitMod
   dialog.append(element("header", { className: "ui-dialog__head" }, [element("h2", { text: "COPY data" })]),
     element("div", { className: "ui-dialog__body" }, [
       element("p", { text: "Runs this SQL in your current database session. SQL options determine the file format. Your transaction stays under your control." }),
-      details, fileLabel, status, element("div", { className: "console-copy-progress" }, [browserLink, elapsed]), error,
+      details, fileLabel, status, element("div", { className: "console-copy-progress" }, [elapsed]), error,
     ]), element("footer", { className: "ui-dialog__actions" }, [upload, download, stop, close]));
   let busy = false, controller = null, stopping = null, transferred = 0, poll = null, polling = null;
   let canTransfer = true, resolveClosed;
-  let direct = false, stopError = null;
+  let control, direct = false, stopError = null;
   const closed = new Promise(resolve => { resolveClosed = resolve; });
   const timer = createElapsedTimer({ onTick: value => { elapsed.textContent = `${formatElapsed(value)}${transferred ? ` · ${transferred.toLocaleString()} bytes` : ""}`; } });
   function setBusy(value) {
@@ -120,9 +120,9 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, signal, commitMod
       await writable?.abort().catch(() => {});
       return;
     }
-    direct = Boolean(writable); stopError = null;
+    control = new QueryControl(); direct = Boolean(writable); stopError = null;
     delete status.dataset.interrupted;
-    setBusy(true); transferred = 0; error.textContent = ""; browserLink.hidden = true;
+    setBusy(true); transferred = 0; error.textContent = "";
     status.textContent = kind === "upload" ? "Uploading COPY data…" : "Downloading COPY data…";
     controller = new AbortController(); timer.start();
     poll = setInterval(() => {
@@ -132,8 +132,9 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, signal, commitMod
     try {
       if (kind === "upload") {
         const ticket = await requestJson(`${base}/copy/uploads`, { method: "POST", body: { sql, commitMode }, signal: controller.signal });
-        const response = await checked(await fetch(`${base}/copy/uploads/${encodeURIComponent(ticket.id)}`, {
-          method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: file.files[0],
+        const upload = await transferRequest(`${base}/copy/uploads/${encodeURIComponent(ticket.id)}`, "PUT", control, controller.signal);
+        const response = await checked(await fetch(upload.url, {
+          method: upload.method, headers: { ...upload.headers, "Content-Type": "application/octet-stream" }, body: file.files[0],
           credentials: "same-origin", signal: controller.signal,
         }));
         receipt = await response.json();
@@ -141,8 +142,9 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, signal, commitMod
         status.textContent = "COPY upload completed.";
         onUpload(receipt);
       } else if (writable) {
-        const response = await fetch(`${base}/copy/download`, {
-          method: "POST", headers: { "Content-Type": "application/json", "X-Schemii-Copy-Receipt": "required" }, body: JSON.stringify({ sql, commitMode }),
+        const download = await transferRequest(`${base}/copy/download`, "POST", control, controller.signal);
+        const response = await fetch(download.url, {
+          method: download.method, headers: { ...download.headers, "Content-Type": "application/json", "X-Schemii-Copy-Receipt": "required" }, body: JSON.stringify({ sql, commitMode }),
           credentials: "same-origin", signal: controller.signal,
         });
         transferred = await streamCopyDownload(response, writable, {
@@ -166,12 +168,13 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, signal, commitMod
       }
     } finally {
       if (document.activeElement === stop) status.focus();
-      clearInterval(poll); poll = null; timer.stop(); controller = null; browserLink.hidden = true; stop.hidden = true;
+      clearInterval(poll); poll = null; timer.stop(); controller = null; stop.hidden = true;
       // A progress sample may predate completion. Always finish on a fresh
       // session view before enabling another transfer.
       await Promise.allSettled([polling, stopping]);
       if (signal?.aborted) return;
-      if (stopError) error.textContent += ` Could not confirm the server stopped: ${stopError.message}`;
+      if (stopError) error.textContent += ` ${stopError.message}`;
+      if (control.stopping && !receipt) status.textContent = "COPY transfer interrupted. " + stopText(await control.stopping);
       // Upload receipts carry the transaction outcome, but their id/status
       // describe the transfer. Never replace a session with the ticket.
       await onStatus({ id: sessionId, transactionStatus: receipt?.transactionStatus ?? "unknown" });
@@ -189,47 +192,37 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, signal, commitMod
   async function browserDownload() {
     const ticket = await requestJson(`${base}/copy/downloads`, { method: "POST", body: { sql, commitMode }, signal: controller.signal });
     const ticketPath = `${base}/copy/downloads/${encodeURIComponent(ticket.id)}`;
-    browserLink.href = ticketPath; browserLink.hidden = false; browserLink.click();
-    status.textContent = "Starting browser download… If it does not start, use Open browser download.";
-    while (true) {
-      const state = await requestJson(`${ticketPath}/status`, { signal: controller.signal });
-      if (state.status === "succeeded") {
-        browserLink.hidden = true;
-        status.textContent = "COPY completed. Check your browser downloads for the file.";
-        return;
-      }
-      if (state.status === "failed") { browserLink.hidden = true; throw new Error(state.errorMessage || "COPY download failed."); }
-      if (state.status === "running") { browserLink.hidden = true; status.textContent = "Downloading COPY data…"; }
-      await new Promise((resolve, reject) => {
-        const signal = controller.signal;
-        const cancel = () => { clearTimeout(timeout); reject(new DOMException("Aborted", "AbortError")); };
-        const timeout = setTimeout(() => { signal.removeEventListener("abort", cancel); resolve(); }, 500);
-        if (signal.aborted) cancel();
-        else signal.addEventListener("abort", cancel, { once: true });
-      });
+    const outcome = await controlledDownload(ticketPath, {
+      control, signal: controller.signal, current: () => !controller.signal.aborted,
+      update: text => { status.textContent = text; },
+    });
+    if (outcome !== "completed") throw new Error(stopText(outcome));
+    const receipt = await requestJson(`${ticketPath}/status`, { signal: controller.signal });
+    if (receipt.id !== ticket.id || receipt.status !== "succeeded") {
+      throw new Error(receipt.errorMessage || "COPY download could not be confirmed.");
     }
+    status.textContent = "COPY completed. Check your browser downloads for the file.";
   }
   stop.onclick = async () => {
     const transfer = controller;
     if (!transfer || stopping) return;
     status.textContent = "Stopping COPY…"; status.focus(); stop.disabled = true;
-    // Interrupt the local write before the server can end the stream. Keep
-    // the server request independent so it can still stop a blocked read.
     if (direct) transfer.abort();
     try {
-      stopping = requestJson(`${base}/cancel`, { method: "POST" });
-      await stopping;
-      transfer.abort();
-    } catch (failure) {
-      if (direct) stopError = failure;
-      else { error.textContent = failure.message; stop.disabled = false; }
-      if (!signal?.aborted) onError(failure);
+      stopping = control.stop();
+      const state = await stopping;
+      if (!["confirmed", "completed"].includes(state)) {
+        stopError = new Error(stopText(state));
+        if (!signal?.aborted) onError(stopError);
+      }
+      if (state !== "completed" || !control.id) transfer.abort();
     } finally { stopping = null; }
   };
   upload.onclick = () => perform("upload"); download.onclick = () => perform("download");
   close.onclick = () => dialog.close();
   dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
   function retire() {
+    if (controller) void control.stop();
     controller?.abort();
     dialog.close();
   }

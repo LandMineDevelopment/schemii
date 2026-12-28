@@ -69,6 +69,33 @@ test('reserve one whole stream before sending data and never resend after owner 
   }
   await requestJson('/api/v1/schemer/dashboards/s', { fetcher,method:'PUT',body:{tiles:[]} });
   assert.equal(calls.at(-1)[1], 'PUT');
+  const copy = 'schemii/workspaces/ws/console/sessions/raw/copy';
+  const ticket = 'cpy_' + 'a'.repeat(32);
+  for (const [method, path, purpose, resource, item] of [
+    ['GET','schemii/snapshot-workspaces/sw/reads/r?offset=5&limit=2','read.page','r','sw'],
+    ['POST','schemii/workspaces/ws/console/sessions/raw/cancel','session.stop','raw','ws'],
+    ['PUT',copy + '/uploads/' + ticket,'session.put','raw','ws:' + ticket],
+    ['POST',copy + '/download','session.stream','raw','ws'],
+    ['GET',copy + '/downloads/' + ticket,'session.save','raw','ws:' + ticket],
+    ['GET',copy + '/downloads/' + ticket + '/status','session.receipt','raw','ws:' + ticket],
+    ['GET','common/query-executions/q/results/r?cursor=secret','common.page','q','r'],
+    ['GET','schemii/workspaces/ws/console/executions/q/results/r/export.csv','execution.export','q','ws:r'],
+    ['DELETE','schemii/snapshot-workspaces/sw/reads/r','read.close','r','sw'],
+  ]) {
+    const calls = [];
+    await requestJson('/api/v1/' + path, { method, fetcher: async (url, options) => {
+      calls.push({ url, ...options });
+      return Response.json({ reservation: 'b'.repeat(32) });
+    } });
+    assert.equal(calls.length, 2);
+    assert.deepEqual(JSON.parse(calls[0].body), { purpose: 'retained.' + purpose, resource, item });
+    assert.equal(calls[1].method, 'POST');
+    assert.equal(calls[1].url.endsWith(method === 'PUT' ? '/dispatch/upload' : '/dispatch'), true);
+    assert.equal(calls[1].headers['Query-Page'], path.split('?')[1]);
+  }
+  const invalid = '/api/v1/' + copy + '/uploads/' + ticket + '/status';
+  await requestJson(invalid, { method:'PUT', fetcher });
+  assert.equal(calls.at(-1)[0], invalid);
   let count=0;
   await assert.rejects(requestJson('/api/v1/schemer/dashboards/closed/context', { fetcher: async () => {
     count++;
@@ -105,4 +132,28 @@ test('a retained tile can still request a fresh export after a title-only save',
   await cache.download(denied);
   assert.equal(denied.booking, undefined);
   streams.stop();
+});
+
+import { createSnapshotReader } from '../src/schemii/schemii/web/assets/snapshot-reads.js';
+test('a file Stop waits for the exact control, never an abort or handle retirement', async () => {
+  let settle, read, last, observed;
+  const saved = { id: 'sw', fingerprint: 'original' };
+  const api = {
+    reserve: (id, op, fingerprint, signal) => new Promise((resolve, reject) => {
+      read = signal;
+      signal.addEventListener('abort', () => reject(new Error('browser aborted')));
+    }),
+    stop: signal => new Promise(resolve => { observed = signal; settle = resolve; }),
+  };
+  const reader = createSnapshotReader(api, {
+    workspace: () => saved, render: state => { last = state; }, invalidate: assert.fail,
+  });
+  const work = reader.run({ operation: 'query', sql: 'select 1' });
+  const pending = reader.stop();
+  await work;
+  assert.ok(read.aborted && read === observed);
+  assert.match(last.notice, /Waiting for confirmation/);
+  settle('unconfirmed');
+  await pending;
+  assert.match(last.notice, /could not be confirmed/);
 });

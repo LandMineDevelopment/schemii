@@ -1,3 +1,4 @@
+import { api } from "./api.js";
 import { element } from "#common/dom.js";
 import { requestJson } from "#common/http.js";
 import { confirmAction } from "#common/confirmation.js";
@@ -217,7 +218,7 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
     if (disposed || busy) return;
     const generation = ++requestGeneration;
     try {
-      const result = await requestJson(base, { signal });
+      const result = await api.listRawSessions(workspaceId, { signal });
       if (disposed || busy || generation !== requestGeneration) return;
       connectionError.textContent = "";
       const next = result.sessions.filter(isOpen);

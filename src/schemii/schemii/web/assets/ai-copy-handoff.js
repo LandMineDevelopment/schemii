@@ -1,4 +1,5 @@
 import { element } from '#common/dom.js';
+import { QueryControl, controlledDownload, transferRequest, stopText } from '#common/query-control.js';
 import { requestJson } from '#common/http.js';
 
 export function validateCopyHandoff(receipt, workspaceId, origin = globalThis.location?.origin) {
@@ -21,39 +22,81 @@ export function openCopyHandoff(receipt, workspaceId, signal) {
   const status = element('p', { attrs: { role: 'status', 'aria-live': 'polite' } });
   const error = element('p', { attrs: { role: 'alert' } });
   const file = element('input', { type: 'file', attrs: { 'aria-label': 'COPY input file' } });
-  const start = element(handoff.direction === 'upload' ? 'button' : 'a', { text: handoff.direction === 'upload' ? 'Upload selected file' : 'Download COPY file', className: 'ui-button', attrs: handoff.direction === 'upload' ? { type: 'button' } : { href: handoff.url, download: 'copy-data' } });
+  const start = element('button', { type: 'button', text: handoff.direction === 'upload' ? 'Upload selected file' : 'Download COPY file', className: 'ui-button' });
   const stop = element('button', { text: 'Stop', type: 'button', className: 'ui-button', hidden: true });
   const close = element('button', { text: 'Close', type: 'button', className: 'ui-button' });
   const sql = element('pre', { text: handoff.sql || '' }); sql.style.cssText = 'white-space:pre-wrap;max-height:30vh;overflow:auto';
   const body = element('div', { className: 'ui-dialog__body' }, [element('p', { text: 'The SQL has not run yet. Starting this transfer runs it in the approved database session. File contents are transferred by your browser and are not sent to the model.' }), sql, ...(handoff.direction === 'upload' ? [file] : []), status, error]);
   dialog.append(element('header', { className: 'ui-dialog__head' }, [element('h2', { text: 'COPY transfer' })]), body, element('footer', { className: 'ui-dialog__actions' }, [start, stop, close]));
-  let busy = false, consumed = false, xhr = null, polling = null;
-  function finish(message) { busy = false; clearInterval(polling); polling = null; stop.hidden = true; close.disabled = false; status.textContent = message; }
-  async function checkDownload() {
-    try {
-      const result = await requestJson(`${handoff.url}/status`, { signal });
-      if (result.status === 'succeeded') finish('COPY completed. Check your browser downloads.');
-      else if (result.status === 'failed') { error.textContent = result.errorMessage || 'COPY failed.'; finish('Transfer finished with an error.'); }
-      else status.textContent = result.status === 'running' ? 'Downloading COPY data…' : 'Waiting for browser download…';
-    } catch (failure) { error.textContent = failure.message; finish('Could not check transfer status. Inspect the console session before retrying.'); }
+  const control = new QueryControl();
+  let busy = false, xhr = null;
+  function finish(message) {
+    busy = false;
+    stop.hidden = true;
+    close.disabled = false;
+    status.textContent = message;
   }
-  start.addEventListener('click', event => {
-    if (busy || consumed) { event.preventDefault(); return; }
-    if (handoff.direction === 'upload' && !file.files?.[0]) { event.preventDefault(); error.textContent = 'Choose a file first.'; file.focus(); return; }
-    busy = true; consumed = true; file.disabled = true; close.disabled = true; stop.hidden = false; start.setAttribute('aria-disabled', 'true'); error.textContent = '';
-    if (handoff.direction === 'download') { status.textContent = 'Starting browser download…'; polling = setInterval(checkDownload, 1000); return; }
-    xhr = new XMLHttpRequest(); xhr.open('PUT', handoff.url); xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    xhr.upload.onprogress = event => { status.textContent = `Uploading: ${event.loaded.toLocaleString()}${event.lengthComputable ? ` / ${event.total.toLocaleString()}` : ''} bytes`; };
-    xhr.onload = () => { if (xhr.status >= 200 && xhr.status < 300) finish('COPY upload completed.'); else { let message; try { message = JSON.parse(xhr.responseText)?.error?.message; } catch {} error.textContent = message || `COPY failed (${xhr.status}).`; finish('Transfer finished with an error.'); } };
-    xhr.onerror = () => { error.textContent = 'Connection lost. Inspect the session before continuing; do not replay the upload blindly.'; finish('Upload interrupted.'); };
-    xhr.onabort = () => finish('Upload stopped. Check the open transaction before continuing.');
-    status.textContent = 'Uploading COPY data…'; xhr.send(file.files[0]);
-  });
-  stop.onclick = async () => { stop.disabled = true; try { await requestJson(`${handoff.base}/cancel`, { method: 'POST' }); xhr?.abort(); finish('Transfer stopped. Check the open transaction before continuing.'); } catch (failure) { error.textContent = failure.message; stop.disabled = false; } };
+  start.onclick = async () => {
+    if (start.disabled) return;
+    if (handoff.direction === 'upload' && !file.files?.[0]) {
+      error.textContent = 'Choose a file first.';
+      file.focus();
+      return;
+    }
+    busy = true;
+    file.disabled = start.disabled = close.disabled = true;
+    stop.hidden = false;
+    stop.focus();
+    error.textContent = '';
+    try {
+      if (handoff.direction === 'download') {
+        status.textContent = 'Starting browser download…';
+        const state = await controlledDownload(handoff.url, {
+          control, signal, current: () => busy, update: text => { status.textContent = text; },
+        });
+        if (state !== 'completed') return finish(stopText(state));
+        const result = await requestJson(`${handoff.url}/status`, { signal });
+        if (result.id !== handoff.ticketId || result.status !== 'succeeded') {
+          throw new Error(result.errorMessage || 'Download completion could not be verified.');
+        }
+        return finish('COPY completed. Check your browser downloads.');
+      }
+      status.textContent = 'Preparing upload…';
+      const upload = await transferRequest(handoff.url, 'PUT', control, signal);
+      xhr = new XMLHttpRequest();
+      xhr.open(upload.method, upload.url);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('Query-Control', upload.headers['Query-Control']);
+      xhr.upload.onprogress = event => {
+        if (!control.stopping) status.textContent = `Uploading ${event.loaded.toLocaleString()}${event.lengthComputable ? ` / ${event.total.toLocaleString()}` : ''} bytes…`;
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) return finish('COPY upload completed.');
+        let message;
+        try { message = JSON.parse(xhr.responseText)?.error?.message; } catch {}
+        error.textContent = message || `COPY failed (${xhr.status}).`;
+        finish('Transfer finished with an error.');
+      };
+      xhr.onerror = () => finish('Connection lost. Inspect the session before retrying.');
+      xhr.send(file.files[0]);
+    } catch (failure) {
+      if (control.stopping) return finish(stopText(await control.stopping));
+      error.textContent = failure.message;
+      finish('Check the database session before trying again.');
+    }
+  };
+  stop.onclick = async () => {
+    stop.disabled = true;
+    status.textContent = stopText('requested');
+    const state = await control.stop();
+    if (!busy || state === 'completed' && xhr) return;
+    xhr?.abort();
+    finish(stopText(state) + ' Check the transaction before continuing.');
+  };
   close.onclick = () => dialog.close();
   dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
   function retire() {
-    clearInterval(polling);
+    if (busy) void control.stop();
     xhr?.abort();
     dialog.close();
     dialog.remove();
@@ -61,7 +104,6 @@ export function openCopyHandoff(receipt, workspaceId, signal) {
   signal?.addEventListener('abort', retire, { once: true });
   dialog.addEventListener('close', () => {
     signal?.removeEventListener('abort', retire);
-    clearInterval(polling);
     dialog.remove();
     if (!signal?.aborted) previous?.focus();
   });

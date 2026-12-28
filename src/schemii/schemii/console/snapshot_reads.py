@@ -22,6 +22,7 @@ from schemii.common.backends.files import SnapshotReadError, result_bytes
 from schemii.common.connections.admission import Claims
 from schemii.common.connections.operations import TargetBinding, TargetPermissions
 from schemii.common.errors import MetadataCapacityError
+from schemii.common.metadata.locations import retaining
 
 from .snapshot_lease import (
     Check, Grants, Handle, ReadPublication, ReadReceipt, ReadScope, RetainedRead, Run,
@@ -261,6 +262,14 @@ class SnapshotReads:
             actor_id, workspace_id, read_id, "reserve", operation, budget
         ) as (handle, active):
             scope = handle.authorize(check, active)
+            if self.permits is not None:
+                try:
+                    with retaining("read", read_id, workspace_id, scope.binding, scope.permissions):
+                        handle.claim = Claims(self.permits, scope.binding, "retained")
+                except MetadataCapacityError:
+                    raise SnapshotReadError("snapshot_busy") from None
+                active.check()
+                handle.authorize(check, active)
             receipt = ReadReceipt(read_id, _RESERVE_SECONDS)
             self._finish(handle, active, scope=scope, publication=publication)
             return receipt
@@ -282,13 +291,6 @@ class SnapshotReads:
             actor_id, workspace_id, read_id, "execute", operation, budget
         ) as (handle, active):
             scope = handle.authorize(check, active)
-            if self.permits is not None:
-                try:
-                    handle.claim = Claims(self.permits, scope.binding, "retained")
-                except MetadataCapacityError:
-                    raise SnapshotReadError("snapshot_busy") from None
-                active.check()
-                handle.authorize(check, active)
             retained = invoke(run, scope, active)
             active.check()
             if (

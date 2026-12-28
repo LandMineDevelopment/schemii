@@ -145,6 +145,7 @@ test("uncertain restore checks the original session, commits only once and retir
   data.set(key, "replacement");
   closed();
   await settle();
+  assert.equal(typeof writes[0].pop().stop, "function");
   assert.deepEqual(writes, [["work", session.id, "COMMIT", "manual", 7]]);
   assert.equal(data.get(key), "replacement");
 });
@@ -153,8 +154,13 @@ for (const action of ["commit", "rollback"]) test(`${action} needs a fresh revie
   const id = "raw_" + "c".repeat(32), sent = [], errors = [];
   let revision = 3, approve, settings;
   install(t, "sessionStorage", { getItem: key => key.includes("raw-session-id") ? id : null, setItem() {}, removeItem() {} });
-  install(t, "fetch", async (_, { body }) => {
+  install(t, "fetch", async (url, { body, headers }) => {
     const request = JSON.parse(body);
+    if (url.endsWith("/query-controls")) {
+      assert.equal(request.path, `/api/v1/schemii/workspaces/work/console/sessions/${id}/executions`);
+      return Response.json({ id: "ctl_" + "e".repeat(32) });
+    }
+    assert.equal(headers["Query-Control"], "ctl_" + "e".repeat(32));
     sent.push(request);
     if (request.expectedRevision !== revision) {
       return Response.json({ error: { code: "console_session_changed", message: "Transaction changed after review." } }, { status: 409 });

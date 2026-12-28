@@ -15,6 +15,7 @@ from schemii.common.errors import MetadataCapacityError, MetadataStorageUnavaila
 
 from .database import METADATA_FAILURES, MetadataConnectionFactory
 from .membership import MemberRef, MembershipLost
+from .locations import publish
 
 
 class Owner(Protocol):
@@ -289,9 +290,12 @@ class PermitLedger:
         operation: UUID | None = None,
     ) -> Ticket:
         with self._transaction(control=lane == "monitor") as cursor:
-            return self.reserve(
+            ticket = self.reserve(
                 cursor, lane, actor=actor, resource=resource, operation=operation
             )
+            if lane == "retained":
+                publish(cursor, actor, ticket.generation)
+            return ticket
 
     def reserve(
         self,

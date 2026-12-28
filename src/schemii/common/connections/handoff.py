@@ -76,7 +76,20 @@ class Action:
         ).digest()
 
 
-Resolve = Callable[[Any, str, WriteSession, Intent], Action | Enrollment]
+@dataclass(frozen=True)
+class Pinned:
+    path: str
+    method: str
+    selection: Selection
+
+    def evidence(self) -> bytes:
+        ticket = self.selection.ticket
+        return sha256(json.dumps([self.method, self.path, *ticket.key(),
+                                  self.selection.binding_revision, self.selection.grant_revision],
+                                 default=str).encode()).digest()
+
+
+Resolve = Callable[[Any, str, WriteSession, Intent], Action | Enrollment | Pinned]
 
 
 class Handoffs:
@@ -127,7 +140,7 @@ class Handoffs:
         operation: UUID,
         *,
         locked: bool,
-    ) -> tuple[Action | Enrollment, Selection]:
+    ) -> tuple[Action | Enrollment | Pinned, Selection]:
         cursor.execute(
             """
             SELECT purpose,resource_id,item_id,evidence FROM metadata.owner_intents
@@ -144,6 +157,8 @@ class Handoffs:
         action = self.resolve(cursor, actor, session, intent)
         if bytes(row["evidence"]) != action.evidence():
             raise PermissionError
+        if isinstance(action, Pinned):
+            return action, action.selection
         if isinstance(action, Enrollment):
             node, publication = action.select(
                 self.directory, cursor, operation, locked=locked
@@ -183,10 +198,11 @@ class Handoffs:
         except (BackendUnavailableError, ConnectionTargetForbiddenError):
             raise MembershipLost("Source changed") from None
 
-    def receive(self, session: WriteSession, dispatch: Dispatch) -> Action | Enrollment:
+    def receive(self, session: WriteSession, dispatch: Dispatch) -> Action | Enrollment | Pinned:
         routes = self.directory.routes
         with routes.transaction() as cursor:
-            routes.local.guard(cursor, role="api")
+            continuing = dispatch.selection.lane is not None
+            routes.local.guard(cursor, role="api", existing=continuing)
             actor = dispatch.selection.actor
             session.require_on_cursor(cursor, actor, pin=True)
             try:
@@ -208,7 +224,7 @@ class Handoffs:
             )
             if cursor.rowcount != 1:
                 raise ReservationConflict
-            routes.local.guard(cursor, role="api")
+            routes.local.guard(cursor, role="api", existing=continuing)
             return action
 
     @contextmanager

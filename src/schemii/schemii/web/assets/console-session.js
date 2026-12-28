@@ -147,15 +147,16 @@ export function createConsoleSession({
     return transaction;
   }
 
-  async function submit(current, binding, source, owner, explain, control) {
+  async function submit(current, binding, source, owner, explain, control, command) {
     const commitMode = control ? "manual" : bar.selectedCommitMode();
     // Finish only the reviewed session. Never reopen it after the settings read.
     const session = control?.reviewed ?? await ensure(current, binding, owner);
+    command?.ensureActive();
     if (!session || owner !== getGeneration()) return null;
     try {
       return explain === null
-        ? await api.runRawSql(current.id, session.id, source, commitMode, control?.revision)
-        : await api.explainRawSql(current.id, session.id, source, explain, commitMode);
+        ? await api.runRawSql(current.id, session.id, source, commitMode, control?.revision, command)
+        : await api.explainRawSql(current.id, session.id, source, explain, commitMode, command);
     } catch (error) {
       // A transport failure after dispatch cannot prove the write was rejected.
       const uncertain = !error.status || error.status === 408 || error.status >= 500 || error.code === "invalid_response";

@@ -25,6 +25,7 @@ from schemii.common.query_executions.cancellation import WorkerSession, check_qu
 from schemii.common.query_executions.commands import Commands, checkpoint, registered
 from schemii.schemii.console.csv_export import ConsoleCsvExport, csv_batch
 from schemii.schemii.ai.source_decision import ApprovedSource, check_retained_sources
+from schemii.common.metadata.locations import retaining
 from schemii.common.metadata.limit_events import (
     LimitEventNotice,
     LimitEventRecorder,
@@ -821,7 +822,8 @@ class ConsoleService:
                     authorize(0)
                 return accepted
 
-            with self._dispatch(record, active) as scope, ExitStack() as release:
+            with (self._dispatch(record, active) as scope, ExitStack() as release,
+                  retaining("result", execution_id, record.execution.workspace_id, scope.binding, scope.permissions)):
                 with self._execution_session(record, access, active=active, check_session=check_session) as session:
                     if not isinstance(session, RetainedSession):
                         raise BackendUnavailableError()
@@ -905,7 +907,8 @@ class ConsoleService:
                 ):
                     if not isinstance(scoped, RawAccess):
                         raise BackendUnavailableError()
-                    transaction = scoped.open_transaction()
+                    with retaining("transaction", workspace_id, workspace_id, binding):
+                        transaction = scoped.open_transaction()
                     check()
                     record = self._repository.create_transaction(
                         owner_id, workspace_id, request.console_id, workspace.revision,

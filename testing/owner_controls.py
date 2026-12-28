@@ -6,12 +6,14 @@ from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep
 from threading import Event
 from schemii.common.backends.errors import ConsoleCancelledError
-from schemii.common.query_executions.cancellation import cancellable_query
+from schemii.common.query_executions.commands import interruptible
+from schemii.common.backends.budgets import ReadBudget
+from schemii.common.backends.files import SnapshotReadError
 from uuid import uuid4
 
 from bulk_cancellation import SLEEP, wait_for_sleep
 from owner_capacity import lanes
-from owner_permits import FixtureOwner, refused
+from owner_permits import FixtureOwner, refused, provision, bind, verify_handle
 from schemii.common.backends import TargetOperation
 from schemii.common.backends.console import (
     ConsoleTransactionCommand,
@@ -357,9 +359,18 @@ def listen(state, key, early):
 
     def background():
         try:
-            with live.listen(), cancellable_query(signal.set):
+            budget = ReadBudget.start()
+            with (
+                live.listen(),
+                interruptible(budget.cancel.cancel),
+                budget.cancel.attach(signal.set),
+            ):
                 ready.set()
                 assert signal.wait(2)
+                assert (
+                    refused(SnapshotReadError, budget.check).code
+                    == "snapshot_cancelled"
+                )
                 refused(ConsoleCancelledError, live.check)
         finally:
             live.finish()
@@ -423,8 +434,11 @@ def exercise_controls(
     with stage("expire-reservation"):
         call(issuer, expire_reservation)
     with stage("close-and-export"):
+        call(issuer, provision)
+        call(issuer, bind, True)
         key = call(issuer, reserve, ROWS, ROWS)
         first, second = call(issuer, execute, key)
+        call(remote, verify_handle, key, second, joined[issuer])
         call(remote, close_one, key, first)
         call(issuer, stream_sibling, key, first, second)
         assert call(remote, stop, key) == "succeeded"
@@ -432,6 +446,8 @@ def exercise_controls(
         call(observer, confirmed, key)
         assert call(observer, read, key) == "succeeded"
         call(issuer, capacity)
+        call(remote, verify_handle, key, second, None)
+        call(issuer, bind, False)
     ws = call(issuer, create_workspace)
     with stage("request-fetch"):
         key, request = call(issuer, start_blocked, False, ws, True)

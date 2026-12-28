@@ -12,10 +12,11 @@ from schemii.common.backends import TargetOperation as Op
 from schemii.common.backends.placement import SessionTrait
 from schemii.common.connections.directory import Directory
 from schemii.common.connections.enrollment import Enrollment, enroll
-from schemii.common.connections.handoff import Action, Intent
+from schemii.common.connections.handoff import Action, Intent, Pinned
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import LockedConnection
+from schemii.retained_placement import retained
 from schemii.schemer.report_decision import placed_report, report_placement
 
 # Closed set of destinations. A client cannot choose a URL or supply an owner.
@@ -133,9 +134,11 @@ def _model(
     return plan, (model["id"], model["revision"])
 
 
-def resolve(sources, cursor, actor, session, intent: Intent) -> Action | Enrollment:
+def resolve(sources, cursor, actor, session, intent: Intent) -> Action | Enrollment | Pinned:
     key = _id(intent.resource)
     task = intent.purpose
+    if task.startswith("retained."):
+        return retained(sources, cursor, actor, intent)
     item = intent.item
     if task in ("dashboard.create", "dashboard.update"):
         path = "/api/v1/schemer/dashboards"
@@ -253,11 +256,16 @@ def resolve(sources, cursor, actor, session, intent: Intent) -> Action | Enrollm
             "GET" if route == "dashboard.context" else "POST",
             query=b"includeDashboard=true" if route == "dashboard.context" else b"",
         )
-    if task in ("diagram.open", "diagram.compare"):
+    read = {
+        "diagram.query": (Op.CONSOLE_READ,),
+        "diagram.explain": (Op.CONSOLE_READ, Op.EXPLAIN),
+        "diagram.browse": (Op.BROWSE_ROWS,),
+    }.get(task)
+    if read or task in ("diagram.open", "diagram.compare"):
         path = "/api/v1/schemii/snapshot-workspaces"
         compare = task == "diagram.compare"
-        if compare:
-            path += f"/{key}/comparison"
+        if compare or read:
+            path += f"/{key}/" + ("comparison" if compare else "reads")
             cursor.execute(
                 """
                 SELECT connection_id FROM schemii.snapshot_workspaces
@@ -270,7 +278,7 @@ def resolve(sources, cursor, actor, session, intent: Intent) -> Action | Enrollm
                 raise PermissionError
             key = row["connection_id"]
         plan = _author(
-            sources, cursor, actor, session, "schemii", key, (Op.INSPECT_CATALOG,)
+            sources, cursor, actor, session, "schemii", key, read or (Op.INSPECT_CATALOG,)
         )
         return Action(plan, path, method="GET" if compare else "POST")
     if task == "admin.register":
