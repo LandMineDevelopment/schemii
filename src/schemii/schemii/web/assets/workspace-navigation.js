@@ -113,6 +113,12 @@ export function extractLinkedSqlDraft(urlValue) {
   };
 }
 
+export function takeLinkedSqlDraft(browser = window) {
+  const link = extractLinkedSqlDraft(browser.location.href);
+  if (link.href) browser.history.replaceState(browser.history.state, "", link.href);
+  return link;
+}
+
 export function readWorkspacePreferences(storage, workspaceId) {
   if (!storage || !WORKSPACE_ID.test(workspaceId || "")) return {};
   try {

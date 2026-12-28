@@ -1,4 +1,5 @@
 import { createIconElement } from "./ui.js";
+import { createStatementIndex, sqlForRun } from "./sql-statements.js";
 import { element } from "#common/dom.js";
 
 // A cosmetic layer only. Native text editing, selection, and the statement
@@ -18,7 +19,7 @@ function highlight(node, source) {
   node.replaceChildren(fragment);
 }
 
-export function createEditorGuide(root, draft, results, onPaneRequest) {
+function createEditorGuide(root, draft, results, onPaneRequest) {
   if (!root) return () => {};
   const gutter = root.querySelector(".sql-lines");
   const code = root.querySelector(".sql-highlight");
@@ -117,4 +118,42 @@ export function createRunControls(run, runAll, stop, hints) {
       returnTo = run;
     }
   };
+}
+
+export function createEditorInput({ modeRoot, draft, results, editorSummary, onPaneRequest, updateEditor, run }) {
+  const updateGuide = createEditorGuide(modeRoot, draft, results, onPaneRequest);
+  const index = createStatementIndex();
+  const selectedSource = (all = false) => sqlForRun(draft.value, draft.selectionStart, draft.selectionEnd, { all, index });
+  for (const eventName of ["select", "selectionchange"]) {
+    draft.addEventListener(eventName, updateEditor);
+  }
+  draft.addEventListener("keydown", event => {
+    if (event.isComposing || event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
+    event.preventDefault();
+    void run(event.shiftKey);
+  });
+
+  let editorSource, hadSelection;
+  function describe(event) {
+    updateGuide();
+    const source = draft.value;
+    const selection = draft.selectionStart !== draft.selectionEnd;
+    // Native input, select and selectionchange may describe the same edit.
+    // A collapsed caret changes the guide but never the Run affordance.
+    if (event && source === editorSource && !selection && !hadSelection) return;
+    editorSource = source;
+    hadSelection = selection;
+    const hasText = Boolean(source.trim());
+    const count = selection ? 0 : index(source, draft.selectionStart).length;
+    const runnable = selection ? Boolean(selectedSource()) : count > 0;
+    if (editorSummary) {
+      const summary = !hasText ? "Empty draft"
+        : selection ? (runnable ? "Selection ready" : "Selection is empty")
+        : !count ? "No statement found" : `${count} statement${count === 1 ? "" : "s"}`;
+      if (editorSummary.textContent !== summary) editorSummary.textContent = summary;
+    }
+    return { selection, hasText, runnable };
+  }
+
+  return { selectedSource, describe };
 }

@@ -50,7 +50,7 @@ import { createWorkspacePicker } from "./workspace-picker.js";
 import { assertUnavailableControls, bindUnavailableControls } from "./unavailable.js";
 import { closeDetailsMenus, createDialogFocusController, createStatePanel, DockPane, downloadContent, initializeUi } from "./ui.js";
 import {
-  extractLinkedSqlDraft,
+  takeLinkedSqlDraft,
   createWorkspaceNavigationHistory,
   createWorkspaceNavigationController,
   readWorkspaceNavigation,
@@ -92,11 +92,6 @@ import { bindCanvasFitControl } from "./loading-controls.js";
 const byId = id => document.getElementById(id);
 const dialogFocus = createDialogFocusController(document);
 const DEFAULT_CANVAS_VIEW = Object.freeze({ x: -54, y: -56, zoom: 1 });
-function takeLinkedSqlDraft() {
-  const link = extractLinkedSqlDraft(window.location.href);
-  if (link.href) window.history.replaceState(window.history.state, "", link.href);
-  return link;
-}
 const linkedSqlDraft = takeLinkedSqlDraft();
 
 const elements = {

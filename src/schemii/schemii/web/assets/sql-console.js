@@ -1,17 +1,18 @@
-import { confirmAction } from "#common/confirmation.js";
+import { createConsoleDrafts } from "./console-drafts.js";
+import { createQueryLibrary } from "./query-library.js";
+import { consoleIdForWorkspace, rawSessionId, storeRawSessionId } from "./console-storage.js";
 import { scheduleExecutionPoll } from "#common/query-execution.js";
 import { downloadArtifact } from "#common/query-plan.js";
-import { browserIdentifier, createQuery, createTabStrip, restoreQueries, selectedTab, tabName, failureTab } from "./console-tabs.js";
+import { browserIdentifier, createTabStrip, selectedTab, tabName, failureTab } from "./console-tabs.js";
 import { createResultView, statePanel } from "./console-results.js";
 import { createResultPreferences } from "./console-preferences.js";
-import { consoleProgress, createEditorGuide, createRunControls } from "./console-editor.js";
+import { consoleProgress, createEditorInput, createRunControls } from "./console-editor.js";
 import { createConsolePaging, pageErrorPhase } from "./console-paging.js";
 import { serializeCsv } from "#common/csv.js";
 import { createElapsedTimer, formatElapsed, timeoutText } from "#common/elapsed-time.js";
 import { ApiError } from "#common/http.js";
-import { element, replace } from "#common/dom.js";
+import { element } from "#common/dom.js";
 import { formatDataCell } from "#common/data-grid.js";
-import { createStatementIndex, sqlForRun } from "./sql-statements.js";
 import { createIconButton } from "./ui.js";
 import { canStartCopy, copyUploadTab, openConsoleCopy, sessionSettled } from "./console-copy.js";
 import { openBulkJobs } from "./bulk-jobs.js";
@@ -51,46 +52,6 @@ export function executionFailure(receipt, tabs = [], info = null) {
   return errorMessage ? tab : { ...tab, title: "Query failed", message };
 }
 
-function newConsoleId() {
-  const bytes = new Uint8Array(16);
-  globalThis.crypto.getRandomValues(bytes);
-  return `con_${Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("")}`;
-}
-
-function storedValue(key) {
-  try {
-    return globalThis.sessionStorage?.getItem(key) || null;
-  } catch {
-    return null;
-  }
-}
-
-function storeValue(key, value) {
-  try {
-    const storage = globalThis.sessionStorage;
-    if (!storage) return false;
-    if (value === null) storage.removeItem(key);
-    else storage.setItem(key, value);
-    return true;
-  } catch {
-    // Browser storage is a convenience; transaction authority remains server-side.
-    return false;
-  }
-}
-
-function consoleStorageKey(workspaceId, kind) {
-  return `schemii.sql.${kind}.${workspaceId}`;
-}
-
-function consoleIdForWorkspace(workspaceId) {
-  const key = consoleStorageKey(workspaceId, "console-id");
-  const stored = storedValue(key);
-  if (/^con_[0-9a-f]{32}$/.test(stored || "")) return stored;
-  const identifier = newConsoleId();
-  storeValue(key, identifier);
-  return identifier;
-}
-
 function transactionOpen(transaction) {
   return Boolean(transaction && ["intrans", "inerror"].includes(transaction.transactionStatus));
 }
@@ -123,16 +84,6 @@ export function createSqlConsole({
   rollbackButton = null,
   queryTabs = null,
   resultTabs = null,
-  queryDrawer = null,
-  queryDrawerToggle = null,
-  queryDrawerClose = null,
-  savedQueries = null,
-  queryHistory = null,
-  historyCount = null,
-  saveQueryButton = null,
-  saveDialog = null,
-  saveForm = null,
-  saveName = null,
   confirm = null,
   getWorkspace,
   showToast,
@@ -142,28 +93,17 @@ export function createSqlConsole({
   onCommit = null,
   initialDraft = null,
   getRequestedWorkspaceId = () => null,
+  ...libraryControls
 }) {
   const supportsWrite = Boolean(writeModeToggleButton && transactionStatus && commitButton && rollbackButton);
   const runControls = createRunControls(runButton, runAllButton, cancelButton, modeRoot?.querySelector(".sql-run-keys"));
-  const updateGuide = createEditorGuide(modeRoot, draft, results, onPaneRequest);
-  const index = createStatementIndex();
-  const selectedSource = (all = false) => sqlForRun(draft.value, draft.selectionStart, draft.selectionEnd, { all, index });
-  const libraryFilter = queryDrawer?.querySelector("#sql-library-filter");
-  libraryFilter?.addEventListener("input", renderQueryDrawer);
-  let consoleIdentifier = newConsoleId();
+  const { selectedSource, describe } = createEditorInput({
+    modeRoot, draft, results, editorSummary, onPaneRequest, updateEditor, run,
+  });
+  let consoleIdentifier = consoleIdForWorkspace(null);
   let workspaceId = null;
   let execution = null;
   let transaction = null;
-  let queries = [];
-  let activeQueryId = null;
-  let savedQueryItems = [];
-  let historyItems = [];
-  let libraryLoading = false;
-  let libraryError = null;
-  let libraryBusy = false;
-  let saveReview = null;
-  let starterHydrationPending = false;
-  const pendingQueryIds = new Set();
   let generation = 0;
   let cancelPoll = null;
   let busy = false;
@@ -408,9 +348,6 @@ export function createSqlConsole({
   }
 
   let mode = "managed_read";
-  const unsavedDrafts = new Map();
-  let unassignedQueries = [];
-  let unassignedActiveId = null;
 
   function workspace() {
     const current = getWorkspace();
@@ -421,257 +358,22 @@ export function createSqlConsole({
     return Boolean(current?.connectionId && current?.database && current?.namespace);
   }
 
-  function activeQuery() {
-    return queries.find(item => item.id === activeQueryId) || null;
-  }
-
-  function nextQueryName() {
-    let number = 1;
-    const occupied = new Set(queries.map(item => item.name.toLocaleLowerCase()));
-    while (occupied.has(`query ${number}`)) number += 1;
-    return `Query ${number}`;
-  }
-
-  // Input updates the in-memory tab immediately. Bound the write delay even
-  // during continuous typing and flush before leaving this workspace/page.
-  let draftTimer = null;
-  function flushDraft() {
-    if (draftTimer !== null) persistQueries();
-  }
-  globalThis.addEventListener?.("pagehide", event => {
-    flushDraft();
-    if (queryTabs && !workspaceId && !event.persisted) leaveUnassignedEditor();
+  const locked = () => busy || operationActive();
+  const getGeneration = () => generation;
+  const drafts = createConsoleDrafts({
+    draft, queryTabs, showToast, getRequestedWorkspaceId, workspace, locked, getGeneration,
+    releaseResultTabs, updateControls, reviewing: () => library?.reviewing,
+    onSelection({ reveal, open } = {}) {
+      if (open) library?.close();
+      renderResults();
+      updateControls();
+      if (reveal) onPaneRequest?.("editor", { focusEditor: false });
+    },
   });
-  document.addEventListener?.("visibilitychange", () => { if (document.hidden) flushDraft(); });
-
-  // Only keep an in-memory copy when session storage is unavailable or full.
-  // As in session storage, never retain result or transaction handles here.
-  function readDrafts(key) {
-    return unsavedDrafts.has(key) ? unsavedDrafts.get(key) : storedValue(key);
-  }
-
-  function serializeDrafts(items, activeId) {
-    return items?.length ? JSON.stringify({
-      activeQueryId: activeId,
-      queries: items.map(({ id, name, sql }) => ({ id, name, sql })),
-    }) : null;
-  }
-
-  function writeDrafts(key, items, activeId) {
-    const value = serializeDrafts(items, activeId);
-    const stored = storeValue(key, value);
-    if (stored) unsavedDrafts.delete(key);
-    else {
-      if (value && !unsavedDrafts.size) {
-        showToast("Browser storage is full or unavailable. Recent tab changes may be lost on reload. Copy important SQL first.", { error: true });
-      }
-      unsavedDrafts.set(key, value);
-    }
-    return stored;
-  }
-
-  function persistQueries() {
-    if (draftTimer !== null) clearTimeout(draftTimer);
-    draftTimer = null;
-    if (!workspaceId || !queryTabs) return;
-    starterHydrationPending = false;
-    const key = consoleStorageKey(workspaceId, "queries");
-    const wasUnsaved = unsavedDrafts.has(key);
-    const stored = writeDrafts(key, queries, activeQueryId);
-    if (pendingQueryIds.size) {
-      const pendingKey = consoleStorageKey(workspaceId, "pending");
-      const before = stored ? null : storedValue(pendingKey);
-      if (!stored) syncExistingDrafts(key);
-      const remaining = stored ? [] : queries.filter(query => pendingQueryIds.has(query.id));
-      if (!remaining.length) pendingQueryIds.clear();
-      if (!writeDrafts(pendingKey, remaining, activeQueryId) && remaining.length) {
-        storePendingSubset(pendingKey, remaining, restoredDrafts(before));
-      }
-      // A smaller pending copy can free enough space for the entire workspace,
-      // including edits that no longer fit in the pending copy. Retry once.
-      if (before && (storedValue(pendingKey)?.length ?? 0) < before.length) {
-        if (writeDrafts(key, queries, activeQueryId)) {
-          pendingQueryIds.clear();
-          if (remaining.length) writeDrafts(pendingKey, [], activeQueryId);
-        } else if (remaining.length) syncExistingDrafts(key);
-      }
-    }
-    if (wasUnsaved !== unsavedDrafts.has(key)) updateEditor();
-  }
-
-  // A PostgreSQL workspace has a fixed target. Its revision can change on
-  // rename, so use its ID for both pending and open tabs across reloads.
-  function restoredDrafts(stored) {
-    if (!stored) return null;
-    const restored = restoreQueries(stored, "");
-    // An explicitly cleared tab is valid. Ignore only a generated placeholder.
-    return restored.starterHydrationPending ? null : restored;
-  }
-
-  function syncExistingDrafts(key) {
-    // The same quota failure can hide edits to tabs that already fit before
-    // the link arrived. Update just those tabs, keeping the full set in memory.
-    const stored = storedValue(key);
-    const previous = restoredDrafts(stored);
-    if (!previous) return;
-    const ids = new Set(previous.queries.map(query => query.id));
-    const existing = queries.filter(query => ids.has(query.id));
-    const current = serializeDrafts(existing, ids.has(activeQueryId) ? activeQueryId : previous.activeQueryId);
-    if (current !== stored) storeValue(key, current);
-  }
-
-  function storePendingSubset(key, remaining, previous) {
-    // Protect surviving drafts that already fit. Give their growing edits
-    // priority over new links. The complete set stays in unsavedDrafts.
-    const prior = new Map(previous?.queries.map(query => [query.id, query]));
-    const retained = [], growing = [], added = [];
-    for (const [index, { id, name, sql }] of remaining.entries()) {
-      const old = prior.get(id);
-      const draft = { id, name: old?.name ?? name, sql };
-      const item = { ...draft, index, size: JSON.stringify(draft).length };
-      if (!old) added.push(item);
-      else if (sql === old.sql || JSON.stringify(sql).length <= JSON.stringify(old.sql).length) retained.push(item);
-      else growing.push(item);
-    }
-
-    // Only a storage write can tell us what fits. Try smaller records first
-    // with logarithmically many writes, serializing each subset in tab order.
-    function save(items) {
-      items.sort((left, right) => left.index - right.index);
-      return storeValue(key, serializeDrafts(items, activeQueryId));
-    }
-    let saved = false;
-    for (const candidates of [growing, added]) {
-      candidates.sort((left, right) => left.size - right.size);
-      let low = 0, high = candidates.length;
-      while (low < high) {
-        const count = Math.ceil((low + high) / 2);
-        if (save(retained.concat(candidates.slice(0, count)))) {
-          low = count;
-          saved = true;
-        } else high = count - 1;
-      }
-      retained.push(...candidates.slice(0, low));
-    }
-    if (!saved) save(retained);
-  }
-
-  function queueQuery(destination, query) {
-    const key = consoleStorageKey(destination, "pending");
-    const pending = restoredDrafts(readDrafts(key))?.queries ?? [];
-    writeDrafts(key, [...pending, query], query.id);
-  }
-
-  function receiveLinkedDraft(link) {
-    if (!queryTabs || !link?.workspaceId || !link.sql?.trim()) return;
-    const query = createQuery("Linked query", link.sql);
-    queueQuery(link.workspaceId, query);
-    if (workspace()?.id !== link.workspaceId) return;
-    pendingQueryIds.add(query.id);
-    captureDraft();
-    query.name = tabName(queries, query.name);
-    queries.push(query);
-    if (busy || operationActive() || saveDialog?.open) {
-      persistQueries();
-      renderQueryTabs();
-    } else openQueryInEditor(query);
-  }
-
-  // Keep work typed during startup separate from the incoming link. An edit
-  // without a requested destination belongs to the no-workspace editor.
-  function leaveUnassignedEditor() {
-    unassignedQueries = [];
-    unassignedActiveId = activeQueryId;
-    for (const query of queries) {
-      if (!query.sql.trim()) continue;
-      if (query.requestedWorkspaceId) queueQuery(query.requestedWorkspaceId, query);
-      else unassignedQueries.push(query);
-    }
-  }
-
-  function loadBrowserWorkspace(nextWorkspaceId) {
-    ({ queries, activeQueryId, starterHydrationPending } = restoreQueries(
-      readDrafts(consoleStorageKey(nextWorkspaceId, "queries")),
-      storedValue(consoleStorageKey(nextWorkspaceId, "draft")) ?? "",
-    ));
-    pendingQueryIds.clear();
-    const incoming = restoredDrafts(readDrafts(consoleStorageKey(nextWorkspaceId, "pending")));
-    if (incoming) {
-      // Only the generated, empty starter placeholder is disposable.
-      if (starterHydrationPending) queries = [];
-      starterHydrationPending = false;
-      for (const query of incoming.queries) {
-        pendingQueryIds.add(query.id);
-        // The previous visit may have persisted the tab but failed to clear
-        // its pending entry. Keep the user's newer edits in that case.
-        if (queries.some(item => item.id === query.id)) continue;
-        query.name = tabName(queries, query.name);
-        queries.push(query);
-        if (query.id === incoming.activeQueryId) activeQueryId = query.id;
-      }
-    }
-    historyItems = [];
-    savedQueryItems = [];
-    libraryLoading = false;
-    libraryError = null;
-    draft.value = activeQuery()?.sql || "";
-    // Do not turn a temporary placeholder into a restored tab if the user
-    // switches workspaces or reloads while starter discovery is in flight.
-    if (!starterHydrationPending) persistQueries();
-    renderQueryTabs();
-    renderQueryDrawer();
-    void refreshLibrary(nextWorkspaceId, generation);
-  }
-
-  function hydrateStarterQueries() {
-    if (!starterHydrationPending) return;
-    starterHydrationPending = false;
-    const current = activeQuery();
-    if (
-      queries.length !== 1
-      || !current
-      || current.sql.trim()
-      || current.resultTabs.length
-      || draft.value.trim()
-    ) return;
-    const starters = savedQueryItems
-      .filter(item => item.starter)
-      .sort((left, right) => left.name.localeCompare(right.name));
-    if (!starters.length) return persistQueries();
-    queries = starters.map(item => createQuery(item.name, item.sql));
-    activeQueryId = queries[0].id;
-    draft.value = queries[0].sql;
-    persistQueries();
-    renderQueryTabs();
-    renderResults();
-    updateControls();
-  }
-
-  function captureDraft() {
-    let query = activeQuery();
-    if (!workspaceId && queryTabs && !query && draft.value.trim()) {
-      query = createQuery(nextQueryName());
-      queries.push(query);
-      activeQueryId = query.id;
-      renderQueryTabs();
-    }
-    if (query) {
-      if (!workspaceId && queryTabs && !query.sql.trim()) {
-        query.requestedWorkspaceId = getRequestedWorkspaceId();
-      }
-      query.sql = draft.value;
-      query.selection = [draft.selectionStart, draft.selectionEnd, draft.selectionDirection];
-      query.scrollTop = draft.scrollTop;
-      query.scrollLeft = draft.scrollLeft;
-    }
-  }
-
-  function persistDraft() {
-    captureDraft();
-    // The table inspector owns a transient editor. Writing it under the
-    // legacy single-draft key would seed the main console on first load.
-    if (queryTabs) persistQueries();
-  }
+  const { activeQuery } = drafts;
+  const library = queryTabs && createQueryLibrary(libraryControls, {
+    api, draft, drafts, workspace, available, getGeneration, locked, showToast, onError,
+  });
 
   function stopPolling() {
     cancelPoll?.();
@@ -712,21 +414,12 @@ export function createSqlConsole({
     });
   }
 
-  let editorSource, hadSelection;
   function updateEditor(event) {
-    updateGuide();
-    const source = draft.value;
-    const selection = draft.selectionStart !== draft.selectionEnd;
-    // Native input, select and selectionchange may describe the same edit.
-    // A collapsed caret changes the guide but never the Run affordance.
-    if (event && source === editorSource && !selection && !hadSelection) return;
-    editorSource = source;
-    hadSelection = selection;
+    const state = describe(event);
+    if (!state) return;
+    const { selection, hasText, runnable } = state;
     const current = workspace();
     const active = operationActive();
-    const hasText = Boolean(source.trim());
-    const count = selection ? 0 : index(source, draft.selectionStart).length;
-    const runnable = selection ? Boolean(selectedSource()) : count > 0;
     const check = mode === "explicit" && sessionUncertain(transaction);
     const runDisabled = busy || active || !available(current) || (!check && !runnable);
     runControls({
@@ -740,13 +433,7 @@ export function createSqlConsole({
       modeRoot.querySelector("#new-sql-draft-button").disabled = busy || active || !draft.value;
       document.getElementById("new-query-tool").disabled = busy || active;
     }
-    if (saveQueryButton) saveQueryButton.disabled = busy || active || !available(current) || !hasText;
-    if (editorSummary) {
-      const summary = !hasText ? "Empty draft"
-        : selection ? (runnable ? "Selection ready" : "Selection is empty")
-        : !count ? "No statement found" : `${count} statement${count === 1 ? "" : "s"}`;
-      if (editorSummary.textContent !== summary) editorSummary.textContent = summary;
-    }
+    library?.update(hasText);
 
     if (active) {
       editorStatus.textContent = `${operationExecutionId ? "Fetching / exporting" : execution.status === "reserved" ? "Queued" : "Running"} · ${mode === "explicit" ? (transactionOpen(transaction) ? "transaction" : "write session") : "read-only"}`;
@@ -758,7 +445,7 @@ export function createSqlConsole({
       editorStatus.textContent = "PostgreSQL aborted this transaction. Run ROLLBACK or recover with ROLLBACK TO SAVEPOINT.";
     } else if (mode === "explicit" && transactionOpen(transaction)) {
       editorStatus.textContent = "Changes are uncommitted. Typed transaction commands and the buttons act on this same session.";
-    } else if (queryTabs && unsavedDrafts.has(consoleStorageKey(workspaceId, "queries"))) {
+    } else if (drafts.unsaved()) {
       editorStatus.textContent = "Tab changes may be lost. Copy your SQL before reloading.";
     } else {
       editorStatus.textContent = draft.selectionStart !== draft.selectionEnd
@@ -767,14 +454,11 @@ export function createSqlConsole({
   }
 
   function updateControls() {
-    if (saveReview && !currentSaveReview(saveReview)) dismissSaveReview();
     updateEditor();
-    const current = workspace();
     const active = operationActive();
     transactionsButton.disabled = !available();
     draft.readOnly = active || busy;
     if (queryTabs) queryTabs.inert = active || busy;
-    if (queryDrawerToggle) queryDrawerToggle.disabled = active || busy || !available(current);
     view.updateDownload();
     updateModeControls();
   }
@@ -783,14 +467,6 @@ export function createSqlConsole({
     if (resultsSummary) resultsSummary.textContent = value;
   }
 
-  const queryStrip = createTabStrip(queryTabs, {
-    select: query => switchQuery(query.id),
-    close: closeQuery,
-    rename(query, value) {
-      query.name = tabName(queries, value, query);
-      persistQueries();
-    },
-  });
   const resultStrip = createTabStrip(resultTabs, {
     result: true,
     select(tab) {
@@ -822,191 +498,6 @@ export function createSqlConsole({
       if (selectedTab(query) === tab) displayResult(tab);
     },
   });
-
-  function renderQueryTabs() {
-    queryStrip(queries, activeQueryId);
-  }
-
-  function activateQuery(query) {
-    activeQueryId = query.id;
-    draft.value = query.sql;
-    if (query.selection) {
-      draft.setSelectionRange(...query.selection);
-      draft.scrollTop = query.scrollTop;
-      draft.scrollLeft = query.scrollLeft;
-    }
-    persistQueries();
-    renderQueryTabs();
-    renderResults();
-    updateControls();
-    onPaneRequest?.("editor", { focusEditor: false });
-  }
-
-  function switchQuery(queryId) {
-    if (queryId === activeQueryId || busy || operationActive()) return;
-    captureDraft();
-    activateQuery(queries.find(item => item.id === queryId));
-  }
-
-  function openQueryInEditor(query) {
-    toggleQueryDrawer(false);
-    activateQuery(query);
-    draft.focus();
-  }
-
-  function addQuery() {
-    if (busy || operationActive()) return;
-    captureDraft();
-    const query = createQuery(nextQueryName());
-    queries.push(query);
-    openQueryInEditor(query);
-  }
-
-  function closeQuery(query) {
-    if (busy || operationActive() || !queries.includes(query)) return false;
-    return reviewDraft(query, "Close", () => {
-      const index = queries.indexOf(query);
-      queries.splice(index, 1);
-      void releaseResultTabs(workspaceId, query.resultTabs);
-      if (!queries.length) queries.push(createQuery("Query 1"));
-      if (activeQueryId === query.id) activateQuery(queries[Math.min(index, queries.length - 1)]);
-      else { persistQueries(); renderQueryTabs(); }
-    });
-  }
-
-  function historyLabel(source) {
-    const first = source.split(/\r?\n/).map(line => line.trim()).find(Boolean) || "SQL query";
-    return first.replace(/^--\s*/, "").slice(0, 80);
-  }
-
-  function historyItem(historyRecord) {
-    const source = historyRecord.sql || "";
-    const ranAt = new Date(historyRecord.ranAt);
-    return {
-      source,
-      label: historyLabel(source),
-      detail: Number.isNaN(ranAt.valueOf()) ? "Previously run" : ranAt.toLocaleString(),
-    };
-  }
-
-  async function refreshLibrary(expectedWorkspaceId = workspaceId, expectedGeneration = generation) {
-    const current = workspace();
-    if (!queryTabs || current?.id !== expectedWorkspaceId || !available(current)) return;
-    libraryLoading = true;
-    libraryError = null;
-    renderQueryDrawer();
-    try {
-      const [saved, history] = await Promise.all([
-        api.listConsoleSavedQueries(expectedWorkspaceId),
-        api.listConsoleHistory(expectedWorkspaceId, { limit: 10 }),
-      ]);
-      if (workspaceId !== expectedWorkspaceId || generation !== expectedGeneration) return;
-      savedQueryItems = saved;
-      historyItems = history.map(historyItem);
-      hydrateStarterQueries();
-    } catch (error) {
-      if (workspaceId !== expectedWorkspaceId || generation !== expectedGeneration) return;
-      libraryError = error;
-      onError(error);
-    } finally {
-      if (workspaceId === expectedWorkspaceId && generation === expectedGeneration) {
-        libraryLoading = false;
-        renderQueryDrawer();
-      }
-    }
-  }
-
-  function renderQueryDrawer() {
-    if (!savedQueries || !queryHistory || queryDrawer?.hidden) return;
-    const savedFragment = document.createDocumentFragment();
-    if (libraryLoading && !savedQueryItems.length) savedFragment.append(element("p", { text: "Loading saved queries…" }));
-    else if (libraryError && !savedQueryItems.length) savedFragment.append(element("p", { text: "Saved queries are temporarily unavailable." }));
-    else if (!savedQueryItems.length) savedFragment.append(element("p", { text: "No saved queries yet." }));
-    const term = libraryFilter.value.trim().toLocaleLowerCase();
-    const matches = value => value.toLocaleLowerCase().includes(term);
-    const saved = savedQueryItems.filter(item => matches(item.name) || matches(item.sql));
-    const history = historyItems.filter(item => matches(item.source));
-    if (savedQueryItems.length && !saved.length) savedFragment.append(element("p", { text: "No matching saved queries." }));
-    for (const item of saved) {
-      const row = element("div", { className: "sql-query-library-row" });
-      const open = element("button", { type: "button" }, [element("strong", { text: item.name }), element("span", { text: historyLabel(item.sql) })]);
-      open.addEventListener("click", () => openStoredQuery(item));
-      const removeButton = createIconButton({
-        icon: "delete",
-        label: `Delete saved query ${item.name}`,
-        tooltip: "Delete saved query",
-        placement: "left",
-        className: "compact danger sql-library-action",
-      });
-      removeButton.disabled = libraryLoading;
-      removeButton.addEventListener("click", () => void removeSavedQuery(item));
-      row.append(open, removeButton);
-      savedFragment.append(row);
-    }
-    replace(savedQueries, savedFragment);
-
-    const historyFragment = document.createDocumentFragment();
-    if (libraryLoading && !historyItems.length) historyFragment.append(element("p", { text: "Loading recent history…" }));
-    else if (libraryError && !historyItems.length) historyFragment.append(element("p", { text: "Recent history is temporarily unavailable." }));
-    else if (!historyItems.length) historyFragment.append(element("p", { text: "Run a query to build server history." }));
-    if (historyItems.length && !history.length) historyFragment.append(element("p", { text: "No matching history." }));
-    for (const item of history) {
-      const button = element("button", { type: "button", className: "sql-history-item" }, [
-        element("strong", { text: item.label }),
-        element("span", { text: item.detail }),
-      ]);
-      button.addEventListener("click", () => openStoredQuery({ name: item.label, sql: item.source }));
-      historyFragment.append(button);
-    }
-    replace(queryHistory, historyFragment);
-    if (historyCount) historyCount.textContent = `${history.length} ${history.length === 1 ? "entry" : "entries"}`;
-  }
-
-  async function removeSavedQuery(item) {
-    if (!workspaceId || libraryBusy || libraryLoading) return;
-    const reviewedWorkspace = workspaceId, reviewedGeneration = generation;
-    const current = () => workspace()?.id === reviewedWorkspace && generation === reviewedGeneration;
-    let stale = false;
-    libraryBusy = true;
-    try {
-      const deleted = await confirmAction({
-        title: "Delete saved query?",
-        message: `Delete “${item.name}” from Saved queries?`,
-        details: "This cannot be undone. Open tabs and recent history will stay unchanged.",
-        confirmLabel: "Delete query",
-        onConfirm: async () => {
-          if (!current() || !savedQueryItems.some(saved => saved.id === item.id && saved.revision === item.revision)) {
-            throw new Error("The workspace or saved query changed. Review it again before deleting.");
-          }
-          try {
-            await api.deleteConsoleSavedQuery(reviewedWorkspace, item.id, item.revision);
-          } catch (error) {
-            stale = error instanceof ApiError && [404, 409].includes(error.status);
-            throw error;
-          }
-          if (!current()) return;
-          // Remove the trigger while the modal still owns focus and hover.
-          savedQueryItems = savedQueryItems.filter(saved => saved.id !== item.id);
-          renderQueryDrawer();
-        },
-      });
-      if (!current()) return;
-      if (deleted) showToast(`Deleted saved query ${item.name}.`);
-      if (deleted || stale) queryDrawerClose.focus();
-      if (stale) await refreshLibrary(reviewedWorkspace, reviewedGeneration);
-    } finally {
-      libraryBusy = false;
-    }
-  }
-
-  function openStoredQuery(item) {
-    if (!activeQuery() || busy || operationActive()) return;
-    captureDraft();
-    const existing = queries.find(query => query.sql === item.sql);
-    const query = existing || createQuery(tabName(queries, item.name), item.sql);
-    if (!existing) queries.push(query);
-    openQueryInEditor(query);
-  }
 
   function closeResultTab(query, tab) {
     const index = query.resultTabs.indexOf(tab);
@@ -1136,10 +627,7 @@ export function createSqlConsole({
     }
     if (expectedGeneration !== generation || transaction?.id !== id) return;
     transaction = next;
-    storeValue(
-      consoleStorageKey(current.id, "raw-session-id"),
-      sessionOpen(transaction) ? transaction.id : null,
-    );
+    storeRawSessionId(current.id, sessionOpen(transaction) ? transaction.id : null);
   }
 
   // A failed status read after a transfer must not authorize another write
@@ -1217,7 +705,7 @@ export function createSqlConsole({
         finishElapsed(receipt.status === "cancelled" ? "Elapsed" : "Failed after");
         renderFailure(receipt);
       }
-      if (queryDrawer && !queryDrawer.hidden) void refreshLibrary(current.id, runGeneration);
+      library?.refreshIfOpen();
     } catch (error) {
       if (runGeneration !== generation) return;
       setResultsSummary("Status unavailable");
@@ -1252,7 +740,7 @@ export function createSqlConsole({
     });
     if (runGeneration !== generation) { await api.closeRawSession(current.id, session.id); return null; }
     transaction = session;
-    storeValue(consoleStorageKey(current.id, "raw-session-id"), transaction.id);
+    storeRawSessionId(current.id, transaction.id);
     return transaction;
   }
 
@@ -1280,7 +768,7 @@ export function createSqlConsole({
     if (!available(current) || busy || operationActive()) return;
     if (sessionUncertain(transaction)) return reconcileSession();
     if (!source) return;
-    toggleQueryDrawer(false);
+    library?.close();
     if (typeof onRunStart === "function") onRunStart();
     stopPolling();
     const query = activeQuery();
@@ -1441,7 +929,7 @@ export function createSqlConsole({
     if (!previousWorkspaceId || !sessionOpen(previousTransaction)) return;
     try {
       await api.closeRawSession(previousWorkspaceId, previousTransaction.id);
-      storeValue(consoleStorageKey(previousWorkspaceId, "raw-session-id"), null);
+      storeRawSessionId(previousWorkspaceId, null);
     } catch (error) {
       onError(error);
     }
@@ -1449,7 +937,7 @@ export function createSqlConsole({
 
   async function restoreTransaction(current, expectedGeneration) {
     if (!supportsWrite || !available(current)) return;
-    const transactionId = storedValue(consoleStorageKey(current.id, "raw-session-id"));
+    const transactionId = rawSessionId(current.id);
     if (!/^raw_[0-9a-f]{32}$/.test(transactionId || "")) return;
     busy = true;
     updateControls();
@@ -1461,11 +949,11 @@ export function createSqlConsole({
         mode = "explicit";
         showToast("PostgreSQL session restored for this tab.");
       } else {
-        storeValue(consoleStorageKey(current.id, "raw-session-id"), null);
+        storeRawSessionId(current.id, null);
       }
     } catch (error) {
       if (expectedGeneration !== generation) return;
-      storeValue(consoleStorageKey(current.id, "raw-session-id"), null);
+      storeRawSessionId(current.id, null);
       if (!(error instanceof ApiError && [404, 410].includes(error.status))) onError(error);
     } finally {
       if (expectedGeneration === generation) {
@@ -1488,7 +976,7 @@ export function createSqlConsole({
         if (sessionOpen(reviewed)) await api.closeRawSession(workspaceId, reviewed.id);
         if (expected !== generation) return;
         transaction = null;
-        storeValue(consoleStorageKey(workspaceId, "raw-session-id"), null);
+        storeRawSessionId(workspaceId, null);
         mode = next;
         void refreshOpenTransactions();
       } catch (error) { if (expected === generation) onError(error); }
@@ -1518,33 +1006,15 @@ export function createSqlConsole({
     const nextId = current?.id || null;
     if (nextId && nextId !== getWorkspace()?.id) return;
     if (nextId !== workspaceId) {
-      flushDraft();
-      toggleQueryDrawer(false);
       const previousWorkspaceId = workspaceId;
       const previousExecution = execution;
       const previousTransaction = transaction;
-      const previousQueries = queries;
       generation += 1;
       stopPolling();
       workspaceId = nextId;
-      consoleIdentifier = nextId && supportsWrite
-        ? consoleIdForWorkspace(nextId)
-        : newConsoleId();
-      if (queryTabs) {
-        if (!previousWorkspaceId) leaveUnassignedEditor();
-        if (nextId) loadBrowserWorkspace(nextId);
-        else {
-          starterHydrationPending = false;
-          queries = unassignedQueries;
-          activeQueryId = queries.find(query => query.id === unassignedActiveId)?.id ?? queries[0]?.id ?? null;
-          draft.value = activeQuery()?.sql ?? "";
-          renderQueryTabs();
-          renderQueryDrawer();
-        }
-      } else {
-        queries = nextId ? [createQuery("Query", draft.value)] : [];
-        activeQueryId = queries[0]?.id || null;
-      }
+      consoleIdentifier = consoleIdForWorkspace(supportsWrite ? nextId : null);
+      drafts.switchWorkspace(nextId);
+      library?.syncWorkspace(nextId);
       execution = null;
       operationExecutionId = null;
       comparisonPlan = null;
@@ -1552,123 +1022,12 @@ export function createSqlConsole({
       busy = false;
       mode = "managed_read";
       if (executionActive(previousExecution)) void releaseExecution(previousWorkspaceId, previousExecution);
-      void Promise.all(previousQueries.map(query => releaseResultTabs(previousWorkspaceId, query.resultTabs)));
       void rollbackAbandonedTransaction(previousWorkspaceId, previousTransaction);
       renderIdle();
       if (current) void restoreTransaction(current, generation);
       void refreshOpenTransactions();
     }
     updateControls();
-  }
-
-  function reviewDraft(query, action, discard) {
-    const reviewed = generation;
-    const text = () => query === activeQuery() ? draft.value : query?.sql;
-    const sql = text();
-    if (!sql.trim()) { discard(); return true; }
-    return confirmAction({
-      title: `${action} ${query ? `“${query.name}”` : "this query"}?`,
-      message: "Any unsaved SQL in this draft will be lost.",
-      details: "Saved queries and recent history will stay unchanged.",
-      confirmLabel: `${action} query`, busyLabel: "Discarding…",
-      onConfirm() {
-        if (generation !== reviewed || busy || operationActive() || text() !== sql ||
-            (query && !queries.includes(query)) || (action === "Clear" && query !== activeQuery())) {
-          throw new Error("The draft changed. Review it again before discarding.");
-        }
-        discard();
-      },
-    });
-  }
-
-  function clearDraft() {
-    if (!draft.value) {
-      if (starterHydrationPending) persistQueries();
-      return false;
-    }
-    if (busy || operationActive()) return null;
-    return reviewDraft(activeQuery(), "Clear", () => setDraft(""));
-  }
-
-  function setDraft(value) {
-    draft.value = value;
-    persistDraft();
-    updateControls();
-  }
-
-  function toggleQueryDrawer(force = null) {
-    if (!queryDrawer) return;
-    const open = force === null ? queryDrawer.hidden : Boolean(force);
-    queryDrawer.hidden = !open;
-    queryDrawerToggle?.setAttribute("aria-expanded", String(open));
-    if (open) {
-      libraryFilter.value = "";
-      void refreshLibrary(workspaceId, generation);
-      queryDrawerClose.focus();
-    }
-  }
-
-  function currentSaveReview(review) {
-    return review && review === saveReview && saveDialog.open
-      && review.workspaceId === workspace()?.id && review.generation === generation
-      && review.query === activeQuery() && review.sql === draft.value;
-  }
-
-  function dismissSaveReview() {
-    saveReview = null;
-    if (saveDialog?.open) saveDialog.close();
-  }
-
-  const saveNameError = saveForm?.querySelector("#sql-save-name-error");
-  function clearNameError() {
-    saveName.removeAttribute("aria-invalid");
-    saveNameError.textContent = "";
-  }
-  saveName?.addEventListener("input", clearNameError);
-
-  function openSaveDialog() {
-    const query = activeQuery();
-    if (!saveDialog || !available() || !query || !draft.value.trim() || busy || operationActive()) return;
-    const review = { workspaceId, generation, query, sql: draft.value, saving: false };
-    saveReview = review;
-    clearNameError();
-    saveName.value = query.name;
-    saveDialog.showModal();
-    requestAnimationFrame(() => {
-      if (!currentSaveReview(review)) return;
-      saveName.focus();
-      saveName.select();
-    });
-  }
-
-  async function saveCurrentQuery(event) {
-    event?.preventDefault();
-    const review = saveReview;
-    if (!currentSaveReview(review)) return dismissSaveReview();
-    const name = saveName?.value.trim();
-    if (libraryBusy || review.saving) return;
-    if (!name) {
-      saveName.setAttribute("aria-invalid", "true");
-      saveNameError.textContent = "Enter a name for this query.";
-      saveName.focus();
-      return;
-    }
-    review.saving = true;
-    try {
-      const saved = await api.createConsoleSavedQuery(review.workspaceId, {
-        name: name.slice(0, 80),
-        sql: review.sql.trim(),
-      });
-      if (!currentSaveReview(review)) return;
-      savedQueryItems = [saved, ...savedQueryItems.filter(item => item.id !== saved.id)];
-      dismissSaveReview();
-      toggleQueryDrawer(true);
-      showToast("Query saved in Schemii metadata.");
-    } catch (error) {
-      if (currentSaveReview(review)) onError(error);
-    } finally {
-      review.saving = false;
-    }
   }
 
   function reset(value = "") {
@@ -1681,16 +1040,10 @@ export function createSqlConsole({
     transaction = null;
     busy = false;
     mode = "managed_read";
-    for (const query of queries) void releaseResultTabs(workspaceId, query.resultTabs);
-    queries = [createQuery("Query 1", value)];
-    activeQueryId = queries[0].id;
-    draft.value = value;
-    persistDraft();
+    drafts.reset(value);
     if (executionActive(previousExecution)) void releaseExecution(workspaceId, previousExecution);
     void rollbackAbandonedTransaction(workspaceId, previousTransaction);
     renderIdle();
-    renderQueryTabs();
-    updateControls();
   }
 
   explainButton.addEventListener("click", () => void run(false, false));
@@ -1717,47 +1070,22 @@ export function createSqlConsole({
   writeModeToggleButton?.addEventListener("click", () => setMode(mode === "explicit" ? "managed_read" : "explicit"));
   commitButton?.addEventListener("click", () => requestFinish("commit"));
   rollbackButton?.addEventListener("click", () => requestFinish("rollback"));
-  queryDrawerToggle?.addEventListener("click", () => toggleQueryDrawer());
-  function dismissDrawer() {
-    toggleQueryDrawer(false);
-    queryDrawerToggle.focus();
-  }
-  queryDrawerClose?.addEventListener("click", dismissDrawer);
-  queryDrawer?.addEventListener("keydown", event => {
-    if (event.key === "Escape") { event.preventDefault(); dismissDrawer(); }
-  });
-  saveQueryButton?.addEventListener("click", openSaveDialog);
-  saveDialog?.addEventListener("close", () => { if (!saveDialog.open) saveReview = null; });
-  saveForm?.addEventListener("submit", event => void saveCurrentQuery(event));
   results.tabIndex = 0;
-  for (const eventName of ["select", "selectionchange"]) {
-    draft.addEventListener(eventName, updateEditor);
-  }
   draft.addEventListener("input", event => {
-    if (saveReview) dismissSaveReview();
-    starterHydrationPending = false;
-    if (!workspaceId) captureDraft();
-    else if (queryTabs) {
-      activeQuery().sql = draft.value;
-      draftTimer ??= setTimeout(flushDraft, 250);
-    } else persistDraft();
+    library?.invalidateSave();
+    drafts.edit();
     updateEditor(event);
   });
-  draft.addEventListener("keydown", event => {
-    if (event.isComposing || event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
-    event.preventDefault();
-    void run(event.shiftKey);
-  });
-  receiveLinkedDraft(initialDraft);
+  drafts.receiveLinkedDraft(initialDraft);
   updateControls();
 
   return Object.freeze({
-    receiveLinkedDraft,
+    receiveLinkedDraft: drafts.receiveLinkedDraft,
     syncWorkspace,
-    clearDraft,
-    setDraft,
+    clearDraft: drafts.clearDraft,
+    setDraft: drafts.setDraft,
     reset,
-    addQuery,
+    addQuery: drafts.addQuery,
     run: () => run(false),
     runAll: () => run(true),
     cancel,

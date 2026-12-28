@@ -1,8 +1,8 @@
 import { element, replace } from "#common/dom.js";
 import { createIconButton, decorateIconControl } from "./ui.js";
 
-export function browserIdentifier(prefix) {
-  const bytes = new Uint8Array(12);
+export function browserIdentifier(prefix, size = 12) {
+  const bytes = new Uint8Array(size);
   globalThis.crypto.getRandomValues(bytes);
   return `${prefix}_${Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("")}`;
 }
