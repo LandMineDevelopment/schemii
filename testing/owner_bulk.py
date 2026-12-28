@@ -219,7 +219,7 @@ def exercise_bulk(report, stage, owners, members, joined, profile, contract, enr
         held = call(
             submit,
             10,
-            "INSERT INTO notes(id,title) VALUES (10,'held'); SELECT pg_sleep(.3)",
+            "INSERT INTO notes(id,title) VALUES (10,'held')",
         )
         jobs = [
             call(
@@ -256,6 +256,7 @@ def exercise_bulk(report, stage, owners, members, joined, profile, contract, enr
         if n == 1:
             assert call(scalar, "SELECT count(*) FROM notes WHERE id=12") == 1
             report["skipped_head_revisited"] = True
+    with stage("bulk-deployment-limit"):
         owners.call(members, renew)
         call(policy, 3, 0, n)
         more = [

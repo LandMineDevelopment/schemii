@@ -48,9 +48,7 @@ def refuse_serving(state, packages):
     asyncio.run(compete())
 
 
-def seed(state, requested, owner="owner_fixture"):
-    from schemii.common.connections.models import PostgresConnectionCreate
-
+def capacity(state, requested):
     with state.metadata.connection_factory() as db:
         row = db.execute("""
             SELECT current_database() AS db, inet_server_port() AS port,
@@ -61,6 +59,11 @@ def seed(state, requested, owner="owner_fixture"):
         # Bound this disposable run by the actual metadata service, never a product limit.
         if requested > row["slots"]:
             raise ValueError("fixture capacity")
+
+
+def seed(state, owner="owner_fixture"):
+    from schemii.common.connections.models import PostgresConnectionCreate
+
     _, reader = Path("/run/logins").read_text().splitlines()
     profile = PostgresConnectionCreate(
         name="Owners",
@@ -321,8 +324,15 @@ def exercise(report, stage, deadline):
             report["processes"] = owners.pids
             stack.callback(lambda: report.update(workers_reaped=owners.reaped))
             stack.enter_context(owners)
-        with stage("spawn-1"):
-            initial = owners.grow(1)
+            extra = 2 if report["suite"] == "owner-bulk-recovery" else 0
+            with repository(env) as local:
+                capacity(local, count + extra)
+        # Bulk proofs measure worker admission and target concurrency.
+        # Boot interpreters together but admit each cohort separately.
+        boot = count + extra if report["suite"].startswith("owner-bulk") else 1
+        with stage(f"spawn-{boot}"):
+            spawned = owners.grow(boot)
+            initial = spawned[:1]
         with stage("single-refusal"):
             from schemii import main
 
@@ -354,21 +364,18 @@ def exercise(report, stage, deadline):
                 from test_bulk_admission import durable
                 owners.call(initial, durable, packages)
         with stage("shared-profile"):
-            profile = owners.call(initial, seed, count)[initial[0]]
+            profile = owners.call(initial, seed)[initial[0]]
             owners.call(initial, marker, "old", 2)
         with stage("deployment"):
             contract = owners.call(initial, enable_rehearsal, packages)[initial[0]]
             owners.call(initial, refuse_serving, packages)
             owners.call(initial, check_join_gate, contract)
-        members = initial
         joined = {}
         for size in sizes(count):
-            if size > 1:
+            if size > len(spawned):
                 with stage(f"spawn-{size}"):
-                    # Start replacement interpreters together. They receive no
-                    # membership, traffic or permits until a real worker is lost.
-                    extra = 2 if report["suite"] == "owner-bulk-recovery" and size == count else 0
-                    members = owners.grow(size + extra)[:size]
+                    spawned = owners.grow(size)
+            members = spawned[:size]
             with stage(f"admit-{size}"):
                 newcomers = [k for k in members if k not in joined]
                 joined.update(owners.call(newcomers, enroll, contract))
@@ -392,7 +399,7 @@ def exercise(report, stage, deadline):
             from owner_grants import exercise_grants
             from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 
-            managed = owners.call(initial, seed, count, SCHEMII_CONNECTION_OWNER_ID)[
+            managed = owners.call(initial, seed, SCHEMII_CONNECTION_OWNER_ID)[
                 initial[0]
             ]
             report["grant_owners"] = exercise_grants(owners, members, profile, managed)
