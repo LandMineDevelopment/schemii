@@ -15,6 +15,7 @@ from schemii.common.backends import BackendUnavailableError, TargetOperation
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
 from schemii.common.backends.errors import ConsoleCancelledError
 from schemii.common.backends.files import SnapshotReadError
+from schemii.common.backends.placement import Locality
 from schemii.common.query_executions.cancellation import cancellable_query
 
 from .models import (
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 
     from schemii.common.auth.sessions import WriteSession
     from schemii.common.backends.working import WorkingWrite
+    from schemii.common.metadata.custody import Assignment, CustodyPin
 
     from .service import ConnectionService
 
@@ -149,6 +151,26 @@ class Decision:
             raise BackendUnavailableError()
         return self.placement
 
+    def custody(
+        self, connections: ConnectionService, expected: Assignment | None = None
+    ) -> AbstractContextManager[CustodyPin | None]:
+        if self.file is None or connections.permits is None:
+            if expected is not None:
+                raise BackendUnavailableError()
+            return nullcontext()
+        provider = connections.backends.for_target(self.file)
+        if provider.placement.locality is not Locality.EXCLUSIVE:
+            if expected is not None:
+                raise BackendUnavailableError()
+            return nullcontext()
+        for holder in connections.custodians:
+            if (
+                holder.provider is provider and holder.stamp.owner == connections.permits.ref
+                and (expected is None or holder.stamp == expected)
+            ):
+                return holder.use(self.binding.identity.resource)
+        raise BackendUnavailableError()
+
     def validate_file(self, connections: ConnectionService, budget: ReadBudget) -> None:
         """Validate the resolved file outside metadata locks. Recheck the decision after I/O."""
         if self.file is None:
@@ -156,7 +178,8 @@ class Decision:
         files = connections.backends.for_target(self.file).files
         if files is None:
             raise BackendUnavailableError()
-        files.validate(self.file, self.binding.actor_id, budget)
+        with self.custody(connections):
+            files.validate(self.file, self.binding.actor_id, budget)
         budget.check()
 
     def require_current(self, current: Decision) -> TargetBinding:
@@ -210,6 +233,7 @@ def open_operation(
     check_operation: Callable[[TargetOperation, TargetPermissions], TargetBinding] | None = None,
     write_session: WriteSession | None = None,
     write: WorkingWrite | None = None,
+    expected_custody: Assignment | None = None,
     deadline: float | None = None,
     cancel: ReadCancellation | None = None,
 ) -> Iterator[AuthorizedTarget]:
@@ -266,7 +290,7 @@ def open_operation(
             return current
 
         target: ResolvedFile | ResolvedPostgresConnection
-        with lock:
+        with lock, selected.custody(connections, expected_custody) as custody:
             if budget is not None:
                 if selected.file is None:
                     raise TargetChangedError()
@@ -333,7 +357,13 @@ def open_operation(
                     # Reuse it for the claim and any one-use review approval.
                     write.pin(cursor)
                     budget.check()
-                    yield recheck_session
+
+                    def confirm() -> None:
+                        if custody is not None:
+                            custody.pin(cursor, custody.file)
+                        recheck_session()
+
+                    yield confirm
 
             scope = OperationScope(
                 selected.binding,
@@ -347,6 +377,7 @@ def open_operation(
                 cancel=cancel,
                 permissions=selected.permissions,
                 permits=connections.permits,
+                custody=custody,
                 write=write,
                 commit_guard=commit_guard
                 if type(target) is ResolvedWorkingCopy

@@ -202,6 +202,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/owner_routes.py,dst=/testing/owner_routes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_ingress.py,dst=/testing/owner_ingress.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_files.py,dst=/testing/owner_files.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/owner_custody.py,dst=/testing/owner_custody.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \

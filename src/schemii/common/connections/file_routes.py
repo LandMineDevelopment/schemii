@@ -330,7 +330,8 @@ class FileRoutes:
         )
 
     def place(
-        self, cursor: Any, actor: str, operation: UUID, *, locked: bool
+        self, cursor: Any, actor: str, operation: UUID, *, locked: bool,
+        session: WriteSession | None = None,
     ) -> Selection:
         """Pass to trusted Ingress. It pins the original session on this cursor."""
         return self._checked(cursor, actor, operation, locked=locked)[0]

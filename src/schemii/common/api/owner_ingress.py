@@ -34,7 +34,7 @@ _ACTION = re.compile(r"/api/v1/common/operations/([a-f0-9]{32})/(reserve|dispatc
 
 class Placement(Protocol):
     def __call__(
-        self, cursor: Any, actor: str, operation: UUID, *, locked: bool
+        self, cursor: Any, actor: str, operation: UUID, *, locked: bool, session: WriteSession
     ) -> Selection: ...
 
 
@@ -62,7 +62,9 @@ class Ingress:
     ) -> Dispatch | Response:
         def authorize(cursor: Any, operation: UUID, *, locked: bool) -> Selection:
             actor = session.actor_on_cursor(cursor, pin=locked)
-            selected = self.place(cursor, actor, operation, locked=locked)
+            selected = self.place(
+                cursor, actor, operation, locked=locked, session=session
+            )
             if selected.actor != actor:
                 raise PermissionError
             if locked:

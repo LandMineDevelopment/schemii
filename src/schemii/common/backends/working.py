@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+from unicodedata import normalize
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 
 from . import TargetOperation
-from .files import WorkingError
+from .files import WorkingError, WritableInfo
 
 if TYPE_CHECKING:
     from schemii.common.connections.operations import TargetBinding
+    from schemii.common.metadata.custody import CustodyPin
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -42,11 +44,61 @@ class WorkingFile:
             raise WorkingError("working_unavailable")
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class StoreImage:
+    """All files sharing a physical lock and rollback and backup domain."""
+
+    entries: tuple[tuple[WritableInfo, WorkingFile], ...]
+    backup: str | None
+
+    def __post_init__(self) -> None:
+        if not self.entries or type(self.entries) is not tuple:
+            raise WorkingError("working_unavailable")
+        for info, file in self.entries:
+            if (
+                type(info) is not WritableInfo
+                or type(file) is not WorkingFile
+                or info.writable_id != file.resource
+                or type(info.label) is not str
+                or not 1 <= len(info.label) <= 128
+                or info.label.strip() != info.label
+                or not info.label.isprintable()
+                or normalize("NFKC", info.label) in {".", ".."}
+                or any(c in normalize("NFKC", info.label) for c in "/\\:")
+            ):
+                raise WorkingError("working_unavailable")
+        files = self.files
+        if (
+            len({f.store for f in files}) != 1
+            or len({f.resource for f in files}) != len(files)
+            or len({(f.device, f.inode, f.birth) for f in files}) != len(files)
+            or (
+                self.backup is not None
+                and (
+                    type(self.backup) is not str
+                    or not re.fullmatch(r"[0-9a-f]{64}", self.backup)
+                )
+            )
+        ):
+            raise WorkingError("working_unavailable")
+        ordered = tuple(sorted(self.entries, key=lambda pair: pair[1].resource))
+        object.__setattr__(self, "entries", ordered)
+
+    @property
+    def files(self) -> tuple[WorkingFile, ...]:
+        return tuple(file for _, file in self.entries)
+
+
 class WorkingWrite(Protocol):
     """A single request and native transaction. Never retained for another batch."""
 
     def reserve(
-        self, binding: TargetBinding, operation: TargetOperation, file: WorkingFile
+        self,
+        binding: TargetBinding,
+        operation: TargetOperation,
+        file: WorkingFile,
+        *,
+        custody: CustodyPin | None = None,
     ) -> UUID:
         """Commit the exclusive claim before opening the file for writing."""
         ...

@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 import re
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 
 from schemii.common.backends import TargetOperation
@@ -17,6 +17,9 @@ from schemii.common.metadata.database import METADATA_FAILURES
 
 from .workspaces import snapshot_store
 from .workspaces.snapshot_models import valid_diagram_binding
+
+if TYPE_CHECKING:
+    from schemii.common.metadata.custody import CustodyPin
 
 Outcome = Literal[
     "committed", "uncertain", "busy", "validation", "stale", "revoked", "rolled_back"
@@ -118,6 +121,28 @@ def _cursor(factory: Factory, *, reading: bool = False) -> Iterator[Any]:
         raise WorkingError(code) from None
 
 
+def require_clear(cursor: Any, files: tuple[WorkingFile, ...]) -> None:
+    """Check the whole retiring store, including unrelated aliases and legacy rows."""
+    cursor.execute(
+        """
+        SELECT 1 FROM schemii.working_outcomes o
+         WHERE o.outcome='uncertain' AND (
+               o.nonce IS NULL OR o.writable_id = ANY(%s)
+               OR EXISTS (
+                   SELECT FROM unnest(%s::numeric[],%s::numeric[],%s::text[]) f(device,inode,birth)
+                    WHERE (o.device,o.inode,o.birth)=(f.device,f.inode,f.birth)
+               )
+         ) LIMIT 1
+        """,
+        (
+            [f.resource for f in files], [f.device for f in files],
+            [f.inode for f in files], [f.birth for f in files],
+        ),
+    )
+    if cursor.fetchone():
+        raise WorkingError("working_uncertain")
+
+
 class WorkingClaim:
     """One synchronous invocation. The provider owns native transaction proof."""
 
@@ -141,6 +166,7 @@ class WorkingClaim:
         self._pin_review = pin_review
         self._nonce = uuid4()
         self._file: WorkingFile | None = None
+        self._custody: CustodyPin | None = None
         self._start: str | None = None
         self._intent: str | None = None
         self._phase = "new"
@@ -159,7 +185,8 @@ class WorkingClaim:
         self._phase = "closed"
 
     def reserve(
-        self, binding: TargetBinding, operation: TargetOperation, file: WorkingFile
+        self, binding: TargetBinding, operation: TargetOperation, file: WorkingFile,
+        *, custody: CustodyPin | None = None,
     ) -> UUID:
         request = self._receipt
         request.binding.require_current(binding)
@@ -173,6 +200,8 @@ class WorkingClaim:
         ):
             raise WorkingError("working_stale")
         with _cursor(self._factory) as cursor:
+            if custody is not None:
+                custody.pin(cursor, file, existing=False)
             snapshot_store.lock_profile(cursor, binding)
             if request.workspace_id is not None:
                 workspace = snapshot_store.summary(
@@ -188,8 +217,8 @@ class WorkingClaim:
                     INSERT INTO schemii.working_outcomes
                         (operation_id, actor_id, profile_id, revision, operation, workspace_id,
                          review_digest, request_fingerprint, nonce, store_id, writable_id,
-                         device, inode, birth, outcome)
-                    SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                         device, inode, birth, outcome, storage_authority, custody_generation)
+                    SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                     WHERE NOT EXISTS (
                         SELECT FROM schemii.working_outcomes
                         WHERE nonce IS NULL AND outcome = 'uncertain'
@@ -206,6 +235,8 @@ class WorkingClaim:
                         file.inode,
                         file.birth,
                         outcome,
+                        custody.holder.stamp.authority if custody else None,
+                        custody.holder.stamp.generation if custody else None,
                     ),
                 )
                 if cursor.rowcount == 1:
@@ -218,6 +249,7 @@ class WorkingClaim:
         if outcome == "busy":
             raise ReservationBusy()
         self._file = file
+        self._custody = custody
         self._phase = "reserved"
         return self._nonce
 
@@ -225,11 +257,15 @@ class WorkingClaim:
         file = self._file
         if file is None or cursor is None or cursor.connection.autocommit:
             raise WorkingError("working_uncertain")
+        if self._custody is not None:
+            self._custody.pin(cursor, file)
         cursor.execute(
             """
             SELECT 1 FROM schemii.working_outcomes
             WHERE operation_id = %s AND nonce = %s AND outcome = 'uncertain'
               AND store_id = %s AND writable_id = %s AND device = %s AND inode = %s AND birth = %s
+              AND storage_authority IS NOT DISTINCT FROM %s
+              AND custody_generation IS NOT DISTINCT FROM %s
               AND started_digest IS NOT DISTINCT FROM %s
               AND intended_digest IS NOT DISTINCT FROM %s
             FOR UPDATE SKIP LOCKED
@@ -242,6 +278,8 @@ class WorkingClaim:
                 file.device,
                 file.inode,
                 file.birth,
+                self._custody.holder.stamp.authority if self._custody else None,
+                self._custody.holder.stamp.generation if self._custody else None,
                 self._start,
                 self._intent,
             ),

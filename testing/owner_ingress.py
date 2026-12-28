@@ -49,7 +49,7 @@ async def check(state, auth, token, profile):
     app.state.auth = auth
     install_api_middleware(app, import_maps=())
 
-    def place(cursor, actor, op, *, locked):
+    def place(cursor, actor, op, *, locked, session):
         assert actor == ACTOR and op == operation
         if locked:
             grant = auth.lock_authoring_grant(cursor, actor, profile, "schemii")

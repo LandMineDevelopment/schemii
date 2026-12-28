@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
+import hashlib
+import json
 import os
+from subprocess import SubprocessError
 from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
@@ -27,7 +30,7 @@ from schemii.common.backends.files import (
     WorkingError,
     WritableInfo,
 )
-from schemii.common.backends.working import WorkingFile
+from schemii.common.backends.working import StoreImage, WorkingFile
 from schemii.common.connections.models import (
     ManagedSnapshotMetadata,
     ManagedSnapshotProfile,
@@ -270,6 +273,47 @@ class WorkingFiles:
 
     def start(self) -> None:
         _, self._selection = self._lease.enter_context(writable.mounted_image())
+
+    def inspect_store(self, *, handoff: bool) -> StoreImage:
+        """Attest to the entire locked inventory outside a metadata transaction."""
+        with self._gate:
+            if self._connections:
+                raise WorkingError("working_busy")
+            try:
+                entries = writable.store_inventory(self._pin)
+                backups = self._backups
+                if backups is None:
+                    if handoff:
+                        raise WorkingError("working_backup_required")
+                    return StoreImage(entries, None)
+                backups.list_snapshots()
+                root = writable.identity(backups._root)
+                domain = hashlib.sha256(json.dumps(root, sort_keys=True).encode()).hexdigest()
+                if handoff:
+                    for _, file in entries:
+                        budget = ReadBudget.start()
+                        digest = writable.handoff_digest(file, budget.check)
+                        key, version = backups.match(digest, (file.device, file.inode), budget)
+                        verified = backups.fingerprint(
+                            key, version, deadline=budget.deadline, check=budget.check
+                        )
+                        if verified != digest:
+                            raise WorkingError("working_backup_required")
+                    if entries != writable.store_inventory(self._pin):
+                        raise WorkingError("working_stale")
+                return StoreImage(entries, domain)
+            except SnapshotError:
+                raise WorkingError("working_backup_required") from None
+            except (ValueError, OSError, SubprocessError):
+                raise WorkingError("working_unavailable") from None
+
+    def detach_store(self) -> None:
+        """Only a successful, quiescent close is release evidence."""
+        with self._gate:
+            if self._connections or self._selection is None or self._owner != os.getpid():
+                raise WorkingError("working_busy")
+            self._selection = None
+            self._lease.close()
 
     @property
     def _pin(self) -> str:
