@@ -109,6 +109,8 @@ def review_definitions(saved: SnapshotWorkspace, document: DefinitionDesign) -> 
 def export_design(
     design: SchemiiDesign,
     request: SchemiiDesignExportRequest,
+    *,
+    namespace: str | None = None,
 ) -> SchemiiDesignExport:
     """Add the legacy download envelope to a provider's schema-only export."""
     service = DesignService.authored(design.content)
@@ -134,6 +136,16 @@ def export_design(
             f"-- Design revision: {design.revision}\n"
             f"-- Design fingerprint: {design.fingerprint}\n"
         )
+        if namespace is not None:
+            # Keep the operator in control of the session. Qualifiers inside
+            # stored definitions may also identify deliberate external sources.
+            schema = service.dialect.quote_identifier(namespace)
+            instructions = (
+                f"Destination schema {schema} must exist and be writable.\n"
+                f"Required search_path = {schema}, pg_catalog.\n"
+                "Review schema-qualified references before using another destination."
+            )
+            header += "".join(f"-- {line}\n" for line in instructions.splitlines())
         content = header + ("\n" + sql if sql.strip() else "")
         extension = "sql"
         media_type = "application/sql"

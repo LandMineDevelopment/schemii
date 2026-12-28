@@ -3,6 +3,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi.encoders import jsonable_encoder
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal, get_current_principal
@@ -36,7 +37,7 @@ def _problem(error: MigrationServiceError) -> ApiProblem:
         error.status,
         error.code,
         str(error),
-        details=error.details,
+        details=jsonable_encoder(error.details),
         retryable=error.retryable,
     )
 

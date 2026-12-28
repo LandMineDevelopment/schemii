@@ -29,7 +29,13 @@ class MigrationServiceError(RuntimeError):
 def migration_repository_conflict(
     error: MigrationConflictError,
 ) -> MigrationServiceError:
-    return MigrationServiceError(409, error.code, str(error), details=error.details)
+    return MigrationServiceError(
+        409,
+        error.code,
+        str(error),
+        details=error.details,
+        retryable=error.code == "migration_execution_lease_active",
+    )
 
 
 def migration_storage_error(

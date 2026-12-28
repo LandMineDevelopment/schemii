@@ -34,7 +34,7 @@ from .draft import (
     PendingStep,
     by_id,
     column_type_changes,
-    dependent_views_by_table,
+    dependent_views_by_column,
     qualified,
     statement,
     table_maps,
@@ -425,8 +425,10 @@ def compile_migration_steps(
         desired_tables=desired_tables,
         desired_columns=desired_columns,
         type_changes=type_changes,
-        dependent_views=dependent_views_by_table(namespace, live, desired)
-        if safe_type_change_ids or conversions
+        column_views=dependent_views_by_column(
+            namespace, live, desired, safe_type_change_ids
+        )
+        if safe_type_change_ids
         else {},
         safe_type_change_ids=safe_type_change_ids,
         conversions=conversions,

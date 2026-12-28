@@ -174,10 +174,7 @@ def _plan_table_column_changes(
                 for column in after.columns
                 if column_id in column.generated_source_column_ids
             )
-            dependent_views = sorted(
-                plan.dependent_views.get(before.name, set())
-                | plan.dependent_views.get(after.name, set())
-            )
+            dependent_views = sorted(plan.column_views.get(column_id, ()))
             if dependent_generated or dependent_views:
                 dependencies = [
                     *(

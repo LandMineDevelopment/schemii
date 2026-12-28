@@ -147,6 +147,8 @@
 .migration-execution-summary strong { color: #ced6de; }
 .migration-execution-summary small { margin-left: auto; color: var(--muted); font-size: var(--ui-type-helper); }
 .migration-execution-summary code { color: #d89299; font: var(--ui-type-helper) var(--font-mono); }
+.migration-receipt { display: grid; gap: 3px; color: #b8c6d1; font-size: var(--ui-type-label); line-height: 1.45; }
+.migration-receipt strong { color: #e4edf4; }
 
 @media (max-width: 680px) {
   .migration-dialog { width: calc(100vw - 14px); }
