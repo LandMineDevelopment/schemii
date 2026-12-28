@@ -18,17 +18,32 @@ async function checked(response) {
   });
 }
 
-/** Stream bytes directly into the selected file; no retained Blob or row conversion. */
-export async function streamCopyDownload(response, writable, onBytes = () => {}) {
+/** An orderly HTTP end is not proof that COPY completed. Keep the file
+ * provisional until the matching one-use transfer reports success. */
+export async function streamCopyDownload(response, writable, { base, signal, onBytes }) {
   await checked(response);
   if (!response.body) throw new Error("The server returned no COPY data stream.");
+  const ticket = response.headers.get("X-Schemii-Copy-Ticket");
+  if (!ticket) {
+    await response.body.cancel();
+    throw new Error("Could not verify the COPY transfer. The file was not saved.");
+  }
   let received = 0;
-  const counter = new TransformStream({ transform(chunk, controller) {
-    received += chunk.byteLength;
-    onBytes(received);
-    controller.enqueue(chunk);
-  } });
-  await response.body.pipeThrough(counter).pipeTo(writable);
+  const counter = new TransformStream({
+    transform(chunk, controller) {
+      received += chunk.byteLength;
+      onBytes(received);
+      controller.enqueue(chunk);
+    },
+    async flush() {
+      const receipt = await requestJson(`${base}/copy/downloads/${encodeURIComponent(ticket)}/status`, { signal });
+      signal.throwIfAborted();
+      if (receipt?.id !== ticket || receipt.status !== "succeeded") {
+        throw new Error(receipt?.errorMessage || "Could not verify COPY completion. The file was not saved.");
+      }
+    },
+  });
+  await response.body.pipeThrough(counter).pipeTo(writable, { signal });
   return received;
 }
 
@@ -56,6 +71,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
     ]), element("footer", { className: "ui-dialog__actions" }, [upload, download, stop, close]));
   let busy = false, controller = null, stopping = null, transferred = 0, poll = null, polling = null;
   let canTransfer = true, resolveClosed;
+  let direct = false, stopError = null;
   const closed = new Promise(resolve => { resolveClosed = resolve; });
   const timer = createElapsedTimer({ onTick: value => { elapsed.textContent = `${formatElapsed(value)}${transferred ? ` · ${transferred.toLocaleString()} bytes` : ""}`; } });
   function setBusy(value) {
@@ -78,6 +94,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       try { const handle = await globalThis.showSaveFilePicker({ suggestedName: "copy-data" }); writable = await handle.createWritable(); }
       catch (failure) { if (failure.name !== "AbortError") error.textContent = failure.message; return; }
     }
+    direct = Boolean(writable); stopError = null;
     setBusy(true); transferred = 0; error.textContent = ""; browserLink.hidden = true;
     status.textContent = kind === "upload" ? "Uploading COPY data…" : "Downloading COPY data…";
     controller = new AbortController(); timer.start();
@@ -97,10 +114,12 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
         status.textContent = "COPY upload completed.";
       } else if (writable) {
         const response = await fetch(`${base}/copy/download`, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sql, commitMode }),
+          method: "POST", headers: { "Content-Type": "application/json", "X-Schemii-Copy-Receipt": "required" }, body: JSON.stringify({ sql, commitMode }),
           credentials: "same-origin", signal: controller.signal,
         });
-        transferred = await streamCopyDownload(response, writable, count => { transferred = count; });
+        transferred = await streamCopyDownload(response, writable, {
+          base, signal: controller.signal, onBytes: count => { transferred = count; },
+        });
         writable = null;
         status.textContent = "COPY download completed.";
       } else {
@@ -108,14 +127,19 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       }
     } catch (failure) {
       if (writable) await writable.abort().catch(() => {});
-      status.textContent = "";
-      error.textContent = failure.name === "AbortError" ? "COPY transfer interrupted." : failure.message;
-      onError(failure);
+      if (controller.signal.aborted && (failure.name === "AbortError" || failure.code === "request_cancelled")) {
+        status.textContent = "COPY transfer interrupted.";
+      } else {
+        status.textContent = "";
+        error.textContent = failure.message;
+        onError(failure);
+      }
     } finally {
       clearInterval(poll); poll = null; timer.stop(); controller = null; browserLink.hidden = true; stop.hidden = true;
       // A progress sample may predate completion. Always finish on a fresh
       // session view before enabling another transfer.
       await Promise.allSettled([polling, stopping]);
+      if (stopError) error.textContent += ` Could not confirm the server stopped: ${stopError.message}`;
       // Upload receipts carry the transaction outcome, but their id/status
       // describe the transfer. Never replace a session with the ticket.
       await onStatus({ id: sessionId, transactionStatus: receipt?.transactionStatus ?? "unknown" });
@@ -157,12 +181,18 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
     const transfer = controller;
     if (!transfer || stopping) return;
     stop.disabled = true; status.textContent = "Stopping COPY…";
+    // Interrupt the local write before the server can end the stream. Keep
+    // the server request independent so it can still stop a blocked read.
+    if (direct) transfer.abort();
     try {
       stopping = requestJson(`${base}/cancel`, { method: "POST" });
       await stopping;
       transfer.abort();
-    } catch (failure) { error.textContent = failure.message; stop.disabled = false; onError(failure); }
-    finally { stopping = null; }
+    } catch (failure) {
+      if (direct) stopError = failure;
+      else { error.textContent = failure.message; stop.disabled = false; }
+      onError(failure);
+    } finally { stopping = null; }
   };
   upload.onclick = () => perform("upload"); download.onclick = () => perform("download");
   close.onclick = () => dialog.close();

@@ -21,12 +21,12 @@ from schemii.common.api.models import ApiModel
 from schemii.common.connections.operations import TargetBinding, TargetOperation
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.metadata.models import Principal, get_current_principal
-from schemii.common.query_executions.streaming import QueryExportStreamingResponse
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.backends.adapter import CopyAccess, RawAccess
 from schemii.common.backends.console import ConsoleStatementValidationError
 from schemii.common.backends.errors import ConsoleCancelledError, CommitUncertainError, GatewayError
 from schemii.schemii.ai.source_decision import ApprovedSource, check_retained_sources
+from .copy_download import CopyDownload
 from .routes import worker_session_check
 from .service import ConsoleServiceError, check_target, console_access_errors
 
@@ -80,77 +80,6 @@ def _raw_access_errors():
         if error.code == "console_target_changed":
             raise ApiProblem(409, "console_connection_changed", "Connection changed; open a new session") from error
         raise ApiProblem(error.status, error.code, str(error)) from error
-
-
-class CopyDownload:
-    """Close COPY and release its lease even if iteration never starts."""
-
-    def __init__(self, manager, session, ticket, check_session):
-        self.manager, self.session, self.ticket = manager, session, ticket
-        self.check_session = check_session
-        self.released = False
-        self.iterator = self.stream()
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        return next(self.iterator)
-
-    def finish(self):
-        with self.session["signalLock"]:
-            if not self.released:
-                self.released = True
-                if self.ticket["status"] == "running":
-                    self.ticket.update(status="failed", errorMessage="COPY download interrupted")
-                self.manager.release(self.session)
-
-    def cancel(self):
-        with self.session["signalLock"]:
-            if not self.released:
-                # The driver may still return buffered rows after the signal.
-                self.session["cancelled"].set()
-                self.session["raw"].cancel()
-
-    def close(self):
-        try:
-            self.iterator.close()
-        finally:
-            self.finish()
-
-    def stream(self):
-        dispatched = False
-
-        def authorize():
-            self.manager.check_dispatch(self.session, self.check_session, ticket=self.ticket)
-
-        try:
-            self.manager.start_reserved(self.session)
-            with self.manager.scoped(self.session, authorize) as scoped:
-                self.manager.prepare_policy(self.session, copy_policy(self.ticket), scoped)
-                authorize()
-                dispatched = True
-                source = self.session["raw"].copy_download(self.ticket["sql"], session=scoped)
-                try:
-                    for chunk in source:
-                        # Both native reads and client backpressure can outlive approval.
-                        authorize()
-                        yield chunk
-                        authorize()
-                finally:
-                    source.close()
-                authorize()
-            self.ticket["status"] = "succeeded"
-        except BaseException as error:
-            self.ticket.update(status="failed", errorMessage=str(error)[:2048] or "COPY download interrupted")
-            raise
-        finally:
-            try:
-                if dispatched:
-                    self.manager.track_pending(self.session, self.ticket["sql"], self.ticket["status"],
-                                               private=self.ticket.get("approvedSources") is not None)
-            finally:
-                self.finish()
 
 
 class RawSessionService:
@@ -705,15 +634,16 @@ class RawSessionService:
             raise ApiProblem(404, "console_copy_not_found", "COPY transfer not found")
         return ticket
 
-    def download(self, session, ticket, *, check_session=None):
+    def download(self, session, ticket, *, check_session=None, verify_receipt=False):
         self._check_access(session, TargetOperation.CSV_EXPORT)
         self.authorize_ticket(ticket)
+        policy = copy_policy(ticket)
         with session["signalLock"]:
             if ticket["status"] != "ready":
                 raise ApiProblem(409, "console_copy_used", "COPY transfer has already started; create another to run it again")
             self.claim(session, ticket.get("expectedRevision"), reserved=True)
             ticket["status"] = "running"
-        return CopyDownload(self, session, ticket, check_session)
+        return CopyDownload(self, session, ticket, check_session, policy, verify_receipt=verify_receipt)
 
     def close_session(self, session, expected_revision=None):
         with session["signalLock"]:
@@ -993,14 +923,19 @@ def download_copy(workspace_id: str, session_id: str, ticket_id: str, request: R
     """Stream COPY bytes directly to the browser download manager."""
     session = owned(request, principal, workspace_id, session_id)
     ticket = service(request).find_ticket(session, ticket_id, "download")
-    download = service(request).download(session, ticket, check_session=worker_session_check(request, principal.user_id))
-    return QueryExportStreamingResponse(download, media_type="application/octet-stream",
-                             headers={"Content-Disposition": 'attachment; filename="query-copy.dat"', "Cache-Control": "no-store"})
+    return service(request).download(
+        session, ticket, check_session=worker_session_check(request, principal.user_id),
+    ).response()
 
 
 @router.post("/{session_id}/copy/download")
 def download_copy_direct(workspace_id: str, session_id: str, body: SqlCreate, request: Request, principal: Principal = Depends(get_current_principal)) -> StreamingResponse:
-    """Stream COPY output for browsers supporting a writable file picker."""
+    """With X-Schemii-Copy-Receipt: required, verify X-Schemii-Copy-Ticket status before saving."""
     session = owned(request, principal, workspace_id, session_id)
-    ticket_view = service(request).ticket(session, body, "download")
-    return download_copy(workspace_id, session_id, ticket_view["id"], request, principal)
+    manager = service(request)
+    ticket = manager.ticket(session, body, "download")
+    return manager.download(
+        session, manager.find_ticket(session, ticket["id"], "download"),
+        check_session=worker_session_check(request, principal.user_id),
+        verify_receipt=request.headers.get("X-Schemii-Copy-Receipt") == "required",
+    ).response()
