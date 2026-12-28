@@ -1,6 +1,6 @@
 import { element } from '#common/dom.js';
 import { createResultGrid } from './scroll-results.js';
-import { dimensionLabel, lineSeries, linePath } from './chart-dimensions.js';
+import { dimensionLabel, lineSeries, linePath, lineTicks } from './chart-dimensions.js';
 import { barColor, barGroups, dimensionName, barMeasureName } from './bar-series.js';
 import { chartPreview } from './chart-preview.js';
 import { timeSeries } from './time-analysis.js';
@@ -232,8 +232,10 @@ function drawPlot(host, tile, result, view, options, series) {
     const chart = svg('svg', { class: 'line-chart', role: onDrill ? 'group' : 'img', 'aria-label': tile.title });
     const axis = element('div', { className: 'line-axis' });
     const plot = element('div', { className: 'line-plot' }, [chart, axis]);
-    const intervals = Math.max(0, lines.axis.length - 1);
-    plot.style.minWidth = `${intervals * (compact ? 34 : 48)}px`;
+    const viewport = element('div', { className: 'line-viewport' }, [plot]);
+    const intervals = lines.axis.at(-1).index;
+    // Limit width by real observations, never by the length of an empty period.
+    plot.style.minWidth = `${(lines.axis.length - 1) * (compact ? 12 : 16)}px`;
     const x = index => intervals ? index / intervals * 100 : 50;
     const y = n => (high - n) / span * 100;
     for (let i = 0; i <= 4; i++) {
@@ -243,6 +245,16 @@ function drawPlot(host, tile, result, view, options, series) {
       text.textContent = format(value).length > 6 ? value.toExponential(1) : format(value);
       chart.append(text);
     }
+    for (let i = 1; i < lines.axis.length; i++) {
+      const previous = lines.axis[i - 1], current = lines.axis[i];
+      const missing = current.index - previous.index - 1;
+      if (!missing) continue;
+      const gap = svg('rect', { class: 'calendar-gap', x: `${x(previous.index + 0.5)}%`, width: `${x(missing)}%`, height: '100%' });
+      const title = svg('title');
+      title.textContent = `No data between ${previous.value} and ${current.value}`;
+      gap.append(title); chart.append(gap);
+    }
+    if (chart.querySelector('.calendar-gap')) legend.append(element('span', { className: 'gap-key', text: 'No data' }));
     // Only paths need a scaled coordinate space. Labels and interactive points
     // use percentages in the outer SVG, retaining their size at any aspect ratio.
     const paths = svg('svg', { viewBox: '0 0 100 100', preserveAspectRatio: 'none', overflow: 'visible' });
@@ -257,15 +269,19 @@ function drawPlot(host, tile, result, view, options, series) {
         chartMark(point, title.textContent, drill(row, measureIndex)); chart.append(point);
       });
     });
-    const stride = Math.max(1, Math.ceil(lines.axis.length / (compact ? 4 : 6)));
-    axis.style.setProperty('--label-space', `${stride / Math.max(1, intervals) * 100}%`);
-    lines.axis.forEach((value, index) => {
-      if (index % stride !== 0) return;
-      const tick = element('span', { text: label(value), title: label(value) });
-      tick.style.left = `${x(index)}%`;
-      axis.append(tick);
+    const hint = element('span', { className: 'chart-overflow', text: 'Scroll chart sideways ↔', hidden: true });
+    const resize = new ResizeObserver(([{ target }], observer) => {
+      if (!target.isConnected) { observer.disconnect(); return; }
+      hint.hidden = target.scrollWidth <= target.clientWidth;
+      axis.replaceChildren(...lineTicks(lines.axis, axis.clientWidth).map(({ value, index }) => {
+        const tick = element('span', { text: label(value), title: label(value) });
+        tick.style.left = `${x(index)}%`;
+        return tick;
+      }));
     });
-    host.append(legend, plot); return;
+    host.append(legend, hint, viewport);
+    resize.observe(viewport);
+    return;
   }
   if (tile.kind === 'donut') {
     const { column, drill: measureIndex } = series[0];

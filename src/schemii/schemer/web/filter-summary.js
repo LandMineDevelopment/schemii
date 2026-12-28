@@ -1,7 +1,9 @@
+import { element } from '#common/dom.js';
+import { showEditorValidation } from '#model/editor-validation.js';
+
 const empty = value => value == null || value === '' || Array.isArray(value) && !value.length;
 
-// Summarize saved selections, using the same defaults and activation rules as execution.
-export function appliedFilterSummary(scopes, selections, labels = new Map()) {
+function activeFilters(scopes, selections) {
   return scopes.flatMap(scope => {
     const selection = selections[scope.id];
     if (scope.requirement === 'optional' && selection?.active !== true) return [];
@@ -10,14 +12,31 @@ export function appliedFilterSummary(scopes, selections, labels = new Map()) {
     const inputs = alternative.inputs.filter(input => alternative.conditions.some(condition => condition.parameterId === input.id));
     const values = inputs.map(input => {
       const entered = selection?.values?.[input.id];
-      const value = empty(entered) ? input.defaultValue : entered;
+      return { input, value: empty(entered) ? input.defaultValue : entered };
+    });
+    return [{ label: scope.label || inputs[0]?.label || 'Filter', scope, alternative, values }];
+  });
+}
+
+export function appliedFilterSummary(scopes, selections, labels = new Map()) {
+  return activeFilters(scopes, selections).map(({ label, alternative, values }) => {
+    const parts = values.map(({ input, value }) => {
       const choices = labels.get(input);
       const display = item => choices?.get(item) ?? String(item);
       const text = empty(value) ? 'Not set' : Array.isArray(value) ? value.map(display).join(', ') : display(value);
-      return inputs.length > 1 ? `${input.label}: ${text}` : text;
+      return values.length > 1 ? [input.label, text].join(': ') : text;
     });
-    return [`${scope.label || inputs[0]?.label || 'Filter'}: ${values.length ? values.join(' · ') : alternative.label || 'Fixed rule'}`];
+    const single = values.length === 1 && values[0].input.label;
+    const name = single && single !== label ? [label, single].join(' · ') : label;
+    return [name, parts.length ? parts.join(' · ') : alternative.label || 'Fixed rule'].join(': ');
   });
+}
+
+export function renderFilterSummary(host, applied, dirty) {
+  host.replaceChildren(element('span', { className: 'hint', text: applied.length ? 'Applied' : 'No filters applied' }),
+    ...applied.slice(0, 3).map(text => element('span', { className: 'filter-summary-chip', text, attrs: { title: text } })));
+  if (applied.length > 3) host.append(element('span', { className: 'hint', text: '+' + (applied.length - 3) + ' more', attrs: { title: applied.slice(3).join('\n') } }));
+  if (dirty) host.append(element('span', { className: 'filter-summary-pending', text: 'Unapplied changes' }));
 }
 
 export function createSlicerDraft(model, dashboard) {
@@ -28,13 +47,26 @@ export function createSlicerDraft(model, dashboard) {
   return { ...model.definition, fields: [], scopes, selections: structuredClone(dashboard.selections) };
 }
 
-export function missingValues(slicerDraft) {
-  return slicerDraft.scopes.flatMap(scope => {
-    const selection = slicerDraft.selections[scope.id], alternative = scope.alternatives.find(a => a.id === selection?.alternativeId) || scope.alternatives[0];
-    if (scope.requirement === 'optional' && selection?.active !== true) return [];
-    return (alternative?.inputs || []).filter(input => alternative.conditions.some(c => c.parameterId === input.id)).filter(input => {
-      const entered = selection?.values?.[input.id], value = empty(entered) ? input.defaultValue : entered;
-      return empty(value);
-    }).map(input => `${scope.label}: ${input.label}`);
-  });
+export function filterIssues(draft) {
+  return activeFilters(draft.scopes, draft.selections).flatMap(({ label, scope, values }) =>
+    values.flatMap(({ input, value }) => {
+      const key = JSON.stringify([scope.id, input.id]);
+      const name = input.label && input.label !== label ? [label, input.label].join(': ') : label;
+      if (empty(value) || typeof value === 'string' && !value.trim()) return [{ key, message: 'Choose a value for ' + name + '.' }];
+      const members = Array.isArray(value) ? value : [value];
+      if (input.type === 'integer' && members.some(item => !/^[+-]?\p{Decimal_Number}+$/u.test(String(item).trim()))) {
+        return [{ key, message: name + ' requires a whole number.' }];
+      }
+      return [];
+    }));
+}
+
+export function showFilterIssues(body, status, issues) {
+  if (!showEditorValidation(body, status, issues)) return false;
+  const first = body.querySelector('[aria-invalid=true]');
+  if (first) {
+    status.textContent = 'Review the highlighted filters and apply again.';
+    first.scrollIntoView({ block: 'nearest' });
+  }
+  return true;
 }

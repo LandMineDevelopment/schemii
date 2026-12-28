@@ -392,6 +392,7 @@ export function renderParameterValues(host, options) {
         ? select(`${scope.label}: ${parameter.label}`, [["", "Choose true or false"], ["true", "True"], ["false", "False"]], String(value), commit)
         : literalControl(`${scope.label}: ${parameter.label}`, value, commit, multiple,
           defaultValue !== "" ? `Default: ${defaultValue}` : parameter.type === "date" ? "YYYY-MM-DD, today, or today - 365" : "Required when active");
+      validationKey(field, JSON.stringify([scope.id, parameter.id]));
       const fieldRow = element("div", { className: "mf-heading" }, [labeled(parameter.label, field)]);
       if (domainChoice) fieldRow.append(action("close", `Clear ${parameter.label}`, () => { commit(""); renderParameterValues(host, { ...options, force: true }); }));
       block.append(fieldRow);

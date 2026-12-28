@@ -13,7 +13,8 @@ import { readExecution } from '#common/query-execution.js';
 import { modelSelect, disposeSelects } from '#model/select.js';
 import { renderParameterValues } from '#model/filter-controls.js';
 import { newTile, dashboardUpdate } from './dashboard-state.js';
-import { appliedFilterSummary, createSlicerDraft, missingValues } from './filter-summary.js';
+import { clearEditorValidation } from '#model/editor-validation.js';
+import { appliedFilterSummary, createSlicerDraft, filterIssues, renderFilterSummary, showFilterIssues } from './filter-summary.js';
 import { openTileEditor } from './tile-editor.js';
 import { openExpanded, openSql } from './result-viewer.js';
 
@@ -87,7 +88,6 @@ const assistant = createProductAssistant({
 });
 function icon(name, label, callback, disabled = false) { const button = createIconButton({ icon: name, label, className: 'ui-button' }); button.disabled = disabled; button.onclick = event => { event.stopPropagation(); callback(); }; return button; }
 function requiredSelections(source, values = {}) { return Object.fromEntries(source.definition.scopes.filter(s => s.kind === 'required' && s.requirement !== 'optional' && values[s.id]).map(s => [s.id, structuredClone(values[s.id])])); }
-function missingSlicers() { return missingValues(slicerDraft); }
 function stopRuns({ keepCache = false } = {}) {
   deferredRun = null;
   planRequest?.abort();
@@ -247,7 +247,7 @@ function renderSlicers() {
   renderParameterValues($('slicers'), { draft: slicerDraft, catalog, force: true, optionalSelectionLabel: 'Activate', onLoadDomain: loadDomainOptions, onChange: () => {
     slicerEditVersion += 1;
     const status = $('slicer-status'), pending = 'Filters changed. Apply to update every tile.';
-    if (status.textContent !== pending) status.textContent = pending;
+    if (status.textContent !== pending) { clearEditorValidation($('slicers'), status); status.textContent = pending; }
     if (slicersDirty) return;
     slicersDirty = true; stopRuns(); renderTiles();
     if (retryAt) message('');
@@ -258,8 +258,9 @@ function renderSlicers() {
 }
 function renderAppliedFilters() {
   $('apply-slicers').classList.remove('primary');
-  const missing = missingSlicers(); $('slicer-status').textContent = missing.length ? `Choose ${missing.join(', ')} to load data.` : '';
-  if (missing.length) filtersExpanded = true;
+  const issues = filterIssues(slicerDraft);
+  $('slicer-status').textContent = issues.map(issue => issue.message).join(' ');
+  if (issues.length) filtersExpanded = true;
   $('apply-slicers').hidden = !slicerDraft.scopes.length;
   renderFilterDisclosure();
 }
@@ -269,10 +270,7 @@ function renderFilterDisclosure() {
   $('toggle-dashboard-filters').title = filtersExpanded ? 'Collapse dashboard filters' : 'Expand dashboard filters';
   $('filter-summary').hidden = filtersExpanded;
   const applied = appliedFilterSummary(slicerDraft.scopes, dashboard.selections, labels);
-  $('filter-summary').replaceChildren(element('span', { className: 'hint', text: applied.length ? 'Applied' : 'No filters applied' }),
-    ...applied.slice(0, 3).map(text => element('span', { className: 'filter-summary-chip', text, attrs: { title: text } })));
-  if (applied.length > 3) $('filter-summary').append(element('span', { className: 'hint', text: `+${applied.length - 3} more`, attrs: { title: applied.slice(3).join('\n') } }));
-  if (slicersDirty) $('filter-summary').append(element('span', { className: 'filter-summary-pending', text: 'Unapplied changes' }));
+  renderFilterSummary($('filter-summary'), applied, slicersDirty);
 }
 function loadDomainOptions(context) {
   const controller = new AbortController();
@@ -305,7 +303,7 @@ async function domainOptions(context, signal) {
 function renderTiles() {
   const placeholder = slicersDirty ? 'Apply your filters to load this tile.'
     : modelNeedsUpdate() ? 'Waiting for a model update.'
-    : missingSlicers().length ? 'Set the required filters to load this tile.' : 'Open or refresh to load this tile.';
+    : filterIssues(slicerDraft).length ? 'Check the dashboard filters to load this tile.' : 'Open or refresh to load this tile.';
   grid.reconcile(dashboard.tiles, permissions.edit, permissions.edit ? dashboard.modelId : null, placeholder);
 }
 
@@ -313,8 +311,7 @@ function readyToRun() {
   if (!dashboard || Date.now() < retryAt) return false;
   if (!model || model.revision !== dashboard.modelRevision) { message(staleModelMessage(permissions.edit)); return false; }
   if (slicersDirty) { message('Apply the dashboard slicers first.'); return false; }
-  const missing = missingSlicers(); if (missing.length) { $('slicer-status').textContent = `Choose ${missing.join(', ')} to load data.`; return false; }
-  return true;
+  return !filterIssues(slicerDraft).length;
 }
 function runTile(tile) {
   if (!tile || !readyToRun()) return;
@@ -664,9 +661,7 @@ $('update-dashboard-model').onclick = () => { void updateDashboardModel(); };
 $('stop-dashboard').onclick = () => { stopRuns({ keepCache: true }); };
 $('apply-slicers').onclick = async () => {
   if (saving || Date.now() < retryAt || !dashboard || !model || !slicerDraft) return;
-  const missing = missingSlicers(); if (missing.length) { $('slicer-status').textContent = `Choose ${missing.join(', ')}.`; return; }
-  // Reapplying an unchanged filter still refreshes the authorized snapshot,
-  // without creating a new dashboard revision and revalidating the write.
+  if (showFilterIssues($('slicers'), $('slicer-status'), filterIssues(slicerDraft))) return;
   if (!slicersDirty) return refreshDashboard();
   const draft = slicerDraft, source = model, version = slicerEditVersion;
   let current = dashboard;
@@ -690,7 +685,12 @@ $('apply-slicers').onclick = async () => {
     else renderSlicers();
     await runAll();
   } catch (error) {
-    if (dashboard === current && model === source) message(error.message);
+    if (dashboard !== current || model !== source || slicerDraft !== draft) return;
+    if (error.code !== 'invalid_dashboard_filter') return message(error.message);
+    if (slicerEditVersion !== version) return;
+    filtersExpanded = true; renderFilterDisclosure();
+    const key = JSON.stringify([error.details.scopeId, error.details.parameterId]);
+    showFilterIssues($('slicers'), $('slicer-status'), [{ key, message: error.message }]);
   }
 };
 $('delete-dashboard').onclick = async () => {
