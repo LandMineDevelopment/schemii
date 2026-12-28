@@ -105,6 +105,17 @@ class MigrationSources(TestCase):
             ("SELECT id FROM other.preview", False),
             ('SELECT id FROM "Preview"', False),
             ("WITH preview AS (SELECT 1 AS id) SELECT id FROM preview", False),
+            (
+                "(WITH preview AS (SELECT 1 AS id) SELECT id FROM preview) "
+                "UNION ALL SELECT id FROM preview",
+                True,
+            ),
+            ("WITH preview AS (SELECT id FROM preview) SELECT id FROM preview", True),
+            (
+                "WITH preview AS (SELECT 1 AS id), x AS (SELECT id FROM preview) "
+                "SELECT id FROM x",
+                False,
+            ),
         ):
             with self.subTest(source=source):
                 design = SchemiiDesignContent.model_validate(

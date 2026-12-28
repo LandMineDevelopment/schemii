@@ -14,7 +14,7 @@
 .migration-overview > div { display: grid; min-width: 0; gap: 4px; }
 .migration-overview-status { display: flex; }
 .migration-destination { color: #d9cdff; font-size: var(--ui-type-label); }
-.migration-dialog[open] ~ .confirm-dialog #confirm-message { overflow: auto; overflow-wrap: anywhere; white-space: pre-line; font-size: var(--ui-type-label); }
+.migration-dialog[open] ~ .confirm-dialog #confirm-message { overflow: auto; overflow-wrap: anywhere; white-space: pre-line; font-size: var(--ui-type-body); }
 .migration-overview h3 { margin: 0; color: #eeeaff; font-size: 13px; }
 .migration-overview p { margin: 0; color: #b8b0cf; font-size: var(--ui-type-helper); line-height: 1.45; }
 .migration-overview dl { display: grid; min-width: 145px; grid-template-columns: 1fr; gap: 6px; margin: 0; }

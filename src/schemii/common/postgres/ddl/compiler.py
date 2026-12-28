@@ -8,8 +8,7 @@ from typing import AbstractSet, Mapping, Sequence
 from pglast import parse_sql
 from pglast.enums import FunctionParameterMode
 from pglast.parser import ParseError
-from pglast.stream import RawStream, maybe_double_quote_name
-from pglast.visitors import referenced_relations
+from pglast.stream import RawStream
 
 from schemii.common.backends import TargetIdentity
 from schemii.common.backends.ddl import (
@@ -28,6 +27,7 @@ from schemii.common.backends.design import (
 
 from ..designs.validation import validate_table_sources
 from ..gateway import quote_identifier
+from ..schema_source import physical_relations
 from .conversions import CompiledConversion
 from .draft import (
     Draft,
@@ -260,12 +260,8 @@ def _plan_view_changes(plan: Draft) -> None:
                     )
                 )
                 continue
-            # Resolve actual PostgreSQL identifiers and query-local CTEs. A
-            # source in a different schema may legitimately have this name.
-            name = maybe_double_quote_name(after.name)
-            local = f"{maybe_double_quote_name(plan.namespace)}.{name}"
             try:
-                sources = referenced_relations(after.definition)
+                sources = physical_relations(after.definition, plan.namespace)
             except ParseError:
                 plan.blocking.append(
                     MigrationWarning(
@@ -275,9 +271,7 @@ def _plan_view_changes(plan: Draft) -> None:
                     )
                 )
                 continue
-            if name in sources or any(
-                source == local or source.endswith(f".{local}") for source in sources
-            ):
+            if (plan.namespace, after.name) in sources:
                 plan.blocking.append(
                     MigrationWarning(
                         code="recursive_reference",

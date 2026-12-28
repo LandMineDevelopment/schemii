@@ -29,6 +29,39 @@ class IndexSource:
     predicate: str | None
 
 
+def is_cte_reference(ancestors, node: ast.RangeVar) -> bool:
+    """Scope CTEs to their SELECT, including only earlier siblings in a nonrecursive WITH."""
+    if node.schemaname:
+        return False
+    enclosing = None
+    while ancestors:
+        parent = ancestors.node
+        if isinstance(parent, ast.CommonTableExpr):
+            enclosing = parent
+        elif isinstance(parent, ast.SelectStmt) and parent.withClause:
+            clause = parent.withClause
+            for cte in clause.ctes:
+                if not clause.recursive and cte is enclosing:
+                    break
+                if cte.ctename == node.relname:
+                    return True
+        ancestors = ancestors.parent
+    return False
+
+
+def physical_relations(definition: str, namespace: str) -> list[tuple[str, str]]:
+    """Resolve parsed identifiers without flattening query-local names."""
+    relations: dict[tuple[str, str], None] = {}
+
+    class Relations(Visitor):
+        def visit_RangeVar(self, ancestors, node):
+            if not is_cte_reference(ancestors, node):
+                relations[node.schemaname or namespace, node.relname] = None
+
+    Relations()(parse_sql(definition))
+    return list(relations)
+
+
 def identity_type(declaration: str) -> bool:
     """Let PostgreSQL fold aliases and preserve quoted and qualified names."""
     try:
