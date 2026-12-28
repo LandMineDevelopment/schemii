@@ -242,7 +242,10 @@ def resolve(sources, cursor, actor, session, intent: Intent) -> Action | Enrollm
             )
         path = f"/api/v1/schemer/dashboards/{key}"
         if tile:
-            path += f"/tiles/{_id(item)}"
+            # Authored tile IDs are text. Forward one decoded ASGI path segment.
+            if not item or len(item) > 100 or item in {".", ".."} or "/" in item or not item.isprintable():
+                raise PermissionError
+            path += f"/tiles/{item}"
         return Action(
             plan,
             path + "/" + _DASHBOARD[route],

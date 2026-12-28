@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from ipaddress import ip_address
 from typing import Any, Protocol
 from contextlib import AbstractContextManager
+from urllib.parse import quote
 from uuid import UUID
 
 import anyio
@@ -130,7 +131,7 @@ class Forward(Response):
         self.path, self.method, self.query, self.guard = path, method, query, guard
 
     async def deliver(self, app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:
-        routed = dict(scope, path=self.path, raw_path=self.path.encode(), method=self.method,
+        routed = dict(scope, path=self.path, raw_path=quote(self.path).encode(), method=self.method,
                       query_string=self.query, headers=[(k, v) for k, v in scope["headers"]
                                                        if not k.lower().startswith(b"x-schemii-")])
         with self.guard:

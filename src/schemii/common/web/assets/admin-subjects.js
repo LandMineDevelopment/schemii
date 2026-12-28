@@ -1,10 +1,10 @@
 import { element as el } from './dom.js';
-import { requestJson } from './http.js';
+import { requestJson, verifyFileGrants } from './http.js';
 import { button as btn, field, check } from './accounts-controls.js';
 import { lookupWarning, paragraph, record, section, searchList } from './admin-components.js';
 import { accessEditor, directAccess, roleAiScopes, aiScopeLabel } from './admin-access.js';
 import {
-  POOL, accountPatch, canAssign, checkSavedSubject, editableSubject, grantSummary, managedGrants, reviewedRole, sourceLabel,
+  POOL, accountGrantChecks, accountPatch, canAssign, checkSavedSubject, editableSubject, grantSummary, managedGrants, needsGrantCheck, reviewedRole, sourceLabel,
 } from './admin-data.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
@@ -178,6 +178,15 @@ export function editSubject(
       signal.throwIfAborted();
       let result;
       try {
+        const changing = isRole
+          ? (needsGrantCheck(expected, payload) ? [payload] : [])
+          : accountGrantChecks(expected, payload);
+        const files = new Set(changing.flatMap(managedGrants).map(grant => grant.connection_id).filter(id => {
+          const source = sources?.get(id);
+          return source?.mode !== 'server' && canAssign(source);
+        }));
+        await verifyFileGrants(files, signal);
+        signal.throwIfAborted();
         result = await requestJson(
           `${API}/${isRole ? 'roles' : 'accounts'}${savedId ? `/${encodeURIComponent(savedId)}` : ''}`,
           { method: savedId ? (isRole ? 'PUT' : 'PATCH') : 'POST', body: payload },

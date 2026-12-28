@@ -158,7 +158,16 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     const download = element('button', { type: 'button', className: 'ui-button',
       text: selection ? 'Download selected records' : 'Download full results',
       title: 'Runs a fresh query. Results may differ from this preview.' });
-    download.onclick = () => stream.download?.(); download.disabled = !stream.download; host.append(download);
+    download.disabled = !stream.download;
+    download.onclick = async () => {
+      exportRequest?.abort();
+      const controller = exportRequest = new AbortController();
+      download.disabled = true;
+      try { await stream.download?.(controller.signal); }
+      catch (error) { if (!controller.signal.aborted) status.textContent = error.message; }
+      finally { download.disabled = !stream.download || stream.disposed; }
+    };
+    host.append(download);
     const scope = selection ? 'the selection' : 'the full query';
     host.append(element('small', { className: 'export-snapshot-note',
       text: (withCsv ? 'Cached CSV uses the preview. ' : '') + `Download reruns ${scope}.` }));

@@ -113,16 +113,18 @@ await offlineReport(response, async page => {
   await expect(viewer.locator('.drill-body .stream-progress')).toBeInViewport({ ratio: .95 });
   await expect(button('Cached CSV')).toBeVisible();
   await showSql('detail', 'Detail rows');
-  const submitted = await button('Download selected records').evaluate(button => {
-    let payload;
+  await page.evaluate(() => {
     const original = HTMLFormElement.prototype.submit;
-    HTMLFormElement.prototype.submit = function () { payload = JSON.parse(new FormData(this).get('payload')); };
-    try { button.click(); }
-    finally { HTMLFormElement.prototype.submit = original; }
-    return payload;
+    HTMLFormElement.prototype.submit = function () {
+      HTMLFormElement.prototype.submit = original;
+      window.exportedSelection = JSON.parse(new FormData(this).get('payload')).selection;
+    };
   });
-  assert.deepEqual(submitted.selection, drills[1]);
-  assert.equal(submitted.selection.dimensions[0].value, 'cancelled');
+  await button('Download selected records').click();
+  await page.waitForFunction(() => window.exportedSelection);
+  const selection = await page.evaluate(() => window.exportedSelection);
+  assert.deepEqual(selection, drills[1]);
+  assert.equal(selection.dimensions[0].value, 'cancelled');
 
   await viewer.getByText('Show chart').click();
   await expect(viewer.locator('.bar-group').first()).toBeFocused();
