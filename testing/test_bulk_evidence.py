@@ -255,3 +255,48 @@ class Evidence(TestCase):
         self.service.delete(*self.args, archived["revision"])
         assert self.jobs.archives[self.args[-1]]["status"] == "reconciliation_required"
         assert source.sends == 1
+
+    def test_stop_reaches_only_the_matching_live_attempt(self):
+        service = BulkJobService(
+            JobRepository(None, InMemoryWorkspaceRepository()), None, None
+        )
+        self.addCleanup(service.close)
+        old = ("actor", "job", "attempt-one")
+        current = ("actor", "job", "attempt-two")
+        with service.cancellation.scope(*current):
+            from schemii.common.query_executions.cancellation import cancellable_query
+
+            sent = Event()
+            with cancellable_query(sent.set):
+                signal = Event()
+                service.active[current] = (signal, None)
+                service.interrupt(old)
+                assert not sent.is_set() and not signal.is_set()
+                service.interrupt(current)
+                assert sent.is_set() and signal.is_set()
+            service.active.pop(current)
+
+    def test_restart_preserves_committed_prefix_without_retrying_any_suffix(self):
+        jobs = JobRepository(None, InMemoryWorkspaceRepository())
+        for last, expected in (
+            ("pending", "paused"),
+            ("running", "reconciliation_required"),
+            ("committing", "reconciliation_required"),
+            ("committed", "completed"),
+        ):
+            with self.subTest(last=last):
+                jobs.memory["job"] = dict(
+                    id="job",
+                    ownerId="actor",
+                    workspaceId="ws",
+                    revision=5,
+                    status="cancelling",
+                    activeSince=None,
+                    batches=[dict(status="committed"), dict(status=last)],
+                )
+                jobs.recover(None)
+                jobs.recover(None)
+                row = jobs.get("actor", "ws", "job")
+                assert row["revision"] == 6 and row["status"] == expected
+                suffix = "uncertain" if expected == "reconciliation_required" else last
+                assert [b["status"] for b in row["batches"]] == ["committed", suffix]

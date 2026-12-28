@@ -136,6 +136,7 @@ def archive_record(job):
                 "target",
                 "physicalTarget",
                 "attempt",
+                "permitGeneration",
                 "workspaceRevision",
                 "settingsRevision",
             )

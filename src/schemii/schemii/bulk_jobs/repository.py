@@ -9,7 +9,7 @@ from datetime import datetime
 from schemii.common.api.errors import ApiProblem
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
-from .claims import changed, coordinates
+from .claims import changed, coordinates, timestamp
 from .evidence import archive_record
 from .submissions import Submission, SubmissionStore, fingerprint
 
@@ -34,10 +34,14 @@ class JobRepository:
             yield cursor
 
     @contextmanager
-    def _write(self, owner, workspace, claim=None):
+    def _write(self, owner, workspace, claim=None, *, recovery=None, renew=False):
         """Order workspace, owner, job. Never acquire a target under these locks."""
         if self.factory:
-            with self._cursor(claim.control if claim else None) as cursor:
+            # Per-batch work cannot consume the reserved control lane.
+            control = recovery.control if recovery else claim.control if renew else None
+            with self._cursor(control) as cursor:
+                if recovery:
+                    recovery.guard(cursor, role="api", existing=True)
                 if claim:
                     claim.guard(cursor)
                 cursor.execute(
@@ -308,18 +312,29 @@ class JobRepository:
         *,
         claim=None,
         renew=False,
+        recovery=None,
     ):
-        with self._write(owner, workspace, claim) as (cursor, _):
+        with self._write(owner, workspace, claim, recovery=recovery, renew=renew) as (
+            cursor,
+            _,
+        ):
             value = self._read(cursor, owner, workspace, identifier, lock=True)
-            self._validate(value, revision)
+            # Take the permit after the job lock. An overlapping heartbeat
+            # must not hold a shared permit while completion tries to retire it.
             if claim:
+                if claim.key != (owner, workspace, identifier):
+                    raise changed()
                 if (
-                    claim.key != (owner, workspace, identifier)
+                    not value
                     or value.get("attempt") != claim.attempt.hex
                     or value["status"] not in ("running", "cancelling")
                 ):
+                    if renew:
+                        return None
                     raise changed()
+                claim.pin(cursor)
                 previous = coordinates(value)
+            self._validate(value, revision)
             original = (
                 archive_record(value)
                 if value["status"] == "reconciliation_required"
@@ -344,6 +359,10 @@ class JobRepository:
             if value["status"] == "queued":
                 raise RuntimeError("Only a reviewed submission can queue a bulk job")
             self.save(cursor, value)
+            if recovery and cursor is not None:
+                if original and value["status"] in ("completed", "paused"):
+                    recovery.resolve(cursor, original)
+                recovery.guard(cursor, role="api", existing=True)
             if claim:
                 claim.transition(cursor, previous, value, renew)
             return value
@@ -399,7 +418,6 @@ def _interrupt(value):
         if batch["status"] in {"running", "committing", "uncertain"}:
             batch["status"] = "uncertain"
             uncertain = True
-    value["status"] = "reconciliation_required" if uncertain else "paused"
     if value["activeSince"]:
         # Last durable heartbeat bounds active time. Never count downtime.
         elapsed = datetime.fromisoformat(value["updatedAt"]) - datetime.fromisoformat(
@@ -408,8 +426,18 @@ def _interrupt(value):
         value["elapsedMs"] += max(0, int(elapsed.total_seconds() * 1000))
     value["activeSince"] = None
     value["revision"] += 1
-    value["errorMessage"] = (
-        "Server restarted. Verify the interrupted batch's database outcome before resuming."
-        if uncertain
-        else "Server restarted. Resume the remaining batches when ready."
-    )
+    value["updatedAt"] = timestamp()
+    if uncertain:
+        value.update(
+            status="reconciliation_required",
+            errorMessage="The worker stopped during a batch. Check the database outcome before resuming.",
+        )
+    elif value["batches"] and all(
+        batch["status"] == "committed" for batch in value["batches"]
+    ):
+        value.update(status="completed", errorMessage=None)
+    else:
+        value.update(
+            status="paused",
+            errorMessage="The worker stopped before the next batch. Review the remaining batches to resume.",
+        )

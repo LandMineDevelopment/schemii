@@ -4,7 +4,6 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import secrets
 import threading
-import logging
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.backends import BackendUnavailableError
@@ -19,6 +18,7 @@ from schemii.schemii.console.service import check_target, console_access_errors
 
 from . import claims, evidence
 from .workers import Workers
+from .recovery import Recovery
 
 
 def _reviewed_target(target, binding):
@@ -71,7 +71,6 @@ class BulkJobService:
         self.cancellation = QueryCancellationRegistry()
         self.lock = threading.RLock()
         self.active = {}
-        self.active_owners = {}
         if repository.factory and (registry is None or (serving is None) == (ledger is None)):
             raise ValueError("Choose exactly one bulk ownership profile")
         if ledger and ledger.role != "bulk":
@@ -82,8 +81,12 @@ class BulkJobService:
             repository, registry, ledger, serving, connections,
         ))
 
+        self.recovery = Recovery(self, serving)
+
     def start(self):
-        self.workers.start()
+        with self.lock:
+            self.recovery.start()
+            self.workers.start()
 
     def submit(self, owner, workspace, body, identifier=None):
         """A duplicate returns its job even if no local worker is available."""
@@ -162,16 +165,25 @@ class BulkJobService:
         self.closed = True
         self.workers.drain()
 
+    def interrupt(self, key):
+        with self.lock:
+            running = self.active.get(key)
+            if not running or running[0].is_set():
+                return
+            running[0].set()
+        self.cancellation.cancel(*key)
+
+    def interrupt_all(self):
+        with self.lock:
+            attempts = tuple(self.active)
+        for key in attempts:
+            self.interrupt(key)
+
     def close(self):
         self.stop_admission()
-        with self.lock:
-            for stopped in self.active.values():
-                stopped.set()
-            active = [(self.active_owners[key], key) for key in self.active]
-        for owner, identifier in active:
-            self.cancellation.cancel(owner, identifier)
+        self.interrupt_all()
         self.workers.close()
-
+        self.recovery.close()
 
     def _authorize(self, owner, workspace):
         self.console._require_workspace(owner, workspace)
@@ -255,66 +267,57 @@ class BulkJobService:
     def command(self, owner, workspace, identifier, revision, action):
         self._authorize(owner, workspace)
         outcome = self._outcome(owner, workspace, identifier, revision) if action == "reconcile" else None
-        with self.lock:
-            def update(value):
-                status = value["status"]
-                if action == "cancel":
-                    if status not in {"queued", "running", "cancelling"}:
-                        raise ApiProblem(409, "bulk_job_not_running", "This job is not running.")
-                    value["status"] = "paused" if status == "queued" else "cancelling"
-                else:
-                    if identifier in self.active:
+        def update(value):
+            status = value["status"]
+            if action == "cancel":
+                if status not in {"queued", "running", "cancelling"}:
+                    raise ApiProblem(409, "bulk_job_not_running", "This job is not running.")
+                value["status"] = "paused" if status == "queued" else "cancelling"
+            else:
+                with self.lock:
+                    if (owner, identifier, value.get("attempt")) in self.active:
                         raise ApiProblem(409, "bulk_job_active", "Wait for the active worker to stop before continuing.")
-                    if action == "reconcile":
-                        if outcome is None:
-                            raise evidence.unresolved()
-                        evidence.reconcile(value, outcome, now())
-                    elif action == "archive" and status == "reconciliation_required":
-                        value["status"] = "archived"
-                        value["errorMessage"] = "Outcome unresolved. This archived job cannot be resumed."
-                    else:
-                        raise ApiProblem(409, "bulk_job_changed", "Refresh the job before continuing.")
-                touch(value)
-            value = self.repository.change(owner, workspace, identifier, update, revision)
-            if action == "cancel" and identifier in self.active:
-                self.active[identifier].set()
-        if action == "cancel":
-            self.cancellation.cancel(owner, identifier)
+                if action == "reconcile":
+                    if outcome is None:
+                        raise evidence.unresolved()
+                    evidence.reconcile(value, outcome, now())
+                elif action == "archive" and status == "reconciliation_required":
+                    value["status"] = "archived"
+                    value["errorMessage"] = "Outcome unresolved. This archived job cannot be resumed."
+                else:
+                    raise ApiProblem(409, "bulk_job_changed", "Refresh the job before continuing.")
+            touch(value)
+        value = self.repository.change(owner, workspace, identifier, update, revision, recovery=self.recovery)
+        if action == "cancel" and value["status"] == "cancelling":
+            self.interrupt((owner, identifier, value["attempt"]))
         return self.public(value)
 
     def delete(self, owner, workspace, identifier, revision):
         self._authorize(owner, workspace)
         with self.lock:
-            if identifier in self.active:
+            if any(key[:2] == (owner, identifier) for key in self.active):
                 raise ApiProblem(409, "bulk_job_active", "Wait for the worker to stop before deleting this job.")
-            self.repository.delete(owner, workspace, identifier, revision)
+        self.repository.delete(owner, workspace, identifier, revision)
+
+    def renew(self, claim):
+        def tick(value):
+            if value["activeSince"]:
+                stop_clock(value)
+                value["activeSince"] = now()
+                value["updatedAt"] = now()
+        return self.repository.change(*claim.key, tick, claim=claim, renew=True) is not None
 
     def run(self, claim):
         owner, workspace, identifier = claim.key
         attempt = claim.attempt.hex
+        key = (owner, identifier, attempt)
+        stopped = threading.Event()
         with self.lock:
-            stopped = self.active[identifier] = threading.Event()
-            self.active_owners[identifier] = owner
-        heartbeat_stop = threading.Event()
-        def heartbeat():
-            while not heartbeat_stop.wait(claims.LEASE_SECONDS / 3):
-                try:
-                    def tick(value):
-                        _claim(value, attempt)
-                        if value["activeSince"]:
-                            stop_clock(value)
-                            value["activeSince"] = now()
-                            value["updatedAt"] = now()
-                    self.repository.change(owner, workspace, identifier, tick, claim=claim, renew=True)
-                except Exception:
-                    logging.getLogger(__name__).exception("Bulk job heartbeat failed")
-                    stopped.set()
-                    self.cancellation.cancel(owner, identifier)
-                    return
-        heartbeat_thread = threading.Thread(target=heartbeat, daemon=True)
-        heartbeat_thread.start()
+            self.active[key] = (stopped, claim)
+            if self.closed:
+                stopped.set()
         try:
-            with self.cancellation.scope(owner, identifier, identifier, lambda: not stopped.is_set()):
+            with self.cancellation.scope(*key, lambda: not stopped.is_set()):
                 self._run_batches(claim, stopped)
         except Exception:
             # Scope cancellation can race worker startup, before a transaction exists.
@@ -328,11 +331,8 @@ class BulkJobService:
                 touch(value)
             self.repository.change(owner, workspace, identifier, interrupted, claim=claim)
         finally:
-            heartbeat_stop.set()
-            heartbeat_thread.join(timeout=2)
             with self.lock:
-                self.active.pop(identifier, None)
-                self.active_owners.pop(identifier, None)
+                self.active.pop(key, None)
 
     def _run_batches(self, claim, stopped):
         owner, workspace, identifier = claim.key
@@ -437,7 +437,7 @@ class BulkJobService:
                     if uncertain:
                         value["status"] = "reconciliation_required"
                         message = "Outcome unconfirmed. Check the database outcome before resuming. Nothing will be retried automatically."
-                    elif stopped.is_set():
+                    elif stopped.is_set() or value["status"] == "cancelling":
                         value["status"] = "paused"
                         message = "Cancelled; the current transaction was rolled back. Previously committed batches remain committed."
                     else:
