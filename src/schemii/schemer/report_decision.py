@@ -325,7 +325,7 @@ _SESSION = """AND EXISTS (
 )"""
 
 
-def report_placement(connections, actor, row, *, export):
+def report_placement(connections, actor, row, *, export, assistant=False):
     """A dashboard-only reader never borrows an author's profile or role."""
     from schemii.common.connections.operations import OperationPlacement, TargetOperation, TargetPermissions
     from .access import _decision_profiles, _match_source
@@ -336,7 +336,9 @@ def report_placement(connections, actor, row, *, export):
             or grant["role_id"] != row["role_id"]):
         raise PermissionError
     rights = TargetPermissions.from_grant(profile.id, grant, report_only=True)
-    extra = (TargetOperation.REPORT_EXPORT,) if export else ()
+    extra: tuple[TargetOperation, ...] = (TargetOperation.REPORT_EXPORT,) if export else ()
+    if assistant:
+        extra += (TargetOperation.AI_READ,)
     binding = connections.check_profile_operation(
         actor, "schemer", profile, TargetOperation.REPORT_READ, grant=grant, report_only=True, also=extra)
     _match_source(connections, source, binding)

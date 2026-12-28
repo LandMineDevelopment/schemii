@@ -4,7 +4,7 @@ from contextvars import Context
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from owner_permits import permits, refused
+from owner_permits import permits, provision, refused
 from schemii.common.admin_config import AiPolicy
 from schemii.common.ai.conversation_store import ConversationStore
 from schemii.common.ai.turns import Attempt, LANE
@@ -46,7 +46,7 @@ def create(state, profile):
         ACTOR,
         workspace.id,
         "Test",
-        "fixture",
+        "openai",
         "model",
         AiCapabilities(design_changes=True),
     )
@@ -94,10 +94,16 @@ def recover(state):
         store.prune(True)
 
 
-def pause(state, key):
+def pause(state, key, profile):
     repo = state.ai
     with repo.turns.run(key, repo.interrupt):
         assert repo.claim_turn(ACTOR, key.chat, key.turn)
+        review = dict(reviewId=str(uuid4()), workspaceId="sw_" + uuid4().hex,
+                      revision=1, digest="b" * 64)
+        repo.save_continuation(
+            ACTOR, key.chat, key.turn,
+            {"workingSource": {"connectionId": profile, "review": review}},
+        )
         proposal = repo.create_proposal(
             ACTOR,
             key.chat,
@@ -141,7 +147,8 @@ def begin(repo, key):
 def hold(state, key):
     # A synchronous operation is inside the approval scope when its process dies.
     repo = state.ai
-    state.running = repo.turns.run(key, repo.interrupt, provider="fixture")
+    state.ledger.renew(state.member)
+    state.running = repo.turns.run(key, repo.interrupt, provider="openai")
     state.running.__enter__()
     operation = begin(repo, key)
     refused(AiConflictError, begin, repo, key)
@@ -161,7 +168,7 @@ def reconcile(state, key, operation):
     with repo.turns.run(
         Attempt("schemii", ACTOR, key.chat, key.turn, key.approval),
         repo.interrupt,
-        provider="fixture",
+        provider="openai",
     ):
         refused(AiConflictError, begin, repo, key)
     resumed = repo.resume_turn(ACTOR, key.chat, key.turn)
@@ -221,6 +228,214 @@ def checkout_failure(state):
     finish(state, message(state, store.product, "checkout"))
 
 
+def actor(state):
+    from schemii.common.auth.store import AuthStore
+
+    with AuthStore(state.metadata.connection_factory).transaction(write=True) as tx:
+        tx["users"][ACTOR] = dict(
+            id=ACTOR,
+            username=ACTOR,
+            display_name=ACTOR,
+            disabled=False,
+            is_admin=False,
+            password_hash="unused",
+        )
+
+
+def allow(state, ai, reviewed=False):
+    with state.file_auth.store.transaction(write=True) as tx:
+        role = tx["roles"]["file_admin"]
+        for grant in role["connections"]:
+            grant.update(allow_ai=ai, allow_ai_write=reviewed)
+        if reviewed:
+            # The ordinary catalog lookup prefers the row editor. Only the
+            # second role authorizes the complete reviewed attachment.
+            for grant in role["connections"]:
+                grant.update(allow_row_updates=False)
+            tx["roles"]["editor"] = dict(
+                role, id="editor", name="Row editor",
+                connections=[dict(g, allow_row_updates=True, allow_ai_write=False,
+                                  allow_schema_apply=False, allow_schema_changes=False)
+                             for g in role["connections"]],
+            )
+
+
+def attachment(state, chat, profile, key=None, alias=None, reviewed=False, history=None):
+    from functools import partial
+    from schemii.common.ai.targets import assistant_session
+    from schemii.common.ai.placement import require_source
+    from schemii.common.connections.directory import Directory
+    from schemii.common.connections.handoff import Handoffs, Intent
+    from schemii.common.metadata.routing import ReservationConflict
+    from schemii.product_placement import resolve
+    from schemii.schemii.ai.working import select, WorkingSource
+
+    state.ledger.renew(state.member)
+    lane = state.receiver if key else state.caller
+    sources = lane.connections
+    sources.directory = Directory(lane.routes, sources)
+    api = Handoffs(sources.directory, partial(resolve, sources))
+    session = state.file_session
+
+    def authorized(cursor, operation, *, locked):
+        return api.place(cursor, ACTOR, operation, locked=locked, session=session)
+
+    if key is None:
+        purpose = (
+            "assistant.schemii.review" if reviewed else "assistant.schemii.messages"
+        )
+        intent = Intent("assistant.schemii." + history, chat) if history else Intent(purpose, chat, profile)
+        op = api.issue(ACTOR, session, intent)
+        handoff = lane.routes.reserve(op, authorized)
+        return handoff, lane.routes.resolve(handoff, authorized)
+    if alias is None:
+        refused(PermissionError, lane.routes.consume, key, authorized)
+        return
+    dispatch = lane.routes.consume(key, authorized)
+    chosen = api.receive(session, dispatch)
+    refused(ReservationConflict, api.receive, session, dispatch)
+    token = assistant_session.set(session)
+    try:
+        with api.deliver(chosen, dispatch):
+            target = state.ai.get_chat(ACTOR, chat)
+
+            def read(identifier):
+                bound = select(
+                    sources.for_product("schemii"),
+                    ACTOR,
+                    target,
+                    WorkingSource(connection_id=identifier),
+                )
+                require_source(
+                    sources, ACTOR, "schemii", chat, [bound], revision=target.revision
+                )
+
+                return bound
+
+            binding = read(profile)
+            if history:
+                from types import SimpleNamespace
+                from schemii.schemii.ai.working import CATALOG, propose
+
+                assert chosen.path == f"/api/v1/schemii/ai/chats/{chat}/{history}"
+                assert chosen.method == "GET" and chosen.plan.role_id == "file_admin"
+                service = SimpleNamespace(connection_access=sources.for_product("schemii"))
+                propose(service, ACTOR, target, WorkingSource(connection_id=profile), binding, CATALOG, {})
+            elif reviewed:
+                preview(sources.for_product("schemii"), profile, session, binding)
+            assert refused(ApiProblem, read, alias).code == "ai_source_changed"
+    finally:
+        assistant_session.reset(token)
+
+
+def preview(access, profile, session, binding):
+    from schemii.common.ai.reviews import inspect_file
+    from schemii.common.backends import TargetOperation as Op
+    from schemii.common.backends.design import DefinitionEdit
+    from schemii.schemii.migrations.working_service import AssistantApproval
+
+    def authorized(operation):
+        return access.use_operation(
+            ACTOR,
+            profile,
+            operation,
+            also=AssistantApproval.operations,
+            expected=binding,
+            write_session=session,
+        )
+
+    # Only the design editor gets native schema evidence. The assistant
+    # compares its readable fingerprint, then rehearses the verified design.
+    with authorized(Op.INSPECT_CATALOG) as target, target.adapter.session("main") as db:
+        dialect = target.adapter.dialect
+        schema = db.inspect_catalog()
+        edit = DefinitionEdit(
+            kind="table",
+            name="parts",
+            sql="CREATE TABLE parts(id INTEGER PRIMARY KEY, title TEXT NOT NULL, memo TEXT)",
+        )
+        design = dialect.edit_design(dialect.import_design(schema).document, (edit,))
+    _, readable = inspect_file(access, binding, also=AssistantApproval.operations)
+    assert schema.fingerprint == readable.schema.fingerprint
+    with (
+        authorized(Op.MIGRATION_REVIEW) as target,
+        target.adapter.session("main") as db,
+    ):
+        plan = db.plan_rebuild(design, source_fingerprint=schema.fingerprint)
+        assert plan.table == "parts" and plan.rows == 2
+
+
+def unavailable_history(state, chat):
+    from schemii.common.connections.handoff import Intent
+    from schemii.product_placement import resolve
+
+    with state.metadata.connection_factory() as db, db.cursor() as cursor:
+        def select(actor, verb):
+            return resolve(state.caller.connections, cursor, actor, state.file_session,
+                           Intent("assistant.schemii." + verb, chat))
+
+        # Use a missing attachment, then a provider that cannot accept one.
+        cursor.execute(
+            """UPDATE schemii.ai_turn_continuations s
+               SET state=jsonb_set(s.state,'{workingSource,connectionId}',to_jsonb(%s::text))
+               FROM schemii.ai_turns t WHERE t.id=s.turn_id AND t.chat_id=%s""",
+            ("work_" + uuid4().hex, chat),
+        )
+        assert cursor.rowcount == 1
+        assert select(ACTOR, "activity") is None
+        refused(PermissionError, select, ACTOR, "continue")
+        db.rollback()
+        cursor.execute("UPDATE schemii.ai_chats SET provider_id='opencode' WHERE id=%s", (chat,))
+        assert select(ACTOR, "proposals") is None
+        refused(PermissionError, select, ACTOR, "continue")
+        refused(PermissionError, select, "other", "activity")
+        db.rollback()
+
+
+def exercise_attachment(owners, call, caller, remote, key, stage):
+    import owner_custody
+    import owner_files
+
+    nodes = tuple(dict.fromkeys((caller, remote)))
+    call(caller, actor)
+    call(caller, provision)
+    owners.call(nodes, owner_custody.setup)
+    call(remote, owner_files.publish)
+    stamp, saved = call(remote, owner_custody.start, uuid4())
+    profile, alias = (entry[0] for entry in saved)
+    chat = key.chat
+    pending = call(caller, pause, key, profile)
+    call(remote, allow, True)
+    old, destination = call(caller, attachment, chat, profile)
+    assert destination == stamp.owner
+    call(remote, allow, False)
+    call(remote, allow, True)
+    call(remote, attachment, chat, profile, old)
+    new, destination = call(caller, attachment, chat, profile)
+    assert destination == stamp.owner
+    call(remote, attachment, chat, profile, new, alias)
+    with stage("routed-rebuild"):
+        call(remote, allow, True, True)
+        routed, destination = call(caller, attachment, chat, profile, None, None, True)
+        assert destination == stamp.owner
+        call(remote, attachment, chat, profile, routed, alias, True)
+    with stage("pending-history"):
+        for history in ("activity", "proposals"):
+            route, destination = call(caller, attachment, chat, profile, None, None, True, history)
+            assert destination == stamp.owner
+            call(remote, attachment, chat, profile, route, alias, True, history)
+        call(caller, unavailable_history, chat)
+        call(remote, detach)
+    # Failed processes are reaped by Owners. A second send to a dead worker
+    # would replace its original redacted failure with a broken pipe.
+    owners.call(nodes, owner_custody.close)
+    return pending
+
+
+def detach(state):
+    state.holder.detach()
+
+
 def exercise_turns(report, stage, owners, members, joined, profile, contract, enroll):
     def call(who, action, *args):
         return owners.call([who], action, *args)[who]
@@ -236,10 +451,12 @@ def exercise_turns(report, stage, owners, members, joined, profile, contract, en
         held = call(third, message, "schemer", "second_actor")
         call(second, message, "schemoo", "third_actor", True)
         call(third, recover)
-        pending = call(first, pause, key)
-        call(second, recover)
         # Join the unrelated document before potentially killing its owner.
         call(third, finish, held)
+    with stage("turn-source"):
+        pending = exercise_attachment(owners, call, first, third, key, stage)
+        call(second, recover)
+        report["turn_source"] = {"caller": first, "owner": third, "stale_denied": True}
     with stage("turn-approval"):
         operation = call(second, hold, pending)
         if second != third:

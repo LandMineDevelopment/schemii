@@ -105,6 +105,7 @@ def _model(
     explain=False,
     export=False,
     retained=False,
+    assistant=False,
 ):
     cursor.execute(
         """
@@ -120,6 +121,9 @@ def _model(
         actions = (Op.MODEL_READ, Op.EXPLAIN) if explain else (Op.MODEL_READ,)
     else:
         actions = (Op.REPORT_READ, Op.REPORT_EXPORT) if export else (Op.REPORT_READ,)
+    if assistant:
+        metadata = (Op.LIST_NAMESPACES,) if product == "schemoo" else ()
+        actions = (Op.AI_READ, *actions, *metadata)
     plan = _author(
         sources,
         cursor,
@@ -134,12 +138,21 @@ def _model(
     return plan, (model["id"], model["revision"])
 
 
-def resolve(sources, cursor, actor, session, intent: Intent) -> Action | Enrollment | Pinned:
+def resolve(sources, cursor, actor, session, intent: Intent) -> Action | Enrollment | Pinned | None:
     key = _id(intent.resource)
     task = intent.purpose
     if task.startswith("retained."):
         return retained(sources, cursor, actor, intent)
     item = intent.item
+    if task.startswith("assistant."):
+        from schemii.assistant_placement import resolve_assistant
+        if task.count(".") != 2:
+            raise PermissionError
+        if item is not None:
+            _id(item)
+        return resolve_assistant(
+            sources, cursor, actor, session, intent, author=_author, model=_model
+        )
     if task in ("dashboard.create", "dashboard.update"):
         path = "/api/v1/schemer/dashboards"
         if task == "dashboard.update":

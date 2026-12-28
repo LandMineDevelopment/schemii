@@ -54,6 +54,9 @@ class Action:
         return sha256(
             json.dumps(
                 [
+                    self.method,
+                    self.path,
+                    self.query.hex(),
                     self.revisions,
                     p.binding.actor_id,
                     p.binding.product,
@@ -89,7 +92,7 @@ class Pinned:
                                  default=str).encode()).digest()
 
 
-Resolve = Callable[[Any, str, WriteSession, Intent], Action | Enrollment | Pinned]
+Resolve = Callable[[Any, str, WriteSession, Intent], Action | Enrollment | Pinned | None]
 
 
 class Handoffs:
@@ -102,7 +105,7 @@ class Handoffs:
             routes.local.guard(cursor, role="api")
             session.require_on_cursor(cursor, actor, pin=True)
             action = self.resolve(cursor, actor, session, intent)
-            if (
+            if action is None or (
                 isinstance(action, Action)
                 and action.plan.requirement.locality is Locality.NETWORK
             ):
@@ -155,7 +158,7 @@ class Handoffs:
             raise ReservationConflict
         intent = Intent(row["purpose"], row["resource_id"], row["item_id"])
         action = self.resolve(cursor, actor, session, intent)
-        if bytes(row["evidence"]) != action.evidence():
+        if action is None or bytes(row["evidence"]) != action.evidence():
             raise PermissionError
         if isinstance(action, Pinned):
             return action, action.selection
@@ -259,11 +262,35 @@ class Handoffs:
                 ):
                     raise MembershipLost("Owner changed")
 
+        selected = _selected.set(action)
         token = _current.set(check)
         try:
             yield
         finally:
             _current.reset(token)
+            _selected.reset(selected)
+
+
+_selected: ContextVar[Action | None] = ContextVar("selected_action", default=None)
+
+
+def selected_action() -> Action | None:
+    """Return the checked owner request, never a client-supplied route."""
+    action = _selected.get()
+    check = delivery_check()
+    if action and check:
+        plan = action.plan
+        check(plan.binding, plan._observed, plan.primary)
+        return action
+    return None
+
+
+def selected_permissions(binding: TargetBinding) -> TargetPermissions | None:
+    """Recheck a narrower probe against the role that authorized the complete request."""
+    action = selected_action()
+    if action and action.plan.binding.reference == binding.reference:
+        return action.plan._observed
+    return None
 
 
 _current: ContextVar[Callable[[TargetBinding, TargetPermissions, Op], None] | None] = (

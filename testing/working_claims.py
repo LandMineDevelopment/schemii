@@ -8,7 +8,6 @@ from contextlib import closing, contextmanager
 from multiprocessing import get_context
 from secrets import token_bytes, token_urlsafe
 from tempfile import NamedTemporaryFile
-from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -22,7 +21,7 @@ from schemii.common.metadata.database import MetadataConnectionFactory, Metadata
 import adapter_fixtures
 import model_relationships
 import working_reviews
-from working_reviews import COPIES, DIAGRAMS, REVIEWS, Reviews, batch, checkpoint, grant, register, resources
+from working_reviews import COPIES, DIAGRAMS, REVIEWS, Reviews, batch, checkpoint, grant, register, resources, stage
 
 
 def seed_legacy(config, writable):
@@ -289,15 +288,6 @@ def restart_worker(check, api, *args):
         raise RestartFailure(failure(error, api.__code__.co_filename)) from None
 
 
-@contextmanager
-def stage(timings, name):
-    start = monotonic()
-    try:
-        yield
-    finally:
-        timings[name] = round((monotonic() - start) * 1000, 3)
-
-
 def restart(timings, check, api, *args):
     # The new interpreter shares only durable storage and the fixture inputs.
     with stage(timings, "restart"), ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as process:
@@ -306,6 +296,8 @@ def restart(timings, check, api, *args):
 
 def check_assistant(api, origin, timings):
     with claim_settings() as (env, root, author), application(origin, env) as (admin, user, factory):
+        # Keep separate cookie jars on the one event loop that owns the application.
+        user.portal = admin.portal
         with stage(timings, "review"):
             actor, _ = setup(api, admin, user, None, root, author)
             work = Reviews(api, user, actor)

@@ -15,7 +15,7 @@ from schemii.common.auth.sessions import SessionEndedError, WriteSession
 from schemii.common.backends import BackendUnavailableError, TargetOperation as Op
 from schemii.common.connections.directory import Directory
 from schemii.common.connections.enrollment import Enrollment
-from schemii.common.connections.handoff import Handoffs, Intent, Pinned, Resolve
+from schemii.common.connections.handoff import Action, Handoffs, Intent, Pinned, Resolve
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.membership import MembershipLost
@@ -35,14 +35,16 @@ class RequestIntent(ApiModel):
     item: str | None = Field(default=None, min_length=1, max_length=256)
 
 
-def _page(request: Request, result: Pinned) -> bytes:
+def _page(request: Request, result: Pinned | Action) -> bytes:
     values = request.headers.getlist("query-page")
     if not values:
         return b""
     if len(values) != 1 or len(values[0]) > 2048 or result.method != "GET":
         raise PermissionError
     parent = result.path.rsplit("/", 2)[-2]
-    if parent == "reads":
+    if isinstance(result, Action) and result.path.endswith("/activity"):
+        keys = {"after", "view", "revision", "streamId", "offset", "executingProposalId"}
+    elif parent == "reads":
         keys = {"offset", "limit"}
     elif parent == "results":
         keys = {"cursor", "page_size"}
@@ -50,7 +52,7 @@ def _page(request: Request, result: Pinned) -> bytes:
         raise PermissionError
     try:
         query = values[0].encode("ascii")
-        for key, _ in parse_qsl(values[0], keep_blank_values=True, strict_parsing=True, max_num_fields=2):
+        for key, _ in parse_qsl(values[0], keep_blank_values=True, strict_parsing=True, max_num_fields=len(keys)):
             keys.remove(key)
     except (KeyError, ValueError):
         raise PermissionError from None
@@ -113,7 +115,7 @@ class OwnerRequests(Ingress):
         return Forward(
             result.path,
             result.method,
-            result.query,
+            result.query or _page(request, result),
             self.handoffs.deliver(result, decision),
         )
 

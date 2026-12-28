@@ -1,6 +1,5 @@
 """One explicitly attached working source. Model calls cannot select or edit a plan."""
 
-import json
 from uuid import UUID
 
 from schemii.common.ai.pi import PiError
@@ -9,11 +8,10 @@ from schemii.common.ai.targets import assistant_session, check_target
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import TargetOperation as Op
 from schemii.common.backends.budgets import ReadBudget
-from schemii.common.backends.errors import ConsoleCancelledError
 from schemii.common.backends.files import WorkingError
+from schemii.common.connections.handoff import selected_permissions
 from schemii.common.connections.operations import required_grants
 from schemii.common.connections.routes import discovery_errors
-from schemii.common.query_executions.cancellation import check_query_stop
 from schemii.schemii.catalog.service import visible_catalog_document
 from schemii.schemii.console.working_service import WorkingOutcomes
 from schemii.schemii.designs.delivery import RevisionGuard, _errors
@@ -29,7 +27,8 @@ from schemii.schemii.workspaces.snapshot_service import SnapshotWorkspaceService
 
 from .action_policy import action_modes
 from .models import SchemiiProposalExecutionCreate, WorkingSource
-from .repository import _action_payload, stored_action
+from .repository import _action_payload
+from .placement import check_stop, pin_approval
 from .source_decision import CATALOG_OPERATIONS
 from .tools import ToolProposal
 
@@ -89,7 +88,7 @@ def _review(
     required = required_grants(binding.product, AssistantApproval.operations)
 
     def check_session():
-        _check_stop()
+        check_stop()
         current = login.connection_access(
             auth,
             actor,
@@ -310,7 +309,9 @@ def tools(service, chat, source, binding):
 
 def _inspect(service, binding, source, apply):
     if not apply:
-        return inspect_file(service.connection_access, binding)
+        return inspect_file(
+            service.connection_access, binding, expected_permissions=selected_permissions(binding)
+        )
     changes, review = _review(service, binding, source)
     digest, readable = inspect_file(
         service.connection_access,
@@ -378,47 +379,6 @@ def target(service, owner, chat, action, expected):
     return binding
 
 
-def _check_stop():
-    try:
-        check_query_stop()
-    except ConsoleCancelledError:
-        raise WorkingError("working_cancelled") from None
-
-
-def _pin(cursor, owner, chat, proposal, operation):
-    """Hold the approved request and active turn on the claim cursor until commit."""
-    _check_stop()
-    cursor.execute(
-        """
-        SELECT 1 FROM schemii.ai_chats c
-        JOIN schemii.ai_turns t ON t.chat_id=c.id AND t.owner_id=c.owner_id
-        JOIN schemii.ai_proposals p ON p.chat_id=c.id AND p.turn_id=t.id AND p.owner_id=c.owner_id
-        JOIN schemii.ai_operations o ON o.chat_id=c.id AND o.proposal_id=p.id AND o.owner_id=c.owner_id
-        WHERE c.owner_id=%s AND c.id=%s AND c.revision=%s AND c.status='waiting_approval'
-          AND t.id=%s AND t.status='waiting_approval'
-          AND p.id=%s AND p.status='executing' AND p.action_type='app_action'
-          AND p.capability='migration_apply' AND p.destructive AND p.revision=%s
-          AND p.digest=%s AND p.action=%s::jsonb AND p.expires_at>clock_timestamp()
-          AND o.id=%s AND o.kind='app_action' AND o.status='running'
-        FOR SHARE OF c,t,p,o SKIP LOCKED
-    """,
-        (
-            owner,
-            chat.id,
-            chat.revision,
-            proposal.turn_id,
-            proposal.id,
-            proposal.revision,
-            proposal.digest,
-            json.dumps(stored_action(proposal.details, proposal.source_evidence)),
-            operation.id,
-        ),
-    )
-    if not cursor.fetchone():
-        raise WorkingError("working_denied")
-    _check_stop()
-
-
 def dispatch(
     service, owner, chat, proposal, operation, action, binding, body, budget, attempt
 ):
@@ -453,7 +413,7 @@ def dispatch(
         binding,
         source,
         budget=budget,
-        pin=lambda cursor: _pin(cursor, owner, chat, proposal, operation),
+        pin=lambda cursor: pin_approval(cursor, service.repository.turns, owner, chat, proposal, operation),
     )
     with _errors():
         # After handoff, only the claim can prove a stop before reservation.

@@ -5,6 +5,13 @@ import { element } from "#common/dom.js";
 import { createMessageNode, formatDate } from "#common/ai-presentation.js";
 import { renderAiActivity, updateElapsed } from "#common/ai-activity.js";
 import { nearBottom, placeTurnActivity } from "#common/ai-timeline.js";
+import { usesOwnerRouting } from "#common/placement.js";
+
+export function canBatchProposals(pending) {
+  return pending.length > 1 && pending.every(item => hasProposalDetails(item)
+    && item.details.operation !== "working_apply"
+    && !(usesOwnerRouting() && item.details.operation === "working_catalog"));
+}
 
 export function hasProposalDetails({ actionType, details }) {
   const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -241,7 +248,7 @@ export function createAssistantTimeline({
       section.append(...userMessages.map(messageNode));
       const activitySlot = document.createElement("div"); activitySlot.className = "ai-turn__activity";
       const pending = approval === "executing" ? [] : group.proposals.filter(item => item.status === "pending");
-      if (pending.length > 1 && pending.every(item => hasProposalDetails(item) && item.details.operation !== "working_apply")) {
+      if (canBatchProposals(pending)) {
         const batch = document.createElement("button"); batch.type = "button"; batch.className = "ui-button compact primary";
         batch.dataset.reviewBatch = group.key; batch.textContent = `Review pending batch (${pending.length})`;
         section.append(batch);
@@ -261,10 +268,15 @@ export function createAssistantTimeline({
       return section;
     });
     if (approval === "resolved") {
-      const recovery = document.createElement("div"); recovery.className = "ai-operation";
-      const copy = document.createElement("p"); copy.textContent = "No approvals are pending. Continue to resume the answer.";
-      const button = document.createElement("button"); button.type = "button"; button.className = "ui-button compact primary"; button.dataset.continueTurn = ""; button.textContent = "Continue answer";
-      recovery.append(copy, button);
+      const actions = element("footer");
+      if (turnId) actions.append(element("button", { type: "button", className: "ui-button compact",
+        text: "End turn", dataset: { cancelTurn: turnId } }));
+      actions.append(element("button", { type: "button", className: "ui-button compact primary",
+        text: "Continue answer", dataset: { continueTurn: "" } }));
+      const recovery = element("div", { className: "ai-operation" }, [
+        element("p", { text: turnId ? "Resume this answer or end the turn to ask a new question." : "No approvals are pending." }),
+        actions,
+      ]);
       if (nodes.length) nodes.at(-1).append(recovery); else nodes.push(recovery);
     }
     transcript.replaceChildren(...(nodes.length ? nodes : [emptyTranscript()]));

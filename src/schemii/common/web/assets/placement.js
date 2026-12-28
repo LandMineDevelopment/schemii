@@ -1,6 +1,7 @@
 // One same-origin dispatch for a complete report, preview or inspection.
 // A selector has only the public IDs needed before accepting a live body.
 let enabled = false;
+export function usesOwnerRouting() { return enabled; }
 export function observeRouting(response) {
   if (response.headers?.get?.('X-Schemii-Placement') === '1') enabled = true;
 }
@@ -65,6 +66,26 @@ function selector(path, method, body) {
     return intent('dashboard.create', body.modelId);
   }
   const read = method === 'GET';
+  const pending = read && /^schemii\/ai\/chats\/([^/]+)\/(activity|proposals|operations|transient-responses)$/.exec(key);
+  if (pending) return intent('assistant.schemii.' + pending[2], pending[1]);
+  const chat = /^(schemii|schemoo|schemer)\/ai\/chats\/([^/]+)(?:\/(messages|continue|approval|proposals\/([^/]+)\/executions))?$/.exec(key);
+  if (chat) {
+    const [, product, id, action, proposal] = chat;
+    if (read !== !action) return;
+    if (product === 'schemii') {
+      if (proposal) return intent('assistant.schemii.execute', id, proposal);
+      if (action === 'continue') return intent('assistant.schemii.continue', id);
+      if (action === 'messages' && body?.workingSource) {
+        const purpose = body.workingSource.review ? 'assistant.schemii.review' : 'assistant.schemii.messages';
+        return intent(purpose, id, body.workingSource.connectionId);
+      }
+      return;
+    }
+    if (read) return intent('assistant.' + product + '.open', id);
+    if (action === 'messages') return intent('assistant.' + product + '.messages', id);
+    if (action === 'approval') return intent('assistant.' + product + '.approval', id, body?.pendingId);
+    return;
+  }
   if (read && key === 'schemoo/catalog') {
     return intent('model.catalog', searchParams.get('connection_id'), searchParams.get('namespace'));
   }
