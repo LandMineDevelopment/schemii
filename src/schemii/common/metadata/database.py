@@ -654,3 +654,7 @@ class MetadataMigrator:
                     "an applied metadata migration does not match this application"
                 )
         return plan[len(rows) :]
+
+    def installed_prefix(self, connection: Any) -> tuple[Migration, ...]:
+        missing = len(self.pending(connection))
+        return self._migrations[: len(self._migrations) - missing]

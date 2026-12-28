@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from owner_capacity import lanes
 from owner_permits import FixtureOwner, Termination, permits, refused
+from schemii.common.metadata.database import MetadataMigrator, packaged_migrations
 from schemii.common.metadata.membership import (
     SERVING_LOCK,
     BuildProtocols,
@@ -25,7 +26,7 @@ PACKAGES = tuple(
 )
 
 
-def reject_newer_history(state, change):
+def reject_mismatched_history(state, change):
     # The disposable owner database simulates one newer, unknown migration.
     with state.metadata.connection_factory() as db:
         future = db.execute("""
@@ -45,6 +46,30 @@ def reject_newer_history(state, change):
             db.execute(
                 "DELETE FROM metadata.schema_migrations WHERE version=%s AND name='future-fixture.sql'",
                 (future,),
+            )
+    history = packaged_migrations(PACKAGES)
+    with state.metadata.connection_factory() as db:
+        last = db.execute(
+            "DELETE FROM metadata.schema_migrations WHERE version=%s RETURNING *",
+            (history[-1].version,),
+        ).fetchone()
+        # A legitimate upgrade from the preceding release still has one valid suffix.
+        assert MetadataMigrator(history).installed_prefix(db) == history[:-1]
+    try:
+        with closing(lanes(state, 1)) as access:
+            error = refused(
+                UpgradeHold, Upgrader(access.migration, PACKAGES).begin, change
+            )
+            assert "differ from the deployment" in str(error)
+        assert state.ledger.renew(state.member) == "ready"
+    finally:
+        with state.metadata.connection_factory() as db:
+            db.execute(
+                """
+                INSERT INTO metadata.schema_migrations(version,name,checksum,applied_at)
+                VALUES (%(version)s,%(name)s,%(checksum)s,%(applied_at)s)
+            """,
+                last,
             )
 
 
@@ -212,7 +237,7 @@ def exercise_upgrades(
         replace(contract, epoch=contract.epoch + 1, policy_version="owners-v2"),
     )
     with stage("upgrade-overlap"):
-        owners.call([victim], reject_newer_history, change)
+        owners.call([victim], reject_mismatched_history, change)
         ticket = owners.call([victim], compatible, change)[victim]
         peers = owners.lose(victim)
         # lose joined the exact process and verified its exit code.

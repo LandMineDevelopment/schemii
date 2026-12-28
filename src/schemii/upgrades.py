@@ -24,6 +24,7 @@ from schemii.common.metadata.membership import (
     BuildProtocols,
     ClusterContract,
     MemberRef,
+    history_digest,
 )
 
 Profile = Literal["cluster", "single"]
@@ -122,13 +123,15 @@ def released(db, owner: MemberRef) -> bool:
     ).fetchone()["released"]
 
 
-def _history(plan: MetadataMigrator, db, *, allow_pending: bool = False) -> None:
+def _history(plan: MetadataMigrator, db, expected: ClusterContract) -> None:
     try:
-        pending = plan.pending(db)
+        installed = plan.installed_prefix(db)
     except MetadataMigrationError as error:
         raise UpgradeHold("Incompatible installed migration history") from error
-    if pending and not allow_pending:
-        raise UpgradeHold("Missing installed migrations")
+    # Validation accepts the two historical 46/47 orders. Compare the
+    # canonical prefix, including its length, to the exact deployed release.
+    if history_digest(installed) != expected.schema_digest:
+        raise UpgradeHold("Installed migrations differ from the deployment")
 
 
 def _quiet(db) -> None:
@@ -244,7 +247,7 @@ class Upgrader:
         plan = self._verify_target(change)
         with self._exclusive() as db:
             self._gate(db, change, "open")
-            _history(plan, db, allow_pending=change.source == change.destination)
+            _history(plan, db, change.before)
             db.execute(
                 """INSERT INTO metadata.deployment_changes
                          (request,deployment_id,epoch,destination,protocol,schema_digest,policy_version,key_version)
@@ -322,7 +325,7 @@ class Upgrader:
                 _quiet(db)
             else:
                 self._gate(db, change, "draining")
-                _history(plan, db, allow_pending=change.source == change.destination)
+                _history(plan, db, change.before)
                 _quiet(db)
                 db.execute(
                     "UPDATE metadata.deployment_changes SET stopped_proof=%s WHERE request=%s",
@@ -335,7 +338,7 @@ class Upgrader:
             plan.migrate(db)
             if self._gate(db, change, "upgrading") != stopped_proof:
                 raise UpgradeHold("Stop evidence changed")
-            _history(plan, db)
+            _history(plan, db, change.after)
             _quiet(db)
             if change.destination == "cluster":
                 absent = db.execute(

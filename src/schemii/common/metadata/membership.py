@@ -10,7 +10,12 @@ from uuid import UUID, uuid4
 
 from schemii.common.errors import MetadataStorageUnavailableError
 
-from .database import MetadataConnectionFactory, packaged_migrations, transaction_active
+from .database import (
+    MetadataConnectionFactory,
+    Migration,
+    packaged_migrations,
+    transaction_active,
+)
 
 # Bootstrap, upgrade and single-serving all exclude a concurrent join. Cluster
 # members release their shared advisory lock at the end of the join transaction.
@@ -20,6 +25,11 @@ LEASE_SECONDS = 15
 
 class MembershipLost(MetadataStorageUnavailableError):
     """This deployment or process is no longer eligible for the requested work."""
+
+
+def history_digest(history: tuple[Migration, ...]) -> str:
+    manifest = "\n".join(f"{m.version}:{m.name}:{m.checksum}" for m in history)
+    return hashlib.sha256(manifest.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -41,13 +51,11 @@ class ClusterContract:
         policy_version: str,
         key_version: str,
     ) -> ClusterContract:
-        history = packaged_migrations(packages)
-        manifest = "\n".join(f"{m.version}:{m.name}:{m.checksum}" for m in history)
         return cls(
             deployment_id,
             epoch,
             1,
-            hashlib.sha256(manifest.encode()).hexdigest(),
+            history_digest(packaged_migrations(packages)),
             policy_version,
             key_version,
         )
