@@ -374,10 +374,13 @@ def exercise(report, stage, deadline):
             for run in ("first", "repeat"):
                 with stage(f"{run}-{size}"):
                     owners.call(members, read_target, profile)
-        if report["suite"] == "owner-bulk":
-            from owner_bulk import exercise_bulk
+        if report["suite"] not in ("owner-processes", "owner-files"):
+            if report["suite"] == "owner-bulk":
+                from owner_bulk import exercise_bulk as exercise_mode
+            else:
+                from owner_bulk_recovery import exercise_recovery as exercise_mode
 
-            exercise_bulk(report, stage, owners, members, joined, profile, contract, enroll)
+            exercise_mode(report, stage, owners, members, joined, profile, contract, enroll)
             with stage("reap"):
                 stack.close()
                 assert report["workers_reaped"]
@@ -472,6 +475,7 @@ MODES = {
     None: "owner-processes",
     "--files": "owner-files",
     "--bulk": "owner-bulk",
+    "--bulk-recovery": "owner-bulk-recovery",
 }
 
 

@@ -93,7 +93,7 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) 
       await finishAction();
     }
   };
-  const batchCount = count => count + (count === 1 ? " batch" : " batches");
+  const batchCount = (count, label = "") => count + label + (count === 1 ? " batch" : " batches");
   const ticking = setInterval(() => {
     const job = jobs.find(item => item.id === selected);
     if (job && renderedRevision) progress.textContent = `${job.status === "reconciliation_required" ? "Needs verification" : job.status} · ${job.completedBatches} / ${batchCount(job.totalBatches)} committed · Active time: ${formatElapsed(elapsedBase + (active ? performance.now() - elapsedAt : 0)).replace(" ", "\u00a0")}`;
@@ -145,7 +145,7 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) 
             const command = { expectedRevision: job.revision, ...resumeSettings };
             return path === "resume" ? submissions.submit(url, command) : requestJson(url, { method: "POST", body: command });
           };
-          if (path === "resume") await confirmAction({ signal, title: "Resume remaining batches?", message: `${job.completedBatches} committed batches will be skipped. Resume the remaining batches using your current console settings?`, details: "The server verifies that this is still the original database target. Each remaining batch commits independently.", confirmLabel: "Resume remaining batches", busyLabel: "Resuming…", onConfirm: perform });
+          if (path === "resume") await confirmAction({ signal, title: "Resume remaining batches?", message: `${batchCount(job.completedBatches, " committed")} will be skipped. Resume the remaining batches using your current console settings?`, details: "The server verifies that this is still the original database target. Each remaining batch commits independently.", confirmLabel: "Resume remaining batches", busyLabel: "Resuming…", onConfirm: perform });
           else if (path === "archive") await confirmAction({
             signal, title: "Archive unresolved job?",
             message: "The database outcome is still unknown. This job can never be resumed or checked again.",
@@ -158,7 +158,10 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) 
       };
       actions.append(button);
     }
-    if (["queued", "running", "cancelling"].includes(job.status)) action("Stop job", "cancel");
+    if (["queued", "running"].includes(job.status)) action("Stop job", "cancel");
+    if (job.status === "cancelling") {
+      detail.append(element("p", { text: "Stop requested. Waiting for the current batch to finish or roll back." }));
+    }
     if (job.canResume) action("Resume remaining batches", "resume");
     else if (["paused", "failed"].includes(job.status)) {
       detail.append(element("p", { text: "The original database identity is missing. Check the target before reviewing a new job." }));

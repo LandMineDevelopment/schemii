@@ -101,15 +101,19 @@ class Claim:
             if self.ticket is None or self.ledger.owner.ref != self.ticket.owner:
                 raise MembershipLost("Wrong bulk owner")
             self.ledger.owner.guard(cursor, role="bulk", existing=True)
-            require_ticket(cursor, self.ticket, lane="bulk")
         else:
             single(cursor, self.serving)
+
+    def pin(self, cursor):
+        if self.ticket is not None:
+            require_ticket(cursor, self.ticket, lane="bulk")
 
     def confirm(self, phase, index):
         if not self.ledger and not self.serving:
             return
         with self.factory() as db, db.cursor() as cursor:
             self.guard(cursor)
+            self.pin(cursor)
             cursor.execute(
                 """
                 SELECT 1 FROM schemii.bulk_claims c JOIN schemii.bulk_jobs j ON j.id=c.job_id
@@ -282,6 +286,7 @@ def claim_one(store, cursor, candidate, ledger, serving, connections):
         else None
     )
     start(job, attempt)
+    job["permitGeneration"] = ticket.generation.hex if ticket else None
     store.save(cursor, job)
     cursor.execute(
         """
@@ -305,6 +310,7 @@ def claim_one(store, cursor, candidate, ledger, serving, connections):
         ledger.control if ledger else store.factory,
     )
     claim.guard(cursor)
+    claim.pin(cursor)
     return claim
 
 

@@ -365,6 +365,43 @@ class PermitLedger:
             )
         return cursor.rowcount == 1
 
+    def settle_in(
+        self,
+        cursor: Any,
+        lane: str,
+        operation: UUID,
+        generation: UUID,
+        *,
+        disposition: Literal["fenced", "uncertain", "reconciled"],
+    ) -> None:
+        """Settle a durable application's exact operation inside its fenced receipt transaction.
+
+        The caller must have won the pre-dispatch CAS or supplied matching
+        provider evidence. An unresolved dispatch retains every slot.
+        """
+        self.require_live()
+        if lane != self.role:
+            raise MembershipLost("Wrong permit class")
+        role = "api" if disposition == "reconciled" else self.role
+        self.owner.guard(cursor, role=role, existing=role == "api")
+        predicate = """ WHERE lane=%s AND operation=%s AND generation=%s
+                         AND deployment_id=%s AND epoch<=%s"""
+        params = (lane, operation, generation, self.ref.deployment_id, self.ref.epoch)
+        if disposition == "uncertain":
+            cursor.execute(
+                "UPDATE metadata.permit_grants SET blocked=true" + predicate, params
+            )
+        elif disposition in ("fenced", "reconciled"):
+            cursor.execute(
+                "DELETE FROM metadata.permit_grants" + predicate + " AND blocked=%s",
+                (*params, disposition == "reconciled"),
+            )
+        else:
+            raise ValueError("Invalid permit disposition")
+        if cursor.rowcount != 1:
+            raise MembershipLost("Operation generation changed")
+        self.owner.guard(cursor, role=role, existing=role == "api")
+
     def stranded(
         self, lane: str, *, after: UUID | None = None, limit: int = 64
     ) -> list[Ticket]:
