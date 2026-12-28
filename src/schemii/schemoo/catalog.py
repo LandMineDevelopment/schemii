@@ -70,7 +70,7 @@ def project_catalog(
             relations[relation.name] = relation
     # Assign opaque numbers only among visible fields in this one inspection.
     # Even the name of a column's collation may identify a protected object.
-    comparisons = {}
+    comparisons: dict[tuple[str, str | None, str | None], int] = {}
 
     def field(column, native):
         comparison = equality_key(native)

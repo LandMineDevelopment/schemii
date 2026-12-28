@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import secrets
 import threading
 from contextlib import contextmanager
@@ -333,7 +334,7 @@ class WorkspaceRepository(Protocol):
         *, guard: WorkspaceMutationGuard | None = None,
     ) -> None: ...
 
-    def list_snapshots(self, owner_id: str) -> list[SnapshotWorkspaceSummary]: ...
+    def list_snapshots(self, owner_id: str) -> builtins.list[SnapshotWorkspaceSummary]: ...
 
     def get_snapshot_summary(self, owner_id: str, workspace_id: str) -> SnapshotWorkspaceSummary: ...
 
@@ -698,7 +699,7 @@ class InMemoryWorkspaceRepository:
         except KeyError:
             raise WorkspaceNotFoundError("Snapshot workspace was not found") from None
 
-    def list_snapshots(self, owner_id: str) -> list[SnapshotWorkspaceSummary]:
+    def list_snapshots(self, owner_id: str) -> builtins.list[SnapshotWorkspaceSummary]:
         with self._lock:
             return [item.summary() for item in self._snapshots.get(owner_id, {}).values()]
 
@@ -748,8 +749,7 @@ class InMemoryWorkspaceRepository:
             authorize(current.binding)
             check()
             design_json = self._snapshot_designs.get((owner_id, workspace_id))
-        # Both values are immutable. Validate the captured revision without
-        # holding up unrelated workspace writers while parsing the documents.
+        # Validate immutable snapshots outside the lock so other writers can proceed.
         snapshot_source_names(current, current.catalog_json)
         check()
         state = saved_snapshot_design(current, design_json)

@@ -264,6 +264,7 @@ class ProductConnectionAccess:
             )
 
         cancel = cancel if cancel is not None else ReadCancellation()
+        authority: AbstractContextManager[Callable[[], None]]
         # Locked checks use only the writer's cursor and its approval checks.
         if locked is not None:
             check_query_stop()

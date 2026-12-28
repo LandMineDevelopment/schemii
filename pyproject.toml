@@ -17,6 +17,7 @@ dependencies = [
     "psycopg[binary]>=3.3,<4",
     "pydantic>=2.11,<3",
     "sqlglot>=28.10.1,<29",
+    "tomli>=2,<3; python_version < '3.11'",
     "uvicorn>=0.35,<1",
 ]
 
@@ -27,6 +28,8 @@ dev = [
 quality = [
     "mypy==2.3.1",
     "ruff==0.16.9",
+    # Mypy checks Python 3.10 imports even on hosts with tomllib.
+    "tomli==2.4.0",
 ]
 
 [tool.setuptools]

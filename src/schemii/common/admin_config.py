@@ -5,8 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
-import tomllib
+import sys
 from typing import Any, Mapping
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 
 def _integer(name: str, value: int, minimum: int, maximum: int) -> None:
