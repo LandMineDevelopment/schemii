@@ -19,6 +19,12 @@ Use this check when changing runtime inputs. A passing source check reports
   Seeding depends on the demo bootstrap. Both the application image and HTTPS
   ingress probe `/api/v1/readiness`. The application also waits for the Pi sidecar's
   authenticated health check.
+- **Serving ownership.** The ASGI lifespan holds one dedicated PostgreSQL
+  session from migration through worker shutdown. Start one server per
+  metadata database. Drain it before replacing it. Another server fails
+  before migration or recovery. If the session is lost, readiness closes
+  and workers stop. A failed owner needs a process restart. Importing the
+  app or building helper services never runs startup recovery.
 - **Database access.** Bootstrap scripts create and update restricted login roles.
   The application connects with its metadata role and excludes the metadata
   endpoint from query targets. Each PostgreSQL server allows 100 connections.

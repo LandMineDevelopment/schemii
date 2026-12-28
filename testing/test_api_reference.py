@@ -1,5 +1,6 @@
 """Verify the protected OpenAPI document with in-memory metadata."""
 
+from contextlib import ExitStack
 import os
 import unittest
 from unittest.mock import patch
@@ -30,10 +31,13 @@ class ApiReferenceTest(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             from schemii.main import create_app
 
-            cls.client = TestClient(
-                create_app(developer_inspection=False), base_url="https://localhost"
+            stack = ExitStack()
+            cls.addClassCleanup(stack.close)
+            cls.client = stack.enter_context(
+                TestClient(
+                    create_app(developer_inspection=False), base_url="https://localhost"
+                )
             )
-        cls.addClassCleanup(cls.client.close)
         response = cls.client.get("/openapi.json")
         response.raise_for_status()
         cls.document = response.json()

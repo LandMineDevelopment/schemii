@@ -6,6 +6,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from copy import deepcopy
 from secrets import token_hex, token_urlsafe
 from unittest import TestCase
+from threading import Lock
 from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
@@ -378,6 +379,10 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
             api(viewer, "POST", "/auth/logout")
 
 
+# Only the scripted provider substitution is process-global.
+_scripted_provider = Lock()
+
+
 def check_assistant_chats(case, api, admin, author, viewer, model, dashboard, reader):
     """Exercise the saved subjects after restart without contacting a provider."""
     from schemii.common.ai.pi import PiReply
@@ -387,7 +392,7 @@ def check_assistant_chats(case, api, admin, author, viewer, model, dashboard, re
         denied = api(viewer, "POST", "/schemer/ai/chats", dict(selection, dashboardId=dashboard["id"]), 404)
         assert denied["error"]["code"] == "connection_not_found"
     chats = []
-    with ExitStack() as stack:
+    with _scripted_provider, ExitStack() as stack:
         for product, subject, key, modes, read, write in (
             ("schemoo", model, "modelId", dict(get_model="ask", list_connections="disabled", list_models="disabled"),
              "get_model", "update_model"),

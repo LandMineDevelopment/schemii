@@ -22,11 +22,9 @@ from .config import MetadataConfig
 from .crypto import CredentialCipher
 from .database import (
     MetadataConnectionFactory,
-    MetadataMigrator,
     MetadataReadinessProbe,
-    packaged_migrations,
 )
-from .migrations import MIGRATION_PACKAGE as COMMON_MIGRATION_PACKAGE
+from .serving import ServingOwner
 from .limit_events import (
     InMemoryLimitEventRecorder,
     LimitEventRecorder,
@@ -59,6 +57,7 @@ class MetadataRepositories:
         repr=False,
         compare=False,
     )
+    serving: ServingOwner = field(default_factory=ServingOwner, repr=False, compare=False)
     storage: str = "memory"
     durable: bool = False
     readiness_probe: Callable[[], None] = field(
@@ -102,14 +101,13 @@ class MetadataRepositories:
 def create_metadata_repositories(
     env: Mapping[str, str] | None = None,
     *,
-    migration_packages: tuple[str, ...] = (COMMON_MIGRATION_PACKAGE,),
     maximum_connections_per_owner: int = 100,
     limit_event_retention_days: int = 30,
     maximum_limit_events: int = 100_000,
     credential_inactivity_days: int = 30,
     credential_expiration_enabled: bool = True,
 ) -> MetadataRepositories:
-    """Build metadata adapters with an explicitly owned migration composition."""
+    """Construct repositories without migrating or claiming a serving role."""
 
     config = MetadataConfig.from_env(env)
     if config is None:
@@ -135,21 +133,6 @@ def create_metadata_repositories(
     from schemii.common.ai.instance_provider_store import PostgresInstanceAiProviderStore
 
     connection_factory = MetadataConnectionFactory(config)
-    migration_factory = MetadataConnectionFactory(
-        config,
-        statement_timeout_ms=config.migration_statement_timeout_ms,
-        lock_timeout_ms=config.migration_lock_timeout_ms,
-        idle_transaction_timeout_ms=config.migration_statement_timeout_ms,
-        maximum_connections=1,
-        application_name="schemii-metadata-migrations",
-    )
-    try:
-        MetadataMigrator(
-            migration_factory,
-            packaged_migrations(migration_packages),
-        ).migrate()
-    finally:
-        migration_factory.close()
     cipher = CredentialCipher(read_encryption_key(config.encryption_key_file))
     readiness_factory = MetadataConnectionFactory(
         config,
@@ -179,6 +162,7 @@ def create_metadata_repositories(
             maximum_events=maximum_limit_events,
         ),
         storage="postgresql",
+        serving=ServingOwner(config),
         durable=True,
         readiness_probe=MetadataReadinessProbe(readiness_factory),
         target_policy=MetadataControlPlaneTargetPolicy.from_dsn(

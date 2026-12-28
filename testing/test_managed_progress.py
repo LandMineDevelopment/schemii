@@ -26,7 +26,6 @@ class ManagedProgressTest(unittest.TestCase):
             ("failure last", [done, failed], "first"),
             ("both failed", [failed, other], None),
             ("submit failed", [done, error], "first"),
-            ("abort failed", [failed, done], "second"),
         ):
             progress = managed.ManagedProgress()
             progress.stage = "restart"
@@ -34,8 +33,7 @@ class ManagedProgressTest(unittest.TestCase):
                 self.subTest(name),
                 patch.object(managed, "FIXTURES", providers),
                 patch.object(managed, "mounted_files", return_value=providers),
-                patch.object(managed, "ProcessPoolExecutor") as pool,
-                patch.object(managed, "get_context") as context,
+                patch.object(managed, "ThreadPoolExecutor") as pool,
                 patch.object(
                     managed, "as_completed", iter
                 ),  # Fix the order of already resolved futures.
@@ -45,15 +43,11 @@ class ManagedProgressTest(unittest.TestCase):
                 pool.return_value.__enter__.return_value.submit.side_effect = (
                     submissions
                 )
-                abort = context.return_value.Barrier.return_value.abort
-                if name == "abort failed":
-                    abort.side_effect = RuntimeError("broken barrier")
                 with self.assertRaises(RuntimeError) as caught:
                     managed._restart_files(
                         None, None, {}, {}, {"first": (), "second": ()}, progress
                     )
                 self.assertIs(caught.exception, error)
-                abort.assert_called_once()
                 self.assertEqual(output.getvalue(), "")
                 self.assertNotIn("private detail", log.getvalue())
                 events = map(json.loads, log.getvalue().splitlines())
