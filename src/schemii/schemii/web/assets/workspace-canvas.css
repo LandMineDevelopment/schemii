@@ -16,10 +16,10 @@
   --control-height: 44px;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr) var(--control-height);
+  grid-template-rows: auto auto minmax(0, 1fr) var(--control-height);
   background: var(--canvas);
 }
-.canvas { position: relative; grid-area: 2 / 2; min-width: 0; overflow: clip; cursor: grab; touch-action: none; outline-offset: -3px; }
+.canvas { position: relative; grid-area: 3 / 2; min-width: 0; overflow: clip; cursor: grab; touch-action: none; outline-offset: -3px; }
 .canvas.panning { cursor: grabbing; }
 .canvas.is-loading .table-card { pointer-events: none; }
 .canvas-grid {
@@ -53,10 +53,7 @@
 .catalog-state .state-card strong { font-size: 19px; }
 .catalog-state .state-card:not(.loading) .ui-state__mark { font-size: 18px; }
 .conflict-banner, .relationship-output {
-  position: absolute;
   z-index: 16;
-  top: 10px;
-  left: calc((100% - var(--inspector-inset)) / 2);
   display: flex;
   width: max-content;
   max-width: calc(100% - var(--inspector-inset) - 20px);
@@ -67,10 +64,21 @@
   border-radius: var(--radius);
   background: var(--accent-bg);
   box-shadow: var(--shadow-popup);
-  transform: translateX(-50%);
   cursor: default;
 }
-.conflict-banner { z-index: 21; max-height: calc(100% - 20px); overflow: auto; color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg); flex-wrap: wrap; }
+.conflict-banner {
+  grid-area: 2 / 2;
+  z-index: 21;
+  justify-self: center;
+  margin: 8px var(--inspector-inset) 8px 0;
+  min-width: 0;
+  max-height: min(260px, 40dvh);
+  overflow: auto;
+  flex-wrap: wrap;
+  color: var(--danger);
+  border-color: var(--danger-line);
+  background: var(--danger-bg);
+}
 .conflict-banner > span { flex: 1 1 220px; }
 .conflict-banner > .ui-action-group { margin-left: auto; justify-content: flex-end; }
 .relationship-authoring-banner {
@@ -91,7 +99,16 @@
 .relationship-authoring-banner strong { font-size: var(--ui-type-label); overflow-wrap: anywhere; max-height: 5em; overflow: auto; }
 .relationship-authoring-banner > span { color: var(--accent); font: 700 14px var(--font-mono); }
 .relationship-authoring-banner button { flex: none; }
-.relationship-output { top: auto; bottom: 10px; color: var(--warning); background: var(--panel); border-color: var(--line); font-size: var(--ui-type-label); }
+.relationship-output {
+  position: absolute;
+  bottom: 10px;
+  left: calc((100% - var(--inspector-inset)) / 2);
+  transform: translateX(-50%);
+  color: var(--warning);
+  background: var(--panel);
+  border-color: var(--line);
+  font-size: var(--ui-type-label);
+}
 
 .table-card {
   position: absolute;
@@ -110,7 +127,7 @@
 .table-card.dragging { z-index: 8; box-shadow: var(--shadow-popup); will-change: transform; }
 .table-head { display: flex; height: var(--table-header); align-items: center; gap: 9px; padding: 0 12px; border-bottom: 1px solid var(--line-strong); background: var(--panel-3); cursor: grab; }
 .table-head:active { cursor: grabbing; }
-.table-head svg, .table-legend svg, #table-matches svg { width: 17px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.table-head svg, #table-matches svg { width: 17px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .table-head svg { color: var(--accent); }
 .table-head strong { min-width: 0; flex: 1; overflow: hidden; font: 650 14px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .table-head small { color: var(--muted); font-size: 11px; }
@@ -129,7 +146,7 @@
 .table-column:focus-visible { outline-offset: -2px; }
 .table-column:is(.key-invalid, .index-invalid, .relationship-invalid) { opacity: .53; cursor: not-allowed; }
 
-.diagram-controls { display: flex; grid-area: 3 / 2; align-items: center; gap: 14px; padding-inline: 12px; border-top: 1px solid var(--line); background: var(--panel); font-size: var(--ui-type-label); color: var(--muted); }
+.diagram-controls { display: flex; grid-area: 4 / 2; align-items: center; gap: 14px; padding-inline: 12px; border-top: 1px solid var(--line); background: var(--panel); font-size: var(--ui-type-label); color: var(--muted); }
 #toggle-table-browser[aria-expanded="true"] { display: none; }
 .canvas-hint { color: var(--faint); }
 .zoom-controls { display: flex; align-items: center; margin-left: auto; }
@@ -141,8 +158,7 @@
 }
 @media (max-width: 680px) {
   .tables-workspace { --control-height: 46px; }
-  /* Recovery must stay actionable when a short screen puts the bottom sheet under it. */
-    .diagram-controls { gap: 4px; padding-inline: 8px; }
+  .diagram-controls { gap: 4px; padding-inline: 8px; }
   #diagram-summary { display: none; }
   .relationship-authoring-banner { gap: 6px; }
   .table-card { width: min(302px, calc(100vw - 34px)); }

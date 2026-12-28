@@ -119,11 +119,7 @@
             </label>
             <div class="table-list-heading">Tables <output id="table-match-count"></output></div>
             <div id="table-matches"></div>
-            <footer class="table-legend">
-              <span data-ui-icon-leading="key">Primary key</span>
-              <span data-ui-icon-leading="relationship">Foreign key</span>
-              <span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m10 3 7 7-7 7-7-7Z"/></svg>Unique key</span>
-            </footer>
+            <footer class="table-legend" aria-label="Column key symbols"></footer>
           </aside>
           <div class="relationship-authoring-banner" id="relationship-authoring-banner" role="status" aria-live="polite" hidden>
             <span id="relationship-authoring-step">1</span>
@@ -131,16 +127,16 @@
             <button class="ui-button compact primary" id="review-key-authoring" type="button" hidden>Review key</button>
             <button class="ui-button compact" id="cancel-relationship-authoring" type="button">Cancel</button>
           </div>
+          <div class="conflict-banner" id="conflict-banner" role="alert" hidden>
+            <span id="conflict-message"><strong>Layout conflict</strong> Local table positions are preserved and saving has stopped.</span>
+            <div class="ui-action-group wrap">
+              <button class="ui-button compact" id="apply-connection-layout-button" type="button" hidden>Keep my positions</button>
+              <button class="ui-button compact" id="reload-conflict-button" type="button">Reload server layout</button>
+            </div>
+          </div>
           <div class="canvas" id="canvas" tabindex="0" aria-label="Live table diagram canvas">
             <div class="canvas-grid" aria-hidden="true"></div>
             <div class="catalog-state" id="catalog-state" role="status" aria-live="polite"></div>
-            <div class="conflict-banner" id="conflict-banner" role="alert" hidden>
-              <span id="conflict-message"><strong>Layout conflict</strong> Local table positions are preserved and saving has stopped.</span>
-              <div class="ui-action-group wrap">
-                <button class="ui-button compact" id="apply-connection-layout-button" type="button" hidden>Keep my positions</button>
-                <button class="ui-button compact" id="reload-conflict-button" type="button">Reload server layout</button>
-              </div>
-            </div>
             <div class="canvas-stage" id="canvas-stage">
               <svg class="relationship-lines" id="relationship-lines" aria-hidden="true"></svg>
               <div id="tables-layer"></div>
@@ -504,11 +500,7 @@
             </label>
             <div class="table-list-heading">Objects <output id="snapshot-table-match-count"></output></div>
             <div id="snapshot-table-matches" class="views-list"></div>
-            <footer class="table-legend">
-              <span data-ui-icon-leading="key">Primary key</span>
-              <span data-ui-icon-leading="relationship">Foreign key</span>
-              <span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m10 3 7 7-7 7-7-7Z"/></svg>Unique key</span>
-            </footer>
+            <footer class="table-legend" aria-label="Column key symbols"></footer>
           </aside>
           <div class="canvas" id="snapshot-canvas" tabindex="0" aria-label="Read-only schema. Arrow keys pan the diagram or move a focused card.">
             <div class="canvas-grid" aria-hidden="true"></div>

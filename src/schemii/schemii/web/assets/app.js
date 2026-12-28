@@ -1276,6 +1276,7 @@ function renderConflict(error = null) {
   elements.conflictBanner.querySelector(".error-panel")?.remove();
   if (state.layoutConflict && error) {
     elements.conflictMessage.after(errorPanel(error));
+    canvas.revealElement(canvas.cards.get(canvas.selectedId));
   }
 }
 
@@ -2716,8 +2717,6 @@ function bindEvents() {
   for (const type of ["pointerup", "pointercancel", "lostpointercapture", "wheel"]) {
     elements.canvas.addEventListener(type, scheduleCanvasViewPersistence);
   }
-  // Let the banner scroll without the canvas consuming the wheel to pan or zoom.
-  elements.conflictBanner.addEventListener("wheel", event => event.stopPropagation(), { passive: true });
   elements.applyConnectionLayoutButton.addEventListener("click", applyLayoutToCurrentConnection);
   elements.reloadConflictButton.addEventListener("click", reloadConflict);
   document.querySelectorAll("[data-layer]").forEach(button => button.addEventListener("click", () => setLayer(button.dataset.layer)));
