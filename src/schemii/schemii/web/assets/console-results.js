@@ -1,6 +1,6 @@
 import { createQueryPlanView } from "#common/query-plan.js";
 import { element, replace } from "#common/dom.js";
-import { appendDataGridRows, createDataGrid } from "#common/data-grid.js";
+import { createWindowedDataGrid } from "#common/data-grid.js";
 import { createIconButton } from "./ui.js";
 import { cursorUnavailable } from "./console-paging.js";
 
@@ -31,12 +31,36 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
   // Only the current and most recently visited grids. Never retain a card
   // after its result is released, even if the query itself stays open.
   const cards = new Map();
+  let restore;
+  function draw() {
+    const grid = cards.get(visible)?.grid;
+    if (!grid || !results.clientHeight) return;
+    grid.draw(restore?.top ?? results.scrollTop, results.clientHeight);
+    // The browser clamps scroll offsets to the rendered extent. Build the
+    // saved window first, even if this tab was evicted or the pane was hidden.
+    if (restore) {
+      results.scrollTop = restore.top;
+      results.scrollLeft = restore.left;
+      restore = null;
+    }
+  }
+  if (results) {
+    results.addEventListener("scroll", draw, { passive: true });
+    new ResizeObserver(draw).observe(results);
+  }
+
   function show(content, tab = null) {
-    if (visible) visible.scroll = { top: results.scrollTop, left: results.scrollLeft };
+    if (visible && results.clientHeight) visible.scroll = { top: results.scrollTop, left: results.scrollLeft };
     visible = tab;
     replace(results, content);
-    results.scrollTop = tab?.scroll?.top || 0;
-    results.scrollLeft = tab?.scroll?.left || 0;
+    const scroll = tab?.scroll ?? { top: 0, left: 0 };
+    if (cards.get(tab)?.grid) {
+      restore = scroll;
+      draw();
+    } else {
+      results.scrollTop = scroll.top;
+      results.scrollLeft = scroll.left;
+    }
   }
 
   function recovery(container, error, tab, more) {
@@ -118,8 +142,8 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     } else {
       let grid;
       if (page.rows.length) {
-        grid = createDataGrid({ columns: page.columns, rows: page.rows, className: "sql-result-viewport" });
-        card.append(grid);
+        grid = createWindowedDataGrid({ columns: page.columns, rows: page.rows, className: "sql-result-viewport" });
+        card.append(grid.viewport);
       } else if (page.columns.length) {
         card.append(statePanel(summary.command, "No rows returned", "The result contains no records."));
       } else {
@@ -141,11 +165,5 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     show(card, tab);
     updateProgress(tab);
   }
-  function appendRows(tab, rows) {
-    if (!rows.length) return;
-    const grid = cards.get(tab)?.grid;
-    if (grid) appendDataGridRows(grid, rows, { rowOffset: tab.page.rows.length });
-    else cards.delete(tab); // A previously empty result now needs a table.
-  }
-  return { render, show, canDownload, updateDownload, updateProgress, appendRows, forget: tab => cards.delete(tab) };
+  return { render, show, canDownload, updateDownload, updateProgress, draw, forget: tab => cards.delete(tab) };
 }

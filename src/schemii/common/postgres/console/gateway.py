@@ -41,20 +41,28 @@ class _ReadCursor:
     fixed_row_memory_bytes: int | None = None
 
 
-# Only these built-in scalar types have bounded wire output and ordinary Python
-# loaders. Numeric, text, arrays, domains and unrecognized types stay one-row.
+# Batch only fields with a proven bound from the server description.
 _FIXED_SCALAR_OIDS = frozenset((16, 20, 21, 23, 700, 701))
 
 
 def _fixed_row_memory_bytes(description: Sequence[Any]) -> int | None:
-    if not description or any(column.type_code not in _FIXED_SCALAR_OIDS for column in description):
+    if not description:
         return None
-    # Bool/int64/float64 JSON/text fits 32 bytes per value (including extreme
-    # exponents and non-finite floats). Reserve 128 bytes per cell for native
-    # field metadata, decoded objects, tuple pointers and conversion copies,
-    # plus 128 bytes per row for headers/containers. This is a batching allowance,
-    # not a whole-process/native allocator RSS bound.
-    return 128 + 128 * len(description)
+    total = 128  # Tuple and result row overhead.
+    for column in description:
+        if column.type_code in _FIXED_SCALAR_OIDS:
+            total += 128
+        elif column.type_code == 1700:
+            # Plain numeric has no type modifier. A declared numeric(p,s)
+            # bounds digits on both sides. Exclude unusual scales, and
+            # reserve for libpq, Decimal, decimal text and JSON together.
+            precision, scale = column.precision, column.scale
+            if precision is None or scale is None or not (0 < precision <= 1000 and 0 <= scale <= precision):
+                return None
+            total += 512 + 8 * precision
+        else:
+            return None
+    return total
 
 
 class Portals:

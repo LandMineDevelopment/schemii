@@ -73,10 +73,12 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
       // Console pages belong to exactly one result. Unlike shared relation
       // previews we can grow this buffer without copying all prior rows.
       const wasEmpty = !page.rows.length;
-      view.appendRows(tab, next.rows);
       for (const row of next.rows) page.rows.push(row);
       tab.page = { ...next, columns: next.columns?.length ? next.columns : page.columns, rows: page.rows };
-      if (wasEmpty && page.rows.length && activeTab() === tab) display(tab);
+      if (wasEmpty && page.rows.length) {
+        view.forget(tab); // Replace the original empty state with a grid.
+        if (activeTab() === tab) display(tab);
+      } else if (activeTab() === tab) view.draw();
     } catch (error) {
       tab.pagingError = await pageFailed(tab, error);
     } finally {

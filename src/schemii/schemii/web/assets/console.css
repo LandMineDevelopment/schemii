@@ -203,7 +203,7 @@
 .sql-results { min-width: 0; min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; }
 .sql-results, .inspector-sql-results { container-type: inline-size; }
 .sql-results:focus-visible { outline-offset: -2px; }
-.sql-result-card:has(.sql-result-viewport) { width: max-content; }
+.sql-result-card:has(.sql-result-viewport) { width: max-content; overflow-anchor: none; }
 .sql-results-state { display: grid; min-height: 100%; place-content: center; justify-items: center; gap: 7px; padding: 16px; text-align: center; }
 .sql-results-state span { color: var(--accent); font: 600 11px var(--font-mono); letter-spacing: .08em; }
 .sql-results-state strong { font-size: 15px; }
@@ -215,9 +215,21 @@
 .sql-result-card { display: flex; flex-direction: column; align-items: flex-start; min-width: 100%; min-height: 100%; }
 .sql-result-card .sql-results-state { flex: 1; width: 100%; }
 .sql-result-card .sql-result-viewport { width: 100%; overflow: visible; }
-.sql-result-viewport .data-grid { border-collapse: separate; border-spacing: 0; }
-.sql-result-viewport .data-grid :is(th, td) { border-color: var(--line); padding: 6px 12px; color: var(--text); }
-.sql-result-viewport .data-grid tr > :first-child { position: sticky; left: 0; min-width: 44px; background: var(--panel); color: var(--faint); font-weight: 400; }
+.sql-result-viewport .data-grid {
+  --cell-pad: 12px;
+  --cell-inset: calc(2 * var(--cell-pad) + 1px);
+  --cell-min: 120px;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+/* Keep column sizing with the headings as rows enter and leave the viewport. */
+.sql-result-viewport .data-grid tbody td { min-width: 0; max-width: 0; }
+.sql-result-viewport .data-grid tbody tr > * { line-height: 17px; }
+.sql-result-viewport .data-grid thead th:not(:first-child) {
+  min-width: clamp(var(--cell-min), var(--sample-width) + var(--cell-inset), 360px);
+}
+.sql-result-viewport .data-grid :is(th, td) { border-color: var(--line); padding: 6px var(--cell-pad); color: var(--text); }
+.sql-result-viewport .data-grid tr > :first-child { position: sticky; left: 0; min-width: calc(6ch + var(--cell-inset)); background: var(--panel); color: var(--faint); font-weight: 400; }
 .sql-result-viewport .data-grid thead th { background: var(--panel-2); }
 .sql-result-viewport .data-grid thead th:first-child { z-index: 2; background: var(--panel-2); }
 .sql-result-viewport .data-grid thead strong { color: var(--text); }
@@ -335,8 +347,8 @@
   .sql-diagnostics details[open] { flex-basis: 100%; }
   .sql-diagnostics details[open] summary { white-space: normal; overflow-wrap: anywhere; }
   .sql-query-elapsed { margin-right: 8px; }
-  .sql-result-viewport .data-grid :is(th, td) { padding: 7px 8px; min-width: 102px; }
-  .sql-result-viewport .data-grid tr > :first-child { min-width: 34px; }
+  .sql-result-viewport .data-grid { --cell-pad: 8px; --cell-min: 102px; }
+  .sql-result-viewport .data-grid :is(th, td) { padding-block: 7px; }
   .sql-result-card > footer { padding-left: 8px; }
   .sql-result-card > footer .ui-icon-button, .sql-result-card .ui-button { min-height: 40px; }
   .sql-result-card [data-result-progress] { flex-wrap: wrap; }
