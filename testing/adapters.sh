@@ -3,11 +3,13 @@
 adapter_seconds=27
 legacy_setup=
 if [[ $# != 1 ]]; then
-  [[ $# == 2 && $1 == --test-adapters && (${2-} == --managed || ${2-} == --recovery || ${2-} == --assistant) ]] ||
-    fail "only --test-adapters accepts one optional flag, --managed, --recovery or --assistant"
-  if [[ $2 == --recovery ]]; then
-    legacy_setup='CREATE DATABASE legacy OWNER metadata_login;'
-  fi
+  [[ $1 == --test-adapters ]] || fail "$1 takes no options"
+  case "${2-}:$#" in
+    --managed:2|--assistant:2) ;;
+    --recovery:2) legacy_setup='CREATE DATABASE legacy OWNER metadata_login;' ;;
+    --owners:3) [[ $3 =~ ^[1-9][0-9]*$ ]] || fail "--owners needs a positive process count" ;;
+    *) fail "use --test-adapters with --managed, --recovery, --assistant or --owners N" ;;
+  esac
 fi
 set +x
 umask 077
@@ -181,12 +183,15 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/model_relationships.py,dst=/testing/model_relationships.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/working_claims.py,dst=/testing/working_claims.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/working_reviews.py,dst=/testing/working_reviews.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \
     "$runner" timeout -k 1 "$adapter_seconds" sh -ec '
       python -c "import schemii,sys; sys.exit(not __debug__ or schemii.__file__ != \"/src/schemii/__init__.py\")"
       (cd /run/schemii/managed && sha256sum --strict --quiet -c /run/inputs)
       python -m schemii.common.sqlite.preflight snapshots >&2
       python -m schemii.common.sqlite.preflight writable >&2
+      if [ "${1-}" = --owners ]; then exec python /testing/test_owners.py "$2"; fi
       exec python /testing/test_adapters.py "$@"' adapters "$@")
   timeout --foreground -k 1 "$((adapter_seconds + 3))" docker start -a "$suite" &
   wait "$!"
