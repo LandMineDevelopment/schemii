@@ -365,7 +365,10 @@ def exercise(report, stage, deadline):
         for size in sizes(count):
             if size > 1:
                 with stage(f"spawn-{size}"):
-                    members = owners.grow(size)
+                    # Start replacement interpreters together. They receive no
+                    # membership, traffic or permits until a real worker is lost.
+                    extra = 2 if report["suite"] == "owner-bulk-recovery" and size == count else 0
+                    members = owners.grow(size + extra)[:size]
             with stage(f"admit-{size}"):
                 newcomers = [k for k in members if k not in joined]
                 joined.update(owners.call(newcomers, enroll, contract))

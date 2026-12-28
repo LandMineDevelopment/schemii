@@ -210,12 +210,13 @@ def exercise_recovery(
                 call(issuer, observe, 1)
             else:
                 call(runner, hold_boundary, phase)
-            members = owners.lose(runner)
+            remaining = owners.lose(runner)
+            members = remaining[:n]
             previous = joined.pop(runner)
             call(observer, fence, job, phase, previous)
             if phase == "dispatching":
                 break
-            members = owners.grow(n)
+            assert len(members) == n and members[-1] not in joined
             runner = members[-1]
             joined[runner] = call(runner, enroll, contract, previous)
             call(runner, setup)
