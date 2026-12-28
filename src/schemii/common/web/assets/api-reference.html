@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Schemii API reference</title>
+    <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
+    <link id="reference-theme" rel="stylesheet" href="/assets/common/ui.css" />
+    <style>
+      body { margin: 0; }
+      #reference {
+        max-width: 38rem;
+        margin: 0 auto;
+        padding: clamp(44px, 18vh, 180px) 24px 32px;
+        line-height: 1.55;
+      }
+      #reference .ui-brand { width: fit-content; }
+      #reference h1 { font-size: 24px; line-height: 1.25; margin: 24px 0 12px; }
+      #reference p { color: var(--muted); font-size: 15px; margin: 0 0 24px; }
+      #reference nav { display: flex; flex-wrap: wrap; gap: 10px; }
+      #reference nav a { min-height: 44px; }
+      @media (max-width: 440px) {
+        #reference nav a { flex: 1 0 auto; }
+        #reference nav .primary { flex-basis: 100%; }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="reference">
+      <a class="ui-brand" href="/system-map">
+        <span class="ui-brand-mark" aria-hidden="true"></span>
+        <span class="ui-brand-copy"><strong>Schemii</strong><small>System map</small></span>
+      </a>
+      <h1 id="viewer-status" aria-live="polite">API reference</h1>
+      <p>The interactive viewer needs JavaScript from cdn.jsdelivr.net. The OpenAPI schema and API map are available on this server.</p>
+      <nav aria-label="API reference">
+        <a class="ui-button primary" href="/openapi.json">OpenAPI JSON</a>
+        <a class="ui-button" href="/api-map">Browse API map</a>
+        <a class="ui-button" href="">Try again</a>
+      </nav>
+    </main>
+    <div id="viewer"></div>
+    <script type="module" src="/assets/common/api-reference.js"></script>
+  </body>
+</html>

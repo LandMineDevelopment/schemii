@@ -433,6 +433,7 @@ def create_app(
         title="Schemii",
         version="0.1.0",
         description="Unified API for Schemii, Schemoo, and Schemer",
+        docs_url=None, redoc_url=None,
         lifespan=lifespan,
         responses={
             400: {"model": ApiErrorResponse, "description": "Invalid request"},
@@ -445,7 +446,6 @@ def create_app(
         },
     )
     from schemii.common.ai.prototype import PiClient, router as pi_router
-
     from schemii.common.auth.service import AuthService
     from schemii.common.auth.routes import router as auth_router
     from schemii.common.auth.middleware import AuthenticationMiddleware

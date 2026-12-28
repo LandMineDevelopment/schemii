@@ -8,6 +8,7 @@ import re
 from typing import Literal
 
 from fastapi import FastAPI, Request
+from fastapi.openapi.docs import get_swagger_ui_oauth2_redirect_html
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -134,6 +135,20 @@ def install_common_frontend(application: FastAPI) -> None:
         response = await packaged.get_response("accounts.html", request.scope)
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    async def api_reference(request: Request) -> Response:
+        return await packaged.get_response("api-reference.html", request.scope)
+
+    for route in ("/docs", "/redoc"):
+        application.add_api_route(
+            route, api_reference, methods=["GET", "HEAD"], include_in_schema=False
+        )
+    application.add_api_route(
+        "/docs/oauth2-redirect",
+        get_swagger_ui_oauth2_redirect_html,
+        methods=["GET", "HEAD"],
+        include_in_schema=False,
+    )
 
     for route in ("/login", "/account", "/admin"):
         application.add_api_route(route, account_page, methods=["GET", "HEAD"], include_in_schema=False)

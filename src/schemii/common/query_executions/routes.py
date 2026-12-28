@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.api.streams import CSV_DOWNLOAD
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.backends.console import ConsoleExecution, ConsoleResultPage, ReportCancellation
 from .cancellation import worker_session_check
@@ -93,7 +94,11 @@ def close_result(
     return Response(status_code=204)
 
 
-@router.get("/query-executions/{execution_id}/results/{result_id}/export.csv")
+@router.get(
+    "/query-executions/{execution_id}/results/{result_id}/export.csv",
+    response_class=StreamingResponse,
+    responses=CSV_DOWNLOAD,
+)
 def export_result(
     execution_id: str, result_id: str, request: Request,
     principal: Principal = Depends(get_current_principal),
