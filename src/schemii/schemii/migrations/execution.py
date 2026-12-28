@@ -135,7 +135,7 @@ def check_assistant_target(
         if sources:
             raise TargetChangedError()
         return
-    expected.require_current(binding)
+    expected.reference.require_current(binding)
     for operation in (TargetOperation.AI_READ, *operations):
         access.check_operation(
             binding.actor_id, binding.identity.profile_id, operation, expected=expected, locked=locked,

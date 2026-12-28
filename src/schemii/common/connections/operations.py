@@ -28,9 +28,44 @@ class TargetBinding:
     product: str
     identity: TargetIdentity
 
+    @property
+    def reference(self) -> TargetBinding:
+        """Stable profile identity for saved documents, DDL and recovery receipts."""
+        return self
+
     def require_current(self, current: TargetBinding) -> None:
-        if type(current) is not TargetBinding or current != self:
+        if type(current) not in (TargetBinding, _RetainedBinding) or self.reference != current.reference:
             raise TargetChangedError()
+        if isinstance(self, _RetainedBinding) and self != current:
+            raise TargetChangedError()
+
+    def matches_read(self, source: TargetBinding, permissions: TargetPermissions | None) -> bool:
+        """A model read stores the grant separately from its profile reference."""
+        if self.reference != source or permissions is None or permissions.revoked:
+            return False
+        return not isinstance(self, _RetainedBinding) or self.grant_revision == permissions.grant_revision
+
+    def for_operation(
+        self, operation: TargetOperation, revision: int, expected: TargetBinding | None,
+    ) -> TargetBinding:
+        # Keep live authority on detached assistant evidence and process-bound
+        # sessions. A normal operation already retains its TargetPermissions.
+        retained = operation in (TargetOperation.AI_READ, TargetOperation.RAW_SESSION)
+        current: TargetBinding = self
+        if retained or isinstance(expected, _RetainedBinding):
+            current = _RetainedBinding(self.actor_id, self.product, self.identity, revision)
+        if expected is not None:
+            expected.require_current(current)
+        return current if retained else self
+
+
+@dataclass(frozen=True)
+class _RetainedBinding(TargetBinding):
+    grant_revision: int
+
+    @property
+    def reference(self) -> TargetBinding:
+        return TargetBinding(self.actor_id, self.product, self.identity)
 
 
 class TargetChangedError(ConnectionNotFoundError):

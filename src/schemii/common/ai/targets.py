@@ -47,6 +47,25 @@ def ai_file_grants(auth, actor, product, profiles):
             and not needs_working_session(product, g["connection_id"])}
 
 
+def assistant_grants(auth, actor, product, profiles):
+    """Capture a whole initial inventory with the same fences as profile_query."""
+    if not auth or not auth.enabled or not profiles:
+        return {}
+    private = [p for p in profiles if p.ownership == "user"]
+    grants: dict[str, dict] = {}
+    if private:
+        capabilities = ("schemer:access", "schemer:author") if product == "schemer" else (f"{product}:access",)
+        revision = auth.capability_revision(actor, capabilities)
+        if revision is not None:
+            grants.update((p.id, {"grant_revision": revision}) for p in private)
+    if len(private) < len(profiles):
+        for _, grant in auth.authoring_grants(actor, product):
+            key = grant["connection_id"]
+            if not is_file_id(key) or (grant.get("allow_ai") and not needs_working_session(product, key)):
+                grants.setdefault(key, grant)
+    return grants
+
+
 def supports_assistant(connections, actor, product, profile, *, grant=None) -> bool:
     """Filter an already grant-scoped inventory, including detached admin snapshots."""
     if needs_working_session(product, profile.id):

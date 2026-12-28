@@ -4,6 +4,7 @@ import csv
 import json
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from secrets import token_hex, token_urlsafe
 from unittest import TestCase
 from threading import Lock
@@ -203,13 +204,13 @@ def check_model(api, user, fixture, reader, sources, step=nullcontext):
                    for i in error["details"]["issues"])
 
     with step("model-rows"):
-        check_rows(api, user, path, query, DETAIL)
+        check_rows(api, user, path, query, DETAIL, reader if Op.AI_READ in fixture.reads else None)
     with step("model-number-scope"):
         check_number_scope(api, user, catalog)
     return model, catalog
 
 
-def check_rows(api, user, path, query, expected):
+def check_rows(api, user, path, query, expected, assistant_source=None):
     run = api(user, "POST", path + "/executions", dict(**query, consoleId="con_" + token_hex(16)), 201)
     execution = "/common/query-executions/" + run["execution"]["id"]
     receipt = api(user, "GET", execution)
@@ -219,6 +220,18 @@ def check_rows(api, user, path, query, expected):
     try:
         data = api(user, "GET", page)
         assert data["rows"] == expected and not data["truncated"] and data["nextCursor"] is None
+        if assistant_source:
+            from schemii.common.ai.targets import check_target
+            services = user.app.state.services
+            actor = api(user, "GET", "/auth/me")["user"]["id"]
+            binding = check_target(services.connections.for_product("schemoo"), actor, assistant_source)
+            execution_id = run["execution"]["id"]
+            sources = services.console.schemoo_sources
+            assert Op.MODEL_READ in sources(actor, execution_id, binding)[1]
+            changed = replace(binding, grant_revision=binding.grant_revision + 1)
+            with TestCase().assertRaises(ConsoleServiceError) as refused:
+                sources(actor, execution_id, changed)
+            assert refused.exception.code == "console_execution_not_found"
     finally:
         api(user, "DELETE", page, status=204)
     return run["plan"]

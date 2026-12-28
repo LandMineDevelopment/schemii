@@ -16,7 +16,7 @@ from fastapi import Response
 from fastapi.params import Param
 from pydantic import ConfigDict, Field, RootModel, create_model
 from schemii.common.ai.reviews import file_target
-from schemii.common.ai.targets import ai_file_grants, check_source, check_target, fingerprint, list_namespaces, use_probe
+from schemii.common.ai.targets import assistant_grants, check_source, check_target, fingerprint, list_namespaces, use_probe
 from schemii.common.api.models import ApiModel
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.connections.store import WriteCancelledError
@@ -111,7 +111,7 @@ def _inventories(services, owner, names):
         with connections.discovery_errors():
             access = services.connections.for_product("schemii")
             visible = access.list(owner)
-            grants = ai_file_grants(services.connections._auth, owner, "schemii", visible)
+            grants = assistant_grants(services.connections._auth, owner, "schemii", visible)
         for profile in visible:
             if "list_connections" not in names and profile.id not in needed:
                 continue

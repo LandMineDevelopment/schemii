@@ -754,7 +754,7 @@ class ConsoleService:
     def schemoo_sources(self, owner_id: str, execution_id: str, binding: TargetBinding):
         """Carry the exact evidence from an authorized Schemoo read into its consuming turn."""
         scope = self._reads.scope(execution_id)
-        if binding.product != "schemoo" or binding.actor_id != owner_id or scope.binding != binding:
+        if binding.product != "schemoo" or binding.actor_id != owner_id or not binding.matches_read(scope.binding, scope.permissions):
             raise ConsoleServiceError(404, "console_execution_not_found", "Console execution was not found")
         if scope.check_sources is not None and not scope.source_entries:
             raise ConsoleServiceError(410, "console_result_replay_required", "Run the query again.")

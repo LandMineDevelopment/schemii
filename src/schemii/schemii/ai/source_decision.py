@@ -12,6 +12,7 @@ from typing import Any
 from schemii.common.ai.authorization import memory_profiles, profile_query, profile_rows
 from schemii.common.ai.targets import assistant_session, fingerprint, needs_working_session
 from schemii.common.api.errors import ApiProblem
+from schemii.common.connections.models import is_file_id
 from schemii.common.connections.operations import (
     TargetBinding,
     TargetChangedError,
@@ -76,7 +77,8 @@ def _check(connections, actor, profile, grants, operations=(), *, expected=None,
     working = needs_working_session("schemii", profile.id)
     also = (*operations, *CATALOG_OPERATIONS) if working else tuple(operations)
     flags = required_grants("schemii", (TargetOperation.AI_READ, *also))
-    grant = next((g for g in grants if all(g.get(flag) is True for flag in flags)), None)
+    grant = (next((g for g in grants if all(g.get(flag) is True for flag in flags)), None)
+             if is_file_id(profile.id) else next(iter(grants), None))
     if working:
         session = assistant_session.get()
         if not session or not grant:
