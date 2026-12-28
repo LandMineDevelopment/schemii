@@ -1,4 +1,4 @@
-"""Application-side discovery for the isolated HTTPS fleet. No production entry point."""
+"""Trusted private ingress discovery for admitted application members."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from time import monotonic
 from uuid import UUID
 
 from fastapi import FastAPI
+from pydantic import BaseModel, ConfigDict, Field
 
 from schemii.common.api.placements import OwnerRequests
 from schemii.common.metadata.member_lease import MemberLease
@@ -32,11 +33,31 @@ def _ipv4(name: str) -> frozenset[str]:
     return frozenset(str(row[4][0]) for row in records)
 
 
-class IngressDirectory:
-    """Only exact live listener addresses on the launcher's private network."""
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_NAME = rf"^{_LABEL}(?:\.{_LABEL})*$"
 
-    def __init__(self, route_id: UUID):
-        self._route = f"schemii-route-{route_id.hex}."
+
+class Discovery(BaseModel):
+    """Names from the trusted operator, never request headers or a peer list."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    owner: str = Field(max_length=253, pattern=_NAME)
+    ingress: str = Field(max_length=253, pattern=_NAME)
+
+    def matches(self, route_id: UUID) -> bool:
+        return (
+            self.owner != self.ingress
+            and self.owner.partition(".")[0].endswith(route_id.hex)
+            and not self.ingress.rpartition(".")[-1].isdigit()
+        )
+
+
+class IngressDirectory:
+    """Only exact, live listener addresses on a dedicated private network."""
+
+    def __init__(self, discovery: Discovery):
+        self._route = discovery.owner + "."
+        self._ingress = discovery.ingress + "."
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ingress-dns")
         self._pending: asyncio.Future[frozenset[str]] | None = None
         self._deadline = 0.0
@@ -46,7 +67,7 @@ class IngressDirectory:
         try:
             owner = _ipv4(self._route)
             local = _ipv4(socket.gethostname())
-            peers = _ipv4("schemii-ingress.")
+            peers = _ipv4(self._ingress)
             # Broad subnet checks alone are never authorization. Reject a
             # missing, conflicting or public answer, including our own alias.
             if len(owner) != 1 or not owner <= local or peers & local:
@@ -87,11 +108,13 @@ class IngressDirectory:
 
 @asynccontextmanager
 async def serve(
-    application: FastAPI, member: MemberLease, *, concurrency: int
+    application: FastAPI,
+    member: MemberLease,
+    *,
+    discovery: Discovery | None,
+    concurrency: int,
 ) -> AsyncIterator[OwnerRequests]:
     """Install after local activation and resource custody, before readiness."""
-    if os.environ.get("SCHEMII_PRIVATE_REHEARSAL") != "1":
-        raise RuntimeError("Requires the isolated fleet launcher")
     services = application.state.services
     permits = services.connections.permits
     auth = application.state.auth
@@ -110,7 +133,15 @@ async def serve(
         or concurrency < 1
     ):
         raise RuntimeError("Expected one admitted API owner and its control allocation")
-    directory = IngressDirectory(member.ref.route_id)
+    if discovery is None:
+        if os.getenv("SCHEMII_PRIVATE_REHEARSAL") != "1":
+            raise RuntimeError("Private DNS defaults require the isolated launcher")
+        discovery = Discovery(
+            owner=f"schemii-route-{member.ref.route_id.hex}", ingress="schemii-ingress"
+        )
+    if not discovery.matches(member.ref.route_id):
+        raise RuntimeError("Route does not belong to this member")
+    directory = IngressDirectory(discovery)
     routes = Routes(member.membership, member)
     contexts = ExitStack()
 

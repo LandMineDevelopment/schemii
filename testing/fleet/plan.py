@@ -60,7 +60,7 @@ def credentials(state):
     )
 
 
-def provision(state, service, budget):
+def provision(state, service, budget, *, single=False):
     # Sent directly to psql over stdin. The local superuser has no TCP password.
     if service == "metadata-postgres":
         db, owner = "schemii", "schemii_metadata_migration"
@@ -68,6 +68,8 @@ def provision(state, service, budget):
             ("metadata_" + lane, "schemii_metadata_" + lane, budget[lane])
             for lane in LANES
         ]
+        if single:
+            logins.append(("metadata_single", "schemii_metadata_single", 16))
     elif service == "demo-postgres":
         db, owner, logins = "analytics", "analyst", [("analyst", "analyst", 32)]
     else:
@@ -184,7 +186,7 @@ def health(*command):
     return {"test": ["CMD", *command], "interval": "2s", "timeout": "3s", "retries": 15}
 
 
-def cluster(state, data, contract, mounts, ports):
+def cluster(state, data, contract, mounts, ports, *, single=False):
     project = f"schemii-rehearsal-{state.name}"
     labels = {LABEL: state.name}
     names = ("database", "app-ingress", "ai-runtime", "loopback")
@@ -217,6 +219,8 @@ def cluster(state, data, contract, mounts, ports):
     # Without the image entrypoint initdb only admits loopback. Restrict the
     # application logins to this fixture database and its own private bridge.
     metadata_roles = ",".join("schemii_metadata_" + lane for lane in LANES)
+    if single:
+        metadata_roles += ",schemii_metadata_single"
     for name, db, roles in (
         ("metadata-postgres", "schemii", metadata_roles),
         ("demo-postgres", "analytics", "analyst"),
@@ -386,14 +390,19 @@ def main():
     action, folder, *args = sys.argv[1:]
     state = Path(folder)
     contract = json.loads((ROOT / "dev/runtime-contract.json").read_text())
-    if action == "roles":
-        provision(state, *args, contract["platforms"]["docker"]["metadata_role_budget"])
+    if action in {"roles", "operator-roles"}:
+        provision(
+            state,
+            *args,
+            contract["platforms"]["docker"]["metadata_role_budget"],
+            single=action == "operator-roles",
+        )
         return
     if action in {"churn", "restored"}:
         routes = json.loads((state / "fleet.json").read_text())["pi"]
         publish_routes(state, routes[1:] if action == "churn" else routes)
         return
-    if action != "create":
+    if action not in {"create", "operator-create"}:
         raise ValueError("Unknown rehearsal step")
     apps, runtimes, ingress = map(int, args[:3])
     ports = available_ports(ingress)
@@ -423,7 +432,9 @@ def main():
     evidence.mkdir()
     os.chown(evidence, -1, GID)
     evidence.chmod(0o3770)
-    config = json.dumps(cluster(state, data, contract, mounts, ports))
+    config = json.dumps(
+        cluster(state, data, contract, mounts, ports, single=action == "operator-create")
+    )
     publish(state / "compose.json", config, 0o400)
 
 

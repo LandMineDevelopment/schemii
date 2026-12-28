@@ -4,14 +4,25 @@ set +x
 umask 077
 cd "$ROOT_DIR"
 [[ $port_option == auto && -n $instance_name && ${#ORIGINAL_ARGUMENTS[@]} == $(($# + 4)) &&
-   ( $# == 4 || ( $# == 5 && $5 == --resize ) ) &&
+   ( $# == 4 || ( $# == 5 && ( $5 == --resize || $5 == --operator ) ) ) &&
    $2 =~ ^[1-9][0-9]*$ && $3 =~ ^[1-9][0-9]*$ && $4 =~ ^[1-9][0-9]*$ ]] ||
-  fail "use --name LABEL --port auto --rehearse APPS RUNTIMES INGRESS [--resize]"
-resize=0
+  fail "use --name LABEL --port auto --rehearse APPS RUNTIMES INGRESS [--resize | --operator]"
+mode=restart
+role_setup=roles
+bootstrap_args=()
+watchdog_seconds=135
 if [[ $# == 5 ]]; then
-  (( $2 >= 3 )) || fail "the resize exercise needs three distinct fleet sizes"
-  resize=1
   source testing/fleet/resize.sh
+  mode=${5#--}
+  if [[ $mode == resize ]]; then
+    (( $2 >= 3 )) || fail "the resize exercise needs three distinct fleet sizes"
+  else
+    (( $2 >= 2 )) || fail "the live operator join needs two distinct app identities"
+    source testing/fleet/profile.sh
+    role_setup=operator-roles
+    bootstrap_args=(single)
+    watchdog_seconds=108
+  fi
 fi
 for variable in ${!SCHEMII_@} ${!COMPOSE_@} ${!DOCKER_@}; do
   [[ $variable == SCHEMII_CI_PYTHON || $variable == SCHEMII_STACK_PROJECT ]] || fail "unset rehearsal override $variable"
@@ -120,8 +131,11 @@ prepare() {
     --mount "type=bind,src=$duckdb_directory,dst=/run/schemii/managed,readonly" \
     "$project-application" python -m schemii.common.duckdb.preflight)
   [[ $binding =~ ^resource_[a-f0-9]{32}:[1-9][0-9]*$ ]] || fail "invalid managed publication"
-  plan create "$@" "$binding"
-  if (( resize )); then resize_plan configure; fi
+  plan "${role_setup%roles}create" "$@" "$binding"
+  case $mode in
+    resize) resize_plan configure ;;
+    operator) operator_plan configure ;;
+  esac
   for kind in snapshots writable; do
     fleet run --rm --no-deps -T "app-$(($1-1))" python -m schemii.common.sqlite.preflight "$kind" >/dev/null
   done
@@ -201,13 +215,17 @@ exercise() {
   mark databases
   fleet up --no-deps --wait --wait-timeout 25 metadata-postgres demo-postgres >&2
   for service in metadata-postgres demo-postgres; do
-    plan roles "$service" | fleet exec -T "$service" psql -qX -h /tmp -v ON_ERROR_STOP=1 >/dev/null 2>&1 ||
+    plan "$role_setup" "$service" | fleet exec -T "$service" psql -qX -h /tmp -v ON_ERROR_STOP=1 >/dev/null 2>&1 ||
       fail "could not provision $service"
   done
-  record bootstrap fleet run --rm --no-deps -T bootstrap python -B /fleet/bootstrap.py
+  record bootstrap fleet run --rm --no-deps -T bootstrap python -B /fleet/bootstrap.py "${bootstrap_args[@]}"
   mark membership
   fleet up --no-deps --wait --wait-timeout 25 "${runtimes[@]}" "${listeners[@]}" >&2
-  if (( resize )); then resize_rehearsal; else restart_rehearsal; fi
+  case $mode in
+    resize) resize_rehearsal ;;
+    operator) operator_rehearsal ;;
+    restart) restart_rehearsal ;;
+  esac
   mark shutdown
   shutdown_members "${apps[@]}"
   shutdown_members "${listeners[@]}" "${runtimes[@]}"
@@ -245,4 +263,4 @@ restart_rehearsal() {
 }
 
 receipt=
-supervise 135 "${@:2:3}"
+supervise "$watchdog_seconds" "${@:2:3}"

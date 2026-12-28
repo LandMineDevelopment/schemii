@@ -31,7 +31,8 @@ def port(origin):
 
 
 class Client:
-    def __init__(self, state, origins):
+    def __init__(self, state, origins, *, placement=True):
+        self.placement = placement
         self.origins = origins
         self.ssl = ssl.create_default_context(cafile=str(state / "localhost.crt"))
         self.cookie = ""
@@ -67,7 +68,11 @@ class Client:
             self.calls += 1
             conn.request(method, API + path, body=payload, headers=headers)
             with conn.getresponse() as response:
-                check(response.status == status, "http_" + str(response.status))
+                check(
+                    response.status
+                    in (status if isinstance(status, tuple) else (status,)),
+                    "http_" + str(response.status),
+                )
                 if path == "/auth/login":
                     jar = SimpleCookie(response.getheader("Set-Cookie"))
                     value = jar["schemii_session"]
@@ -77,7 +82,8 @@ class Client:
                     )
                     self.cookie = value.OutputString(attrs=[])
                     check(
-                        response.getheader("X-Schemii-Placement") == "1",
+                        response.getheader("X-Schemii-Placement")
+                        == ("1" if self.placement else None),
                         "routing_not_advertised",
                     )
                 yield response

@@ -23,7 +23,13 @@ def replace(path, contents, mode=0o440):
     pending.replace(path)
 
 
+def member_index(name):
+    return -1 if name == "app-single" else int(name[4:])
+
+
 def indexes(data, names):
+    if "single_route" in data and list(names) == ["app-single"]:
+        return [-1]
     allowed = {f"app-{i}": i for i in range(len(data["apps"]))}
     check(
         names and set(names) <= allowed.keys() and len(names) == len(set(names)),
@@ -41,7 +47,9 @@ def upstream(data, active, generation, *, starting=False):
         f"    zone schemii_wave_{generation} {max(64, 8 * len(active))}k;",
     ]
     for i in active:
-        route = UUID(data["apps"][i]["route_id"]).hex
+        route = UUID(
+            data["single_route"] if i == -1 else data["apps"][i]["route_id"]
+        ).hex
         suffix = " resolve" if starting else ""
         lines.append(f"    server schemii-route-{route}:8000{suffix};")
     return "\n".join([*lines, "}", ""])
@@ -113,9 +121,9 @@ def addresses(rows, root, expected, images):
         check(image == images[service], "image_revision")
         check(re.fullmatch(r"[0-9.]+", ip), "no_private_address")
         check(ip + ":8000" not in peers, "duplicate_peer")
-        peers[ip + ":8000"] = int(service[4:])
+        peers[ip + ":8000"] = member_index(service)
     check(
-        sorted(peers.values()) == sorted(int(name[4:]) for name in expected),
+        sorted(peers.values()) == sorted(map(member_index, expected)),
         "missing_peer",
     )
     return peers
@@ -134,13 +142,12 @@ def observation(log, marker):
                 len(matching) == 1 and len(matching[0]) == 4, "ambiguous_roster_trace"
             )
             _, revision, address, status = matching[0]
-            check(status == "200", "unhealthy_roster")
-            return revision, address
+            return revision, address, status
         check(monotonic() < deadline, "missing_roster_trace")
         sleep(0.02)
 
 
-def confirm(root, data, active, generation):
+def confirm(root, data, active, generation, *, paused=False):
     path = root / "backends/active.conf"
     check(path.read_text() == upstream(data, active, generation), "unexpected_roster")
     peers = json.loads((root / "peers.json").read_bytes())
@@ -151,11 +158,14 @@ def confirm(root, data, active, generation):
         while len(selected) < len(active):
             check(monotonic() < deadline, "roster_not_served")
             marker = token_hex(16)
-            response = client.api("GET", "/readiness", listener=i, trace=marker)
-            check(
-                response["ready"] and response["persistence"] == "durable", "not_ready"
+            response = client.api(
+                "GET",
+                "/readiness",
+                listener=i,
+                trace=marker,
+                status=(200, 503) if "single_route" in data else 200,
             )
-            revision, address = observation(
+            revision, address, status = observation(
                 root / "evidence" / f"roster-{i}.log", marker
             )
             if revision != generation:
@@ -163,8 +173,24 @@ def confirm(root, data, active, generation):
                 # acknowledge the new selection, even for a surviving peer.
                 sleep(0.04)
                 continue
+            if paused:
+                check(
+                    status == "503"
+                    and address == "-"
+                    and response == {"maintenance": True},
+                    "gate_not_closed",
+                )
+                break
+            check(
+                status == "200"
+                and response["ready"]
+                and response["persistence"] == "durable",
+                "not_ready",
+            )
             check(peers.get(address) in active, "misrouted_request")
             selected.add(peers[address])
+    if paused:
+        active = []
     replace(root / "evidence/active", json.dumps(active))
     emit(active=len(active), listeners=len(client.origins), checks=client.calls)
 
@@ -184,7 +210,10 @@ def main(action, directory, *args):
     elif action == "peers":
         baseline, wave, *names = args
         indexes(data, names)
-        check(baseline != wave, "identical_images")
+        check(
+            (not wave if "single_route" in data else baseline != wave),
+            "identical_images",
+        )
         images = {
             name: wave
             if spec["services"][name]["image"].endswith("-wave")
@@ -194,14 +223,25 @@ def main(action, directory, *args):
         peers = addresses(sys.stdin, root, names, images)
         replace(root / "peers.json", json.dumps(peers), 0o400)
         emit(running=len(peers), revisions=len(set(images.values())))
-    elif action in {"publish", "confirm"}:
+    elif action in {"publish", "confirm", "pause", "closed"}:
         generation, *names = args
         check(re.fullmatch(r"[a-f0-9]{32}", generation), "invalid_generation")
         active = indexes(data, names)
-        if action == "publish":
+        paused = action in {"pause", "closed"}
+        check(not paused or "single_route" in data, "operator_only")
+        if action in {"publish", "pause"}:
+            if "single_route" in data:
+                replace(
+                    root / "backends/gate.conf",
+                    """default_type application/json;
+return 503 '{"maintenance":true}';
+"""
+                    if paused
+                    else "",
+                )
             replace(root / "backends/active.conf", upstream(data, active, generation))
         else:
-            confirm(root, data, active, generation)
+            confirm(root, data, active, generation, paused=paused)
     else:
         check(False, "unknown_roster_action")
 

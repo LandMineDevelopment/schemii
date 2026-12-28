@@ -18,16 +18,17 @@ resize_peers() {
 # Precheck every listener before signaling any. No withdraw command may run
 # until each listener has actually answered on the revised public roster.
 select_members() {
-  local generation ingress
+  local generation ingress publish=publish confirm=confirm
+  if [[ $1 == --pause ]]; then publish=pause; confirm=closed; shift; fi
   generation=$(openssl rand -hex 16)
-  resize_plan publish "$generation" "$@"
+  resize_plan "$publish" "$generation" "$@"
   for ingress in "${listeners[@]}"; do
     fleet exec -T "$ingress" nginx -t >&2
   done
   for ingress in "${listeners[@]}"; do
     fleet exec -T "$ingress" nginx -s reload >&2
   done
-  resize_plan confirm "$generation" "$@"
+  resize_plan "$confirm" "$generation" "$@"
 }
 
 resize_proof() {
