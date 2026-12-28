@@ -19,9 +19,11 @@ def profile_query(actor, product, enabled):
     return f"""
         WITH managed AS ({sql})
         SELECT DISTINCT ON (p.id) to_jsonb(p) AS profile,
-               ARRAY(SELECT to_jsonb(c) FROM managed c
-                     WHERE c.owner_id = p.owner_id AND c.connection_id = p.id
-                       AND c.allow_ai) AS grants
+               CASE WHEN p.owner_id = %s THEN
+                   ARRAY[jsonb_build_object('grant_revision', metadata.grant_revision(p.owner_id, NULL))]
+               ELSE ARRAY(SELECT to_jsonb(c) FROM managed c
+                          WHERE c.owner_id = p.owner_id AND c.connection_id = p.id
+                            AND (p.id ~ '^pg_' OR c.allow_ai)) END AS grants
         FROM metadata.postgres_connections p
         JOIN requested w ON w.id = p.id
         WHERE (p.owner_id = %s AND (NOT %s OR EXISTS (
@@ -34,7 +36,7 @@ def profile_query(actor, product, enabled):
               AND (p.id ~ '^pg_' OR c.allow_ai)
         ))
         ORDER BY p.id, (p.owner_id = %s) DESC
-    """, (*parameters, actor, enabled, f"{product}:access", enabled, actor)
+    """, (*parameters, actor, actor, enabled, f"{product}:access", enabled, actor)
 
 
 def profile_rows(rows):

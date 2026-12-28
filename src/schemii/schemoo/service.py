@@ -44,7 +44,7 @@ class AssistantModelAccess:
 
     def get(self, actor, connection_id):
         profile = self._access.get(actor, connection_id)
-        self.binding.require_current(self._access.saved_binding(actor, profile))
+        self.binding.reference.require_current(self._access.saved_binding(actor, profile))
         self._access.check_operation(actor, connection_id, TargetOperation.AI_READ,
                                      also=self._required, expected=self.binding)
         return profile
@@ -55,7 +55,7 @@ class AssistantModelAccess:
     def check_permissions(self, actor, connection_id, operation, *, expected=None, also=(),
                           expected_permissions=None):
         if expected is not None:
-            self.binding.require_current(expected)
+            expected.require_current(self.binding)
         evidence = self._access.check_permissions(
             actor, connection_id, operation, also=(*self._required, *also),
             expected=self.binding, expected_permissions=expected_permissions,
@@ -68,7 +68,7 @@ class AssistantModelAccess:
     def use_operation(self, actor, connection_id, operation, *, expected=None, check_access=None,
                       deadline=None, cancel=None, also=(), expected_permissions=None):
         if expected is not None:
-            self.binding.require_current(expected)
+            expected.require_current(self.binding)
 
         def check():
             if self.check_sources is not None:

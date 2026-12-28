@@ -3,7 +3,7 @@
 from contextlib import nullcontext
 
 from schemii.common.ai.authorization import memory_profiles, profile_query, profile_rows
-from schemii.common.ai.targets import ai_file_grants
+from schemii.common.ai.targets import assistant_grants
 from schemii.schemoo.models import ModelSummary
 from schemii.schemoo.store import PostgresModelRepository
 
@@ -48,7 +48,7 @@ def delivery_inventory(services, owner, keys, *, models=True, cursor=None):
     if keys is None:
         library = services.models.list(owner) if models else ()
         visible = services.connections.for_product("schemoo").list(owner)
-        grants = ai_file_grants(services.connections._auth, owner, "schemoo", visible)
+        grants = assistant_grants(services.connections._auth, owner, "schemoo", visible)
         return library, ((p, grants.get(p.id)) for p in visible)
 
     library, visible = _decision(services, owner, keys, cursor)

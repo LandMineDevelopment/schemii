@@ -239,8 +239,7 @@ class ProductConnectionAccess:
         ):
             raise TargetChangedError()
         binding = TargetBinding(actor, self.product, provider.identity_for(profile))
-        if expected is not None:
-            expected.require_current(binding)
+        binding = binding.for_operation(operations[0], permissions.grant_revision, expected)
         if observe is not None:
             permissions = observe(permissions)
         if expected_permissions is not None and expected_permissions != permissions:

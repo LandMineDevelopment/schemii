@@ -256,9 +256,8 @@ class ConnectionService:
             ):
                 raise ConnectionNotFoundError("Connection was not found")
         binding = TargetBinding(actor_id, product, provider.identity_for(profile))
-        if expected is not None:
-            expected.require_current(binding)
-        return binding
+        revision = grant.get("grant_revision", 0) if grant else 0
+        return binding.for_operation(operation, revision, expected)
 
     def use_checked_operation(
         self, check: Callable[[], TargetBinding | tuple[TargetBinding, TargetPermissions]],

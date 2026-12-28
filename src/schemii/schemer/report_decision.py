@@ -107,7 +107,9 @@ _INVENTORY = (
     FROM roles r
     ), resources AS (
         SELECT d.id, d.revision, m.id AS model_id, m.revision AS model_revision,
-               m.database, to_jsonb(p) AS profile, to_jsonb(source) AS source
+               m.database, to_jsonb(p) AS profile, to_jsonb(source) AS source,
+               metadata.grant_revision(%(actor)s, CASE WHEN p.owner_id = %(pool)s THEN p.id END,
+                   CASE WHEN d.id = ANY(%(dashboards)s::text[]) THEN d.id END) AS grant_revision
         FROM unnest(%(ids)s::text[], %(owners)s::text[], %(profile_owners)s::text[],
                     %(profile_ids)s::text[]) w(id, owner_id, profile_owner, profile_id)
         JOIN schemer.dashboards d ON d.id = w.id AND d.owner_id = w.owner_id
@@ -222,7 +224,7 @@ def inventory_decision(services, auth, actor, token, owned, shared, *, cursor=No
     allowed = (_dashboard_grants(actor, owned, shared, roles, listing)
                if enabled else dict.fromkeys(owned))
     return set(allowed), {
-        r["id"]: dict(r, source_grant=allowed[r["id"]])
+        r["id"]: dict(r, source_grant=dict(allowed[r["id"]] or {}, grant_revision=r.get("grant_revision", 0)))
         for r in resources if r["id"] in allowed
     }
 

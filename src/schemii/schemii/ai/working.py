@@ -90,14 +90,15 @@ def _review(
 
     def check_session():
         _check_stop()
-        if rights.revoked or not login.connection_access(
+        current = login.connection_access(
             auth,
             actor,
             source.connection_id,
             binding.product,
             role_id=rights.role_id,
             required=required,
-        ):
+        )
+        if rights.revoked or not current or current.get("grant_revision", 0) != rights.grant_revision:
             raise WorkingError("working_denied")
 
     workspaces = SnapshotWorkspaceService(
@@ -116,7 +117,7 @@ def _review(
         review = changes.load(UUID(ref.review_id))
         if (
             review.operation is not Op.MIGRATION_APPLY
-            or review.binding != binding
+            or review.binding != binding.reference
             or review.role_id != rights.role_id
             or review.digest != ref.digest
             or review.workspace_id != ref.workspace_id
@@ -126,7 +127,7 @@ def _review(
         if not historical:
             saved = workspaces.store.get_snapshot_summary(actor, ref.workspace_id)
             if (
-                saved.binding != binding
+                saved.binding != binding.reference
                 or saved.revision != ref.revision
                 or saved.fingerprint != review.source_fingerprint
             ):

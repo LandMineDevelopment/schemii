@@ -124,6 +124,8 @@ class _ReportTarget:
             raise ApiProblem(403, "report_access_revoked", "Your report access changed. Reload the report.")
 
     def _bind(self, profile, grant, operation, expected=None):
+        if self.permissions is None:
+            raise _forbidden()
         if operation not in (self.operation, TargetOperation.INSPECT_CATALOG,
                              TargetOperation.INSPECT_READABLE, TargetOperation.AI_READ):
             raise _forbidden()
@@ -134,14 +136,13 @@ class _ReportTarget:
             binding = self.services.connections.check_profile_operation(
                 self.actor, self.product, profile, TargetOperation.REPORT_READ,
                 grant=grant, report_only=self.report_only, also=tuple(required), expected=self.binding)
-            if expected is not None:
-                expected.require_current(binding)
+            binding = binding.for_operation(operation, self.permissions.grant_revision, expected)
             if self.check_contributors is not None:
                 self.check_contributors()
         except TargetChangedError as error:
             raise _changed() from error
         if self.binding is None:
-            self.binding = binding
+            self.binding = binding.reference
             self.connection_owner_id = binding.identity.owner_id
             registration = self.services.connections.backends.saved_registration(profile)
             self.supports_export = TargetOperation.REPORT_EXPORT in registration.operations
@@ -181,7 +182,7 @@ class ReportAccess(_ReportTarget):
         if export and not self.grant["can_export"]:
             raise _forbidden()
         self.binding = None
-        self.source = self._compare_source(profile, source, grant, self.operation)
+        self.source, _ = self._compare_source(profile, source, grant, self.operation)
         self._model = None
 
     def _compare_source(self, profile, source, row, operation, expected=None):
@@ -194,7 +195,7 @@ class ReportAccess(_ReportTarget):
             raise _forbidden()
         self._check_grant(self._observe, profile, grant, row.get("grant_revision", 0))
         binding = self._bind(profile, grant, operation, expected)
-        return _match_source(self.services.connections, source, binding)
+        return _match_source(self.services.connections, source, binding), binding
 
     def check(self):
         self.check_operation(self.actor, self.profile.id, self.operation)
@@ -216,14 +217,15 @@ class ReportAccess(_ReportTarget):
             source = self.services.connections.get(self.source.owner_id, self.source.profile_id)
         if dashboard_revision != self.dashboard.revision:
             raise ApiProblem(409, "dashboard_revision_conflict", "The dashboard changed. Reload the report.")
-        if self._compare_source(profile, source, row, operation, expected) != self.source:
+        identity, binding = self._compare_source(profile, source, row, operation, expected)
+        if identity != self.source:
             raise _changed()
         self._require_permissions(expected_permissions)
         # A shared viewer can lose fields or rows when the author edits the
         # rules, even while the role, dashboard and source stay unchanged.
         if not self.auth.store.factory or (self._model is not None and row["model_revision"] != self._model.revision):
             self.current_model()
-        return self.binding
+        return binding
 
     def current_model(self):
         current = self.services.models.get(self.grant["owner_id"], self.model_id)

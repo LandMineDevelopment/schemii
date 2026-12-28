@@ -21,6 +21,7 @@ def setup(state, private, managed):
     from schemii.schemii.console.repository import InMemoryConsoleRepository
     from schemii.schemii.console.service import ConsoleService
     from schemii.schemii.workspaces.store import InMemoryWorkspaceRepository
+    from schemii.common.ai.targets import check_target
 
     auth = AuthService(
         state.metadata.connection_factory, enabled=True, setup_token=uuid4().hex
@@ -57,10 +58,18 @@ def setup(state, private, managed):
     )
     state.sources = (private, managed)
     state.retained = {}
+    state.answers = {}
+    state.raw = state.connections.for_product("schemii").check_operation(
+        ACTOR, managed, Op.RAW_SESSION
+    )
     for product, op in READS.items():
         access = state.connections.for_product(product)
         for key in state.sources:
             state.retained[product, key] = access.check_permissions(ACTOR, key, op)
+            state.answers[product, key] = check_target(access, ACTOR, key)
+            assert (
+                state.answers[product, key].reference == state.retained[product, key][0]
+            )
     state.page = open_page(state.console, managed)
 
 
@@ -106,7 +115,40 @@ def edit(state, mode):
         assert mode != "rollback"
 
 
+def verify_answers(state, stale):
+    from schemii.common.ai.targets import assistant_grants, check_target, fingerprint
+    from schemii.schemii.ai.source_decision import current_targets
+
+    for product in READS:
+        access = state.connections.for_product(product)
+        visible = access.list(ACTOR)
+        grants = assistant_grants(state.connections._auth, ACTOR, product, visible)
+        for key in state.sources:
+            original = state.answers[product, key]
+            now = check_target(access, ACTOR, key)
+            projected = state.connections.check_profile_operation(
+                ACTOR, product, access.get(ACTOR, key), Op.AI_READ, grant=grants[key]
+            )
+            assert now == projected
+            assert now.reference == original.reference
+            assert (fingerprint(now) != fingerprint(original)) is stale
+            if product == "schemii":
+                assert (
+                    original in current_targets(state.connections, ACTOR, [original])
+                ) is not stale
+                assert now in current_targets(state.connections, ACTOR, [now])
+    try:
+        state.connections.for_product("schemii").check_operation(
+            ACTOR, state.sources[1], Op.RAW_SESSION, expected=state.raw
+        )
+    except ConnectionNotFoundError:
+        assert stale
+    else:
+        assert not stale
+
+
 def check(state, stale):
+    verify_answers(state, stale)
     for (product, key), (binding, prior) in state.retained.items():
         access = state.connections.for_product(product)
         try:

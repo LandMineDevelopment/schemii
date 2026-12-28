@@ -413,7 +413,7 @@ def _resolve(services, owner, model_id, parsed):
         read = services.models.get(owner, selected)
         binding = check_source(access, owner, read)
     operations = action_operations(name, binding)
-    check_target(access, owner, binding.identity.profile_id, *operations, expected=binding)
+    binding = check_target(access, owner, binding.identity.profile_id, *operations, expected=binding)
     return binding, read
 
 
