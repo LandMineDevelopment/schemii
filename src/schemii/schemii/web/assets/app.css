@@ -1,7 +1,7 @@
 .error-panel { display: grid; gap: 8px; min-width: 0; padding: 12px; border: 1px solid #65323a; border-radius: 7px; color: #e0a5aa; background: #25171a; }
 .error-panel strong { color: #f0b2b7; font-size: 10px; }
 .error-panel p { margin: 0; color: #bd8e93; font-size: 12px; line-height: 1.5; }
-.error-panel details { color: #9f767a; font-size: 12px; }
+.error-panel details { font-size: var(--ui-type-helper); }
 .error-panel summary { cursor: pointer; }
 .error-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 8px; margin: 8px 0 0; }
 .error-details dt { color: var(--muted); }

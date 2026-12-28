@@ -3,6 +3,14 @@ import { nodeColumns } from "./model-columns.js";
 
 export const PREVIEW_OUTPUT_LIMIT = 64;
 
+export function previewGraphStatus({ issues, cycles, notice, ready, objects }) {
+  if (issues) return `${issues} source ${issues === 1 ? "change needs" : "changes need"} review`;
+  if (cycles) return `${cycles} ${cycles === 1 ? "connection belongs" : "connections belong"} to cycles · resolve before running`;
+  if (notice) return notice;
+  if (!ready) return "Check Explore for preview requirements";
+  return `${objects} object${objects === 1 ? "" : "s"} · cycle-free model`;
+}
+
 /** Snapshot a table's exposed columns as ordinary outputs, never a SELECT * rule. */
 export function tablePreviewAdditions(draft, catalog, table) {
   const node = draft.nodes.find(item => item.id === table);

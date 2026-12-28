@@ -160,8 +160,8 @@
 .unavailable-copy strong { color: #d9c995; font-size: 12px; line-height: 1.45; }
 .unavailable-copy code { justify-self: start; padding: 3px 6px; border: 1px solid var(--line-strong); border-radius: 4px; color: var(--muted); background: var(--bg); font: 12px var(--font-mono); }
 .confirm-dialog { width: min(430px, calc(100vw - 28px)); }
-.confirm-dialog > .ui-dialog__shell { grid-template-rows: auto auto auto; }
-.confirm-dialog p { margin: 0; padding: 22px 20px; color: #9ba6b3; font-size: 10px; line-height: 1.6; }
+.confirm-dialog > .ui-dialog__shell { grid-template-rows: auto minmax(0, 1fr) auto; }
+.confirm-dialog p { margin: 0; padding: 22px 20px; overflow: auto; overflow-wrap: anywhere; color: var(--text); font-size: var(--ui-type-body); line-height: 1.6; }
 
 .dependency-impact-dialog { width: min(720px, calc(100vw - 24px)); }
 .dependency-impact-dialog > .ui-dialog__shell { max-height: min(760px, calc(100dvh - 24px)); grid-template-rows: auto minmax(0, 1fr) auto; }

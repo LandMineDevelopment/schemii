@@ -1,4 +1,5 @@
 import { element } from "#common/dom.js";
+import { previewGraphStatus } from "./preview-state.js";
 import { validateModel } from "./model-api.js";
 import { repetitionDiagnostics, repetitionNotice, summarySeed } from "./repetition.js";
 
@@ -58,10 +59,10 @@ export function renderValidation(result, options) {
   const count = diagnostics.cycleEdges?.length || 0;
   const changes = (diagnostics.issues || diagnostics.sourceIssues || []).length;
   $("show-explore").classList.toggle("has-warning", !result.plan);
-  $("graph-status").textContent = changes ? `${changes} source change${changes === 1 ? "" : "s"} need${changes === 1 ? "s" : ""} review`
-    : count ? `${count} connections belong to cycles · resolve before running`
-    : result.retry ? "Validation unavailable · Recheck preview in Explore"
-    : !draft.fields.length ? result.message
-    : additions || (result.plan ? `${draft.nodes.length} object${draft.nodes.length === 1 ? "" : "s"} · cycle-free model` : "Check Explore for preview requirements");
+  const notice = result.retry ? "Validation unavailable · Recheck preview in Explore"
+    : !draft.fields.length ? result.message : additions;
+  $("graph-status").textContent = previewGraphStatus({
+    issues: changes, cycles: count, notice, ready: Boolean(result.plan), objects: draft.nodes.length,
+  });
   $("graph-status").classList.toggle("has-cycles", count > 0 || changes > 0);
 }

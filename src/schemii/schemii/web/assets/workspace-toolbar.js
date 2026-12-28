@@ -89,7 +89,16 @@ export function bindToolScrolling(rail, previous, next) {
   previous.addEventListener("click", () => scroll(-1), options);
   next.addEventListener("click", () => scroll(1), options);
   rail.addEventListener("scroll", update, options);
-  const size = new ResizeObserver(update);
+  const size = new ResizeObserver(() => {
+    update();
+    const focused = rail.ownerDocument.activeElement;
+    if (!rail.contains(focused)) return;
+    const bounds = rail.getBoundingClientRect();
+    const tool = focused.getBoundingClientRect();
+    if (tool.left < bounds.left || tool.right > bounds.right) {
+      rail.scrollBy({ left: tool.left - bounds.left - (bounds.width - tool.width) / 2, behavior: "instant" });
+    }
+  });
   size.observe(shell);
   const tools = new MutationObserver(changes => {
     if (changes.some(change => change.attributeName === "data-workspace")) rail.scrollLeft = 0;

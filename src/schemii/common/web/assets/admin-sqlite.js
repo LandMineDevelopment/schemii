@@ -34,7 +34,7 @@ function picker({ saveSQLite, signal }, kind, inventory) {
       title: working ? 'Register SQLite working copy?' : 'Register SQLite snapshot?', message: sqliteLabel(dataset),
       details: working ? 'Each profile has separate permissions. All profiles for this copy share the same data and edits.'
         : 'This saves a read-only profile. No one receives access until you grant it.',
-      confirmLabel: 'Register', busyLabel: 'Registering…',
+      confirmLabel: 'Register', busyLabel: 'Registering…', destructive: false,
     }, async () => {
       const profile = await registerSQLite(kind, dataset, signal);
       return {

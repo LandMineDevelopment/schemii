@@ -33,11 +33,9 @@ const lensLabels = {
 let model;
 let entries = [];
 const entryButtons = new WeakMap();
-let entry;
-let overview;
+let entry, overview;
 let steps = [];
-let selected;
-let sourceTrigger;
+let selected, sourceTrigger;
 
 function action(label, onClick, glyph, className = "ui-button compact") {
   const button = element("button", { className, type: "button", text: label });
@@ -125,7 +123,7 @@ function renderEntries({ refreshGroups = false } = {}) {
   byId("selection-note").hidden = !entry || catalog.groups.some(group => group.entries.includes(entry));
   const count = catalog.visibleCount === entries.length ? entries.length : `${catalog.visibleCount} of ${entries.length}`;
   byId("entry-count").textContent = count;
-  byId("entry-dialog-count").textContent = `${count} entries`;
+  byId("entry-dialog-count").textContent = `${count} ${entries.length === 1 ? "entry" : "entries"}`;
   const list = byId("entry-list");
   if (!catalog.visibleCount) {
     const empty = element("div", { className: "entry-empty" });
@@ -248,7 +246,9 @@ function renderJourney(preserve = false) {
   if (!root && entry.lifecycle === "planned") title.append(element("small", { className: "planned", text: "Planned · 501" }));
   byId("flow-eyebrow").textContent = root ? "Focused internal function" : [entry.groupLabel, entry.featureLabel].filter(Boolean).join(" / ");
   byId("flow-description").replaceChildren(technicalLabel(root ? sourceLocation(root) : entry.path || entry.subtitle));
+  byId("step-label").textContent = flow.nodes.length === 1 ? "Node" : "Nodes";
   byId("step-count").textContent = flow.nodes.length;
+  byId("link-label").textContent = flow.edgeCount === 1 ? "Link" : "Links";
   byId("link-count").textContent = flow.edgeCount;
   byId("sql-count").textContent = flow.sqlCount;
   byId("focus-controls").hidden = !root;
