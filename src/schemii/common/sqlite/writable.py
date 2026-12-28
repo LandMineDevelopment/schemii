@@ -7,7 +7,7 @@ opening one to inspect its schema could recover (and remove) a hot journal.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 import hashlib
@@ -335,6 +335,33 @@ def _live(
         return tuple(verified)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         raise InvalidStorage("working database unavailable") from None
+
+
+def store_inventory(expected_pin: str) -> tuple[tuple[WritableInfo, WorkingFile], ...]:
+    return _live(expected_pin)
+
+
+def handoff_digest(file: WorkingFile, check: Callable[[], None]) -> str:
+    """Only after local exclusion and quiescence. A hot journal needs recovery."""
+    folder = MOUNT / file.resource
+    path = folder / DATABASE
+    _require(not os.path.lexists(folder / JOURNAL))
+    digest = hashlib.sha256()
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        before = os.fstat(source.fileno())
+        _require((before.st_dev, before.st_ino) == (file.device, file.inode))
+        while chunk := source.read(1024 * 1024):
+            check()
+            digest.update(chunk)
+        after = path.lstat()
+        _require(
+            os.path.samestat(before, after)
+            and before.st_size == after.st_size
+            and before.st_mtime_ns == after.st_mtime_ns
+            and before.st_ctime_ns == after.st_ctime_ns
+            and not os.path.lexists(folder / JOURNAL)
+        )
+    return digest.hexdigest()
 
 
 def list_databases(expected_pin: str) -> tuple[WritableInfo, ...]:

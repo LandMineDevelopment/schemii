@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from pydantic import SecretStr
 
     from schemii.common.backends.working import WorkingWrite
+    from schemii.common.metadata.custody import Assignment
 
     from .service import ConnectionMetadataSnapshot, ConnectionService, LockedConnection
 
@@ -348,7 +349,7 @@ class ProductConnectionAccess:
         expected_permissions: TargetPermissions | None = None,
         deadline: float | None = None, cancel: ReadCancellation | None = None,
         check_access: Callable[[], None] | None = None, also: tuple[TargetOperation, ...] = (),
-        require_schema: bool = False,
+        require_schema: bool = False, custody: Assignment | None = None,
     ) -> AbstractContextManager[AuthorizedTarget]:
         """Bind the initiating actor, operation, approvals, profile and session."""
         if expected_password is not None and (expected is None or also or is_file_id(connection_id)):
@@ -370,7 +371,7 @@ class ProductConnectionAccess:
         else:
             check_admission(deadline, cancel)
         return open_operation(
-            self._connections, operation, decide, write_session=write_session, write=write,
+            self._connections, operation, decide, write_session=write_session, write=write, expected_custody=custody,
             expected_password=expected_password,
             check_operation=lambda required, rights: decide(rights, (required,)).binding,
             deadline=deadline, cancel=cancel,

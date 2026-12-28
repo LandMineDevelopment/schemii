@@ -32,7 +32,7 @@ def repository(env):
             backends=backends,
             target_policy=metadata.target_policy,
         )
-        yield SimpleNamespace(metadata=metadata, connections=connections)
+        yield SimpleNamespace(metadata=metadata, connections=connections, env=env)
 
 
 def refuse_serving(state, packages):
@@ -197,7 +197,7 @@ def enroll(state, contract, previous=None):
     state.ledger = Membership(state.metadata.connection_factory, contract)
     ledger = state.ledger
     identity = MemberIdentity(
-        uuid4(), previous.route_id if previous else uuid4(), ("api", "capacity")
+        uuid4(), previous.route_id if previous else uuid4(), ("api", "capacity", "custody")
     )
     if previous:
         denied(ledger.join, identity)
@@ -379,10 +379,15 @@ def exercise(report, stage, deadline):
             ]
             report["grant_owners"] = exercise_grants(owners, members, profile, managed)
         if report["suite"] == "owner-files":
-            with stage("immutable-placement"):
-                from owner_files import exercise_files
+            from owner_custody import exercise_custody
+            from owner_files import exercise_files
+            from owner_permits import provision
 
+            with stage("immutable-placement"):
+                owners.call(initial, provision)
                 report["immutable"] = exercise_files(owners, members)
+            with stage("mutable-custody"):
+                report["custody"] = exercise_custody(owners, members)
             with stage("reap"):
                 stack.close()
                 assert report["workers_reaped"]

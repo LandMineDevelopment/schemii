@@ -99,6 +99,8 @@ class WriteTransaction:
             self.budget.check()
             if not self.db.in_transaction:
                 raise WorkingError("working_uncertain")
+            if self._scope.custody is not None:
+                self._scope.custody.require_live()
             self.db.commit()
             if self.db.in_transaction:
                 raise WorkingError("working_uncertain")
@@ -111,7 +113,9 @@ class WriteTransaction:
         budget.check()
         # Return the metadata connection before opening mode=rw or waiting
         # for BEGIN IMMEDIATE. A missing acknowledgement is not a reservation.
-        nonce = self._write.reserve(scope.binding, scope.operation, self.file)
+        nonce = self._write.reserve(
+            scope.binding, scope.operation, self.file, custody=scope.custody
+        )
         if type(nonce) is not UUID:
             raise WorkingError("working_uncertain")
         self._reserved = True

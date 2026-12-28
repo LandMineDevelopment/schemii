@@ -57,8 +57,11 @@ relevant check and record its result and elapsed time.
   The metadata-capacity stage saturates a three-session ordinary role and
   exercises independent control, readiness, migration and recovery access.
   Run `./start.sh --test-adapters --owners 3 --files` separately for
-  registration and reads with the file mounted on the destination only.
-  Check the immutable stage, both providers and worker cleanup.
+  an `owner-files` receipt. The workers share a container. The caller's
+  registry disables local file access while the destination registers
+  and reads both immutable providers. Verify mutable custody transfer,
+  alias fencing and cleanup there. Use the fleet rehearsal to test
+  separate physical mounts.
   Use the dedicated fixture for this internal rehearsal. Production still
   admits only a single server.
   Require exit zero, one passed `owner-processes` report with the requested

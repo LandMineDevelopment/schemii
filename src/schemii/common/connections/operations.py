@@ -16,6 +16,7 @@ from .policy import ConnectionTargetForbiddenError
 from .store import ConnectionNotFoundError
 
 if TYPE_CHECKING:
+    from schemii.common.metadata.custody import CustodyPin
     from schemii.common.metadata.permits import PermitLedger
     from schemii.common.backends.adapter import DatabaseAdapter
     from schemii.common.backends.budgets import ReadCancellation
@@ -222,6 +223,7 @@ class OperationScope:
     deadline: float | None = None
     cancel: ReadCancellation | None = field(default=None, repr=False)
     permits: PermitLedger | None = field(default=None, repr=False)
+    custody: CustodyPin | None = field(default=None, repr=False)
     write: WorkingWrite | None = field(default=None, repr=False)
     commit_guard: Callable[[], AbstractContextManager[Callable[[], None] | None]] = (
         field(default=nullcontext, repr=False)
@@ -234,6 +236,8 @@ class OperationScope:
             raise TargetChangedError()
         if self.permits is not None:
             self.permits.require_live()
+        if self.custody is not None:
+            self.custody.require_live()
         current = self.check()
         self.binding.require_current(current)
         if self.permits is not None:
