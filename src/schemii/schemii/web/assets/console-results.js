@@ -44,9 +44,11 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
       restore = null;
     }
   }
+  let observer;
   if (results) {
     results.addEventListener("scroll", draw, { passive: true });
-    new ResizeObserver(draw).observe(results);
+    observer = new ResizeObserver(draw);
+    observer.observe(results);
   }
 
   function show(content, tab = null) {
@@ -168,5 +170,12 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     show(card, tab);
     updateProgress(tab);
   }
-  return { render, show, canDownload, updateDownload, updateProgress, draw, forget: tab => cards.delete(tab) };
+  function destroy() {
+    observer?.disconnect();
+    results?.removeEventListener("scroll", draw);
+    results?.replaceChildren();
+    cards.clear();
+    visible = null;
+  }
+  return { render, show, canDownload, updateDownload, updateProgress, draw, forget: tab => cards.delete(tab), destroy };
 }

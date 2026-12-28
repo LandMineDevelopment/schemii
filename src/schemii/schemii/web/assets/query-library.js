@@ -22,7 +22,7 @@ function historyItem(historyRecord) {
 export function createQueryLibrary({
   queryDrawer, queryDrawerToggle, queryDrawerClose, savedQueries, queryHistory, historyCount,
   saveQueryButton, saveDialog, saveForm, saveName,
-}, { api, draft, drafts, workspace, available, getGeneration, locked, showToast, onError }) {
+}, { api, draft, drafts, workspace, available, getGeneration, locked, showToast, onError, signal }) {
   const { activeQuery, openStoredQuery, hydrateStarterQueries } = drafts;
   let workspaceId = null;
   const reads = createLatestRequestController();
@@ -33,7 +33,7 @@ export function createQueryLibrary({
   let libraryBusy = false;
   let saveReview = null;
   const libraryFilter = queryDrawer?.querySelector("#sql-library-filter");
-  libraryFilter?.addEventListener("input", renderQueryDrawer);
+  libraryFilter?.addEventListener("input", renderQueryDrawer, { signal });
 
   function syncWorkspace(nextId) {
     reads.cancel();
@@ -130,6 +130,7 @@ export function createQueryLibrary({
     libraryBusy = true;
     try {
       const deleted = await confirmAction({
+        signal,
         title: "Delete saved query?",
         message: `Delete “${item.name}” from Saved queries?`,
         details: "This cannot be undone. Open tabs and recent history will stay unchanged.",
@@ -187,7 +188,7 @@ export function createQueryLibrary({
     saveName.removeAttribute("aria-invalid");
     saveNameError.textContent = "";
   }
-  saveName?.addEventListener("input", clearNameError);
+  saveName?.addEventListener("input", clearNameError, { signal });
 
   function openSaveDialog() {
     const query = activeQuery();
@@ -234,18 +235,26 @@ export function createQueryLibrary({
     }
   }
 
-  queryDrawerToggle?.addEventListener("click", () => toggleQueryDrawer());
+  queryDrawerToggle?.addEventListener("click", () => toggleQueryDrawer(), { signal });
   function dismissDrawer() {
     toggleQueryDrawer(false);
     queryDrawerToggle.focus();
   }
-  queryDrawerClose?.addEventListener("click", dismissDrawer);
+  queryDrawerClose?.addEventListener("click", dismissDrawer, { signal });
   queryDrawer?.addEventListener("keydown", event => {
     if (event.key === "Escape") { event.preventDefault(); dismissDrawer(); }
-  });
-  saveQueryButton?.addEventListener("click", openSaveDialog);
-  saveDialog?.addEventListener("close", () => { if (!saveDialog.open) saveReview = null; });
-  saveForm?.addEventListener("submit", event => void saveCurrentQuery(event));
+  }, { signal });
+  saveQueryButton?.addEventListener("click", openSaveDialog, { signal });
+  saveDialog?.addEventListener("close", () => { if (!saveDialog.open) saveReview = null; }, { signal });
+  saveForm?.addEventListener("submit", event => void saveCurrentQuery(event), { signal });
+
+  signal.addEventListener("abort", () => {
+    reads.cancel();
+    dismissSaveReview();
+    toggleQueryDrawer(false);
+    savedQueries?.replaceChildren();
+    queryHistory?.replaceChildren();
+  }, { once: true });
 
   return {
     syncWorkspace,

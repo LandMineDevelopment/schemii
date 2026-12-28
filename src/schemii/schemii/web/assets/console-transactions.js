@@ -50,10 +50,14 @@ export function createTransactionBar({ transactionBar, transactionStatus, commit
       : transaction?.transactionStatus === "unknown" ? "Unknown" : "Idle";
     transactionStatus.title = `${transactionStatus.textContent}${transaction?.idleTimeoutSeconds ? ` · Idle sessions close after ${transaction.idleTimeoutSeconds / 60} minutes; uncommitted changes roll back.` : ""}`;
   }
-  return { render, selectedCommitMode };
+  function destroy() {
+    beginButton.remove();
+    commitChoice.remove();
+  }
+  return { render, selectedCommitMode, destroy };
 }
 
-export function createTransactionControl({ api, workspace, sessionId, onChange }) {
+export function createTransactionControl({ api, workspace, sessionId, onChange, getSignal }) {
   const button = createIconButton({ icon: "transactions", label: "Open transactions", className: "compact" });
   const badge = element("span", { className: "sql-transaction-count", hidden: true, attrs: { "aria-hidden": "true" } });
   button.append(badge);
@@ -70,7 +74,7 @@ export function createTransactionControl({ api, workspace, sessionId, onChange }
     const pending = ++request, id = workspace()?.id;
     if (!id || !api.listRawSessions) return display(0);
     try {
-      const result = await api.listRawSessions(id);
+      const result = await api.listRawSessions(id, { signal: getSignal() });
       if (request === pending && workspace()?.id === id) display(result.sessions.filter(isOpen).length);
     } catch {
       if (request === pending && workspace()?.id === id) display(null);
@@ -80,7 +84,7 @@ export function createTransactionControl({ api, workspace, sessionId, onChange }
     const id = workspace()?.id;
     if (!id) return;
     return openConsoleTransactions({
-      workspaceId: id, currentSessionId: sessionId(), onChange,
+      workspaceId: id, currentSessionId: sessionId(), onChange, signal: getSignal(),
       onCount(count) {
         if (workspace()?.id !== id) return;
         ++request;
@@ -103,7 +107,7 @@ const eligible = (session, action) => session.status === "open" &&
   (session.transactionStatus === "intrans" || (session.transactionStatus === "inerror" && action === "ROLLBACK"));
 
 /** Transaction controls act on a reviewed session revision, never on row guesses. */
-export function openConsoleTransactions({ workspaceId, currentSessionId, onChange = () => {}, onCount = () => {} }) {
+export function openConsoleTransactions({ workspaceId, currentSessionId, onChange = () => {}, onCount = () => {}, signal }) {
   const base = `/api/v1/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions`;
   const previousFocus = document.activeElement;
   const dialog = element("dialog", { className: "ui-dialog console-transactions-dialog", attrs: { "aria-label": "Open transactions" } });
@@ -136,13 +140,14 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
     if (disposed || busy || !selected.length || !selected.every(item => sessions.includes(item) && eligible(item, action))) return;
     busy = true; clearTimeout(timer); controls();
     try {
-      await confirmAction({ title: selected.length > 1 ? `${action === "COMMIT" ? "Commit" : "Roll back"} all transactions?` : `${action === "COMMIT" ? "Commit" : "Roll back"} transaction?`,
+      await confirmAction({ signal, title: selected.length > 1 ? `${action === "COMMIT" ? "Commit" : "Roll back"} all transactions?` : `${action === "COMMIT" ? "Commit" : "Roll back"} transaction?`,
         message: `${action === "COMMIT" ? "Commit" : "Discard"} the uncommitted changes in ${selected.length} transaction${selected.length === 1 ? "" : "s"}?`,
         details: selected.length > 1 ? "Each transaction is handled separately. If one fails or changes while you review it, the others may already be finished; review the outcome below." : "This applies to the entire transaction, including statements run from another tab. A changed transaction requires a fresh review.",
         confirmLabel: action === "COMMIT" ? "Commit" : "Roll back", busyLabel: "Working…",
         onConfirm: async () => {
           const failures = [];
           for (const session of selected) {
+            if (disposed || signal?.aborted) return;
             try {
               const receipt = await requestJson(`${base}/${session.id}/executions`, { method: "POST", body: { sql: action, commitMode: "manual", expectedRevision: session.revision } });
               let execution = receipt;
@@ -150,11 +155,13 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
               while (["reserved", "running"].includes(execution.status)) {
                 if (Date.now() > deadline) throw new Error("Still running. Refresh to check the outcome; do not submit it again.");
                 await new Promise(resolve => setTimeout(resolve, 250));
+                if (disposed || signal?.aborted) return;
                 execution = await requestJson(`${base}/${session.id}/executions/${receipt.id}`);
               }
               if (execution.status !== "succeeded") throw new Error(execution.errorMessage || execution.status);
             } catch (failure) { failures.push(`Session ${session.backendPid ?? session.id}: ${failure.message}`); }
           }
+          if (disposed || signal?.aborted) return;
           await onChange();
           error.textContent = failures.join("\n");
         } });
@@ -164,8 +171,7 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
       renderKey = null;
       list.replaceChildren();
       controls();
-      refresh.focus();
-      await load();
+      if (!disposed && !signal?.aborted) { refresh.focus(); await load(); }
     }
   }
   function render(key) {
@@ -211,7 +217,7 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
     if (disposed || busy) return;
     const generation = ++requestGeneration;
     try {
-      const result = await requestJson(base);
+      const result = await requestJson(base, { signal });
       if (disposed || busy || generation !== requestGeneration) return;
       connectionError.textContent = "";
       const next = result.sessions.filter(isOpen);
@@ -235,8 +241,16 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
   rollbackAll.onclick = () => void runAction("ROLLBACK", [...sessions]);
   refresh.onclick = load;
   close.onclick = () => dialog.close();
+  signal?.addEventListener("abort", close.onclick, { once: true });
   dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
-  dialog.addEventListener("close", () => { disposed = true; clearTimeout(timer); dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); resolveClosed(); }, { once: true });
+  dialog.addEventListener("close", () => {
+    signal?.removeEventListener("abort", close.onclick);
+    disposed = true;
+    clearTimeout(timer);
+    dialog.remove();
+    if (previousFocus?.isConnected && !signal?.aborted) previousFocus.focus();
+    resolveClosed();
+  }, { once: true });
   controls();
   document.body.append(dialog); dialog.showModal(); refresh.focus(); void load();
   return closed;

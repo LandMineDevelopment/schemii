@@ -4,7 +4,7 @@ import { confirmAction } from "#common/confirmation.js";
 import { formatElapsed } from "#common/elapsed-time.js";
 
 /** Explicit batches, never guessed transaction boundaries in a pasted script. */
-export function openBulkJobs({ workspace, consoleId, initialSql = "" }) {
+export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) {
   const base = `/api/v1/schemii/workspaces/${encodeURIComponent(workspace.id)}/console/bulk-jobs`;
   const previousFocus = document.activeElement;
   const dialog = element("dialog", { className: "ui-dialog bulk-jobs-dialog", attrs: { "aria-label": "Bulk jobs" } });
@@ -77,9 +77,10 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "" }) {
             ]);
             resumeSettings = { expectedSettingsRevision: settings.revision, expectedWorkspaceRevision: currentWorkspace.revision };
           }
+          if (disposed || signal?.aborted) return;
           const perform = () => requestJson(`${base}/${job.id}/${path}`, { method: "POST", body: { expectedRevision: job.revision, ...extra, ...resumeSettings } });
-          if (path === "resume") await confirmAction({ title: "Resume remaining batches?", message: `${job.completedBatches} committed batches will be skipped. Resume the remaining batches using your current console settings?`, details: "The server verifies that this is still the original database target. Each remaining batch commits independently.", confirmLabel: "Resume remaining batches", busyLabel: "Resuming…", onConfirm: perform });
-          else if (confirmation) await confirmAction({ title: label, message: confirmation, details: "Verify the target database before confirming an uncertain outcome. An incorrect answer can duplicate writes or skip needed work.", confirmLabel: label, busyLabel: "Saving…", onConfirm: perform });
+          if (path === "resume") await confirmAction({ signal, title: "Resume remaining batches?", message: `${job.completedBatches} committed batches will be skipped. Resume the remaining batches using your current console settings?`, details: "The server verifies that this is still the original database target. Each remaining batch commits independently.", confirmLabel: "Resume remaining batches", busyLabel: "Resuming…", onConfirm: perform });
+          else if (confirmation) await confirmAction({ signal, title: label, message: confirmation, details: "Verify the target database before confirming an uncertain outcome. An incorrect answer can duplicate writes or skip needed work.", confirmLabel: label, busyLabel: "Saving…", onConfirm: perform });
           else await perform();
         } catch (failure) { error.textContent = failure.message; }
         finally { pending = false; renderedRevision = null; await load(); }
@@ -98,7 +99,7 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "" }) {
         if (pending) return;
         pending = true;
         try {
-          await confirmAction({ title: "Delete job record?", message: `Delete “${job.name}” and its saved checkpoints?`, details: "Committed database changes remain. You will no longer be able to resume this job.", confirmLabel: "Delete job record",
+          await confirmAction({ signal, title: "Delete job record?", message: `Delete “${job.name}” and its saved checkpoints?`, details: "Committed database changes remain. You will no longer be able to resume this job.", confirmLabel: "Delete job record",
             onConfirm: () => requestJson(`${base}/${job.id}?expectedRevision=${job.revision}`, { method: "DELETE" }) });
         } finally { pending = false; renderedRevision = null; await load(); }
       };
@@ -110,14 +111,14 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "" }) {
     if (disposed) return;
     const ticket = ++loadGeneration;
     try {
-      const response = await requestJson(base);
+      const response = await requestJson(base, { signal });
       if (disposed || ticket !== loadGeneration) return;
       jobs = response.jobs;
       if (!jobs.some(item => item.id === selected)) selected = jobs[0]?.id || null;
       const summary = jobs.find(item => item.id === selected);
       if (summary) {
         if (selectedDocument?.id !== selected || selectedDocument.revision !== summary.revision) {
-          const document = await requestJson(`${base}/${selected}`);
+          const document = await requestJson(`${base}/${selected}`, { signal });
           if (disposed || ticket !== loadGeneration) return;
           selectedDocument = document;
         }
@@ -137,16 +138,25 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "" }) {
     if (!name.value.trim() || !sqlBatches.length || sqlBatches.some(batch => !batch.sql)) { error.textContent = "Enter a job name and SQL for every batch."; return; }
     pending = true; start.disabled = true; error.textContent = "";
     try {
-      await confirmAction({ title: "Start bulk job?", message: `Run ${sqlBatches.length} batches against ${workspace.database}.${workspace.namespace}?`,
+      await confirmAction({ signal, title: "Start bulk job?", message: `Run ${sqlBatches.length} batches against ${workspace.database}.${workspace.namespace}?`,
         details: "Each batch commits independently. Stopping the job does not undo earlier committed batches.", confirmLabel: "Start bulk job", busyLabel: "Starting…",
         onConfirm: async () => {
-          const settings = await requestJson("/api/v1/schemii/console/settings");
+          const settings = await requestJson("/api/v1/schemii/console/settings", { signal });
+          if (disposed || signal?.aborted) return;
           const job = await requestJson(base, { method: "POST", body: { consoleId, expectedWorkspaceRevision: workspace.revision, expectedSettingsRevision: settings.revision, name: name.value.trim(), batches: sqlBatches } });
           selected = job.id; editor.open = false;
         } });
     } finally { pending = false; start.disabled = false; await load(); }
   };
   close.onclick = () => dialog.close();
-  dialog.addEventListener("close", () => { disposed = true; clearTimeout(polling); clearInterval(ticking); dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); }, { once: true });
+  signal?.addEventListener("abort", close.onclick, { once: true });
+  dialog.addEventListener("close", () => {
+    signal?.removeEventListener("abort", close.onclick);
+    disposed = true;
+    clearTimeout(polling);
+    clearInterval(ticking);
+    dialog.remove();
+    if (previousFocus?.isConnected && !signal?.aborted) previousFocus.focus();
+  }, { once: true });
   addBatch(initialSql); document.body.append(dialog); dialog.showModal(); void load();
 }
