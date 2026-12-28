@@ -17,7 +17,7 @@ export function createHandler({ secret, member, service = createLoginService(), 
   const expected = digest(`Bearer ${secret.trim()}`);
   const models = member && supportedModels().models.map(({ providerId, id }) => [providerId, id]);
   return async (request, response) => {
-    let release;
+    let claim;
     const send = (status, body) => {
       response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       response.end(JSON.stringify(body));
@@ -35,11 +35,17 @@ export function createHandler({ secret, member, service = createLoginService(), 
         return send(409, { error: 'runtime_changed' });
       }
       if (request.method === 'GET' && request.url === '/models') {
-        if (member && !member.admit('/models')) throw new LoginError('busy');
+        if (member?.draining) throw new LoginError('busy');
         return send(200, supportedModels());
       }
       const route = { '/logins': 'start', '/logins/status': 'status', '/logins/cancel': 'cancel' };
       const turnRoutes = ['/turns', '/turns/cancel', '/credentials/remove', '/models/refresh'];
+      if (member) {
+        if (['/turns/cancel', '/credentials/remove', '/logins/cancel'].includes(request.url)) {
+          throw new LoginError('not_found');
+        }
+        turnRoutes.push('/claims', '/claims/stop');
+      }
       if (request.method !== 'POST' || (!Object.hasOwn(route, request.url) && !turnRoutes.includes(request.url))) throw new LoginError('not_found');
       if (request.headers['content-type']?.split(';')[0].trim() !== 'application/json') throw new LoginError('invalid_request');
       const chunks = [];
@@ -54,21 +60,34 @@ export function createHandler({ secret, member, service = createLoginService(), 
       try { input = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
       catch { throw new LoginError('invalid_request'); }
       if (!input || Array.isArray(input) || typeof input !== 'object') throw new LoginError('invalid_request');
-      if (member) {
-        release = member.admit(request.url, service.capacity);
-        if (!release) throw new LoginError('busy');
+      if (request.url === '/claims') {
+        const slot = member.claim(input, service.capacity);
+        if (!slot) throw new LoginError('busy');
+        return send(200, slot);
+      }
+      if (request.url === '/claims/stop') {
+        const result = member.stop(input, service);
+        if (!result) throw new LoginError('not_found');
+        return send(200, result);
+      }
+      if (member && ['/turns', '/models/refresh', '/logins'].includes(request.url)) {
+        claim = member.start(request.url, input);
+        if (!claim) return send(409, { error: 'claim_missing' });
+        const { operationId } = input;
+        delete input.operationId;
+        if (request.url === '/logins') return send(200, service.start(input, operationId));
       }
       if (request.url === '/turns/cancel') return send(200, turns.cancel(input));
       if (request.url === '/credentials/remove') return send(200, turns.remove(input));
       if (request.url === '/models/refresh') {
-        const controller = new AbortController();
+        const controller = claim?.controller ?? new AbortController();
         const disconnected = () => controller.abort();
         response.on('close', disconnected);
         try { return send(200, await turns.refreshModels(input, { signal: controller.signal })); }
         finally { response.off('close', disconnected); }
       }
       if (request.url === '/turns') {
-        const controller = new AbortController();
+        const controller = claim?.controller ?? new AbortController();
         const disconnected = () => controller.abort();
         response.on('close', disconnected);
         response.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store',
@@ -138,7 +157,7 @@ export function createHandler({ secret, member, service = createLoginService(), 
     } catch (error) {
       const code = (error instanceof LoginError || error instanceof TurnError) && Object.hasOwn(statuses, error.code) ? error.code : 'internal_error';
       if (!response.headersSent && !response.destroyed) send(statuses[code], { error: code });
-    } finally { release?.(); }
+    } finally { claim?.release(); }
   };
 }
 

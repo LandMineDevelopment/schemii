@@ -49,7 +49,7 @@ class PiPoolTests(unittest.TestCase):
         self.routes = {str(uuid4()): f"https://pi-{i}.internal" for i in range(3)}
         self.offers = [
             dict(
-                protocol=1,
+                protocol=2,
                 routeId=route,
                 bootId=str(uuid4()),
                 draining=False,
@@ -100,9 +100,12 @@ class PiPoolTests(unittest.TestCase):
             with self.assertRaises(ApiProblem):
                 self.pool.select("turn", "openai-codex", f"model-{i}")
             self.requests.clear()
-            self.pool.resolve(ref).call("/turns/cancel", {"attempt": i})
+            self.pool.resolve(ref).call(
+                "/claims/stop",
+                {"operation": "turn", "owner": "one", "id": str(uuid4())},
+            )
             self.assertEqual(
-                [r.selector for r in self.requests], ["/runtime", "/turns/cancel"]
+                [r.selector for r in self.requests], ["/runtime", "/claims/stop"]
             )
             self.assertEqual(self.requests[-1].get_header("X-schemii-pi"), ref.identity)
             offer["bootId"] = str(uuid4())
@@ -121,7 +124,7 @@ class PiPoolTests(unittest.TestCase):
 
     def test_capacity_protocol_and_compatibility(self):
         first, second, third = self.offers
-        first["protocol"] = 2
+        first["protocol"] = 1
         second["available"]["work"] = 0
         third["available"]["login"] = 0
         self.assertEqual(

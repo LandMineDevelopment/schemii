@@ -15,6 +15,7 @@ from schemii.common.ai.credential_lifecycle import router as activity_router
 from schemii.common.ai.model_catalog import ZenModelCatalog
 from schemii.common.ai.pi import PiRuntime
 from schemii.common.ai.prototype import PiClient
+from schemii.common.ai.pi_bindings import PiBindings
 from schemii.common.ai.prototype import router as pi_router
 from schemii.common.ai.routes import (
     admin_router as ai_provider_admin_router,
@@ -219,7 +220,14 @@ def _bind(
         permits=active_services.connections.permits
     )
     application.state.services = active_services
-    application.state.pi_client = PiClient.from_env()
+    pool = getattr(active_services, "pi_pool", None)
+    if getattr(active_services.metadata, "member", None) is not None:
+        repository = active_services.ai_repository
+        if pool is None or repository is None:
+            raise RuntimeError("A fleet member requires durable AI bindings")
+        application.state.pi_client = PiBindings(pool, repository.turns)
+    else:
+        application.state.pi_client = PiClient.from_env()
     application.state.ai_model_catalog = (
         ZenModelCatalog(
             refresh_seconds=active_services.admin_config.ai.catalog_refresh_seconds,

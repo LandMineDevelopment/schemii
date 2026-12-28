@@ -15,7 +15,7 @@ from uuid import UUID
 
 from schemii.common.api.errors import ApiProblem
 
-PROTOCOL = 1
+PROTOCOL = 2
 
 
 @dataclass(frozen=True)
@@ -170,6 +170,7 @@ def _compatible(offer, operation, provider_id, model_id):
     if operation == "models" and isinstance(offer["models"], list):
         return provider_id is None or any(
             isinstance(row, list) and len(row) == 2 and row[0] == provider_id
+            and (model_id is None or row[1] == model_id)
             for row in offer["models"]
         )
     return False

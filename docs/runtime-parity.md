@@ -208,13 +208,14 @@ It includes the metadata dump, identity, key probe and original secrets.
 ## Private Pi membership rehearsal
 
 The default stack keeps one authenticated sidecar and the current startup
-dependency. Pool selection is reserved for isolated verification until each
-app operation persists its runtime binding. The private listener has no
+dependency. Pool selection is enabled only in the isolated rehearsal. Each provider
+operation records both boot identities and its operation ID before dispatch. The private listener has no
 published port, metadata credentials or access to the public ingress.
 
 - Give each listener a distinct canonical UUID in `SCHEMII_PI_ROUTE_ID`.
   Set `SCHEMII_PI_CAPACITY` to 1–1000 simultaneous turns and model refreshes
-  combined (default 4). Sign-ins retain their own admission limits. Use the
+  combined (default 4). Sign-ins retain 32 slots per runtime with a
+  shared per-actor ceiling of four pending logins. Use the
   existing private `SCHEMII_PI_PASSWORD_FILE` on both sides.
 - Mount an operator-owned directory read-only on each app. Set
   `SCHEMII_PI_DIRECTORY` to the mount. Atomically replace `routes.json`
@@ -223,7 +224,7 @@ published port, metadata credentials or access to the public ingress.
   host with certificates trusted by the apps. Only the isolated same-host
   rehearsal accepts `http://schemii-pi-<route UUID without hyphens>:4097`
   on its dedicated network.
-- Add a route after authenticated `GET /runtime` confirms protocol 1,
+- Add a route after authenticated `GET /runtime` confirms protocol 2,
   route and fresh boot UUID. A probe advertises available slots and
   supported models. The listener enforces admission again on dispatch.
   Retain the selected route and boot for controls. Never retry ambiguous work
@@ -237,3 +238,17 @@ published port, metadata credentials or access to the public ingress.
   The isolated Node suite exercises three private listeners with scripted
   providers over disposable Unix sockets. Verify selection separately with
   `PYTHONPATH=src .venv/bin/python -m unittest discover -s testing -p test_pi_pool.py`.
+
+
+Protocol 2 issues one-use runtime reservations for sign-in, turn and refresh.
+An unsubmitted reservation expires in 15 seconds. Stop can withdraw it before
+dispatch or request cancellation of its exact active operation. A request
+acknowledgement leaves capacity held until termination is confirmed. A lost
+rotation stays fenced until reconnection. The control sweeper requires API
+membership. Reconciliation of a blocked permit additionally requires capacity
+membership. Keep the original boot reachable until all controls settle.
+
+Use `./start.sh --test-adapters --owners 3 --pi` for the isolated metadata
+exercise with scripted providers. It checks login after issuer replacement,
+a third app stopping a turn, expiry, revocation, stale responses and runtime
+replacement independently of the Node listener tests.
