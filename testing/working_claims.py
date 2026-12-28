@@ -88,6 +88,7 @@ def application(origin, env):
     options = dict(base_url=origin, headers={"Origin": origin}, follow_redirects=False)
     with patch.dict(os.environ, env):
         with TestClient(create_app(), **options) as admin, closing(TestClient(admin.app, **options)) as user:
+            user.portal = admin.portal
             yield admin, user, admin.app.state.services.metadata.connection_factory
 
 

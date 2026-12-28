@@ -88,13 +88,18 @@ def exercise(state, admin, user, timings, fixture, reader, writer, defer):
     engine, namespace = fixture.engine, fixture.namespace
     reads, writes = fixture.reads, fixture.writes
     managed, working = fixture.seed is not None, Op.UPDATE_ROW in writes
+    started, completed = monotonic(), None
 
     @contextmanager
     def case(name, op=None, policy=reads):
+        nonlocal completed
         assert name not in timings or timings[name] is None
+        print(json.dumps(dict(engine=engine, stage=name, last_completed=completed,
+                              elapsed_ms=round(1000 * (monotonic() - started)))), file=sys.stderr, flush=True)
         expected = nullcontext() if op is None or op in policy else refusal(Forbidden, "target_operation_unsupported")
         with working_claims.stage(timings, name), expected:
             yield
+        completed = name
 
     access = partial(inputs.access, managed=managed, writer=writer if working else None)
     full = access(reader, writer)
@@ -295,6 +300,7 @@ def exercise(state, admin, user, timings, fixture, reader, writer, defer):
             with refusal(ApiProblem, "target_operation_unsupported"):
                 tool()
     with closing(TestClient(user.app, base_url=ORIGIN, headers={"Origin": ORIGIN})) as viewer:
+        viewer.portal = admin.portal
         analytics.check_reports(case, api, admin, user, viewer, model, reader, fixture)
 
     cancelled = partial(refusal, (ConsoleCancelledError, SnapshotReadError), "postgres_console_cancelled", "snapshot_cancelled")
@@ -468,6 +474,8 @@ if __name__ == "__main__":
             options = dict(base_url=ORIGIN, headers={"Origin": ORIGIN}, follow_redirects=False)
             durable = []
             with TestClient(app, **options) as admin, closing(TestClient(app, **options)) as user:
+                # A single ASGI event loop serves all clients. Each keeps its own cookies.
+                user.portal = admin.portal
                 inputs.setup_admin(api, admin, dict(username="admin", password=token_urlsafe()))
                 for fixture, reader, writer in fixtures(admin, app.state):
                     engine = fixture.engine
