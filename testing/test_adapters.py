@@ -88,18 +88,18 @@ def exercise(state, admin, user, timings, fixture, reader, writer, defer):
     engine, namespace = fixture.engine, fixture.namespace
     reads, writes = fixture.reads, fixture.writes
     managed, working = fixture.seed is not None, Op.UPDATE_ROW in writes
-    started, completed = monotonic(), None
+    provider_start, last_case = monotonic(), None
 
     @contextmanager
     def case(name, op=None, policy=reads):
-        nonlocal completed
+        nonlocal last_case
         assert name not in timings or timings[name] is None
-        print(json.dumps(dict(engine=engine, stage=name, last_completed=completed,
-                              elapsed_ms=round(1000 * (monotonic() - started)))), file=sys.stderr, flush=True)
+        print(json.dumps(dict(engine=engine, stage=name, last_completed=last_case,
+                              elapsed_ms=round(1000 * (monotonic() - provider_start)))), file=sys.stderr, flush=True)
         expected = nullcontext() if op is None or op in policy else refusal(Forbidden, "target_operation_unsupported")
         with working_claims.stage(timings, name), expected:
             yield
-        completed = name
+        last_case = name
 
     access = partial(inputs.access, managed=managed, writer=writer if working else None)
     full = access(reader, writer)

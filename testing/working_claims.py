@@ -88,7 +88,6 @@ def application(origin, env):
     options = dict(base_url=origin, headers={"Origin": origin}, follow_redirects=False)
     with patch.dict(os.environ, env):
         with TestClient(create_app(), **options) as admin, closing(TestClient(admin.app, **options)) as user:
-            user.portal = admin.portal
             yield admin, user, admin.app.state.services.metadata.connection_factory
 
 
@@ -260,6 +259,7 @@ def check_exclusion(config, refusal):
 
 def check_edit(api, origin, writable, case):
     with claim_settings() as (env, root, author), application(origin, env) as (admin, user, factory):
+        user.portal = admin.portal
         with case("edit"):
             actor, first = setup(api, admin, user, writable, root, author)
             editor = Editor(api, user, actor, first)
