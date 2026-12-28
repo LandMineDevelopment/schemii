@@ -280,6 +280,7 @@ function writeConsole(t, api, confirm = null) {
 test("Write opens existing bulk job management without starting a batch", async t => {
   const requests = [];
   const ui = writeConsole(t);
+  install(t, "localStorage", {});
   install(t, "fetch", async (url, options) => {
     requests.push([options.method, url]);
     return Response.json({ jobs: [] });
@@ -410,5 +411,33 @@ test("Run hands keyboard focus to Stop and back unless the user leaves, and the 
     await poll();
     assert.equal(document.activeElement, move ? ui.draft : ui.runButton);
     assert.equal(ui.results.find(node => node.tag === "strong").textContent, cause);
+  }
+});
+
+test("an interrupted bulk confirmation recovers by key after reopen without repeating the write", async t => {
+  const { bulkSubmissions } = await import("../src/schemii/schemii/web/assets/bulk-submissions.js");
+  const store = Object.create({
+    setItem(key, value) { this[key] = value; },
+    removeItem(key) { delete this[key]; },
+  });
+  install(t, "localStorage", store);
+  const open = () => bulkSubmissions({ id: "test" }, "/jobs");
+  const calls = [];
+  install(t, "fetch", async (url, { body }) => {
+    const command = JSON.parse(body);
+    calls.push(url);
+    assert.equal(open().pending(), command.submissionKey);
+    assert.match(command.submissionKey, /^[0-9]{13}_[a-f0-9]{32}$/);
+    assert.ok(!JSON.stringify(store).includes("SELECT"));
+    if (!url.endsWith("/resolve-submission")) throw new Error("reply lost");
+    assert.deepEqual(Object.keys(command), ["submissionKey"]);
+    return Response.json({ status: "accepted", jobId: "saved" });
+  });
+  for (const path of ["/jobs", "/jobs/saved/resume"]) {
+    await assert.rejects(open().submit(path, { batches: [{ sql: "SELECT 1" }] }), /Check submission/);
+    await assert.rejects(open().submit(path, {}), /Check submission/);
+    assert.equal((await open().resolve()).jobId, "saved");
+    assert.equal(open().pending(), undefined);
+    assert.deepEqual(calls.splice(0), [path, "/jobs/resolve-submission"]);
   }
 });

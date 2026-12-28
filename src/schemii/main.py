@@ -232,7 +232,9 @@ def _bind(
         active_services.console, schemii_connections
     )
     application.state.bulk_jobs = BulkJobService(
-        JobRepository(active_services.metadata.connection_factory),
+        JobRepository(
+            active_services.metadata.connection_factory, active_services.workspaces
+        ),
         active_services.console,
         schemii_connections,
     )

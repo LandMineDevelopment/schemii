@@ -193,6 +193,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/dev/demo/prepare.py,dst=/prepare.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/dev/postgres/demo-fixture.py,dst=/demo-fixture.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/bulk_cancellation.py,dst=/testing/bulk_cancellation.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/test_bulk_admission.py,dst=/testing/test_bulk_admission.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/model_relationships.py,dst=/testing/model_relationships.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/working_claims.py,dst=/testing/working_claims.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/working_reviews.py,dst=/testing/working_reviews.py,readonly" \
