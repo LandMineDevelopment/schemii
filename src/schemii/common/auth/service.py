@@ -352,8 +352,7 @@ class AuthService:
 
     def create_user(self, data, actor=None, setup_token=None, *, review=None):
         review = review or AccountGrantReview()
-        direct = getattr(data, 'direct_access', None)
-        direct_access = direct.model_dump() if direct is not None else None
+        direct_access = data.direct_access.model_dump() if getattr(data, 'direct_access', None) is not None else None
         hashed = password_hash(data.password)
         with grant_transaction(self.store, review.budget) as state:
             setup = setup_token is not None
@@ -362,7 +361,8 @@ class AuthService:
             if setup and (state['users'] or not self.setup_token or not hmac.compare_digest(setup_token,self.setup_token)):
                 raise HTTPException(403,'Account setup is unavailable or token is invalid')
             username = data.username.casefold()
-            if any(u['username'] == username for u in state['users'].values()): raise HTTPException(409,'Username already exists')
+            if any(u['username'] == username for u in state['users'].values()):
+                raise ApiProblem(409, "username_taken", "Username already exists. Choose a different username.")
             user_id = 'user_local_prototype' if setup else 'user_' + uuid4().hex
             user = dict(id=user_id,username=username,display_name=data.display_name,password_hash=hashed,is_admin=True if setup else data.is_admin,disabled=False)
             state['users'][user_id] = user

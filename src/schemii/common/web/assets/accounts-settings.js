@@ -7,7 +7,7 @@ import { installProductNavigation } from './product-navigation.js';
 const nav = document.getElementById('account-navigation');
 const mobileNav = document.getElementById('account-mobile-navigation');
 
-function navigation(account, apps) {
+function navigation(account, apps, beforeSignOut) {
   const destination = (name, path, glyph) => {
     const item = link(name, path);
     item.prepend(icon(glyph));
@@ -17,6 +17,7 @@ function navigation(account, apps) {
   const personal = destination('Account', '/account', 'account');
   personal.classList.add('account-home');
   const logout = button('Sign out', async () => {
+    if (beforeSignOut && !await beforeSignOut()) return;
     logout.disabled = true;
     try { await signOut(); }
     catch {
@@ -65,14 +66,14 @@ function accountPage(main, account, apps) {
   );
 }
 
-export function showAccount(account, main) {
+export function showAccount(account, main, beforeSignOut) {
   const apps = [
     ['schemii', 'Schemii', '/', 'Schema design and SQL'],
     ['schemoo', 'Schemoo', '/schemoo', 'Semantic models'],
     ['schemer', 'Schemer', '/schemer', account.capabilities?.includes('schemer:author') ? 'View and edit dashboards' : 'View shared dashboards'],
   ].filter(([product]) => canAccessProduct(account, product));
   document.querySelector('.accounts-header .ui-brand').href = landingPath(account);
-  navigation(account, apps);
-  installProductNavigation(mobileNav, { account });
+  navigation(account, apps, beforeSignOut);
+  installProductNavigation(mobileNav, { account, beforeSignOut });
   if (location.pathname !== '/admin') accountPage(main, account, apps);
 }

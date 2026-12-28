@@ -10,6 +10,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
+from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import TargetIdentity
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id, is_working_id
 from schemii.common.connections.operations import TargetOperation
@@ -441,7 +442,8 @@ def save_role(request, data, actor, role_id=None, *, budget=None):
             if reduction and not role_rights(role) < role_rights(state['roles'][role_id]):
                 raise HTTPException(409, 'Role access changed. Reload the role and try again.')
             if any(u not in state['users'] for u in role['user_ids']): raise HTTPException(422,'Unknown role member')
-            if any(r['id'] != role_id and r['name']==role['name'] for r in state['roles'].values()): raise HTTPException(409,'Role name already exists')
+            if any(r['id'] != role_id and r['name'] == role['name'] for r in state['roles'].values()):
+                raise ApiProblem(409, "role_name_taken", "Role name already exists. Choose a different name.")
             role['id']=role_id or 'role_'+uuid4().hex
             state['roles'][role['id']]=role
             state['audit'].append((actor,'role.save',role['id']))

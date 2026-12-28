@@ -1,6 +1,7 @@
 import { element as el, normalizedSearch } from './dom.js';
 import { button, field, icon } from './accounts-controls.js';
 
+export const count = (n, unit) => `${n} ${unit}${n === 1 ? '' : 's'}`;
 export const paragraph = text => el('p', { text });
 
 export function section(title, description, nodes = []) {
@@ -51,7 +52,7 @@ export function searchList(name, rows, empty, { filters = [], searchText } = {})
       if (row.hidden !== hidden) row.hidden = hidden;
       if (!hidden) visible++;
     });
-    count.textContent = `${visible} of ${rows.length}`;
+    count.textContent = `${visible} of ${rows.length} shown`;
     list.hidden = !visible;
     noResults.hidden = visible > 0;
   }
@@ -64,6 +65,13 @@ export function searchList(name, rows, empty, { filters = [], searchText } = {})
   return el('div', { className: 'admin-results' }, [controls, list, noResults]);
 }
 
+export function lookupWarning(reload) {
+  return el('div', { className: 'admin-lookup admin-warning', attrs: { role: 'status' } }, [
+    'Couldn’t load database profiles. Names and availability are unknown.',
+    button('Retry lookup', reload, false, 'refresh'),
+  ]);
+}
+
 export function directoryRow({ name, subtitle, glyph, status, detail, action, warning, filters = [] }) {
   const marker = glyph ? icon(glyph) : el('span', {
     className: 'admin-avatar', attrs: { 'aria-hidden': 'true' },
@@ -74,7 +82,7 @@ export function directoryRow({ name, subtitle, glyph, status, detail, action, wa
   ]);
   return el('div', { className: 'admin-directory-row', dataset: { filter: filters.join(' ') } }, [
     identity, el('span', { className: warning ? 'admin-warning' : 'admin-state', text: status }),
-    el('span', { className: 'admin-detail', text: detail }), action,
+    el('div', { className: 'admin-detail' }, [detail]), action,
   ]);
 }
 

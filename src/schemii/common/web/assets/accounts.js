@@ -65,12 +65,11 @@ async function initialize() {
     const account = await currentAccount();
     if (signingIn) return location.replace(signInDestination(account));
     const { showAccount } = await import('./accounts-settings.js');
-    showAccount(account, main);
-    if (location.pathname !== '/admin') return;
+    if (location.pathname !== '/admin') return showAccount(account, main);
     if (!account.is_admin) throw new Error('Administrator access is required.');
     main.firstChild.textContent = 'Loading administration…';
     const { loadAdministration } = await import('./admin-workspace.js');
-    await loadAdministration(main, account, updated => showAccount(updated, main));
+    await loadAdministration(main, account, (updated, beforeSignOut) => showAccount(updated, main, beforeSignOut));
   } catch (e) {
     if (e.status === 401 && !signingIn) return location.replace(loginUrl());
     main.replaceChildren(el('h1', { text: 'Account unavailable' }),

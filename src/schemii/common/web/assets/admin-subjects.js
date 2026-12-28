@@ -1,10 +1,10 @@
 import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button as btn, field, check } from './accounts-controls.js';
-import { paragraph, record, section, searchList } from './admin-components.js';
+import { lookupWarning, paragraph, record, section, searchList } from './admin-components.js';
 import { accessEditor, directAccess, roleAiScopes, aiScopeLabel } from './admin-access.js';
 import {
-  POOL, accountPatch, canAssign, checkSavedGrants, editableSubject, grantSummary, managedGrants, reviewedRole,
+  POOL, accountPatch, canAssign, checkSavedSubject, editableSubject, grantSummary, managedGrants, reviewedRole, sourceLabel,
 } from './admin-data.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
@@ -46,9 +46,11 @@ export function editSubject(
   const isRole = kind === 'role';
   const accessTab = isRole ? 'permissions' : 'access';
   const directory = isRole ? 'roles' : 'users';
-  const reviewingFile = selectedConnection && selectedConnection.mode !== 'server';
-  const copy = selectedConnection?.profile?.writableId;
-  const returnTo = copy ? `databases/working-copies/${selectedConnection.profile.id}` : directory;
+  const reviewingFile = ['read_only', 'read_write'].includes(selectedConnection?.mode);
+  // A failed lookup still identifies a saved SQLite grant by its profile ID.
+  const profileId = selectedConnection?.profile.id;
+  const fileKind = profileId?.startsWith('work_') ? 'working-copies' : profileId?.startsWith('sqlite_') ? 'snapshots' : null;
+  const returnTo = fileKind ? `databases/${fileKind}/${profileId}` : directory;
   let savedId = subject?.id;
   const name = field(isRole ? 'Role name' : 'Display name', {
     value: isRole ? subject?.name : subject?.display_name,
@@ -124,7 +126,7 @@ export function editSubject(
     subject
       ? `Edit ${isRole ? subject.name : subject.display_name || subject.username}`
       : `Add ${isRole ? 'role' : 'user'}`,
-    reviewingFile ? 'Review the file permissions below. Clear the profile to revoke access on save.'
+    reviewingFile ? sourceLabel(selectedConnection)
       : isRole ? 'All members inherit these permissions.' : 'Manage this account, its roles and direct permissions.',
     returnTo,
     isRole ? 'Save role' : subject ? 'Save user' : 'Create user',
@@ -181,7 +183,19 @@ export function editSubject(
           { method: savedId ? (isRole ? 'PUT' : 'PATCH') : 'POST', body: payload },
         );
       } catch (error) {
-        if (['snapshot_stale', 'target_changed', 'target_backend_unavailable', 'sqlite_unavailable',
+        const invalidField = error.code === 'username_taken' ? 'username' : error.code === 'role_name_taken' ? 'name'
+          : error.details?.fields?.find(issue => issue.location?.length === 2)?.location[1];
+        const identityField = {
+          name: [name, 'Enter a role name of up to 128 characters.'],
+          display_name: [name, 'Enter a display name of up to 128 characters.'],
+          username: [username, 'Use 3–64 letters (A–Z), numbers, dots, underscores, @ or hyphens for the username.'],
+          password: [password, 'Use 12–256 characters for the password.'],
+        }[invalidField];
+        if (Array.isArray(identityField)) {
+          activate(isRole ? 'permissions' : 'account');
+          error.field = identityField[0].input;
+          if (error.status === 422) error.message = identityField[1];
+        } else if (['snapshot_stale', 'target_changed', 'target_backend_unavailable', 'sqlite_unavailable',
           'snapshot_unavailable', 'working_stale', 'working_unavailable'].includes(error.code)) {
           access.invalidate();
           activate(accessTab);
@@ -216,10 +230,11 @@ export function editSubject(
         );
       }
       return data => {
-        checkSavedGrants(data[directory], savedId, isRole ? next : next.direct_access, kind);
-        return isRole ? 'Role saved.' : 'User saved.';
+        checkSavedSubject(data[directory], savedId, next, kind);
+        return `${isRole ? 'Role' : 'User'} saved. Details and permissions verified.`;
       };
     },
+    { existing: !!subject, roleName: isRole ? name.input : null },
   );
 
   const accountFields = [name.node];
@@ -227,7 +242,7 @@ export function editSubject(
     if (!subject) accountFields.push(username.node);
     accountFields.push(password.node);
   }
-  const identity = section(isRole ? 'Role details' : 'Account', subject && !isRole ? subject.username : '', [
+  const identity = section(isRole ? 'Role details' : subject ? `Account · ${subject.username}` : 'Account', '', [
     el('div', { className: 'admin-field-grid' }, accountFields),
   ]);
   if (!isRole) {
@@ -247,6 +262,7 @@ export function editSubject(
   memberSummary.setAttribute('role', 'status');
   const syncMembers = () => {
     const selected = membershipValues();
+    if (!isRole) access.showRoleAccess(selected);
     const count = originalMembers.size + selected.filter(item => !originalMembers.has(item.id)).length;
     memberSummary.textContent = isRole
       ? `This save affects ${count} ${count === 1 ? 'user' : 'users'}, including removed members.`
@@ -258,7 +274,7 @@ export function editSubject(
     el(
       'div',
       { className: 'account-grant' },
-      [m.node, !isRole && el('small', { text: roleSummary(m.item) })].filter(Boolean),
+      [m.node, isRole ? null : roleSummary(m.item)],
     ),
   );
   const members = section(
@@ -268,8 +284,9 @@ export function editSubject(
       : 'Each selected role grants its full set of permissions.',
     [
       memberSummary,
-      isRole && subject ? paragraph(`Saved access · ${roleSummary(subject)}`) : null,
-      memberships.some(member => member.input.disabled)
+      !sources ? lookupWarning(reload) : null,
+      isRole && subject ? el('div', {}, [el('strong', { text: 'Saved access' }), roleSummary(subject)]) : null,
+      sources && memberships.some(member => member.input.disabled)
         ? paragraph('Roles with unavailable profiles cannot receive new members. Refresh or revoke those grants first.')
         : null,
       searchList(
@@ -288,8 +305,10 @@ export function editSubject(
         [paragraph(legacyGrants.map(dbName).join(', ')), acknowledgeLegacy.node],
       ),
     );
-  if (reviewingFile) accessCards.unshift(access.apps, ...access.cards);
-  else accessCards.push(access.apps, ...access.cards);
+  if (access.review) {
+    const first = isRole ? [access.apps, access.review] : [access.review, access.apps];
+    accessCards.unshift(...first, ...access.cards);
+  } else accessCards.push(access.apps, ...access.cards);
   const aiPanel = el('div');
   let loading = false;
   async function openPolicies(tab) {
@@ -349,7 +368,7 @@ export function editSubject(
         'Remove access',
         isRole
           ? 'Deleting this role revokes its grants for all members.'
-          : 'Removing an account revokes sign-in and grants. Their saved work remains.',
+          : 'Revokes sign-in and grants. Saved work remains.',
         [remove],
       ),
     );

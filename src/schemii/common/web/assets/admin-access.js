@@ -2,7 +2,7 @@ import { element as el } from './dom.js';
 import { scopeIdentity } from './admin-policy.js';
 import { button, check, label } from './accounts-controls.js';
 import { paragraph, searchList, section } from './admin-components.js';
-import { POOL, canAssign, grantSummary, managedGrants, permissions, sourceLabel } from './admin-data.js';
+import { POOL, canAssign, grantSummary, managedGrants, missingProfileLabel, permissions, sourceLabel } from './admin-data.js';
 
 const AI_PRODUCTS = [
   ['schemii', 'Schemii'],
@@ -26,11 +26,18 @@ export function wrappingChoice(caption, select) {
   return { node: label(caption, el('span', { className: 'admin-choice' }, [select, value])), sync };
 }
 export const fileHelp = 'App tools allow direct access to the whole file. To share only a dashboard, enable Schemer viewing and Analytics, select the dashboard and leave App tools and AI off.';
-const fileAvailability = 'On working copies, enable Schemii and App tools first. Review schema allows comparison without writing. Apply schema also requires Review schema and lets users confirm table rebuilds with a verified backup. Import data allows reviewed batches of up to 100 new rows. Each batch commits separately. AI schema apply lets the assistant apply a reviewed rebuild with user confirmation. It requires AI and Apply schema on this grant.';
+const schemiiTools = ['allow_row_updates', 'allow_schema_changes', 'allow_schema_apply', 'allow_import', 'allow_ai_write'];
+const workingRequirements = 'Enable Schemii and App tools for row edits, imports or schema changes.';
+const workingHelp = 'Edit existing rows allows updates. Import data inserts up to 100 rows per committed batch. Apply schema requires Review schema and a verified backup. AI schema apply requires AI, Apply schema and confirmation of the reviewed rebuild.';
+const writes = {
+  allow_schema_apply: 'Rebuild tables', allow_row_updates: 'Update existing rows',
+  allow_import: 'Insert rows', allow_ai_write: 'Apply confirmed rebuilds with AI',
+};
 const dashboardKey = (owner, id) => JSON.stringify([owner, id]);
 
-function profileGrant(id, source, saved, preselected, onChange, schemii) {
-  const name = source ? sourceLabel(source) : `Unavailable profile · …${id.slice(-8)}`;
+function profileGrant(id, sources, saved, preselected, onChange, schemii) {
+  const source = sources?.get(id);
+  const name = source ? sourceLabel(source) : missingProfileLabel(id, sources);
   const server = source?.mode === 'server';
   const enabled = check(name, !!saved || preselected);
   const hint = el('small', { attrs: { role: 'status' } });
@@ -54,19 +61,15 @@ function profileGrant(id, source, saved, preselected, onChange, schemii) {
       const needsReview = key === 'allow_schema_apply' && !fields.get('allow_schema_changes')?.checked;
       const needsAI = key === 'allow_ai_write' && (!fields.get('allow_ai')?.checked ||
         !fields.get('allow_schema_changes')?.checked || !fields.get('allow_schema_apply')?.checked);
-      const needsSchemii = ['allow_schema_changes', 'allow_schema_apply', 'allow_import', 'allow_ai_write'].includes(key);
+      const needsSchemii = schemiiTools.includes(key);
       input.disabled = !input.checked && ((!available && !saved?.[key]) || needsReview || needsAI ||
         (needsSchemii && !schemii.checked) || (needsTools && !fields.get('allow_authoring')?.checked));
     }
+    const additions = Object.keys(writes).filter(key => fields.get(key)?.checked && !saved?.[key]);
     hint.textContent = [
       saved && `Saved · ${grantSummary(saved)}`,
-      enabled.input.checked && !saved?.allow_schema_apply && fields.get('allow_schema_apply')?.checked &&
-        'New write access · Can rebuild tables',
-      enabled.input.checked && !saved?.allow_import && fields.get('allow_import')?.checked &&
-        'New write access · Can insert rows',
-      enabled.input.checked && !saved?.allow_ai_write && fields.get('allow_ai_write')?.checked &&
-        'New write access · Assistant can apply confirmed rebuilds',
-      !available && 'Unavailable · Keep, reduce or remove saved access.',
+      enabled.input.checked && additions.length > 0 && `New write access · ${additions.map(key => writes[key]).join(' · ')}`,
+      !available && `${sources ? 'Unavailable' : 'Status unknown'} · Keep, reduce or remove saved access.`,
       saved && !enabled.input.checked && 'Removed on save',
     ].filter(Boolean).join(' · ');
     hint.hidden = !hint.textContent;
@@ -176,14 +179,16 @@ export function accessEditor(access, { resources, sources, reload, direct }, sel
   for (const id of ordered) {
     const source = sources?.get(id);
     if (!byProfile.has(id) && !canAssign(source)) continue;
-    const item = profileGrant(id, source, byProfile.get(id), preselect && selectedId === id, refresh, schemiiAccess);
-    if (id === selectedId) item.node.prepend(el('strong', { text: 'Review this profile' }));
+    const item = profileGrant(id, sources, byProfile.get(id), preselect && selectedId === id, refresh, schemiiAccess);
+    if (id === selectedId && source?.mode === 'server') item.node.prepend(el('strong', { text: 'Review this profile' }));
     profiles.set(id, item);
   }
 
   const rows = [...profiles.values()];
   const missing = rows.filter(item => !item.source);
-  const files = rows.filter(item => item.source && item.source.mode !== 'server');
+  const target = profiles.get(selectedId);
+  const files = rows.filter(item => item !== target && item.source && item.source.mode !== 'server');
+  const selectedFile = target?.source && target.source.mode !== 'server' ? target : null;
   const servers = rows.filter(item => item.source?.mode === 'server');
   const hasServer = servers.some(item => item.available);
   const listed = new Map((resources?.dashboards || []).map(d => [dashboardKey(d.owner_id, d.id), d]));
@@ -196,19 +201,49 @@ export function accessEditor(access, { resources, sources, reload, direct }, sel
   const retry = button('Reload editor', reload, false, 'refresh');
   const warning = el('p', { className: 'admin-warning', attrs: { role: 'status' } });
   const databases = section(direct ? 'Direct database access' : 'Database access',
-    'Clear a checked profile and its linked dashboards to remove access on save.', [warning, retry]);
+    direct ? 'Clearing a checked profile and its linked dashboards removes direct access only.'
+      : 'Clear a checked profile and its linked dashboards to remove role access on save.');
+  if (!selectedFile) databases.append(warning, retry);
   function warn(text) {
     warning.textContent = text;
     warning.hidden = retry.hidden = !text;
   }
-  warn(!sources || !resources ? 'Some choices could not be loaded. Saved grants are shown for review or removal.' : '');
-  if (missing.length) databases.append(el('h3', { text: 'Unavailable profiles' }), ...grantRows('saved profiles', missing));
-  if (files.length) databases.append(el('h3', { text: 'Managed files' }), paragraph(fileHelp),
-    paragraph(fileAvailability), ...grantRows('files', files));
+  warn(!sources ? 'Profile lookup failed. Availability is unknown. You can still review or remove saved grants.'
+    : !resources ? 'Some choices could not be loaded. Saved grants are shown for review or removal.' : '');
+  if (missing.length) databases.append(el('h3', { text: sources ? 'Unavailable profiles' : 'Status unknown' }),
+    ...grantRows('saved profiles', missing));
+  if (files.length) {
+    databases.append(el('h3', { text: 'Managed files' }));
+    if (!selectedFile) databases.append(paragraph(fileHelp));
+    if (selectedFile?.source.mode !== 'read_write' && files.some(item => item.source.mode === 'read_write')) {
+      databases.append(paragraph(`Working copies · ${workingRequirements} ${workingHelp}`));
+    }
+    databases.append(...grantRows('files', files));
+  }
   if (servers.length) databases.append(el('h3', { text: 'PostgreSQL' }),
     paragraph('Check App tools for direct access. PostgreSQL controls data permissions.'), ...grantRows('profiles', servers));
   if (!rows.length && sources) databases.append(paragraph('No profiles are available. Register one in Databases.'));
-  const cards = [databases];
+  const cards = [];
+  if (!selectedFile || rows.length > 1) cards.push(databases);
+  const inherited = direct && selectedFile ? el('div', { className: 'admin-inherited', attrs: { role: 'status' } }) : null;
+  let review;
+  if (selectedFile) {
+    review = section(direct ? 'Direct access to this file' : 'Role access to this file',
+      selected.mode === 'read_write'
+        ? workingRequirements
+        : 'This snapshot is read-only. Select App tools for direct use in an enabled app.',
+      [warning, retry, selectedFile.node, inherited, paragraph(fileHelp)]);
+    if (selected.mode === 'read_write') review.append(paragraph(workingHelp));
+  }
+  function showRoleAccess(roles) {
+    if (!inherited) return;
+    const grants = roles.flatMap(role => managedGrants(role)
+      .filter(grant => grant.connection_id === selectedId)
+      .map(grant => el('p', {}, [el('strong', { text: role.name }), ` · ${grantSummary(grant)}`])));
+    inherited.replaceChildren();
+    if (grants.length) inherited.append(el('strong', { text: 'Inherited through selected roles' }), ...grants,
+      paragraph('Clearing a direct grant leaves role access in place. To remove inherited access, change membership under Access through roles or edit the role’s permissions.'));
+  }
   if (dashboards.length) cards.push(section('Shared dashboards',
     'Enable Schemer and choose the matching database above. Export and drill-through are separate permissions.',
     grantRows('dashboards', dashboards)));
@@ -232,8 +267,7 @@ export function accessEditor(access, { resources, sources, reload, direct }, sel
       if (grant.allow_schema_apply && !grant.allow_schema_changes) {
         throw new Error(`Check Review schema for “${name}” or clear Apply schema.`);
       }
-      if ((grant.allow_schema_changes || grant.allow_schema_apply || grant.allow_import || grant.allow_row_updates)
-          && !(schemii && grant.allow_authoring)) {
+      if (schemiiTools.some(key => grant[key]) && !(schemii && grant.allow_authoring)) {
         throw new Error(`Row edits, schema access and imports for “${name}” require both Schemii and App tools.`);
       }
       if (!source) continue;
@@ -245,7 +279,7 @@ export function accessEditor(access, { resources, sources, reload, direct }, sel
       if (!file) continue;
       if (!grant.allow_authoring && (grant.allow_ai || !grant.allow_analytics ||
           !reports.some(report => report.connection_id === grant.connection_id))) {
-        throw new Error(`For dashboard-only access to “${name}”, check Analytics and a matching dashboard, and leave AI off. Clear the profile to revoke access.`);
+        throw new Error(`For dashboard-only access to “${name}”, check Analytics and a matching dashboard, and leave AI off. Clear the profile to remove this grant.`);
       }
     }
     return { capabilities: apps, connections, dashboards: reports };
@@ -255,7 +289,7 @@ export function accessEditor(access, { resources, sources, reload, direct }, sel
     for (const item of rows) item.invalidate();
     refresh();
   }
-  return { apps, cards, preselect, values, invalidate };
+  return { apps, cards, review, showRoleAccess, preselect, values, invalidate };
 }
 
 export function roleAiScopes(role, sources) {

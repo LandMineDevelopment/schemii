@@ -3,11 +3,11 @@ import { currentAccount } from './accounts-session.js';
 import { loginUrl } from './login-return.js';
 import {
   POOL, createProviderAccess, denied, readSection, readLegacyProfiles, readPolicies,
-  canAssign, grantSummary, managedGrants, rolesByUser, sourceLabel,
+  canAssign, grantSummary, managedGrants, missingProfileLabel, rolesByUser, sourceLabel,
 } from './admin-data.js';
 import { confirmAction } from './confirmation.js';
 import { button, icon } from './accounts-controls.js';
-import { directoryRow, editButton, editorTabs, paragraph, record, searchList } from './admin-components.js';
+import { count, directoryRow, editButton, editorTabs, lookupWarning, paragraph, record, searchList } from './admin-components.js';
 import { directAccess } from './admin-access.js';
 
 const APPS = { 'schemii:access': 'Schemii', 'schemoo:access': 'Schemoo', 'schemer:access': 'Schemer viewer', 'schemer:author': 'Schemer author' };
@@ -16,7 +16,6 @@ const SECTIONS = [
   ['ai', 'AI Connections', 'assistant'], ['diagnostics', 'Diagnostics', 'analyze'],
 ];
 const appNames = access => access.capabilities.map(c => APPS[c] || c).join(', ');
-const count = (n, unit) => `${n} ${unit}${n === 1 ? '' : 's'}`;
 
 function stylesheet() {
   const href = new URL('./admin-workspace.css', import.meta.url).href;
@@ -51,14 +50,20 @@ export async function loadAdministration(main, account, updateNavigation) {
   main.replaceChildren(sidebar, body);
   let dirty = false, currentRoute = '', saving = false;
 
-  function discard(action) {
-    if (saving || disposed) return;
-    if (!dirty) return action();
-    void confirmAction({
+  function confirmDiscard() {
+    if (saving || disposed) return false;
+    if (!dirty) return true;
+    return confirmAction({
       title: 'Discard unsaved changes?', message: 'Leave this editor and discard pending changes?',
       details: 'Changes already saved will remain.', confirmLabel: 'Discard changes', busyLabel: 'Discarding…',
-      onConfirm: async () => { dirty = false; action(); },
+      onConfirm: () => {},
     });
+  }
+  async function discard(action) {
+    if (await confirmDiscard() && !disposed && !saving) {
+      dirty = false;
+      action();
+    }
   }
   const go = route => discard(() => { location.hash = route; });
   const leaveWarning = event => { if (dirty || saving) { event.preventDefault(); event.returnValue = ''; } };
@@ -104,7 +109,7 @@ export async function loadAdministration(main, account, updateNavigation) {
     const updated = await currentAccount();
     if (signal.aborted) return;
     if (!updated.is_admin || updated.user.id !== account.user.id) return leaveAdministration();
-    updateNavigation(updated);
+    updateNavigation(updated, confirmDiscard);
     navigationStale = false;
   }
 
@@ -116,16 +121,23 @@ export async function loadAdministration(main, account, updateNavigation) {
     await render(route, result);
   }
 
-  function editor(title, description, returnTo, saveLabel, onSave) {
+  function editor(title, description, returnTo, saveLabel, onSave, { existing = false, roleName } = {}) {
     page(title, description);
     const form = el('form', { className: 'admin-detail-form' });
     const content = el('div', { className: 'admin-detail-content' });
     const status = el('span', { text: 'No unsaved changes', attrs: { role: 'status' } });
     const error = el('p', { className: 'account-error', attrs: { role: 'alert' } });
     const save = el('button', { type: 'submit', className: 'ui-button primary' }, [icon('check'), saveLabel]);
+    save.disabled = existing;
     const cancel = button('Cancel', () => go(returnTo));
+    const recipient = roleName && el('strong', { className: 'admin-recipient' });
+    if (roleName) {
+      const sync = () => { recipient.textContent = roleName.value.trim() || 'Unnamed role'; };
+      roleName.addEventListener('input', sync);
+      sync();
+    }
     const footer = el('footer', { className: 'admin-savebar' }, [
-      el('div', {}, [status, error]), el('div', { className: 'account-actions' }, [cancel, save]),
+      el('div', {}, [recipient, status, error]), el('div', { className: 'account-actions' }, [cancel, save]),
     ]);
     // Native focus scrolling considers controls behind the sticky bar in view.
     function revealEditorFocus() {
@@ -145,9 +157,18 @@ export async function loadAdministration(main, account, updateNavigation) {
     barResize.observe(footer, { box: 'border-box' });
     controller.signal.addEventListener('abort', () => barResize.disconnect(), { once: true });
 
+    let invalid;
+    function clearError() {
+      invalid?.removeAttribute('aria-invalid');
+      invalid?.removeAttribute('aria-describedby');
+      invalid = null;
+      error.textContent = '';
+    }
     function markDirty(event) {
-      if (event?.target.matches('[type=search], .admin-ai-composer *')) return;
+      if (saving || event?.target.matches('[type=search], .admin-ai-composer *')) return;
+      if (!invalid || event?.target === invalid) clearError();
       dirty = true;
+      save.disabled = false;
       status.className = 'admin-warning';
       status.textContent = 'Unsaved changes';
     }
@@ -155,11 +176,11 @@ export async function loadAdministration(main, account, updateNavigation) {
     form.addEventListener('change', markDirty);
     form.onsubmit = async event => {
       event.preventDefault();
-      if (saving || disposed) return;
+      if (save.disabled || saving || disposed) return;
       saving = true;
       content.inert = save.disabled = cancel.disabled = true;
       status.textContent = 'Saving changes…';
-      error.textContent = '';
+      clearError();
       try {
         const verify = await onSave();
         await finish(returnTo, verify || { users: 'User saved.', roles: 'Role saved.', databases: 'Database profile saved.' }[returnTo]);
@@ -169,9 +190,16 @@ export async function loadAdministration(main, account, updateNavigation) {
         dirty = true;
         error.textContent = e.message;
         status.textContent = 'Save incomplete — review and retry';
+        if (e.field) {
+          invalid = e.field;
+          error.id = 'admin-save-error';
+          invalid.setAttribute('aria-invalid', 'true');
+          invalid.setAttribute('aria-describedby', error.id);
+        }
       } finally {
         if (form.isConnected) saving = false;
         content.inert = save.disabled = cancel.disabled = false;
+        invalid?.focus();
       }
     };
     form.append(content, footer);
@@ -211,6 +239,7 @@ export async function loadAdministration(main, account, updateNavigation) {
       else anchor.removeAttribute('aria-current');
     }
     const name = SECTIONS.find(([key]) => key === tab)?.[1] || 'section';
+    let verificationError;
     body.replaceChildren(el('p', { text: `Loading ${name}…`, attrs: { role: 'status' } }));
     try {
       const [data, module] = await Promise.all([
@@ -222,7 +251,11 @@ export async function loadAdministration(main, account, updateNavigation) {
         navigationStale && refreshAccess(),
       ]);
       if (signal.aborted) return;
-      if (typeof result === 'function') message = result(data);
+      if (typeof result === 'function') {
+        // A changed record should remain available for inspection.
+        try { message = result(data); }
+        catch (error) { verificationError = error.message; }
+      }
       const { users, roles, managed } = data;
       const totals = { users: users?.length, roles: roles?.length, databases: managed?.connections.length };
       for (const anchor of navigation.children) {
@@ -232,12 +265,19 @@ export async function loadAdministration(main, account, updateNavigation) {
         anchor.append(el('span', { text: anchor.dataset.section === 'databases' ? `${total} PG` : total }));
       }
       await show(tab, id, mode, data, module, signal);
+      if (verificationError && !signal.aborted) {
+        body.querySelector('.admin-page-heading')?.after(el('p', {
+          className: 'account-error', attrs: { role: 'alert' }, text: verificationError,
+        }));
+      }
     } catch (error) {
       if (signal.aborted) return;
       controller.abort();
       if (error.status === 401 || error.status === 403) return leaveAdministration(error.status);
-      message = '';
-      page(`${name} unavailable`, error.message, button('Try again', () => render(route), false, 'refresh'));
+      for (const anchor of navigation.children) anchor.querySelector('span')?.remove();
+      message = typeof result === 'function' ? 'Changes saved. Verification is pending. Try again to check the saved record.'
+        : result;
+      page(`${name} unavailable`, error.message, button('Try again', () => render(route, result), false, 'refresh'));
     }
   }
 
@@ -265,7 +305,7 @@ export async function loadAdministration(main, account, updateNavigation) {
       if (owner === POOL) {
         const source = sources?.get(id);
         if (source) return `${sourceLabel(source)}${canAssign(source) ? '' : ' · Unavailable'}`;
-        return `Unavailable profile · …${id.slice(-8)}`;
+        return missingProfileLabel(id, sources);
       }
       const profile = profiles.get(key(owner, id));
       return profile ? `${profile.name || profile.database} · inactive personal profile` : `Unavailable private profile · …${id.slice(-8)}`;
@@ -275,10 +315,14 @@ export async function loadAdministration(main, account, updateNavigation) {
       return [dashboard?.name || `Dashboard …${grant.dashboard_id.slice(-8)}`, 'View', grant.can_drill && 'Drill-through',
         grant.can_export && 'Export'].filter(Boolean).join(' · ');
     };
-    const roleSummary = role => [
-      appNames(role) || 'No apps', ...role.connections.map(g => `${dbName(g)} · ${grantSummary(g)}`),
-      ...role.dashboards.map(dashboardSummary),
-    ].join(' / ');
+    const roleSummary = role => {
+      const groups = [['Apps', appNames(role) || 'None'],
+        ...role.connections.map(grant => [dbName(grant), grantSummary(grant)])];
+      if (role.dashboards.length) groups.push(['Dashboards', role.dashboards.map(dashboardSummary).join(', ')]);
+      return el('dl', { className: 'admin-scope' }, groups.flatMap(([name, permissions]) => [
+        el('dt', { text: name }), el('dd', { text: permissions }),
+      ]));
+    };
     const context = { users, roles, resources, sources, body, page, editor, go, dbName, roleSummary, dashboardSummary, appNames,
       reload: () => discard(() => render(currentRoute)),
       leaveAdministration,
@@ -309,7 +353,7 @@ export async function loadAdministration(main, account, updateNavigation) {
       const access = tab === 'users' ? directAccess(subject) : subject;
       // A failed profile lookup must still let a grant holder revoke by ID.
       const saved = managedGrants(access).some(g => g.connection_id === mode);
-      const selected = sources?.get(mode) || (saved && { profile: { id: mode } });
+      const selected = sources?.get(mode) || (saved ? { profile: { id: mode } } : null);
       if (mode && mode !== 'members' && !saved && !canAssign(selected)) return unavailable();
       return module.editSubject(context, tab === 'users' ? 'user' : 'role', subject, selected, mode === 'members' ? mode : null);
     }
@@ -325,6 +369,7 @@ export async function loadAdministration(main, account, updateNavigation) {
     if (tab === 'users') return usersPage(users, roles);
     if (tab === 'roles') {
       page('Roles', 'Members inherit every app, database, dashboard and AI policy in a role.', button('Create role', () => go('roles/new'), true, 'add'));
+      if (!sources) body.append(lookupWarning(context.reload));
       body.append(searchList('roles', roles.map(role => directoryRow({
         name: role.name, subtitle: count(role.dashboards.length, 'dashboard'), glyph: 'administration',
         status: count(role.user_ids.length, 'member'), detail: roleSummary(role),
@@ -379,5 +424,6 @@ export async function loadAdministration(main, account, updateNavigation) {
   window.addEventListener('beforeunload', leaveWarning);
   window.addEventListener('hashchange', hashChanged);
   document.addEventListener('click', navigate);
+  updateNavigation(account, confirmDiscard);
   await render(location.hash.slice(1) || 'users');
 }
