@@ -153,21 +153,23 @@ export function createWorkspaceSession({
     await loadActiveDesign();
   }
 
-  function protectedEdit(changingTable) {
-    if (busy()) {
-      showToast("Wait for the design save to finish before leaving the editor.");
-      return true;
-    }
-    if (!changingTable || !tableEditor.hasDraft) return false;
-    showToast("Save or discard the current table changes before leaving the table.");
-    return true;
+  function navigationIssue(changingTable = true) {
+    if (busy()) return "Wait for the design save to finish before leaving the editor.";
+    if (changingTable && tableEditor.hasDraft) return "Save or discard the current table changes before leaving the table.";
+    return null;
   }
 
   async function allowNavigation(request, changeWorkspace, nextId, changingTable = changeWorkspace) {
-    if (!request.isCurrent() || protectedEdit(changingTable)) return false;
+    const ready = () => {
+      if (!request.isCurrent()) return false;
+      const issue = navigationIssue(changingTable);
+      if (issue) showToast(issue);
+      return !issue;
+    };
+    if (!ready()) return false;
     if (changeWorkspace && state.activeWorkspace && !await layout.flush(nextId)) return false;
     if (!request.isCurrent() || !await designEditors.requestDiscardDrafts()) return false;
-    return request.isCurrent() && !protectedEdit(changingTable);
+    return ready();
   }
 
   async function activate(workspace, request, mode) {
@@ -310,7 +312,7 @@ export function createWorkspaceSession({
   }, { once: true });
 
   return {
-    bootstrap, restoring, persistInspector, syncNavigation, setLayer, openWorkspace, clearActiveWorkspace,
+    bootstrap, restoring, persistInspector, syncNavigation, setLayer, navigationIssue, openWorkspace, clearActiveWorkspace,
     invalidateActiveCatalog: () => resetWorkspace(state.activeWorkspace, true),
     loadActiveDesign, refreshCatalog, beginMutation, isMutating: operations.isMutating,
   };

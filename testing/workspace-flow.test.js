@@ -65,7 +65,7 @@ function controls(t) {
   return get;
 }
 
-function picker(t, api, source = "detached") {
+function picker(t, api, source = "detached", navigationIssue = () => null) {
   const get = controls(t);
   get("workspace-filter").parent = get("search");
   get("workspace-form").elements = { source: { value: source } };
@@ -74,10 +74,34 @@ function picker(t, api, source = "detached") {
   const state = { workspaces: [workspace], connections: [connection], activeWorkspace: workspace, design: { revision: 15 } };
   const controller = createWorkspacePicker({
     state, api, openConnections() {}, openDialog: dialog => { dialog.open = true; }, loadConnections() {},
-    snapshots: { refresh() {} }, working: { refresh() {} }, flushLayoutBeforeTransition: async () => true,
+    snapshots: { refresh() {} }, working: { refresh() {} }, navigationIssue, flushLayoutBeforeTransition: async () => true,
   });
   controller.openWorkspaces();
   return { get, state, controller };
+}
+
+for (const source of ["detached", "postgres"]) {
+  test(`${source} workspace submission respects editor blocks before and after flushing layout`, async t => {
+    let writes = 0, issue = "Unsaved table";
+    const write = () => { writes++; };
+    const { get, controller } = picker(t, {
+      createWorkspace: write, openPostgresWorkspace: write,
+      listConnectionNamespaces: async () => ({ connectionId: "db", connectionRevision: 1, namespaces: [{ name: "public" }] }),
+    }, source, () => issue);
+    controller.renderWorkspaceConnectionOptions({});
+    await Promise.resolve();
+    get("workspace-name").value = "Orders draft";
+    for (const duringFlush of [false, true]) {
+      if (duringFlush) issue = null;
+      assert.equal(get("create-workspace-button").disabled, false);
+      get("workspace-form").dispatchEvent(new Event("submit"));
+      if (duringFlush) issue = "Saving";
+      await Promise.resolve();
+      assert.equal(writes, 0);
+      assert.equal(get("workspace-form-status").textContent, issue);
+      assert.equal(get("workspace-name").value, "Orders draft");
+    }
+  });
 }
 
 test("an unmatched schema cannot submit the default or last explicit selection", async t => {

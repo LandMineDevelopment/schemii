@@ -285,7 +285,8 @@ const working = bindWorkingData({ openDialog, askConfirmation });
 const snapshots = bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAssistant: assistant.working });
 const picker = createWorkspacePicker({
   api, signal, state, openDialog, askConfirmation, showToast, errorToast, snapshots, working,
-  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace: () => session.clearActiveWorkspace(),
+  openWorkspace, flushLayoutBeforeTransition, navigationIssue: () => session.navigationIssue(),
+  clearActiveWorkspace: () => session.clearActiveWorkspace(),
   openConnections: () => connections.openConnections(), loadConnections: () => connections.loadConnections(),
   onRename: activeWorkspace => commitWorkspaceState({ activeWorkspace }, { render: false, canvas: false }),
 });

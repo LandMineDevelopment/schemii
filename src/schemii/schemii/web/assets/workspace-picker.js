@@ -24,7 +24,7 @@ function importNotes(issues) {
 
 export function createWorkspacePicker({
   api, state, signal, openDialog, askConfirmation, showToast, errorToast, openConnections,
-  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, onRename, snapshots, working, loadConnections,
+  openWorkspace, flushLayoutBeforeTransition, navigationIssue, clearActiveWorkspace, onRename, snapshots, working, loadConnections,
 }) {
   const dialog = byId("workspaces-dialog");
   const filter = byId("workspace-filter");
@@ -240,7 +240,10 @@ export function createWorkspacePicker({
   async function enter(workspace) {
     const current = generation;
     const opened = await openWorkspace(workspace);
-    if (opened && current === generation) dialog.close();
+    if (current === generation) {
+      if (opened) dialog.close();
+      else status.textContent = navigationIssue() || "Could not open the workspace. Select it from the list to try again.";
+    }
     return opened;
   }
 
@@ -359,10 +362,12 @@ export function createWorkspacePicker({
     replace(status);
     syncSubmit();
     try {
-      const ready = await flushLayoutBeforeTransition();
+      // A table edit or save can begin while the previous layout is flushing.
+      const issue = navigationIssue() || (await flushLayoutBeforeTransition()
+        ? navigationIssue() : "Save or reload the current layout first.");
       if (current !== generation) return;
-      if (!ready) {
-        status.textContent = "Save or reload the current layout first.";
+      if (issue) {
+        status.textContent = issue;
         return;
       }
       if (!local && (!chosen?.canInspect || chosen !== profile(connectionId) || sources.loading || sources.error)) {
