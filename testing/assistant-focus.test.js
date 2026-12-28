@@ -12,7 +12,7 @@ const assets = {
 
 // Load the real product markup, styles and assistant modules without starting
 // application services. Keep every request inside this empty-provider fixture.
-async function mount(page, product) {
+async function loadPage(page, product) {
   const html = readFileSync(`src/schemii/${product}/web/index.html`, "utf8")
     .replace(/<script type="module"[^>]*><\/script>|<link rel="(?:module)?preload"[^>]*>/g, "");
   await page.route("**/*", route => {
@@ -24,6 +24,10 @@ async function mount(page, product) {
     return route.fulfill({ path: "src/schemii/" + assets[prefix] + path.slice(prefix.length) });
   });
   await page.goto("https://assistant.invalid/?workspace=test");
+}
+
+async function mount(page, product) {
+  await loadPage(page, product);
   await page.evaluate(async product => {
     const byId = id => document.getElementById(id);
     const { initializeUi, createIconButton } = await import("/assets/common/ui.js");
@@ -152,4 +156,83 @@ test("full-width assistants own the keyboard and release it on resize or close",
     await expect(trigger).toBeFocused();
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
   });
+});
+
+test("Schemii retires late polls, revoked approvals and a closed device login", async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: desktop });
+  page.setDefaultTimeout(1500);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  // Exercise the panel lifecycle in isolation. The account shell reloads on restored pages.
+  await loadPage(page, "schemii");
+  // Ignore aborts in this fixture to deliver late responses after conversation
+  // switches and page restoration. The reader itself must reject stale data.
+  await page.evaluate(async () => {
+    const { initializeUi } = await import("/assets/common/ui.js");
+    initializeUi();
+    const api = await import("/assets/ai-assistant.js");
+    const chats = ["first", "second"].map(id => ({
+      id, title: id, workspaceId: "test", revision: 1, status: "working", providerId: "openai-codex",
+    }));
+    const pageFor = (id, text) => ({
+      turnId: id, status: "working", events: [], nextSequence: 7, operations: [], proposals: [],
+      messages: [{ id, turnId: id, role: "user", text, sequence: 1 }],
+    });
+    const state = window.fixture = { reads: [], logins: [] };
+    api.setAssistantDesignSavedHandler(() => new Promise(resolve => { state.resumeDesign = resolve; }));
+    window.fetch = async (path, { method }) => {
+      const { pathname, searchParams } = new URL(path, location.href);
+      if (pathname.endsWith("/status")) return Response.json({ providers: [{ id: "openai-codex", name: "Codex" }] });
+      if (pathname.endsWith("/chats")) return Response.json({ chats });
+      if (pathname.endsWith("/login")) return new Promise(resolve => { state.login = () => resolve(Response.json({ id: "device" })); });
+      if (pathname.endsWith("/logins/device")) state.logins.push(method);
+      if (!pathname.endsWith("/activity")) return Response.json({});
+      const id = pathname.split("/").at(-2);
+      state.reads.push([id, searchParams.get("view"), Number(searchParams.get("after"))]);
+      if (id === "first" && state.reads.length === 1) return Response.json(pageFor(id, "First prompt"));
+      if (id === "first") return new Promise(resolve => { state.late = () => resolve(Response.json(pageFor(id, "Late"))); });
+      if (state.reads.length === 3) return Response.json({
+        ...pageFor(id, "Second prompt"),
+        proposals: [{ id: "p", turnId: id, status: "pending", summary: "Draft SQL", capability: "console_script", actionType: "console_script", details: { sql: "SELECT 1" } }],
+      });
+      return Response.json({
+        ...pageFor(id, "Updated prompt"), status: "idle",
+        operations: [{ id: "saved", kind: "design_change", status: "succeeded" }],
+      });
+    };
+  });
+  const click = selector => page.locator(selector).evaluate(node => node.click());
+  await click("#ai-assistant-button");
+  await page.waitForFunction(() => !!fixture.late);
+  await click("#ai-assistant-history");
+  await click('[data-chat-id="second"] .ai-history-open');
+  await page.waitForFunction(() => !!document.querySelector("[data-apply]"));
+  await page.evaluate(() => {
+    fixture.late();
+    document.querySelector("[data-apply]").click();
+    if (!document.querySelector("#ai-proposal-dialog").open) throw new Error("Review did not open");
+    Object.defineProperty(document, "hidden", { value: true, configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    delete document.hidden;
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.waitForFunction(() => !!fixture.resumeDesign);
+  assert.equal(await page.locator("#ai-proposal-dialog[open], [data-apply]").count(), 0);
+  await expect(page.locator(".ai-message__content")).toHaveText("Second prompt");
+  await page.evaluate(() => fixture.resumeDesign());
+  await expect(page.locator(".ai-message__content")).toHaveText("Updated prompt");
+  assert.deepEqual(await page.evaluate(() => fixture.reads), [
+    ["first", "snapshot", 0], ["first", "progress", 7], ["second", "snapshot", 0], ["second", "snapshot", 7],
+  ]);
+  await click("#ai-assistant-settings");
+  await page.getByRole("button", { name: "Connect Codex" }).click();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => fixture.login());
+  await page.waitForFunction(() => fixture.logins.length);
+  assert.deepEqual(await page.evaluate(() => fixture.logins), ["DELETE"]);
+  assert.deepEqual(errors, []);
 });
