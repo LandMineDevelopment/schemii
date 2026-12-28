@@ -7,6 +7,8 @@ import logging
 import secrets
 from collections.abc import Callable
 
+from schemii.common.metadata.member_lease import MemberLease
+
 from .execution import MigrationExecutionCoordinator
 from .repository import ExecutionWork
 
@@ -30,7 +32,10 @@ class MigrationExecutionWorker:
         lease_seconds = coordinator.lease_ttl.total_seconds()
         heartbeat = heartbeat_interval_seconds or min(30.0, lease_seconds / 3)
         if heartbeat <= 0 or heartbeat >= lease_seconds:
-            raise ValueError("migration worker heartbeat must be shorter than its lease")
+            raise ValueError(
+                "migration worker heartbeat must be shorter than its lease"
+            )
+        self._member: MemberLease | None = None
         self._coordinator = coordinator
         self._can_claim = can_claim
         self._poll_interval_seconds = poll_interval_seconds
@@ -45,15 +50,14 @@ class MigrationExecutionWorker:
     def worker_id(self) -> str:
         return self._worker_id
 
-    async def start(self) -> None:
+    async def start(self, *, member: MemberLease | None = None) -> None:
         if self._task is not None:
             return
+        self._member = member
         self._loop = asyncio.get_running_loop()
         self._stop.clear()
         self._wake.set()
-        self._task = asyncio.create_task(
-            self._run(), name="schemii-migration-worker"
-        )
+        self._task = asyncio.create_task(self._run(), name="schemii-migration-worker")
 
     def stop_claiming(self) -> None:
         self._stop.set()
@@ -78,6 +82,8 @@ class MigrationExecutionWorker:
     def _claim(self) -> ExecutionWork | None:
         if self._stop.is_set() or not self._can_claim():
             return None
+        if self._member is not None and not self._member.accepting:
+            return None
         return self._coordinator.claim_next(self._worker_id)
 
     async def run_once(self) -> bool:
@@ -96,7 +102,9 @@ class MigrationExecutionWorker:
                 if await self.run_once():
                     continue
             except Exception:
-                LOGGER.exception("Migration worker could not claim or process durable work")
+                LOGGER.exception(
+                    "Migration worker could not claim or process durable work"
+                )
             if self._stop.is_set():
                 break
             try:

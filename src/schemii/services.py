@@ -143,9 +143,12 @@ def _assemble(
             ),
         )
     )
+    execution_lease_ttl = timedelta(seconds=selected_admin.migrations.execution_lease_seconds)
     migration_repository = (
         PostgresMigrationRepository(
             metadata.connection_factory,
+            member=getattr(metadata, "member", None),
+            lease_ttl=execution_lease_ttl,
             history_action_limit=history_limit,
         )
         if metadata.connection_factory is not None
@@ -167,9 +170,7 @@ def _assemble(
         workspaces=workspaces,
         designs=designs,
         plan_ttl=timedelta(seconds=selected_admin.migrations.review_ttl_seconds),
-        execution_lease_ttl=timedelta(
-            seconds=selected_admin.migrations.execution_lease_seconds
-        ),
+        execution_lease_ttl=execution_lease_ttl,
         limit_events=metadata.limit_events,
     )
     console_repository = (

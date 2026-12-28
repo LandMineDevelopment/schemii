@@ -7,7 +7,7 @@ import secrets
 import threading
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import (
     Any,
     Callable,
@@ -29,7 +29,9 @@ from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import ConnectionNotFoundError, WriteCancelledError, WriteCheck
+from schemii.common.metadata.permits import Owner
 from schemii.schemii.ai.source_decision import ApprovedSource
+from .claims import claim
 from schemii.schemii.designs.history_retention import prune_postgres_history
 from schemii.schemii.designs.models import SchemiiDesignReplace
 from schemii.schemii.designs.store import (
@@ -168,6 +170,7 @@ class ExecutionRecord:
     lease_expires_at: datetime | None = None
     assistant_target: TargetBinding | None = None
     assistant_sources: tuple[ApprovedSource, ...] = ()
+    lease_observed_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1040,9 +1043,12 @@ class PostgresMigrationRepository:
         connection_factory: Callable[[], Any],
         *,
         history_action_limit: int = 100,
+        member: Owner | None = None,
+        lease_ttl: timedelta = timedelta(minutes=2),
     ) -> None:
         if history_action_limit < 1:
             raise ValueError("history_action_limit must be positive")
+        self._member, self._lease_ttl = member, lease_ttl
         self._connection_factory = connection_factory
         self._history_action_limit = history_action_limit
 
@@ -1371,77 +1377,12 @@ class PostgresMigrationRepository:
         lease_owner: str,
         lease_expires_at: datetime,
     ) -> ExecutionWork | None:
-        with self._transaction() as connection:
+        with self._transaction(claiming=True) as connection:
             with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    SELECT execution.*,
-                           sync.status AS sync_status,
-                           CASE
-                               WHEN execution.status = 'applying' THEN 'reconcile'
-                               WHEN execution.status = 'reserved' THEN 'execute'
-                               ELSE 'sync'
-                           END AS work_kind
-                    FROM schemii.migration_executions AS execution
-                    LEFT JOIN schemii.migration_syncs AS sync
-                      ON sync.execution_id = execution.id
-                    WHERE (
-                            execution.status = 'applying'
-                            AND execution.lease_expires_at <= %s
-                          )
-                       OR (
-                            execution.status = 'reserved'
-                            AND (
-                                execution.lease_owner IS NULL
-                                OR execution.lease_expires_at <= %s
-                            )
-                          )
-                       OR (
-                            execution.status = 'succeeded'
-                            AND execution.commit_outcome = 'committed'
-                            AND sync.status IN ('pending', 'failed')
-                            AND (
-                                execution.lease_owner IS NULL
-                                OR execution.lease_expires_at <= %s
-                            )
-                          )
-                    ORDER BY
-                        CASE execution.status
-                            WHEN 'applying' THEN 0
-                            WHEN 'reserved' THEN 1
-                            ELSE 2
-                        END,
-                        execution.created_at,
-                        execution.id
-                    FOR UPDATE OF execution SKIP LOCKED
-                    LIMIT 1
-                    """,
-                    (claimed_at, claimed_at, claimed_at),
-                )
-                candidate = cursor.fetchone()
-                if candidate is None:
-                    return None
-                work_kind: ExecutionWorkKind = candidate.pop("work_kind")
-                candidate.pop("sync_status", None)
-                cursor.execute(
-                    """
-                    UPDATE schemii.migration_executions
-                    SET revision = revision + 1,
-                        lease_owner = %s,
-                        lease_expires_at = %s,
-                        updated_at = %s
-                    WHERE id = %s AND revision = %s
-                    RETURNING *
-                    """,
-                    (
-                        lease_owner,
-                        lease_expires_at,
-                        claimed_at,
-                        candidate["id"],
-                        candidate["revision"],
-                    ),
-                )
-                claimed = cursor.fetchone()
+                if self._member:
+                    claimed_at = self._now(cursor)
+                    lease_expires_at = claimed_at + self._lease_ttl
+                claimed, work_kind = claim(cursor, claimed_at, lease_owner, lease_expires_at)
                 if claimed is None:
                     return None
                 return ExecutionWork(
@@ -1462,13 +1403,15 @@ class PostgresMigrationRepository:
                 cursor.execute(
                     """
                     UPDATE schemii.migration_executions
-                    SET lease_expires_at = %s
+                    SET lease_expires_at = CASE WHEN %s THEN clock_timestamp() + %s ELSE %s END
                     WHERE owner_id = %s
                       AND id = %s
                       AND lease_owner = %s
                       AND status IN ('reserved', 'applying', 'succeeded')
+                      AND (%s OR lease_expires_at > clock_timestamp())
                     """,
-                    (lease_expires_at, owner_id, execution_id, lease_owner),
+                    (self._member is not None, self._lease_ttl, lease_expires_at,
+                     owner_id, execution_id, lease_owner, self._member is None),
                 )
                 return cursor.rowcount == 1
 
@@ -1476,7 +1419,7 @@ class PostgresMigrationRepository:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    "SELECT * FROM schemii.migration_executions WHERE owner_id = %s AND id = %s",
+                    "SELECT *, statement_timestamp() AS observed FROM schemii.migration_executions WHERE owner_id = %s AND id = %s",
                     (owner_id, execution_id),
                 )
                 row = cursor.fetchone()
@@ -1591,9 +1534,21 @@ class PostgresMigrationRepository:
                 )
                 if authorize is not None:
                     authorize(target)
+                if self._member:
+                    now = self._now(cursor)
+                    if recover_expired_before is not None:
+                        recover_expired_before = now
+                    elif current_record.lease_expires_at and current_record.lease_expires_at <= now:
+                        raise MigrationConflictError(
+                            "migration_execution_lease_expired",
+                            "The migration lease has expired. Check its durable outcome.",
+                        )
+                    if lease_expires_at is not None:
+                        lease_expires_at = now + self._lease_ttl
                 if current_record.lease_owner is not None:
                     lease_matches = (
                         lease_owner is not None
+                        and recover_expired_before is None
                         and lease_owner == current_record.lease_owner
                     )
                     lease_is_stale = (
@@ -2187,6 +2142,7 @@ class PostgresMigrationRepository:
             ),
             lease_owner=row["lease_owner"],
             lease_expires_at=row["lease_expires_at"],
+            lease_observed_at=row.get("observed") if self._member else None,
         )
 
     @staticmethod
@@ -2220,14 +2176,25 @@ class PostgresMigrationRepository:
     def _json_load(value: Any) -> Any:
         return json.loads(value) if isinstance(value, str) else value
 
+    @staticmethod
+    def _now(cursor: Any) -> datetime:
+        cursor.execute("SELECT clock_timestamp() AS instant")
+        return cursor.fetchone()["instant"]
+
     @contextmanager
-    def _transaction(self) -> Iterator[Any]:
+    def _transaction(self, *, claiming: bool = False) -> Iterator[Any]:
         try:
             connection = self._connection_factory()
         except Exception as error:
             raise MigrationStorageUnavailableError() from error
         try:
-            yield connection
+            if self._member:
+                with connection.cursor() as cursor:
+                    self._member.guard(cursor, role="api", existing=not claiming)
+                    yield connection
+                    self._member.guard(cursor, role="api", existing=not claiming)
+            else:
+                yield connection
             connection.commit()
         except (
             MigrationRepositoryError,

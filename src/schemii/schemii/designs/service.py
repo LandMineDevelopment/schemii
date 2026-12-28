@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar, cast
 
 from schemii.common.backends.budgets import ReadBudget
 from schemii.common.backends.design import (
@@ -18,12 +18,14 @@ from schemii.common.backends.design import (
 )
 from schemii.common.backends.registry import design_dialect
 from schemii.common.backends.schema import SchemaModel
-from schemii.schemii.workspaces.snapshot_models import SnapshotWorkspace
 
 from .deletion_impact import validate_design_transition
 from .models import (
     ChangedDefinition, DefinitionReview, SchemiiDesign, SchemiiDesignExport, SchemiiDesignExportRequest,
 )
+
+if TYPE_CHECKING:
+    from schemii.schemii.workspaces.snapshot_models import SnapshotWorkspace
 
 
 Document = TypeVar("Document", SchemiiDesignContent, DefinitionDesign)

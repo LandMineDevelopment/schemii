@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Iterator
 from uuid import UUID
 
@@ -13,6 +13,7 @@ from schemii.common.backends.console import (
     ConsoleTransaction,
     ReportCancellation,
 )
+from schemii.common.metadata.maintenance import Page
 from schemii.common.metadata.permits import Owner
 
 from .control_store import ManagedControls
@@ -235,58 +236,128 @@ class ReceiptStore:
             self._transaction(existing=True, control=True) as connection,
             connection.cursor() as cursor,
         ):
-            cursor.execute(
-                """
-                UPDATE schemii.console_executions e
-                   SET status = CASE WHEN status IN ('reserved','running') THEN 'failed' ELSE status END,
-                       revision = revision + 1,
-                       error_code = CASE WHEN status IN ('reserved','running')
-                                         THEN 'console_execution_interrupted' ELSE error_code END,
-                       error_message = CASE WHEN status IN ('reserved','running')
-                                         THEN 'Console execution stopped before producing a result' ELSE error_message END,
-                       updated_at = %s, owner_lost_at = clock_timestamp()
-                 WHERE (status IN ('reserved','running') OR
-                        (runtime_id IS NOT NULL AND status = 'succeeded' AND delivery_finished_at IS NULL))
-                   AND owner_lost_at IS NULL AND """
-                + _ABANDONED,
-                (now, self.controls is not None),
-            )
+            _recover(cursor, now, self.controls is not None, _EXECUTIONS)
 
     def recover_transactions(self, now):
         with (
             self._transaction(existing=True, control=True) as connection,
             connection.cursor() as cursor,
         ):
-            cursor.execute(
-                """
-                UPDATE schemii.console_transactions
-                   SET status = CASE WHEN commit_pending THEN 'uncertain' ELSE 'expired' END,
-                       commit_pending = false, revision = revision + 1,
-                       updated_at = %s, expires_at = LEAST(%s, maximum_expires_at)
-                 WHERE status IN ('open','failed') AND """
-                + _ABANDONED,
-                (now, now, self.controls is not None),
-            )
+            _recover(cursor, now, self.controls is not None, _TRANSACTIONS)
 
 
-# Recovery is valid only in the admitted profile. In a cluster, membership
-# expiry is loss of delivery authority, never evidence of target rollback.
-_ABANDONED = """
-    EXISTS (
-        SELECT 1 FROM metadata.deployment d
-         WHERE d.phase = 'open' AND d.profile = CASE WHEN %s THEN 'cluster' ELSE 'single' END
-           AND (d.profile = 'single' OR (
-                NOT EXISTS (
-                    SELECT 1 FROM metadata.app_members m
-                     WHERE m.incarnation = runtime_id AND m.epoch = d.epoch
-                ) OR EXISTS (
-                    -- A pending renewal can still commit after the old expiry.
-                    -- Only a locked stale incarnation is positive evidence of loss.
-                    SELECT 1 FROM metadata.app_members m
-                     WHERE m.incarnation = runtime_id AND m.epoch = d.epoch
-                       AND (m.state NOT IN ('ready','draining') OR m.expires_at <= clock_timestamp())
-                       FOR SHARE SKIP LOCKED
-                )
-           ))
+_BATCH = 64
+_EXECUTIONS = (
+    "schemii.console_executions",
+    """(status IN ('reserved','running') OR
+        (runtime_id IS NOT NULL AND status = 'succeeded' AND delivery_finished_at IS NULL))
+       AND owner_lost_at IS NULL""",
+    """status = CASE WHEN status IN ('reserved','running') THEN 'failed' ELSE status END,
+       revision = revision + 1,
+       error_code = CASE WHEN status IN ('reserved','running')
+                         THEN 'console_execution_interrupted' ELSE error_code END,
+       error_message = CASE WHEN status IN ('reserved','running')
+                         THEN 'Console execution stopped before producing a result' ELSE error_message END,
+       updated_at = %(now)s, owner_lost_at = clock_timestamp()""",
+)
+_TRANSACTIONS = (
+    "schemii.console_transactions",
+    "status IN ('open','failed')",
+    """status = CASE WHEN commit_pending THEN 'uncertain' ELSE 'expired' END,
+       commit_pending = false, revision = revision + 1,
+       updated_at = %(now)s, expires_at = LEAST(%(now)s, maximum_expires_at)""",
+)
+
+
+def _recover(cursor, now, cluster, spec):
+    # An absent incarnation is lost. An expired one must also be lockable.
+    # A renewal may still be committing after the last visible deadline.
+    table, active, repair = spec
+    cursor.execute(
+        f"""
+        UPDATE {table} SET {repair}
+         WHERE id IN (
+            SELECT id FROM {table}
+             WHERE {active} AND EXISTS (
+                 SELECT FROM metadata.deployment d
+                  WHERE d.phase = 'open' AND d.profile = %(profile)s
+                    AND (d.profile = 'single' OR NOT EXISTS (
+                        SELECT FROM metadata.app_members m
+                         WHERE m.incarnation = runtime_id AND m.epoch = d.epoch
+                    ) OR EXISTS (
+                        SELECT FROM metadata.app_members m
+                         WHERE m.incarnation = runtime_id AND m.epoch = d.epoch
+                           AND (m.state NOT IN ('ready','draining') OR m.expires_at <= clock_timestamp())
+                         FOR SHARE SKIP LOCKED
+                    ))
+             )
+             ORDER BY runtime_id, id LIMIT %(limit)s FOR UPDATE SKIP LOCKED
+         )
+        """,
+        {
+            "now": now,
+            "limit": _BATCH if cluster else None,
+            "profile": "cluster" if cluster else "single",
+        },
     )
-"""
+    return cursor.rowcount
+
+
+def prune_receipts(cursor, before, limit=None):
+    # INSERT may commit without the caller ever registering its local watcher.
+    # Race claim under the receipt lock. A running receipt never ages out here.
+    cursor.execute(
+        """
+        UPDATE schemii.console_executions
+           SET status = 'failed', revision = revision + 1,
+               error_code = 'console_execution_interrupted',
+               error_message = 'The query was not dispatched.',
+               delivery_finished_at = statement_timestamp(), updated_at = statement_timestamp()
+         WHERE status = 'reserved' AND id IN (
+             SELECT id FROM schemii.console_executions
+              WHERE status = 'reserved' AND created_at <= %s
+              ORDER BY created_at, id LIMIT %s FOR UPDATE SKIP LOCKED
+         )
+        """,
+        (before, limit),
+    )
+    expired = cursor.rowcount
+    cursor.execute(
+        """
+        DELETE FROM schemii.console_executions WHERE id IN (
+            SELECT id FROM schemii.console_executions
+             WHERE status NOT IN ('reserved', 'running')
+               AND (runtime_id IS NULL OR delivery_finished_at IS NOT NULL OR owner_lost_at IS NOT NULL)
+               AND updated_at < %s
+             ORDER BY updated_at, id LIMIT %s FOR UPDATE SKIP LOCKED
+        )
+        """,
+        (before, limit),
+    )
+    queries = cursor.rowcount
+    cursor.execute(
+        """
+        DELETE FROM schemii.console_transactions WHERE id IN (
+            SELECT t.id FROM schemii.console_transactions t
+             WHERE t.status NOT IN ('open', 'failed', 'uncertain')
+               AND t.updated_at < %s
+               AND NOT EXISTS (
+                   SELECT FROM schemii.console_executions e WHERE e.transaction_id = t.id
+               )
+             ORDER BY t.updated_at, t.id LIMIT %s FOR UPDATE OF t SKIP LOCKED
+        )
+        """,
+        (before, limit),
+    )
+    return expired, queries, cursor.rowcount
+
+
+def maintain_receipts(cursor, *, ttl: int) -> Page:
+    cursor.execute("SELECT statement_timestamp() AS instant")
+    now = cursor.fetchone()["instant"]
+    counts = [
+        _recover(cursor, now, True, _EXECUTIONS),
+        _recover(cursor, now, True, _TRANSACTIONS),
+        *prune_receipts(cursor, now - timedelta(seconds=ttl), _BATCH),
+    ]
+    return Page(sum(counts), _BATCH in counts)

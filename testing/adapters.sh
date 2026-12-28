@@ -211,6 +211,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/owner_turns.py,dst=/testing/owner_turns.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_credentials.py,dst=/testing/owner_credentials.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_pi.py,dst=/testing/owner_pi.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/owner_maintenance.py,dst=/testing/owner_maintenance.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \

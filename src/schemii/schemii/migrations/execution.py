@@ -316,7 +316,7 @@ class MigrationExecutionCoordinator:
                 "The migration execution changed after it was opened",
                 details={"currentExecutionRevision": execution.revision},
             )
-        now = self._clock()
+        now = execution_record.lease_observed_at or self._clock()
         if (
             execution_record.lease_owner is not None
             and execution_record.lease_expires_at is not None
@@ -333,10 +333,10 @@ class MigrationExecutionCoordinator:
             if execution.sync_status == "succeeded":
                 return execution
             return self._sync_committed(
-                owner_id,
-                plan or self._plan(owner_id, execution.plan_id),
+                owner_id, plan or self._plan(owner_id, execution.plan_id),
                 execution_record,
                 expected=expected, sources=sources,
+                recover_expired=execution_record.lease_observed_at is not None,
             )
         if execution.status not in {
             "reserved",
@@ -831,7 +831,7 @@ class MigrationExecutionCoordinator:
                 recover_expired=recover_expired,
             ).execution
         catalog, merged = result
-        if not committed:
+        if not committed or recover_expired:
             execution_record = self._transition_execution(
                 execution_record,
                 status="succeeded",
@@ -1003,7 +1003,7 @@ class MigrationExecutionCoordinator:
             and effective_sync_status in {"pending", "failed"}
         )
         lease_owner = record.lease_owner
-        if retains_lease and lease_owner is None:
+        if retains_lease and (lease_owner is None or recover_expired):
             # Manual reconciliation also needs a fence while it records the
             # committed target in metadata. A crash simply lets this lease age
             # out and the normal sync-only worker path resumes the operation.
