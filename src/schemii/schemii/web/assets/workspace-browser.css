@@ -130,6 +130,8 @@
 .data-grid thead strong { color: #cbe0ef; }
 .data-grid thead small { margin-top: 2px; color: var(--muted); font-size: 11px; font-weight: 500; }
 .data-grid td.is-null { color: var(--muted); font-style: italic; }
+.data-grid td { white-space: pre; }
+.data-grid td.is-number { text-align: right; font-variant-numeric: tabular-nums; }
 .relation-preview-dialog .ui-dialog__actions > span { margin-right: auto; color: var(--muted); font-size: 12px; }
 .type-dialog-toolbar { display: grid; grid-template-columns: minmax(190px, 1fr) auto auto auto; }
 .type-dialog-toolbar > span { margin-right: 0; white-space: nowrap; }

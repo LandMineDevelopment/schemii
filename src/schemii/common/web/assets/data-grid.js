@@ -7,15 +7,26 @@ export function formatDataCell(value) {
   return String(value);
 }
 
-function createDataRow(row, rowNumber) {
+export function displayDataCell(value) {
+  // Preserve the original for copy and download. Quote only ambiguous text.
+  if (typeof value === "string" && (!value || /^\s|\s$|\s{2}|[\t\r\n]/u.test(value))) {
+    return JSON.stringify(value);
+  }
+  return formatDataCell(value);
+}
+
+const numericType = /^(?:smallint|integer|bigint|numeric|decimal|real|double precision|float\d*|int\d*)(?:\([\d, ]+\))?$/i;
+
+function createDataRow(row, rowNumber, numeric) {
   const tableRow = element("tr");
   tableRow.append(element("th", { text: rowNumber, attrs: { scope: "row" } }));
-  row.forEach(value => {
-    const text = formatDataCell(value);
+  row.forEach((value, index) => {
+    const text = displayDataCell(value);
     const cell = document.createElement("td");
     cell.textContent = text;
     if (text) cell.title = text;
     if (value === null) cell.className = "is-null";
+    else if (numeric[index] || typeof value === "number") cell.className = "is-number";
     tableRow.append(cell);
   });
   return tableRow;
@@ -25,7 +36,8 @@ export function appendDataGridRows(viewport, rows, { rowOffset = 0 } = {}) {
   const body = viewport?.querySelector("tbody");
   if (!body) return 0;
   const fragment = viewport.ownerDocument.createDocumentFragment();
-  rows.forEach((row, rowIndex) => fragment.append(createDataRow(row, rowOffset + rowIndex + 1)));
+  const numeric = Array.from(viewport.querySelectorAll("thead small"), node => numericType.test(node.textContent));
+  rows.forEach((row, rowIndex) => fragment.append(createDataRow(row, rowOffset + rowIndex + 1, numeric)));
   body.append(fragment);
   return rows.length;
 }
@@ -116,7 +128,8 @@ export function createDataGrid({ columns, rows, rowOffset = 0, className = "" })
   head.append(headRow);
 
   const body = element("tbody");
-  rows.forEach((row, rowIndex) => body.append(createDataRow(row, rowOffset + rowIndex + 1)));
+  const numeric = columns.map(column => numericType.test(column.dataType));
+  rows.forEach((row, rowIndex) => body.append(createDataRow(row, rowOffset + rowIndex + 1, numeric)));
   table.append(head, body);
   viewport.append(table);
   return viewport;

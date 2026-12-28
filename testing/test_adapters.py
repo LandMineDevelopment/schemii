@@ -216,6 +216,12 @@ def exercise(state, admin, user, timings, fixture, reader, writer):
         with case("null-duplicate-aliases"):
             result, = db.execute((Statement("SELECT NULL AS x, 7 AS x"),))
             assert [c.name for c in result.columns] == ["x", "x"] and result.rows == ((None, 7),)
+        with case("result-values"):
+            sql = "SELECT 9007199254740992, 9007199254740993, 9223372036854775807, NULL, '', 7" + fixture.extra_values
+            with closing(db.open_read((Statement(sql),), page_memory_bytes=4096)) as read:
+                row, = read.page(0, 0, 1, session=db)
+                assert row == ("9007199254740992", "9007199254740993", "9223372036854775807",
+                               None, "", 7, *fixture.extra_cells)
         with case("quote"):
             sql = "SELECT 1 AS " + dialect.quote_identifier('a"b')
             assert db.execute((Statement(sql),))[0].columns[0].name == 'a"b'

@@ -59,7 +59,7 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     const cached = cards.get(tab);
     if (!cached) return;
     const { progress, download } = cached;
-    download.disabled = Boolean(tab.resultSet.cancellation);
+    download.disabled = Boolean(tab.loadingMore || tab.resultSet.cancellation);
     if (tab.resultSet.cancellation) {
       const count = tab.page.rows.length;
       progress.textContent = `${count} row${count === 1 ? "" : "s"} loaded · Cancelled. Run again to export.`;
