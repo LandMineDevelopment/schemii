@@ -55,6 +55,8 @@ normalize_port() {
   printf '%s\n' "$port"
 }
 
+source "$ROOT_DIR/dev/instances.sh"
+
 # Strip the launcher option before dispatching the remaining action and arguments.
 port_option=
 instance_name=
@@ -97,7 +99,6 @@ if (( destroy_data || confirm_destroy )); then
 fi
 if [[ "${1-}" == --list ]]; then
   [[ $# == 1 && -z "$port_option$instance_name" ]] || fail "--list takes no instance selector"
-  source "$ROOT_DIR/dev/instances.sh"
   instance_resolve list
   exit 0
 fi
@@ -116,7 +117,6 @@ case "${1-}" in
       *) fail "invalid SQLite arguments; see ./start.sh --help" ;;
     esac
     if [[ -n "$instance_name" ]]; then
-      source "$ROOT_DIR/dev/instances.sh"
       instance_resolve sqlite
     else
       SCHEMII_TEST_APP_PORT="$(normalize_port "${SCHEMII_TEST_APP_PORT-$CANONICAL_PORT}")" ||
@@ -134,7 +134,6 @@ case "${1-}" in
       [[ -n "$instance_name" && -z "$port_option" &&
          ( "$1" == --logs && $# == 2 || "$1" != --logs && $# == 1 ) ]] ||
         fail "$1 requires an explicit instance --name and takes no --port"
-      source "$ROOT_DIR/dev/instances.sh"
       instance_resolve "${1#--}"
       if [[ "$1" == --show-admin-credentials ]]; then
         instance_show_admin_credentials
@@ -168,7 +167,6 @@ case "${1-}" in
       [[ "${SCHEMII_RESET_MIGRATION_DEMO-0}" == 0 ]] || fail "SCHEMII_RESET_MIGRATION_DEMO requires the canonical port $CANONICAL_PORT"
       [[ -z "${SCHEMII_RUNTIME_RECEIPT-}${SCHEMII_START_TIMING_FILE-}" ]] ||
         fail "launcher timing and runtime receipts require the canonical port $CANONICAL_PORT"
-      source "$ROOT_DIR/dev/instances.sh"
       if [[ "$instance_action" == start ]]; then
         # Even an explicit bash -x must not trace instance secret generation.
         set +x
@@ -181,12 +179,7 @@ case "${1-}" in
 esac
 
 SCHEMII_STACK_ORIGIN="https://localhost:${SCHEMII_TEST_APP_PORT}"
-SCHEMII_STACK_TRUSTED_ORIGINS="$SCHEMII_STACK_ORIGIN"
-if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]]; then
-  SCHEMII_STACK_TRUSTED_ORIGINS+=",$CANONICAL_PREVIEW_ORIGIN"
-fi
-
-export SCHEMII_STACK_PROJECT SCHEMII_STACK_TRUSTED_ORIGINS
+export SCHEMII_STACK_PROJECT
 COMPOSE_FILE="${ROOT_DIR}/compose.test.yaml"
 
 # Local Compose deployment configuration. Environment values may override these defaults.
@@ -649,6 +642,8 @@ fi
 if [[ -n "$SCHEMII_PI_PROTOTYPE_URL" ]]; then
   compose_args+=(--profile ai-prototype-runtime)
 fi
+
+if [[ "$SCHEMII_LAUNCH_ACTION" != logs ]]; then instance_public_origins; fi
 
 if ! certificate_is_current; then
   printf 'Creating a persistent local HTTPS certificate for localhost and 127.0.0.1...\n'

@@ -1,8 +1,6 @@
 """Authenticate APIs and enforce product capabilities at the HTTP boundary."""
 from collections.abc import Awaitable, Callable
 import re
-import os
-from urllib.parse import urlsplit
 
 from starlette.datastructures import MutableHeaders
 from starlette.requests import Request
@@ -10,28 +8,11 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.responses import JSONResponse
 
 from schemii.common.api.errors import metadata_storage_error_response
+from schemii.common.api.origins import same_origin
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.metadata.models import Principal
 from .service import COOKIE, PRODUCT_CAPABILITIES, SCHEMER_AUTHOR, PROVISION_CAPABILITY
 from .sessions import SessionIdentity
-
-# The tailnet preview routes only to the canonical desktop port.
-CANONICAL_PORT = "8001"
-CANONICAL_PREVIEW_ORIGIN = "https://omarchy.taile4f57f.ts.net"
-
-
-def default_trusted_origins():
-    port = os.getenv("SCHEMII_TEST_APP_PORT", CANONICAL_PORT)
-    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1024 <= int(port) <= 65535:
-        return ""
-    port = str(int(port))
-    local_origin = f"https://localhost:{port}"
-    return (
-        f"{local_origin},{CANONICAL_PREVIEW_ORIGIN}"
-        if port == CANONICAL_PORT
-        else local_origin
-    )
-
 
 PUBLIC = {'/api/v1/auth/status','/api/v1/auth/setup','/api/v1/auth/login','/api/v1/readiness'}
 REPORT_READ = re.compile(r'^/api/v1/schemer/dashboards(?:/[^/]+(?:/context)?)?$')
@@ -47,7 +28,8 @@ def permits_api(path, method, capabilities):
     rights = set(capabilities)
     author_products = bool(rights.intersection({'schemii:access','schemoo:access'})) or (
         'schemer:access' in rights and SCHEMER_AUTHOR in rights)
-    if path in ACCOUNT_ENDPOINTS: return True
+    if path in ACCOUNT_ENDPOINTS:
+        return True
     if path.startswith(('/api/v1/admin/','/_developer/','/api/v1/developer')) or path in DEVELOPER_ENDPOINTS:
         return PROVISION_CAPABILITY in rights
     if path.startswith('/api/v1/schemii/'):
@@ -55,9 +37,12 @@ def permits_api(path, method, capabilities):
     if path.startswith('/api/v1/schemoo/'):
         return 'schemoo:access' in rights
     if path.startswith('/api/v1/schemer/'):
-        if SCHEMER_AUTHOR in rights and 'schemer:access' in rights: return True
-        if 'schemer:access' not in rights: return False
-        if SCHEMER_AI.fullmatch(path): return True
+        if SCHEMER_AUTHOR in rights and 'schemer:access' in rights:
+            return True
+        if 'schemer:access' not in rights:
+            return False
+        if SCHEMER_AI.fullmatch(path):
+            return True
         return ((method in {'GET','HEAD'} and bool(REPORT_READ.fullmatch(path)))
                 or (method == 'POST' and bool(REPORT_RUN.fullmatch(path))))
     if path == '/api/v1/connections' or path.startswith('/api/v1/connections/'):
@@ -130,17 +115,8 @@ class AuthenticationMiddleware:
     async def _authorize(self, request: Request) -> JSONResponse | None:
         service = request.app.state.auth
         path = request.url.path
-        if request.method not in {'GET','HEAD','OPTIONS'}:
-            origin=request.headers.get('origin')
-            referer=request.headers.get('referer')
-            if not origin and referer:
-                parsed=urlsplit(referer)
-                origin=f'{parsed.scheme}://{parsed.netloc}'
-            # Same-origin only. The TLS proxy preserves the browser Host header.
-            expected='https://'+request.headers.get('host','')
-            trusted = set(os.getenv("SCHEMII_TRUSTED_ORIGINS", default_trusted_origins()).split(","))
-            if origin != expected and origin not in trusted:
-                return JSONResponse({'detail':'Same-origin request required'},status_code=403)
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and not same_origin(request.headers):
+            return JSONResponse({"detail": "Same-origin request required"}, status_code=403)
         if path in PUBLIC:
             return None
         try:
@@ -149,7 +125,8 @@ class AuthenticationMiddleware:
             )
         except MetadataStorageUnavailableError as error:
             return metadata_storage_error_response(request, error)
-        if not identity: return JSONResponse({'detail':'Sign in required'},status_code=401)
+        if not identity:
+            return JSONResponse({'detail':'Sign in required'},status_code=401)
         request.state.principal = Principal(user_id=identity.user["id"], authentication_source="session")
         request.state.session_identity = identity
         if not allowed:
