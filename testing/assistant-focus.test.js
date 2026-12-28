@@ -194,6 +194,11 @@ test("Schemii retires late polls, revoked approvals and a closed device login", 
       }
       if (pathname.endsWith("/login")) return new Promise(resolve => { state.login = () => resolve(Response.json({ id: "device" })); });
       if (pathname.endsWith("/logins/device")) state.logins.push(method);
+      if (pathname.endsWith("/query-result")) {
+        const rows = value => Response.json({ columns: [{ name: "value" }], rows: [[value]] });
+        if (state.oldRows) return rows("Fresh");
+        return new Promise(resolve => { state.oldRows = () => resolve(rows("Stale")); });
+      }
       if (!pathname.endsWith("/activity")) return Response.json({});
       const id = pathname.split("/").at(-2);
       state.reads.push([id, searchParams.get("view"), Number(searchParams.get("after"))]);
@@ -205,7 +210,10 @@ test("Schemii retires late polls, revoked approvals and a closed device login", 
       });
       return Response.json({
         ...pageFor(id, "Updated prompt"), status: "idle",
-        operations: [{ id: "saved", kind: "design_change", status: "succeeded" }],
+        operations: [
+          { id: "saved", kind: "design_change", status: "succeeded" },
+          { id: "query", kind: "data_read", status: "succeeded" },
+        ],
       });
     };
   });
@@ -242,6 +250,17 @@ test("Schemii retires late polls, revoked approvals and a closed device login", 
   assert.deepEqual(await page.evaluate(() => fixture.reads), [
     ["first", "snapshot", 0], ["first", "progress", 7], ["second", "snapshot", 0], ["second", "snapshot", 7],
   ]);
+  const result = page.locator('[data-operation-id="query"] .ai-operation__result');
+  await click("[data-show-result]");
+  await expect(result).toContainText("Loading");
+  await click("#ai-assistant-close");
+  await click("#ai-assistant-button");
+  await page.waitForFunction(() => fixture.reads.length > 4);
+  await expect(result).toBeEmpty();
+  await click("[data-show-result]");
+  await expect(result.locator("td")).toHaveText("Fresh");
+  await page.evaluate(() => fixture.oldRows());
+  await expect(result.locator("td")).toHaveText("Fresh");
   await click("#ai-assistant-settings");
   await page.getByRole("button", { name: "Connect Codex" }).click();
   await page.keyboard.press("Escape");

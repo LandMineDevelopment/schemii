@@ -22,7 +22,10 @@ export function bindAssistantConsole({
     results.get(operationId)?.abort();
     const read = new AbortController();
     results.set(operationId, read);
-    target.innerHTML = "<p>Loading temporary rows…</p>";
+    const loading = document.createElement("p");
+    loading.textContent = "Loading temporary rows…";
+    target.replaceChildren(loading);
+    read.signal.addEventListener("abort", () => loading.remove(), { once: true });
     try {
       const page = await requestJson(`/api/v1/schemii/ai/chats/${chatId}/operations/${operationId}/query-result`, { signal: read.signal });
       if (read.signal.aborted || getChat()?.id !== chatId) return;
@@ -135,7 +138,7 @@ export function bindAssistantConsole({
       }
     }
   }, { signal });
-  window.addEventListener("pagehide", invalidateConsoleLink, { signal });
+  window.addEventListener("pagehide", reset, { signal });
   signal.addEventListener("abort", reset, { once: true });
   return { setWorkspace, reset, beginConsoleLink, openConsole, showQueryResult };
 }
