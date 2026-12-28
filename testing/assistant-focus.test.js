@@ -270,6 +270,44 @@ test("Schemii retires late polls, revoked approvals and a closed device login", 
   assert.deepEqual(errors, []);
 });
 
+test("dismissing an unavailable proposal leaves a way to reuse the chat", async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: phone });
+  page.setDefaultTimeout(1800);
+  await loadPage(page, "schemii");
+  await page.evaluate(async () => {
+    (await import("/assets/common/ui.js")).initializeUi();
+    const chat = { id:"saved", title:"Notes", workspaceId:"test", revision:1,
+      status:"waiting_approval", providerId:"openai", modelId:"test" };
+    const proposal = { id:"p", turnId:"paused", status:"pending", actionType:"app_action",
+      details:{}, summary:"Database action unavailable" };
+    window.actions = [];
+    window.fetch = async (path, { method }) => {
+      if (method !== "GET") actions.push([method, path]);
+      if (new URL(path, location.href).pathname.endsWith("/status")) return Response.json({ providers:[{ id:"openai", name:"Personal",
+        available:true, models:[{ id:"test", name:"Analyst", status:"active" }] }] });
+      if (path.includes("/chats?")) return Response.json({ chats:[chat] });
+      if (method === "DELETE") proposal.status = "dismissed";
+      if (path.endsWith("/cancel")) chat.status = "idle";
+      if (path.includes("/activity?")) return Response.json({ status:chat.status, turnId:"paused",
+        proposals:[proposal], messages:[], operations:[], events:[], nextSequence:1 });
+      return Response.json({});
+    };
+    (await import("/assets/ai-assistant.js")).mountAssistant();
+  });
+  await page.locator("#ai-assistant-button").click();
+  await page.locator("[data-dismiss]").click();
+  await expect(page.locator("[data-continue-turn]")).toBeVisible();
+  await page.getByRole("button", { name:"End turn" }).click();
+  await page.locator("#ai-assistant-input").fill("Next question");
+  await expect(page.getByRole("button", { name:"Send message" })).toBeEnabled();
+  assert.deepEqual(await page.evaluate(() => actions), [
+    ["DELETE", "/api/v1/schemii/ai/chats/saved/proposals/p"],
+    ["POST", "/api/v1/schemii/ai/chats/saved/turns/paused/cancel"],
+  ]);
+});
+
 test("working approval recovery survives an interrupted submission and remount without replay", async t => {
   const browser = await chromium.launch();
   t.after(() => browser.close());

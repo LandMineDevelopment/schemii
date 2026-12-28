@@ -268,10 +268,15 @@ export function createAssistantTimeline({
       return section;
     });
     if (approval === "resolved") {
-      const recovery = document.createElement("div"); recovery.className = "ai-operation";
-      const copy = document.createElement("p"); copy.textContent = "No approvals are pending. Continue to resume the answer.";
-      const button = document.createElement("button"); button.type = "button"; button.className = "ui-button compact primary"; button.dataset.continueTurn = ""; button.textContent = "Continue answer";
-      recovery.append(copy, button);
+      const actions = element("footer");
+      if (turnId) actions.append(element("button", { type: "button", className: "ui-button compact",
+        text: "End turn", dataset: { cancelTurn: turnId } }));
+      actions.append(element("button", { type: "button", className: "ui-button compact primary",
+        text: "Continue answer", dataset: { continueTurn: "" } }));
+      const recovery = element("div", { className: "ai-operation" }, [
+        element("p", { text: turnId ? "Resume this answer or end the turn to ask a new question." : "No approvals are pending." }),
+        actions,
+      ]);
       if (nodes.length) nodes.at(-1).append(recovery); else nodes.push(recovery);
     }
     transcript.replaceChildren(...(nodes.length ? nodes : [emptyTranscript()]));

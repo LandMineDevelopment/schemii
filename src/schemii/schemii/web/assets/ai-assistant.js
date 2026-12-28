@@ -436,6 +436,10 @@ export function mountAssistant({ onDesignSaved } = {}) {
   }, { signal });
 
   elements.body?.addEventListener("click", async event => {
+    const pause = event.target.closest(".ai-operation footer");
+    if (pause && event.target.closest("[data-continue-turn], [data-cancel-turn]")) {
+      for (const button of pause.querySelectorAll("button")) button.disabled = true;
+    }
     const continueTurn = event.target.closest("[data-continue-turn]");
     if (continueTurn) {
       const chatId = chat.id;
@@ -457,6 +461,7 @@ export function mountAssistant({ onDesignSaved } = {}) {
       setAssistantStatus(elements.status, "Stopping");
       try {
         await request(`/api/v1/schemii/ai/chats/${chatId}/turns/${cancelTurn.dataset.cancelTurn}/cancel`, { method: "POST" });
+        if (pause && !signal.aborted && chat?.id === chatId) setNotice("");
       } catch (error) {
         if (!signal.aborted && chat?.id === chatId) { setNotice(error.message, "error"); cancelTurn.disabled = false; }
       }
