@@ -171,18 +171,16 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
     from schemii.common.connections.access import CredentialMismatchError
     from schemii.common.connections.models import PostgresConnectionCreate
     from schemii.common.connections.operations import TargetChangedError, TargetOperation
+    from schemii.main import create_services
     from schemii.schemii.catalog.service import inspect_workspace_catalog
     from schemii.schemii.workspaces.models import WorkspaceCreateRecord
 
     owned_services = services is None
-    if owned_services:
-        from schemii.main import app
-
-        services = app.state.services
-        auth = app.state.auth
-    elif auth is None:
-        auth = AuthService(services.metadata.connection_factory)
+    services = services or create_services()
     try:
+        auth = auth or AuthService(services.metadata.connection_factory)
+        if owned_services:
+            services.connections.set_authority(auth)
         if not auth.enabled:
             raise DemoError("The demo requires authenticated application mode.")
         saved, target = payload["credentials"], payload["target"]
@@ -346,7 +344,7 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
         raise DemoError("The saved demo connection changed during setup; it was not replaced.") from error
     finally:
         if owned_services:
-            services.metadata.close()
+            services.close()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

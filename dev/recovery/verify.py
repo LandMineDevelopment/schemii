@@ -35,9 +35,9 @@ def verify():
         "schemii.common.metadata.migrations", "schemii.schemii.metadata.migrations",
         "schemii.schemoo.metadata.migrations", "schemii.schemer.metadata.migrations",
     ))
-    version = MetadataMigrator(connection, migrations).migrate()
     count = 0
     with connection() as db:
+        version = MetadataMigrator(migrations).migrate(db)
         with db.cursor() as cursor:
             cursor.execute("SELECT owner_id,connection_id,ciphertext,nonce,key_version FROM metadata.postgres_connection_credentials")
             for row in cursor:

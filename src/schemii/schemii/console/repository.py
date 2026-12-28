@@ -884,8 +884,8 @@ class PostgresConsoleRepository:
     def _transaction(self) -> Iterator[Any]:
         connection = self._connection_factory()
         try:
-            with connection:
-                yield connection
+            with connection as transaction:
+                yield transaction
         except ConsoleRepositoryError:
             raise
         except Exception as error:

@@ -561,16 +561,11 @@ class MetadataReadinessProbe:
 
 
 class MetadataMigrator:
-    def __init__(
-        self,
-        connection_factory: Callable[[], Any],
-        migrations: tuple[Migration, ...],
-    ) -> None:
-        self._connection_factory = connection_factory
+    def __init__(self, migrations: tuple[Migration, ...]) -> None:
         self._migrations = _validated_migrations(migrations)
 
-    def migrate(self) -> int:
-        connection = self._connection_factory()
+    def migrate(self, connection: Any) -> int:
+        """Apply the validated history on the caller's owned session."""
         try:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT pg_advisory_lock(%s)", (_MIGRATION_LOCK,))
@@ -624,8 +619,6 @@ class MetadataMigrator:
         except Exception as error:
             connection.rollback()
             raise MetadataMigrationError("metadata migration failed") from error
-        finally:
-            connection.close()
         return len(self._migrations)
 
     def _pending_migrations(self, rows: list[dict[str, Any]]) -> tuple[Migration, ...]:

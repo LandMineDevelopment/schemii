@@ -98,8 +98,10 @@ receipt. After access is revoked, the chat must hide the working-copy
 details. Record this run separately from the shared CI count.
 
 The managed-file command registers each mounted file twice and grants a
-reader access to one profile in disposable PostgreSQL metadata. A fresh
-process checks the picker, saved diagram, model, shared dashboard, drill
+reader access to one profile in disposable PostgreSQL metadata. A
+competing startup must be refused while the original app stays ready.
+After shutdown, one fresh process checks all mounted providers concurrently
+using separate sessions. It checks the picker, saved diagram, model, shared dashboard, drill
 and export. It changes grants in the active session and checks that the
 second profile cannot unlock the first profile's saved work. Record this
 run separately. It adds no cases to the shared CI count.

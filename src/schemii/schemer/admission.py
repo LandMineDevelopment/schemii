@@ -9,6 +9,7 @@ from starlette.datastructures import Headers
 from starlette.requests import Request
 
 from schemii.common.api.errors import report_capacity_response
+from schemii.common.tasks import join
 
 
 class ReportAdmission:
@@ -172,21 +173,6 @@ class ReportAdmissionMiddleware:
                 # body so a partial CSV cannot look like a successful download.
                 raise asyncio.CancelledError("Report interrupted by shutdown")
             await send_busy(scope, receive, send)
-
-
-async def join(task):
-    """A cancelled await never proves a native operation has stopped."""
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        with anyio.CancelScope(shield=True):
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    continue
-            task.result()  # Surface failures, including failed cleanup.
-        raise
 
 
 async def run_native(function, *args, **kwargs):

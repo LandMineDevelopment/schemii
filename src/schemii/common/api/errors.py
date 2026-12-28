@@ -78,6 +78,14 @@ def _response(
     )
 
 
+def not_serving_response(request: Request) -> JSONResponse:
+    return _response(
+        request,
+        ApiProblem(503, "not_serving", "This server is unavailable.", retryable=True),
+        headers={"Retry-After": "1"},
+    )
+
+
 def report_capacity_response(request: Request) -> JSONResponse:
     return _response(
         request,

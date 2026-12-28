@@ -36,7 +36,8 @@ def seed_legacy(config, writable):
     profile = "work_" + uuid4().hex
     operations = {uuid4(), uuid4()}
     with closing(MetadataConnectionFactory(config)) as factory:
-        assert MetadataMigrator(factory, history[:53]).migrate() == 53
+        with factory() as db:
+            assert MetadataMigrator(history[:53]).migrate(db) == 53
         with factory() as connection, connection.cursor() as cursor:
             cursor.execute("""
                 INSERT INTO metadata.postgres_connections
@@ -53,7 +54,8 @@ def seed_legacy(config, writable):
             assert cursor.rowcount == 1
         # The previous UI offered review only. Preserve that access, but do not
         # activate dormant import grants or grant approval during upgrade.
-        assert MetadataMigrator(factory, history[:61]).migrate() == 61
+        with factory() as db:
+            assert MetadataMigrator(history[:61]).migrate(db) == 61
         with factory() as connection, connection.cursor() as cursor:
             cursor.execute("""
                 INSERT INTO metadata.postgres_connections (id, owner_id, name, ownership, backend, writable_id)

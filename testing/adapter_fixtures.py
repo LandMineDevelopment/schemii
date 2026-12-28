@@ -5,12 +5,11 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from contextlib import contextmanager, suppress
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing, contextmanager
 from copy import copy
 from dataclasses import dataclass
 from hashlib import sha256
-from multiprocessing import get_context
 from pathlib import Path
 from secrets import token_urlsafe
 from time import monotonic
@@ -184,7 +183,7 @@ class ManagedProgress:
 
     STEPS = frozenset("""
         settings-open settings-close application-open application-close admin-setup admin-login
-        workers worker-spawn startup-ready worker-stop pool-join provider
+        workers worker-spawn startup-ready worker-stop pool-join provider competing-start stale-recovery
         register-profiles grant-reader clients-open clients-close
         reader-login discovery diagram model-discovery model-catalog model-save model-drift model-rows
         model-number-scope shared-dashboard alias-reject dashboard-read shared-drill shared-export
@@ -258,92 +257,102 @@ def persistent_files(api, admin, root, progress):
     return files
 
 
-def _init_worker(ready):
-    # Multiprocessing synchronization primitives must travel at spawn, not via the job queue.
-    global _startup
-    _startup = ready
-
-
-def _reopen_file(api, origin, env, root, registration, progress):
+def _reopen_file(api, app, origin, root, registration, progress):
+    from fastapi.testclient import TestClient
     from model_relationships import reopen_file
-    from working_claims import application
 
     progress.emit("worker-spawn", complete=True)
     fixture, = (f for f in mounted_files() if f.engine == progress.engine)
-    with progress.resource("application", application(origin, env)) as (admin, _, _):
-        # App startup recovers interrupted work across the shared metadata database.
-        with progress.step("startup-ready"):
-            _startup.wait()
+    with closing(TestClient(app, base_url=origin, headers={"Origin": origin}, follow_redirects=False)) as admin:
         with progress.step("admin-login"):
             api(admin, "POST", "/auth/login", root)
         reopen_file(api, admin, origin, fixture, registration, progress)
     progress.emit("worker-stop")
 
 
-def _abort_startup(ready):
-    # A broken barrier must not replace the original submission or worker error.
-    with suppress(Exception):
-        ready.abort()
-
-
-def _restart_files(api, origin, env, root, files, progress):
-    from working_claims import restart_worker
-
+def _restart_files(api, origin, app, root, files, progress):
+    # Parallel clients share the single restarted server, never startup recovery.
     engines = tuple(f.engine for f in mounted_files())
     assert len(engines) == len(files) and set(engines) == files.keys()
-    context = get_context("spawn")
-    # A fresh pool per pair and the startup barrier give each provider its own interpreter.
-    for index in range(0, len(engines), 2):
-        workers = {engine: copy(progress) for engine in engines[index:index + 2]}
-        ready = context.Barrier(len(workers), timeout=8)
-        with ProcessPoolExecutor(max_workers=len(workers), mp_context=context,
-                                 initializer=_init_worker, initargs=(ready,)) as pool:
-            jobs, failure = {}, None
+    jobs, failure = {}, None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for engine in engines:
+            worker = copy(progress)
+            worker.begin_provider(engine)
+            worker.emit("worker-spawn")
             try:
-                for engine, worker in workers.items():
-                    worker.begin_provider(engine)
-                    worker.emit("worker-spawn")
-                    try:
-                        job = pool.submit(restart_worker, _reopen_file, api, origin, env, root, files[engine], worker)
-                    except Exception as error:
-                        failure = error
-                        _abort_startup(ready)
-                        break
-                    jobs[job] = worker
-                # A peer past startup may still finish successfully. Record its own finish time.
-                for job in as_completed(jobs):
-                    try:
-                        job.result()
-                    except Exception as error:
-                        if failure is None:
-                            failure = error
-                            _abort_startup(ready)
-                        continue
-                    worker = jobs[job]
-                    worker.emit("worker-stop", complete=True)
-                    worker.emit("provider", complete=True)
-                    progress.last_completed = worker.last_completed
-            except BaseException:
-                _abort_startup(ready)
-                raise
-            progress.emit("pool-join")
-        progress.emit("pool-join", complete=True)
-        if failure is not None:
-            raise failure
+                job = pool.submit(_reopen_file, api, app, origin, root, files[engine], worker)
+            except Exception as error:
+                failure = error
+                break
+            jobs[job] = worker
+        for job in as_completed(jobs):
+            try:
+                job.result()
+            except Exception as error:
+                if failure is None:
+                    failure = error
+                continue
+            worker = jobs[job]
+            worker.emit("worker-stop", complete=True)
+            worker.emit("provider", complete=True)
+            progress.last_completed = worker.last_completed
+        progress.emit("pool-join")
+    progress.emit("pool-join", complete=True)
+    if failure is not None:
+        raise failure
+
+
+def _restarted(api, origin, env, root, files, progress):
+    from working_claims import application
+
+    with progress.resource("application", application(origin, env)) as (admin, _, _):
+        with admin.app.state.services.metadata.connection_factory() as db:
+            row = db.execute("SELECT document->>'status' AS status FROM metadata.ai_conversations WHERE id='startup-proof'").fetchone()
+            assert row["status"] == "failed"
+        progress.emit("startup-ready", complete=True)
+        _restart_files(api, origin, admin.app, root, files, progress)
 
 
 def check_managed(api, origin, timings):
-    # The seed container mounts this file alone and never imports the test harness.
-    from working_claims import application, claim_settings, stage
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+    from schemii.common.ai.conversation_store import ConversationStore
+    from schemii.common.metadata.serving import AlreadyServing
+    from schemii.main import create_services
+    from working_claims import application, claim_settings, restart, stage
 
     progress = ManagedProgress()
     with progress.resource("settings", claim_settings()) as (env, root, _):
         with stage(timings, "registration"), progress.resource("application", application(origin, env)) as (admin, _, _):
             files = persistent_files(api, admin, root, progress)
             assert files
+            stale = admin.app.state.services.metadata.serving
+            actor = next(iter(files.values()))[-1]
+            admin.app.state.schemoo_ai.store.create(actor, dict(
+                id="startup-proof", status="working", revision=1, modelId="probe",
+                messages=[], activity=[], updatedAt=datetime.now(timezone.utc).isoformat()))
+            with progress.step("competing-start"):
+                try:
+                    with application(origin, env):
+                        raise AssertionError("second server accepted")
+                except AlreadyServing:
+                    pass
+                assert api(admin, "GET", "/readiness")["ready"]
+        # A delayed callback cannot borrow a new session after its owner left.
+        with progress.step("stale-recovery"), patch.dict(os.environ, env), closing(create_services()) as helper:
+            factory = helper.metadata.connection_factory
+            store = ConversationStore(factory, helper.admin_config.ai, "schemoo")
+            try:
+                factory.recover(stale, lambda: store.prune(True))
+            except RuntimeError as error:
+                assert str(error) == "No serving owner for recovery"
+            else:
+                raise AssertionError("stale callback received a new database session")
+            assert store.get(actor, "startup-proof")["status"] == "working"
         progress.stage = "restart"
-        with stage(timings, "restart"), progress.step("workers"):
-            _restart_files(api, origin, env, root, files, progress)
+        with progress.step("workers"):
+            restart(timings, _restarted, api, origin, env, root, files, progress)
 
 
 if __name__ == "__main__":

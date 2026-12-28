@@ -107,9 +107,12 @@ class BulkJobService:
         finally:
             self.capacity.release()
 
+    def stop_admission(self):
+        self.closed = True
+
     def close(self):
+        self.stop_admission()
         with self.lock:
-            self.closed = True
             for stopped in self.active.values():
                 stopped.set()
             active = [(self.active_owners[key], key) for key in self.active]
@@ -307,7 +310,7 @@ class BulkJobService:
                 if index is not None and value["batches"][index]["status"] != "pending":
                     uncertain = True
                     raise RuntimeError("Batch requires reconciliation")
-                if index is None or stopped.is_set():
+                if index is None or self.closed or stopped.is_set():
                     def finish(value):
                         value["status"] = "completed" if index is None else "paused"
                         stop_clock(value)
@@ -318,7 +321,7 @@ class BulkJobService:
                 settings = self.console._validate_settings_revision(owner, value["settingsRevision"])
                 def check():
                     self._batch_target(owner, workspace, value)
-                    if stopped.is_set():
+                    if self.closed or stopped.is_set():
                         raise RuntimeError("Batch cancelled before commit")
 
                 def checkpoint(status):

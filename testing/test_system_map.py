@@ -1,5 +1,6 @@
 """Exercise real inspection snapshots in memory, without starting an app server."""
 
+from contextlib import ExitStack
 import os
 import unittest
 from unittest.mock import patch
@@ -21,10 +22,13 @@ class SystemMapTest(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             from schemii.main import create_app
 
-            cls.client = TestClient(
-                create_app(developer_inspection=True), base_url="https://localhost"
+            stack = ExitStack()
+            cls.addClassCleanup(stack.close)
+            cls.client = stack.enter_context(
+                TestClient(
+                    create_app(developer_inspection=True), base_url="https://localhost"
+                )
             )
-        cls.addClassCleanup(cls.client.close)
 
     def test_registered_operations_reach_both_inspection_documents(self):
         response = self.client.get("/_developer/map")

@@ -339,14 +339,14 @@ class ConsoleService:
         self._active_transactions_lock = threading.RLock()
         self.session_limits = SessionLimits(maximum_live_read_sessions, maximum_live_read_sessions_per_identity)
         self._reads = RetainedResults(self._clock, result_ttl, self.session_limits, self._record_limit_event)
-        self._repository.recover_interrupted(self._clock())
-        self._repository.recover_transactions(self._clock())
-        self._repository.prune_operational_receipts(
-            self._clock() - self._result_ttl
-        )
-        self._repository.prune_history(self._query_history_limit)
         backends.register_retained_connection_reclaimer(self._reclaim_expired_transaction)
         backends.register_retained_connection_reclaimer(self._reads.reclaim)
+
+    def recover(self) -> None:
+        self._repository.recover_interrupted(self._clock())
+        self._repository.recover_transactions(self._clock())
+        self._repository.prune_operational_receipts(self._clock() - self._result_ttl)
+        self._repository.prune_history(self._query_history_limit)
 
     def observation_snapshot(self) -> dict:
         """Nonblocking owner snapshots; domains are not a global transaction."""
